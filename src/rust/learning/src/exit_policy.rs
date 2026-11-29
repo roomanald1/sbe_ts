@@ -32,7 +32,6 @@ const MINIMUM_LOCK_KEY: &str = "profit_protection_minimum_lock_percent";
 const TRAILING_ACTIVATION_KEY: &str = "trailing_activation_percent";
 const TRAILING_DISTANCE_KEY: &str = "trailing_distance_percent";
 const BREAKEVEN_ACTIVATION_KEY: &str = "breakeven_activation_percent";
-const MAX_EXIT_PARAMETER_PERCENT: f64 = 10.0;
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
 pub struct ProfitProtectionParameters {
@@ -165,6 +164,201 @@ impl ExitPolicyDimension {
         Self::TrailingDistance,
         Self::BreakevenActivation,
     ];
+
+    fn parameter_key(self) -> &'static str {
+        match self {
+            Self::StopLoss => "stop_loss_percent",
+            Self::TakeProfit => "take_profit_percent",
+            Self::Activation => ACTIVATION_KEY,
+            Self::Giveback => GIVEBACK_KEY,
+            Self::MinimumLock => MINIMUM_LOCK_KEY,
+            Self::TrailingActivation => TRAILING_ACTIVATION_KEY,
+            Self::TrailingDistance => TRAILING_DISTANCE_KEY,
+            Self::BreakevenActivation => BREAKEVEN_ACTIVATION_KEY,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ParameterGrid {
+    min: f64,
+    max: f64,
+    step: f64,
+}
+
+fn policy_parameter_grids(strategy: strategy::Strategy) -> BTreeMap<&'static str, ParameterGrid> {
+    strategy
+        .parameter_specs()
+        .into_iter()
+        .filter_map(|spec| {
+            let key = match spec.key.as_str() {
+                "stop_loss_percent"
+                | "take_profit_percent"
+                | ACTIVATION_KEY
+                | GIVEBACK_KEY
+                | MINIMUM_LOCK_KEY
+                | TRAILING_ACTIVATION_KEY
+                | TRAILING_DISTANCE_KEY
+                | BREAKEVEN_ACTIVATION_KEY => spec.key.as_str(),
+                _ => return None,
+            };
+            Some((
+                key,
+                ParameterGrid {
+                    min: spec.min,
+                    max: spec.max,
+                    step: spec.step,
+                },
+            ))
+        })
+        .collect()
+}
+
+fn grid_contains(grid: ParameterGrid, value: f64) -> bool {
+    let boundary_tolerance = grid.step.abs().max(1.0) * 1e-9;
+    if !value.is_finite()
+        || !grid.min.is_finite()
+        || !grid.max.is_finite()
+        || !grid.step.is_finite()
+        || grid.min > grid.max
+        || grid.step <= 0.0
+        || value < grid.min - boundary_tolerance
+        || value > grid.max + boundary_tolerance
+    {
+        return false;
+    }
+    let step_position = (value - grid.min) / grid.step;
+    step_position.is_finite() && (step_position - step_position.round()).abs() <= 1e-6
+}
+
+fn snap_to_grid(grid: ParameterGrid, value: f64) -> Option<f64> {
+    if !value.is_finite()
+        || !grid.min.is_finite()
+        || !grid.max.is_finite()
+        || !grid.step.is_finite()
+        || grid.min > grid.max
+        || grid.step <= 0.0
+    {
+        return None;
+    }
+    let intervals = (grid.max - grid.min) / grid.step;
+    let nearest_interval = intervals.round();
+    let maximum_step = if (intervals - nearest_interval).abs() <= 1e-9 {
+        nearest_interval
+    } else {
+        intervals.floor()
+    };
+    let step_position = ((value - grid.min) / grid.step).round();
+    if !maximum_step.is_finite() || !step_position.is_finite() {
+        return None;
+    }
+    let value = grid.min + step_position.clamp(0.0, maximum_step) * grid.step;
+    let boundary_tolerance = grid.step.abs().max(1.0) * 1e-9;
+    let value = if value > grid.max && value - grid.max <= boundary_tolerance {
+        grid.max
+    } else {
+        value
+    };
+    grid_contains(grid, value).then_some(value)
+}
+
+fn valid_policy_parameters_with_grids(
+    parameters: ProfitProtectionParameters,
+    grids: &BTreeMap<&'static str, ParameterGrid>,
+) -> bool {
+    valid_policy_parameters(parameters)
+        && [
+            ("stop_loss_percent", parameters.stop_loss_percent),
+            ("take_profit_percent", parameters.take_profit_percent),
+            (ACTIVATION_KEY, parameters.activation_percent),
+            (GIVEBACK_KEY, parameters.giveback_percent),
+            (MINIMUM_LOCK_KEY, parameters.minimum_lock_percent),
+        ]
+        .into_iter()
+        .all(|(key, value)| {
+            grids
+                .get(key)
+                .is_none_or(|grid| grid_contains(*grid, value))
+        })
+        && [
+            (
+                TRAILING_ACTIVATION_KEY,
+                parameters.trailing_activation_percent,
+            ),
+            (TRAILING_DISTANCE_KEY, parameters.trailing_distance_percent),
+            (
+                BREAKEVEN_ACTIVATION_KEY,
+                parameters.breakeven_activation_percent,
+            ),
+        ]
+        .into_iter()
+        .all(|(key, value)| {
+            value.is_none_or(|value| {
+                grids
+                    .get(key)
+                    .is_some_and(|grid| grid_contains(*grid, value))
+            })
+        })
+}
+
+fn valid_candidate_policy_parameters(
+    candidate: ProfitProtectionParameters,
+    baseline: ProfitProtectionParameters,
+    grids: &BTreeMap<&'static str, ParameterGrid>,
+) -> bool {
+    valid_policy_parameters_with_grids(candidate, grids)
+        && [
+            (
+                "stop_loss_percent",
+                candidate.stop_loss_percent,
+                baseline.stop_loss_percent,
+            ),
+            (
+                "take_profit_percent",
+                candidate.take_profit_percent,
+                baseline.take_profit_percent,
+            ),
+            (
+                ACTIVATION_KEY,
+                candidate.activation_percent,
+                baseline.activation_percent,
+            ),
+            (
+                GIVEBACK_KEY,
+                candidate.giveback_percent,
+                baseline.giveback_percent,
+            ),
+            (
+                MINIMUM_LOCK_KEY,
+                candidate.minimum_lock_percent,
+                baseline.minimum_lock_percent,
+            ),
+        ]
+        .into_iter()
+        .all(|(key, candidate_value, baseline_value)| {
+            grids.contains_key(key) || candidate_value == baseline_value
+        })
+        && [
+            (
+                TRAILING_ACTIVATION_KEY,
+                candidate.trailing_activation_percent,
+                baseline.trailing_activation_percent,
+            ),
+            (
+                TRAILING_DISTANCE_KEY,
+                candidate.trailing_distance_percent,
+                baseline.trailing_distance_percent,
+            ),
+            (
+                BREAKEVEN_ACTIVATION_KEY,
+                candidate.breakeven_activation_percent,
+                baseline.breakeven_activation_percent,
+            ),
+        ]
+        .into_iter()
+        .all(|(key, candidate_value, baseline_value)| {
+            grids.contains_key(key) || candidate_value == baseline_value
+        })
 }
 
 impl ProfitProtectionParameters {
@@ -268,7 +462,10 @@ fn median_baseline(samples: &[ReplayObservation]) -> Option<ProfitProtectionPara
     })
 }
 
-fn empirical_policy_candidates(samples: &[ReplayObservation]) -> EmpiricalPolicyCandidates {
+fn empirical_policy_candidates(
+    samples: &[ReplayObservation],
+    grids: &BTreeMap<&'static str, ParameterGrid>,
+) -> EmpiricalPolicyCandidates {
     let mut values: [Vec<f64>; 8] = std::array::from_fn(|_| Vec::new());
     for sample in samples {
         values[0].push(sample.stop_loss_percent);
@@ -308,9 +505,20 @@ fn empirical_policy_candidates(samples: &[ReplayObservation]) -> EmpiricalPolicy
                 && if index == 4 {
                     *value >= 0.0
                 } else {
-                    *value > 0.0 && (index < 5 || *value <= MAX_EXIT_PARAMETER_PERCENT)
+                    *value > 0.0
                 }
         });
+        let Some(grid) = grids
+            .get(ExitPolicyDimension::ALL[index].parameter_key())
+            .copied()
+        else {
+            candidates.clear();
+            continue;
+        };
+        *candidates = candidates
+            .iter()
+            .filter_map(|value| snap_to_grid(grid, *value))
+            .collect();
         candidates.sort_by(f64::total_cmp);
         candidates.dedup_by(|left, right| (*left - *right).abs() <= f64::EPSILON);
         if candidates.len() > MAX_CANDIDATES_PER_PARAMETER {
@@ -400,7 +608,16 @@ fn valid_policy_parameters(parameters: ProfitProtectionParameters) -> bool {
         ]
         .into_iter()
         .flatten()
-        .all(|value| value.is_finite() && value > 0.0 && value <= MAX_EXIT_PARAMETER_PERCENT)
+        .all(|value| value.is_finite() && value > 0.0)
+}
+
+fn optional_enabled_policy_parameter(value: &Value) -> Option<Option<f64>> {
+    match value.as_f64() {
+        Some(value) if value.is_finite() && value == 0.0 => Some(None),
+        Some(value) if value.is_finite() && value > 0.0 => Some(Some(value)),
+        None => Some(None),
+        _ => None,
+    }
 }
 
 /// Assess empirical policy candidates against complete executable paths.
@@ -460,13 +677,14 @@ pub(crate) fn select_exit_policy_from_samples(
     mut samples: Vec<ReplayObservation>,
     strategy_name: &str,
 ) -> Option<ExitPolicyEvidence> {
-    strategy::Strategy::from_name(strategy_name)?;
+    let policy_strategy = strategy::Strategy::from_name(strategy_name)?;
     samples.sort_by_key(|sample| (sample.exit_timestamp_ms, sample.observed_at_ms));
     let mut seen_event_ids = BTreeSet::new();
     samples.retain(|sample| seen_event_ids.insert(sample.event_id.clone()));
     if samples.len() < MIN_OBSERVATIONS {
         return None;
     }
+    let parameter_grids = policy_parameter_grids(policy_strategy);
 
     // Reserve the newest chronological quarter as an untouched validation set.
     let validation_count = (samples.len() / 4).max(MIN_VALIDATION_OBSERVATIONS);
@@ -477,6 +695,9 @@ pub(crate) fn select_exit_policy_from_samples(
     let (training, validation) = samples.split_at(split);
     let historical_baseline_score = baseline_score(training)?;
     let baseline_parameters = median_baseline(training)?;
+    if !valid_policy_parameters_with_grids(baseline_parameters, &parameter_grids) {
+        return None;
+    }
     let baseline_hold_duration_days = baseline_maximum_hold_duration(training);
     let mut best = CandidateScore {
         parameters: baseline_parameters,
@@ -487,7 +708,7 @@ pub(crate) fn select_exit_policy_from_samples(
             baseline_hold_duration_days,
         )?,
     };
-    let candidates = empirical_policy_candidates(training);
+    let candidates = empirical_policy_candidates(training, &parameter_grids);
     let hold_duration_candidates = maximum_hold_duration_candidates(training, strategy_name);
     let mut improved = true;
     while improved {
@@ -502,7 +723,11 @@ pub(crate) fn select_exit_policy_from_samples(
             for value in candidates.values(dimension) {
                 let mut parameters = best.parameters;
                 parameters.set(dimension, *value);
-                if !valid_policy_parameters(parameters) {
+                if !valid_candidate_policy_parameters(
+                    parameters,
+                    baseline_parameters,
+                    &parameter_grids,
+                ) {
                     continue;
                 }
                 let Some(candidate_mean) = score_with_hold_duration(
@@ -527,7 +752,11 @@ pub(crate) fn select_exit_policy_from_samples(
                 let mut parameters = best.parameters;
                 parameters.trailing_activation_percent = Some(*activation);
                 parameters.trailing_distance_percent = Some(*distance);
-                if !valid_policy_parameters(parameters) {
+                if !valid_candidate_policy_parameters(
+                    parameters,
+                    baseline_parameters,
+                    &parameter_grids,
+                ) {
                     continue;
                 }
                 let Some(candidate_mean) = score_with_hold_duration(
@@ -1571,9 +1800,15 @@ fn parse_observation(
         activation_percent: parameters[ACTIVATION_KEY].as_f64()?,
         giveback_percent: parameters[GIVEBACK_KEY].as_f64()?,
         minimum_lock_percent: parameters[MINIMUM_LOCK_KEY].as_f64()?,
-        trailing_activation_percent: parameters[TRAILING_ACTIVATION_KEY].as_f64(),
-        trailing_distance_percent: parameters[TRAILING_DISTANCE_KEY].as_f64(),
-        breakeven_activation_percent: parameters[BREAKEVEN_ACTIVATION_KEY].as_f64(),
+        trailing_activation_percent: optional_enabled_policy_parameter(
+            &parameters[TRAILING_ACTIVATION_KEY],
+        )?,
+        trailing_distance_percent: optional_enabled_policy_parameter(
+            &parameters[TRAILING_DISTANCE_KEY],
+        )?,
+        breakeven_activation_percent: optional_enabled_policy_parameter(
+            &parameters[BREAKEVEN_ACTIVATION_KEY],
+        )?,
     };
     if ![
         entry_price,
@@ -1672,7 +1907,12 @@ fn parse_observation(
             .rate_by_timestamp
             .values()
             .any(|rate| !valid_counterfactual_exit_fee_rate(*rate))
-        || !valid_exit_policy_inputs(stop_loss_percent, take_profit_percent, baseline)
+        || !valid_exit_policy_inputs(
+            strategy_name,
+            stop_loss_percent,
+            take_profit_percent,
+            baseline,
+        )
     {
         return None;
     }
@@ -1961,6 +2201,8 @@ impl DurableTradeWhatIfReplay {
         let trade_id = context["trade_id"].as_str()?.trim();
         let symbol = context["symbol"].as_str()?;
         let strategy_name = context["strategy"].as_str()?;
+        let policy_strategy = strategy::Strategy::from_name(strategy_name)?;
+        let parameter_grids = policy_parameter_grids(policy_strategy);
         let quote_currency = symbol.rsplit_once('-')?.1;
         let path_epoch = path_metadata["path_epoch"].as_str()?;
         let total_sample_count = path_metadata["sample_count"].as_u64()?;
@@ -1973,7 +2215,6 @@ impl DurableTradeWhatIfReplay {
             || total_sample_count == 0
             || !valid_evidence_identifier(Some(candidate_policy_id))
             || !valid_evidence_identifier(Some(candidate_policy_version))
-            || !valid_policy_parameters(candidate)
         {
             return None;
         }
@@ -2046,11 +2287,20 @@ impl DurableTradeWhatIfReplay {
             activation_percent: parameters[ACTIVATION_KEY].as_f64()?,
             giveback_percent: parameters[GIVEBACK_KEY].as_f64()?,
             minimum_lock_percent: parameters[MINIMUM_LOCK_KEY].as_f64()?,
-            trailing_activation_percent: parameters[TRAILING_ACTIVATION_KEY].as_f64(),
-            trailing_distance_percent: parameters[TRAILING_DISTANCE_KEY].as_f64(),
-            breakeven_activation_percent: parameters[BREAKEVEN_ACTIVATION_KEY].as_f64(),
+            trailing_activation_percent: optional_enabled_policy_parameter(
+                &parameters[TRAILING_ACTIVATION_KEY],
+            )?,
+            trailing_distance_percent: optional_enabled_policy_parameter(
+                &parameters[TRAILING_DISTANCE_KEY],
+            )?,
+            breakeven_activation_percent: optional_enabled_policy_parameter(
+                &parameters[BREAKEVEN_ACTIVATION_KEY],
+            )?,
         };
-        if !valid_exit_policy_inputs(stop_loss, take_profit, baseline) {
+        if !valid_exit_policy_inputs(strategy_name, stop_loss, take_profit, baseline) {
+            return None;
+        }
+        if !valid_candidate_policy_parameters(candidate, baseline, &parameter_grids) {
             return None;
         }
         let captured_maximum_hold_spec = captured_maximum_hold_days_spec(context);
@@ -2753,15 +3003,20 @@ fn capital_efficiency_sample(
 }
 
 fn valid_exit_policy_inputs(
+    strategy_name: &str,
     stop_loss_percent: f64,
     take_profit_percent: f64,
     baseline: ProfitProtectionParameters,
 ) -> bool {
+    let Some(strategy) = strategy::Strategy::from_name(strategy_name) else {
+        return false;
+    };
+    let grids = policy_parameter_grids(strategy);
     stop_loss_percent.is_finite()
         && stop_loss_percent > 0.0
         && take_profit_percent.is_finite()
         && take_profit_percent > 0.0
-        && valid_policy_parameters(baseline)
+        && valid_policy_parameters_with_grids(baseline, &grids)
 }
 
 fn valid_counterfactual_exit_fee_rate(rate: f64) -> bool {
@@ -5154,7 +5409,9 @@ mod tests {
         );
         assert_eq!(breakeven_exit.exit_timestamp_ms, 40);
 
-        let candidates = empirical_policy_candidates(std::slice::from_ref(&sample));
+        let strategy = strategy::Strategy::from_name("live-momentum").unwrap();
+        let grids = policy_parameter_grids(strategy);
+        let candidates = empirical_policy_candidates(std::slice::from_ref(&sample), &grids);
         assert!(!candidates.values(ExitPolicyDimension::StopLoss).is_empty());
         assert!(
             !candidates
@@ -5188,6 +5445,14 @@ mod tests {
                 .is_empty()
         );
         assert!(valid_policy_parameters(trailing));
+        assert!(grid_contains(
+            grids[TRAILING_ACTIVATION_KEY],
+            trailing.trailing_activation_percent.unwrap()
+        ));
+        assert!(grid_contains(
+            grids[TRAILING_DISTANCE_KEY],
+            trailing.trailing_distance_percent.unwrap()
+        ));
         sample.entry_timestamp_ms = Some(1);
         sample.maximum_holding_duration_days = Some(5.0);
         assert!(
@@ -5201,10 +5466,155 @@ mod tests {
             trailing_activation_percent: Some(0.2),
             ..sample.baseline
         }));
-        assert!(!valid_policy_parameters(ProfitProtectionParameters {
-            breakeven_activation_percent: Some(MAX_EXIT_PARAMETER_PERCENT + 0.1),
-            ..sample.baseline
-        }));
+        assert!(!valid_policy_parameters_with_grids(
+            ProfitProtectionParameters {
+                breakeven_activation_percent: Some(2.05),
+                ..sample.baseline
+            },
+            &grids
+        ));
+    }
+
+    #[test]
+    fn exit_policy_candidates_follow_authoritative_strategy_bounds_and_steps() {
+        let strategy = strategy::Strategy::from_name("live-momentum").unwrap();
+        let grids = policy_parameter_grids(strategy);
+        let mut sample = parsed_synthetic(PathCase::TrainingAndHoldoutImprove).remove(0);
+        sample.direction = 1.0;
+        sample.entry_price = 100.0;
+        sample.quantity = 1.0;
+        sample.entry_fees = 0.0;
+        sample.stop_loss_percent = 0.5;
+        sample.take_profit_percent = 0.8;
+        sample.baseline = ProfitProtectionParameters {
+            stop_loss_percent: 0.5,
+            take_profit_percent: 0.8,
+            activation_percent: 0.15,
+            giveback_percent: 0.1,
+            minimum_lock_percent: 0.05,
+            trailing_activation_percent: None,
+            trailing_distance_percent: None,
+            breakeven_activation_percent: None,
+        };
+        sample.counterfactual_exit_fee_attribution =
+            quote_currency_fee_attribution(0.0, &[10, 20, 30]);
+        sample.path = vec![
+            Quote {
+                timestamp_ms: 10,
+                bid: 100.0,
+                ask: 100.0,
+            },
+            Quote {
+                timestamp_ms: 20,
+                bid: 115.0,
+                ask: 115.0,
+            },
+            Quote {
+                timestamp_ms: 30,
+                bid: 80.0,
+                ask: 80.0,
+            },
+        ];
+
+        let candidates = empirical_policy_candidates(std::slice::from_ref(&sample), &grids);
+        for (dimension, key) in [
+            (ExitPolicyDimension::StopLoss, "stop_loss_percent"),
+            (ExitPolicyDimension::TakeProfit, "take_profit_percent"),
+            (ExitPolicyDimension::Activation, ACTIVATION_KEY),
+            (ExitPolicyDimension::Giveback, GIVEBACK_KEY),
+            (ExitPolicyDimension::MinimumLock, MINIMUM_LOCK_KEY),
+            (
+                ExitPolicyDimension::TrailingActivation,
+                TRAILING_ACTIVATION_KEY,
+            ),
+            (ExitPolicyDimension::TrailingDistance, TRAILING_DISTANCE_KEY),
+            (
+                ExitPolicyDimension::BreakevenActivation,
+                BREAKEVEN_ACTIVATION_KEY,
+            ),
+        ] {
+            let grid = grids.get(key).copied().unwrap();
+            let values = candidates.values(dimension);
+            assert!(!values.is_empty(), "{key} should have candidate values");
+            assert!(
+                values.iter().all(|value| grid_contains(grid, *value)),
+                "{key}"
+            );
+        }
+        for key in [
+            "stop_loss_percent",
+            "take_profit_percent",
+            ACTIVATION_KEY,
+            GIVEBACK_KEY,
+            MINIMUM_LOCK_KEY,
+            TRAILING_ACTIVATION_KEY,
+            TRAILING_DISTANCE_KEY,
+            BREAKEVEN_ACTIVATION_KEY,
+        ] {
+            let grid = grids[key];
+            let expected = grid.min + ((grid.max - grid.min) / grid.step).round() * grid.step;
+            let clamped = snap_to_grid(grid, grid.max + 10.0 * grid.step).unwrap();
+            assert!((clamped - expected).abs() <= 1e-9, "{key}");
+        }
+
+        assert!(!valid_policy_parameters_with_grids(
+            ProfitProtectionParameters {
+                stop_loss_percent: 1.55,
+                ..sample.baseline
+            },
+            &grids
+        ));
+    }
+
+    #[test]
+    fn strategies_without_stop_or_target_specs_keep_baselines_but_do_not_search_them() {
+        let strategy = strategy::Strategy::from_name("dated-futures-carry").unwrap();
+        let grids = policy_parameter_grids(strategy);
+        assert!(!grids.contains_key("stop_loss_percent"));
+        assert!(!grids.contains_key("take_profit_percent"));
+
+        let mut sample = parsed_synthetic(PathCase::TrainingAndHoldoutImprove).remove(0);
+        let baseline = sample.baseline;
+        let candidates = empirical_policy_candidates(std::slice::from_ref(&sample), &grids);
+        assert!(candidates.values(ExitPolicyDimension::StopLoss).is_empty());
+        assert!(
+            candidates
+                .values(ExitPolicyDimension::TakeProfit)
+                .is_empty()
+        );
+        assert!(
+            !candidates
+                .values(ExitPolicyDimension::Activation)
+                .is_empty()
+        );
+        assert!(valid_policy_parameters_with_grids(baseline, &grids));
+        assert!(valid_candidate_policy_parameters(
+            baseline, baseline, &grids
+        ));
+
+        sample.baseline.stop_loss_percent += 0.05;
+        assert!(!valid_candidate_policy_parameters(
+            sample.baseline,
+            baseline,
+            &grids
+        ));
+    }
+
+    #[test]
+    fn zero_optional_exit_parameters_are_treated_as_disabled_in_captured_baselines() {
+        let mut observation = synthetic_observations(PathCase::TrainingAndHoldoutImprove).remove(0);
+        observation["strategy_decision"]["strategy_parameters"][TRAILING_ACTIVATION_KEY] =
+            serde_json::json!(0.0);
+        observation["strategy_decision"]["strategy_parameters"][TRAILING_DISTANCE_KEY] =
+            serde_json::json!(0.0);
+        observation["strategy_decision"]["strategy_parameters"][BREAKEVEN_ACTIVATION_KEY] =
+            serde_json::json!(0.0);
+
+        let sample = parse_observation(&observation, "BTC-USDT", "live-momentum", u64::MAX)
+            .expect("catalog zero values disable optional protection dimensions");
+        assert_eq!(sample.baseline.trailing_activation_percent, None);
+        assert_eq!(sample.baseline.trailing_distance_percent, None);
+        assert_eq!(sample.baseline.breakeven_activation_percent, None);
     }
 
     #[test]
@@ -5459,13 +5869,29 @@ mod tests {
             trailing_distance_percent: None,
             breakeven_activation_percent: None,
         };
-        assert!(valid_exit_policy_inputs(0.5, 0.8, baseline));
+        assert!(valid_exit_policy_inputs(
+            "live-momentum",
+            0.5,
+            0.8,
+            baseline
+        ));
         assert!(valid_counterfactual_exit_fee_rate(0.001));
         assert!(!valid_counterfactual_exit_fee_rate(-0.001));
         assert!(!valid_counterfactual_exit_fee_rate(0.1001));
-        assert!(!valid_exit_policy_inputs(0.0, 0.8, baseline));
-        assert!(!valid_exit_policy_inputs(0.5, -0.1, baseline));
         assert!(!valid_exit_policy_inputs(
+            "live-momentum",
+            0.0,
+            0.8,
+            baseline
+        ));
+        assert!(!valid_exit_policy_inputs(
+            "live-momentum",
+            0.5,
+            -0.1,
+            baseline
+        ));
+        assert!(!valid_exit_policy_inputs(
+            "live-momentum",
             0.5,
             0.8,
             ProfitProtectionParameters {

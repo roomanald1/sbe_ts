@@ -42,6 +42,11 @@ pub struct LiveScoutProfile {
     pub symbol: String,
     pub strategy: String,
     pub parameters: BTreeMap<String, f64>,
+    /// Exact active Learning profile used as the source for this Scout arm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_version: Option<u64>,
     #[serde(default)]
     pub market_regime: Option<String>,
 }
@@ -194,6 +199,16 @@ pub struct ScoutOutcomeRequest {
     pub taker_fee_rate: f64,
     pub symbol: String,
     pub strategy: String,
+    /// Active Learning profile identity/version that sourced this markout.
+    /// The tested `strategy_parameters` may describe a variant arm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_profile_version: Option<u64>,
+    /// Explicit requested markout horizon. Independent outcomes need this
+    /// separately because their comparison metadata has no horizon field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon_seconds: Option<u64>,
     #[serde(default)]
     pub strategy_parameters: BTreeMap<String, f64>,
     pub exit_scenario: String,

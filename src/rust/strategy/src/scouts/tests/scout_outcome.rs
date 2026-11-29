@@ -29,6 +29,9 @@ mod scout_outcome_tests {
             taker_fee_rate: 0.001,
             symbol: "BTC-USDT".into(),
             strategy: "live-momentum".into(),
+            source_profile_id: Some("active-profile-btc-v4".into()),
+            source_profile_version: Some(4),
+            horizon_seconds: None,
             strategy_parameters: BTreeMap::from([("minimum_momentum".into(), 0.5)]),
             exit_scenario: "strategy".into(),
             sample_group_id: "batch".into(),
@@ -74,10 +77,55 @@ mod scout_outcome_tests {
         assert_eq!(learning_context.as_deref(), Some("scout:BTC:trade"));
         assert_eq!(market_regime.as_deref(), Some("trend"));
         assert_eq!(net_return_percent, 1.25);
+        let FeedbackEvent::ScoutOutcome {
+            source_profile_id,
+            source_profile_version,
+            horizon_seconds,
+            ..
+        } = outcome_event(&outcome("lineage", 0.2), &BTreeMap::new())
+        else {
+            panic!()
+        };
+        assert_eq!(source_profile_id.as_deref(), Some("active-profile-btc-v4"));
+        assert_eq!(source_profile_version, Some(4));
+        assert_eq!(horizon_seconds, None);
         sample.scout_parameter_value = Some(0.75);
         assert!(validate_scout_outcome(&sample).is_err());
         sample.scout_parameter_value = Some(0.7);
         sample.market_regime = Some("risk-on".into());
+        assert!(validate_scout_outcome(&sample).is_err());
+    }
+
+    #[test]
+    fn independent_horizon_event_retains_source_profile_and_exact_horizon() {
+        let mut sample = outcome("horizon", 0.2);
+        sample.exit_scenario = "horizon-300".into();
+        sample.horizon_seconds = Some(300);
+        let tested = validate_scout_outcome(&sample).unwrap();
+        let FeedbackEvent::ScoutOutcome {
+            source_insight_event_id,
+            source_profile_id,
+            source_profile_version,
+            horizon_seconds,
+            comparison,
+            ..
+        } = outcome_event(&sample, &tested)
+        else {
+            panic!()
+        };
+        assert_eq!(
+            source_insight_event_id.as_deref(),
+            Some("insights-event:paired-source")
+        );
+        assert_eq!(source_profile_id.as_deref(), Some("active-profile-btc-v4"));
+        assert_eq!(source_profile_version, Some(4));
+        assert_eq!(horizon_seconds, Some(300));
+        assert_eq!(comparison, strategies::ScoutComparisonMetadata::Independent);
+
+        sample.horizon_seconds = Some(900);
+        assert!(validate_scout_outcome(&sample).is_err());
+        sample.horizon_seconds = None;
+        sample.source_profile_version = None;
         assert!(validate_scout_outcome(&sample).is_err());
     }
 
@@ -222,6 +270,9 @@ mod scout_outcome_tests {
 
         let tested = validate_scout_outcome(&variant).unwrap();
         assert!(tested.contains_key("minimum_momentum"));
+        let mut wrong_version = variant.clone();
+        wrong_version.source_profile_version = Some(5);
+        assert!(paired_event("cmp", &baseline, &wrong_version).is_none());
         let mut event_ids = BTreeSet::new();
         for horizon_seconds in [60, 300] {
             let scenario = format!("horizon-{horizon_seconds}");

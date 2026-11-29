@@ -208,6 +208,11 @@ fn scout_outcome_from_markout(
         taker_fee_rate: markout.taker_fee_rate,
         symbol: markout.symbol,
         strategy: instance["strategy"].as_str().unwrap_or_default().to_owned(),
+        source_profile_id: instance["source_learning_profile_id"]
+            .as_str()
+            .map(str::to_owned),
+        source_profile_version: instance["source_learning_profile_version"].as_u64(),
+        horizon_seconds: markout.observation_only.then_some(markout.horizon_seconds),
         strategy_parameters: serde_json::from_value(instance["strategy_parameters"].clone())
             .unwrap_or_default(),
         exit_scenario: if markout.observation_only {
@@ -574,6 +579,9 @@ fn apply_scout_lifecycle_observation_with_changes(
                 market_regime: None,
                 symbol: probe.profile_symbol.clone(),
                 strategy: probe.strategy.clone(),
+                source_profile_id: None,
+                source_profile_version: None,
+                horizon_seconds: None,
                 profile_id: strategies::profile_id(
                     &probe.profile_symbol,
                     &probe.strategy,
@@ -605,6 +613,9 @@ fn apply_scout_lifecycle_observation_with_changes(
                 taker_fee_rate: 0.0,
                 symbol: probe.profile_symbol.clone(),
                 strategy: strategies::Strategy::DatedCarry.as_str().to_owned(),
+                source_profile_id: None,
+                source_profile_version: None,
+                horizon_seconds: None,
                 strategy_parameters: tested_profile,
                 exit_scenario: "strategy".into(),
                 sample_group_id: probe.sample_id.clone(),
@@ -1733,6 +1744,9 @@ impl ScoutSample {
             market_regime: canonical_market_regime(self.market_regime.as_deref()),
             symbol: self.symbol,
             strategy: self.strategy,
+            source_profile_id: None,
+            source_profile_version: None,
+            horizon_seconds: None,
             profile_id: self.profile_id,
             parameters: self.parameters,
             baseline_parameters: BTreeMap::new(),
@@ -2384,6 +2398,8 @@ fn compact_scout_instance(instance: &serde_json::Value) -> serde_json::Value {
     const FIELDS: &[&str] = &[
         "decision_id",
         "source_insight_event_id",
+        "source_learning_profile_id",
+        "source_learning_profile_version",
         "symbol",
         "direction",
         "timestamp",
@@ -2908,6 +2924,9 @@ mod strategy_walk_forward_tests {
             taker_fee_rate: 0.001,
             symbol: "BTC-USDT".into(),
             strategy: "live-momentum".into(),
+            source_profile_id: None,
+            source_profile_version: None,
+            horizon_seconds: None,
             strategy_parameters: profile,
             exit_scenario: "strategy".into(),
             sample_group_id: id.into(),
@@ -3955,12 +3974,15 @@ mod scout_markout_instance_tests {
 
     #[test]
     fn markout_uses_the_scout_instance_stored_by_this_service() {
-        let instance = serde_json::json!({
+        let instance = compact_scout_instance(&serde_json::json!({
             "decision_id":"decision-1", "symbol":"BTC-USDT", "strategy":"live-trade-flow",
             "direction":"bullish", "signal_timestamp":10, "scout_notional_usd":100.0, "scout_learning_context":"scout:live:test",
+            "source_insight_event_id":"insights-event:lineage-1",
+            "source_learning_profile_id":"active-profile-7",
+            "source_learning_profile_version":7,
             "strategy_parameters":{"stop_loss_percent":0.5}, "scout_exit_scenario":"strategy",
             "scout_sample_group_id":"group-1", "strategy_parameter_specs":[]
-        });
+        }));
         let outcome = scout_outcome_from_markout(
             &instance,
             ScoutMarkoutRequest {
@@ -3978,6 +4000,15 @@ mod scout_markout_instance_tests {
         assert_eq!(outcome.net_return_percent, 0.25);
         assert_eq!(outcome.simulated_net_pnl_usd, 0.25);
         assert_eq!(outcome.strategy, "live-trade-flow");
+        assert_eq!(
+            outcome.source_insight_event_id.as_deref(),
+            Some("insights-event:lineage-1")
+        );
+        assert_eq!(
+            outcome.source_profile_id.as_deref(),
+            Some("active-profile-7")
+        );
+        assert_eq!(outcome.source_profile_version, Some(7));
         assert!(
             scout_outcome_from_markout(
                 &instance,
@@ -4052,6 +4083,8 @@ mod scout_markout_instance_tests {
         let completed_instance = serde_json::json!({
             "decision_id":"decision-horizon",
             "source_insight_event_id":"insights-event:horizon-source",
+            "source_learning_profile_id":"active-profile-17",
+            "source_learning_profile_version":17,
             "symbol":"BTC-USDT",
             "strategy":"live-momentum",
             "direction":"bullish",
@@ -4073,6 +4106,12 @@ mod scout_markout_instance_tests {
             Some("insights-event:horizon-source")
         );
         assert_eq!(horizon_outcome.exit_scenario, "horizon-60");
+        assert_eq!(
+            horizon_outcome.source_profile_id.as_deref(),
+            Some("active-profile-17")
+        );
+        assert_eq!(horizon_outcome.source_profile_version, Some(17));
+        assert_eq!(horizon_outcome.horizon_seconds, Some(60));
         assert!(horizon_outcome.sample_group_id.is_empty());
         assert!(validate_scout_outcome(&horizon_outcome).is_ok());
         assert!(

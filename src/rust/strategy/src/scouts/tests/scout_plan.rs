@@ -496,6 +496,20 @@ mod scout_plan_tests {
         candidate.audit_templates[1].base_audit["scout_comparison_parameter_key"] =
             serde_json::json!("take_profit_percent");
         assert!(scout_comparison_changes_exit(&candidate));
+        for key in [
+            "stop_loss_percent",
+            "trailing_activation_percent",
+            "trailing_distance_percent",
+            "breakeven_activation_percent",
+            "profit_protection_giveback_percent",
+            "maximum_hold_days",
+        ] {
+            candidate.audit_templates[0].base_audit["scout_comparison_parameter_key"] =
+                serde_json::json!(key);
+            candidate.audit_templates[1].base_audit["scout_comparison_parameter_key"] =
+                serde_json::json!(key);
+            assert!(scout_comparison_changes_exit(&candidate), "{key}");
+        }
         candidate.audit_templates[0].parameter_entry_eligible = Some(false);
         candidate.audit_templates[0].base_audit["scout_comparison_parameter_key"] =
             serde_json::json!("minimum_momentum");

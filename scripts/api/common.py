@@ -36,6 +36,7 @@ def query(service, endpoint, max_bytes=4000000, since=None, params=None):
             ("insights", "auto-trader-funnel-details"),
             ("learning", "evidence-requests"),
             ("autotrader", "trade-price-path"),
+            ("autotrader", "dated-carry-path"),
             ("paper_exchange", "financial-evidence"),
             ("paper_exchange", "market-mark"),
         }:

@@ -138,9 +138,7 @@ fn expand_daily_scout_candidates_with_source(
     expanded
 }
 
-fn generated_scout_group_and_cooldown(
-    candidate: &ScoutPlanCandidate,
-) -> Option<(String, String)> {
+fn generated_scout_group_and_cooldown(candidate: &ScoutPlanCandidate) -> Option<(String, String)> {
     let template = candidate.audit_templates.first()?;
     let audit = &template.base_audit;
     let strategy = audit.get("strategy")?.as_str()?;
@@ -253,6 +251,9 @@ fn scout_comparison_changes_exit(candidate: &ScoutPlanCandidate) -> bool {
                 | "profit_protection_activation_percent"
                 | "profit_protection_giveback_percent"
                 | "profit_protection_minimum_lock_percent"
+                | "trailing_activation_percent"
+                | "trailing_distance_percent"
+                | "breakeven_activation_percent"
                 | "minimum_hold_days"
                 | "maximum_hold_days"
         )
@@ -447,4 +448,3 @@ pub fn all_parameter_variants(
     }
     Some(variants)
 }
-

@@ -1363,19 +1363,21 @@ impl ScoutCoordinator {
                     })?;
                 let candidate = candidates_for_profile(signal, &profile)?;
                 for candidate in candidate {
+                    let candidate = candidate_with_learning_lineage(candidate, &profile);
                     let direction = candidate["direction"].as_str().unwrap_or("neutral");
                     if request.mode == ScoutWorkMode::EvidenceOnly {
                         if assignments.len() >= self.max_assignments {
                             bail!("Scout batch exceeds the configured assignment limit");
                         }
-                        let assignment_id = format!(
-                            "{}:{}:{}:{}:{}:{}",
-                            request.request_id,
+                        let assignment_id = scout_candidate_assignment_id(
+                            &request.request_id,
                             signal_index,
                             symbol,
                             strategy.as_str(),
-                            profile.profile_id,
-                            direction
+                            &profile.profile_id,
+                            profile.version,
+                            direction,
+                            None,
                         );
                         let evidence =
                             walk_forward_evidence(&state, &profile, signal_timestamp_ms(signal));
@@ -1463,15 +1465,15 @@ impl ScoutCoordinator {
                         let horizon = scope.horizon_seconds.to_string();
                         let mut candidate = candidate.clone();
                         candidate["horizon_seconds"] = serde_json::json!(scope.horizon_seconds);
-                        let assignment_id = format!(
-                            "{}:{}:{}:{}:{}:{}:{}",
-                            request.request_id,
+                        let assignment_id = scout_candidate_assignment_id(
+                            &request.request_id,
                             signal_index,
                             symbol,
                             strategy.as_str(),
-                            profile.profile_id,
+                            &profile.profile_id,
+                            profile.version,
                             direction,
-                            horizon,
+                            Some(scope.horizon_seconds),
                         );
                         let evidence =
                             walk_forward_evidence(&state, &profile, signal_timestamp_ms(signal));
@@ -3789,6 +3791,37 @@ fn candidates_for_profile(
     Ok(vec![candidate])
 }
 
+fn candidate_with_learning_lineage(
+    mut candidate: serde_json::Value,
+    profile: &StrategyProfile,
+) -> serde_json::Value {
+    candidate["learning_profile_id"] = serde_json::json!(profile.profile_id);
+    candidate["learning_profile_version"] = serde_json::json!(profile.version);
+    candidate["learning_profile_parameters"] =
+        serde_json::to_value(&profile.parameters).unwrap_or_default();
+    candidate
+}
+
+fn scout_candidate_assignment_id(
+    request_id: &str,
+    signal_index: usize,
+    symbol: &str,
+    strategy: &str,
+    profile_id: &str,
+    profile_version: u64,
+    direction: &str,
+    horizon_seconds: Option<u64>,
+) -> String {
+    match horizon_seconds {
+        Some(horizon) => format!(
+            "{request_id}:{signal_index}:{symbol}:{strategy}:{profile_id}:v{profile_version}:{direction}:{horizon}"
+        ),
+        None => format!(
+            "{request_id}:{signal_index}:{symbol}:{strategy}:{profile_id}:v{profile_version}:{direction}"
+        ),
+    }
+}
+
 fn context_direction_scope(direction: &str) -> Option<&'static str> {
     if ["long", "bullish", "up", "buy"]
         .iter()
@@ -4373,6 +4406,53 @@ mod tests {
             positive_samples: 8,
             realized_pnl: 1.25,
         }
+    }
+
+    #[test]
+    fn learning_candidate_retains_exact_profile_source_and_parameters() {
+        let profile = active_profile();
+        let candidate = candidate_with_learning_lineage(
+            serde_json::json!({
+                "source_insight_event_id":"insights-event:scout-73",
+                "horizon_seconds":300,
+                "strategy_decision":{"strategy_parameters":{"minimum_momentum":0.5}}
+            }),
+            &profile,
+        );
+        assert_eq!(
+            candidate["source_insight_event_id"],
+            "insights-event:scout-73"
+        );
+        assert_eq!(candidate["learning_profile_id"], "profile-btc-v2");
+        assert_eq!(candidate["learning_profile_version"], 2);
+        assert_eq!(
+            candidate["learning_profile_parameters"]["minimum_momentum"],
+            0.5
+        );
+        assert_eq!(candidate["horizon_seconds"], 300);
+        assert_eq!(
+            candidate["strategy_decision"]["strategy_parameters"]["minimum_momentum"],
+            0.5
+        );
+    }
+
+    #[test]
+    fn scout_worker_assignment_identity_changes_with_profile_version_and_horizon() {
+        let id = |version, horizon| {
+            scout_candidate_assignment_id(
+                "insights-scout-evaluate-v1:batch",
+                3,
+                "BTC-USDT",
+                "live-momentum",
+                "profile-btc",
+                version,
+                "bullish",
+                horizon,
+            )
+        };
+        assert_ne!(id(2, Some(300)), id(3, Some(300)));
+        assert_ne!(id(2, Some(300)), id(2, Some(900)));
+        assert_eq!(id(2, Some(300)), id(2, Some(300)));
     }
 
     #[test]

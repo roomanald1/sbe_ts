@@ -1039,6 +1039,19 @@ fn learning_outcome(event: &FeedbackEvent) -> LearningOutcome {
             } => source_insight_event_id.clone(),
             _ => None,
         },
+        source_profile_id: match event {
+            FeedbackEvent::ScoutOutcome {
+                source_profile_id, ..
+            } => source_profile_id.clone(),
+            _ => None,
+        },
+        source_profile_version: match event {
+            FeedbackEvent::ScoutOutcome {
+                source_profile_version,
+                ..
+            } => *source_profile_version,
+            _ => None,
+        },
         net_return_percent: event_net_return_percent(event),
         evidence_group_id: event_evidence_group_id(event),
         independence_block_id: event_independence_block_id(event),
@@ -1057,6 +1070,10 @@ fn learning_outcome(event: &FeedbackEvent) -> LearningOutcome {
             _ => None,
         },
         horizon_seconds: match event {
+            FeedbackEvent::ScoutOutcome {
+                horizon_seconds: Some(horizon),
+                ..
+            } => Some(*horizon),
             FeedbackEvent::ScoutOutcome {
                 comparison:
                     ScoutComparisonMetadata::Paired {
@@ -2096,6 +2113,9 @@ mod tests {
             market_regime: Some("trend".into()),
             symbol: "BTC-USDT".into(),
             strategy: "live-momentum".into(),
+            source_profile_id: None,
+            source_profile_version: None,
+            horizon_seconds: None,
             profile_id: "profile-v1".into(),
             parameters: BTreeMap::new(),
             baseline_parameters: BTreeMap::new(),
@@ -2297,6 +2317,9 @@ mod tests {
             market_regime: Some("trend".into()),
             symbol: "BTC-USDT".into(),
             strategy: "live-momentum".into(),
+            source_profile_id: None,
+            source_profile_version: None,
+            horizon_seconds: None,
             profile_id: "profile-1".into(),
             parameters: BTreeMap::new(),
             baseline_parameters: BTreeMap::new(),
@@ -3209,6 +3232,9 @@ mod tests {
             market_regime: Some("trend".into()),
             symbol: "BTC-USDT".into(),
             strategy: "momentum".into(),
+            source_profile_id: None,
+            source_profile_version: None,
+            horizon_seconds: None,
             profile_id: "p".into(),
             parameters: BTreeMap::from([("threshold".into(), 0.5)]),
             baseline_parameters: BTreeMap::new(),
@@ -3295,6 +3321,8 @@ mod tests {
             observed_at_ms: block * 86_400_000,
             source_event_id: None,
             source_insight_event_id: None,
+            source_profile_id: None,
+            source_profile_version: None,
             net_return_percent: value,
             evidence_group_id: Some(group.into()),
             independence_block_id: Some(block),
@@ -3470,6 +3498,8 @@ mod tests {
                 observed_at_ms: 100,
                 source_event_id: None,
                 source_insight_event_id: None,
+                source_profile_id: None,
+                source_profile_version: None,
                 net_return_percent: value,
                 evidence_group_id: group.map(str::to_owned),
                 independence_block_id: None,
@@ -3584,6 +3614,8 @@ mod tests {
                 observed_at_ms: index as u64 + 1,
                 source_event_id: None,
                 source_insight_event_id: None,
+                source_profile_id: None,
+                source_profile_version: None,
                 net_return_percent: 0.1,
                 evidence_group_id: Some(format!("risk-probe-{index}")),
                 independence_block_id: Some(index as u64),
@@ -3677,6 +3709,26 @@ mod tests {
             Some("comparison")
         );
         assert_eq!(learning_outcome(&horizon).horizon_seconds, Some(300));
+        if let FeedbackEvent::ScoutOutcome {
+            comparison,
+            source_profile_id,
+            source_profile_version,
+            horizon_seconds,
+            ..
+        } = &mut horizon
+        {
+            *source_profile_id = Some("active-profile-btc-v4".into());
+            *source_profile_version = Some(4);
+            *horizon_seconds = Some(300);
+            *comparison = ScoutComparisonMetadata::Independent;
+        }
+        let retained = learning_outcome(&horizon);
+        assert_eq!(
+            retained.source_profile_id.as_deref(),
+            Some("active-profile-btc-v4")
+        );
+        assert_eq!(retained.source_profile_version, Some(4));
+        assert_eq!(retained.horizon_seconds, Some(300));
         let trade = FeedbackEvent::TradeOutcome {
             event_id: "t".into(),
             schema_version: None,

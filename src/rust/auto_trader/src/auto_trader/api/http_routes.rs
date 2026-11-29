@@ -1224,6 +1224,7 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
     start_activity_snapshot_worker(&state);
     start_learning_feedback_worker(&state);
     start_post_exit_observation_worker(&state);
+    start_dated_carry_path_worker(&state);
     let carry_sync_book = state.dated_carry.clone();
     tokio::spawn(async move {
         let mut ticker = interval(Duration::from_secs(30));
@@ -1514,6 +1515,10 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
         .route(
             "/positions/auto-trader/trade-price-path",
             get(get_trade_price_path),
+        )
+        .route(
+            "/positions/auto-trader/dated-carry/path",
+            get(get_dated_carry_path),
         )
         .route(
             "/positions/auto-trader/trade-price-path/what-if",

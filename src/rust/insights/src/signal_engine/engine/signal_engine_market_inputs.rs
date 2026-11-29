@@ -339,6 +339,11 @@ impl SignalEngine {
                 scout_observation_only: false,
                 stop_loss_percent: None,
                 take_profit_percent: None,
+                trailing_activation_percent: None,
+                trailing_distance_percent: None,
+                trailing_peak_return_percent: None,
+                breakeven_activation_percent: None,
+                breakeven_armed: false,
                 profit_protection_activation_percent: None,
                 profit_protection_giveback_percent: None,
                 profit_protection_minimum_lock_percent: None,
@@ -405,6 +410,11 @@ impl SignalEngine {
                     scout_observation_only: false,
                     stop_loss_percent: None,
                     take_profit_percent: None,
+                    trailing_activation_percent: None,
+                    trailing_distance_percent: None,
+                    trailing_peak_return_percent: None,
+                    breakeven_activation_percent: None,
+                    breakeven_armed: false,
                     profit_protection_activation_percent: None,
                     profit_protection_giveback_percent: None,
                     profit_protection_minimum_lock_percent: None,
@@ -451,6 +461,9 @@ impl SignalEngine {
             scout_minimum_hold_days,
             scout_maximum_hold_days,
             None,
+            None,
+            None,
+            None,
         )
     }
 
@@ -473,6 +486,9 @@ impl SignalEngine {
         scout_minimum_hold_days: Option<f64>,
         scout_maximum_hold_days: Option<f64>,
         scout_maximum_duration_ms: Option<u64>,
+        trailing_activation_percent: Option<f64>,
+        trailing_distance_percent: Option<f64>,
+        breakeven_activation_percent: Option<f64>,
     ) -> bool {
         if sample_id.is_empty()
             || strategy.is_empty()
@@ -495,6 +511,10 @@ impl SignalEngine {
             || scout_maximum_hold_days.is_some_and(|days| !days.is_finite() || days <= 0.0)
             || scout_maximum_duration_ms
                 .is_some_and(|duration| duration == 0 || duration > 7 * 86_400_000)
+            || trailing_activation_percent.is_some_and(|value| !value.is_finite() || value <= 0.0)
+            || trailing_distance_percent.is_some_and(|value| !value.is_finite() || value <= 0.0)
+            || trailing_activation_percent.is_some() != trailing_distance_percent.is_some()
+            || breakeven_activation_percent.is_some_and(|value| !value.is_finite() || value <= 0.0)
             || self.completed_scout_ids.contains(&sample_id)
             || self
                 .pending
@@ -545,6 +565,11 @@ impl SignalEngine {
             scout_observation_only: false,
             stop_loss_percent: Some(stop_loss_percent),
             take_profit_percent: Some(take_profit_percent),
+            trailing_activation_percent,
+            trailing_distance_percent,
+            trailing_peak_return_percent: None,
+            breakeven_activation_percent,
+            breakeven_armed: false,
             profit_protection_activation_percent: Some(profit_protection_activation_percent),
             profit_protection_giveback_percent: Some(profit_protection_giveback_percent),
             profit_protection_minimum_lock_percent: Some(profit_protection_minimum_lock_percent),
@@ -982,9 +1007,11 @@ mod scout_tests {
         assert_eq!(engine.best_quote, Some((source_timestamp, 100.0, 100.2)));
         assert!(engine.scout_entry_quote(received_at, 100.1).is_none());
         assert!(engine.book_snapshot("BTC-USDT", received_at).is_none());
-        assert!(engine
-            .input_diagnostic(received_at)
-            .contains("book_last_source_receive_delta_ms=Some(360000)"));
+        assert!(
+            engine
+                .input_diagnostic(received_at)
+                .contains("book_last_source_receive_delta_ms=Some(360000)")
+        );
     }
 
     #[test]
@@ -1716,7 +1743,7 @@ mod scout_tests {
     }
 
     #[test]
-    fn live_scout_stop_and_target_exits_use_trade_price_when_book_quote_is_missing() {
+    fn live_scout_exit_waits_for_executable_book_quote_when_only_trade_price_exists() {
         let mut engine = SignalEngine::default();
         assert!(engine.track_scout(
             "live-flow-target".into(),
@@ -1737,10 +1764,11 @@ mod scout_tests {
         ));
 
         let outcomes = engine.on_price(2_000, 101.2, 0.0);
-        assert_eq!(outcomes.len(), 1);
-        assert_eq!(outcomes[0].strategy.as_deref(), Some("live-trade-flow"));
-        assert_eq!(outcomes[0].scout_exit_reason, Some("stop_or_target"));
-        assert!(outcomes[0].evaluation.long_net_percent.is_some());
+        assert!(outcomes.is_empty());
+        assert!(engine
+            .pending
+            .iter()
+            .any(|pending| pending.sample_id.as_deref() == Some("live-flow-target")));
     }
 
     #[test]
@@ -1776,6 +1804,11 @@ mod scout_tests {
             scout_observation_only: false,
             stop_loss_percent: Some(0.25),
             take_profit_percent: Some(0.4),
+            trailing_activation_percent: None,
+            trailing_distance_percent: None,
+            trailing_peak_return_percent: None,
+            breakeven_activation_percent: None,
+            breakeven_armed: false,
             profit_protection_activation_percent: Some(0.15),
             profit_protection_giveback_percent: Some(0.1),
             profit_protection_minimum_lock_percent: Some(0.05),
@@ -1783,17 +1816,128 @@ mod scout_tests {
             strategy_active_seen: false,
             strategy_exit_requested: false,
         };
-        assert!(scout_stop_or_target_hit(
-            &mut pending,
-            Some((2_000, 101.0, 101.2))
-        ));
+        assert_eq!(
+            scout_exit_trigger(&mut pending, Some((2_000, 101.0, 101.2))),
+            Some("take_profit")
+        );
         let mut standard = PendingOutcome {
             take_profit_percent: Some(0.8),
             ..pending
         };
-        assert!(!scout_stop_or_target_hit(
-            &mut standard,
-            Some((2_000, 101.0, 101.2))
-        ));
+        assert_eq!(
+            scout_exit_trigger(&mut standard, Some((2_000, 101.0, 101.2))),
+            None
+        );
+    }
+
+    #[test]
+    fn trailing_stop_uses_fee_adjusted_executable_bid_and_tracks_peak() {
+        let mut pending = PendingOutcome {
+            direction: "bullish".into(),
+            entry_bid: Some(99.9),
+            entry_ask: Some(100.1),
+            taker_fee_rate: 0.001,
+            stop_loss_percent: Some(5.0),
+            take_profit_percent: Some(5.0),
+            trailing_activation_percent: Some(0.5),
+            trailing_distance_percent: Some(0.25),
+            trailing_peak_return_percent: None,
+            breakeven_activation_percent: None,
+            breakeven_armed: false,
+            profit_protection_activation_percent: None,
+            profit_protection_giveback_percent: None,
+            profit_protection_minimum_lock_percent: None,
+            profit_protection_peak_return_percent: None,
+            ..test_pending()
+        };
+        assert_eq!(scout_exit_trigger(&mut pending, None), None);
+        assert_eq!(
+            scout_exit_trigger(&mut pending, Some((2_000, 100.9, 101.0))),
+            None
+        );
+        assert!(pending.trailing_peak_return_percent.unwrap() > 0.5);
+        assert_eq!(
+            scout_exit_trigger(&mut pending, Some((3_000, 100.45, 100.55))),
+            Some("trailing_stop")
+        );
+    }
+
+    #[test]
+    fn breakeven_exit_arms_only_after_fee_adjusted_activation() {
+        let mut pending = PendingOutcome {
+            direction: "bullish".into(),
+            entry_bid: Some(99.9),
+            entry_ask: Some(100.1),
+            taker_fee_rate: 0.001,
+            stop_loss_percent: Some(5.0),
+            take_profit_percent: Some(5.0),
+            trailing_activation_percent: None,
+            trailing_distance_percent: None,
+            trailing_peak_return_percent: None,
+            breakeven_activation_percent: Some(0.5),
+            breakeven_armed: false,
+            profit_protection_activation_percent: None,
+            profit_protection_giveback_percent: None,
+            profit_protection_minimum_lock_percent: None,
+            profit_protection_peak_return_percent: None,
+            ..test_pending()
+        };
+        assert_eq!(
+            scout_exit_trigger(&mut pending, Some((2_000, 100.2, 100.3))),
+            None
+        );
+        assert!(!pending.breakeven_armed);
+        assert_eq!(
+            scout_exit_trigger(&mut pending, Some((3_000, 101.0, 101.1))),
+            None
+        );
+        assert!(pending.breakeven_armed);
+        assert_eq!(
+            scout_exit_trigger(&mut pending, Some((4_000, 100.0, 100.1))),
+            Some("breakeven")
+        );
+    }
+
+    fn test_pending() -> PendingOutcome {
+        PendingOutcome {
+            symbol: "BTC-USDT".into(),
+            timestamp: 1_000,
+            base_price: 100.0,
+            direction: "bullish".into(),
+            strength: 1.0,
+            horizon_seconds: 0,
+            entry_bid: Some(99.9),
+            entry_ask: Some(100.1),
+            trend_5m_volatility_units: None,
+            features: None,
+            score: 0.0,
+            ranging_probability: None,
+            entry_quote_timestamp: Some(1_000),
+            scout_path: ScoutPathAccumulator::default(),
+            taker_fee_rate: 0.001,
+            first_long_positive_net_timestamp: None,
+            first_short_positive_net_timestamp: None,
+            sample_id: Some("test".into()),
+            strategy: Some("test".into()),
+            scout_parameter_key: None,
+            scout_parameter_value: None,
+            scout_minimum_hold_days: None,
+            scout_maximum_hold_days: None,
+            scout_maximum_duration_ms: None,
+            scout_observation_only: false,
+            stop_loss_percent: Some(5.0),
+            take_profit_percent: Some(5.0),
+            trailing_activation_percent: None,
+            trailing_distance_percent: None,
+            trailing_peak_return_percent: None,
+            breakeven_activation_percent: None,
+            breakeven_armed: false,
+            profit_protection_activation_percent: None,
+            profit_protection_giveback_percent: None,
+            profit_protection_minimum_lock_percent: None,
+            profit_protection_peak_return_percent: None,
+            strategy_active_seen: false,
+            strategy_exit_requested: false,
+        }
     }
 }

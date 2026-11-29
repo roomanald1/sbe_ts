@@ -2,26 +2,29 @@ const MAX_SCOUT_SCOUT_DURATION_MS: u64 = 7 * 86_400_000;
 const MAX_COMPLETED_SCOUT_IDS_PER_SYMBOL: usize = 1_024;
 const SIGNAL_PRICE_SAMPLE_INTERVAL_MS: u64 = 1_000;
 
-fn scout_stop_or_target_hit(pending: &mut PendingOutcome, quote: Option<(u64, f64, f64)>) -> bool {
+fn scout_exit_trigger(
+    pending: &mut PendingOutcome,
+    quote: Option<(u64, f64, f64)>,
+) -> Option<&'static str> {
     let Some((_, bid, ask)) = quote else {
-        return false;
+        return None;
     };
     let (entry, exit) = match pending.direction.as_str() {
         "bullish" => (pending.entry_ask, bid),
         "bearish" => (pending.entry_bid, ask),
-        _ => return false,
+        _ => return None,
     };
     let (Some(entry), Some(stop), Some(target)) = (
         entry,
         pending.stop_loss_percent,
         pending.take_profit_percent,
     ) else {
-        return false;
+        return None;
     };
     let Some(return_percent) =
         directional_net_return(&pending.direction, entry, exit, pending.taker_fee_rate)
     else {
-        return false;
+        return None;
     };
     if let Some(activation) = pending.profit_protection_activation_percent {
         if return_percent >= activation {
@@ -32,6 +35,26 @@ fn scout_stop_or_target_hit(pending: &mut PendingOutcome, quote: Option<(u64, f6
             );
         }
     }
+    if pending
+        .trailing_activation_percent
+        .is_some_and(|activation| return_percent >= activation)
+    {
+        pending.trailing_peak_return_percent = Some(
+            pending
+                .trailing_peak_return_percent
+                .map_or(return_percent, |peak| peak.max(return_percent)),
+        );
+    }
+    if pending
+        .breakeven_activation_percent
+        .is_some_and(|activation| return_percent >= activation)
+    {
+        pending.breakeven_armed = true;
+    }
+    let trailing_exit = pending
+        .trailing_peak_return_percent
+        .zip(pending.trailing_distance_percent)
+        .is_some_and(|(peak, distance)| return_percent <= peak - distance);
     let protection_exit = pending
         .profit_protection_peak_return_percent
         .is_some_and(|peak| {
@@ -43,7 +66,19 @@ fn scout_stop_or_target_hit(pending: &mut PendingOutcome, quote: Option<(u64, f6
                 .unwrap_or_default();
             return_percent <= (peak - giveback).max(minimum_lock)
         });
-    return_percent <= -stop || return_percent >= target || protection_exit
+    if return_percent <= -stop {
+        Some("stop_loss")
+    } else if return_percent >= target {
+        Some("take_profit")
+    } else if trailing_exit {
+        Some("trailing_stop")
+    } else if pending.breakeven_armed && return_percent <= 0.0 {
+        Some("breakeven")
+    } else if protection_exit {
+        Some("profit_protection")
+    } else {
+        None
+    }
 }
 
 impl SignalEngine {
@@ -140,11 +175,9 @@ impl SignalEngine {
                 *quote_time <= timestamp && timestamp.saturating_sub(*quote_time) <= MAX_BOOK_AGE_MS
             });
             let is_scout = pending.sample_id.is_some() && !pending.scout_observation_only;
-            // Live scout feeds can carry trades without a synchronized book
-            // update. Use the current trade as a zero-spread mark for scout
-            // exits so these simulated positions do not remain open forever.
-            let scout_mark_quote =
-                current_quote.or_else(|| is_scout.then_some((timestamp, price, price)));
+            // Exit-policy What-if requires a synchronized executable bid/ask;
+            // a trade print cannot establish spread or fee-adjusted execution.
+            let scout_mark_quote = current_quote;
             let scout_age_ms = timestamp.saturating_sub(pending.timestamp);
             let minimum_hold_active = pending
                 .scout_minimum_hold_days
@@ -165,10 +198,8 @@ impl SignalEngine {
                 Some("maximum_hold")
             } else if maximum_scout_duration_elapsed {
                 Some("maximum_scout_duration")
-            } else if scout_mark_quote.is_some()
-                && scout_stop_or_target_hit(&mut pending, scout_mark_quote)
-            {
-                Some("stop_or_target")
+            } else if let Some(reason) = scout_exit_trigger(&mut pending, scout_mark_quote) {
+                Some(reason)
             } else {
                 None
             };
@@ -501,8 +532,10 @@ mod completed_scout_id_tests {
             MAX_COMPLETED_SCOUT_IDS_PER_SYMBOL
         );
         assert!(!engine.completed_scout_ids.contains("sample-0"));
-        assert!(engine
-            .completed_scout_ids
-            .contains(&format!("sample-{MAX_COMPLETED_SCOUT_IDS_PER_SYMBOL}")));
+        assert!(
+            engine
+                .completed_scout_ids
+                .contains(&format!("sample-{MAX_COMPLETED_SCOUT_IDS_PER_SYMBOL}"))
+        );
     }
 }

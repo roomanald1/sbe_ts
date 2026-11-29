@@ -493,7 +493,7 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
                 price_path_evidence: Some(serde_json::json!({
                     "complete": false,
                     "coverage_status": "unavailable",
-                    "missing_coverage": ["dated_carry_lifetime_path_not_persisted"],
+                    "missing_coverage": ["dated_carry_lifetime_path_source_coverage_unavailable"],
                     "replay_eligibility": {"status": "unavailable"}
                 })),
             }),

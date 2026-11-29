@@ -138,8 +138,8 @@ fn proposed_dated_carry_reserve_usd(
     future_entry_price: f64,
     quantity: f64,
 ) -> Result<f64, (StatusCode, String)> {
-    let current_spot = dated_carry_open_spot_notional_usdt(book)
-        .map_err(|error| (StatusCode::CONFLICT, error))?;
+    let current_spot =
+        dated_carry_open_spot_notional_usdt(book).map_err(|error| (StatusCode::CONFLICT, error))?;
     let proposed_spot = quantity * spot_entry_price;
     let next_spot_total = current_spot + proposed_spot;
     if !proposed_spot.is_finite()
@@ -179,7 +179,10 @@ fn proposed_dated_carry_reserve_usd(
     Ok(proposed_total)
 }
 
-fn reconcile_dated_carry_capital(settings: &mut Settings, book: &DatedCarryBook) -> Result<(), String> {
+fn reconcile_dated_carry_capital(
+    settings: &mut Settings,
+    book: &DatedCarryBook,
+) -> Result<(), String> {
     settings.dated_carry_reserved_usd = dated_carry_open_gross_reserved_usd(settings, book)?;
     settings.used_notional_today = allocated_notional(settings);
     Ok(())
@@ -198,8 +201,10 @@ fn update_dated_carry_mark(
     future_mark_ask: f64,
     checked_at_ms: u64,
 ) {
-    if !spot_mark_bid.is_finite() || spot_mark_bid <= 0.0
-        || !future_mark_ask.is_finite() || future_mark_ask <= 0.0
+    if !spot_mark_bid.is_finite()
+        || spot_mark_bid <= 0.0
+        || !future_mark_ask.is_finite()
+        || future_mark_ask <= 0.0
     {
         return;
     }
@@ -209,7 +214,10 @@ fn update_dated_carry_mark(
     let exit_fees = quantity * (0.001 * spot_mark_bid + 0.0005 * future_mark_ask);
     let exit_slippage = quantity * CARRY_ENTRY_SLIPPAGE * (spot_mark_bid + future_mark_ask);
     let net = spot_leg_pnl + future_leg_pnl - position.entry_fees - exit_fees - exit_slippage;
-    if [spot_leg_pnl, future_leg_pnl, exit_fees, exit_slippage, net].iter().any(|value| !value.is_finite()) {
+    if [spot_leg_pnl, future_leg_pnl, exit_fees, exit_slippage, net]
+        .iter()
+        .any(|value| !value.is_finite())
+    {
         return;
     }
     position.spot_mark_bid = Some(spot_mark_bid);
@@ -248,7 +256,8 @@ async fn sync_dated_carry_ledger(book: &DatedCarryBook) -> Result<(), String> {
 async fn get_dated_carry(State(state): State<AutoTraderState>) -> Json<DatedCarryBook> {
     let mut book = state.dated_carry.lock().await.clone();
     let settings = state.settings.lock().await;
-    book.enabled = state.enabled.load(Ordering::Relaxed) && settings.strategies.contains(&Strategy::DatedCarry);
+    book.enabled = state.enabled.load(Ordering::Relaxed)
+        && settings.strategies.contains(&Strategy::DatedCarry);
     Json(book)
 }
 
@@ -286,7 +295,8 @@ async fn update_dated_carry(
         .await
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
     let settings = state.settings.lock().await;
-    response.enabled = state.enabled.load(Ordering::Relaxed) && settings.strategies.contains(&Strategy::DatedCarry);
+    response.enabled = state.enabled.load(Ordering::Relaxed)
+        && settings.strategies.contains(&Strategy::DatedCarry);
     Ok(Json(response))
 }
 
@@ -302,25 +312,49 @@ async fn close_dated_carry(
     let _work = state.dated_carry_work_lock.lock().await;
     let mut book = state.dated_carry.lock().await;
     let original_book = book.clone();
-    let position = book.positions.iter_mut().find(|position| {
-        position.future_symbol == request.future_symbol && position.status == "open"
-    }).ok_or((StatusCode::NOT_FOUND, "Open dated carry position not found".into()))?;
+    let position = book
+        .positions
+        .iter_mut()
+        .find(|position| {
+            position.future_symbol == request.future_symbol && position.status == "open"
+        })
+        .ok_or((
+            StatusCode::NOT_FOUND,
+            "Open dated carry position not found".into(),
+        ))?;
     let (spot_bid, future_ask) = match (position.spot_mark_bid, position.future_mark_ask) {
-        (Some(spot_bid), Some(future_ask)) if spot_bid.is_finite() && spot_bid > 0.0 && future_ask.is_finite() && future_ask > 0.0 => (spot_bid, future_ask),
-        _ => return Err((StatusCode::SERVICE_UNAVAILABLE, "Waiting for a valid market mark before closing dated carry".into())),
+        (Some(spot_bid), Some(future_ask))
+            if spot_bid.is_finite()
+                && spot_bid > 0.0
+                && future_ask.is_finite()
+                && future_ask > 0.0 =>
+        {
+            (spot_bid, future_ask)
+        }
+        _ => {
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Waiting for a valid market mark before closing dated carry".into(),
+            ));
+        }
     };
+    let closed_at_ms = carry_now_ms();
+    let close_path_capture_task = start_dated_carry_close_path_capture(position, closed_at_ms);
     let quantity = position.quantity;
     let spot_exit = spot_bid * (1.0 - CARRY_ENTRY_SLIPPAGE);
     let future_exit = future_ask * (1.0 + CARRY_ENTRY_SLIPPAGE);
     let exit_fees = quantity * (0.001 * spot_exit + 0.0005 * future_exit);
-    let net = quantity * (spot_exit - position.spot_entry_price + position.future_entry_price - future_exit)
-        - position.entry_fees - exit_fees;
+    let net = quantity
+        * (spot_exit - position.spot_entry_price + position.future_entry_price - future_exit)
+        - position.entry_fees
+        - exit_fees;
     position.spot_exit_twap = Some(spot_exit);
     position.settlement_price = Some(future_exit);
     position.settlement_source = Some("manual_mark".into());
     position.net_pnl_usdt = Some(net);
-    position.closed_at_ms = Some(carry_now_ms());
+    position.closed_at_ms = Some(closed_at_ms);
     position.status = "closed_manual".into();
+    let closed_position = position.clone();
     let audit = serde_json::json!({
         "decision_id": format!("dated-carry:{}", position.future_symbol),
         "stage": "dated_carry_exit",
@@ -337,16 +371,24 @@ async fn close_dated_carry(
     let updated_book = book.clone();
     drop(book);
     if let Err(error) = save_dated_carry(&state.dated_carry_path, &updated_book).await {
+        close_path_capture_task.abort();
         *state.dated_carry.lock().await = original_book.clone();
         return Err((StatusCode::INTERNAL_SERVER_ERROR, error));
     }
+    persist_dated_carry_close_path_capture(
+        &state,
+        closed_position,
+        closed_at_ms,
+        close_path_capture_task,
+    );
     {
         let mut settings = state.settings.lock().await;
         reconcile_dated_carry_capital(&mut settings, &updated_book)
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
         request_settings_persist(&state)?;
     }
-    sync_dated_carry_ledger(&updated_book).await
+    sync_dated_carry_ledger(&updated_book)
+        .await
         .map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error))?;
     queue_auto_trader_audit(&state, audit);
     Ok(Json(updated_book))
@@ -387,30 +429,53 @@ async fn receive_dated_carry_signal(
     let original_book = book.clone();
     let mut changed = false;
     let mut audit_payload = None;
+    let mut entry_path_capture_tasks = Vec::new();
+    let mut close_path_capture_tasks = Vec::new();
     match signal {
-        DatedCarrySignal::Scan { emitted_at_ms, candidates, last_error } => {
+        DatedCarrySignal::Scan {
+            emitted_at_ms,
+            candidates,
+            last_error,
+        } => {
             if emitted_at_ms > now_ms + 5_000 || now_ms.saturating_sub(emitted_at_ms) > 120_000 {
                 return Err((StatusCode::BAD_REQUEST, "Carry scan update is stale".into()));
             }
             book.checked_at_ms = emitted_at_ms;
             book.last_error = last_error;
             if book.last_error.is_none() {
-                for position in book.positions.iter_mut().filter(|position| position.status == "open") {
+                for position in book
+                    .positions
+                    .iter_mut()
+                    .filter(|position| position.status == "open")
+                {
                     if let Some(candidate) = candidates.iter().find(|candidate| {
                         candidate.future_symbol == position.future_symbol
                             && candidate.spot_symbol == position.spot_symbol
                     }) {
-                        update_dated_carry_mark(position, candidate.spot_bid, candidate.future_ask, emitted_at_ms);
+                        update_dated_carry_mark(
+                            position,
+                            candidate.spot_bid,
+                            candidate.future_ask,
+                            emitted_at_ms,
+                        );
                     }
                 }
 
                 book.candidates = candidates;
             }
+            reconcile_dated_future_sources(&book);
             changed = true;
         }
-        DatedCarrySignal::Entry { emitted_at_ms, candidate, worker_decision } => {
+        DatedCarrySignal::Entry {
+            emitted_at_ms,
+            candidate,
+            worker_decision,
+        } => {
             if emitted_at_ms > now_ms + 5_000 || now_ms.saturating_sub(emitted_at_ms) > 120_000 {
-                return Err((StatusCode::BAD_REQUEST, "Carry entry signal is stale".into()));
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Carry entry signal is stale".into(),
+                ));
             }
             let spot_profile_symbol = candidate.spot_symbol.replace("USDT", "-USDT");
             let strategy_parameters = {
@@ -418,9 +483,15 @@ async fn receive_dated_carry_signal(
                 strategy_parameter_values(&settings, &spot_profile_symbol, Strategy::DatedCarry)
             };
             if strategy_parameter_value(
-                &strategy_parameters, StrategyParameterKey::CarryMinimumDaysToExpiry,
-            ).is_none() {
-                return Err((StatusCode::BAD_REQUEST, "Missing learned carry expiry parameter".into()));
+                &strategy_parameters,
+                StrategyParameterKey::CarryMinimumDaysToExpiry,
+            )
+            .is_none()
+            {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Missing learned carry expiry parameter".into(),
+                ));
             }
             let entry_decision = match worker_decision {
                 strategy::LiveStrategyDecision::Enter => StrategyDecision::Enter,
@@ -443,13 +514,19 @@ async fn receive_dated_carry_signal(
                 || candidate.future_ask <= 0.0
                 || candidate.expiry_ms <= now_ms
                 || candidate.spot_symbol != "BTCUSDT" && candidate.spot_symbol != "ETHUSDT"
-                || !candidate.future_symbol.starts_with(&format!("{}_", candidate.spot_symbol))
+                || !candidate
+                    .future_symbol
+                    .starts_with(&format!("{}_", candidate.spot_symbol))
             {
-                return Err((StatusCode::BAD_REQUEST, "Invalid dated carry entry signal".into()));
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Invalid dated carry entry signal".into(),
+                ));
             }
             book.checked_at_ms = emitted_at_ms;
             book.last_error = None;
-            book.candidates.retain(|item| item.future_symbol != candidate.future_symbol);
+            book.candidates
+                .retain(|item| item.future_symbol != candidate.future_symbol);
             book.candidates.push(candidate.clone());
             let selected = {
                 let settings = state.settings.lock().await;
@@ -476,7 +553,10 @@ async fn receive_dated_carry_signal(
                     if !state.enabled.load(Ordering::Relaxed)
                         || !settings.strategies.contains(&Strategy::DatedCarry)
                     {
-                        return Err((StatusCode::CONFLICT, "Dated-carry strategy is no longer enabled".into()));
+                        return Err((
+                            StatusCode::CONFLICT,
+                            "Dated-carry strategy is no longer enabled".into(),
+                        ));
                     }
                     let reserve = proposed_dated_carry_reserve_usd(
                         &settings,
@@ -491,6 +571,20 @@ async fn receive_dated_carry_signal(
                     request_settings_persist(&state)?;
                     drop(settings);
                     let fees = candidate.quantity * (0.001 * spot_entry + 0.0005 * future_entry);
+                    // Start observation-only source capture without holding up
+                    // the accepted entry transition. Late quotes are rejected
+                    // by the entry-boundary sample validator.
+                    let entry_future = latest_dated_future_source(
+                        &candidate.future_symbol,
+                        candidate.expiry_ms,
+                        now_ms,
+                    );
+                    let entry_path_capture_task =
+                        tokio::spawn(capture_dated_carry_entry_path_sources(
+                            candidate.clone(),
+                            now_ms,
+                            entry_future,
+                        ));
                     audit_payload = Some(serde_json::json!({
                         "decision_id": format!("dated-carry:{}", candidate.future_symbol),
                         "stage": "dated_carry_entry",
@@ -527,7 +621,13 @@ async fn receive_dated_carry_signal(
                         mark_checked_at_ms: None,
                         closed_at_ms: None,
                     };
-                    update_dated_carry_mark(&mut position, candidate.spot_bid, candidate.future_ask, emitted_at_ms);
+                    update_dated_carry_mark(
+                        &mut position,
+                        candidate.spot_bid,
+                        candidate.future_ask,
+                        emitted_at_ms,
+                    );
+                    entry_path_capture_tasks.push((entry_path_capture_task, position.clone()));
                     book.positions.push(position);
                     changed = true;
                 }
@@ -544,7 +644,10 @@ async fn receive_dated_carry_signal(
             worker_decision,
         } => {
             if emitted_at_ms > now_ms + 5_000 || now_ms.saturating_sub(emitted_at_ms) > 120_000 {
-                return Err((StatusCode::BAD_REQUEST, "Carry settlement decision is stale".into()));
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Carry settlement decision is stale".into(),
+                ));
             }
             let exit_decision = match worker_decision {
                 strategy::LiveStrategyDecision::Enter => StrategyDecision::Enter,
@@ -554,7 +657,10 @@ async fn receive_dated_carry_signal(
                 strategy::LiveStrategyDecision::Reject => StrategyDecision::Reject,
             };
             if exit_decision != StrategyDecision::Exit {
-                return Err((StatusCode::BAD_REQUEST, "Invalid dated carry settlement signal".into()));
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Invalid dated carry settlement signal".into(),
+                ));
             }
             if let Some(position) = book.positions.iter_mut().find(|position| {
                 position.future_symbol == future_symbol
@@ -562,12 +668,19 @@ async fn receive_dated_carry_signal(
                     && position.expiry_ms == expiry_ms
                     && !position.status.starts_with("closed")
             }) {
+                let close_path_capture_task =
+                    start_dated_carry_close_path_capture(position, now_ms);
                 let spot_exit = spot_exit_twap * (1.0 - CARRY_ENTRY_SLIPPAGE);
                 let q = position.quantity;
-                let exit_fees = q * (0.001 * spot_exit + 0.0005 * settlement_price
-                    + CARRY_ENTRY_SLIPPAGE * settlement_price);
-                let net = q * (position.future_entry_price - position.spot_entry_price
-                    + spot_exit - settlement_price) - position.entry_fees - exit_fees;
+                let exit_fees = q
+                    * (0.001 * spot_exit
+                        + 0.0005 * settlement_price
+                        + CARRY_ENTRY_SLIPPAGE * settlement_price);
+                let net = q
+                    * (position.future_entry_price - position.spot_entry_price + spot_exit
+                        - settlement_price)
+                    - position.entry_fees
+                    - exit_fees;
                 position.spot_exit_twap = Some(spot_exit);
                 position.settlement_price = Some(settlement_price);
                 position.settlement_source = Some(settlement_source.as_str().into());
@@ -585,8 +698,13 @@ async fn receive_dated_carry_signal(
                     "settlement_source": settlement_source,
                     "net_pnl_usdt": net,
                 }));
-                position.status = if settlement_source == DatedCarrySettlementSource::Official { "closed" }
-                    else { "closed_estimated" }.into();
+                position.status = if settlement_source == DatedCarrySettlementSource::Official {
+                    "closed"
+                } else {
+                    "closed_estimated"
+                }
+                .into();
+                close_path_capture_tasks.push((position.clone(), now_ms, close_path_capture_task));
                 changed = true;
             }
         }
@@ -595,6 +713,12 @@ async fn receive_dated_carry_signal(
         let updated_book = book.clone();
         drop(book);
         if let Err(error) = save_dated_carry(&state.dated_carry_path, &updated_book).await {
+            for (_, _, capture_task) in close_path_capture_tasks {
+                capture_task.abort();
+            }
+            for (capture_task, _) in entry_path_capture_tasks {
+                capture_task.abort();
+            }
             let mut book = state.dated_carry.lock().await;
             *book = original_book.clone();
             drop(book);
@@ -603,6 +727,25 @@ async fn receive_dated_carry_signal(
                 .map_err(|reconcile| (StatusCode::INTERNAL_SERVER_ERROR, reconcile))?;
             request_settings_persist(&state)?;
             return Err((StatusCode::INTERNAL_SERVER_ERROR, error));
+        }
+        for (capture_task, position) in entry_path_capture_tasks {
+            let path = state.dated_carry_path.clone();
+            tokio::spawn(async move {
+                let capture = capture_task
+                    .await
+                    .unwrap_or_else(|_| DatedCarryEntryPathCapture::unavailable(carry_now_ms()));
+                let sample = dated_carry_entry_path_sample(&position, position.entry_ms, capture);
+                if let Err(error) = append_dated_carry_path_sample(&path, &sample) {
+                    crate::service_log!(
+                        "WARN",
+                        "Dated-carry entry path persistence failed for {}: {error}",
+                        sample.future_symbol
+                    );
+                }
+            });
+        }
+        for (position, closed_at_ms, capture_task) in close_path_capture_tasks {
+            persist_dated_carry_close_path_capture(&state, position, closed_at_ms, capture_task);
         }
         {
             let mut settings = state.settings.lock().await;
@@ -780,6 +923,4 @@ mod dated_carry_probe_contract_tests {
         assert!(allocated_notional(&settings) <= settings.daily_notional_limit + 1e-9);
         assert_eq!(allocated_notional(&settings), 600.0);
     }
-
-
 }

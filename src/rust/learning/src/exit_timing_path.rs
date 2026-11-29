@@ -311,7 +311,97 @@ fn attach_fetched_paths(
         .unwrap_or(Value::Null);
         hydrated["counterfactual_exit_fee_attribution"] = fee_attribution;
     }
+    normalize_signed_entry_fill_debits_for_replay(&mut hydrated);
     Ok(hydrated)
+}
+
+/// Exit replay consumes fees as positive costs, while authoritative Paper and
+/// Position Management fill rows preserve signed cash debits. Normalize only
+/// an exact, fully linked quote-currency set whose absolute total equals the
+/// aggregate entry fee. The original signed source amount remains alongside
+/// the replay magnitude in this transient evaluation copy.
+fn normalize_signed_entry_fill_debits_for_replay(observation: &mut Value) -> bool {
+    let Some(symbol) = observation["symbol"].as_str().map(str::to_owned) else {
+        return false;
+    };
+    let Some(quote_currency) = symbol.rsplit_once('-').map(|(_, quote)| quote.to_owned()) else {
+        return false;
+    };
+    let entry = &mut observation["entry_context"];
+    let Some(currencies) = entry["entry_fee_currencies"].as_array().cloned() else {
+        return false;
+    };
+    let Some(fill_ids) = entry["entry_fill_ids"].as_array().cloned() else {
+        return false;
+    };
+    let Some(reported_fees) = entry["fees"].as_f64() else {
+        return false;
+    };
+    let entry_costs_complete = entry["entry_fill_costs_complete"].as_bool() == Some(true);
+    let Some(fills) = entry["entry_fill_links"].as_array_mut() else {
+        return false;
+    };
+    if !entry_costs_complete
+        || currencies.is_empty()
+        || currencies
+            .iter()
+            .any(|currency| currency.as_str() != Some(quote_currency.as_str()))
+        || fill_ids.is_empty()
+        || fills.len() != fill_ids.len()
+        || !reported_fees.is_finite()
+        || reported_fees < 0.0
+    {
+        return false;
+    }
+
+    let ids = fill_ids
+        .iter()
+        .filter_map(Value::as_str)
+        .collect::<std::collections::BTreeSet<_>>();
+    let linked_ids = fills
+        .iter()
+        .filter_map(|fill| fill["fill_id"].as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    if ids.len() != fill_ids.len() || linked_ids.len() != fills.len() || ids != linked_ids {
+        return false;
+    }
+
+    let mut signed_total = 0.0;
+    let mut has_debit_sign = false;
+    for fill in fills.iter() {
+        let Some(amount) = fill["fee_amount"].as_f64() else {
+            return false;
+        };
+        let Some(paper_amount) = fill["paper_exchange_fee_amount"].as_f64() else {
+            return false;
+        };
+        if fill["fee_known"].as_bool() != Some(true)
+            || fill["paper_exchange_source_complete"].as_bool() != Some(true)
+            || fill["fee_currency"].as_str() != Some(quote_currency.as_str())
+            || fill["paper_exchange_fee_currency"].as_str() != Some(quote_currency.as_str())
+            || !amount.is_finite()
+            || amount > 0.0
+            || !paper_amount.is_finite()
+            || (amount - paper_amount).abs() > 1e-9 * amount.abs().max(paper_amount.abs()).max(1.0)
+        {
+            return false;
+        }
+        has_debit_sign |= amount < 0.0;
+        signed_total += amount.abs();
+    }
+    if !has_debit_sign
+        || !signed_total.is_finite()
+        || (signed_total - reported_fees).abs() > 1e-8_f64.max(reported_fees.abs() * 1e-8)
+    {
+        return false;
+    }
+
+    for fill in fills.iter_mut() {
+        let signed_amount = fill["fee_amount"].as_f64().unwrap_or_default();
+        fill["source_fee_amount_signed"] = json!(signed_amount);
+        fill["fee_amount"] = json!(signed_amount.abs());
+    }
+    true
 }
 
 fn hydrate_counterfactual_fee_attribution(
@@ -1042,6 +1132,96 @@ fn encode_query_component(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn signed_paper_entry_fee_debits_are_normalized_only_for_exact_quote_costs() {
+        let mut observation = json!({
+            "symbol":"AVAX-USDT",
+            "entry_context":{
+                "entry_fill_costs_complete":true,
+                "entry_fee_currencies":["USDT"],
+                "entry_fill_ids":["fill-1", "fill-2"],
+                "fees":0.03,
+                "entry_fill_links":[
+                    {
+                        "fill_id":"fill-1",
+                        "fee_amount":-0.01,
+                        "fee_currency":"USDT",
+                        "fee_known":true,
+                        "paper_exchange_fee_amount":-0.01,
+                        "paper_exchange_fee_currency":"USDT",
+                        "paper_exchange_source_complete":true
+                    },
+                    {
+                        "fill_id":"fill-2",
+                        "fee_amount":-0.02,
+                        "fee_currency":"USDT",
+                        "fee_known":true,
+                        "paper_exchange_fee_amount":-0.02,
+                        "paper_exchange_fee_currency":"USDT",
+                        "paper_exchange_source_complete":true
+                    }
+                ]
+            }
+        });
+
+        assert!(normalize_signed_entry_fill_debits_for_replay(
+            &mut observation
+        ));
+        assert_eq!(
+            observation["entry_context"]["entry_fill_links"][0]["fee_amount"],
+            0.01
+        );
+        assert_eq!(
+            observation["entry_context"]["entry_fill_links"][0]["source_fee_amount_signed"],
+            -0.01
+        );
+        assert_eq!(
+            observation["entry_context"]["entry_fill_links"][1]["fee_amount"],
+            0.02
+        );
+        assert_eq!(
+            observation["entry_context"]["entry_fill_links"][1]["source_fee_amount_signed"],
+            -0.02
+        );
+    }
+
+    #[test]
+    fn signed_entry_fee_normalization_rejects_unmatched_or_incomplete_fill_evidence() {
+        let mut observation = json!({
+            "symbol":"AVAX-USDT",
+            "entry_context":{
+                "entry_fill_costs_complete":true,
+                "entry_fee_currencies":["USDT"],
+                "entry_fill_ids":["fill-1"],
+                "fees":0.01,
+                "entry_fill_links":[
+                    {
+                        "fill_id":"fill-1",
+                        "fee_amount":-0.01,
+                        "fee_currency":"USDT",
+                        "fee_known":true,
+                        "paper_exchange_fee_amount":-0.02,
+                        "paper_exchange_fee_currency":"USDT",
+                        "paper_exchange_source_complete":true
+                    }
+                ]
+            }
+        });
+
+        assert!(!normalize_signed_entry_fill_debits_for_replay(
+            &mut observation
+        ));
+        assert_eq!(
+            observation["entry_context"]["entry_fill_links"][0]["fee_amount"],
+            -0.01
+        );
+        assert!(
+            observation["entry_context"]["entry_fill_links"][0]
+                .get("source_fee_amount_signed")
+                .is_none()
+        );
+    }
 
     fn sample_row(index: usize, timestamp: u64, epoch: &str) -> Value {
         let sequence = index as u64 + 1;

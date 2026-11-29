@@ -43,6 +43,7 @@ include!("auto_trader/exit_protection_policy.rs");
 include!("auto_trader/profile_settings_adapter.rs");
 include!("auto_trader/api_types.rs");
 include!("auto_trader/dated_carry.rs");
+include!("auto_trader/dated_carry_path.rs");
 include!("auto_trader/state.rs");
 include!("auto_trader/feedback/legacy_learning_compat.rs");
 include!("auto_trader/cycle_types.rs");
@@ -217,6 +218,9 @@ mod strategy_cleanup_integration_tests {
             market_regime: Some("trend".into()),
             symbol: symbol.into(),
             strategy: strategy.as_str().into(),
+            source_profile_id: None,
+            source_profile_version: None,
+            horizon_seconds: None,
             profile_id: profile_id.clone(),
             parameters: parameters.clone(),
             baseline_parameters: BTreeMap::new(),

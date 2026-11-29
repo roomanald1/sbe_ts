@@ -162,6 +162,17 @@ fn valid_scout_sample(sample: &ScoutScoutRegistration, now: u64) -> bool {
         || sample
             .scout_maximum_duration_ms
             .is_some_and(|duration| duration == 0 || duration > 7 * 86_400_000)
+        || sample
+            .trailing_activation_percent
+            .is_some_and(|value| !value.is_finite() || value <= 0.0)
+        || sample
+            .trailing_distance_percent
+            .is_some_and(|value| !value.is_finite() || value <= 0.0)
+        || sample.trailing_activation_percent.is_some()
+            != sample.trailing_distance_percent.is_some()
+        || sample
+            .breakeven_activation_percent
+            .is_some_and(|value| !value.is_finite() || value <= 0.0)
         || !matches!(sample.direction.as_str(), "bullish" | "bearish")
         || sample
             .scout_comparison_id
@@ -205,6 +216,12 @@ struct ScoutScoutRegistration {
     scout_maximum_hold_days: Option<f64>,
     #[serde(default)]
     scout_maximum_duration_ms: Option<u64>,
+    #[serde(default)]
+    trailing_activation_percent: Option<f64>,
+    #[serde(default)]
+    trailing_distance_percent: Option<f64>,
+    #[serde(default)]
+    breakeven_activation_percent: Option<f64>,
     #[serde(default)]
     scout_comparison_id: Option<String>,
     #[serde(default)]
@@ -288,6 +305,9 @@ async fn register_scout(
         sample.scout_minimum_hold_days,
         sample.scout_maximum_hold_days,
         sample.scout_maximum_duration_ms,
+        sample.trailing_activation_percent,
+        sample.trailing_distance_percent,
+        sample.breakeven_activation_percent,
     ) {
         return Ok(StatusCode::NO_CONTENT);
     }
@@ -1472,7 +1492,9 @@ mod signal_ingestion_tests {
             "direction":"bullish", "entry_price":100.0, "strategy":"trend_following",
             "exit_scenario":"strategy", "stop_loss_percent":1.0, "take_profit_percent":2.0,
             "profit_protection_activation_percent":0.5, "profit_protection_giveback_percent":0.2,
-            "profit_protection_minimum_lock_percent":0.1
+            "profit_protection_minimum_lock_percent":0.1,
+            "trailing_activation_percent":0.8, "trailing_distance_percent":0.3,
+            "breakeven_activation_percent":0.5
         }))
         .unwrap()
     }
@@ -1776,6 +1798,8 @@ mod signal_ingestion_tests {
     fn scout_validation_accepts_valid_sample_and_rejects_field_boundaries() {
         let mut value = sample();
         assert!(valid_scout_sample(&value, 1_000));
+        value.trailing_distance_percent = None;
+        assert!(!valid_scout_sample(&value, 1_000));
         value.entry_price = f64::NAN;
         assert!(!valid_scout_sample(&value, 1_000));
 

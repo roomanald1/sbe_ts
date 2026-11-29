@@ -91,6 +91,8 @@ mod tests {
                 symbol: "BTC-USDT".into(),
                 strategy: "live-momentum".into(),
                 parameters,
+                profile_id: None,
+                profile_version: None,
                 market_regime: None,
             }],
         }))
@@ -109,6 +111,8 @@ mod tests {
                 symbol: "MON-USDT".into(),
                 strategy: "live-momentum".into(),
                 parameters: BTreeMap::from([("minimum_momentum".into(), 0.1)]),
+                profile_id: None,
+                profile_version: None,
                 market_regime: None,
             }],
         };
@@ -288,7 +292,7 @@ mod tests {
             specs: vec![],
             entry_price: 100.0,
             side: 1,
-        market_regime: Some("trend".into()),
+            market_regime: Some("trend".into()),
         };
         let event = sample.finalize(20, 102.0, 0.5).unwrap();
         let FeedbackEvent::ScoutOutcome {

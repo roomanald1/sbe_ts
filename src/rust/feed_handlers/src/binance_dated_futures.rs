@@ -60,7 +60,7 @@ pub enum DatedFutureDepthEvent {
 /// and cannot be mistaken for continuous book history.
 pub async fn subscribe_dated_future_depth(
     contract_symbol: &str,
-) -> Result<impl Stream<Item = Result<DatedFutureDepthEvent>>> {
+) -> Result<impl Stream<Item = Result<DatedFutureDepthEvent>> + use<>> {
     ensure!(
         is_dated_usdm_contract(contract_symbol),
         "expected exact Binance dated USDⓈ-M contract symbol, got {contract_symbol}"

@@ -265,6 +265,15 @@ pub enum FeedbackEvent {
         market_regime: Option<String>,
         symbol: String,
         strategy: String,
+        /// Active Learning profile that sourced the Scout candidate. This is
+        /// distinct from `profile_id`, which identifies the tested parameter
+        /// map (and may therefore be a variant profile).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_profile_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_profile_version: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        horizon_seconds: Option<u64>,
         profile_id: String,
         parameters: BTreeMap<String, f64>,
         #[serde(default)]

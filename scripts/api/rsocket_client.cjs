@@ -45,6 +45,7 @@ const allowedRoutes = {
     "/positions/auto-trader/parameters",
     "/positions/auto-trader/activity",
     "/positions/auto-trader/dated-carry",
+    "/positions/auto-trader/dated-carry/path",
     "/positions/auto-trader/trade-price-path"
   ],
   "insights": [
@@ -125,6 +126,7 @@ async function main() {
     if (input.params !== undefined) {
         if (!((service === 'learning' && ['/decision-funnel', '/evidence-requests'].includes(routePath)) ||
               (service === 'autotrader' && routePath === '/positions/auto-trader/trade-price-path') ||
+              (service === 'autotrader' && routePath === '/positions/auto-trader/dated-carry/path') ||
               (service === 'positions' && ['/positions/trades', '/positions/portfolio-evidence/intervals', '/positions/operational'].includes(routePath)) ||
               (service === 'insights' && ['/signals/auto-trader-audit', '/signals/auto-trader-funnel-details'].includes(routePath)) ||
               (service === 'paper_exchange' && ['/internal/financial/evidence', '/internal/financial/fee-schedules', '/internal/financial/settled-executions', '/internal/market-mark'].includes(routePath))) ||
@@ -147,7 +149,9 @@ async function main() {
                     ? new Set(['window', 'stage_family', 'symbol', 'symbol_unavailable', 'strategy', 'strategy_unavailable', 'reason_code', 'before_timestamp_ms', 'before_decision_id', 'before_stage', 'limit'])
                     : new Set()
             : service === 'autotrader'
-                ? new Set(['trade_id', 'scope', 'event_id', 'limit', 'after_timestamp_ms', 'after_cursor'])
+                ? routePath === '/positions/auto-trader/dated-carry/path'
+                    ? new Set(['future_symbol', 'entry_ms', 'after', 'limit'])
+                    : new Set(['trade_id', 'scope', 'event_id', 'limit', 'after_timestamp_ms', 'after_cursor'])
             : service === 'paper_exchange'
             ? routePath === '/internal/market-mark'
                 ? new Set(['symbol'])
@@ -178,6 +182,10 @@ async function main() {
             } else if (key === 'event_id') {
                 if (service !== 'autotrader' || routePath !== '/positions/auto-trader/trade-price-path' || typeof value !== 'string' || value.length < 1 || value.length > 512 || /[\u0000-\u001f\u007f]/.test(value)) {
                     throw new Error('Invalid bounded AutoTrader price-path event ID');
+                }
+            } else if (key === 'future_symbol') {
+                if (service !== 'autotrader' || routePath !== '/positions/auto-trader/dated-carry/path' || typeof value !== 'string' || !/^[A-Z0-9]+_[0-9]{6}$/.test(value)) {
+                    throw new Error('Invalid exact dated-futures contract symbol');
                 }
             } else if (key === 'strategy') {
                 const validStrategy = service === 'learning'
@@ -259,7 +267,8 @@ async function main() {
                 if (!Number.isSafeInteger(value) || value < 0) {
                     throw new Error(`Invalid positions.trades ${key}`);
                 }
-                const routeLimit = service === 'insights' && routePath === '/signals/auto-trader-audit' ? 10000 :
+                const routeLimit = service === 'autotrader' && routePath === '/positions/auto-trader/dated-carry/path' ? 500 :
+                    service === 'insights' && routePath === '/signals/auto-trader-audit' ? 10000 :
                     service === 'insights' && routePath === '/signals/auto-trader-funnel-details' ? 64 : 1000;
                 if (key === 'limit' && (value < 1 || value > routeLimit)) {
                     throw new Error(`page limit must be 1-${routeLimit}`);

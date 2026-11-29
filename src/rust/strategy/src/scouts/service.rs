@@ -2476,10 +2476,22 @@ async fn receive_live_scout_inputs(
             .cloned()
             .and_then(|value| serde_json::from_value::<BTreeMap<String, f64>>(value).ok())
             .unwrap_or_default();
+        let (Some(profile_id), Some(profile_version)) = (
+            profile
+                .get("profile_id")
+                .and_then(serde_json::Value::as_str),
+            profile.get("version").and_then(serde_json::Value::as_u64),
+        ) else {
+            // Do not generate learning-attributed Scouts from a profile
+            // snapshot whose exact version cannot be recovered later.
+            continue;
+        };
         profiles.push(LiveScoutProfile {
             symbol: symbol.to_owned(),
             strategy: strategy.to_owned(),
             parameters,
+            profile_id: Some(profile_id.to_owned()),
+            profile_version: Some(profile_version),
             market_regime: None,
         });
     }
@@ -2545,6 +2557,38 @@ async fn receive_live_scout_inputs(
             .0,
         );
     }
+    for signal in &mut generated {
+        let (Some(strategy), Some(symbol)) = (
+            signal.get("strategy").and_then(serde_json::Value::as_str),
+            signal.get("symbol").and_then(serde_json::Value::as_str),
+        ) else {
+            continue;
+        };
+        let Some(parameters) = signal
+            .get("strategy_decision")
+            .and_then(|decision| decision.get("strategy_parameters"))
+            .cloned()
+            .and_then(|value| serde_json::from_value::<BTreeMap<String, f64>>(value).ok())
+        else {
+            continue;
+        };
+        let arm_key = live_profile_arm_key(&LiveScoutProfile {
+            strategy: strategy.to_owned(),
+            symbol: symbol.to_owned(),
+            parameters,
+            profile_id: None,
+            profile_version: None,
+            market_regime: signal
+                .get("market_regime")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned),
+        });
+        if let Some((source_profile, _)) = arm_metadata.get(&arm_key) {
+            signal["source_learning_profile_id"] = serde_json::json!(source_profile.profile_id);
+            signal["source_learning_profile_version"] =
+                serde_json::json!(source_profile.profile_version);
+        }
+    }
     let thesis_signal_candidates = generated
         .iter()
         .filter_map(|signal| {
@@ -2559,6 +2603,8 @@ async fn receive_live_scout_inputs(
                 strategy: strategy.to_owned(),
                 symbol: symbol.to_owned(),
                 parameters,
+                profile_id: None,
+                profile_version: None,
                 market_regime: signal
                     .get("market_regime")
                     .and_then(serde_json::Value::as_str)
@@ -2620,6 +2666,8 @@ async fn receive_live_scout_inputs(
             symbol: symbol.clone(),
             strategy: strategy.clone(),
             parameters: parameters.clone(),
+            profile_id: None,
+            profile_version: None,
             market_regime: signal
                 .get("market_regime")
                 .and_then(serde_json::Value::as_str)
@@ -2715,12 +2763,18 @@ async fn receive_live_scout_inputs(
                     .get("market_regime")
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned);
+                let (profile_id, profile_version) = arm_metadata
+                    .get(&batch.baseline_profile_key)
+                    .map(|(profile, _)| (profile.profile_id.clone(), profile.profile_version))
+                    .unwrap_or_default();
                 unpaired.push((
                     baseline_signal,
                     LiveScoutProfile {
                         symbol: batch.symbol,
                         strategy: batch.strategy,
                         parameters: batch.baseline_parameters,
+                        profile_id,
+                        profile_version,
                         market_regime,
                     },
                 ));
@@ -3200,6 +3254,11 @@ fn auto_trader_live_profiles(
                     symbol: symbol.to_owned(),
                     strategy: strategy.to_owned(),
                     parameters,
+                    profile_id: profile
+                        .get("profile_id")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned),
+                    profile_version: profile.get("version").and_then(serde_json::Value::as_u64),
                     market_regime: None,
                 },
             )
@@ -3621,6 +3680,17 @@ fn validate_scout_outcome(
             .source_insight_event_id
             .as_deref()
             .is_some_and(|id| !strategies::core::feedback::valid_source_insight_event_id(id))
+        || outcome.source_profile_id.as_deref() == Some("")
+        || outcome.source_profile_id.is_some() != outcome.source_profile_version.is_some()
+        || outcome.horizon_seconds == Some(0)
+        || outcome.horizon_seconds.is_some_and(|horizon| {
+            !matches!(horizon, 60 | 300 | 900 | 3_600)
+                || outcome
+                    .exit_scenario
+                    .strip_prefix("horizon-")
+                    .and_then(|seconds| seconds.parse::<u64>().ok())
+                    .is_some_and(|scenario_horizon| scenario_horizon != horizon)
+        })
         || !outcome.learning_context.starts_with("scout:")
         || !outcome.simulated_net_pnl_usd.is_finite()
         || outcome.symbol.is_empty()
@@ -3796,6 +3866,14 @@ fn outcome_event(outcome: &ScoutOutcomeRequest, tested: &BTreeMap<String, f64>) 
         market_regime: outcome.market_regime.clone(),
         symbol: profile_symbol.to_owned(),
         strategy: outcome.strategy.clone(),
+        source_profile_id: outcome.source_profile_id.clone(),
+        source_profile_version: outcome.source_profile_version,
+        horizon_seconds: outcome.horizon_seconds.or_else(|| {
+            outcome
+                .exit_scenario
+                .strip_prefix("horizon-")
+                .and_then(|seconds| seconds.parse::<u64>().ok())
+        }),
         profile_id: strategies::profile_id(profile_symbol, &outcome.strategy, &parameters),
         parameters,
         baseline_parameters: BTreeMap::new(),
@@ -3912,6 +3990,11 @@ fn paired_event(
         .exit_scenario
         .strip_prefix("horizon-")
         .and_then(|seconds| seconds.parse::<u64>().ok());
+    if baseline.source_profile_id != variant.source_profile_id
+        || baseline.source_profile_version != variant.source_profile_version
+    {
+        return None;
+    }
     let comparison_group = comparison_id
         .split_once("|scenario:")
         .map_or(comparison_id, |(group, _)| group);
@@ -3931,6 +4014,9 @@ fn paired_event(
         market_regime: baseline.market_regime.clone(),
         symbol: profile_symbol.to_owned(),
         strategy: variant.strategy.clone(),
+        source_profile_id: baseline.source_profile_id.clone(),
+        source_profile_version: baseline.source_profile_version,
+        horizon_seconds,
         profile_id: strategies::profile_id(profile_symbol, &variant.strategy, &parameters),
         parameters,
         baseline_parameters,
@@ -4269,6 +4355,12 @@ fn scout_registration_at(audit: &serde_json::Value, now: u64) -> Option<serde_js
             .and_then(serde_json::Value::as_f64)
             .unwrap_or(default)
     };
+    let optional_enabled_exit_parameter = |key: &str| {
+        parameters
+            .and_then(|p| p.get(key))
+            .and_then(serde_json::Value::as_f64)
+            .filter(|value| *value != 0.0)
+    };
     let strategy_exit_enabled =
         !strategy.starts_with("live-") && strategy != "dated-carry" && strategy != "unattributed";
     Some(serde_json::json!({
@@ -4285,6 +4377,9 @@ fn scout_registration_at(audit: &serde_json::Value, now: u64) -> Option<serde_js
         "profit_protection_activation_percent": parameter("profit_protection_activation_percent", 0.15),
         "profit_protection_giveback_percent": parameter("profit_protection_giveback_percent", 0.10),
         "profit_protection_minimum_lock_percent": parameter("profit_protection_minimum_lock_percent", 0.05),
+        "trailing_activation_percent": optional_enabled_exit_parameter("trailing_activation_percent"),
+        "trailing_distance_percent": optional_enabled_exit_parameter("trailing_distance_percent"),
+        "breakeven_activation_percent": optional_enabled_exit_parameter("breakeven_activation_percent"),
         "scout_parameter_key": decision.get("scout_parameter_key"),
         "scout_parameter_value": decision.get("scout_parameter_value"),
         "scout_minimum_hold_days": parameters.and_then(|p| p.get("minimum_hold_days")),
@@ -4321,6 +4416,41 @@ mod scout_registration_expiry_tests {
         assert!(scout_registration_at(&audit(now - 7 * 86_400_000), now).is_some());
         assert!(scout_registration_at(&audit(now - 7 * 86_400_000 - 1), now).is_none());
         assert!(scout_registration_at(&audit(now + 5_001), now).is_none());
+    }
+
+    #[test]
+    fn active_registration_forwards_profile_owned_trailing_and_breakeven_parameters() {
+        let now = 10_000_000_000;
+        let mut source = audit(now);
+        source["strategy_decision"]["strategy_parameters"] = serde_json::json!({
+            "trailing_activation_percent": 0.6,
+            "trailing_distance_percent": 0.25,
+            "breakeven_activation_percent": 0.4
+        });
+        let registration = scout_registration_at(&source, now).unwrap();
+        assert_eq!(registration["trailing_activation_percent"], 0.6);
+        assert_eq!(registration["trailing_distance_percent"], 0.25);
+        assert_eq!(registration["breakeven_activation_percent"], 0.4);
+    }
+
+    #[test]
+    fn active_registration_maps_disabled_zero_exit_parameters_to_unset() {
+        let now = 10_000_000_000;
+        let mut source = audit(now);
+        source["strategy_decision"]["strategy_parameters"] = serde_json::json!({
+            "trailing_activation_percent": 0.0,
+            "trailing_distance_percent": 0.0,
+            "breakeven_activation_percent": 0.0
+        });
+        let registration = scout_registration_at(&source, now).unwrap();
+        assert!(registration["trailing_activation_percent"].is_null());
+        assert!(registration["trailing_distance_percent"].is_null());
+        assert!(registration["breakeven_activation_percent"].is_null());
+
+        source["strategy_decision"]["strategy_parameters"]["breakeven_activation_percent"] =
+            serde_json::json!(-0.1);
+        let invalid = scout_registration_at(&source, now).unwrap();
+        assert_eq!(invalid["breakeven_activation_percent"], -0.1);
     }
 }
 

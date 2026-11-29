@@ -1,4 +1,5 @@
 pub mod binance_dated_futures;
+pub mod dated_future_book;
 pub mod encoders;
 pub mod logging;
 pub mod metrics;

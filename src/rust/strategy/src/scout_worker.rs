@@ -2576,12 +2576,25 @@ mod tests {
             std::process::id()
         ));
         let cfg = config(Strategy::LiveMomentum, path.clone());
-        let work = assignment("a", Strategy::LiveMomentum);
+        let mut work = assignment("a", Strategy::LiveMomentum);
+        work.candidate["source_insight_event_id"] = serde_json::json!("insights-event:scout-73");
+        work.candidate["learning_profile_id"] = serde_json::json!("profile-btc-v2");
+        work.candidate["learning_profile_version"] = serde_json::json!(2);
+        work.candidate["learning_profile_parameters"] = serde_json::json!({"minimum_momentum":0.5});
+        work.candidate["horizon_seconds"] = serde_json::json!(300);
         let first_worker = StrategyWorker::open(cfg.clone()).unwrap();
         let first = first_worker
             .execute(&serde_json::to_vec(&work).unwrap())
             .await
             .unwrap();
+        assert_eq!(first.assignment_id, "a");
+        assert_eq!(
+            first.candidate["source_insight_event_id"],
+            "insights-event:scout-73"
+        );
+        assert_eq!(first.candidate["learning_profile_id"], "profile-btc-v2");
+        assert_eq!(first.candidate["learning_profile_version"], 2);
+        assert_eq!(first.candidate["horizon_seconds"], 300);
         drop(first_worker);
         let restarted_worker = StrategyWorker::open(cfg.clone()).unwrap();
         let second = restarted_worker
@@ -2589,6 +2602,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(first, second);
+        assert_eq!(second.candidate["learning_profile_version"], 2);
         let _ = std::fs::remove_file(path);
     }
 
