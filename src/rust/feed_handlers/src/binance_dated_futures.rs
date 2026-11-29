@@ -90,17 +90,12 @@ pub async fn subscribe_dated_future_depth(
                             if candidate.final_update_id <= snapshot.last_update_id {
                                 continue;
                             }
-                            let next_id = snapshot.last_update_id.checked_add(1)
-                                .ok_or_else(|| anyhow!("Binance snapshot update ID overflow"))?;
-                            ensure!(
-                                candidate.first_update_id <= next_id
-                                    && candidate.final_update_id >= next_id,
-                                "Binance snapshot/diff gap for {}: snapshot={}, event=[{},{}]",
-                                expected_symbol,
+                            validate_snapshot_bridge(
+                                &expected_symbol,
                                 snapshot.last_update_id,
                                 candidate.first_update_id,
                                 candidate.final_update_id,
-                            );
+                            )?;
                             last_update_id = candidate.final_update_id;
                             let source_event_time_ms = candidate.source_event_time_ms;
                             yield DatedFutureDepthEvent::SynchronizedSnapshot {
@@ -117,19 +112,7 @@ pub async fn subscribe_dated_future_depth(
                             break;
                         }
                     } else {
-                        ensure!(
-                            update.previous_final_update_id == last_update_id,
-                            "Binance diff cursor gap for {} in epoch {}: expected pu={}, got {}",
-                            expected_symbol,
-                            epoch,
-                            last_update_id,
-                            update.previous_final_update_id,
-                        );
-                        ensure!(
-                            update.final_update_id > last_update_id,
-                            "Binance diff cursor did not advance for {}",
-                            expected_symbol,
-                        );
+                        validate_diff_cursor(&update, &expected_symbol, &epoch, last_update_id)?;
                         last_update_id = update.final_update_id;
                         yield DatedFutureDepthEvent::Update(update);
                     }
@@ -140,6 +123,43 @@ pub async fn subscribe_dated_future_depth(
             }
         }
     })
+}
+
+fn validate_snapshot_bridge(
+    symbol: &str,
+    snapshot_update_id: u64,
+    first_update_id: u64,
+    final_update_id: u64,
+) -> Result<()> {
+    let next_id = snapshot_update_id
+        .checked_add(1)
+        .ok_or_else(|| anyhow!("Binance snapshot update ID overflow"))?;
+    if first_update_id > next_id || final_update_id < next_id {
+        return Err(anyhow!(
+            "Binance snapshot/diff gap for {symbol}: snapshot={snapshot_update_id}, event=[{first_update_id},{final_update_id}]"
+        ));
+    }
+    Ok(())
+}
+
+fn validate_diff_cursor(
+    update: &DatedFutureDepthUpdate,
+    expected_symbol: &str,
+    epoch: &str,
+    last_update_id: u64,
+) -> Result<()> {
+    if update.previous_final_update_id != last_update_id {
+        return Err(anyhow!(
+            "Binance diff cursor gap for {expected_symbol} in epoch {epoch}: expected pu={last_update_id}, got {}",
+            update.previous_final_update_id
+        ));
+    }
+    if update.final_update_id <= last_update_id {
+        return Err(anyhow!(
+            "Binance diff cursor did not advance for {expected_symbol}"
+        ));
+    }
+    Ok(())
 }
 
 struct DatedFutureDepthSnapshot {
@@ -163,8 +183,14 @@ async fn fetch_snapshot(contract_symbol: &str) -> Result<DatedFutureDepthSnapsho
     let last_update_id = required_u64(&response, "lastUpdateId")?;
     let bids = required_levels(&response, "bids")?;
     let asks = required_levels(&response, "asks")?;
-    ensure!(last_update_id > 0, "Binance snapshot update ID must be positive");
-    ensure!(!bids.is_empty() && !asks.is_empty(), "Binance snapshot has an empty side");
+    ensure!(
+        last_update_id > 0,
+        "Binance snapshot update ID must be positive"
+    );
+    ensure!(
+        !bids.is_empty() && !asks.is_empty(),
+        "Binance snapshot has an empty side"
+    );
     Ok(DatedFutureDepthSnapshot {
         last_update_id,
         bids,
@@ -309,7 +335,10 @@ fn decimal_is_positive(value: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{is_dated_usdm_contract, parse_depth_update};
+    use super::{
+        DatedFutureDepthUpdate, is_dated_usdm_contract, parse_depth_update, validate_diff_cursor,
+        validate_snapshot_bridge,
+    };
 
     const EVENT: &str = r#"{
         "e":"depthUpdate","E":1700000000123,"T":1700000000120,
@@ -349,5 +378,25 @@ mod tests {
         assert!(!is_dated_usdm_contract("BTCUSDT"));
         assert!(!is_dated_usdm_contract("BTCUSDT_2406A8"));
         assert!(!is_dated_usdm_contract("btcUSDT_240628"));
+    }
+
+    #[test]
+    fn snapshot_bridge_and_diff_cursor_reject_gaps() {
+        assert!(validate_snapshot_bridge("BTCUSDT_240628", 40, 40, 41).is_ok());
+        assert!(validate_snapshot_bridge("BTCUSDT_240628", 40, 42, 43).is_err());
+
+        let update = DatedFutureDepthUpdate {
+            venue: "BINANCE_USDM",
+            contract_symbol: "BTCUSDT_240628".into(),
+            connection_epoch: "epoch-1".into(),
+            source_event_time_ms: 1,
+            first_update_id: 44,
+            final_update_id: 45,
+            previous_final_update_id: 43,
+            bids: Vec::new(),
+            asks: Vec::new(),
+        };
+        assert!(validate_diff_cursor(&update, "BTCUSDT_240628", "epoch-1", 43).is_ok());
+        assert!(validate_diff_cursor(&update, "BTCUSDT_240628", "epoch-1", 42).is_err());
     }
 }
