@@ -732,6 +732,354 @@ mod strategy_cleanup_integration_tests {
 }
 
 #[cfg(test)]
+mod exit_timing_learning_path_integration_tests {
+    use super::*;
+    use anyhow::Context;
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt;
+    use rsocket_rust::prelude::*;
+    use rsocket_rust_transport_websocket::WebsocketServerTransport;
+    use std::pin::Pin;
+    use tower::ServiceExt;
+
+    const TRADE_ID: &str = "autotrader:v1:trade:integration-1";
+    const EVENT_ID: &str = "exit-timing:autotrader:v1:trade:integration-1";
+    const PROFILE_ID: &str = "profile-exit-path-integration";
+    const PATH_EPOCH: &str = "path-epoch-integration-1";
+    const HORIZON: u64 = 30 * 60 * 1_000;
+    const PAGE_ROWS: usize = 500;
+
+    struct AutoTraderUrlGuard(Option<String>);
+
+    impl AutoTraderUrlGuard {
+        fn set(value: String) -> Self {
+            let previous = std::env::var("AUTO_TRADER_RSOCKET_URL").ok();
+            unsafe { std::env::set_var("AUTO_TRADER_RSOCKET_URL", value) };
+            Self(previous)
+        }
+    }
+
+    impl Drop for AutoTraderUrlGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(value) => unsafe { std::env::set_var("AUTO_TRADER_RSOCKET_URL", value) },
+                None => unsafe { std::env::remove_var("AUTO_TRADER_RSOCKET_URL") },
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct DurablePathResponder {
+        exit_at_ms: u64,
+    }
+
+    #[rsocket_rust::async_trait]
+    impl RSocket for DurablePathResponder {
+        async fn metadata_push(&self, _: Payload) -> anyhow::Result<()> {
+            anyhow::bail!("unsupported")
+        }
+
+        async fn fire_and_forget(&self, _: Payload) -> anyhow::Result<()> {
+            anyhow::bail!("unsupported")
+        }
+
+        async fn request_response(&self, request: Payload) -> anyhow::Result<Option<Payload>> {
+            let exit_at_ms = self.exit_at_ms;
+            let request: strategy::ScoutCoordinatorRequest =
+                serde_json::from_slice(request.data().context("request data missing")?.as_ref())?;
+            let strategy::ScoutCoordinatorRequest::WorkerRoute(request) = request else {
+                anyhow::bail!("expected a worker-route request");
+            };
+            anyhow::ensure!(
+                request.method == strategy::ScoutWorkerHttpMethod::Get,
+                "expected path GET"
+            );
+            anyhow::ensure!(
+                request
+                    .path
+                    .contains("trade_id=autotrader%3Av1%3Atrade%3Aintegration-1"),
+                "unexpected trade identity request"
+            );
+            let post = request.path.contains("scope=post_exit");
+            if post {
+                anyhow::ensure!(
+                    request
+                        .path
+                        .contains("event_id=exit-timing%3Aautotrader%3Av1%3Atrade%3Aintegration-1"),
+                    "unexpected post-exit event identity request"
+                );
+            }
+            let scope = if post { "post_exit" } else { "pre_exit" };
+            let event_id = if post { Some(EVENT_ID) } else { None };
+            let times = if post {
+                (1..=30)
+                    .map(|minute| exit_at_ms + 60_000 + minute * 60_000)
+                    .collect::<Vec<_>>()
+            } else {
+                (0..=HORIZON / 1_000)
+                    .map(|second| exit_at_ms - HORIZON + second * 1_000)
+                    .collect::<Vec<_>>()
+            };
+            let sequence_offset = if post { HORIZON / 1_000 + 2 } else { 1 };
+            let fee_event = serde_json::json!({
+                "schema_version":"paper_exchange_financial_evidence:v1","event_type":"fee_schedule",
+                "event_id":"paper-fee-schedule:fee-v1:1:BTC-USDT","source_system":"paper_exchange_simulator_configuration",
+                "source_epoch":"fee-epoch-1","source_cursor":1,"source_record_id":"configured-fee-schedule:fee-v1:1:BTC-USDT",
+                "source_timestamp_utc_ms":exit_at_ms-HORIZON,"fee_schedule_id":"fee-v1","fee_schedule_version":"1",
+                "symbol":"BTC-USDT","effective_from_utc_ms":exit_at_ms-HORIZON,"effective_to_utc_ms":null,"maker_rate":0.001,"taker_rate":0.001
+            });
+            let all_samples = times
+                .iter()
+                .enumerate()
+                .map(|(index, timestamp)| {
+                    let sequence = sequence_offset + index as u64;
+                    let sample = serde_json::json!({
+                        "timestamp":timestamp,"bid":99.99,"ask":100.01,"mid":100.0,
+                        "epoch":PATH_EPOCH,"sequence":sequence,"source_updated_at_ms":timestamp,
+                        "source_fresh":true,"freshness_contract_version":1,"freshness_max_age_ms":5_000,
+                        "symbol_freshness":{"contract_version":1,"scope":"symbol","state":"fresh","max_age_ms":5_000},
+                        "quote_source_system":"paper_exchange.market_data_cache","quote_source_epoch":"quote-epoch-1",
+                        "quote_source_cursor":sequence,"quote_source_record_id":format!("quote-{sequence}"),
+                        "fee_schedule_reference":{
+                            "status":"matched","quote_timestamp_ms":timestamp,"symbol":"BTC-USDT",
+                            "fee_schedule_id":"fee-v1","fee_schedule_version":"1","exit_order_class":"taker",
+                            "applied_rate":0.001,"fee_currency":"USDT","fee_currency_conversion":null,
+                            "schedule_event_id":"paper-fee-schedule:fee-v1:1:BTC-USDT"
+                        }
+                    });
+                    serde_json::json!({"cursor":sequence,"path_epoch":PATH_EPOCH,"sequence":sequence,"timestamp_ms":timestamp,"sample":sample})
+                })
+                .collect::<Vec<_>>();
+            let (after_timestamp, after_cursor) = request
+                .path
+                .split_once('?')
+                .and_then(|(_, query)| {
+                    let fields = query
+                        .split('&')
+                        .filter_map(|field| field.split_once('='))
+                        .collect::<std::collections::BTreeMap<_, _>>();
+                    Some((
+                        fields.get("after_timestamp_ms")?.parse::<u64>().ok()?,
+                        fields.get("after_cursor")?.parse::<u64>().ok()?,
+                    ))
+                })
+                .unwrap_or_default();
+            let start_index = if after_timestamp == 0 && after_cursor == 0 {
+                0
+            } else {
+                all_samples.partition_point(|row| {
+                    (
+                        row["timestamp_ms"].as_u64().unwrap_or_default(),
+                        row["cursor"].as_u64().unwrap_or_default(),
+                    ) <= (after_timestamp, after_cursor)
+                })
+            };
+            let page_end = start_index.saturating_add(PAGE_ROWS).min(all_samples.len());
+            let samples = all_samples[start_index..page_end].to_vec();
+            let has_more = page_end < all_samples.len();
+            let page_last = samples.last().expect("non-empty bounded path page");
+            let page_next_timestamp = page_last["timestamp_ms"].as_u64().unwrap();
+            let page_next_cursor = page_last["cursor"].as_u64().unwrap();
+            let segment = serde_json::json!({
+                "path_epoch":PATH_EPOCH,
+                "sample_count":all_samples.len(),
+                "first_timestamp_ms":times[0],
+                "last_timestamp_ms":*times.last().unwrap(),
+                "maximum_gap_ms":if post { 60_000 } else { 1_000 },
+                "maximum_observed_gap_ms":if post { 60_000 } else { 1_000 },
+                "sampling_interval_ms":if post { 60_000 } else { 1_000 },
+                "complete":true
+            });
+            let body = if post {
+                serde_json::json!({
+                    "schema_version":1,"scope":scope,"trade_id":TRADE_ID,"event_id":event_id,
+                    "storage_trade_id":TRADE_ID,"storage_identity_status":"canonical",
+                    "total_sample_count":all_samples.len(),"samples":samples,"has_more":has_more,
+                    "fee_schedule_events":[fee_event],
+                    "next_timestamp_ms":if has_more { serde_json::json!(page_next_timestamp) } else { serde_json::Value::Null },
+                    "next_cursor":if has_more { serde_json::json!(page_next_cursor) } else { serde_json::Value::Null },
+                    "coverage":{"complete":true,"sample_count":all_samples.len(),"status":"complete","segments":[segment]}
+                })
+            } else {
+                serde_json::json!({
+                    "schema_version":1,"scope":scope,"trade_id":TRADE_ID,
+                    "storage_trade_id":TRADE_ID,"storage_identity_status":"canonical",
+                    "total_sample_count":all_samples.len(),"samples":samples,"has_more":has_more,
+                    "fee_schedule_events":[fee_event],
+                    "next_timestamp_ms":if has_more { serde_json::json!(page_next_timestamp) } else { serde_json::Value::Null },
+                    "next_cursor":if has_more { serde_json::json!(page_next_cursor) } else { serde_json::Value::Null },
+                    "history_complete":true,"coverage_status":"complete","segments":[segment],
+                    "horizon_coverage":[{"horizon":"fine_0_30m","complete":true,"sample_count":all_samples.len(),"first_timestamp_ms":times[0],"last_timestamp_ms":*times.last().unwrap(),"maximum_gap_ms":1_000},{"horizon":"coarse_after_30m","complete":true,"sample_count":0}]
+                })
+            };
+            let response = strategy::ScoutCoordinatorResponse::WorkerRoute(
+                strategy::ScoutCoordinatorRouteResult {
+                    request_id: request.request_id,
+                    status: 200,
+                    body,
+                },
+            );
+            Ok(Some(
+                Payload::builder()
+                    .set_data(serde_json::to_vec(&response)?)
+                    .build(),
+            ))
+        }
+
+        fn request_stream(
+            &self,
+            _: Payload,
+        ) -> Pin<Box<dyn futures_util::Stream<Item = anyhow::Result<Payload>> + Send + 'static>>
+        {
+            Box::pin(futures_util::stream::empty())
+        }
+
+        fn request_channel(
+            &self,
+            _: Flux<anyhow::Result<Payload>>,
+        ) -> Flux<anyhow::Result<Payload>> {
+            Box::pin(futures_util::stream::empty())
+        }
+    }
+
+    #[tokio::test]
+    async fn compact_exit_observation_is_durably_hydrated_into_exact_profile_assessment() {
+        let _env_guard = EXIT_PATH_ENV_LOCK.lock().await;
+        let exit_at_ms = current_time_ms().saturating_sub(HORIZON + 60_000);
+        let learning_path = std::env::temp_dir().join(format!(
+            "exit-path-link-{}-{}.sqlite",
+            std::process::id(),
+            current_time_ms()
+        ));
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let responder = DurablePathResponder { exit_at_ms };
+        let server = tokio::spawn(async move {
+            RSocketFactory::receive()
+                .transport(WebsocketServerTransport::from(address.to_string()))
+                .acceptor(Box::new(move |_, _| Ok(Box::new(responder.clone()))))
+                .serve()
+                .await
+                .unwrap();
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let _url_guard = AutoTraderUrlGuard::set(format!("ws://{address}"));
+        // ScoutCoordinator captures service URLs while the router is built.
+        // Keep the app declared after the guard so it drops before restoration.
+        let learning_app = learning::router(learning_path.clone()).unwrap();
+
+        let profile = serde_json::json!({
+            "profile":{"profile_id":PROFILE_ID,"version":7,"symbol":"BTC-USDT","strategy":"live-momentum","parameters":{"take_profit_percent":0.8}},
+            "specs":[{"key":"take_profit_percent","label":"Take profit","default":0.8,"min":0.1,"max":1.5,"step":0.1,"unit":"%","learning_direction":1.0}]
+        });
+        let registered = learning_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/profiles")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&profile).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(registered.status(), axum::http::StatusCode::ACCEPTED);
+
+        let entry_context = serde_json::json!({
+            "average_price":100.0,"quantity":1.0,"fees":0.01,"timestamp_ms":exit_at_ms-HORIZON,
+            "entry_fill_costs_complete":true,"entry_fill_ids":["entry-fill-1"],"entry_fee_currencies":["USDT"],
+            "entry_fill_links":[{"fill_id":"entry-fill-1","fee_known":true,"fee_amount":0.01,"fee_currency":"USDT","timestamp_ms":exit_at_ms-HORIZON,"quantity":1.0,"execution_price":100.0,"paper_exchange_fee_amount":0.01,"paper_exchange_fee_currency":"USDT","paper_exchange_fee_schedule_id":"fee-v1","paper_exchange_fee_schedule_version":"1","paper_exchange_fee_order_class":"taker"}],
+            "initial_entry_notional":100.0,"initial_risk_reference":{"schema_version":1,"status":"complete","quote_amount":0.5,"quote_currency":"USDT","fill_ids":["entry-fill-1"]},
+            "strategy_decision":{"learning_profile_id":PROFILE_ID,"learning_profile_version":7}
+        });
+        let exit_fill_evidence = serde_json::json!({"fees_complete":true,"fills":[{"fee_amount":0.1,"fee_currency":"USDT","paper_exchange_fee_amount":0.1,"paper_exchange_fee_currency":"USDT","paper_exchange_fee_schedule_id":"fee-v1","paper_exchange_fee_schedule_version":"1","paper_exchange_fee_order_class":"taker"}]});
+        let realized_r_evidence = serde_json::json!({"schema_version":1,"status":"complete","fee_coverage_complete":true,"initial_risk_quote_amount":0.5,"quote_currency":"USDT","expected_quote_currency":"USDT","initial_risk_fill_ids":["entry-fill-1"]});
+        let baseline_decision = serde_json::json!({"strategy_parameters":{"profit_protection_activation_percent":0.15,"profit_protection_giveback_percent":0.1,"profit_protection_minimum_lock_percent":0.05}});
+        let fee_schedule = serde_json::json!({"fee_schedule_id":"fee-v1","fee_schedule_version":"1","effective_from_utc_ms":exit_at_ms-HORIZON,"effective_to_utc_ms":null,"taker_rate":0.001,"maker_rate":0.001,"source_schema_version":"paper_exchange_financial_evidence:v1","source_system":"paper_exchange_simulator_configuration","symbol":"BTC-USDT","source_event_id":"paper-fee-schedule:fee-v1:1:BTC-USDT","source_epoch":"fee-epoch-1","source_cursor":1,"source_record_id":"configured-fee-schedule:fee-v1:1:BTC-USDT","source_timestamp_utc_ms":exit_at_ms-HORIZON});
+        let fee_attribution = serde_json::json!({"schema_version":1,"fee_schedules":[fee_schedule],"exit_fee_schedule_ref":{"timestamp_ms":exit_at_ms,"fee_schedule_id":"fee-v1","fee_schedule_version":"1","exit_order_class":"taker","applied_rate":0.001,"fee_currency":"USDT","fee_currency_conversion":null},"quote_observations":[]});
+        let path = (1..=30).map(|minute| serde_json::json!({"timestamp":exit_at_ms + 60_000 + minute * 60_000,"bid":99.99,"ask":100.01})).collect::<Vec<_>>();
+        let inline_pre_path = serde_json::json!([{"timestamp":exit_at_ms-60_000,"bid":99.99,"ask":100.01},{"timestamp":exit_at_ms,"bid":99.99,"ask":100.01}]);
+        let mut event = serde_json::json!({
+            "event_id":EVENT_ID,"trade_id":TRADE_ID,"decision_id":"decision-integration-1","symbol":"BTC-USDT","strategy":"live-momentum","reason":"profit-protection",
+            "exit_timestamp_ms":exit_at_ms,"observed_at_ms":exit_at_ms+HORIZON+60_000,"horizon_ms":HORIZON,"side":"sell","exit_price":100.0,"exit_return_percent":0.1,"post_exit_return_percent":0.0,"missed_return_percent":0.0,
+            "effective_stop_loss_percent":0.5,"effective_take_profit_percent":0.8,"entry_context":entry_context,"exit_fill_evidence":exit_fill_evidence,"realized_r_evidence":realized_r_evidence,
+            "independent_reconciliation":{"status":"reconciled","source":"paper_exchange_execution_ledger","evidence_epoch_id":"fixture-epoch"},
+            "pre_exit_price_path_evidence":{"active_path_epoch":PATH_EPOCH,"complete":true,"identity_complete":true,"total_sample_count":HORIZON/1_000+1},"price_path_evidence":{"complete":true},
+            "pre_exit_price_path":inline_pre_path,"price_path":path,"strategy_decision":baseline_decision,"exit_parameter_provenance":{"profile_id":PROFILE_ID,"profile_version":7},
+            "counterfactual_exit_fee_rate":0.001,"counterfactual_exit_fee_attribution":fee_attribution
+        });
+        event["canonical_lifecycle_identity"] =
+            serde_json::json!({"schema_version":1,"trade_id":TRADE_ID});
+        event["canonical_identity_status"] = serde_json::json!("complete");
+        let compact = compact_exit_timing_feedback_for_delivery(&event).unwrap();
+        let response = learning_app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/exit-timing")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&compact).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let response_status = response.status();
+        let response_body = response.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            response_status,
+            axum::http::StatusCode::OK,
+            "Learning exit-timing response: {}",
+            String::from_utf8_lossy(&response_body)
+        );
+        let ack: serde_json::Value = serde_json::from_slice(&response_body).unwrap();
+        assert_eq!(ack["accepted"], true);
+
+        let snapshot = learning_app
+            .oneshot(
+                Request::builder()
+                    .method("GET")
+                    .uri("/decision-snapshot")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snapshot.status(), axum::http::StatusCode::OK);
+        let snapshot: serde_json::Value =
+            serde_json::from_slice(&snapshot.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let assessment = snapshot["exit_policy_assessments"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|assessment| {
+                assessment["profile_id"] == PROFILE_ID && assessment["profile_version"] == 7
+            })
+            .expect("exact Learning profile assessment");
+        assert_eq!(assessment["sample_count"], 1, "assessment={assessment}");
+        assert_eq!(assessment["status"], "insufficient_evidence");
+        assert!(
+            assessment["metrics"]["promotion_blockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|blocker| blocker == "insufficient_complete_executable_path_observations")
+        );
+
+        server.abort();
+        let _ = std::fs::remove_file(&learning_path);
+        let _ = std::fs::remove_file(learning_path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(learning_path.with_extension("sqlite-shm"));
+    }
+
+    static EXIT_PATH_ENV_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+}
+
+#[cfg(test)]
 #[path = "auto_trader/dated_carry_tests.rs"]
 mod dated_carry_tests;
 

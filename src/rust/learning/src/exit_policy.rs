@@ -106,6 +106,14 @@ pub(crate) struct ReplayObservation {
     path: Vec<Quote>,
 }
 
+pub(crate) fn unique_replay_observation_count(samples: &[ReplayObservation]) -> usize {
+    samples
+        .iter()
+        .map(|sample| sample.event_id.as_str())
+        .collect::<BTreeSet<_>>()
+        .len()
+}
+
 #[derive(Clone, Debug)]
 struct EntryFillTiming {
     timestamp_ms: u64,
@@ -1520,7 +1528,12 @@ fn parse_observation(
     }
     if !matches!(
         value["reason"].as_str()?,
-        "profit-protection" | "take-profit" | "stop-loss"
+        "profit-protection"
+            | "take-profit"
+            | "stop-loss"
+            | "trailing-stop"
+            | "breakeven-protection"
+            | "maximum-hold"
     ) {
         return None;
     }
@@ -5142,6 +5155,23 @@ mod tests {
         assert_eq!(breakeven_exit.exit_timestamp_ms, 40);
 
         let candidates = empirical_policy_candidates(std::slice::from_ref(&sample));
+        assert!(!candidates.values(ExitPolicyDimension::StopLoss).is_empty());
+        assert!(
+            !candidates
+                .values(ExitPolicyDimension::TakeProfit)
+                .is_empty()
+        );
+        assert!(
+            !candidates
+                .values(ExitPolicyDimension::Activation)
+                .is_empty()
+        );
+        assert!(!candidates.values(ExitPolicyDimension::Giveback).is_empty());
+        assert!(
+            !candidates
+                .values(ExitPolicyDimension::MinimumLock)
+                .is_empty()
+        );
         assert!(
             !candidates
                 .values(ExitPolicyDimension::TrailingActivation)
@@ -5158,6 +5188,15 @@ mod tests {
                 .is_empty()
         );
         assert!(valid_policy_parameters(trailing));
+        sample.entry_timestamp_ms = Some(1);
+        sample.maximum_holding_duration_days = Some(5.0);
+        assert!(
+            !maximum_hold_duration_candidates(
+                std::slice::from_ref(&sample),
+                "rsi2-oversold-rebound",
+            )
+            .is_empty()
+        );
         assert!(!valid_policy_parameters(ProfitProtectionParameters {
             trailing_activation_percent: Some(0.2),
             ..sample.baseline
@@ -5350,6 +5389,38 @@ mod tests {
         let value = serde_json::json!({"symbol":"BTC-USDT", "strategy":"live-momentum", "exit_timestamp_ms":10, "observed_at_ms":30});
         assert!(parse_observation(&value, "BTC-USDT", "live-momentum", 29).is_none());
         assert!(parse_observation(&value, "BTC-USDT", "live-momentum", 30).is_none());
+    }
+
+    #[test]
+    fn policy_controlled_close_reasons_enter_replay_and_operator_closes_stay_excluded() {
+        let mut observations = synthetic_observations(PathCase::TrainingAndHoldoutImprove);
+        for (index, reason) in [
+            (0, "trailing-stop"),
+            (1, "breakeven-protection"),
+            (2, "maximum-hold"),
+        ] {
+            observations[index]["reason"] = Value::String(reason.to_owned());
+            let parsed =
+                parse_observation(&observations[index], "BTC-USDT", "live-momentum", u64::MAX)
+                    .unwrap_or_else(|| panic!("{reason} should be eligible for replay"));
+            assert_eq!(parsed.exit_reason, reason);
+        }
+
+        let evidence =
+            select_exit_policy(observations.iter(), "BTC-USDT", "live-momentum", u64::MAX)
+                .expect("policy-controlled close reasons should remain in chronological replay");
+        assert_eq!(evidence.sample_count, 40);
+        assert_eq!(evidence.training_count, 30);
+        assert_eq!(evidence.validation_count, 10);
+
+        for reason in ["manual-close", "thesis-failure", "operator-liquidation"] {
+            let mut unsupported = observations[3].clone();
+            unsupported["reason"] = Value::String(reason.to_owned());
+            assert!(
+                parse_observation(&unsupported, "BTC-USDT", "live-momentum", u64::MAX).is_none(),
+                "unsupported close reason {reason} must stay excluded"
+            );
+        }
     }
 
     #[test]

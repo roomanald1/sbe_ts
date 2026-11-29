@@ -244,8 +244,7 @@ fn record_executable_price_path_observation(
             position.price_path_memory_window_truncated = true;
         }
     }
-    if let (Some(identity), Some(fee_schedule_reference)) =
-        (quote_identity, fee_schedule_reference)
+    if let (Some(identity), Some(fee_schedule_reference)) = (quote_identity, fee_schedule_reference)
     {
         if let Some(sample) = position.price_path.iter_mut().rev().find(|sample| {
             sample.quote_source_system.as_deref() == Some(identity.0)
@@ -500,11 +499,16 @@ fn counterfactual_exit_fee_attribution(
         .iter()
         .filter_map(|fill| fill.get("paper_exchange_fee_schedule_evidence"))
         .filter(|event| !event.is_null())
-        .chain(exit_fill_evidence["fills"].as_array()?.iter().filter_map(|fill| {
-            fill["paper_exchange_fee_schedule_evidence"]
-                .as_object()
-                .map(|_| &fill["paper_exchange_fee_schedule_evidence"])
-        }))
+        .chain(
+            exit_fill_evidence["fills"]
+                .as_array()?
+                .iter()
+                .filter_map(|fill| {
+                    fill["paper_exchange_fee_schedule_evidence"]
+                        .as_object()
+                        .map(|_| &fill["paper_exchange_fee_schedule_evidence"])
+                }),
+        )
         .cloned()
         .collect::<Vec<_>>();
     for quote in quotes {
@@ -533,8 +537,12 @@ fn counterfactual_exit_fee_attribution(
             || quote["quote_source_system"]
                 .as_str()
                 .is_none_or(str::is_empty)
-            || quote["quote_source_epoch"].as_str().is_none_or(str::is_empty)
-            || quote["quote_source_cursor"].as_u64().is_none_or(|cursor| cursor == 0)
+            || quote["quote_source_epoch"]
+                .as_str()
+                .is_none_or(str::is_empty)
+            || quote["quote_source_cursor"]
+                .as_u64()
+                .is_none_or(|cursor| cursor == 0)
             || quote["quote_source_record_id"]
                 .as_str()
                 .is_none_or(str::is_empty)
@@ -544,8 +552,7 @@ fn counterfactual_exit_fee_attribution(
         schedule_events.push(event.clone());
     }
     let mut schedules = std::collections::BTreeMap::<(String, String), serde_json::Value>::new();
-    for event in &schedule_events
-    {
+    for event in &schedule_events {
         if event["schema_version"].as_str() != Some("paper_exchange_financial_evidence:v1")
             || event["event_type"].as_str() != Some("fee_schedule")
             || event["source_system"].as_str() != Some("paper_exchange_simulator_configuration")
@@ -1586,7 +1593,13 @@ fn queue_post_exit_observation(
     let reason = payload["reason"].as_str().unwrap_or_default();
     if !matches!(
         reason,
-        "take-profit" | "stop-loss" | "profit-protection" | "thesis-failure"
+        "take-profit"
+            | "stop-loss"
+            | "profit-protection"
+            | "trailing-stop"
+            | "breakeven-protection"
+            | "maximum-hold"
+            | "thesis-failure"
     ) || payload["trade_closed"].as_bool() != Some(true)
     {
         return None;
@@ -1976,7 +1989,10 @@ mod tests {
         );
         assert!(enriched.changed);
         assert_eq!(position.price_path.len(), 1);
-        assert_eq!(position.price_path[0].fee_schedule_reference, Some(fee_reference));
+        assert_eq!(
+            position.price_path[0].fee_schedule_reference,
+            Some(fee_reference)
+        );
 
         let next = record_executable_price_path_observation(
             &mut position,
@@ -2226,38 +2242,44 @@ mod tests {
 
         let mut missing_quote_schedule = quotes.clone();
         missing_quote_schedule[0]["fee_schedule_reference"] = serde_json::Value::Null;
-        assert!(counterfactual_exit_fee_attribution(
-            "AVAX-USDT",
-            1795943517969,
-            &serde_json::json!(entry_links),
-            &exit_evidence,
-            &missing_quote_schedule,
-        )
-        .is_none());
+        assert!(
+            counterfactual_exit_fee_attribution(
+                "AVAX-USDT",
+                1795943517969,
+                &serde_json::json!(entry_links),
+                &exit_evidence,
+                &missing_quote_schedule,
+            )
+            .is_none()
+        );
 
         let mut expired_quote_schedule = quotes.clone();
-        expired_quote_schedule[0]["fee_schedule_reference"]["schedule_event"]
-            ["effective_to_utc_ms"] = serde_json::json!(quote_timestamp_ms);
-        assert!(counterfactual_exit_fee_attribution(
-            "AVAX-USDT",
-            1795943517969,
-            &serde_json::json!(entry_links),
-            &exit_evidence,
-            &expired_quote_schedule,
-        )
-        .is_none());
+        expired_quote_schedule[0]["fee_schedule_reference"]["schedule_event"]["effective_to_utc_ms"] =
+            serde_json::json!(quote_timestamp_ms);
+        assert!(
+            counterfactual_exit_fee_attribution(
+                "AVAX-USDT",
+                1795943517969,
+                &serde_json::json!(entry_links),
+                &exit_evidence,
+                &expired_quote_schedule,
+            )
+            .is_none()
+        );
 
         let mut wrong_order_class = quotes.clone();
         wrong_order_class[0]["fee_schedule_reference"]["exit_order_class"] =
             serde_json::json!("unsupported");
-        assert!(counterfactual_exit_fee_attribution(
-            "AVAX-USDT",
-            1795943517969,
-            &serde_json::json!(entry_links),
-            &exit_evidence,
-            &wrong_order_class,
-        )
-        .is_none());
+        assert!(
+            counterfactual_exit_fee_attribution(
+                "AVAX-USDT",
+                1795943517969,
+                &serde_json::json!(entry_links),
+                &exit_evidence,
+                &wrong_order_class,
+            )
+            .is_none()
+        );
 
         let mut wrong_source = entry_links.clone();
         wrong_source[0]
@@ -2455,8 +2477,8 @@ mod tests {
             true
         );
         assert_eq!(
-            payload["price_path_evidence"]["policy_evaluation_eligible"],
-            true
+            payload["price_path_evidence"]["policy_evaluation_eligible"], false,
+            "a one-sample path is incomplete and must remain ineligible for policy replay"
         );
         assert_eq!(payload["realized_r_evidence"]["status"], "complete");
         assert_eq!(
@@ -2802,6 +2824,54 @@ mod tests {
             "trade-early-exit"
         );
         assert_eq!(observation["lineage_status"], "complete");
+    }
+
+    #[test]
+    fn profile_policy_exit_reasons_enter_post_exit_learning_capture() {
+        let policy_reasons = [
+            "stop-loss",
+            "take-profit",
+            "profit-protection",
+            "trailing-stop",
+            "breakeven-protection",
+            "maximum-hold",
+        ];
+        let mut settings = Settings::default();
+
+        for (index, reason) in policy_reasons.iter().copied().enumerate() {
+            let trade_id = format!("policy-exit-trade-{index}");
+            let expected_event_id = format!("exit-timing:{trade_id}");
+            let payload = serde_json::json!({
+                "reason":reason,
+                "trade_closed":true,
+                "exit_average_price":99.5,
+                "trade_id":trade_id.clone(),
+                "canonical_identity_status":"complete",
+                "canonical_lifecycle_identity":{"schema_version":1,"trade_id":trade_id.clone()},
+                "symbol":"BTC-USDT",
+                "strategy":"live-momentum",
+                "side":"sell",
+                "exit_filled_quantity":1.0,
+                "exit_fill_evidence":{"coverage_status":"complete"}
+            });
+
+            assert_eq!(
+                queue_post_exit_observation(&mut settings, &payload).as_deref(),
+                Some(expected_event_id.as_str()),
+                "profile-controlled exit reason {reason} must be retained"
+            );
+        }
+
+        let ignored = serde_json::json!({
+            "reason":"strategy-disabled",
+            "trade_closed":true,
+            "exit_average_price":99.5,
+            "trade_id":"operator-disabled-trade",
+            "canonical_identity_status":"complete",
+            "canonical_lifecycle_identity":{"schema_version":1,"trade_id":"operator-disabled-trade"}
+        });
+        assert!(queue_post_exit_observation(&mut settings, &ignored).is_none());
+        assert_eq!(settings.post_exit_observations.len(), policy_reasons.len());
     }
 
     #[test]

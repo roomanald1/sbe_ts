@@ -87,6 +87,16 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
         let candidate_path = executable_path_comparison(&variant["cost_breakdown"]);
         let paired_path_eligible =
             paired_executable_path_comparison_eligible(&baseline_path, &candidate_path);
+        let scout_parameter_key = variant["scout_parameter_key"].as_str();
+        let scout_parameter_spec = variant["strategy_parameter_specs"]
+            .as_array()
+            .and_then(|specs| {
+                specs
+                    .iter()
+                    .find(|spec| spec["key"].as_str() == scout_parameter_key)
+            })
+            .cloned()
+            .unwrap_or(Value::Null);
         pairs.push(json!({
                 "pair_id": format!("{comparison_id}|{}|{baseline_id}|{variant_id}", variant["exit_scenario"].as_str().unwrap_or_default()),
                 "comparison_id": comparison_id,
@@ -118,6 +128,13 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
                     "notional_usd": variant["notional_usd"],
                     "portfolio_weight": variant["portfolio_weight"],
                     "cost_breakdown": variant["cost_breakdown"],
+                    "scoutParameter": {
+                        "key": variant["scout_parameter_key"],
+                        "value": variant["scout_parameter_value"],
+                        "profileSymbol": variant["scout_parameter_profile_symbol"],
+                        "profileId": variant["profile_id"],
+                        "authoritativeSpec": scout_parameter_spec,
+                    },
                 },
                 "executablePathEvidence": {
                     "baseline": baseline_path,
@@ -1432,6 +1449,158 @@ mod tests {
         );
         assert_eq!(stream["status"], "incomplete");
         assert_eq!(stream["selectionAvailable"], false);
+    }
+
+    #[test]
+    fn bounded_entry_threshold_candidate_survives_pairing_and_walk_forward_assignment() {
+        const DAY_MS: u64 = 86_400_000;
+        let strategy = strategy::Strategy::from_name("live-momentum").unwrap();
+        let specs = strategy::scout_parameter_specs(strategy);
+        let threshold_spec = specs
+            .iter()
+            .find(|spec| spec.key == "minimum_signal_strength")
+            .unwrap();
+        let baseline_parameters = BTreeMap::from([("minimum_signal_strength".into(), 0.3)]);
+        let generated = strategy::single_parameter_variants(&baseline_parameters, &specs, 0)
+            .unwrap()
+            .into_iter()
+            .find(|candidate| {
+                candidate
+                    .get("minimum_signal_strength")
+                    .is_some_and(|value| (*value - 0.35).abs() < 1e-12)
+            })
+            .expect("authoritative threshold step should generate the adjacent candidate");
+        let candidate_value = generated["minimum_signal_strength"];
+        assert!(candidate_value >= threshold_spec.min && candidate_value <= threshold_spec.max);
+        let step_index = (candidate_value - threshold_spec.min) / threshold_spec.step;
+        assert!((step_index - step_index.round()).abs() < 1e-9);
+
+        let mut candidate_parameters = baseline_parameters.clone();
+        candidate_parameters.extend(generated);
+        let baseline_profile_id =
+            strategy::profile_id("BTC-USDT", strategy.as_str(), &baseline_parameters);
+        let candidate_profile_id =
+            strategy::profile_id("BTC-USDT", strategy.as_str(), &candidate_parameters);
+        let strategy_parameter_specs = serde_json::to_value(&specs).unwrap();
+        let mut outcomes = Vec::new();
+        let mut search_candidates = Vec::new();
+        for day in 0..100_u64 {
+            let group_id = format!("threshold-signal-{day}");
+            let comparison_id = format!("threshold-comparison-{day}");
+            let signal_at = day * DAY_MS + 1;
+            let evaluated_at = (day + 1) * DAY_MS;
+            let shared = json!({
+                "symbol": "BTC-USDT",
+                "strategy": "live-momentum",
+                "market_regime": "trend",
+                "learning_context": "scout:trend",
+                "exit_scenario": "strategy",
+                "signal_timestamp_ms": signal_at,
+                "evaluated_timestamp_ms": evaluated_at,
+                "sample_group_id": group_id,
+                "net_return_percent": 0.2,
+                "notional_usd": 100.0,
+                "portfolio_weight": 1.0,
+                "cost_breakdown": {"includesAllExecutionCosts": true},
+            });
+            let mut baseline = shared.clone();
+            baseline["outcome_id"] = json!(format!("baseline-{day}"));
+            baseline["scout_comparison_role"] = json!("baseline");
+            baseline["scout_comparison_ids"] = json!([comparison_id]);
+            baseline["profile_id"] = json!(baseline_profile_id);
+            baseline["strategy_parameters"] = json!(baseline_parameters);
+            outcomes.push(baseline);
+
+            let mut variant = shared;
+            variant["outcome_id"] = json!(format!("variant-{day}"));
+            variant["scout_comparison_role"] = json!("variant");
+            variant["scout_comparison_id"] = json!(comparison_id);
+            variant["profile_id"] = json!(candidate_profile_id);
+            variant["strategy_parameters"] = json!(candidate_parameters);
+            variant["scout_parameter_key"] = json!(threshold_spec.key);
+            variant["scout_parameter_value"] = json!(candidate_value);
+            variant["scout_parameter_profile_symbol"] = json!("BTC-USDT");
+            variant["strategy_parameter_specs"] = strategy_parameter_specs.clone();
+            outcomes.push(variant);
+
+            search_candidates.push(json!({
+                "stage": "expanded",
+                "selection_result": "selected",
+                "sample_group_id": group_id,
+                "profile_id": candidate_profile_id,
+                "parameter_key": threshold_spec.key,
+                "parameter_value": candidate_value,
+            }));
+        }
+        let outcomes = json!({
+            "coverage": {"complete": true, "hasMore": false, "status": "complete", "returnedRecords": outcomes.len()},
+            "outcomes": outcomes,
+        });
+        let searches = json!({
+            "coverage": {"complete": true, "hasMore": false, "status": "complete", "returnedRecords": 1},
+            "searches": [{"candidates": search_candidates}],
+        });
+
+        let replay = build_paired_return_stream(&outcomes, &searches);
+        let pairs = replay["pairedObservations"].as_array().unwrap();
+        assert_eq!(pairs.len(), 100);
+        for pair in pairs {
+            assert_eq!(pair["candidate_search_found"], true);
+            assert_eq!(pair["candidate"]["profile_id"], candidate_profile_id);
+            assert_eq!(
+                pair["candidate"]["scoutParameter"]["profileId"],
+                candidate_profile_id
+            );
+            assert_eq!(
+                pair["candidate"]["scoutParameter"]["key"],
+                threshold_spec.key
+            );
+            assert_eq!(
+                pair["candidate"]["scoutParameter"]["value"],
+                candidate_value
+            );
+            assert_eq!(
+                pair["candidate"]["scoutParameter"]["authoritativeSpec"]["min"],
+                threshold_spec.min
+            );
+            assert_eq!(
+                pair["candidate"]["scoutParameter"]["authoritativeSpec"]["max"],
+                threshold_spec.max
+            );
+            assert_eq!(
+                pair["candidate"]["scoutParameter"]["authoritativeSpec"]["step"],
+                threshold_spec.step
+            );
+            let group_id = pair["sample_group_id"].as_str().unwrap();
+            assert_eq!(pair["evidence_group_id"], group_id);
+            assert_eq!(
+                pair["signal_timestamp_ms"],
+                pair["label_window_start_timestamp_ms"]
+            );
+        }
+
+        let folds = replay["rollingOrigin"]["folds"].as_array().unwrap();
+        assert!(!folds.is_empty());
+        let evaluation_pair_ids = folds
+            .iter()
+            .flat_map(|fold| fold["evaluationPairIds"].as_array().unwrap())
+            .collect::<Vec<_>>();
+        assert!(
+            evaluation_pair_ids
+                .iter()
+                .any(|id| *id == &pairs[31]["pair_id"])
+        );
+        assert!(folds.iter().all(|fold| {
+            fold["historyMeetsMinimumDayClusters"] == true
+                && fold["historyMeetsMinimumEffectiveSampleSize"] == true
+                && fold["strictlyBeforeOrigin"] == true
+                && fold["selectionStatus"] == "unavailable_until_portfolio_timeline_complete"
+        }));
+        assert_eq!(
+            replay["rollingOrigin"]["finalHoldoutUsedForSelection"],
+            false
+        );
+        assert_eq!(replay["selectionAvailable"], false);
     }
 
     #[test]

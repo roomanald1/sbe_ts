@@ -104,13 +104,9 @@ impl RSocket for LifecycleResponder {
             ("POST", "/internal/orders/match") => {
                 let body = request.body.unwrap_or_default();
                 let quantity = body["quantity"].as_f64().unwrap_or_default();
-                let price = body["limit_price"].as_f64().unwrap_or_else(|| {
-                    if body["side"] == "buy" {
-                        100.0
-                    } else {
-                        101.0
-                    }
-                });
+                let price = body["limit_price"]
+                    .as_f64()
+                    .unwrap_or_else(|| if body["side"] == "buy" { 100.0 } else { 101.0 });
                 (
                     200,
                     serde_json::json!({
@@ -222,13 +218,14 @@ impl RSocket for LifecycleResponder {
             }
             ("GET", "/positions/barriers") => (
                 200,
-                serde_json::json!(self
-                    .barriers
-                    .lock()
-                    .unwrap_or_else(|poisoned| poisoned.into_inner())
-                    .values()
-                    .cloned()
-                    .collect::<Vec<_>>()),
+                serde_json::json!(
+                    self.barriers
+                        .lock()
+                        .unwrap_or_else(|poisoned| poisoned.into_inner())
+                        .values()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                ),
             ),
             ("POST", path)
                 if path.starts_with("/positions/orders/") && path.ends_with("/trigger") =>
@@ -547,7 +544,9 @@ async fn learning_json_request(
         .unwrap();
     let status = response.status().as_u16();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
-    let value = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+    let value = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+        serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())
+    });
     (status, value)
 }
 
@@ -931,8 +930,7 @@ async fn selected_exit_profiles_survive_global_fallback_updates_and_reach_barrie
             "complete"
         );
         assert_eq!(
-            position.strategy_decision.as_ref().unwrap()["strategy_parameters"]
-                ["trailing_activation_percent"],
+            position.strategy_decision.as_ref().unwrap()["strategy_parameters"]["trailing_activation_percent"],
             if strategy_name == "live-momentum" {
                 0.30
             } else {
@@ -940,8 +938,7 @@ async fn selected_exit_profiles_survive_global_fallback_updates_and_reach_barrie
             }
         );
         assert_eq!(
-            position.strategy_decision.as_ref().unwrap()["strategy_parameters"]
-                ["trailing_distance_percent"],
+            position.strategy_decision.as_ref().unwrap()["strategy_parameters"]["trailing_distance_percent"],
             if strategy_name == "live-momentum" {
                 0.10
             } else {
@@ -949,8 +946,7 @@ async fn selected_exit_profiles_survive_global_fallback_updates_and_reach_barrie
             }
         );
         assert_eq!(
-            position.strategy_decision.as_ref().unwrap()["strategy_parameters"]
-                ["breakeven_activation_percent"],
+            position.strategy_decision.as_ref().unwrap()["strategy_parameters"]["breakeven_activation_percent"],
             if strategy_name == "live-momentum" {
                 0.25
             } else {
@@ -1348,10 +1344,10 @@ async fn profile_trailing_barrier_update_survives_lost_ack_and_keeps_initial_ris
     );
     let recovered = state.settings.lock().await;
     let position = &recovered.strategy_positions["BTC-USDT"]["live-momentum"];
-    let adjustments = position.exit_parameter_provenance.as_ref().unwrap()
-        ["protection_adjustments"]
-        .as_array()
-        .unwrap();
+    let adjustments =
+        position.exit_parameter_provenance.as_ref().unwrap()["protection_adjustments"]
+            .as_array()
+            .unwrap();
     assert_eq!(adjustments.len(), 1);
     assert_eq!(adjustments[0]["request_id"], first_update["request_id"]);
     assert_eq!(adjustments[0]["recovered_from_durable_pm_barrier"], true);
@@ -1565,9 +1561,11 @@ async fn selected_entry_exit_outbox_and_sqlite_restart_keep_one_lifecycle() {
         let settings = state.settings.lock().await;
         assert_eq!(settings.orders.len(), order_count_before_replay);
         assert_eq!(settings.exploratory_event_reservations.len(), 1);
-        assert!(settings
-            .exploratory_event_reservations
-            .contains_key(&event_key));
+        assert!(
+            settings
+                .exploratory_event_reservations
+                .contains_key(&event_key)
+        );
     }
     {
         let mut settings = state.settings.lock().await;
@@ -2602,10 +2600,12 @@ async fn lost_pm_ack_replays_durable_entry_once_after_autotrader_settings_restar
     }
     let pending_order = pending_order.expect("durable entry reservation remains present");
     assert_eq!(pending_order.status, "submitting");
-    assert!(pending_order
-        .failure_reason
-        .as_deref()
-        .is_some_and(|reason| reason.starts_with("submission_pending_recovery:")));
+    assert!(
+        pending_order
+            .failure_reason
+            .as_deref()
+            .is_some_and(|reason| reason.starts_with("submission_pending_recovery:"))
+    );
     assert_eq!(
         proxy
             .dropped_submission_responses
@@ -2635,11 +2635,13 @@ async fn lost_pm_ack_replays_durable_entry_once_after_autotrader_settings_restar
         .find(|order| order.timestamp == pending_order.timestamp)
         .expect("restored Settings contains the same pending reservation");
     assert_eq!(restored_order.status, "submitting");
-    assert!(restored_order
-        .revalidation_snapshot
-        .as_ref()
-        .and_then(|snapshot| snapshot.submission_request.as_ref())
-        .is_some());
+    assert!(
+        restored_order
+            .revalidation_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.submission_request.as_ref())
+            .is_some()
+    );
     drop(state);
 
     let mut restarted_state = benchmark_precomputed_ingress_state("lost-pm-ack-restarted");
@@ -2746,9 +2748,11 @@ async fn lost_pm_ack_replays_durable_entry_once_after_autotrader_settings_restar
             .unwrap();
     let completed_trades = completed_pm_history.body["trades"].as_array().unwrap();
     assert_eq!(completed_trades.len(), 2);
-    assert!(completed_trades
-        .iter()
-        .all(|trade| trade["lifecycle"]["trade_id"] == identity.trade_id));
+    assert!(
+        completed_trades
+            .iter()
+            .all(|trade| trade["lifecycle"]["trade_id"] == identity.trade_id)
+    );
     let fill_ids = completed_trades
         .iter()
         .filter_map(|trade| trade["fill_id"].as_str())
@@ -3093,11 +3097,13 @@ async fn executable_path_restart_and_learning_gate_exclude_interrupted_trade_evi
         interrupted_audit["price_path_evidence"]["policy_evaluation_eligible"],
         false
     );
-    assert!(interrupted_audit["price_path_evidence"]["missing_coverage"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|reason| reason == "price_path_restart_interrupted"));
+    assert!(
+        interrupted_audit["price_path_evidence"]["missing_coverage"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "price_path_restart_interrupted")
+    );
 
     let mut pending_settings = Settings::default();
     let _ = queue_post_exit_observation(&mut pending_settings, &complete_audit);
@@ -3111,11 +3117,11 @@ async fn executable_path_restart_and_learning_gate_exclude_interrupted_trade_evi
     assert_eq!(pending["entry_context"]["entry_fill_costs_complete"], true);
 
     let make_learning_observation = |audit: &serde_json::Value,
-                                     event_id: &str,
+                                     _event_id: &str,
                                      pre_exit_complete: bool| {
-        let post_exit_path = (0..=30)
+        let post_exit_path = (0..=9)
             .map(|minute| {
-                let timestamp = exit_timestamp_ms + minute * 60_000;
+                let timestamp = exit_timestamp_ms + minute * 200_000;
                 let bid = 100.20 + minute as f64 * 0.001;
                 let mut quote = serde_json::json!({
                     "timestamp":timestamp,
@@ -3165,7 +3171,10 @@ async fn executable_path_restart_and_learning_gate_exclude_interrupted_trade_evi
             pre_exit_evidence["complete"] = serde_json::json!(false);
         }
         serde_json::json!({
-            "event_id":event_id,
+            "event_id":format!("exit-timing:{}", audit["trade_id"].as_str().unwrap()),
+            "trade_id":audit["trade_id"],
+            "canonical_lifecycle_identity":audit["canonical_lifecycle_identity"],
+            "canonical_identity_status":audit["canonical_identity_status"],
             "symbol":symbol,
             "strategy":strategy_name,
             "reason":"take-profit",
@@ -3189,30 +3198,18 @@ async fn executable_path_restart_and_learning_gate_exclude_interrupted_trade_evi
             "realized_r_evidence":audit["realized_r_evidence"],
             "independent_reconciliation":{"status":"pending","source":null,"evidence_epoch_id":null},
             "price_path":post_exit_path,
-            "price_path_evidence":{"schema_version":1,"complete":true,"sample_count":31,"fresh_sample_count":31,"fee_adjusted":false}
+            "price_path_evidence":{"schema_version":1,"complete":true,"sample_count":10,"fresh_sample_count":10,"fee_adjusted":false}
         })
     };
-    let complete_learning_observation = compact_exit_timing_feedback_for_delivery(
-        &make_learning_observation(&complete_audit, "fixture-exit-timing-complete", true),
-    )
-    .expect("complete deterministic path fits the existing bounded Learning payload");
-    assert!(
-        serde_json::to_vec(&complete_learning_observation)
-            .unwrap()
-            .len()
-            <= 15 * 1024
+    // This test supplies its deterministic paths inline. Durable reference
+    // capture and refetch are exercised by the cross-service integration test.
+    let complete_learning_observation =
+        make_learning_observation(&complete_audit, "fixture-exit-timing-complete", true);
+    let interrupted_learning_observation = make_learning_observation(
+        &interrupted_audit,
+        "fixture-exit-timing-restart-interrupted",
+        false,
     );
-    assert_eq!(
-        complete_learning_observation["history_path_compacted"],
-        serde_json::Value::Null
-    );
-    let interrupted_learning_observation =
-        compact_exit_timing_feedback_for_delivery(&make_learning_observation(
-            &interrupted_audit,
-            "fixture-exit-timing-restart-interrupted",
-            false,
-        ))
-        .expect("interrupted deterministic path is retained within the bounded contract");
     let mut accepted = 0;
     for observation in [
         complete_learning_observation,
@@ -3251,8 +3248,7 @@ async fn executable_path_restart_and_learning_gate_exclude_interrupted_trade_evi
     );
     assert_eq!(assessment["status"], "insufficient_evidence");
     assert_eq!(
-        assessment["metrics"]["coverage"]["executable_path_source_coverage_percent"]
-            ["sample_count"],
+        assessment["metrics"]["coverage"]["executable_path_source_coverage_percent"]["sample_count"],
         1
     );
     assert_eq!(
@@ -3275,15 +3271,19 @@ async fn executable_path_restart_and_learning_gate_exclude_interrupted_trade_evi
             .is_some(),
         "a single deterministic observation must not be presented as a policy metric"
     );
-    assert!(assessment["metrics"]["promotion_blockers"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .any(|blocker| blocker == "insufficient_complete_executable_path_observations"));
-    assert!(snapshot["exit_protection_policies"]
-        .as_array()
-        .unwrap()
-        .is_empty());
+    assert!(
+        assessment["metrics"]["promotion_blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|blocker| blocker == "insufficient_complete_executable_path_observations")
+    );
+    assert!(
+        snapshot["exit_protection_policies"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
 
     let _ = std::fs::remove_file(&snapshot_path);
     let _ = std::fs::remove_file(snapshot_path.with_extension("sqlite-wal"));

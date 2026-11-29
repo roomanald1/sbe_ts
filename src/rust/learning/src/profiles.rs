@@ -11,6 +11,25 @@ fn outcome_decay_weight(observed_at_ms: u64, now_ms: u64) -> f64 {
 
 type ExitPolicyProfileKey = (String, String, String, u64);
 
+struct ExitPolicyProfileEvaluation {
+    result: Result<Option<crate::exit_policy::ExitPolicyEvidence>, &'static str>,
+    complete_sample_count: usize,
+}
+
+fn is_profile_exit_policy_baseline_reason(reason: Option<&str>) -> bool {
+    matches!(
+        reason,
+        Some(
+            "profit-protection"
+                | "take-profit"
+                | "stop-loss"
+                | "trailing-stop"
+                | "breakeven-protection"
+                | "maximum-hold"
+        )
+    )
+}
+
 static EXIT_POLICY_EVALUATION_SLOT: std::sync::OnceLock<tokio::sync::Semaphore> =
     std::sync::OnceLock::new();
 
@@ -19,10 +38,7 @@ async fn evaluate_exit_policy_profiles(
     observations: &[serde_json::Value],
     cutoff_timestamp_ms: u64,
     _permit: tokio::sync::SemaphorePermit<'static>,
-) -> BTreeMap<
-    ExitPolicyProfileKey,
-    Result<Option<crate::exit_policy::ExitPolicyEvidence>, &'static str>,
-> {
+) -> BTreeMap<ExitPolicyProfileKey, ExitPolicyProfileEvaluation> {
     use crate::exit_policy::{
         observation_matches_profile_version, parse_exit_policy_observation_for_profile,
         quote_path_bytes_for_rows, replay_observation_path_bytes, replay_observation_path_rows,
@@ -50,10 +66,7 @@ async fn evaluate_exit_policy_profiles(
                         &profile.profile_id,
                         profile.version,
                     )
-                    && matches!(
-                        observation["reason"].as_str(),
-                        Some("profit-protection" | "take-profit" | "stop-loss")
-                    )
+                    && is_profile_exit_policy_baseline_reason(observation["reason"].as_str())
             })
             .cloned()
             .collect::<Vec<_>>();
@@ -70,7 +83,13 @@ async fn evaluate_exit_policy_profiles(
             )
         });
         if matching.len() > crate::exit_timing_path::MAX_PROFILE_EVENTS {
-            results.insert(key, Err("exit_policy_profile_event_limit_exceeded"));
+            results.insert(
+                key,
+                ExitPolicyProfileEvaluation {
+                    result: Err("exit_policy_profile_event_limit_exceeded"),
+                    complete_sample_count: 0,
+                },
+            );
             continue;
         }
 
@@ -140,12 +159,19 @@ async fn evaluate_exit_policy_profiles(
             // retained value is the optimizer's compact typed quote vector.
             drop(hydrated);
         }
+        let complete_sample_count = crate::exit_policy::unique_replay_observation_count(&samples);
         let result = if let Some(reason) = failure {
             Err(reason)
         } else {
             Ok(select_exit_policy_from_samples(samples, &profile.strategy))
         };
-        results.insert(key, result);
+        results.insert(
+            key,
+            ExitPolicyProfileEvaluation {
+                result,
+                complete_sample_count,
+            },
+        );
     }
     results
 }
@@ -621,7 +647,10 @@ pub(super) async fn get_decision_snapshot(
                         profile.profile_id.clone(),
                         profile.version,
                     ),
-                    Err("exit_policy_evaluation_slot_unavailable"),
+                    ExitPolicyProfileEvaluation {
+                        result: Err("exit_policy_evaluation_slot_unavailable"),
+                        complete_sample_count: 0,
+                    },
                 )
             })
             .collect(),
@@ -821,7 +850,8 @@ pub(super) async fn get_decision_snapshot(
             profile.version,
         );
         let evaluation = exit_policy_results.get(&key);
-        let evidence = evaluation.and_then(|result| result.as_ref().ok().and_then(Option::as_ref));
+        let evidence = evaluation
+            .and_then(|evaluation| evaluation.result.as_ref().ok().and_then(Option::as_ref));
         let Some(evidence) = evidence else {
             let mut assessment = crate::exit_policy::unavailable_exit_policy_assessment_for_profile(
                 state.exit_timing_observations.values(),
@@ -831,7 +861,11 @@ pub(super) async fn get_decision_snapshot(
                 profile.version,
                 snapshot_now_ms,
             );
-            if let Some(Err(blocker)) = evaluation {
+            if let Some(ExitPolicyProfileEvaluation {
+                result: Err(blocker),
+                ..
+            }) = evaluation
+            {
                 assessment
                     .metrics
                     .promotion_blockers
@@ -843,6 +877,27 @@ pub(super) async fn get_decision_snapshot(
                     .metrics
                     .promotion_blockers
                     .push("profile_changed_during_exit_path_evaluation".to_owned());
+            } else if let Some(evaluation) = evaluation {
+                // Compact durable-path references cannot be parsed as replay
+                // samples. Preserve the exact count produced after hydration
+                // so insufficient-N assessments report their real evidence.
+                assessment.sample_count = evaluation.complete_sample_count;
+                if let Some(coverage) = assessment
+                    .metrics
+                    .coverage
+                    .get_mut("complete_replay_input_coverage_percent")
+                {
+                    coverage.sample_count = evaluation.complete_sample_count;
+                    coverage.status = if evaluation.complete_sample_count == 0 {
+                        strategy::ExitPolicyMetricCoverageStatus::Unavailable
+                    } else {
+                        strategy::ExitPolicyMetricCoverageStatus::Partial
+                    };
+                    coverage.reason = Some(
+                        "complete replay samples were counted after durable path hydration; insufficient sample count prevents candidate selection"
+                            .to_owned(),
+                    );
+                }
             }
             exit_policy_assessments.push(assessment);
             continue;
@@ -1696,6 +1751,36 @@ mod tests {
             );
         }
         state
+    }
+
+    #[test]
+    fn policy_controlled_exit_reasons_remain_available_to_candidate_replay() {
+        for reason in [
+            "stop-loss",
+            "take-profit",
+            "profit-protection",
+            "trailing-stop",
+            "breakeven-protection",
+            "maximum-hold",
+        ] {
+            assert!(
+                is_profile_exit_policy_baseline_reason(Some(reason)),
+                "policy-controlled close reason {reason} must reach profile replay"
+            );
+        }
+        for reason in [
+            "thesis-failure",
+            "strategy-disabled",
+            "research-regime-exit",
+            "strategy-monthly-rebalance",
+            "manual",
+        ] {
+            assert!(
+                !is_profile_exit_policy_baseline_reason(Some(reason)),
+                "non-policy close reason {reason} must remain outside candidate replay"
+            );
+        }
+        assert!(!is_profile_exit_policy_baseline_reason(None));
     }
 
     #[test]

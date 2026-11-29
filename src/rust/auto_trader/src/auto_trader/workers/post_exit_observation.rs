@@ -1295,6 +1295,59 @@ mod post_exit_feedback_tests {
     }
 
     #[test]
+    fn compact_feedback_preserves_learning_profile_and_durable_path_identity() {
+        let event = serde_json::json!({
+            "event_id":"exit-timing:autotrader:v1:trade:1-42:3",
+            "trade_id":"autotrader:v1:trade:1-42:3",
+            "decision_id":"decision-42",
+            "canonical_lifecycle_identity":{
+                "schema_version":1,
+                "trade_id":"autotrader:v1:trade:1-42:3"
+            },
+            "canonical_identity_status":"complete",
+            "pre_exit_price_path_evidence":{
+                "active_path_epoch":"path-epoch-7",
+                "complete":true
+            },
+            "entry_context":{
+                "strategy_decision":{
+                    "learning_profile_id":"profile-9",
+                    "learning_profile_version":12
+                }
+            },
+            "exit_return_percent":-0.5,
+            "post_exit_return_percent":0.1,
+            "missed_return_percent":0.1,
+            "pre_exit_price_path":[],
+            "price_path":[],
+            "price_path_evidence":{"complete":true}
+        });
+
+        let payload = compact_exit_timing_feedback_for_delivery(&event).unwrap();
+
+        assert_eq!(payload["event_id"], event["event_id"]);
+        assert_eq!(
+            payload["canonical_lifecycle_identity"]["trade_id"],
+            event["trade_id"]
+        );
+        assert_eq!(payload["decision_id"], "decision-42");
+        assert_eq!(
+            payload["entry_context"]["strategy_decision"]["learning_profile_id"],
+            "profile-9"
+        );
+        assert_eq!(
+            payload["entry_context"]["strategy_decision"]["learning_profile_version"],
+            12
+        );
+        assert_eq!(
+            payload["pre_exit_price_path_evidence"]["active_path_epoch"],
+            "path-epoch-7"
+        );
+        assert_eq!(payload["pre_exit_price_path_evidence"]["complete"], true);
+        assert_eq!(payload["price_path_evidence"]["complete"], true);
+    }
+
+    #[test]
     fn exit_timing_outbox_persists_attempt_error_ack_and_queue_lag() {
         let mut settings = Settings::default();
         settings.exit_timing_feedback_outbox = vec![serde_json::json!({
