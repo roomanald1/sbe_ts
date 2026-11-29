@@ -87,6 +87,7 @@ fn decode_trade_price_sample(
             quote_source_epoch,
             quote_source_cursor,
             quote_source_record_id,
+            fee_schedule_reference: None,
         });
     }
     let (version, sample): (u8, TradePriceSample) = rmp_serde::from_slice(payload)?;
@@ -1284,8 +1285,19 @@ fn read_trade_price_path_page(
     let has_more = rows.len() > limit;
     let rows = rows.into_iter().take(limit).collect::<Vec<_>>();
     let mut samples = Vec::with_capacity(rows.len());
+    let mut fee_schedule_events = BTreeMap::<String, serde_json::Value>::new();
     for (cursor, epoch, sequence, timestamp, sample) in rows {
-        let sample = serde_json::to_value(sample).map_err(settings_persistence_error)?;
+        let mut sample = serde_json::to_value(sample).map_err(settings_persistence_error)?;
+        if let Some((event_id, event)) = compact_path_fee_schedule_reference(&mut sample) {
+            if fee_schedule_events
+                .get(&event_id)
+                .is_some_and(|existing| existing != &event)
+            {
+                sample["fee_schedule_reference"]["status"] = serde_json::json!("mismatched");
+            } else {
+                fee_schedule_events.insert(event_id, event);
+            }
+        }
         samples.push(serde_json::json!({
             "cursor":cursor,"path_epoch":epoch,"sequence":sequence,"timestamp_ms":timestamp,"sample":sample
         }));
@@ -1408,7 +1420,9 @@ fn read_trade_price_path_page(
         "post_exit_coverage":post_exit_coverage,
         "lifetime_excursion_evidence":lifetime_excursion_evidence,
         "replay_eligibility":replay_eligibility,
-        "samples":samples,"next_timestamp_ms":if has_more {next_timestamp_ms} else {None},
+        "samples":samples,
+        "fee_schedule_events":fee_schedule_events.values().collect::<Vec<_>>(),
+        "next_timestamp_ms":if has_more {next_timestamp_ms} else {None},
         "next_cursor":if has_more {next_cursor} else {None},"has_more":has_more
     }))
 }
@@ -1593,9 +1607,10 @@ fn read_trade_price_path_post_exit_page(
 
     let row_limit_more = rows.len() > limit;
     let mut samples = Vec::with_capacity(rows.len().min(limit));
+    let mut fee_schedule_events = BTreeMap::<String, serde_json::Value>::new();
     let mut byte_limit_more = false;
     for (cursor, path_epoch, sequence, timestamp_ms, sample_json) in rows.into_iter().take(limit) {
-        let sample: serde_json::Value =
+        let mut sample: serde_json::Value =
             serde_json::from_str(&sample_json).map_err(settings_persistence_error)?;
         if sample["epoch"].as_str() != Some(path_epoch.as_str())
             || sample["sequence"].as_i64() != Some(sequence)
@@ -1606,6 +1621,17 @@ fn read_trade_price_path_post_exit_page(
                 "Persisted post-exit sample provenance does not match its trade/event/epoch row"
                     .into(),
             ));
+        }
+        let mut candidate_fee_schedule_events = fee_schedule_events.clone();
+        if let Some((event_id, event)) = compact_path_fee_schedule_reference(&mut sample) {
+            if candidate_fee_schedule_events
+                .get(&event_id)
+                .is_some_and(|existing| existing != &event)
+            {
+                sample["fee_schedule_reference"]["status"] = serde_json::json!("mismatched");
+            } else {
+                candidate_fee_schedule_events.insert(event_id, event);
+            }
         }
         let row = serde_json::json!({
             "cursor":cursor,
@@ -1619,6 +1645,7 @@ fn read_trade_price_path_post_exit_page(
         let candidate = serde_json::json!({
             "schema_version":1,"scope":"post_exit","trade_id":trade_id,"event_id":event_id,
             "coverage":coverage,"samples":candidate_samples,"total_sample_count":total_sample_count,
+            "fee_schedule_events":candidate_fee_schedule_events.values().collect::<Vec<_>>(),
             "next_timestamp_ms":timestamp_ms,"next_cursor":cursor,"has_more":true,
             "maximum_page_rows":MAX_POST_EXIT_PATH_PAGE_SIZE,
             "maximum_page_bytes":MAX_TRADE_PRICE_PATH_PAGE_BYTES
@@ -1635,6 +1662,7 @@ fn read_trade_price_path_post_exit_page(
             break;
         }
         samples.push(row);
+        fee_schedule_events = candidate_fee_schedule_events;
     }
     let has_more = row_limit_more || byte_limit_more;
     let tail = samples.last();
@@ -1647,6 +1675,7 @@ fn read_trade_price_path_post_exit_page(
     let page = serde_json::json!({
         "schema_version":1,"scope":"post_exit","trade_id":trade_id,"event_id":event_id,
         "coverage":coverage,"samples":samples,"total_sample_count":total_sample_count,
+        "fee_schedule_events":fee_schedule_events.values().collect::<Vec<_>>(),
         "next_timestamp_ms":next_timestamp_ms,"next_cursor":next_cursor,"has_more":has_more,
         "maximum_page_rows":MAX_POST_EXIT_PATH_PAGE_SIZE,
         "maximum_page_bytes":MAX_TRADE_PRICE_PATH_PAGE_BYTES
@@ -1953,6 +1982,19 @@ async fn post_trade_price_path_what_if(
 }
 
 type DurablePathSampleRow = (i64, String, i64, i64, Vec<u8>);
+
+fn compact_path_fee_schedule_reference(
+    sample: &mut serde_json::Value,
+) -> Option<(String, serde_json::Value)> {
+    let reference = sample["fee_schedule_reference"].as_object_mut()?;
+    let event = reference.remove("schedule_event")?;
+    let event_id = event["event_id"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())?
+        .to_owned();
+    reference.insert("schedule_event_id".to_owned(), serde_json::json!(event_id));
+    Some((event_id, event))
+}
 
 fn read_durable_path_sample_page(
     connection: &rusqlite::Connection,
@@ -5211,6 +5253,7 @@ mod trade_price_path_persistence_tests {
             quote_source_epoch: Some("pex-epoch".into()),
             quote_source_cursor: Some(sequence),
             quote_source_record_id: Some(format!("quote-{sequence}")),
+            fee_schedule_reference: None,
         }
     }
 
@@ -5381,6 +5424,16 @@ mod trade_price_path_persistence_tests {
         let mut full = sample(17, 42_000, "path-epoch-bits");
         full.bid = f64::from_bits(0x4059_1eb8_51eb_851f);
         full.ask = f64::from_bits(0x4059_1eb8_51eb_8520);
+        full.fee_schedule_reference = Some(serde_json::json!({
+            "status":"matched",
+            "quote_timestamp_ms":full.timestamp,
+            "fee_schedule_id":"v35-paper-sim-spot",
+            "fee_schedule_version":"v1",
+            "exit_order_class":"taker",
+            "applied_rate":0.001,
+            "fee_currency":"USDT",
+            "schedule_event":{"source_cursor":1214}
+        }));
         let compact = encode_trade_price_sample(&full).unwrap();
         let legacy = serde_json::to_vec(&full).unwrap();
         let compact_v1 = encode_trade_price_sample_v1(&full).unwrap();
@@ -5403,9 +5456,11 @@ mod trade_price_path_persistence_tests {
         assert_eq!(decoded.quote_source_epoch, full.quote_source_epoch);
         assert_eq!(decoded.quote_source_cursor, full.quote_source_cursor);
         assert_eq!(decoded.quote_source_record_id, full.quote_source_record_id);
+        assert_eq!(decoded.fee_schedule_reference, full.fee_schedule_reference);
         let v1_decoded = decode_trade_price_sample(&compact_v1).unwrap();
         assert_eq!(v1_decoded.bid.to_bits(), full.bid.to_bits());
         assert_eq!(v1_decoded.ask.to_bits(), full.ask.to_bits());
+        assert_eq!(v1_decoded.fee_schedule_reference, None);
         let legacy_decoded = decode_trade_price_sample(&legacy).unwrap();
         assert_eq!(legacy_decoded.bid.to_bits(), full.bid.to_bits());
         assert_eq!(legacy_decoded.ask.to_bits(), full.ask.to_bits());
@@ -5640,7 +5695,7 @@ mod trade_price_path_persistence_tests {
         let mut settings = Settings::default();
         let mut position = TraderPosition::default();
         position.trade_id = Some(trade_id.into());
-        position.price_path_epoch = Some(epoch);
+        position.price_path_epoch = Some(epoch.clone());
         position.entry_timestamp_ms = entry_timestamp_ms;
         position.price_path_total_samples = sequence;
         position.price_path_finalized = true;
@@ -5667,7 +5722,60 @@ mod trade_price_path_persistence_tests {
         connection
             .execute(
                 "INSERT INTO trade_price_path_replay_context(trade_id,event_id,payload) VALUES(?1,?2,?3)",
-                rusqlite::params![trade_id, "multi-day-event", "{}"],
+                rusqlite::params![trade_id, "multi-day-event", r#"{"event_id":"multi-day-event"}"#],
+            )
+            .unwrap();
+        // Give replay an independently complete, identified post-exit fixture
+        // so this test reaches the pre-exit one-second-resolution gate.
+        let post_exit_start = multi_day_end + 1_000;
+        let post_exit_samples = (0..=30)
+            .map(|minute| {
+                let timestamp = post_exit_start + minute * POST_EXIT_SAMPLE_INTERVAL_MS;
+                let post_exit_sequence = sequence + minute + 1;
+                let sample = sample(post_exit_sequence, timestamp, &epoch);
+                (
+                    post_exit_sequence,
+                    timestamp,
+                    serde_json::to_string(&sample).unwrap(),
+                )
+            })
+            .collect::<Vec<_>>();
+        for (post_exit_sequence, timestamp, payload) in &post_exit_samples {
+            connection
+                .execute(
+                    "INSERT INTO trade_price_path_post_exit_samples
+                        (trade_id,event_id,path_epoch,sequence,timestamp_ms,sample_json)
+                     VALUES(?1,?2,?3,?4,?5,?6)",
+                    rusqlite::params![
+                        trade_id,
+                        "multi-day-event",
+                        epoch,
+                        *post_exit_sequence as i64,
+                        *timestamp as i64,
+                        payload
+                    ],
+                )
+                .unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO trade_price_path_post_exit_segments(
+                    trade_id,event_id,path_epoch,sample_count,first_sequence,last_sequence,
+                    first_timestamp_ms,last_timestamp_ms,maximum_gap_ms,sample_interval_ms,
+                    complete,missing_reasons_json
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,1,'[]')",
+                rusqlite::params![
+                    trade_id,
+                    "multi-day-event",
+                    epoch,
+                    post_exit_samples.len() as i64,
+                    post_exit_samples.first().unwrap().0 as i64,
+                    post_exit_samples.last().unwrap().0 as i64,
+                    post_exit_samples.first().unwrap().1 as i64,
+                    post_exit_samples.last().unwrap().1 as i64,
+                    POST_EXIT_SAMPLE_INTERVAL_MS as i64,
+                    POST_EXIT_SAMPLE_INTERVAL_MS as i64
+                ],
             )
             .unwrap();
         let page = read_trade_price_path_page(&path, trade_id, None, None, 1).unwrap();
@@ -5783,7 +5891,7 @@ mod trade_price_path_persistence_tests {
     }
 
     #[test]
-    fn short_trade_keeps_fine_pre_exit_and_separate_minute_post_exit_path() {
+    fn open_close_post_exit_lifecycle_keeps_identified_path_through_configured_horizon() {
         let path = temporary_database_path();
         let connection = rusqlite::Connection::open(&path).unwrap();
         let trade_id = "trade-path-short";
@@ -5798,9 +5906,38 @@ mod trade_price_path_persistence_tests {
         ];
         // This includes the agreed ten-minute minimum and exercises the full
         // current thirty-minute post-exit continuation contract.
-        let post_exit_samples = (1..=30)
+        let schedule_event = serde_json::json!({
+            "schema_version":"paper_exchange_financial_evidence:v1",
+            "event_type":"fee_schedule",
+            "event_id":"paper-fee-schedule:v35-paper-sim-spot:v1:BTC-USDT",
+            "source_system":"paper_exchange_simulator_configuration",
+            "source_epoch":"pex-fee-epoch-1",
+            "source_cursor":77,
+            "source_record_id":"configured-fee-schedule:v35-paper-sim-spot:v1:BTC-USDT",
+            "source_timestamp_utc_ms":entry_timestamp_ms,
+            "fee_schedule_id":"v35-paper-sim-spot",
+            "fee_schedule_version":"v1",
+            "symbol":"BTC-USDT",
+            "effective_from_utc_ms":entry_timestamp_ms,
+            "effective_to_utc_ms":null,
+            "maker_rate":0.0008,
+            "taker_rate":0.001
+        });
+        let mut post_exit_samples = (1..=30)
             .map(|minute| sample(2 + minute, exit_timestamp_ms + minute * 60_000, &epoch))
             .collect::<Vec<_>>();
+        post_exit_samples[0].fee_schedule_reference = Some(serde_json::json!({
+            "status":"matched",
+            "quote_timestamp_ms":exit_timestamp_ms + 60_000,
+            "symbol":"BTC-USDT",
+            "fee_schedule_id":"v35-paper-sim-spot",
+            "fee_schedule_version":"v1",
+            "exit_order_class":"taker",
+            "applied_rate":0.001,
+            "fee_currency":"USDT",
+            "fee_currency_conversion":null,
+            "schedule_event":schedule_event
+        }));
         let mut settings = Settings::default();
         settings.post_exit_observations.push(serde_json::json!({
             "event_id":event_id,
@@ -5865,6 +6002,33 @@ mod trade_price_path_persistence_tests {
         assert_eq!(first_page["samples"].as_array().unwrap().len(), 10);
         assert_eq!(first_page["samples"][0]["sequence"], 3);
         assert_eq!(first_page["samples"][0]["path_epoch"], epoch);
+        assert_eq!(
+            first_page["samples"][0]["sample"]["timestamp"],
+            exit_timestamp_ms + 60_000
+        );
+        assert_eq!(first_page["samples"][0]["sample"]["epoch"], epoch);
+        assert_eq!(
+            first_page["samples"][0]["sample"]["quote_source_system"],
+            "paper_exchange"
+        );
+        assert_eq!(
+            first_page["samples"][0]["sample"]["quote_source_epoch"],
+            "pex-epoch"
+        );
+        assert_eq!(first_page["samples"][0]["sample"]["quote_source_cursor"], 3);
+        assert_eq!(
+            first_page["samples"][0]["sample"]["quote_source_record_id"],
+            "quote-3"
+        );
+        assert_eq!(
+            first_page["samples"][0]["sample"]["fee_schedule_reference"]["schedule_event_id"],
+            "paper-fee-schedule:v35-paper-sim-spot:v1:BTC-USDT"
+        );
+        assert_eq!(
+            first_page["fee_schedule_events"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(first_page["fee_schedule_events"][0]["source_cursor"], 77);
         assert_eq!(first_page["has_more"], true);
         let second_page = read_trade_price_path_post_exit_page(
             &path,
@@ -5890,6 +6054,19 @@ mod trade_price_path_persistence_tests {
         assert_eq!(last_page["samples"].as_array().unwrap().len(), 10);
         assert_eq!(last_page["samples"][0]["sequence"], 23);
         assert_eq!(last_page["has_more"], false);
+        assert_eq!(last_page["samples"][9]["sequence"], 32);
+        assert_eq!(
+            last_page["samples"][9]["sample"]["timestamp"],
+            observe_at_ms
+        );
+        assert_eq!(
+            last_page["samples"][9]["sample"]["quote_source_epoch"],
+            "pex-epoch"
+        );
+        assert_eq!(
+            last_page["samples"][9]["sample"]["quote_source_record_id"],
+            "quote-32"
+        );
         let wrong_event_page = read_trade_price_path_post_exit_page(
             &path,
             trade_id,
@@ -5932,6 +6109,23 @@ mod trade_price_path_persistence_tests {
 
         let page = read_trade_price_path_page(&path, trade_id, None, None, 20).unwrap();
         assert_eq!(page["history_complete"], true);
+        assert_eq!(page["capture_policy"]["fine_interval_ms"], 1_000);
+        assert_eq!(page["capture_policy"]["post_exit_interval_ms"], 60_000);
+        assert_eq!(page["samples"][0]["sample"]["source_fresh"], true);
+        assert_eq!(page["samples"][0]["sample"]["epoch"], epoch);
+        assert_eq!(
+            page["samples"][0]["sample"]["quote_source_system"],
+            "paper_exchange"
+        );
+        assert_eq!(
+            page["samples"][0]["sample"]["quote_source_epoch"],
+            "pex-epoch"
+        );
+        assert_eq!(page["samples"][0]["sample"]["quote_source_cursor"], 1);
+        assert_eq!(
+            page["samples"][0]["sample"]["quote_source_record_id"],
+            "quote-1"
+        );
         assert_eq!(page["replay_eligibility"]["status"], "eligible");
         assert_eq!(
             page["replay_eligibility"]["pre_exit_maximum_observed_gap_ms"],
@@ -5944,6 +6138,7 @@ mod trade_price_path_persistence_tests {
         assert_eq!(page["post_exit_coverage"]["complete"], true);
         assert_eq!(page["post_exit_coverage"]["sampling_interval_ms"], 60_000);
         assert_eq!(page["post_exit_coverage"]["sample_count"], 30);
+        assert_eq!(observe_at_ms - exit_timestamp_ms, 30 * 60_000);
 
         drop(connection);
         let _ = std::fs::remove_file(&path);

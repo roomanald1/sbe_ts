@@ -294,6 +294,7 @@ mod tests {
                 .map(|index| LearningOutcome {
                     observed_at_ms: index as u64 + 1,
                     source_event_id: None,
+                    source_insight_event_id: None,
                     net_return_percent: 0.25,
                     evidence_group_id: Some(format!("group-{index}")),
                     independence_block_id: None,
@@ -538,6 +539,7 @@ mod tests {
         LearningOutcome {
             observed_at_ms,
             source_event_id: None,
+            source_insight_event_id: None,
             net_return_percent: 0.0,
             evidence_group_id: None,
             independence_block_id: None,

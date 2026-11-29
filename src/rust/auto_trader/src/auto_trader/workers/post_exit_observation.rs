@@ -137,6 +137,8 @@ async fn collect_due_post_exit_observations(state: &AutoTraderState) -> Result<(
             .as_array()
             .cloned()
             .unwrap_or_default();
+        let fee_schedule_reference =
+            resolve_counterfactual_fee_schedule_reference(symbol, book_updated_at, "taker").await;
         let path_epoch = observation["pre_exit_price_path_evidence"]["active_path_epoch"].clone();
         if path_epoch.as_str().is_none_or(str::is_empty) {
             defer_post_exit_observation(
@@ -171,15 +173,35 @@ async fn collect_due_post_exit_observations(state: &AutoTraderState) -> Result<(
             "quote_source_epoch": market["source_epoch"],
             "quote_source_cursor": market["source_cursor"],
             "quote_source_record_id": market["source_record_id"],
+            "fee_schedule_reference": fee_schedule_reference,
         });
-        if price_path
-            .last()
-            .is_none_or(|last| last["timestamp"].as_u64() != Some(book_updated_at))
-        {
-            price_path.push(sample);
+        let mut quote_conflict = false;
+        match price_path.last_mut() {
+            None => price_path.push(sample),
+            Some(last)
+                if last["timestamp"]
+                    .as_u64()
+                    .is_some_and(|timestamp| timestamp < book_updated_at) =>
+            {
+                price_path.push(sample)
+            }
+            Some(last) if last["timestamp"].as_u64() == Some(book_updated_at) => {
+                if last["bid"] != sample["bid"]
+                    || last["ask"] != sample["ask"]
+                    || last["quote_source_record_id"] != sample["quote_source_record_id"]
+                    || last["quote_source_epoch"] != sample["quote_source_epoch"]
+                    || last["quote_source_cursor"] != sample["quote_source_cursor"]
+                {
+                    quote_conflict = true;
+                } else if last["fee_schedule_reference"].is_null()
+                    && !sample["fee_schedule_reference"].is_null()
+                {
+                    last["fee_schedule_reference"] = sample["fee_schedule_reference"].clone();
+                }
+            }
+            Some(_) => quote_conflict = true,
         }
         let mut quotes_by_timestamp = std::collections::BTreeMap::new();
-        let mut quote_conflict = false;
         for quote in observation["pre_exit_price_path"]
             .as_array()
             .into_iter()
@@ -304,6 +326,7 @@ async fn collect_due_post_exit_observations(state: &AutoTraderState) -> Result<(
         let max_allowed_gap_ms = POST_EXIT_SAMPLE_INTERVAL_MS.saturating_mul(2);
         let path_coverage_complete = post_exit_path_coverage_complete(
             &price_path,
+            path_epoch.as_str().unwrap_or_default(),
             path_returns.len(),
             completed,
             observation["path_restart_interrupted"].as_bool() == Some(true),
@@ -494,6 +517,7 @@ fn post_exit_sample_has_valid_freshness(sample: &serde_json::Value) -> bool {
 
 fn post_exit_path_coverage_complete(
     price_path: &[serde_json::Value],
+    expected_path_epoch: &str,
     usable_sample_count: usize,
     completed: bool,
     restart_interrupted: bool,
@@ -507,6 +531,28 @@ fn post_exit_path_coverage_complete(
         .filter_map(|sample| sample["timestamp"].as_u64())
         .collect::<Vec<_>>();
     let strictly_increasing = timestamps.windows(2).all(|window| window[0] < window[1]);
+    let source_identity_consistent = !expected_path_epoch.trim().is_empty()
+        && price_path.iter().all(|sample| {
+            post_exit_sample_has_valid_freshness(sample)
+                && sample["epoch"]
+                    .as_str()
+                    .is_some_and(|epoch| epoch == expected_path_epoch)
+                && sample["sequence"]
+                    .as_u64()
+                    .is_some_and(|sequence| sequence > 0)
+        })
+        && price_path.windows(2).all(|window| {
+            window[0]["quote_source_system"] == window[1]["quote_source_system"]
+                && window[0]["quote_source_epoch"] == window[1]["quote_source_epoch"]
+                && window[0]["quote_source_cursor"]
+                    .as_u64()
+                    .zip(window[1]["quote_source_cursor"].as_u64())
+                    .is_some_and(|(previous, current)| current > previous)
+                && window[0]["sequence"]
+                    .as_u64()
+                    .zip(window[1]["sequence"].as_u64())
+                    .is_some_and(|(previous, current)| current == previous.saturating_add(1))
+        });
     let maximum_gap_ms = timestamps
         .windows(2)
         .map(|window| window[1].saturating_sub(window[0]))
@@ -516,6 +562,7 @@ fn post_exit_path_coverage_complete(
         && !restart_interrupted
         && !price_path.is_empty()
         && usable_sample_count == price_path.len()
+        && source_identity_consistent
         && timestamps.len() == price_path.len()
         && strictly_increasing
         && timestamps.first().is_some_and(|first| {
@@ -974,6 +1021,8 @@ mod post_exit_feedback_tests {
             "timestamp": timestamp,
             "bid": 99.9,
             "ask": 100.1,
+            "epoch":"active-path-epoch",
+            "sequence":timestamp / 1_000,
             "source_updated_at_ms": source_updated_at_ms,
             "source_fresh": true,
             "quote_source_system":"paper_exchange",
@@ -996,6 +1045,7 @@ mod post_exit_feedback_tests {
             .count();
         post_exit_path_coverage_complete(
             path,
+            "active-path-epoch",
             usable_sample_count,
             true,
             false,
@@ -1039,6 +1089,114 @@ mod post_exit_feedback_tests {
     }
 
     #[test]
+    fn post_exit_completion_requires_one_source_and_contiguous_identified_quotes() {
+        let ordered = vec![
+            executable_path_sample(1_000, 1_000),
+            executable_path_sample(2_000, 2_000),
+            executable_path_sample(3_000, 3_000),
+        ];
+        assert!(path_is_complete(&ordered));
+
+        // The coverage predicate must independently reject missing provenance,
+        // even if a caller supplies an incorrect usable-sample count.
+        let mut missing_identity = ordered.clone();
+        missing_identity[1]["quote_source_cursor"] = serde_json::Value::Null;
+        assert!(!post_exit_path_coverage_complete(
+            &missing_identity,
+            "active-path-epoch",
+            missing_identity.len(),
+            true,
+            false,
+            3_000,
+            1_000,
+            3_000,
+            1_000,
+        ));
+
+        let mut changed_source_epoch = ordered.clone();
+        changed_source_epoch[2]["quote_source_epoch"] = serde_json::json!("restarted-epoch");
+        assert!(!path_is_complete(&changed_source_epoch));
+
+        let mut changed_path_epoch = ordered.clone();
+        for sample in &mut changed_path_epoch {
+            sample["epoch"] = serde_json::json!("other-path-epoch");
+        }
+        assert!(!path_is_complete(&changed_path_epoch));
+
+        let mut missing_path_epoch = ordered.clone();
+        missing_path_epoch[1]["epoch"] = serde_json::Value::Null;
+        assert!(!path_is_complete(&missing_path_epoch));
+
+        let mut discontinuous_sequence = ordered.clone();
+        discontinuous_sequence[2]["sequence"] = serde_json::json!(9);
+        assert!(!path_is_complete(&discontinuous_sequence));
+
+        let mut repeated_cursor = ordered;
+        repeated_cursor[2]["quote_source_cursor"] =
+            repeated_cursor[1]["quote_source_cursor"].clone();
+        assert!(!path_is_complete(&repeated_cursor));
+    }
+
+    #[test]
+    fn post_exit_capture_covers_the_configured_thirty_minute_horizon() {
+        let exit_timestamp_ms = 10_000_u64;
+        let expected_last_at_ms = exit_timestamp_ms + POST_EXIT_OBSERVATION_HORIZON_MS;
+        // The first source event must be strictly after exit; the final event
+        // reaches the configured observation horizon using the 60s cadence.
+        let path = (0..=30)
+            .map(|minute| {
+                let timestamp = exit_timestamp_ms + 1_000 + minute * POST_EXIT_SAMPLE_INTERVAL_MS;
+                let mut sample = executable_path_sample(timestamp, timestamp);
+                sample["sequence"] = serde_json::json!(minute + 1);
+                sample["quote_source_cursor"] = serde_json::json!(minute + 1);
+                sample
+            })
+            .collect::<Vec<_>>();
+        let usable_sample_count = path
+            .iter()
+            .filter(|sample| post_exit_sample_has_valid_freshness(sample))
+            .count();
+        assert_eq!(path.len(), 31);
+        assert_eq!(
+            path.last().unwrap()["timestamp"],
+            expected_last_at_ms + 1_000
+        );
+        assert!(post_exit_path_coverage_complete(
+            &path,
+            "active-path-epoch",
+            usable_sample_count,
+            true,
+            false,
+            expected_last_at_ms + 1_000,
+            exit_timestamp_ms,
+            expected_last_at_ms,
+            POST_EXIT_SAMPLE_INTERVAL_MS * 2,
+        ));
+
+        let gapped_path = path
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !(8..=12).contains(index))
+            .map(|(_, sample)| sample.clone())
+            .collect::<Vec<_>>();
+        let gapped_usable_count = gapped_path
+            .iter()
+            .filter(|sample| post_exit_sample_has_valid_freshness(sample))
+            .count();
+        assert!(!post_exit_path_coverage_complete(
+            &gapped_path,
+            "active-path-epoch",
+            gapped_usable_count,
+            false,
+            false,
+            expected_last_at_ms + 1_000,
+            exit_timestamp_ms,
+            expected_last_at_ms,
+            POST_EXIT_SAMPLE_INTERVAL_MS * 2,
+        ));
+    }
+
+    #[test]
     fn a_pre_exit_or_equal_timestamp_quote_is_not_post_exit_evidence() {
         assert!(!is_post_exit_source_quote(2_000, None));
         assert!(!is_post_exit_source_quote(2_000, Some(1_999)));
@@ -1059,6 +1217,7 @@ mod post_exit_feedback_tests {
             .count();
         assert!(!post_exit_path_coverage_complete(
             &ordered,
+            "active-path-epoch",
             usable_sample_count,
             true,
             true,

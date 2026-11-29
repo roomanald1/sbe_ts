@@ -570,6 +570,7 @@ async fn evaluate_position_exit(
         (Some(1), _, _, _) => Some(false),
         _ => None,
     };
+    let path_quote_timestamp_ms = price_path_quote_timestamp_ms(observed_at, source_updated_at_ms);
     {
         let mut settings = state.settings.lock().await;
         if let Some(current) = settings
@@ -577,20 +578,29 @@ async fn evaluate_position_exit(
             .get_mut(&symbol)
             .and_then(|lots| lots.get_mut(&strategy_key))
         {
-            let path_update = record_executable_price_path_observation(
-                current,
-                observed_at,
-                bid,
-                ask,
-                source_updated_at_ms,
-                freshness_contract_version,
-                freshness_max_age_ms,
-                source_fresh,
-                quote_source_system.as_deref(),
-                quote_source_epoch.as_deref(),
-                quote_source_cursor,
-                quote_source_record_id.as_deref(),
-            );
+            let path_update = if let Some(path_timestamp_ms) = path_quote_timestamp_ms {
+                record_executable_price_path_observation(
+                    current,
+                    path_timestamp_ms,
+                    bid,
+                    ask,
+                    source_updated_at_ms,
+                    freshness_contract_version,
+                    freshness_max_age_ms,
+                    source_fresh,
+                    quote_source_system.as_deref(),
+                    quote_source_epoch.as_deref(),
+                    quote_source_cursor,
+                    quote_source_record_id.as_deref(),
+                    None,
+                )
+            } else {
+                current.price_path_event_metrics_complete = false;
+                PricePathObservationUpdate {
+                    changed: true,
+                    new_source_event: false,
+                }
+            };
             position.price_path = current.price_path.clone();
             position.price_path_total_samples = current.price_path_total_samples;
             position.price_path_truncated = current.price_path_truncated;

@@ -145,6 +145,18 @@ pub(super) async fn accept_feedback(
     if matches!(
         &event,
         FeedbackEvent::ScoutOutcome {
+            source_insight_event_id: Some(source_event_id),
+            ..
+        } if !strategy::core::feedback::valid_source_insight_event_id(source_event_id)
+    ) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "invalid Scout source Insights event ID".into(),
+        ));
+    }
+    if matches!(
+        &event,
+        FeedbackEvent::ScoutOutcome {
             market_regime: Some(regime),
             ..
         } if !matches!(regime.as_str(), "range" | "trend" | "volatile" | "mixed")
@@ -1020,6 +1032,13 @@ fn learning_outcome(event: &FeedbackEvent) -> LearningOutcome {
     LearningOutcome {
         observed_at_ms: event_observed_at(event),
         source_event_id: Some(event_parts(event).0.to_owned()),
+        source_insight_event_id: match event {
+            FeedbackEvent::ScoutOutcome {
+                source_insight_event_id,
+                ..
+            } => source_insight_event_id.clone(),
+            _ => None,
+        },
         net_return_percent: event_net_return_percent(event),
         evidence_group_id: event_evidence_group_id(event),
         independence_block_id: event_independence_block_id(event),
@@ -1245,9 +1264,13 @@ fn record_evidence_gain_event(
             false,
         ),
     };
+    let sample_count_increased = before
+        .sample_count
+        .zip(after.sample_count)
+        .is_some_and(|(before, after)| after > before);
     let new_coverage_observed = matches!(before.status.as_str(), "missing" | "stale")
         && after.status == "fresh"
-        && after.sample_count.unwrap_or_default() > before.sample_count.unwrap_or_default()
+        && sample_count_increased
         && after.last_sample_timestamp_ms > before.last_sample_timestamp_ms
         && source_event_id.is_some();
     let mut blocked_reasons = Vec::new();
@@ -2063,6 +2086,60 @@ pub fn update_profile(
 mod tests {
     use super::*;
 
+    #[test]
+    fn scout_outcome_retains_optional_source_insights_identity() {
+        let event = FeedbackEvent::ScoutOutcome {
+            event_id: "scout-outcome:decision:strategy".into(),
+            observed_at_ms: 42,
+            source_insight_event_id: Some("insights-event:source-42".into()),
+            learning_context: Some("scout:v1:long:trend:BTC-USDT:live-momentum:trade".into()),
+            market_regime: Some("trend".into()),
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            profile_id: "profile-v1".into(),
+            parameters: BTreeMap::new(),
+            baseline_parameters: BTreeMap::new(),
+            comparison: strategy::ScoutComparisonMetadata::Paired {
+                group_id: "same-source-group".into(),
+                horizon_seconds: Some(300),
+            },
+            specs: Vec::new(),
+            net_return_percent: 0.2,
+        };
+        let outcome = learning_outcome(&event);
+        assert_eq!(
+            outcome.source_insight_event_id.as_deref(),
+            Some("insights-event:source-42")
+        );
+        let mut legacy_event = serde_json::to_value(&event).unwrap();
+        legacy_event
+            .as_object_mut()
+            .unwrap()
+            .remove("source_insight_event_id");
+        let restored_event: FeedbackEvent = serde_json::from_value(legacy_event).unwrap();
+        assert!(matches!(
+            restored_event,
+            FeedbackEvent::ScoutOutcome {
+                source_insight_event_id: None,
+                ..
+            }
+        ));
+        let encoded = serde_json::to_vec(&outcome).unwrap();
+        let restored: LearningOutcome = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(
+            restored.source_insight_event_id,
+            outcome.source_insight_event_id
+        );
+
+        let mut legacy = serde_json::to_value(outcome).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("source_insight_event_id");
+        let restored_legacy: LearningOutcome = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored_legacy.source_insight_event_id, None);
+    }
+
     fn producer_shaped_missed_opportunity() -> FeedbackEvent {
         let symbol = "BTC-USDT";
         let strategy = "live-momentum";
@@ -2215,6 +2292,7 @@ mod tests {
         FeedbackEvent::ScoutOutcome {
             event_id: event_id.into(),
             observed_at_ms,
+            source_insight_event_id: None,
             learning_context: Some("scout:v1:long:trend:BTC-USDT:live-momentum:trade".into()),
             market_regime: Some("trend".into()),
             symbol: "BTC-USDT".into(),
@@ -2379,6 +2457,34 @@ mod tests {
                 .as_deref(),
             Some("scout-event-1")
         );
+    }
+
+    #[test]
+    fn unavailable_before_sample_count_does_not_become_an_observed_zero_to_one_gain() {
+        let now = now_ms();
+        let event = scoped_scout_event("scout-event-count-unknown", now - 1_000);
+        let mut state = LearningState::default();
+        let (request_id, request) = pending_evidence_request(now);
+        state.evidence_requests.insert(request_id, request);
+        add_scout_outcome(&mut state, &event);
+        let before = EvidenceGainCoverageSnapshot {
+            status: "missing".into(),
+            sample_count: None,
+            effective_sample_size: None,
+            last_sample_timestamp_ms: None,
+        };
+
+        assert!(record_evidence_gain_event(&mut state, &event, before, now));
+        let record = state.evidence_gain_records.values().next().unwrap();
+        assert_eq!(record.sample_count_before, None);
+        assert_eq!(record.sample_count_after, Some(1));
+        assert!(!record.new_coverage_observed);
+        assert!(
+            record
+                .blocked_reasons
+                .contains(&"no_observed_fresh_coverage_transition".to_owned())
+        );
+        assert_eq!(record.effective_sample_size_before, None);
     }
 
     #[test]
@@ -3098,6 +3204,7 @@ mod tests {
         FeedbackEvent::ScoutOutcome {
             event_id: "e".into(),
             observed_at_ms: 100,
+            source_insight_event_id: None,
             learning_context: Some("btc:momentum:long".into()),
             market_regime: Some("trend".into()),
             symbol: "BTC-USDT".into(),
@@ -3187,6 +3294,7 @@ mod tests {
         let outcome = |group: &str, block: u64, value: f64| LearningOutcome {
             observed_at_ms: block * 86_400_000,
             source_event_id: None,
+            source_insight_event_id: None,
             net_return_percent: value,
             evidence_group_id: Some(group.into()),
             independence_block_id: Some(block),
@@ -3361,6 +3469,7 @@ mod tests {
             |baseline: BTreeMap<String, f64>, value: f64, group: Option<&str>| LearningOutcome {
                 observed_at_ms: 100,
                 source_event_id: None,
+                source_insight_event_id: None,
                 net_return_percent: value,
                 evidence_group_id: group.map(str::to_owned),
                 independence_block_id: None,
@@ -3474,6 +3583,7 @@ mod tests {
             .map(|index| LearningOutcome {
                 observed_at_ms: index as u64 + 1,
                 source_event_id: None,
+                source_insight_event_id: None,
                 net_return_percent: 0.1,
                 evidence_group_id: Some(format!("risk-probe-{index}")),
                 independence_block_id: Some(index as u64),

@@ -212,6 +212,7 @@ mod strategy_cleanup_integration_tests {
         let event = FeedbackEvent::ScoutOutcome {
             event_id: "walk-forward-integration-scout-1".into(),
             observed_at_ms: current_time_ms(),
+            source_insight_event_id: None,
             learning_context: Some("scout:BTC:trade".into()),
             market_regime: Some("trend".into()),
             symbol: symbol.into(),

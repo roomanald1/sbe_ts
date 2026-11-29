@@ -6,6 +6,25 @@ use crate::StrategyWalkForwardEvidence;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Stable event IDs are persisted as Scout lineage and therefore have a
+/// deliberately small, control-free contract.
+pub fn valid_source_insight_event_id(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+}
+
+#[cfg(test)]
+mod source_insight_event_id_tests {
+    use super::valid_source_insight_event_id;
+
+    #[test]
+    fn source_event_identity_is_bounded_and_control_free() {
+        assert!(valid_source_insight_event_id("insights:event-1"));
+        assert!(!valid_source_insight_event_id("  "));
+        assert!(!valid_source_insight_event_id("insights:\nevent"));
+        assert!(!valid_source_insight_event_id(&"x".repeat(513)));
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct LearnedProfileSnapshot {
     pub profiles: Vec<StrategyProfile>,
@@ -235,6 +254,10 @@ pub enum FeedbackEvent {
     ScoutOutcome {
         event_id: String,
         observed_at_ms: u64,
+        /// Insights event that produced this live Scout signal, when known.
+        /// This is separate from `event_id`, which deduplicates the outcome.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        source_insight_event_id: Option<String>,
         #[serde(default)]
         learning_context: Option<String>,
         /// Canonical market regime at the Scout signal timestamp, when known.

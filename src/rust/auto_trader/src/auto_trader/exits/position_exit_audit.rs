@@ -2,6 +2,7 @@ const TRADE_PRICE_PATH_SAMPLE_INTERVAL_MS: u64 = 1_000;
 const TRADE_PRICE_PATH_MAX_GAP_MS: u64 = 1_000;
 const TRADE_PRICE_PATH_FINE_WINDOW_MS: u64 = 30 * 60 * 1_000;
 const TRADE_PRICE_PATH_COARSE_INTERVAL_MS: u64 = 60 * 1_000;
+const TRADE_PRICE_PATH_COARSE_SAMPLE_LEAD_MS: u64 = 5_000;
 
 fn trade_price_path_interval_ms(entry_timestamp_ms: u64, last_timestamp_ms: u64) -> u64 {
     if last_timestamp_ms.saturating_sub(entry_timestamp_ms) < TRADE_PRICE_PATH_FINE_WINDOW_MS {
@@ -17,9 +18,16 @@ fn trade_price_path_sample_due(
     observed_at_ms: u64,
 ) -> bool {
     last_timestamp_ms.is_none_or(|last| {
+        let interval_ms = trade_price_path_interval_ms(entry_timestamp_ms, last);
+        // Start coarse samples one freshness window early so the 1s polling
+        // worker can persist the next fresh quote before the 60s gap bound.
+        let lead_ms = if interval_ms == TRADE_PRICE_PATH_COARSE_INTERVAL_MS {
+            TRADE_PRICE_PATH_COARSE_SAMPLE_LEAD_MS
+        } else {
+            0
+        };
         observed_at_ms >= last
-            && observed_at_ms.saturating_sub(last)
-                >= trade_price_path_interval_ms(entry_timestamp_ms, last)
+            && observed_at_ms.saturating_sub(last) >= interval_ms.saturating_sub(lead_ms)
     })
 }
 
@@ -151,6 +159,7 @@ fn record_executable_price_path_observation(
     quote_source_epoch: Option<&str>,
     quote_source_cursor: Option<u64>,
     quote_source_record_id: Option<&str>,
+    fee_schedule_reference: Option<serde_json::Value>,
 ) -> PricePathObservationUpdate {
     let should_sample = trade_price_path_sample_due(
         position.price_path.last().map(|sample| sample.timestamp),
@@ -197,6 +206,7 @@ fn record_executable_price_path_observation(
     // Repeated polls of the same authoritative record are not new path points.
     // Missing identity is retained as explicitly incomplete evidence.
     let record_sample = should_sample && (new_source_event || quote_identity_missing);
+    let mut changed = record_sample || new_source_event;
     if record_sample {
         if position.price_path_epoch.is_none() {
             position.price_path_epoch = position.trade_id.as_ref().map(|trade_id| {
@@ -224,6 +234,7 @@ fn record_executable_price_path_observation(
             quote_source_epoch: quote_source_epoch.map(str::to_owned),
             quote_source_cursor,
             quote_source_record_id: quote_source_record_id.map(str::to_owned),
+            fee_schedule_reference: None,
         });
         position.price_path_total_samples = sequence;
         if position.price_path.len() > 4_096 {
@@ -233,8 +244,31 @@ fn record_executable_price_path_observation(
             position.price_path_memory_window_truncated = true;
         }
     }
+    if let (Some(identity), Some(fee_schedule_reference)) =
+        (quote_identity, fee_schedule_reference)
+    {
+        if let Some(sample) = position.price_path.iter_mut().rev().find(|sample| {
+            sample.quote_source_system.as_deref() == Some(identity.0)
+                && sample.quote_source_epoch.as_deref() == Some(identity.1)
+                && sample.quote_source_cursor == Some(identity.2)
+                && sample.quote_source_record_id.as_deref() == Some(identity.3)
+        }) {
+            match sample.fee_schedule_reference.as_ref() {
+                None => {
+                    sample.fee_schedule_reference = Some(fee_schedule_reference);
+                    changed = true;
+                }
+                Some(existing) if existing != &fee_schedule_reference => {
+                    sample.fee_schedule_reference = None;
+                    position.price_path_event_metrics_complete = false;
+                    changed = true;
+                }
+                Some(_) => {}
+            }
+        }
+    }
     PricePathObservationUpdate {
-        changed: record_sample || new_source_event,
+        changed,
         new_source_event,
     }
 }
@@ -461,22 +495,56 @@ fn counterfactual_exit_fee_attribution(
     {
         return None;
     }
-    let mut schedules = std::collections::BTreeMap::<(String, String), serde_json::Value>::new();
-    for event in entry_fill_links
+    let mut schedule_events = entry_fill_links
         .as_array()?
         .iter()
         .filter_map(|fill| fill.get("paper_exchange_fee_schedule_evidence"))
         .filter(|event| !event.is_null())
-        .chain(
-            exit_fill_evidence["fills"]
-                .as_array()?
-                .iter()
-                .filter_map(|fill| {
-                    fill["paper_exchange_fee_schedule_evidence"]
-                        .as_object()
-                        .map(|_| &fill["paper_exchange_fee_schedule_evidence"])
-                }),
-        )
+        .chain(exit_fill_evidence["fills"].as_array()?.iter().filter_map(|fill| {
+            fill["paper_exchange_fee_schedule_evidence"]
+                .as_object()
+                .map(|_| &fill["paper_exchange_fee_schedule_evidence"])
+        }))
+        .cloned()
+        .collect::<Vec<_>>();
+    for quote in quotes {
+        let timestamp = quote["timestamp"].as_u64()?;
+        let reference = &quote["fee_schedule_reference"];
+        let event = &reference["schedule_event"];
+        let order_class = reference["exit_order_class"].as_str()?;
+        let expected_rate = match order_class {
+            "maker" => event["maker_rate"].as_f64()?,
+            "taker" => event["taker_rate"].as_f64()?,
+            _ => return None,
+        };
+        let source_timestamp = quote["source_updated_at_ms"].as_u64()?;
+        let freshness_max_age = quote["freshness_max_age_ms"].as_u64()?;
+        if reference["status"].as_str() != Some("matched")
+            || reference["quote_timestamp_ms"].as_u64() != Some(timestamp)
+            || reference["symbol"].as_str() != Some(symbol)
+            || reference["fee_currency"].as_str() != Some(quote_currency)
+            || reference["applied_rate"].as_f64() != Some(expected_rate)
+            || !reference["fee_currency_conversion"].is_null()
+            || quote["source_fresh"] != serde_json::Value::Bool(true)
+            || quote["freshness_contract_version"].as_u64() != Some(1)
+            || source_timestamp > timestamp
+            || timestamp.saturating_sub(source_timestamp) > freshness_max_age
+            || freshness_max_age == 0
+            || quote["quote_source_system"]
+                .as_str()
+                .is_none_or(str::is_empty)
+            || quote["quote_source_epoch"].as_str().is_none_or(str::is_empty)
+            || quote["quote_source_cursor"].as_u64().is_none_or(|cursor| cursor == 0)
+            || quote["quote_source_record_id"]
+                .as_str()
+                .is_none_or(str::is_empty)
+        {
+            return None;
+        }
+        schedule_events.push(event.clone());
+    }
+    let mut schedules = std::collections::BTreeMap::<(String, String), serde_json::Value>::new();
+    for event in &schedule_events
     {
         if event["schema_version"].as_str() != Some("paper_exchange_financial_evidence:v1")
             || event["event_type"].as_str() != Some("fee_schedule")
@@ -530,13 +598,29 @@ fn counterfactual_exit_fee_attribution(
             "taker_rate": event["taker_rate"],
         });
         let key = (schedule_id, schedule_version);
-        if schedules
-            .get(&key)
-            .is_some_and(|prior| prior != &normalized)
-        {
-            return None;
+        if let Some(prior) = schedules.get(&key) {
+            if prior != &normalized {
+                let mut prior_without_end = prior.clone();
+                let mut current_without_end = normalized.clone();
+                prior_without_end["effective_to_utc_ms"] = serde_json::Value::Null;
+                current_without_end["effective_to_utc_ms"] = serde_json::Value::Null;
+                if prior_without_end != current_without_end {
+                    return None;
+                }
+                match (
+                    prior["effective_to_utc_ms"].as_u64(),
+                    normalized["effective_to_utc_ms"].as_u64(),
+                ) {
+                    (None, Some(_)) => {
+                        schedules.insert(key, normalized);
+                    }
+                    (Some(existing), Some(candidate)) if existing != candidate => return None,
+                    _ => {}
+                }
+            }
+        } else {
+            schedules.insert(key, normalized);
         }
-        schedules.insert(key, normalized);
     }
     if schedules.is_empty() {
         return None;
@@ -549,6 +633,25 @@ fn counterfactual_exit_fee_attribution(
                 .as_u64()
                 .is_none_or(|to| timestamp < to)
     };
+    for fill in entry_fills {
+        let timestamp = fill["timestamp_ms"].as_u64()?;
+        let schedule_key = (
+            fill["paper_exchange_fee_schedule_id"].as_str()?.to_owned(),
+            fill["paper_exchange_fee_schedule_version"]
+                .as_str()?
+                .to_owned(),
+        );
+        let schedule = schedules.get(&schedule_key)?;
+        if !covers(&schedule, timestamp)
+            || schedules
+                .values()
+                .filter(|candidate| covers(candidate, timestamp))
+                .count()
+                != 1
+        {
+            return None;
+        }
+    }
     let mut quote_observations = Vec::with_capacity(quotes.len());
     for quote in quotes {
         let timestamp = quote["timestamp"].as_u64()?;
@@ -563,6 +666,14 @@ fn counterfactual_exit_fee_attribution(
             return None;
         }
         let schedule = covering[0];
+        let reference = &quote["fee_schedule_reference"];
+        if reference["fee_schedule_id"] != schedule["fee_schedule_id"]
+            || reference["fee_schedule_version"] != schedule["fee_schedule_version"]
+            || reference["applied_rate"] != schedule["taker_rate"]
+            || reference["exit_order_class"] != "taker"
+        {
+            return None;
+        }
         quote_observations.push(serde_json::json!([
             timestamp,
             schedule["fee_schedule_id"],
@@ -1657,7 +1768,7 @@ mod tests {
     }
 
     #[test]
-    fn trade_price_path_switches_to_sixty_second_snapshots_after_thirty_minutes() {
+    fn trade_price_path_starts_coarse_sampling_early_to_hold_the_sixty_second_gap_bound() {
         let entry = 10_000_u64;
         let fine_boundary = entry + TRADE_PRICE_PATH_FINE_WINDOW_MS;
         let last_fine_sample = fine_boundary - 1_000;
@@ -1677,12 +1788,15 @@ mod tests {
         assert!(!trade_price_path_sample_due(
             Some(fine_boundary),
             entry,
-            fine_boundary + TRADE_PRICE_PATH_COARSE_INTERVAL_MS - 1
+            fine_boundary + TRADE_PRICE_PATH_COARSE_INTERVAL_MS
+                - TRADE_PRICE_PATH_COARSE_SAMPLE_LEAD_MS
+                - 1
         ));
         assert!(trade_price_path_sample_due(
             Some(fine_boundary),
             entry,
             fine_boundary + TRADE_PRICE_PATH_COARSE_INTERVAL_MS
+                - TRADE_PRICE_PATH_COARSE_SAMPLE_LEAD_MS
         ));
         let multi_day = entry + 3 * 86_400_000;
         assert_eq!(
@@ -1693,6 +1807,7 @@ mod tests {
             Some(multi_day),
             entry,
             multi_day + TRADE_PRICE_PATH_COARSE_INTERVAL_MS
+                - TRADE_PRICE_PATH_COARSE_SAMPLE_LEAD_MS
         ));
     }
 
@@ -1811,9 +1926,12 @@ mod tests {
             Some("epoch-1"),
             Some(1),
             Some(&record(1)),
+            None,
         );
         assert!(update.changed && update.new_source_event);
         assert_eq!(position.price_path.len(), 1);
+        assert_eq!(position.price_path[0].timestamp, 1_000);
+        assert_eq!(position.price_path[0].source_updated_at_ms, Some(1_000));
         assert_eq!(position.price_path[0].quote_source_cursor, Some(1));
         assert!((position.price_path_gross_mfe_percent.unwrap() - 2.0).abs() < 1e-12);
         assert_eq!(position.price_path_event_metrics_complete, true);
@@ -1831,9 +1949,34 @@ mod tests {
             Some("epoch-1"),
             Some(1),
             Some(&record(1)),
+            None,
         );
         assert!(!repeated.changed);
         assert_eq!(position.price_path.len(), 1);
+
+        let fee_reference = serde_json::json!({
+            "status":"matched",
+            "quote_timestamp_ms":1_000,
+            "fee_schedule_id":"schedule-1"
+        });
+        let enriched = record_executable_price_path_observation(
+            &mut position,
+            2_000,
+            102.0,
+            103.0,
+            Some(1_000),
+            Some(1),
+            Some(5_000),
+            Some(true),
+            Some("paper_exchange.market_data_cache"),
+            Some("epoch-1"),
+            Some(1),
+            Some(&record(1)),
+            Some(fee_reference.clone()),
+        );
+        assert!(enriched.changed);
+        assert_eq!(position.price_path.len(), 1);
+        assert_eq!(position.price_path[0].fee_schedule_reference, Some(fee_reference));
 
         let next = record_executable_price_path_observation(
             &mut position,
@@ -1848,6 +1991,7 @@ mod tests {
             Some("epoch-1"),
             Some(2),
             Some(&record(2)),
+            None,
         );
         assert!(next.changed && next.new_source_event);
         assert_eq!(position.price_path_total_samples, 2);
@@ -1870,6 +2014,7 @@ mod tests {
             Some("epoch-2"),
             Some(1),
             Some("paper-book:v1:epoch-2:BTC-USDT:1"),
+            None,
         );
         assert!(restarted_feed.new_source_event);
         assert_eq!(position.price_path_event_metrics_complete, false);
@@ -2017,6 +2162,7 @@ mod tests {
         let entry_links = vec![PositionEntryFillLink {
             quantity: trade_quantity,
             execution_price: 6.323,
+            timestamp_ms: Some(1795943043620),
             paper_exchange_fee_amount: Some(-0.0014933689786487206),
             paper_exchange_fee_currency: Some("USDT".into()),
             paper_exchange_fee_schedule_id: Some("v35-paper-sim-spot".into()),
@@ -2035,21 +2181,34 @@ mod tests {
                 "paper_exchange_fee_schedule_id":"v35-paper-sim-spot",
                 "paper_exchange_fee_schedule_version":"v1",
                 "paper_exchange_fee_order_class":"taker",
-                "paper_exchange_fee_schedule_evidence":schedule
+                "paper_exchange_fee_schedule_evidence":schedule.clone()
             }]
         });
+        let quote_timestamp_ms = 1795943517000u64;
         let quotes = vec![serde_json::json!({
-            "timestamp":1795943517000u64,
+            "timestamp":quote_timestamp_ms,
             "sequence":1,
             "epoch":"path-epoch-1",
-            "source_updated_at_ms":1_490,
+            "source_updated_at_ms":quote_timestamp_ms - 1_000,
             "freshness_contract_version":1,
             "freshness_max_age_ms":5_000,
             "source_fresh":true,
             "quote_source_system":"paper_exchange.market_data_cache",
             "quote_source_epoch":"market-epoch-1",
             "quote_source_cursor":9,
-            "quote_source_record_id":"paper-book-9"
+            "quote_source_record_id":"paper-book-9",
+            "fee_schedule_reference":{
+                "status":"matched",
+                "quote_timestamp_ms":quote_timestamp_ms,
+                "symbol":"AVAX-USDT",
+                "fee_schedule_id":"v35-paper-sim-spot",
+                "fee_schedule_version":"v1",
+                "exit_order_class":"taker",
+                "applied_rate":0.001,
+                "fee_currency":"USDT",
+                "fee_currency_conversion":null,
+                "schedule_event":schedule.clone()
+            }
         })];
 
         let attribution = counterfactual_exit_fee_attribution(
@@ -2064,6 +2223,41 @@ mod tests {
         assert_eq!(attribution["fee_schedules"][0]["source_cursor"], 1214);
         assert_eq!(attribution["quote_observations"][0][2], "v1");
         assert_eq!(attribution["exit_fee_schedule_ref"]["applied_rate"], 0.001);
+
+        let mut missing_quote_schedule = quotes.clone();
+        missing_quote_schedule[0]["fee_schedule_reference"] = serde_json::Value::Null;
+        assert!(counterfactual_exit_fee_attribution(
+            "AVAX-USDT",
+            1795943517969,
+            &serde_json::json!(entry_links),
+            &exit_evidence,
+            &missing_quote_schedule,
+        )
+        .is_none());
+
+        let mut expired_quote_schedule = quotes.clone();
+        expired_quote_schedule[0]["fee_schedule_reference"]["schedule_event"]
+            ["effective_to_utc_ms"] = serde_json::json!(quote_timestamp_ms);
+        assert!(counterfactual_exit_fee_attribution(
+            "AVAX-USDT",
+            1795943517969,
+            &serde_json::json!(entry_links),
+            &exit_evidence,
+            &expired_quote_schedule,
+        )
+        .is_none());
+
+        let mut wrong_order_class = quotes.clone();
+        wrong_order_class[0]["fee_schedule_reference"]["exit_order_class"] =
+            serde_json::json!("unsupported");
+        assert!(counterfactual_exit_fee_attribution(
+            "AVAX-USDT",
+            1795943517969,
+            &serde_json::json!(entry_links),
+            &exit_evidence,
+            &wrong_order_class,
+        )
+        .is_none());
 
         let mut wrong_source = entry_links.clone();
         wrong_source[0]

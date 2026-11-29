@@ -1,6 +1,6 @@
 //! Paired, fee-aware candidate/baseline observations for Scout replay.
 
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(test)]
@@ -1405,11 +1405,13 @@ mod tests {
             candidate_row["costCoverageStatus"],
             "incomplete_or_unreported_execution_costs"
         );
-        assert!(candidate_row["blockingReasons"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|reason| reason == "complete_execution_costs_missing"));
+        assert!(
+            candidate_row["blockingReasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason == "complete_execution_costs_missing")
+        );
         assert_eq!(
             stream["dependenceAwareInference"]["status"],
             "unavailable_until_complete_portfolio_timeline"
@@ -1480,8 +1482,7 @@ mod tests {
             2
         );
         assert_eq!(
-            day["opportunityGroups"][0]["baselineReturnRows"][0]
-                ["portfolioReturnContributionPercent"],
+            day["opportunityGroups"][0]["baselineReturnRows"][0]["portfolioReturnContributionPercent"],
             Value::Null
         );
         assert!(
@@ -1584,11 +1585,13 @@ mod tests {
             candidate["returnEstimateStatus"],
             "not_estimated_without_complete_portfolio_timeline"
         );
-        assert!(candidate["blockingReasons"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|reason| reason == "complete_portfolio_timeline_not_established"));
+        assert!(
+            candidate["blockingReasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason == "complete_portfolio_timeline_not_established")
+        );
         assert_eq!(stream["selectionAvailable"], false);
     }
 

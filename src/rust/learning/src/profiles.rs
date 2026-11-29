@@ -2235,6 +2235,7 @@ mod tests {
                 .map(|(index, value)| LearningOutcome {
                     observed_at_ms: index as u64,
                     source_event_id: Some(format!("scout-event-{index}")),
+                    source_insight_event_id: None,
                     net_return_percent: *value,
                     evidence_group_id: Some(format!("{symbol}-comparison-{index}")),
                     independence_block_id: Some(index as u64),

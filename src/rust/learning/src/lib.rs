@@ -69,6 +69,10 @@ struct LearningOutcome {
     /// history. Legacy outcomes remain readable without this lineage.
     #[serde(default)]
     source_event_id: Option<String>,
+    /// Insights event that produced a live Scout outcome, when available.
+    /// Kept separately from the Learning feedback event ID above.
+    #[serde(default)]
+    source_insight_event_id: Option<String>,
     net_return_percent: f64,
     #[serde(default)]
     evidence_group_id: Option<String>,
@@ -3053,6 +3057,7 @@ mod tests {
         let event = FeedbackEvent::ScoutOutcome {
             event_id: "scout-delta-restart-event".into(),
             observed_at_ms: now_ms(),
+            source_insight_event_id: None,
             learning_context: Some("long:trend:BTC-USDT:live-momentum".into()),
             market_regime: Some("trend".into()),
             symbol: "BTC-USDT".into(),
@@ -3185,6 +3190,7 @@ mod tests {
         let event = FeedbackEvent::ScoutOutcome {
             event_id: "scout-delta-large-state-event".into(),
             observed_at_ms: now_ms(),
+            source_insight_event_id: Some("insights-event:delta-source".into()),
             learning_context: Some(context.clone()),
             market_regime: Some("trend".into()),
             symbol: "BTC-USDT".into(),
@@ -3218,6 +3224,7 @@ mod tests {
             .push(LearningOutcome {
                 observed_at_ms: event_observed_at(&event),
                 source_event_id: None,
+                source_insight_event_id: Some("insights-event:delta-source".into()),
                 net_return_percent: event_net_return_percent(&event),
                 evidence_group_id: None,
                 independence_block_id: None,
@@ -3257,6 +3264,7 @@ mod tests {
             delta_variant,
             serde_json::to_string(updated.variants.get(&variant_id).unwrap()).unwrap()
         );
+        assert!(delta_variant.contains("insights-event:delta-source"));
         let delta_context: String = delta_connection
             .query_row(
                 "SELECT payload FROM learning_context_stats WHERE id=?1",
@@ -3529,6 +3537,7 @@ mod tests {
                         observed_at_ms: promotion_start_ms
                             + sample * 4 * 60 * 60 * 1_000
                             + symbol_index as u64,
+                        source_insight_event_id: None,
                         learning_context: None,
                         market_regime: Some(
                             if symbol_index == 0 { "trend" } else { "range" }.into(),
@@ -3586,6 +3595,7 @@ mod tests {
             let event = FeedbackEvent::ScoutOutcome {
                 event_id: format!("fixture-event-BTC-USDT-extra-{sample}"),
                 observed_at_ms: promotion_start_ms + sample * 4 * 60 * 60 * 1_000,
+                source_insight_event_id: None,
                 learning_context: None,
                 market_regime: Some("trend".into()),
                 symbol: "BTC-USDT".into(),
@@ -3885,6 +3895,7 @@ mod tests {
         let event = FeedbackEvent::ScoutOutcome {
             event_id: "e1".into(),
             observed_at_ms: 1,
+            source_insight_event_id: None,
             learning_context: None,
             market_regime: None,
             symbol: "BTC-USDT".into(),
@@ -3955,6 +3966,7 @@ mod tests {
         let event = FeedbackEvent::ScoutOutcome {
             event_id: "scout-probe-loss".into(),
             observed_at_ms: 1,
+            source_insight_event_id: None,
             learning_context: None,
             market_regime: None,
             symbol: profile.symbol.clone(),
@@ -3996,6 +4008,7 @@ mod tests {
         let scout = FeedbackEvent::ScoutOutcome {
             event_id: "scout-id".into(),
             observed_at_ms: 1,
+            source_insight_event_id: None,
             learning_context: None,
             market_regime: None,
             symbol: "BTC-USDT".into(),

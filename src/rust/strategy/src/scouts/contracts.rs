@@ -180,6 +180,10 @@ pub struct ScoutComparisonZeroSide {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ScoutOutcomeRequest {
     pub decision_id: String,
+    /// Insights event that produced this live Scout signal, when available.
+    /// This is distinct from `decision_id`, the Scout outcome dedupe key.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_insight_event_id: Option<String>,
     pub learning_context: String,
     pub simulated_net_pnl_usd: f64,
     pub net_return_percent: f64,

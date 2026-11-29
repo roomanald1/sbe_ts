@@ -195,6 +195,10 @@ fn scout_outcome_from_markout(
     }
     Some(ScoutOutcomeRequest {
         decision_id: markout.decision_id,
+        source_insight_event_id: instance["source_insight_event_id"]
+            .as_str()
+            .filter(|value| strategies::core::feedback::valid_source_insight_event_id(value))
+            .map(str::to_owned),
         learning_context,
         simulated_net_pnl_usd: notional * net_return_percent / 100.0,
         net_return_percent,
@@ -565,6 +569,7 @@ fn apply_scout_lifecycle_observation_with_changes(
                     probe.candidate.future_symbol, probe.opened_at_ms, probe.parameter_key
                 ),
                 observed_at_ms: request.now_ms,
+                source_insight_event_id: None,
                 learning_context: None,
                 market_regime: None,
                 symbol: probe.profile_symbol.clone(),
@@ -590,6 +595,7 @@ fn apply_scout_lifecycle_observation_with_changes(
             let notional = probe.candidate.quantity * probe.candidate.spot_ask;
             let outcome = ScoutOutcomeRequest {
                 decision_id: probe.sample_id.clone(),
+                source_insight_event_id: None,
                 learning_context: format!("scout:dated-carry:{}", probe.profile_symbol),
                 simulated_net_pnl_usd: notional * net_return_percent / 100.0,
                 net_return_percent,
@@ -1722,6 +1728,7 @@ impl ScoutSample {
         Some(FeedbackEvent::ScoutOutcome {
             event_id: self.event_id,
             observed_at_ms: closed_at_ms,
+            source_insight_event_id: None,
             learning_context: None,
             market_regime: canonical_market_regime(self.market_regime.as_deref()),
             symbol: self.symbol,
@@ -2376,6 +2383,7 @@ fn insert_scout_instance(
 fn compact_scout_instance(instance: &serde_json::Value) -> serde_json::Value {
     const FIELDS: &[&str] = &[
         "decision_id",
+        "source_insight_event_id",
         "symbol",
         "direction",
         "timestamp",
@@ -2890,6 +2898,7 @@ mod strategy_walk_forward_tests {
     ) -> ScoutOutcomeRequest {
         ScoutOutcomeRequest {
             decision_id: id.into(),
+            source_insight_event_id: None,
             learning_context: "scout:live-momentum:BTC-USDT:bullish:scenario".into(),
             simulated_net_pnl_usd: net,
             net_return_percent: net,
@@ -4042,6 +4051,7 @@ mod scout_markout_instance_tests {
         let signal_at_ms = evaluated_at_ms.saturating_sub(60_000);
         let completed_instance = serde_json::json!({
             "decision_id":"decision-horizon",
+            "source_insight_event_id":"insights-event:horizon-source",
             "symbol":"BTC-USDT",
             "strategy":"live-momentum",
             "direction":"bullish",
@@ -4058,6 +4068,10 @@ mod scout_markout_instance_tests {
         let horizon_outcome =
             scout_outcome_from_markout(&completed_instance, learning_request).unwrap();
         assert_eq!(horizon_outcome.net_return_percent, 0.2);
+        assert_eq!(
+            horizon_outcome.source_insight_event_id.as_deref(),
+            Some("insights-event:horizon-source")
+        );
         assert_eq!(horizon_outcome.exit_scenario, "horizon-60");
         assert!(horizon_outcome.sample_group_id.is_empty());
         assert!(validate_scout_outcome(&horizon_outcome).is_ok());

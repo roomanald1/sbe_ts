@@ -32,6 +32,10 @@ fn invalid(message: impl Into<String>) -> (StatusCode, String) {
     (StatusCode::UNPROCESSABLE_ENTITY, message.into())
 }
 
+fn valid_fee_reference_identifier(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+}
+
 pub(crate) async fn capture_reference(observation: &mut Value) -> Result<(), (StatusCode, String)> {
     let trade_id = observation["canonical_lifecycle_identity"]["trade_id"]
         .as_str()
@@ -298,7 +302,177 @@ fn attach_fetched_paths(
     let mut hydrated = observation.clone();
     hydrated["pre_exit_price_path"] = fetched["pre_exit_path"].clone();
     hydrated["price_path"] = fetched["post_exit_path"].clone();
+    if hydrated["counterfactual_exit_fee_attribution"].is_object() {
+        let fee_attribution = hydrate_counterfactual_fee_attribution(
+            &hydrated,
+            &fetched["pre_exit_path"],
+            &fetched["post_exit_path"],
+        )
+        .unwrap_or(Value::Null);
+        hydrated["counterfactual_exit_fee_attribution"] = fee_attribution;
+    }
     Ok(hydrated)
+}
+
+fn hydrate_counterfactual_fee_attribution(
+    observation: &Value,
+    pre_exit_path: &Value,
+    post_exit_path: &Value,
+) -> Option<Value> {
+    let attribution = &observation["counterfactual_exit_fee_attribution"];
+    if attribution["schema_version"].as_u64() != Some(1) {
+        return None;
+    }
+    let symbol = observation["symbol"].as_str()?;
+    let quote_currency = symbol.rsplit_once('-')?.1;
+    let mut schedules = BTreeMap::<(String, String), Value>::new();
+    for schedule in attribution["fee_schedules"].as_array()? {
+        let key = (
+            schedule["fee_schedule_id"].as_str()?.to_owned(),
+            schedule["fee_schedule_version"].as_str()?.to_owned(),
+        );
+        schedules.insert(key, schedule.clone());
+    }
+    let mut quote_observations = Vec::new();
+    for path in [pre_exit_path, post_exit_path] {
+        let quotes = path["quotes"].as_array()?;
+        let references = path["fee_schedule_references"].as_array()?;
+        if quotes.len() != references.len() {
+            return None;
+        }
+        let sources = path["sources"].as_array()?;
+        for (quote, reference) in quotes.iter().zip(references) {
+            let values = quote.as_array()?;
+            if values.len() != 9 {
+                return None;
+            }
+            let timestamp = values[0].as_u64()?;
+            let source = sources.get(values[6].as_u64()? as usize)?;
+            if source["quote_source_system"]
+                .as_str()
+                .is_none_or(str::is_empty)
+                || source["quote_source_epoch"]
+                    .as_str()
+                    .is_none_or(str::is_empty)
+                || values[7].as_u64().is_none_or(|cursor| cursor == 0)
+                || values[8].as_str().is_none_or(str::is_empty)
+            {
+                return None;
+            }
+            let event = &reference["schedule_event"];
+            let schedule_id = event["fee_schedule_id"].as_str()?;
+            let schedule_version = event["fee_schedule_version"].as_str()?;
+            let order_class = reference["exit_order_class"].as_str()?;
+            let applied_rate = reference["applied_rate"].as_f64()?;
+            let expected_rate = match order_class {
+                "maker" => event["maker_rate"].as_f64()?,
+                "taker" => event["taker_rate"].as_f64()?,
+                _ => return None,
+            };
+            let effective_from = event["effective_from_utc_ms"].as_u64()?;
+            let effective_to = match event.get("effective_to_utc_ms") {
+                Some(value) if value.is_null() => None,
+                Some(value) => Some(value.as_u64()?),
+                None => return None,
+            };
+            let source_timestamp = event["source_timestamp_utc_ms"].as_u64()?;
+            let maker_rate = event["maker_rate"].as_f64()?;
+            let taker_rate = event["taker_rate"].as_f64()?;
+            let expected_event_id =
+                format!("paper-fee-schedule:{schedule_id}:{schedule_version}:{symbol}");
+            let expected_record_id =
+                format!("configured-fee-schedule:{schedule_id}:{schedule_version}:{symbol}");
+            if reference["status"].as_str() != Some("matched")
+                || reference["quote_timestamp_ms"].as_u64() != Some(timestamp)
+                || reference["symbol"].as_str() != Some(symbol)
+                || reference["fee_currency"].as_str() != Some(quote_currency)
+                || !reference["fee_currency_conversion"].is_null()
+                || !valid_fee_reference_identifier(schedule_id)
+                || !valid_fee_reference_identifier(schedule_version)
+                || event["schema_version"].as_str() != Some("paper_exchange_financial_evidence:v1")
+                || event["event_type"].as_str() != Some("fee_schedule")
+                || event["event_id"].as_str() != Some(expected_event_id.as_str())
+                || event["source_system"].as_str() != Some("paper_exchange_simulator_configuration")
+                || event["source_epoch"].as_str().is_none_or(str::is_empty)
+                || event["source_record_id"].as_str() != Some(expected_record_id.as_str())
+                || event["source_cursor"]
+                    .as_u64()
+                    .is_none_or(|cursor| cursor == 0)
+                || event["symbol"].as_str() != Some(symbol)
+                || effective_from == 0
+                || effective_from > timestamp
+                || effective_to.is_some_and(|to| to <= timestamp || to <= effective_from)
+                || source_timestamp == 0
+                || source_timestamp > timestamp
+                || !maker_rate.is_finite()
+                || !taker_rate.is_finite()
+                || maker_rate < 0.0
+                || taker_rate < 0.0
+                || applied_rate != expected_rate
+            {
+                return None;
+            }
+            let normalized = json!({
+                "source_schema_version":event["schema_version"],
+                "source_event_id":event["event_id"],
+                "source_system":event["source_system"],
+                "source_epoch":event["source_epoch"],
+                "source_cursor":event["source_cursor"],
+                "source_record_id":event["source_record_id"],
+                "source_timestamp_utc_ms":event["source_timestamp_utc_ms"],
+                "fee_schedule_id":schedule_id,
+                "fee_schedule_version":schedule_version,
+                "symbol":event["symbol"],
+                "effective_from_utc_ms":event["effective_from_utc_ms"],
+                "effective_to_utc_ms":event["effective_to_utc_ms"],
+                "maker_rate":event["maker_rate"],
+                "taker_rate":event["taker_rate"]
+            });
+            let key = (schedule_id.to_owned(), schedule_version.to_owned());
+            if let Some(existing) = schedules.get(&key) {
+                if existing != &normalized {
+                    let mut existing_without_end = existing.clone();
+                    let mut normalized_without_end = normalized.clone();
+                    existing_without_end["effective_to_utc_ms"] = Value::Null;
+                    normalized_without_end["effective_to_utc_ms"] = Value::Null;
+                    if existing_without_end != normalized_without_end {
+                        return None;
+                    }
+                    match (
+                        existing["effective_to_utc_ms"].as_u64(),
+                        normalized["effective_to_utc_ms"].as_u64(),
+                    ) {
+                        (None, Some(_)) => {
+                            schedules.insert(key, normalized);
+                        }
+                        (Some(existing_end), Some(candidate_end))
+                            if existing_end != candidate_end =>
+                        {
+                            return None;
+                        }
+                        _ => {}
+                    }
+                }
+            } else {
+                schedules.insert(key, normalized);
+            }
+            quote_observations.push(json!([
+                timestamp,
+                schedule_id,
+                schedule_version,
+                order_class,
+                applied_rate,
+                reference["fee_currency"]
+            ]));
+        }
+    }
+    if quote_observations.is_empty() || schedules.is_empty() {
+        return None;
+    }
+    let mut hydrated = attribution.clone();
+    hydrated["fee_schedules"] = json!(schedules.into_values().collect::<Vec<_>>());
+    hydrated["quote_observations"] = json!(quote_observations);
+    Some(hydrated)
 }
 
 async fn fetch_complete_paths(
@@ -532,9 +706,12 @@ async fn fetch_pages(
         if rows.len().saturating_add(page_rows.len()) > row_budget {
             return Err(invalid("durable paths exceed the 32,768 row bound"));
         }
-        for row in page_rows {
-            validate_sample_quote_identity(row, expected_epoch)?;
-            if !sample_source_provenance_complete(row) {
+        let fee_schedule_events = page_fee_schedule_events(&page);
+        for page_row in page_rows {
+            let mut row = page_row.clone();
+            restore_fee_schedule_event_reference(&mut row, &fee_schedule_events);
+            validate_sample_quote_identity(&row, expected_epoch)?;
+            if !sample_source_provenance_complete(&row) {
                 incomplete_source_rows = incomplete_source_rows.saturating_add(1);
             }
             let timestamp = row["timestamp_ms"]
@@ -554,7 +731,7 @@ async fn fetch_pages(
                 return Err(invalid("durable path rows are not strictly chronological"));
             }
             previous = Some((timestamp, row_cursor, sequence));
-            rows.push(row.clone());
+            rows.push(row);
         }
         let has_more = page["has_more"]
             .as_bool()
@@ -771,10 +948,48 @@ fn sample_source_provenance_complete(row: &Value) -> bool {
             .is_some_and(|value| !value.trim().is_empty())
 }
 
+fn page_fee_schedule_events(page: &Value) -> BTreeMap<String, Value> {
+    let mut events = BTreeMap::<String, Value>::new();
+    for event in page["fee_schedule_events"].as_array().into_iter().flatten() {
+        let Some(event_id) = event["event_id"].as_str() else {
+            continue;
+        };
+        if events
+            .get(event_id)
+            .is_some_and(|previous| previous != event)
+        {
+            events.insert(event_id.to_owned(), Value::Null);
+        } else {
+            events.insert(event_id.to_owned(), event.clone());
+        }
+    }
+    events
+}
+
+fn restore_fee_schedule_event_reference(row: &mut Value, events: &BTreeMap<String, Value>) {
+    let reference = &mut row["sample"]["fee_schedule_reference"];
+    if reference.is_null() || reference["schedule_event"].is_object() {
+        return;
+    }
+    let Some(event_id) = reference["schedule_event_id"].as_str() else {
+        reference["status"] = json!("source_event_unavailable");
+        return;
+    };
+    if let Some(event) = events
+        .get(event_id)
+        .filter(|event| event.is_object() && event["event_id"].as_str() == Some(event_id))
+    {
+        reference["schedule_event"] = event.clone();
+    } else {
+        reference["status"] = json!("source_event_unavailable");
+    }
+}
+
 fn encode_path(rows: &[Value]) -> Result<Value, (StatusCode, String)> {
     let mut source_indexes = BTreeMap::<String, usize>::new();
     let mut sources = Vec::<Value>::new();
     let mut quotes = Vec::with_capacity(rows.len());
+    let mut fee_schedule_references = Vec::with_capacity(rows.len());
     for row in rows {
         let sample = &row["sample"];
         let source = json!({
@@ -802,11 +1017,13 @@ fn encode_path(rows: &[Value]) -> Result<Value, (StatusCode, String)> {
             sample["quote_source_cursor"],
             sample["quote_source_record_id"]
         ]));
+        fee_schedule_references.push(sample["fee_schedule_reference"].clone());
     }
     Ok(json!({
         "encoding":"executable_quote_path:v1",
         "sources":sources,
-        "quotes":quotes
+        "quotes":quotes,
+        "fee_schedule_references":fee_schedule_references
     }))
 }
 
@@ -849,6 +1066,146 @@ mod tests {
                 "quote_source_record_id":format!("quote-{sequence}")
             }
         })
+    }
+
+    fn schedule_event(symbol: &str) -> Value {
+        json!({
+            "schema_version":"paper_exchange_financial_evidence:v1",
+            "event_type":"fee_schedule",
+            "event_id":format!("paper-fee-schedule:v35-paper-sim-spot:v1:{symbol}"),
+            "source_system":"paper_exchange_simulator_configuration",
+            "source_epoch":"pex-fee-epoch-1",
+            "source_cursor":7,
+            "source_record_id":format!("configured-fee-schedule:v35-paper-sim-spot:v1:{symbol}"),
+            "source_timestamp_utc_ms":500,
+            "fee_schedule_id":"v35-paper-sim-spot",
+            "fee_schedule_version":"v1",
+            "symbol":symbol,
+            "effective_from_utc_ms":500,
+            "effective_to_utc_ms":null,
+            "maker_rate":0.0008,
+            "taker_rate":0.001
+        })
+    }
+
+    fn sample_row_with_fee_schedule(
+        index: usize,
+        timestamp: u64,
+        epoch: &str,
+        event: &Value,
+    ) -> Value {
+        let mut row = sample_row(index, timestamp, epoch);
+        row["sample"]["fee_schedule_reference"] = json!({
+            "status":"matched",
+            "quote_timestamp_ms":timestamp,
+            "symbol":event["symbol"],
+            "fee_schedule_id":event["fee_schedule_id"],
+            "fee_schedule_version":event["fee_schedule_version"],
+            "exit_order_class":"taker",
+            "applied_rate":event["taker_rate"],
+            "fee_currency":"USDT",
+            "fee_currency_conversion":null,
+            "schedule_event":event
+        });
+        row
+    }
+
+    fn normalized_schedule(event: &Value) -> Value {
+        json!({
+            "source_schema_version":event["schema_version"],
+            "source_event_id":event["event_id"],
+            "source_system":event["source_system"],
+            "source_epoch":event["source_epoch"],
+            "source_cursor":event["source_cursor"],
+            "source_record_id":event["source_record_id"],
+            "source_timestamp_utc_ms":event["source_timestamp_utc_ms"],
+            "fee_schedule_id":event["fee_schedule_id"],
+            "fee_schedule_version":event["fee_schedule_version"],
+            "symbol":event["symbol"],
+            "effective_from_utc_ms":event["effective_from_utc_ms"],
+            "effective_to_utc_ms":event["effective_to_utc_ms"],
+            "maker_rate":event["maker_rate"],
+            "taker_rate":event["taker_rate"]
+        })
+    }
+
+    #[test]
+    fn hydrates_exact_per_quote_fee_schedule_refs_into_full_path_attribution() {
+        let event = schedule_event("BTC-USDT");
+        let mut compacted_row = sample_row_with_fee_schedule(0, 1_000, "path-epoch-1", &event);
+        compacted_row["sample"]["fee_schedule_reference"]
+            .as_object_mut()
+            .unwrap()
+            .remove("schedule_event");
+        compacted_row["sample"]["fee_schedule_reference"]["schedule_event_id"] =
+            event["event_id"].clone();
+        let source_events = page_fee_schedule_events(&json!({
+            "fee_schedule_events":[event.clone()]
+        }));
+        restore_fee_schedule_event_reference(&mut compacted_row, &source_events);
+        assert_eq!(
+            compacted_row["sample"]["fee_schedule_reference"]["schedule_event"],
+            event
+        );
+
+        let pre_path = encode_path(&[sample_row_with_fee_schedule(
+            0,
+            1_000,
+            "path-epoch-1",
+            &event,
+        )])
+        .unwrap();
+        let post_path = encode_path(&[sample_row_with_fee_schedule(
+            1,
+            2_000,
+            "path-epoch-1",
+            &event,
+        )])
+        .unwrap();
+        let observation = json!({
+            "symbol":"BTC-USDT",
+            "counterfactual_exit_fee_attribution":{
+                "schema_version":1,
+                "fee_schedules":[normalized_schedule(&event)],
+                "exit_fee_schedule_ref":{
+                    "timestamp_ms":2_000,
+                    "fee_schedule_id":"v35-paper-sim-spot",
+                    "fee_schedule_version":"v1",
+                    "exit_order_class":"taker",
+                    "applied_rate":0.001,
+                    "fee_currency":"USDT",
+                    "fee_currency_conversion":null
+                },
+                "quote_observations":[]
+            }
+        });
+
+        let attribution =
+            hydrate_counterfactual_fee_attribution(&observation, &pre_path, &post_path).unwrap();
+        assert_eq!(attribution["fee_schedules"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            attribution["quote_observations"].as_array().unwrap().len(),
+            2
+        );
+        assert_eq!(attribution["quote_observations"][0][0], 1_000);
+        assert_eq!(attribution["quote_observations"][1][0], 2_000);
+        assert_eq!(attribution["quote_observations"][1][2], "v1");
+
+        let mut expired_path = post_path.clone();
+        expired_path["fee_schedule_references"][0]["schedule_event"]["effective_to_utc_ms"] =
+            json!(2_000);
+        assert!(
+            hydrate_counterfactual_fee_attribution(&observation, &pre_path, &expired_path)
+                .is_none()
+        );
+
+        let mut mismatched_source = post_path;
+        mismatched_source["fee_schedule_references"][0]["schedule_event"]["source_record_id"] =
+            json!("unlinked-schedule-row");
+        assert!(
+            hydrate_counterfactual_fee_attribution(&observation, &pre_path, &mismatched_source)
+                .is_none()
+        );
     }
 
     #[test]
@@ -972,6 +1329,10 @@ mod tests {
         }
         let encoded = encode_path(&rows).unwrap();
         assert_eq!(encoded["quotes"].as_array().unwrap().len(), 21_600);
+        assert_eq!(
+            encoded["fee_schedule_references"].as_array().unwrap().len(),
+            21_600
+        );
         assert!(rows.len() <= MAX_TOTAL_ROWS);
         assert!(serde_json::to_vec(&encoded).unwrap().len() <= MAX_TOTAL_BYTES);
         for (index, quote) in encoded["quotes"].as_array().unwrap().iter().enumerate() {

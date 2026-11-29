@@ -96,6 +96,7 @@ mod scout_audit_plan_tests {
     fn stored_scout_instances_drop_large_signal_payloads_but_keep_markout_fields() {
         let full = serde_json::json!({
             "decision_id": "decision-1",
+            "source_insight_event_id": "insights-event:source-1",
             "symbol": "BTC-USDT",
             "timestamp": 1_000,
             "signal_timestamp": 1_000,
@@ -117,6 +118,10 @@ mod scout_audit_plan_tests {
         });
         let compact = compact_scout_instance(&full);
         assert_eq!(compact["decision_id"], "decision-1");
+        assert_eq!(
+            compact["source_insight_event_id"],
+            "insights-event:source-1"
+        );
         assert_eq!(compact["strategy_decision"]["observed_close"], 100.0);
         assert_eq!(compact["strategy_decision"]["strategy_order_size_multiplier"], 0.5);
         assert!(compact["strategy_decision"].get("market_snapshot").is_none());

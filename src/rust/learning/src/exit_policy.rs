@@ -1119,7 +1119,7 @@ fn counterfactual_exit_fee_attribution(
         let taker_rate = schedule["taker_rate"].as_f64()?;
         let effective_from = schedule["effective_from_utc_ms"].as_u64()?;
         let source_timestamp = schedule["source_timestamp_utc_ms"].as_u64()?;
-        if schedule["source_system"].as_str() != Some("paper_exchange_simulator")
+        if schedule["source_system"].as_str() != Some("paper_exchange_simulator_configuration")
             || schedule["source_schema_version"].as_str()
                 != Some("paper_exchange_financial_evidence:v1")
             || schedule["symbol"].as_str() != Some(symbol)
@@ -2390,7 +2390,7 @@ fn durable_replay_fee_schedules(
         let source_epoch = schedule["source_epoch"].as_str()?;
         let source_cursor = schedule["source_cursor"].as_u64()?;
         let source_record_id = schedule["source_record_id"].as_str()?;
-        if schedule["source_system"].as_str() != Some("paper_exchange_simulator")
+        if schedule["source_system"].as_str() != Some("paper_exchange_simulator_configuration")
             || schedule["source_schema_version"].as_str()
                 != Some("paper_exchange_financial_evidence:v1")
             || schedule["symbol"].as_str() != Some(symbol)
@@ -4360,7 +4360,7 @@ mod tests {
             "schema_version":"paper_exchange_financial_evidence:v1",
             "event_type":"fee_schedule",
             "event_id":"fixture-fee-schedule-event-17",
-            "source_system":"paper_exchange_simulator",
+            "source_system":"paper_exchange_simulator_configuration",
             "source_epoch":"fixture-paper-ledger-epoch",
             "source_cursor":17,
             "source_record_id":"fixture-fee-schedule-record-17",
@@ -4779,6 +4779,19 @@ mod tests {
                 .fx_rate_to_quote_by_timestamp
                 .values()
                 .all(Option::is_none)
+        );
+
+        let mut wrong_source = observation.clone();
+        wrong_source["counterfactual_exit_fee_attribution"]["fee_schedules"][0]["source_system"] =
+            serde_json::json!("paper_exchange_simulator");
+        assert!(parse_observation(&wrong_source, "BTC-USDT", "live-momentum", u64::MAX).is_none());
+        assert!(
+            durable_replay_fee_schedules(
+                &wrong_source["counterfactual_exit_fee_attribution"],
+                "BTC-USDT",
+                "USDT"
+            )
+            .is_none()
         );
 
         let excursion_quote = sample

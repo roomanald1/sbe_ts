@@ -1906,11 +1906,18 @@ async fn connect_insights_strategy_stream(
 }
 
 const INSIGHTS_UPDATE_SHARD_COUNT: usize = 32;
-// Keep a watchdog for half-open RSocket connections, but allow a longer quiet
-// interval before reconnecting. Closed streams still reconnect immediately.
-// Ten seconds caused every live worker to churn its RSocket connection during
-// quiet periods, creating synchronized connection bursts against Insights.
-const INSIGHTS_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
+
+type InsightsStrategyStream =
+    Pin<Box<dyn Stream<Item = anyhow::Result<crate::StrategyInsightUpdate>> + Send>>;
+
+// Quiet markets are valid. The RSocket transport sends keepalives and closes
+// streams when the peer lifetime expires, so an application-level idle timeout
+// would confuse a lack of market events with a broken connection.
+async fn next_insights_update(
+    stream: &mut InsightsStrategyStream,
+) -> Option<anyhow::Result<crate::StrategyInsightUpdate>> {
+    stream.next().await
+}
 
 fn needs_walk_forward_evidence(
     has_open_position: bool,
@@ -2068,21 +2075,7 @@ async fn run_insights_subscription(worker: Arc<LiveWorker>) -> anyhow::Result<()
                     worker.pending_insight_notifies[shard].notify_one();
                 }
                 loop {
-                    let next_update =
-                        match tokio::time::timeout(INSIGHTS_STREAM_IDLE_TIMEOUT, stream.next())
-                            .await
-                        {
-                            Ok(next_update) => next_update,
-                            Err(_) => {
-                                worker.metrics.set_insights_connected(false);
-                                eprintln!(
-                                    "WARN {} Insights strategy stream idle for {:?}; reconnecting",
-                                    worker.config.strategy.as_str(),
-                                    INSIGHTS_STREAM_IDLE_TIMEOUT
-                                );
-                                break;
-                            }
-                        };
+                    let next_update = next_insights_update(&mut stream).await;
                     let update = match next_update {
                         Some(Ok(update))
                             if update.contract_version
@@ -2156,6 +2149,26 @@ mod tests {
             insights_stream_url: "ws://127.0.0.1:1".into(),
             auto_trader_rsocket_url: "ws://127.0.0.1:1".into(),
         })
+    }
+
+    #[tokio::test]
+    async fn quiet_insights_stream_stays_open_until_transport_closes() {
+        let mut quiet_stream: InsightsStrategyStream = Box::pin(stream::pending::<
+            anyhow::Result<crate::StrategyInsightUpdate>,
+        >());
+        let quiet_read = tokio::time::timeout(
+            Duration::from_millis(20),
+            next_insights_update(&mut quiet_stream),
+        )
+        .await;
+        assert!(
+            quiet_read.is_err(),
+            "quiet market data must not end the stream"
+        );
+
+        let mut closed_stream: InsightsStrategyStream =
+            Box::pin(stream::empty::<anyhow::Result<crate::StrategyInsightUpdate>>());
+        assert!(next_insights_update(&mut closed_stream).await.is_none());
     }
 
     #[test]

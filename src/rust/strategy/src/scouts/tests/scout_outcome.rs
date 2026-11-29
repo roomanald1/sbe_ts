@@ -19,6 +19,7 @@ mod scout_outcome_tests {
     fn outcome(id: &str, net: f64) -> ScoutOutcomeRequest {
         ScoutOutcomeRequest {
             decision_id: id.into(),
+            source_insight_event_id: Some("insights-event:paired-source".into()),
             learning_context: "scout:BTC:trade:scenario:strategy".into(),
             simulated_net_pnl_usd: net,
             net_return_percent: net,
@@ -53,6 +54,7 @@ mod scout_outcome_tests {
         sample.scout_parameter_value = Some(0.7);
         let tested = validate_scout_outcome(&sample).unwrap();
         let FeedbackEvent::ScoutOutcome {
+            source_insight_event_id,
             parameters,
             specs,
             learning_context,
@@ -64,6 +66,10 @@ mod scout_outcome_tests {
             panic!()
         };
         assert_eq!(parameters["minimum_momentum"], 0.7);
+        assert_eq!(
+            source_insight_event_id.as_deref(),
+            Some("insights-event:paired-source")
+        );
         assert_eq!(specs.len(), 1);
         assert_eq!(learning_context.as_deref(), Some("scout:BTC:trade"));
         assert_eq!(market_regime.as_deref(), Some("trend"));
@@ -84,6 +90,10 @@ mod scout_outcome_tests {
         let mut profile_mismatch = outcome("off-list-profile", 1.25);
         profile_mismatch.scout_parameter_profile_symbol = Some("MON-USDT".into());
         assert!(validate_scout_outcome(&profile_mismatch).is_err());
+
+        let mut invalid_source_event = outcome("invalid-source-event", 1.25);
+        invalid_source_event.source_insight_event_id = Some("insights:\ninvalid".into());
+        assert!(validate_scout_outcome(&invalid_source_event).is_err());
     }
 
     #[test]
@@ -147,6 +157,7 @@ mod scout_outcome_tests {
         let event = paired_event("cmp", &baseline, &variant).unwrap();
         let FeedbackEvent::ScoutOutcome {
             event_id,
+            source_insight_event_id,
             comparison,
             parameters,
             baseline_parameters,
@@ -160,6 +171,10 @@ mod scout_outcome_tests {
             panic!()
         };
         assert_eq!(event_id, "scout-comparison:cmp");
+        assert_eq!(
+            source_insight_event_id.as_deref(),
+            Some("insights-event:paired-source")
+        );
         assert_eq!(
             comparison,
             strategies::ScoutComparisonMetadata::Paired {
@@ -304,10 +319,15 @@ mod scout_outcome_tests {
         variant.learning_context = baseline.learning_context.clone();
         variant.symbol = "ETH-USDT".into();
         assert!(paired_event("cmp", &baseline, &variant).is_none());
+        variant.symbol = baseline.symbol.clone();
+        variant.source_insight_event_id = Some("insights-event:other-source".into());
+        assert!(paired_event("cmp", &baseline, &variant).is_none());
+        variant.source_insight_event_id = None;
+        assert!(paired_event("cmp", &baseline, &variant).is_none());
     }
 
     #[test]
-    fn legacy_pair_completes_with_new_variant_using_legacy_baseline_return() {
+    fn legacy_pair_without_both_source_events_fails_closed() {
         let mut pair = ScoutPair {
             legacy_baseline_return_percent: Some(0.4),
             legacy_learning_key: "paired_probe:BTC-USDT:live-momentum:minimum_momentum:0.70000000"
@@ -323,19 +343,7 @@ mod scout_outcome_tests {
         variant.scout_comparison_parameter_key = Some("minimum_momentum".into());
         variant.scout_comparison_parameter_value = Some(0.7);
         pair.variant = Some(variant.clone());
-        let event = paired_event_with_legacy_side("legacy-cmp", &pair, &variant).unwrap();
-        let FeedbackEvent::ScoutOutcome {
-            parameters,
-            net_return_percent,
-            specs,
-            ..
-        } = event
-        else {
-            panic!()
-        };
-        assert_eq!(parameters["minimum_momentum"], 0.7);
-        assert_eq!(specs.len(), 1);
-        assert!((net_return_percent - 0.7).abs() < 1e-9);
+        assert!(paired_event_with_legacy_side("legacy-cmp", &pair, &variant).is_none());
     }
 
     #[test]

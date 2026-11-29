@@ -601,6 +601,12 @@ fn learning_candidate_batches(
                 && event_id.len() <= 512
                 && !event_id.chars().any(char::is_control)
         })
+        .filter(|(signal, event_id)| {
+            signal
+                .get("source_insight_event_id")
+                .and_then(serde_json::Value::as_str)
+                == Some(event_id.as_str())
+        })
         .filter(|(signal, _)| learning_signal_can_create_directional_scope(signal))
         .collect::<Vec<_>>();
     valid
@@ -1000,6 +1006,7 @@ async fn deliver_learning_candidate_batch(
 fn live_scout_signal(
     update: crate::StrategyInsightUpdate,
 ) -> anyhow::Result<Option<serde_json::Value>> {
+    let source_event_id = update.event_id.clone();
     let Some(source_signal) = update.signal else {
         return Ok(None);
     };
@@ -1044,6 +1051,9 @@ fn live_scout_signal(
     };
     let canonical_market_regime = crate::market_regime(&source_signal);
     let mut signal = serde_json::to_value(source_signal)?;
+    if crate::core::feedback::valid_source_insight_event_id(&source_event_id) {
+        signal["source_insight_event_id"] = serde_json::json!(source_event_id);
+    }
     if let Some(market_regime) = canonical_market_regime {
         signal["market_regime"] = serde_json::json!(market_regime);
     }
@@ -1749,7 +1759,8 @@ mod tests {
                 serde_json::json!({
                     "symbol":"BTC-USDT",
                     "direction":"bullish",
-                    "timestamp":index
+                    "timestamp":index,
+                    "source_insight_event_id":format!("insights-event:{index}")
                 })
             })
             .collect::<Vec<_>>();
@@ -1786,9 +1797,11 @@ mod tests {
 
         let mut changed_event_ids = source_event_ids.clone();
         changed_event_ids[7] = "insights-event:replacement".into();
+        let mut changed_signals = signals.clone();
+        changed_signals[7]["source_insight_event_id"] = json!("insights-event:replacement");
         assert_ne!(
             batches[0].request_id,
-            learning_candidate_batches(&signals, &changed_event_ids)[0].request_id
+            learning_candidate_batches(&changed_signals, &changed_event_ids)[0].request_id
         );
         let missing_id_batches = learning_candidate_batches(&signals, &vec![String::new(); 9]);
         assert_eq!(missing_id_batches.len(), 0);
@@ -1802,7 +1815,7 @@ mod tests {
 
     #[test]
     fn learning_candidate_filter_skips_only_signals_without_directional_eligible_scope() {
-        let signals = vec![
+        let mut signals = vec![
             json!({"symbol":"BTC-USDT","direction":"neutral"}),
             json!({"symbol":"USDC-PLN","direction":"bullish"}),
             json!({"symbol":"BTC-USDT","direction":"bullish","strategy_candidate":true}),
@@ -1817,6 +1830,9 @@ mod tests {
         let event_ids = (0..signals.len())
             .map(|index| format!("source-event-{index}"))
             .collect::<Vec<_>>();
+        for (signal, event_id) in signals.iter_mut().zip(&event_ids) {
+            signal["source_insight_event_id"] = json!(event_id);
+        }
 
         let batches = learning_candidate_batches(&signals, &event_ids);
         assert_eq!(batches.len(), 1);
@@ -2219,6 +2235,10 @@ mod tests {
         assert_eq!(batches[0].signals[0]["symbol"], "LINK-USDT");
         assert_eq!(batches[0].signals[0]["direction"], "bearish");
         assert_eq!(batches[0].signals[0]["market_regime"], "range");
+        assert_eq!(
+            batches[0].signals[0]["source_insight_event_id"],
+            "insights-event:source-1"
+        );
         assert_eq!(batches[0].signals[0]["best_bid"], 14.0);
         assert_eq!(batches[0].signals[0]["best_ask"], 14.01);
         assert_eq!(

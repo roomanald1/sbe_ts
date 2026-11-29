@@ -964,6 +964,30 @@ mod scout_tests {
     }
 
     #[test]
+    fn delayed_source_book_keeps_event_time_and_cannot_supply_a_fresh_entry_quote() {
+        let mut engine = SignalEngine::default();
+        let source_timestamp = 1_000_000;
+        let received_at = source_timestamp + 6 * 60 * 1_000;
+        engine.on_book_with_receive_time(
+            source_timestamp,
+            received_at,
+            100.0,
+            100.2,
+            &[1.0],
+            &[1.0],
+            &[(100.0, 1.0)],
+            &[(100.2, 1.0)],
+        );
+
+        assert_eq!(engine.best_quote, Some((source_timestamp, 100.0, 100.2)));
+        assert!(engine.scout_entry_quote(received_at, 100.1).is_none());
+        assert!(engine.book_snapshot("BTC-USDT", received_at).is_none());
+        assert!(engine
+            .input_diagnostic(received_at)
+            .contains("book_last_source_receive_delta_ms=Some(360000)"));
+    }
+
+    #[test]
     fn scout_creates_independent_fee_aware_horizon_observations() {
         let mut engine = SignalEngine::default();
         engine.on_book(

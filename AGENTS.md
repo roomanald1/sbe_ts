@@ -65,8 +65,11 @@ Evidence is stored under `~/.cache/sbe-diagnostics/`. Keep raw evidence on disk 
 
 ### Context Management
 
-- Treat context as a limited resource. Avoid accumulating unrelated tasks in long-running sessions.
+- Keep active contexts below 100K tokens where practical; consider a fresh session above 150K. These are advisory targets, not execution limits.
+- Use concise handovers instead of loading prior conversation histories. Read only relevant plan sections and avoid rereading unchanged files.
+- Keep durable task context in Beads; use `bd remember` for verified reusable repository navigation and architecture.
 - Prefer fresh specialist sessions and bounded work packages.
+- Apply reasoning effort by task where configurable: LOW for routine UI and presentation, MEDIUM for coordination and routine implementation, HIGH for complex trading, financial, concurrency and Learning work.
 - Monitor context at major task boundaries using the advisory indicators below. These are monitoring indicators only, not execution limits or mandatory handoff triggers. Continue beyond them when productive; prefer handoffs at natural implementation boundaries and allow native compaction to operate normally.
 - Before compaction, persist verified reusable discoveries with `bd remember` and record task progress, evidence references, blockers and remaining work.
 - After compaction, restore only essential context.
@@ -76,18 +79,6 @@ Evidence is stored under `~/.cache/sbe-diagnostics/`. Keep raw evidence on disk 
 - Reuse confirmed evidence and source locations supplied in handoffs.
 - Do not accumulate large tool outputs merely because the model supports a large context window.
 - Complete bounded tasks and close specialist sessions when their work is finished.
-
-Advisory context monitoring indicators (not execution limits or mandatory handoff triggers):
-
-| Role | Monitoring indicator |
-|---|---:|
-| Coordinator | 200K |
-| Architect / Quantitative / Financial | 150K |
-| Rust / Integration | 120K |
-| React | 100K |
-| Explorer / Documentation | 60K |
-
-Continue working beyond these indicators when productive. Do not trigger a handoff or compaction solely because an indicator is reached. Respect actual model capabilities and effective agent configuration; do not sacrifice correctness or mandatory invariants to meet a token target.
 
 ### Repository Navigation
 
@@ -164,9 +155,11 @@ For simple definition or caller extraction, use the lighter-weight utility:
 
 ### Command Efficiency
 
-- Follow `RTK.md` without repeatedly rereading it.
+- Use the existing RTK integration and follow `RTK.md` without repeatedly rereading it.
 - Use RTK for supported commands; run `sed`, `cat`, `bd` and `./nx` directly.
+- Batch related searches, reads and edits; use known symbol and file locations instead of repeating searches.
 - Prefer repository Justfile recipes; inspect `just --list` when needed.
+- Prefer bounded, targeted output and avoid unnecessary tool calls or repeated status checks.
 - Keep command output below approximately 20K characters where practical.
 - Use `bounded_run.py` for commands expected to produce large outputs.
 - Save larger outputs to disk and inspect bounded summaries.
@@ -185,9 +178,9 @@ For simple definition or caller extraction, use the lighter-weight utility:
 - Reuse previous successful validation only when all relevant inputs remain unchanged and the prior result is applicable.
 - Check source changes, configuration, fixtures, dependencies and execution environment before reusing regression evidence.
 - Use `regression_identity.py` to identify potential reuse; do not treat identity candidates as automatic permission to skip tests.
-- Prefer focused tests during implementation and broader regression checks at integration boundaries.
+- Prefer focused tests during implementation and consolidate broader regression checks at integration boundaries.
 - Coordinate expensive Rust builds and avoid competing builds across agents.
-- Do not repeatedly run unchanged failing tests without a new hypothesis or relevant source change.
+- Do not repeat successful checks against unchanged inputs or unchanged failures without a new hypothesis. Avoid unnecessary preparation reports, builds and deployments.
 - Record failed commands, failure details and evidence paths in handoffs.
 - Do not weaken assertions, financial invariants or acceptance criteria merely to obtain passing tests.
 - Do not treat a successful command, synthetic self-test, connectivity check or threshold evaluation as complete implementation acceptance.
@@ -215,13 +208,14 @@ Review context growth, repeated reads, overlapping searches, oversized outputs, 
 
 - The coordinator owns the overall plan, work-package dependencies, shared invariants, evidence requirements and final integration.
 - Beads is the durable ownership ledger: keep parent issues `in_progress` when coordinating active work, but keep every leaf `open` unless a named person or agent is actively assigned and working it. Claim a leaf when work starts; return stale, abandoned, or unassigned leaves to `open` after checking notes, dependencies, working-tree ownership, and active sessions. Record assignment and handoff evidence in Beads. Do not use an empty `bd ready` result as proof that no independent work exists; inspect the plan's open leaves and dependencies.
-- Treat implementation as a dependency graph, not a sequential phase checklist. Identify implementation-ready Beads work and delegate independent, non-conflicting slices immediately. Keep all child slots up to the configured maximum of two occupied while useful independent work exists; reassign slots promptly when a specialist finishes. The coordinator continues independent implementation while specialists work when this does not compromise coordination or independent review.
+- Treat implementation as a dependency graph, not a sequential phase checklist. Delegate substantial, independent, non-conflicting work packages. Continue independent implementation while specialists work; review their output at integration boundaries and do not duplicate their investigations.
 - Assign disjoint file/component ownership before parallel edits. Serialize Cargo builds/checks through the named build owner when needed; do not serialize source implementation because of the build queue. Block only on genuine technical dependencies. Track implementation, validation, acceptance and activation dependencies separately; implementation permission does not imply acceptance or deployment approval.
 - Prioritize substantive application code and regression tests over additional investigation, documentation or preparation. Preserve financial integrity, risk controls, performance objectives and required independent validation.
 - Delegate bounded tasks with explicit scope, source locations, acceptance criteria and relevant evidence references.
 - Provide specialists with the relevant work-package requirements rather than the entire master plan when possible.
 - Avoid overlapping implementation ownership across agents.
 - Use one build owner for expensive shared Rust builds.
+- Avoid frequent agent polling, status requests and micromanagement. Keep specialist communications concise and report material progress, defects and blockers.
 - Do not spawn additional agents merely to repeat investigation or review already completed work.
 - Verify that required agent capabilities are available before relying on delegation.
 - Respect actual agent configuration and runtime limits.
@@ -247,11 +241,17 @@ Each substantial work-package handoff should identify:
 - Outstanding acceptance requirements.
 - Recommended next action.
 
-Keep handoffs compact. Reference complete evidence on disk rather than embedding large logs, source files or conversation histories.
+Keep handoffs and reports compact. Reference files, symbols, Beads IDs and evidence paths rather than reproducing source, large logs or conversation histories. Measure progress through working functionality, not activity volume.
 
 Use `bd remember` for reusable verified repository knowledge and task records for task-specific progress.
 
 Do not record unverified lexical relationships as architectural facts.
+
+### UI Work Efficiency
+
+- Batch related visual changes and reuse existing shared components.
+- Prefer DOM inspection for structural defects; use cropped screenshots when visual inspection is needed.
+- Avoid repeated Playwright and screenshot cycles, and do not duplicate visual reviews across agents.
 
 <!-- AGENT-EFFICIENCY-V1 -->
 

@@ -369,6 +369,7 @@ mod tests {
                 .push(ScoutOutboxItem::Learning(FeedbackEvent::ScoutOutcome {
                     event_id: format!("event-{index}"),
                     observed_at_ms: scout_now_ms(),
+                    source_insight_event_id: None,
                     learning_context: None,
                     market_regime: None,
                     symbol: "BTC-USDT".into(),
@@ -515,6 +516,7 @@ mod tests {
             .push(ScoutOutboxItem::Learning(FeedbackEvent::ScoutOutcome {
                 event_id: "outcome-1".into(),
                 observed_at_ms: scout_now_ms(),
+                source_insight_event_id: None,
                 learning_context: None,
                 market_regime: None,
                 symbol: "BTC-USDT".into(),
@@ -706,6 +708,7 @@ mod tests {
         let event = FeedbackEvent::ScoutOutcome {
             event_id: "event-1".into(),
             observed_at_ms: 10,
+            source_insight_event_id: None,
             learning_context: Some("context".into()),
             market_regime: Some("mixed".into()),
             symbol: "BTC-USDT".into(),

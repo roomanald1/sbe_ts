@@ -728,6 +728,10 @@ struct TradePriceSample {
     quote_source_cursor: Option<u64>,
     #[serde(default)]
     quote_source_record_id: Option<String>,
+    /// Exact Paper Exchange schedule used for a counterfactual taker exit at
+    /// this quote time. Missing evidence is retained as gross-only coverage.
+    #[serde(default)]
+    fee_schedule_reference: Option<serde_json::Value>,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct ProtectiveStop {

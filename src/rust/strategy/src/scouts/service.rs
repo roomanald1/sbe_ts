@@ -1143,6 +1143,10 @@ fn live_scout_evidence_regime(signal: &serde_json::Value) -> Option<&'static str
             _ => None,
         }
     })
+    .or_else(|| {
+        let typed = serde_json::from_value::<crate::StrategyMarketSignal>(signal.clone()).ok()?;
+        crate::market_regime(&typed)
+    })
 }
 
 fn live_scout_market_state_key(signal: &serde_json::Value) -> String {
@@ -1179,7 +1183,7 @@ fn live_scout_learning_context(
 
 #[cfg(test)]
 mod live_scout_regime_attach_tests {
-    use super::attach_live_scout_market_regime;
+    use super::{attach_live_scout_market_regime, live_scout_evidence_regime};
     use serde_json::json;
 
     #[test]
@@ -1207,6 +1211,35 @@ mod live_scout_regime_attach_tests {
         });
         attach_live_scout_market_regime(&mut canonical);
         assert_eq!(canonical["market_regime"], "range");
+    }
+
+    #[test]
+    fn derives_regime_from_typed_live_insight_features_without_market_state() {
+        let mut signal = json!({
+            "symbol":"BTC-USDT",
+            "direction":"bullish",
+            "ranging_probability":0.8,
+            "market_state":null,
+            "components":{
+                "trend_5m_volatility_units":0.2,
+                "volatility_1m_percent":0.1
+            }
+        });
+
+        assert_eq!(live_scout_evidence_regime(&signal), Some("range"));
+        attach_live_scout_market_regime(&mut signal);
+        assert_eq!(signal["market_regime"], "range");
+
+        let mut without_evidence = json!({
+            "symbol":"BTC-USDT",
+            "direction":"bullish",
+            "market_state":null,
+            "ranging_probability":null,
+            "components":{}
+        });
+        assert_eq!(live_scout_evidence_regime(&without_evidence), None);
+        attach_live_scout_market_regime(&mut without_evidence);
+        assert!(without_evidence.get("market_regime").is_none());
     }
 }
 
@@ -3584,6 +3617,10 @@ fn validate_scout_outcome(
         .any(|side| !zero_side_ids.insert(side.comparison_id.as_str()));
     if outcome.decision_id.is_empty()
         || outcome.decision_id.len() > 240
+        || outcome
+            .source_insight_event_id
+            .as_deref()
+            .is_some_and(|id| !strategies::core::feedback::valid_source_insight_event_id(id))
         || !outcome.learning_context.starts_with("scout:")
         || !outcome.simulated_net_pnl_usd.is_finite()
         || outcome.symbol.is_empty()
@@ -3752,6 +3789,7 @@ fn outcome_event(outcome: &ScoutOutcomeRequest, tested: &BTreeMap<String, f64>) 
     FeedbackEvent::ScoutOutcome {
         event_id: format!("scout:{}:{}", outcome.decision_id, outcome.exit_scenario),
         observed_at_ms: outcome.evaluated_timestamp_ms,
+        source_insight_event_id: outcome.source_insight_event_id.clone(),
         learning_context: (outcome.exit_scenario == "strategy")
             .then(|| scout_context_learning_key(&outcome.learning_context))
             .flatten(),
@@ -3825,9 +3863,20 @@ fn paired_event(
     // A comparison is meaningful only when both arms describe the same
     // opportunity. In particular, never let a reused comparison identifier
     // mix observations from different markets or directions.
+    let same_insight_source = baseline.source_insight_event_id.is_some()
+        && baseline.source_insight_event_id == variant.source_insight_event_id;
+    // Dated-carry probes are persisted from a separate candidate-scan source
+    // and use their exact dated-carry comparison/sample identity. They do not
+    // originate from an Insights StrategyInsightUpdate, so do not require an
+    // Insights event ID for that one explicit source context.
+    let same_dated_carry_source = baseline.strategy == strategies::Strategy::DatedCarry.as_str()
+        && baseline.source_insight_event_id.is_none()
+        && variant.source_insight_event_id.is_none()
+        && baseline.learning_context.starts_with("scout:dated-carry:");
     if baseline.symbol != variant.symbol
         || baseline.strategy != variant.strategy
         || baseline.market_regime != variant.market_regime
+        || !(same_insight_source || same_dated_carry_source)
         || baseline.learning_context != variant.learning_context
         || baseline
             .signal_timestamp_ms
@@ -3872,6 +3921,7 @@ fn paired_event(
         observed_at_ms: baseline
             .evaluated_timestamp_ms
             .max(variant.evaluated_timestamp_ms),
+        source_insight_event_id: baseline.source_insight_event_id.clone(),
         learning_context: canonical_paired_learning_context(
             &baseline.learning_context,
             baseline.market_regime.as_deref(),
@@ -3925,6 +3975,12 @@ fn paired_event_with_legacy_side(
     pair: &ScoutPair,
     latest: &ScoutOutcomeRequest,
 ) -> Option<FeedbackEvent> {
+    // Legacy pair records contain returns but no durable source-event identity
+    // for the missing arm; cloning `latest` would falsely claim same-source
+    // attribution, so those comparisons remain uncorrelated.
+    if pair.baseline.is_none() || pair.variant.is_none() {
+        return None;
+    }
     let baseline_return = pair
         .baseline
         .as_ref()

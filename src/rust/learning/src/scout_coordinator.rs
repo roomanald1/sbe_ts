@@ -1,8 +1,8 @@
-use anyhow::{Context, bail};
-use axum::{Router, body::Body};
-use futures_util::{Stream, StreamExt, stream};
+use anyhow::{bail, Context};
+use axum::{body::Body, Router};
+use futures_util::{stream, Stream, StreamExt};
 use http_body_util::BodyExt;
-use rsocket_rust::{Client, prelude::*, utils::EchoRSocket};
+use rsocket_rust::{prelude::*, utils::EchoRSocket, Client};
 use rsocket_rust_transport_websocket::{WebsocketClientTransport, WebsocketServerTransport};
 use rusqlite::OptionalExtension;
 use sha2::Digest;
@@ -14,17 +14,17 @@ use std::{
     time::Duration,
 };
 use strategy::{
-    MAX_REPLAY_SIGNALS, ScoutCandidateBatch, ScoutCandidateBatchDurableResult,
-    ScoutCandidateBatchResult, ScoutCoordinatorRequest, ScoutCoordinatorResponse,
-    ScoutCoordinatorRouteCommand, ScoutCoordinatorRouteResult, ScoutDataUpdate,
-    ScoutFeedbackAcknowledgement, ScoutStreamEnvelope, ScoutStreamSubscription,
-    ScoutWorkAssignment, ScoutWorkDecision, ScoutWorkMode, ScoutWorkResult, ScoutWorkerHttpMethod,
-    ScoutWorkerRequest, ScoutWorkerResponse, ScoutWorkerRouteCommand, ScoutWorkerRouteResult,
-    Strategy, StrategyProfile, StrategyReplayPoint, StrategyReplayRequest, StrategyReplayResponse,
     canonical_scout_candidate_batch_payload_hash, hex_scout_candidate_batch_payload_hash,
     request_scout_service_route_with_timeouts, serialize_scout_candidate_batch_durable,
+    ScoutCandidateBatch, ScoutCandidateBatchDurableResult, ScoutCandidateBatchResult,
+    ScoutCoordinatorRequest, ScoutCoordinatorResponse, ScoutCoordinatorRouteCommand,
+    ScoutCoordinatorRouteResult, ScoutDataUpdate, ScoutFeedbackAcknowledgement,
+    ScoutStreamEnvelope, ScoutStreamSubscription, ScoutWorkAssignment, ScoutWorkDecision,
+    ScoutWorkMode, ScoutWorkResult, ScoutWorkerHttpMethod, ScoutWorkerRequest, ScoutWorkerResponse,
+    ScoutWorkerRouteCommand, ScoutWorkerRouteResult, Strategy, StrategyProfile,
+    StrategyReplayPoint, StrategyReplayRequest, StrategyReplayResponse, MAX_REPLAY_SIGNALS,
 };
-use tokio::sync::{Mutex as AsyncMutex, Semaphore, broadcast, oneshot};
+use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex, Semaphore};
 use tower::ServiceExt;
 
 use crate::ServiceState;
@@ -55,6 +55,64 @@ const MAX_CONTEXT_MATCHING_REQUESTS_PER_ROW: usize = 32;
 const MAX_ACTIVE_SCOUT_ACTIVITY_ITEMS: usize = 512;
 const MAX_CANDIDATE_BATCH_RECEIPTS: usize = 4_096;
 const MAX_CANDIDATE_BATCH_RECEIPT_BYTES: usize = 64 * 1024 * 1024;
+
+fn ensure_candidate_receipt_source_event_column(
+    connection: &rusqlite::Connection,
+) -> anyhow::Result<()> {
+    let mut statement =
+        connection.prepare("PRAGMA table_info(learning_scout_candidate_receipts)")?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    drop(statement);
+    let has_column = columns
+        .iter()
+        .any(|column| column == "source_event_ids_json");
+    if !has_column {
+        connection.execute(
+            "ALTER TABLE learning_scout_candidate_receipts
+             ADD COLUMN source_event_ids_json BLOB NOT NULL DEFAULT X'5B5D'",
+            [],
+        )?;
+    }
+    let has_signals = columns.iter().any(|column| column == "source_signals_json");
+    if !has_signals {
+        connection.execute(
+            "ALTER TABLE learning_scout_candidate_receipts
+             ADD COLUMN source_signals_json BLOB NOT NULL DEFAULT X'5B5D'",
+            [],
+        )?;
+    }
+    Ok(())
+}
+
+fn candidate_source_event_ids_json(signals: &[serde_json::Value]) -> anyhow::Result<Vec<u8>> {
+    let source_event_ids = signals
+        .iter()
+        .map(|signal| {
+            let Some(value) = signal.get("source_insight_event_id") else {
+                return Ok(None);
+            };
+            if value.is_null() {
+                return Ok(None);
+            }
+            let Some(value) = value.as_str() else {
+                bail!("Scout source Insights event ID must be a string")
+            };
+            anyhow::ensure!(
+                strategy::core::feedback::valid_source_insight_event_id(value),
+                "Scout source Insights event ID is invalid"
+            );
+            Ok(Some(value.to_owned()))
+        })
+        .collect::<anyhow::Result<Vec<Option<String>>>>()?;
+    let serialized = serde_json::to_vec(&source_event_ids)?;
+    anyhow::ensure!(
+        serialized.len() <= signals.len().saturating_mul(1_030).saturating_add(2),
+        "Scout source event receipt exceeds its identifier storage bound"
+    );
+    Ok(serialized)
+}
 const CANDIDATE_BATCH_RECEIPT_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 const MAX_REPLAY_ATTEMPTS: u32 = 5;
 const REPLAY_RETRY_BASE_MS: u64 = 5_000;
@@ -788,12 +846,16 @@ impl ScoutCoordinator {
                 "CREATE TABLE IF NOT EXISTS learning_scout_candidate_receipts (
                     request_id TEXT PRIMARY KEY,
                     payload_hash BLOB NOT NULL,
+                    source_event_ids_json BLOB NOT NULL DEFAULT X'5B5D',
+                    source_signals_json BLOB NOT NULL DEFAULT X'5B5D',
                     result_json BLOB,
                     completed_at_ms INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS learning_scout_candidate_receipts_completed
                     ON learning_scout_candidate_receipts(completed_at_ms);",
             )
+            .map_err(|error| error.to_string())?;
+        ensure_candidate_receipt_source_event_column(&receipt_connection)
             .map_err(|error| error.to_string())?;
         Ok(Self {
             state,
@@ -1022,6 +1084,16 @@ impl ScoutCoordinator {
             payload.len() <= self.max_batch_bytes,
             "Scout candidate batch exceeds the configured payload limit"
         );
+        let source_event_ids_json = candidate_source_event_ids_json(&request.signals)?;
+        let source_signals_json = serde_json::to_vec(&request.signals)?;
+        anyhow::ensure!(
+            source_signals_json.len() <= self.max_batch_bytes,
+            "Scout source signal receipt exceeds the configured payload limit"
+        );
+        anyhow::ensure!(
+            source_signals_json.len() <= MAX_CANDIDATE_BATCH_RECEIPT_BYTES,
+            "Scout source signal receipt exceeds its durable byte bound"
+        );
         let canonical_hash = canonical_scout_candidate_batch_payload_hash(&request)?;
         let legacy_hash = sha2::Sha256::digest(&payload).to_vec();
         let gate = self.candidate_batch_gate(&request.request_id).await;
@@ -1036,7 +1108,13 @@ impl ScoutCoordinator {
             });
         }
         let receipt_hash = self
-            .begin_candidate_batch_receipt(&request.request_id, &canonical_hash, &legacy_hash)
+            .begin_candidate_batch_receipt(
+                &request.request_id,
+                &canonical_hash,
+                &legacy_hash,
+                &source_event_ids_json,
+                &source_signals_json,
+            )
             .await?;
         let result = self.coordinate_candidate_batch(request).await?;
         self.complete_candidate_batch_receipt(&result.request_id, &receipt_hash, &result)
@@ -1108,6 +1186,8 @@ impl ScoutCoordinator {
         request_id: &str,
         canonical_hash: &[u8],
         legacy_hash: &[u8],
+        source_event_ids_json: &[u8],
+        source_signals_json: &[u8],
     ) -> anyhow::Result<Vec<u8>> {
         let mut connection = self.candidate_batch_receipts.lock().await;
         let transaction = connection.transaction()?;
@@ -1134,7 +1214,7 @@ impl ScoutCoordinator {
             return Ok(existing_hash);
         }
         let (row_count, response_bytes) = transaction.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(length(result_json)), 0)
+            "SELECT COUNT(*), COALESCE(SUM(COALESCE(length(result_json), 0) + length(source_event_ids_json) + length(source_signals_json)), 0)
              FROM learning_scout_candidate_receipts",
             [],
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
@@ -1146,9 +1226,9 @@ impl ScoutCoordinator {
         }
         transaction.execute(
             "INSERT INTO learning_scout_candidate_receipts
-                 (request_id, payload_hash, result_json, completed_at_ms)
-             VALUES (?1, ?2, NULL, NULL)",
-            rusqlite::params![request_id, canonical_hash],
+                 (request_id, payload_hash, source_event_ids_json, source_signals_json, result_json, completed_at_ms)
+             VALUES (?1, ?2, ?3, ?4, NULL, NULL)",
+            rusqlite::params![request_id, canonical_hash, source_event_ids_json, source_signals_json],
         )?;
         transaction.commit()?;
         Ok(canonical_hash.to_vec())
@@ -1167,13 +1247,21 @@ impl ScoutCoordinator {
         );
         let connection = self.candidate_batch_receipts.lock().await;
         let other_response_bytes = connection.query_row(
-            "SELECT COALESCE(SUM(length(result_json)), 0)
+            "SELECT COALESCE(SUM(COALESCE(length(result_json), 0) + length(source_event_ids_json) + length(source_signals_json)), 0)
              FROM learning_scout_candidate_receipts WHERE request_id != ?1",
             [request_id],
             |row| row.get::<_, i64>(0),
         )? as usize;
+        let source_event_ids_bytes = connection.query_row(
+            "SELECT length(source_event_ids_json) + length(source_signals_json) FROM learning_scout_candidate_receipts
+             WHERE request_id = ?1 AND payload_hash = ?2",
+            rusqlite::params![request_id, payload_hash],
+            |row| row.get::<_, i64>(0),
+        )? as usize;
         anyhow::ensure!(
-            other_response_bytes.saturating_add(result_json.len())
+            other_response_bytes
+                .saturating_add(source_event_ids_bytes)
+                .saturating_add(result_json.len())
                 <= MAX_CANDIDATE_BATCH_RECEIPT_BYTES,
             "Learning Scout candidate receipt store is full; retry remains pending"
         );
@@ -1224,11 +1312,8 @@ impl ScoutCoordinator {
                 stored_hash == payload_hash,
                 "Learning Scout candidate acknowledgement payload hash does not match"
             );
-            connection.execute(
-                "DELETE FROM learning_scout_candidate_receipts
-                 WHERE request_id = ?1 AND payload_hash = ?2",
-                rusqlite::params![request_id, payload_hash],
-            )?;
+            // Keep the bounded, TTL-pruned receipt after acknowledgement so
+            // the stable request retains its source-event map for correlation.
         }
         // An acknowledgement for an already expired receipt is idempotent.
         Ok(())
@@ -3468,12 +3553,10 @@ fn aggregate_outcomes(
                 "flats",
                 "unavailable",
             ] {
-                summaries[group][key] = serde_json::json!(
-                    summaries[group][key]
-                        .as_u64()
-                        .unwrap_or_default()
-                        .saturating_add(body["summary"][group][key].as_u64().unwrap_or_default())
-                );
+                summaries[group][key] = serde_json::json!(summaries[group][key]
+                    .as_u64()
+                    .unwrap_or_default()
+                    .saturating_add(body["summary"][group][key].as_u64().unwrap_or_default()));
             }
         }
     }
@@ -3664,11 +3747,9 @@ fn candidates_for_profile(
             Strategy::LiveTradeFlow => vec![components["trade_flow_imbalance"].as_f64()],
             Strategy::LiveOrderBook => vec![components["book_imbalance"].as_f64()],
             Strategy::LiveVwapDislocation => vec![components["mispricing_vs_vwap_bps"].as_f64()],
-            Strategy::LiveAbsorptionPressure => vec![
-                components["pressure_without_price_move"]
-                    .as_f64()
-                    .map(|value| -value),
-            ],
+            Strategy::LiveAbsorptionPressure => vec![components["pressure_without_price_move"]
+                .as_f64()
+                .map(|value| -value)],
             _ => Vec::new(),
         };
         let directions = values
@@ -4264,7 +4345,7 @@ impl RSocket for CoordinatorResponder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{LearningState, RegisteredProfile, variant_key};
+    use crate::{variant_key, LearningState, RegisteredProfile};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex as StdMutex};
     use strategy::StrategyProfile;
@@ -4391,11 +4472,20 @@ mod tests {
         let request = ScoutCandidateBatch {
             request_id: "stable-receipt-source".into(),
             mode: ScoutWorkMode::Evaluate,
-            signals: vec![serde_json::json!({
-                "symbol":"BTC-USDT",
-                "strategy_candidate":true,
-                "direction":"bullish"
-            })],
+            signals: vec![
+                serde_json::json!({
+                    "symbol":"BTC-USDT",
+                    "strategy_candidate":true,
+                    "direction":"bullish",
+                    "source_insight_event_id":"insights-event-001"
+                }),
+                serde_json::json!({
+                    "symbol":"ETH-USDT",
+                    "strategy_candidate":true,
+                    "direction":"bearish",
+                    "source_insight_event_id":"insights-event-002"
+                }),
+            ],
         };
         let local_canonical_hash = canonical_scout_candidate_batch_payload_hash(&request).unwrap();
         let first_delivery = coordinator
@@ -4414,6 +4504,30 @@ mod tests {
             .unwrap();
         assert_eq!(duplicate.result, first);
         assert_eq!(duplicate.payload_hash, first_delivery.payload_hash);
+        assert_eq!(
+            coordinator
+                .candidate_batch_receipts
+                .lock()
+                .await
+                .query_row(
+                    "SELECT source_event_ids_json FROM learning_scout_candidate_receipts
+                     WHERE request_id=?1",
+                    [&request.request_id],
+                    |row| row.get::<_, Vec<u8>>(0),
+                )
+                .unwrap(),
+            br#"["insights-event-001","insights-event-002"]"#,
+            "durable receipt must retain ordered source-event correlation"
+        );
+        assert_eq!(
+            coordinator.candidate_batch_receipts.lock().await.query_row(
+                "SELECT source_signals_json FROM learning_scout_candidate_receipts WHERE request_id=?1",
+                [&request.request_id],
+                |row| row.get::<_, Vec<u8>>(0),
+            ).unwrap(),
+            serde_json::to_vec(&request.signals).unwrap(),
+            "receipt preserves exact ordered candidate signals with source IDs"
+        );
 
         let legacy_payload = serialize_scout_candidate_batch_durable(&request).unwrap();
         let legacy_receipt_hash = sha2::Sha256::digest(&legacy_payload).to_vec();
@@ -4444,6 +4558,15 @@ mod tests {
         assert_eq!(
             restarted_delivery.payload_hash,
             legacy_receipt_delivery.payload_hash
+        );
+        assert_eq!(
+            restarted.candidate_batch_receipts.lock().await.query_row(
+                "SELECT source_signals_json FROM learning_scout_candidate_receipts WHERE request_id=?1",
+                [&request.request_id],
+                |row| row.get::<_, Vec<u8>>(0),
+            ).unwrap(),
+            serde_json::to_vec(&request.signals).unwrap(),
+            "receipt source payload survives coordinator restart"
         );
         restarted
             .coordinate_legacy_candidate_batch(ScoutCandidateBatch {
@@ -4482,7 +4605,25 @@ mod tests {
         restarted
             .acknowledge_candidate_batch(&request.request_id, &legacy_receipt_delivery.payload_hash)
             .await
-            .expect("repeated durable-delete ack should be idempotent");
+            .expect("repeated acknowledgement should be idempotent");
+        assert_eq!(
+            restarted
+                .candidate_batch_receipts
+                .lock()
+                .await
+                .query_row(
+                    "SELECT source_event_ids_json, source_signals_json FROM learning_scout_candidate_receipts
+                     WHERE request_id=?1",
+                    [&request.request_id],
+                    |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+                )
+                .unwrap(),
+            (
+                br#"["insights-event-001","insights-event-002"]"#.to_vec(),
+                serde_json::to_vec(&request.signals).unwrap()
+            ),
+            "acknowledgement retains source IDs and exact signals until receipt TTL"
+        );
         drop(restarted);
         drop(coordinator);
         let _ = std::fs::remove_file(&path);
@@ -4560,6 +4701,106 @@ mod tests {
     }
 
     #[test]
+    fn candidate_source_event_receipt_rejects_invalid_ids() {
+        let signals = vec![serde_json::json!({
+            "source_insight_event_id":"insights:\ninvalid"
+        })];
+        assert!(candidate_source_event_ids_json(&signals).is_err());
+        let legacy_signals = vec![serde_json::json!({"symbol":"BTC-USDT"})];
+        assert_eq!(
+            candidate_source_event_ids_json(&legacy_signals).unwrap(),
+            b"[null]"
+        );
+    }
+
+    #[tokio::test]
+    async fn candidate_receipt_migrates_legacy_rows_with_empty_source_mapping() {
+        let path = std::env::temp_dir().join(format!(
+            "learning-scout-candidate-receipt-migration-{}-{}.sqlite",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let legacy = rusqlite::Connection::open(&path).unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE learning_scout_candidate_receipts (
+                    request_id TEXT PRIMARY KEY,
+                    payload_hash BLOB NOT NULL,
+                    result_json BLOB,
+                    completed_at_ms INTEGER
+                );
+                INSERT INTO learning_scout_candidate_receipts
+                    (request_id, payload_hash, result_json, completed_at_ms)
+                VALUES ('legacy', X'0102', X'7B7D', 42);",
+            )
+            .unwrap();
+        drop(legacy);
+
+        let service = ServiceState {
+            state: Arc::new(Mutex::new(LearningState::default())),
+            path: path.clone(),
+            state_updates: Arc::new(tokio::sync::Notify::new()),
+        };
+        let coordinator =
+            ScoutCoordinator::new(service, "live-momentum=ws://127.0.0.1:1", Router::new())
+                .unwrap();
+        let connection = coordinator.candidate_batch_receipts.lock().await;
+        let (mapping, signals, hash, completed): (Vec<u8>, Vec<u8>, Vec<u8>, i64) = connection
+            .query_row(
+                "SELECT source_event_ids_json, source_signals_json, payload_hash, completed_at_ms
+                 FROM learning_scout_candidate_receipts WHERE request_id='legacy'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+            )
+            .unwrap();
+        assert_eq!(mapping, b"[]");
+        assert_eq!(signals, b"[]");
+        assert_eq!(hash, vec![1, 2]);
+        assert_eq!(completed, 42);
+        drop(connection);
+        drop(coordinator);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[tokio::test]
+    async fn candidate_receipt_source_signals_count_toward_existing_byte_cap() {
+        let path = std::env::temp_dir().join(format!(
+            "learning-scout-candidate-receipt-cap-{}-{}.sqlite",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let service = ServiceState {
+            state: Arc::new(Mutex::new(LearningState::default())),
+            path: path.clone(),
+            state_updates: Arc::new(tokio::sync::Notify::new()),
+        };
+        let coordinator =
+            ScoutCoordinator::new(service, "live-momentum=ws://127.0.0.1:1", Router::new())
+                .unwrap();
+        coordinator
+            .candidate_batch_receipts
+            .lock()
+            .await
+            .execute(
+                "INSERT INTO learning_scout_candidate_receipts
+                    (request_id, payload_hash, source_signals_json)
+                 VALUES ('fills-cap', ?1, zeroblob(?2))",
+                rusqlite::params![vec![1_u8; 32], MAX_CANDIDATE_BATCH_RECEIPT_BYTES as i64],
+            )
+            .unwrap();
+        assert!(coordinator
+            .begin_candidate_batch_receipt("over-cap", &[2; 32], &[3; 32], b"[]", b"[]")
+            .await
+            .is_err());
+        drop(coordinator);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
     fn context_coverage_separates_directional_history_and_request_states() {
         assert_eq!(context_direction_scope("BULLISH"), Some("long"));
         assert_eq!(context_direction_scope("short"), Some("short"));
@@ -4607,12 +4848,10 @@ mod tests {
             coverage["quantitative_eligibility"],
             "blocked_pending_directional_fold_validation"
         );
-        assert!(
-            coverage["evidence_request_dimensions"]
-                .as_array()
-                .unwrap()
-                .contains(&serde_json::json!("direction"))
-        );
+        assert!(coverage["evidence_request_dimensions"]
+            .as_array()
+            .unwrap()
+            .contains(&serde_json::json!("direction")));
         let long = contexts
             .iter()
             .find(|row| row["context_id"] == "long:trend:BTC-USDT:live-momentum")
@@ -4644,21 +4883,17 @@ mod tests {
             "profile_regime_request_present_direction_unscoped"
         );
         assert_eq!(long["matching_profile_request_count"], 2);
-        assert!(
-            long["matching_profile_requests"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|request| request["direction_scope"] == "long"
-                    && request["horizon_seconds"] == "60")
-        );
-        assert!(
-            long["matching_profile_requests"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|request| request["direction_scope"] == "unscoped")
-        );
+        assert!(long["matching_profile_requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|request| request["direction_scope"] == "long"
+                && request["horizon_seconds"] == "60"));
+        assert!(long["matching_profile_requests"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|request| request["direction_scope"] == "unscoped"));
         assert_eq!(
             range["context_acquisition_status"],
             "no_matching_profile_regime_request"
@@ -4849,7 +5084,8 @@ mod tests {
             "live-momentum"
         );
         assert_eq!(
-            response.body["byStrategy"]["live-momentum"]["data"]["populations"]["planner"]["requests"],
+            response.body["byStrategy"]["live-momentum"]["data"]["populations"]["planner"]
+                ["requests"],
             2
         );
         assert_eq!(
@@ -5478,15 +5714,14 @@ mod tests {
         );
         assert_eq!(response.assignments[0].candidate["timestamp"], 123);
         assert_eq!(
-            response.assignments[0].candidate["strategy_decision"]["strategy_parameters"]["minimum_momentum"],
+            response.assignments[0].candidate["strategy_decision"]["strategy_parameters"]
+                ["minimum_momentum"],
             0.6
         );
-        assert!(
-            response.assignments[0]
-                .candidate
-                .get("components")
-                .is_none()
-        );
+        assert!(response.assignments[0]
+            .candidate
+            .get("components")
+            .is_none());
     }
 
     #[tokio::test]
