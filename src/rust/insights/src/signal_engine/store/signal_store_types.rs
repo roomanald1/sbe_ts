@@ -57,6 +57,127 @@ pub struct AutoTraderDecisionQualityCohort {
     pub preliminary: bool,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoTraderFunnelSnapshot {
+    pub schema_version: u16,
+    pub source: &'static str,
+    pub capture_status: &'static str,
+    pub upstream_completeness: &'static str,
+    pub complete_from_ms: u64,
+    pub retained_from_ms: u64,
+    pub opportunity_identity_complete_from_ms: u64,
+    pub opportunity_identity_retained_from_ms: u64,
+    pub as_of_ms: u64,
+    pub stage_definitions: Vec<AutoTraderFunnelStageDefinition>,
+    pub windows: Vec<AutoTraderFunnelWindow>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoTraderFunnelStageDefinition {
+    pub stage_family: &'static str,
+    pub population: &'static str,
+    pub source_stage_pattern: &'static str,
+    pub supported: bool,
+    pub definition: &'static str,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoTraderFunnelWindow {
+    pub window: &'static str,
+    pub window_start_ms: u64,
+    pub window_end_ms: u64,
+    pub capture_status: &'static str,
+    pub opportunity_identity_capture_status: &'static str,
+    pub stage_counts: Vec<AutoTraderFunnelGroupCount>,
+    pub symbol_counts: Vec<AutoTraderFunnelGroupCount>,
+    pub strategy_counts: Vec<AutoTraderFunnelGroupCount>,
+    pub symbol_strategy_counts: Vec<AutoTraderFunnelGroupCount>,
+    pub reason_counts: Vec<AutoTraderFunnelGroupCount>,
+    pub truncated: bool,
+    pub omitted_groups_by_dimension: BTreeMap<String, u64>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoTraderFunnelGroupCount {
+    pub stage_family: String,
+    pub symbol: Option<String>,
+    pub strategy: Option<String>,
+    pub reason_code: Option<String>,
+    pub count: u64,
+    pub known_distinct_opportunity_count: Option<u64>,
+    pub opportunity_identity_status: &'static str,
+    pub opportunity_identity_available_event_count: u64,
+    pub opportunity_identity_unavailable_event_count: u64,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct AutoTraderFunnelDetailQuery {
+    pub window: String,
+    pub stage_family: Option<String>,
+    pub symbol: Option<String>,
+    pub symbol_unavailable: Option<bool>,
+    pub strategy: Option<String>,
+    pub strategy_unavailable: Option<bool>,
+    pub reason_code: Option<String>,
+    pub before_timestamp_ms: Option<u64>,
+    pub before_decision_id: Option<String>,
+    pub before_stage: Option<String>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoTraderFunnelDetailPage {
+    pub schema_version: u16,
+    pub source: &'static str,
+    pub capture_status: String,
+    pub upstream_completeness: &'static str,
+    pub complete_from_ms: u64,
+    pub retained_from_ms: u64,
+    pub opportunity_identity_complete_from_ms: u64,
+    pub opportunity_identity_retained_from_ms: u64,
+    pub opportunity_identity_capture_status: &'static str,
+    pub window: String,
+    pub window_start_ms: u64,
+    pub window_end_ms: u64,
+    pub total_count: u64,
+    pub detail_available_count: u64,
+    pub detail_unavailable_count: u64,
+    pub detail_truncated_count: u64,
+    pub records: Vec<AutoTraderFunnelDetailRecord>,
+    pub returned_count: usize,
+    pub next_cursor: Option<AutoTraderFunnelDetailCursor>,
+    pub truncated: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoTraderFunnelDetailRecord {
+    pub decision_id: String,
+    pub source_stage: String,
+    pub stage_family: String,
+    pub timestamp_ms: u64,
+    pub symbol: Option<String>,
+    pub strategy: Option<String>,
+    pub opportunity_id: Option<String>,
+    pub opportunity_identity_version: Option<u16>,
+    pub reason_code: String,
+    pub detail: serde_json::Value,
+    pub detail_truncated: bool,
+}
+
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoTraderFunnelDetailCursor {
+    pub timestamp_ms: u64,
+    pub decision_id: String,
+    pub source_stage: String,
+}
+
 #[derive(Default)]
 struct DecisionTradeAudit {
     entry_quantity: f64,

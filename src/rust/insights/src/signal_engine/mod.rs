@@ -134,6 +134,7 @@ include!("store/signal_store_types.rs");
 include!("store/signal_record_codec.rs");
 
 include!("store/signal_store_database.rs");
+include!("store/signal_store_auto_trader_funnel.rs");
 include!("store/signal_store_audit.rs");
 include!("store/signal_store_execution_quality.rs");
 const DECISION_QUALITY_MIN_COHORT_SAMPLES: usize = 10;
@@ -182,9 +183,24 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                         }
                     }
                     WriteOperation::Audit { decision_id, stage, timestamp, symbol, payload } => {
+                        let parsed_payload: serde_json::Value = serde_json::from_slice(payload)?;
+                        let funnel_event = autotrader_funnel_event(
+                            decision_id,
+                            stage,
+                            *timestamp,
+                            Some(symbol.as_str()),
+                            &parsed_payload,
+                        );
                         let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
                         encoder.write_all(payload)?;
-                        audit_rows.push((decision_id, stage, timestamp, symbol, encoder.finish()?));
+                        audit_rows.push((
+                            decision_id,
+                            stage,
+                            timestamp,
+                            symbol,
+                            encoder.finish()?,
+                            funnel_event,
+                        ));
                     }
                     WriteOperation::ScoutRegistration { decision_id, symbol, signal_timestamp, direction, entry_price, entry_bid, entry_ask, entry_quote_timestamp } => {
                         scout_registrations.push((decision_id, symbol, signal_timestamp, direction, entry_price, entry_bid, entry_ask, entry_quote_timestamp));
@@ -220,12 +236,19 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                 let mut insert = transaction.prepare(
                     "INSERT INTO auto_trader_audit(decision_id, stage, timestamp, symbol, payload) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(decision_id, stage) DO UPDATE SET timestamp=excluded.timestamp, symbol=excluded.symbol, payload=excluded.payload",
                 )?;
-                for (decision_id, stage, timestamp, symbol, payload) in audit_rows {
+                for (decision_id, stage, timestamp, symbol, payload, funnel_event) in audit_rows {
                     if stage == "strategy_rejection" && *timestamp < rejection_audit_cutoff {
                         continue;
                     }
+                    persist_auto_trader_funnel_event(&transaction, &funnel_event)?;
                     insert.execute(params![decision_id, stage, timestamp, symbol, payload])?;
                 }
+                let funnel_as_of_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+                    .min(i64::MAX as u128) as i64;
+                prune_auto_trader_funnel_storage(&transaction, funnel_as_of_ms)?;
             }
             if !scout_registrations.is_empty() {
                 const SCOUT_PATH_RETENTION_MS: u64 = 7 * 86_400_000;

@@ -46,6 +46,119 @@ impl SignalStore {
         let connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(30))?;
         connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA wal_autocheckpoint=1000; CREATE TABLE IF NOT EXISTS auto_trader_audit (decision_id TEXT NOT NULL, stage TEXT NOT NULL, timestamp INTEGER NOT NULL, symbol TEXT, payload BLOB NOT NULL, PRIMARY KEY(decision_id, stage)); CREATE INDEX IF NOT EXISTS auto_trader_audit_timestamp ON auto_trader_audit(timestamp); CREATE INDEX IF NOT EXISTS auto_trader_audit_stage_timestamp ON auto_trader_audit(stage, timestamp DESC); CREATE TABLE IF NOT EXISTS auto_trader_audit_daily_summary (day_start_ms INTEGER NOT NULL, stage TEXT NOT NULL, symbol TEXT NOT NULL, record_count INTEGER NOT NULL, PRIMARY KEY(day_start_ms, stage, symbol)); CREATE TABLE IF NOT EXISTS insights_migrations (migration TEXT PRIMARY KEY, completed_at_ms INTEGER NOT NULL);")?;
+        connection.execute_batch(
+            "CREATE TABLE IF NOT EXISTS auto_trader_funnel_minute_summary (
+               minute_start_ms INTEGER NOT NULL,
+               stage_family TEXT NOT NULL,
+               symbol TEXT NOT NULL,
+               symbol_available INTEGER NOT NULL,
+               strategy TEXT NOT NULL,
+               strategy_available INTEGER NOT NULL,
+               reason_code TEXT NOT NULL,
+               record_count INTEGER NOT NULL,
+               detail_available_count INTEGER NOT NULL,
+               detail_unavailable_count INTEGER NOT NULL,
+               detail_truncated_count INTEGER NOT NULL,
+               opportunity_identity_available_count INTEGER NOT NULL DEFAULT 0,
+               PRIMARY KEY(minute_start_ms, stage_family, symbol_available, symbol,
+                           strategy_available, strategy, reason_code)
+             );
+             CREATE INDEX IF NOT EXISTS auto_trader_funnel_summary_minute
+               ON auto_trader_funnel_minute_summary(minute_start_ms, stage_family);
+             CREATE TABLE IF NOT EXISTS auto_trader_funnel_event_detail (
+               decision_id TEXT NOT NULL,
+               source_stage TEXT NOT NULL,
+               timestamp_ms INTEGER NOT NULL,
+               minute_start_ms INTEGER NOT NULL,
+               stage_family TEXT NOT NULL,
+               symbol TEXT NOT NULL,
+               symbol_available INTEGER NOT NULL,
+               strategy TEXT NOT NULL,
+               strategy_available INTEGER NOT NULL,
+               reason_code TEXT NOT NULL,
+               detail_json TEXT NOT NULL,
+               detail_truncated INTEGER NOT NULL,
+               opportunity_id TEXT,
+               opportunity_identity_version INTEGER,
+               PRIMARY KEY(decision_id, source_stage)
+             );
+             CREATE INDEX IF NOT EXISTS auto_trader_funnel_detail_time
+               ON auto_trader_funnel_event_detail(timestamp_ms DESC, decision_id DESC, source_stage DESC);
+             CREATE INDEX IF NOT EXISTS auto_trader_funnel_detail_group
+               ON auto_trader_funnel_event_detail(stage_family, timestamp_ms DESC,
+                                                  symbol_available, symbol,
+                                                  strategy_available, strategy, reason_code);
+             CREATE TABLE IF NOT EXISTS auto_trader_funnel_opportunity_minute (
+               minute_start_ms INTEGER NOT NULL,
+               stage_family TEXT NOT NULL,
+               symbol TEXT NOT NULL,
+               symbol_available INTEGER NOT NULL,
+               strategy TEXT NOT NULL,
+               strategy_available INTEGER NOT NULL,
+               reason_code TEXT NOT NULL,
+               opportunity_id TEXT NOT NULL,
+               opportunity_identity_version INTEGER NOT NULL,
+               source_event_count INTEGER NOT NULL,
+               PRIMARY KEY(minute_start_ms, stage_family, symbol_available, symbol,
+                           strategy_available, strategy, reason_code,
+                           opportunity_id, opportunity_identity_version)
+             );
+             CREATE INDEX IF NOT EXISTS auto_trader_funnel_opportunity_minute_group
+               ON auto_trader_funnel_opportunity_minute(
+                 minute_start_ms, stage_family, symbol_available, symbol,
+                 strategy_available, strategy, reason_code, opportunity_id
+               );
+             CREATE TABLE IF NOT EXISTS auto_trader_funnel_metadata (
+               id INTEGER PRIMARY KEY CHECK(id = 1),
+               complete_from_ms INTEGER NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS auto_trader_funnel_opportunity_metadata (
+               id INTEGER PRIMARY KEY CHECK(id = 1),
+               complete_from_ms INTEGER NOT NULL
+             );",
+        )?;
+        ensure_audit_database_column(
+            &connection,
+            "auto_trader_funnel_minute_summary",
+            "opportunity_identity_available_count",
+            "INTEGER NOT NULL DEFAULT 0",
+        )?;
+        ensure_audit_database_column(
+            &connection,
+            "auto_trader_funnel_event_detail",
+            "opportunity_id",
+            "TEXT",
+        )?;
+        ensure_audit_database_column(
+            &connection,
+            "auto_trader_funnel_event_detail",
+            "opportunity_identity_version",
+            "INTEGER",
+        )?;
+        let initialized_at_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+            .min(i64::MAX as u128) as i64;
+        let latest_existing_audit_ms: Option<i64> =
+            connection.query_row("SELECT MAX(timestamp) FROM auto_trader_audit", [], |row| {
+                row.get(0)
+            })?;
+        let complete_from_ms = latest_existing_audit_ms
+            .map(|timestamp| autotrader_funnel_ceiling_minute(timestamp.saturating_add(1)))
+            .unwrap_or_default()
+            .max(autotrader_funnel_ceiling_minute(initialized_at_ms));
+        connection.execute(
+            "INSERT OR IGNORE INTO auto_trader_funnel_metadata(id, complete_from_ms) VALUES (1, ?1)",
+            [complete_from_ms],
+        )?;
+        connection.execute(
+            "INSERT OR IGNORE INTO auto_trader_funnel_opportunity_metadata(id, complete_from_ms) VALUES (1, ?1)",
+            [complete_from_ms],
+        )?;
+        let transaction = connection.unchecked_transaction()?;
+        prune_auto_trader_funnel_storage(&transaction, initialized_at_ms)?;
+        transaction.commit()?;
         Ok(connection)
     }
 
@@ -352,6 +465,66 @@ fn migrate_legacy_audit_tables(signal_path: &PathBuf, audit_path: &PathBuf) -> R
     )?;
     transaction.commit()?;
     audit.execute("DETACH DATABASE legacy", [])?;
+    advance_auto_trader_funnel_complete_from(&audit)?;
+    advance_auto_trader_funnel_opportunity_complete_from(&audit)?;
+    Ok(())
+}
+
+fn advance_auto_trader_funnel_complete_from(connection: &Connection) -> Result<()> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64;
+    let latest_audit_ms: Option<i64> =
+        connection.query_row("SELECT MAX(timestamp) FROM auto_trader_audit", [], |row| {
+            row.get(0)
+        })?;
+    let latest_complete_ms = latest_audit_ms
+        .map(|timestamp| autotrader_funnel_ceiling_minute(timestamp.saturating_add(1)))
+        .unwrap_or_default();
+    connection.execute(
+        "UPDATE auto_trader_funnel_metadata SET complete_from_ms = MAX(complete_from_ms, ?1) WHERE id = 1",
+        [latest_complete_ms.max(autotrader_funnel_ceiling_minute(now_ms))],
+    )?;
+    Ok(())
+}
+
+fn advance_auto_trader_funnel_opportunity_complete_from(connection: &Connection) -> Result<()> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64;
+    let latest_audit_ms: Option<i64> =
+        connection.query_row("SELECT MAX(timestamp) FROM auto_trader_audit", [], |row| {
+            row.get(0)
+        })?;
+    let latest_complete_ms = latest_audit_ms
+        .map(|timestamp| autotrader_funnel_ceiling_minute(timestamp.saturating_add(1)))
+        .unwrap_or_default();
+    connection.execute(
+        "UPDATE auto_trader_funnel_opportunity_metadata SET complete_from_ms = MAX(complete_from_ms, ?1) WHERE id = 1",
+        [latest_complete_ms.max(autotrader_funnel_ceiling_minute(now_ms))],
+    )?;
+    Ok(())
+}
+
+fn ensure_audit_database_column(
+    connection: &Connection,
+    table: &str,
+    column: &str,
+    definition: &str,
+) -> Result<()> {
+    let mut statement = connection.prepare(&format!("PRAGMA table_info({table})"))?;
+    let columns = statement
+        .query_map([], |row| row.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if !columns.iter().any(|existing| existing == column) {
+        connection.execute_batch(&format!(
+            "ALTER TABLE {table} ADD COLUMN {column} {definition}"
+        ))?;
+    }
     Ok(())
 }
 

@@ -343,7 +343,7 @@ function bpsFrom(reference: unknown, value: unknown): number | null {
   return (value / reference - 1) * 10_000;
 }
 
-function executionOutcome(order: ExecutionOrderEvidence): {
+export function classifyExecutionOutcome(order: ExecutionOrderEvidence): {
   outcome: ExecutionOutcome;
   label: string;
 } {
@@ -397,7 +397,7 @@ export function buildExecutionOrderRows(
     .sort((left, right) => right.timestamp - left.timestamp)
     .slice(0, MAX_EXECUTION_QUALITY_ORDERS)
     .map((order, index) => {
-      const { outcome, label } = executionOutcome(order);
+      const { outcome, label } = classifyExecutionOutcome(order);
       const buy = order.side.toLowerCase() === 'buy';
       const touch = buy ? order.decision_bid : order.decision_ask;
       const crossingQuote = buy ? order.decision_ask : order.decision_bid;

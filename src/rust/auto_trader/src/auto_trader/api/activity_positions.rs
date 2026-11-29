@@ -7,10 +7,7 @@ struct ActivityPositionSnapshot {
     position_exit_policies: Vec<PositionExitPolicy>,
 }
 
-fn selected_exit_parameter_source(
-    position: &TraderPosition,
-    parameter: &str,
-) -> String {
+fn selected_exit_parameter_source(position: &TraderPosition, parameter: &str) -> String {
     position
         .exit_parameter_provenance
         .as_ref()
@@ -35,10 +32,7 @@ fn selected_exit_parameter_source(
         })
 }
 
-fn provenance_selected_percent(
-    position: &TraderPosition,
-    parameter: &str,
-) -> Option<f64> {
+fn provenance_selected_percent(position: &TraderPosition, parameter: &str) -> Option<f64> {
     position
         .exit_parameter_provenance
         .as_ref()
@@ -54,7 +48,9 @@ fn initial_risk_evidence_status(position: &TraderPosition, symbol: &str) -> &'st
     };
     if reference.status != "complete"
         || reference.schema_version != 1
-        || reference.quote_amount.is_none_or(|amount| !amount.is_finite() || amount <= 0.0)
+        || reference
+            .quote_amount
+            .is_none_or(|amount| !amount.is_finite() || amount <= 0.0)
         || reference.fill_ids.is_empty()
     {
         return "incomplete";
@@ -63,12 +59,15 @@ fn initial_risk_evidence_status(position: &TraderPosition, symbol: &str) -> &'st
     if quote_currency.is_none() || reference.quote_currency.as_deref() != quote_currency {
         return "quote_currency_mismatch";
     }
-    let identity_complete = position.lifecycle_identity.as_ref().is_some_and(|identity| {
-        identity.schema_version == 1
-            && !identity.episode_id.trim().is_empty()
-            && !identity.opportunity_id.trim().is_empty()
-            && position.trade_id.as_deref() == Some(identity.trade_id.as_str())
-    });
+    let identity_complete = position
+        .lifecycle_identity
+        .as_ref()
+        .is_some_and(|identity| {
+            identity.schema_version == 1
+                && !identity.episode_id.trim().is_empty()
+                && !identity.opportunity_id.trim().is_empty()
+                && position.trade_id.as_deref() == Some(identity.trade_id.as_str())
+        });
     if !identity_complete {
         return "canonical_identity_incomplete";
     }
@@ -172,11 +171,13 @@ fn build_closed_ledger_rows(
             .copied()
             .or(exact_opportunity_order)
             .or_else(|| {
-            let index = external_close_order_for_trade(trade, orders, &external_close_remaining)?;
-            let quantity = trade["quantity"].as_f64().unwrap_or_default();
-            external_close_remaining[index] = (external_close_remaining[index] - quantity).max(0.0);
-            orders.get(index)
-        });
+                let index =
+                    external_close_order_for_trade(trade, orders, &external_close_remaining)?;
+                let quantity = trade["quantity"].as_f64().unwrap_or_default();
+                external_close_remaining[index] =
+                    (external_close_remaining[index] - quantity).max(0.0);
+                orders.get(index)
+            });
         let trade_source = trade["source"].as_str().unwrap_or("auto");
         // Manual Auto orders bypass AutoTrader's strategy order registry, so
         // their fills have no strategy/decision attribution. Keep them for
@@ -487,6 +488,8 @@ mod closed_ledger_rows_tests {
         assert_eq!(row["exit_profile_version"], 2);
         assert_eq!(row["lifecycle"]["opportunity_id"], "opportunity-1");
         assert_eq!(row["lifecycle"]["episode_id"], "episode-1");
+        assert_eq!(row["price_path_evidence"]["complete"], false);
+        assert_eq!(row["price_path_evidence"]["total_sample_count"], 0);
         assert_eq!(row["stop_loss_source"], "unknown");
         assert_eq!(row["selected_stop_loss_percent"], serde_json::Value::Null);
         assert_eq!(row["exit_control_mode"], "protective_stop_and_target");
@@ -514,6 +517,16 @@ mod closed_ledger_rows_tests {
         let row = serde_json::to_value(&snapshot.strategy_positions[0]).unwrap();
         assert_eq!(row["stop_loss_active"], false);
         assert_eq!(row["take_profit_active"], false);
+        assert_eq!(row["stop_loss_percent"], serde_json::Value::Null);
+        assert_eq!(row["take_profit_percent"], serde_json::Value::Null);
+        assert_eq!(
+            row["fallback_stop_loss_percent"],
+            settings.stop_loss_percent
+        );
+        assert_eq!(
+            row["fallback_take_profit_percent"],
+            settings.take_profit_percent
+        );
         assert_eq!(row["exit_control_mode"], "signal_managed");
     }
 
@@ -635,13 +648,15 @@ mod closed_ledger_rows_tests {
             "purpose":"signal","exploratory":true,"strategy":"live-vwap-dislocation",
             "decision_id":"decision-1","quantity":2.0,"filled_quantity":2.0,
             "status":"filled","realized_pnl":0.0,"execution_order_id":"entry-execution-1"
-        })).unwrap();
+        }))
+        .unwrap();
         let stop = serde_json::from_value::<TraderOrder>(serde_json::json!({
             "timestamp":120,"symbol":"DOGE-USDT","side":"buy","order_type":"StopMarket",
             "purpose":"stop-loss","exploratory":false,"strategy":"live-vwap-dislocation",
             "decision_id":"decision-1","quantity":2.0,"filled_quantity":2.0,
             "status":"filled","realized_pnl":0.0,"execution_order_id":"barrier-1"
-        })).unwrap();
+        }))
+        .unwrap();
         let links = BTreeMap::from([(
             "decision-1".to_owned(),
             serde_json::json!({
@@ -659,13 +674,16 @@ mod closed_ledger_rows_tests {
              "fee_rate":-0.001,"parent_order_id":"barrier-1"}
         ]});
 
-        let rows = build_closed_ledger_rows(
-            &[entry, stop], &links, &[], &[], &trades, None,
-        );
+        let rows = build_closed_ledger_rows(&[entry, stop], &links, &[], &[], &trades, None);
         assert_eq!(rows.len(), 3, "one summary plus two visible fill records");
         let summary = rows
             .iter()
-            .find(|row| row["rowId"].as_str().unwrap().starts_with("ledger-summary:"))
+            .find(|row| {
+                row["rowId"]
+                    .as_str()
+                    .unwrap()
+                    .starts_with("ledger-summary:")
+            })
             .unwrap();
         assert_eq!(summary["openedAt"], 100);
         assert_eq!(summary["closedAt"], 120);
@@ -735,7 +753,10 @@ mod closed_ledger_rows_tests {
             .iter()
             .filter(|row| row["ledgerTrade"].is_object())
             .all(|row| row["provenance"] == *provenance));
-        let entry_fill = rows.iter().find(|row| row["rowId"] == "ledger-trade:fill-1").unwrap();
+        let entry_fill = rows
+            .iter()
+            .find(|row| row["rowId"] == "ledger-trade:fill-1")
+            .unwrap();
         assert_eq!(entry_fill["entryFees"], 0.1);
         assert_eq!(entry_fill["ledgerTrade"]["parent_order_id"], "entry-order");
     }
@@ -964,31 +985,30 @@ fn snapshot_activity_positions(settings: &Settings, today_start: u64) -> Activit
                         entry_order_types: if position.entry_order_types.is_empty()
                             && !position.entry_order_type.is_empty()
                         {
-                            vec![
-                                position
-                                    .entry_order_type
-                                    .split(" · ")
-                                    .next()
-                                    .unwrap_or(&position.entry_order_type)
-                                    .to_owned(),
-                            ]
+                            vec![position
+                                .entry_order_type
+                                .split(" · ")
+                                .next()
+                                .unwrap_or(&position.entry_order_type)
+                                .to_owned()]
                         } else {
                             position.entry_order_types.clone()
                         },
                         stop_loss_percent: stop_loss_active.then_some(effective_stop_loss),
                         take_profit_percent: effective_take_profit,
-                        effective_stop_loss_percent: stop_loss_active.then_some(effective_stop_loss),
+                        effective_stop_loss_percent: stop_loss_active
+                            .then_some(effective_stop_loss),
                         effective_take_profit_percent: effective_take_profit,
-                        selected_stop_loss_percent: provenance_selected_percent(position, "stop_loss"),
-                        selected_take_profit_percent: provenance_selected_percent(position, "take_profit"),
-                        stop_loss_source: selected_exit_parameter_source(
+                        selected_stop_loss_percent: provenance_selected_percent(
                             position,
                             "stop_loss",
                         ),
-                        take_profit_source: selected_exit_parameter_source(
+                        selected_take_profit_percent: provenance_selected_percent(
                             position,
                             "take_profit",
                         ),
+                        stop_loss_source: selected_exit_parameter_source(position, "stop_loss"),
+                        take_profit_source: selected_exit_parameter_source(position, "take_profit"),
                         fallback_stop_loss_percent: Some(settings.stop_loss_percent),
                         fallback_take_profit_percent: Some(settings.take_profit_percent),
                         exit_profile_id: position
@@ -1021,9 +1041,16 @@ fn snapshot_activity_positions(settings: &Settings, today_start: u64) -> Activit
                             .and_then(serde_json::Value::as_u64),
                         exit_parameter_provenance: position.exit_parameter_provenance.clone(),
                         protective_barrier: None,
-                        protective_barrier_ids: position.protective_stops.iter().map(|stop| stop.barrier_id.clone()).collect(),
+                        protective_barrier_ids: position
+                            .protective_stops
+                            .iter()
+                            .map(|stop| stop.barrier_id.clone())
+                            .collect(),
                         initial_risk_reference: position.initial_risk_reference.clone(),
-                        initial_risk_evidence_status: initial_risk_evidence_status(position, symbol).into(),
+                        initial_risk_evidence_status: initial_risk_evidence_status(
+                            position, symbol,
+                        )
+                        .into(),
                         horizon_take_profit_percent: position.horizon_take_profit_percent,
                         stop_loss_active,
                         take_profit_active,
@@ -1035,6 +1062,7 @@ fn snapshot_activity_positions(settings: &Settings, today_start: u64) -> Activit
                         }
                         .into(),
                         carry_details: None,
+                        price_path_evidence: None,
                     }
                 })
         })

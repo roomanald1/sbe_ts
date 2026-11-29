@@ -72,6 +72,24 @@ type RawPricePathEvidence = {
   threshold_crossings?: unknown[];
   threshold_crossing_evidence_status?: string | null;
 };
+type RawOpenPathProgress = {
+  coverage_status?: string;
+  history_complete?: boolean;
+  total_sample_count?: number;
+  acquisition_classification?: string;
+  storage_identity_status?: string;
+  storage_trade_id?: string;
+  durable_read_at_ms?: number;
+  missing_reasons?: string[];
+  replay_eligibility?: { status?: string; reason?: string };
+  lifetime_excursion_evidence?: {
+    gross_mfe_percent?: number | null;
+    gross_mae_percent?: number | null;
+    event_sample_count?: number;
+    event_maximum_gap_ms?: number | null;
+    complete?: boolean;
+  };
+};
 
 export type ExitParameterProvenance = {
   schema_version?: number;
@@ -158,6 +176,24 @@ export type ExecutablePricePathEvidence = {
   missingCoverage?: string[];
   thresholdCrossingEvidenceStatus?: string;
   thresholdCrossings?: ExecutableThresholdCrossing[];
+};
+
+export type OpenPathAcquisitionProgress = {
+  coverageStatus?: string;
+  historyComplete?: boolean;
+  totalSampleCount?: number;
+  acquisitionClassification?: string;
+  storageIdentityStatus?: string;
+  storageTradeId?: string;
+  durableReadAtMs?: number;
+  missingReasons?: string[];
+  lifetimeEventSampleCount?: number;
+  lifetimeEventMaximumGapMs?: number;
+  lifetimeEventComplete?: boolean;
+  lifetimeEventMfePercent?: number;
+  lifetimeEventMaePercent?: number;
+  replayEligibilityStatus?: string;
+  replayEligibilityReason?: string;
 };
 
 export type ExecutableThresholdCrossing = {
@@ -312,6 +348,7 @@ export type AutoTraderOutcome = {
   currentThresholdCompatibility?: boolean;
   initialRiskEvidence?: InitialRiskEvidence;
   executablePricePathEvidence?: ExecutablePricePathEvidence;
+  openPathAcquisitionProgress?: OpenPathAcquisitionProgress;
   marketRegime?: string;
   entryNotionalUsd?: number;
   feePercent?: number;
@@ -646,6 +683,52 @@ function executablePathFromAudit(
   };
 }
 
+export function projectOpenPathAcquisitionProgress(
+  progress?: RawOpenPathProgress,
+): OpenPathAcquisitionProgress | undefined {
+  if (!progress) return undefined;
+  const event = progress.lifetime_excursion_evidence;
+  return {
+    coverageStatus: progress.coverage_status,
+    historyComplete: progress.history_complete,
+    totalSampleCount: finiteAuditNumber(progress.total_sample_count),
+    acquisitionClassification: progress.acquisition_classification,
+    storageIdentityStatus: progress.storage_identity_status,
+    storageTradeId: progress.storage_trade_id,
+    durableReadAtMs: finiteAuditNumber(progress.durable_read_at_ms),
+    missingReasons: progress.missing_reasons?.filter(
+      (reason): reason is string => typeof reason === 'string',
+    ),
+    lifetimeEventSampleCount: finiteAuditNumber(event?.event_sample_count),
+    lifetimeEventMaximumGapMs: finiteAuditNumber(event?.event_maximum_gap_ms),
+    lifetimeEventComplete:
+      typeof event?.complete === 'boolean' ? event.complete : undefined,
+    lifetimeEventMfePercent: finiteAuditNumber(event?.gross_mfe_percent),
+    lifetimeEventMaePercent: finiteAuditNumber(event?.gross_mae_percent),
+    replayEligibilityStatus: progress.replay_eligibility?.status,
+    replayEligibilityReason: progress.replay_eligibility?.reason,
+  };
+}
+
+function executablePathFromOpenProgress(
+  progress?: RawOpenPathProgress,
+): ExecutablePricePathEvidence | undefined {
+  if (!progress) return undefined;
+  return {
+    complete: progress.history_complete,
+    totalSampleCount: finiteAuditNumber(progress.total_sample_count),
+    grossExecutableMfePercent: finiteAuditNumber(
+      progress.lifetime_excursion_evidence?.gross_mfe_percent,
+    ),
+    grossExecutableMaePercent: finiteAuditNumber(
+      progress.lifetime_excursion_evidence?.gross_mae_percent,
+    ),
+    missingCoverage: progress.missing_reasons?.filter(
+      (reason): reason is string => typeof reason === 'string',
+    ),
+  };
+}
+
 export function projectExecutableThresholdCrossings(
   value: unknown,
 ): ExecutableThresholdCrossing[] {
@@ -836,6 +919,8 @@ export type OperationalPosition = Position & {
   fee_schedule_status?: string;
   exit_fee_schedule_id?: string | null;
   exit_fee_schedule_version?: string | null;
+  exit_fee_schedule_ledger_epoch?: string | null;
+  exit_fee_schedule_ledger_high_water_cursor?: number | null;
   exit_fee_schedule_source_epoch?: string | null;
   exit_fee_schedule_source_cursor?: number | null;
   exit_fee_schedule_source_record_id?: string | null;
@@ -884,7 +969,7 @@ type PositionsResponse = {
   captured_at_ms?: number;
   gross_exposure_usd?: number | null;
   net_unrealized_usd?: number | null;
-  protection_exception_count?: number;
+  protection_exception_count?: number | null;
   aggregate_valuation_status?: string;
   aggregate_valuation_reasons?: string[];
 };
@@ -1166,7 +1251,53 @@ type OpenStrategyPosition = {
   initial_risk_reference?: RawInitialRiskReference | null;
   initial_risk_evidence_status?: string | null;
   carry_details?: DatedCarryPosition;
+  price_path_evidence?: RawOpenPathProgress;
 };
+
+export function projectCurrentEffectiveThresholds(
+  position: Pick<
+    OpenStrategyPosition,
+    | 'exit_control_mode'
+    | 'effective_stop_loss_percent'
+    | 'effective_take_profit_percent'
+    | 'stop_loss_percent'
+    | 'take_profit_percent'
+  >,
+  exitPolicy?: { stop_loss_percent?: number; take_profit_percent?: number },
+): Pick<
+  AutoTraderOutcome,
+  'currentEffectiveStopLossPercent' | 'currentEffectiveTakeProfitPercent'
+> {
+  if (position.exit_control_mode === 'signal_managed')
+    return {
+      currentEffectiveStopLossPercent: undefined,
+      currentEffectiveTakeProfitPercent: undefined,
+    };
+  return {
+    currentEffectiveStopLossPercent:
+      typeof position.effective_stop_loss_percent === 'number' &&
+      Number.isFinite(position.effective_stop_loss_percent)
+        ? position.effective_stop_loss_percent
+        : typeof position.stop_loss_percent === 'number' &&
+            Number.isFinite(position.stop_loss_percent)
+          ? position.stop_loss_percent
+          : typeof exitPolicy?.stop_loss_percent === 'number' &&
+              Number.isFinite(exitPolicy.stop_loss_percent)
+            ? exitPolicy.stop_loss_percent
+            : undefined,
+    currentEffectiveTakeProfitPercent:
+      typeof position.effective_take_profit_percent === 'number' &&
+      Number.isFinite(position.effective_take_profit_percent)
+        ? position.effective_take_profit_percent
+        : typeof position.take_profit_percent === 'number' &&
+            Number.isFinite(position.take_profit_percent)
+          ? position.take_profit_percent
+          : typeof exitPolicy?.take_profit_percent === 'number' &&
+              Number.isFinite(exitPolicy.take_profit_percent)
+            ? exitPolicy.take_profit_percent
+            : undefined,
+  };
+}
 
 export function projectSelectedExitParameters(
   position: Pick<
@@ -1266,6 +1397,7 @@ type OpenPositionLot = {
   initial_risk_evidence_status?: string | null;
   carry_details?: DatedCarryPosition;
   operational_position?: OperationalPosition;
+  price_path_evidence?: RawOpenPathProgress;
 };
 type AutoTraderLearningResponse = {
   enabled?: boolean;
@@ -2486,6 +2618,7 @@ export class AutoTraderOutcomesModel {
             initial_risk_reference: position.initial_risk_reference,
             initial_risk_evidence_status: position.initial_risk_evidence_status,
             carry_details: position.carry_details,
+            price_path_evidence: position.price_path_evidence,
             operational_position: operationalPositionForTrade(
               positionsData.positions ?? [],
               position.lifecycle?.trade_id ?? undefined,
@@ -2684,28 +2817,7 @@ export class AutoTraderOutcomesModel {
             Number.isFinite(position.fallback_take_profit_percent)
               ? position.fallback_take_profit_percent
               : undefined,
-          currentEffectiveStopLossPercent:
-            typeof position.effective_stop_loss_percent === 'number' &&
-            Number.isFinite(position.effective_stop_loss_percent)
-              ? position.effective_stop_loss_percent
-              : typeof position.stop_loss_percent === 'number' &&
-                  Number.isFinite(position.stop_loss_percent)
-                ? position.stop_loss_percent
-                : typeof exitPolicy?.stop_loss_percent === 'number' &&
-                    Number.isFinite(exitPolicy.stop_loss_percent)
-                  ? exitPolicy.stop_loss_percent
-                  : undefined,
-          currentEffectiveTakeProfitPercent:
-            typeof position.effective_take_profit_percent === 'number' &&
-            Number.isFinite(position.effective_take_profit_percent)
-              ? position.effective_take_profit_percent
-              : typeof position.take_profit_percent === 'number' &&
-                  Number.isFinite(position.take_profit_percent)
-                ? position.take_profit_percent
-                : typeof exitPolicy?.take_profit_percent === 'number' &&
-                    Number.isFinite(exitPolicy.take_profit_percent)
-                  ? exitPolicy.take_profit_percent
-                  : undefined,
+          ...projectCurrentEffectiveThresholds(position, exitPolicy),
           currentThresholdCompatibility:
             position.effective_stop_loss_percent == null ||
             position.effective_take_profit_percent == null,
@@ -2747,7 +2859,11 @@ export class AutoTraderOutcomesModel {
               : undefined,
           initialRiskEvidence: rawInitialRisk,
           executablePricePathEvidence:
-            executablePathFromAudit(initialRiskAudit),
+            executablePathFromAudit(initialRiskAudit) ??
+            executablePathFromOpenProgress(position.price_path_evidence),
+          openPathAcquisitionProgress: projectOpenPathAcquisitionProgress(
+            position.price_path_evidence,
+          ),
           stopLossActive: position.stop_loss_active,
           takeProfitActive: position.take_profit_active,
           strength: entry?.strength ?? null,

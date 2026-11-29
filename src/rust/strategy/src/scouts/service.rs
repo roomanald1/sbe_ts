@@ -657,6 +657,7 @@ fn router_with_state(state_path: PathBuf, worker_strategy: strategies::Strategy)
         )
         .route("/status", get(get_scout_status))
         .route("/outcomes", get(get_scout_outcomes).post(forward_outcome))
+        .route("/decision-funnel", get(get_scout_decision_funnel))
         .route("/replay/outcomes", get(get_scout_replay_outcomes))
         .route("/replay/searches", get(get_scout_replay_searches))
         .route("/samples", post(finalize_sample))
@@ -880,7 +881,7 @@ fn baseline_losses_are_obvious(
             profile["symbol"].as_str() == Some(profile_symbol)
                 && profile["strategy"].as_str() == Some(strategy)
                 && serde_json::from_value::<BTreeMap<String, f64>>(profile["parameters"].clone())
-                .is_ok_and(|profile_parameters| profile_parameters == *parameters)
+                    .is_ok_and(|profile_parameters| profile_parameters == *parameters)
         })
         .is_some_and(|profile| {
             let samples = profile["learning_samples"].as_u64().unwrap_or_default() as usize;
@@ -904,11 +905,11 @@ fn wider_stop_loss_probe(
         return false;
     }
     let current = baseline.get(&candidate.key).copied().or_else(|| {
-            specs
-                .iter()
-                .find(|spec| spec.key == candidate.key)
-                .map(|spec| spec.default)
-        });
+        specs
+            .iter()
+            .find(|spec| spec.key == candidate.key)
+            .map(|spec| spec.default)
+    });
     let step = specs
         .iter()
         .find(|spec| spec.key == candidate.key)
@@ -1122,26 +1123,26 @@ fn live_scout_evidence_regime(signal: &serde_json::Value) -> Option<&'static str
             .get("market_regime")
             .and_then(serde_json::Value::as_str),
     )
-        .or_else(|| {
-            canonical(
-                signal
-                    .get("market_state")
-                    .and_then(|state| state.get("evidenceRegime"))
-                    .and_then(serde_json::Value::as_str),
-            )
-        })
-        .or_else(|| {
-            let structure = signal
+    .or_else(|| {
+        canonical(
+            signal
                 .get("market_state")
-                .and_then(|state| state.get("structure"))
-                .and_then(serde_json::Value::as_str);
-            match structure {
-                Some("range") => Some("range"),
-                Some("trend_up" | "trend_down") => Some("trend"),
-                Some("mixed") => Some("mixed"),
-                _ => None,
-            }
-        })
+                .and_then(|state| state.get("evidenceRegime"))
+                .and_then(serde_json::Value::as_str),
+        )
+    })
+    .or_else(|| {
+        let structure = signal
+            .get("market_state")
+            .and_then(|state| state.get("structure"))
+            .and_then(serde_json::Value::as_str);
+        match structure {
+            Some("range") => Some("range"),
+            Some("trend_up" | "trend_down") => Some("trend"),
+            Some("mixed") => Some("mixed"),
+            _ => None,
+        }
+    })
 }
 
 fn live_scout_market_state_key(signal: &serde_json::Value) -> String {
@@ -1158,27 +1159,8 @@ fn live_scout_market_state_key(signal: &serde_json::Value) -> String {
 }
 
 fn attach_live_scout_market_regime(signal: &mut serde_json::Value) {
-    if live_scout_evidence_regime(signal).is_some() {
-        if signal
-            .get("market_regime")
-            .and_then(serde_json::Value::as_str)
-            .is_none()
-        {
-            if let Some(regime) = signal
-                .get("market_state")
-                .and_then(|state| state.get("evidenceRegime"))
-                .and_then(serde_json::Value::as_str)
-                .and_then(|regime| match regime {
-                    "range" => Some("range"),
-                    "trend" => Some("trend"),
-                    "volatile" => Some("volatile"),
-                    "mixed" => Some("mixed"),
-                    _ => None,
-                })
-            {
-                signal["market_regime"] = serde_json::json!(regime);
-            }
-        }
+    if let Some(regime) = live_scout_evidence_regime(signal) {
+        signal["market_regime"] = serde_json::json!(regime);
     }
 }
 
@@ -1193,6 +1175,39 @@ fn live_scout_learning_context(
     format!(
         "scout:live:{strategy}:{symbol}:{direction}:{market_state_key}:profile:{profile_id}:{stage}"
     )
+}
+
+#[cfg(test)]
+mod live_scout_regime_attach_tests {
+    use super::attach_live_scout_market_regime;
+    use serde_json::json;
+
+    #[test]
+    fn attaches_canonical_regime_from_same_signal_market_state() {
+        let mut signal = json!({
+            "market_state": {
+                "structure": "trend_up"
+            }
+        });
+
+        attach_live_scout_market_regime(&mut signal);
+
+        assert_eq!(signal["market_regime"], "trend");
+    }
+
+    #[test]
+    fn leaves_unknown_structure_unassigned_and_preserves_canonical_regime() {
+        let mut unknown = json!({"market_state":{"structure":"unknown"}});
+        attach_live_scout_market_regime(&mut unknown);
+        assert!(unknown.get("market_regime").is_none());
+
+        let mut canonical = json!({
+            "market_regime":"range",
+            "market_state":{"structure":"trend_up"}
+        });
+        attach_live_scout_market_regime(&mut canonical);
+        assert_eq!(canonical["market_regime"], "range");
+    }
 }
 
 fn live_scout_case_cooldown_ms(
@@ -1374,7 +1389,7 @@ async fn receive_daily_scout_inputs(
             .unwrap_or_default();
         let input =
             strategies::StrategyInput::from_candidate_json(signal.clone(), parameters.clone())
-            .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
+                .map_err(|error| (StatusCode::BAD_REQUEST, error))?;
         let decision = strategy
             .evaluate(&input)
             .unwrap_or(strategies::StrategyDecision::Reject);
@@ -1687,18 +1702,18 @@ async fn receive_daily_scout_inputs(
         candidates.insert(
             0,
             ScoutPlanCandidate {
-            generate_group_id: false,
-            sample_group_id,
-            cooldown_key: "risk-adjusted-trend-portfolio".into(),
-            profile_key: "risk-adjusted-trend-portfolio".into(),
-            eligible: true,
-            parameter_variant: false,
-            cooldown_ms: 86_400_000,
-            audit_plans: Vec::new(),
-            audit_templates: portfolio_templates,
-            sample_payload: None,
-            daily_policy: None,
-            live_policy: None,
+                generate_group_id: false,
+                sample_group_id,
+                cooldown_key: "risk-adjusted-trend-portfolio".into(),
+                profile_key: "risk-adjusted-trend-portfolio".into(),
+                eligible: true,
+                parameter_variant: false,
+                cooldown_ms: 86_400_000,
+                audit_plans: Vec::new(),
+                audit_templates: portfolio_templates,
+                sample_payload: None,
+                daily_policy: None,
+                live_policy: None,
             },
         );
     }
@@ -2323,20 +2338,20 @@ async fn receive_live_scout_inputs(
             signal
                 .get("symbol")
                 .and_then(serde_json::Value::as_str)
-            .is_some_and(is_liquid_scout_symbol)
+                .is_some_and(is_liquid_scout_symbol)
         })
         .filter(|signal| {
             let updated = signal
                 .get("book_updated_at_ms")
                 .and_then(serde_json::Value::as_u64);
-        let bid = signal.get("best_bid").and_then(serde_json::Value::as_f64);
-        let ask = signal.get("best_ask").and_then(serde_json::Value::as_f64);
-        let price = signal.get("price").and_then(serde_json::Value::as_f64);
-        updated.is_some_and(|updated| now_ms.saturating_sub(updated) <= 5_000)
+            let bid = signal.get("best_bid").and_then(serde_json::Value::as_f64);
+            let ask = signal.get("best_ask").and_then(serde_json::Value::as_f64);
+            let price = signal.get("price").and_then(serde_json::Value::as_f64);
+            updated.is_some_and(|updated| now_ms.saturating_sub(updated) <= 5_000)
                 && bid.zip(ask).is_some_and(|(bid, ask)| {
                     bid.is_finite() && ask.is_finite() && bid > 0.0 && ask >= bid
                 })
-            && price.is_some_and(|price| price.is_finite() && price > 0.0)
+                && price.is_some_and(|price| price.is_finite() && price > 0.0)
         })
         .collect::<Vec<_>>();
     if signals.is_empty() {
@@ -2490,8 +2505,8 @@ async fn receive_live_scout_inputs(
     for profile_batch in expanded_profiles.chunks(100) {
         generated.extend(
             generate_live_candidates(Json(LiveScoutCandidatesRequest {
-            signals: signals.clone(),
-            profiles: profile_batch.to_vec(),
+                signals: signals.clone(),
+                profiles: profile_batch.to_vec(),
             }))
             .await?
             .0,
@@ -2597,15 +2612,15 @@ async fn receive_live_scout_inputs(
         );
         if variant.is_none()
             && ranked_parameter_variants_for_case(
-            &snapshot,
-            &baseline.symbol,
-            &baseline.strategy,
-            &baseline.parameters,
+                &snapshot,
+                &baseline.symbol,
+                &baseline.strategy,
+                &baseline.parameters,
                 &strategies::scout_parameter_specs(
                     strategies::Strategy::from_name(&baseline.strategy).unwrap(),
                 ),
-            day,
-            baseline.market_regime.as_deref(),
+                day,
+                baseline.market_regime.as_deref(),
             )
             .is_empty()
         {
@@ -2616,15 +2631,15 @@ async fn receive_live_scout_inputs(
         let batch = batches
             .entry(batch_key)
             .or_insert_with(|| LiveScoutProbeBatch {
-            strategy: strategy.clone(),
-            symbol: symbol.clone(),
-            direction: direction.clone(),
-            signal_timestamp_ms,
-            baseline_profile_key,
-            baseline_parameters: baseline.parameters.clone(),
-            baseline_signal: None,
-            variants: BTreeMap::new(),
-        });
+                strategy: strategy.clone(),
+                symbol: symbol.clone(),
+                direction: direction.clone(),
+                signal_timestamp_ms,
+                baseline_profile_key,
+                baseline_parameters: baseline.parameters.clone(),
+                baseline_signal: None,
+                variants: BTreeMap::new(),
+            });
         if let Some(variant) = variant {
             batch.variants.insert(
                 (variant.key.clone(), format!("{:.8}", variant.value)),
@@ -2670,10 +2685,10 @@ async fn receive_live_scout_inputs(
                 unpaired.push((
                     baseline_signal,
                     LiveScoutProfile {
-                    symbol: batch.symbol,
-                    strategy: batch.strategy,
-                    parameters: batch.baseline_parameters,
-                    market_regime,
+                        symbol: batch.symbol,
+                        strategy: batch.strategy,
+                        parameters: batch.baseline_parameters,
+                        market_regime,
                     },
                 ));
             }
@@ -3141,18 +3156,18 @@ fn auto_trader_live_profiles(
                 .as_array()?
                 .iter()
                 .filter_map(|parameter| {
-                Some((
-                    parameter.get("key")?.as_str()?.to_owned(),
-                    parameter.get("value")?.as_f64()?,
-                ))
+                    Some((
+                        parameter.get("key")?.as_str()?.to_owned(),
+                        parameter.get("value")?.as_f64()?,
+                    ))
                 })
                 .collect::<BTreeMap<_, _>>();
             (!parameters.is_empty() && parameters.values().all(|value| value.is_finite())).then(
                 || LiveScoutProfile {
-                symbol: symbol.to_owned(),
-                strategy: strategy.to_owned(),
-                parameters,
-                market_regime: None,
+                    symbol: symbol.to_owned(),
+                    strategy: strategy.to_owned(),
+                    parameters,
+                    market_regime: None,
                 },
             )
         })
@@ -3592,10 +3607,10 @@ fn validate_scout_outcome(
             outcome.exit_scenario.as_str(),
             "strategy" | "tight" | "wide"
         ) || outcome
-                .exit_scenario
-                .strip_prefix("horizon-")
-                .and_then(|seconds| seconds.parse::<u64>().ok())
-                .is_some_and(|seconds| matches!(seconds, 60 | 300 | 900 | 3_600)))
+            .exit_scenario
+            .strip_prefix("horizon-")
+            .and_then(|seconds| seconds.parse::<u64>().ok())
+            .is_some_and(|seconds| matches!(seconds, 60 | 300 | 900 | 3_600)))
         || (outcome.scout_comparison_role.is_none()
             != (outcome.scout_comparison_id.is_none() && outcome.scout_comparison_ids.is_empty()))
         || (!outcome.scout_comparison_ids.is_empty()
@@ -3738,8 +3753,8 @@ fn outcome_event(outcome: &ScoutOutcomeRequest, tested: &BTreeMap<String, f64>) 
         event_id: format!("scout:{}:{}", outcome.decision_id, outcome.exit_scenario),
         observed_at_ms: outcome.evaluated_timestamp_ms,
         learning_context: (outcome.exit_scenario == "strategy")
-        .then(|| scout_context_learning_key(&outcome.learning_context))
-        .flatten(),
+            .then(|| scout_context_learning_key(&outcome.learning_context))
+            .flatten(),
         market_regime: outcome.market_regime.clone(),
         symbol: profile_symbol.to_owned(),
         strategy: outcome.strategy.clone(),
@@ -4274,7 +4289,7 @@ fn build_scout_audits(template: &ScoutAuditTemplate, group_id: &str) -> Vec<serd
         serde_json::from_value::<BTreeMap<String, f64>>(parameters.clone()).unwrap_or_default();
     base["signal_timestamp"] = serde_json::json!(base
         .get("timestamp")
-            .and_then(serde_json::Value::as_u64)
+        .and_then(serde_json::Value::as_u64)
         .unwrap_or_default());
     base["scout"] = serde_json::json!(true);
     base["scout_notional_usd"] = serde_json::json!(template.notional_usd);
@@ -4438,6 +4453,7 @@ fn persist_scout_state(
          CREATE TABLE IF NOT EXISTS scout_records (collection TEXT NOT NULL, record_key TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(collection, record_key));\
          CREATE INDEX IF NOT EXISTS scout_instances_by_timestamp ON scout_records (CAST(json_extract(payload, '$.timestamp') AS INTEGER), record_key) WHERE collection='scout_instances';\
          CREATE INDEX IF NOT EXISTS scout_outcomes_by_evaluated_at ON scout_records (CAST(json_extract(payload, '$.evaluated_timestamp_ms') AS INTEGER), record_key) WHERE collection='outcomes';\
+         CREATE INDEX IF NOT EXISTS scout_search_ledger_by_as_of ON scout_records (CAST(json_extract(payload, '$.as_of_timestamp_ms') AS INTEGER), record_key) WHERE collection='scout_search_ledger';\
          CREATE TABLE IF NOT EXISTS scout_configuration (id INTEGER PRIMARY KEY CHECK(id=1), strategies TEXT NOT NULL, max_active_samples INTEGER NOT NULL, max_active_positions INTEGER NOT NULL, max_sample_notional REAL NOT NULL, stop_loss_percent REAL NOT NULL, take_profit_percent REAL NOT NULL);\
          CREATE TABLE IF NOT EXISTS scout_metadata (id INTEGER PRIMARY KEY CHECK(id=1), variant_rotation_cursor INTEGER NOT NULL, lifecycle_updated_at_ms INTEGER NOT NULL);",
     ).map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
@@ -4728,7 +4744,7 @@ fn sync_record(
             "DELETE FROM scout_records WHERE collection=?1 AND record_key=?2",
             rusqlite::params![collection, key],
         )
-            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     } else {
         if collection == "scout_search_ledger" {
             tx.execute(
@@ -4760,10 +4776,10 @@ fn sync_record_map(
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
     };
     if let Some(entries) = entries {
-    for (key, payload) in entries {
-        tx.execute("INSERT INTO scout_records(collection,record_key,payload) VALUES(?1,?2,?3) ON CONFLICT(collection,record_key) DO UPDATE SET payload=excluded.payload WHERE scout_records.payload IS NOT excluded.payload", rusqlite::params![collection, key, payload.to_string()])
+        for (key, payload) in entries {
+            tx.execute("INSERT INTO scout_records(collection,record_key,payload) VALUES(?1,?2,?3) ON CONFLICT(collection,record_key) DO UPDATE SET payload=excluded.payload WHERE scout_records.payload IS NOT excluded.payload", rusqlite::params![collection, key, payload.to_string()])
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    }
+        }
     }
     if let Some(entries) = entries {
         for key in existing.iter().filter(|key| !entries.contains_key(*key)) {
@@ -4771,14 +4787,14 @@ fn sync_record_map(
                 "DELETE FROM scout_records WHERE collection=?1 AND record_key=?2",
                 rusqlite::params![collection, key],
             )
-                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
         }
     } else {
         tx.execute(
             "DELETE FROM scout_records WHERE collection=?1",
             [collection],
         )
-            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     }
     Ok(())
 }
@@ -4793,7 +4809,7 @@ fn sync_record_array(
         "DELETE FROM scout_records WHERE collection=?1",
         [collection],
     )
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     if let Some(items) = current.as_array() {
         for (index, payload) in items.iter().enumerate() {
             let key = if keyed_by_value {
@@ -4810,7 +4826,7 @@ fn sync_record_array(
                 "INSERT INTO scout_records(collection,record_key,payload) VALUES(?1,?2,?3)",
                 rusqlite::params![collection, key, serialized],
             )
-                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
         }
     }
     Ok(())
@@ -4871,8 +4887,8 @@ fn load_scout_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
     .collect();
     state.scout_sample_at_ms =
         load_scout_collection(&connection, "scout_sample_at_ms", |_, payload| {
-        Ok(serde_json::from_str(payload)?)
-    })?;
+            Ok(serde_json::from_str(payload)?)
+        })?;
     state.scout_sample_active_scenarios = load_scout_collection(
         &connection,
         "scout_sample_active_scenarios",
@@ -4880,8 +4896,8 @@ fn load_scout_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
     )?;
     state.scout_plan_profiles =
         load_scout_collection(&connection, "scout_plan_profiles", |_, payload| {
-        Ok(serde_json::from_str(payload)?)
-    })?;
+            Ok(serde_json::from_str(payload)?)
+        })?;
     state.scout_plan_results = load_recent_scout_map(
         &connection,
         "scout_plan_results",
@@ -4900,8 +4916,8 @@ fn load_scout_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
         })?;
     state.scout_observation_results =
         load_scout_collection(&connection, "scout_observation_results", |_, payload| {
-        Ok(serde_json::from_str(payload)?)
-    })?;
+            Ok(serde_json::from_str(payload)?)
+        })?;
     state.scout_active_audits = load_recent_active_audits(&connection)?;
     trim_active_scout_audits(&mut state);
     log_scout_collection_sizes(&connection)?;
@@ -5321,6 +5337,200 @@ fn load_all_active_scout_registrations(
 }
 
 const SCOUT_OUTBOX_ACK_BATCH_SIZE: usize = 64;
+const SCOUT_OUTBOX_LOG_EVENT_ID_CHARS: usize = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ScoutOutboxDisposition {
+    Pending,
+    Acknowledged,
+    PermanentReject,
+    Retryable,
+}
+
+impl ScoutOutboxDisposition {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Pending => "pending",
+            Self::Acknowledged => "acknowledged",
+            Self::PermanentReject => "permanent_reject",
+            Self::Retryable => "retryable",
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct ScoutOutboxDispositionRecord {
+    event_id: String,
+    observed_at_ms: Option<u64>,
+    disposition: ScoutOutboxDisposition,
+    result_category: &'static str,
+    status: Option<u16>,
+}
+
+// This describes Strategy's durable outbox decision only. An HTTP/RSocket 2xx
+// is not reported as Learning acceptance or evidence gain.
+fn scout_outbox_http_disposition(status: u16) -> ScoutOutboxDisposition {
+    if status < 400 {
+        ScoutOutboxDisposition::Acknowledged
+    } else if (400..500).contains(&status)
+        && status != StatusCode::REQUEST_TIMEOUT.as_u16()
+        && status != StatusCode::TOO_MANY_REQUESTS.as_u16()
+    {
+        ScoutOutboxDisposition::PermanentReject
+    } else {
+        ScoutOutboxDisposition::Retryable
+    }
+}
+
+fn scout_outbox_result_category(status: u16) -> &'static str {
+    match status / 100 {
+        2 => "rsocket_response_http_2xx",
+        3 => "rsocket_response_http_3xx",
+        4 if status == StatusCode::REQUEST_TIMEOUT.as_u16() => "rsocket_response_http_408",
+        4 if status == StatusCode::TOO_MANY_REQUESTS.as_u16() => "rsocket_response_http_429",
+        4 => "rsocket_response_http_4xx",
+        5 => "rsocket_response_http_5xx",
+        _ => "rsocket_response_http_other",
+    }
+}
+
+fn scout_outbox_log_event_id(event_id: &str) -> String {
+    event_id
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(SCOUT_OUTBOX_LOG_EVENT_ID_CHARS)
+        .collect()
+}
+
+fn scout_outbox_disposition_record(
+    item: &ScoutOutboxItem,
+    disposition: ScoutOutboxDisposition,
+    result_category: &'static str,
+    status: Option<u16>,
+) -> Option<ScoutOutboxDispositionRecord> {
+    let (event_id, observed_at_ms) = match item {
+        ScoutOutboxItem::Learning(event) => {
+            let observed_at_ms = match event {
+                FeedbackEvent::ScoutOutcome { observed_at_ms, .. }
+                | FeedbackEvent::TradeOutcome { observed_at_ms, .. }
+                | FeedbackEvent::MissedOpportunityCandidate { observed_at_ms, .. } => {
+                    Some(*observed_at_ms)
+                }
+            };
+            (feedback_event_id(event).to_owned(), observed_at_ms)
+        }
+        ScoutOutboxItem::Registration(registration) => (
+            registration["decision_id"]
+                .as_str()
+                .or_else(|| registration["id"].as_str())
+                .unwrap_or("unknown")
+                .to_owned(),
+            registration["timestamp"].as_u64(),
+        ),
+        ScoutOutboxItem::Audit(_) => return None,
+    };
+    Some(ScoutOutboxDispositionRecord {
+        event_id: scout_outbox_log_event_id(&event_id),
+        observed_at_ms,
+        disposition,
+        result_category,
+        status,
+    })
+}
+
+fn log_scout_outbox_disposition(
+    record: &ScoutOutboxDispositionRecord,
+    queue_depth: usize,
+    now_ms: u64,
+    persistence_result: &'static str,
+) {
+    let age_ms = record
+        .observed_at_ms
+        .map(|observed_at_ms| now_ms.saturating_sub(observed_at_ms).to_string())
+        .unwrap_or_else(|| "unknown".into());
+    let status = record
+        .status
+        .map(|status| status.to_string())
+        .unwrap_or_else(|| "none".into());
+    eprintln!(
+        "INFO Scout outbox disposition: event_id={} disposition={} result_category={} status={} age_ms={} queue_depth={queue_depth} persistence_result={persistence_result}",
+        record.event_id,
+        record.disposition.as_str(),
+        record.result_category,
+        status,
+        age_ms,
+    );
+}
+
+async fn acknowledge_scout_outbox_with_dispositions(
+    scout: &ScoutState,
+    acknowledged: usize,
+    dispositions: &mut Vec<Option<ScoutOutboxDispositionRecord>>,
+) -> Result<(), (StatusCode, String)> {
+    let result = acknowledge_scout_outbox(scout, acknowledged).await;
+    let queue_depth = scout.data.lock().await.outbox.len();
+    let now_ms = scout_now_ms();
+    for record in dispositions.drain(..) {
+        let Some(mut record) = record else {
+            continue;
+        };
+        if result.is_err() {
+            record.disposition = ScoutOutboxDisposition::Retryable;
+        }
+        log_scout_outbox_disposition(
+            &record,
+            queue_depth,
+            now_ms,
+            if result.is_err() {
+                "failed"
+            } else {
+                "persisted"
+            },
+        );
+    }
+    result
+}
+
+#[cfg(test)]
+mod scout_outbox_disposition_tests {
+    use super::*;
+
+    #[test]
+    fn http_status_classification_matches_outbox_retention_policy() {
+        assert_eq!(
+            scout_outbox_http_disposition(200),
+            ScoutOutboxDisposition::Acknowledged
+        );
+        assert_eq!(
+            scout_outbox_http_disposition(399),
+            ScoutOutboxDisposition::Acknowledged
+        );
+        assert_eq!(
+            scout_outbox_http_disposition(400),
+            ScoutOutboxDisposition::PermanentReject
+        );
+        assert_eq!(
+            scout_outbox_http_disposition(408),
+            ScoutOutboxDisposition::Retryable
+        );
+        assert_eq!(
+            scout_outbox_http_disposition(429),
+            ScoutOutboxDisposition::Retryable
+        );
+        assert_eq!(
+            scout_outbox_http_disposition(500),
+            ScoutOutboxDisposition::Retryable
+        );
+    }
+
+    #[test]
+    fn disposition_event_ids_are_bounded_and_single_line() {
+        let event_id = format!("before\n{}after", "x".repeat(200));
+        let logged = scout_outbox_log_event_id(&event_id);
+        assert!(!logged.chars().any(char::is_control));
+        assert_eq!(logged.chars().count(), SCOUT_OUTBOX_LOG_EVENT_ID_CHARS);
+    }
+}
 
 async fn flush_scout_outbox(
     scout: &ScoutState,
@@ -5330,10 +5540,15 @@ async fn flush_scout_outbox(
     let _flush = scout.flush_lock.lock().await;
     prioritize_learning_outbox(scout).await?;
     let mut acknowledged = 0usize;
+    let mut dispositions = Vec::new();
     loop {
-        let item = scout.data.lock().await.outbox.get(acknowledged).cloned();
+        let (item, queue_depth) = {
+            let state = scout.data.lock().await;
+            (state.outbox.get(acknowledged).cloned(), state.outbox.len())
+        };
         let Some(item) = item else {
-            acknowledge_scout_outbox(scout, acknowledged).await?;
+            acknowledge_scout_outbox_with_dispositions(scout, acknowledged, &mut dispositions)
+                .await?;
             return Ok(());
         };
         let delivery_context = match &item {
@@ -5353,8 +5568,10 @@ async fn flush_scout_outbox(
         };
         if matches!(item, ScoutOutboxItem::Audit(_)) {
             acknowledged += 1;
+            dispositions.push(None);
             if acknowledged >= SCOUT_OUTBOX_ACK_BATCH_SIZE {
-                acknowledge_scout_outbox(scout, acknowledged).await?;
+                acknowledge_scout_outbox_with_dispositions(scout, acknowledged, &mut dispositions)
+                    .await?;
                 acknowledged = 0;
             }
             continue;
@@ -5362,12 +5579,40 @@ async fn flush_scout_outbox(
         if matches!(&item, ScoutOutboxItem::Learning(FeedbackEvent::ScoutOutcome { symbol, .. }) if !is_liquid_scout_symbol(symbol))
         {
             eprintln!("WARN Discarding off-list Scout outcome from the persistent outbox");
+            let record = scout_outbox_disposition_record(
+                &item,
+                ScoutOutboxDisposition::PermanentReject,
+                "local_symbol_policy_reject",
+                None,
+            );
+            if let Some(record) = &record {
+                let mut pending = record.clone();
+                pending.disposition = ScoutOutboxDisposition::Pending;
+                pending.result_category = "not_attempted";
+                pending.status = None;
+                log_scout_outbox_disposition(
+                    &pending,
+                    queue_depth,
+                    scout_now_ms(),
+                    "not_attempted",
+                );
+            }
             acknowledged += 1;
+            dispositions.push(record);
             if acknowledged >= SCOUT_OUTBOX_ACK_BATCH_SIZE {
-                acknowledge_scout_outbox(scout, acknowledged).await?;
+                acknowledge_scout_outbox_with_dispositions(scout, acknowledged, &mut dispositions)
+                    .await?;
                 acknowledged = 0;
             }
             continue;
+        }
+        if let Some(record) = scout_outbox_disposition_record(
+            &item,
+            ScoutOutboxDisposition::Pending,
+            "not_attempted",
+            None,
+        ) {
+            log_scout_outbox_disposition(&record, queue_depth, scout_now_ms(), "not_attempted");
         }
         let delivery = match &item {
             ScoutOutboxItem::Learning(event) => {
@@ -5401,17 +5646,31 @@ async fn flush_scout_outbox(
         let (status, detail) = match delivery {
             Ok(response) => response,
             Err(error) => {
-                acknowledge_scout_outbox(scout, acknowledged).await?;
+                let commit_result = acknowledge_scout_outbox_with_dispositions(
+                    scout,
+                    acknowledged,
+                    &mut dispositions,
+                )
+                .await;
+                let queue_depth = scout.data.lock().await.outbox.len();
+                if let Some(record) = scout_outbox_disposition_record(
+                    &item,
+                    ScoutOutboxDisposition::Retryable,
+                    "rsocket_transport_error",
+                    None,
+                ) {
+                    log_scout_outbox_disposition(&record, queue_depth, scout_now_ms(), "retained");
+                }
+                commit_result?;
                 return Err((
                     StatusCode::BAD_GATEWAY,
                     format!("Scout outbox {delivery_context} delivery failed: {error:#}"),
                 ));
             }
         };
-        if (400..500).contains(&status)
-            && !(status == StatusCode::REQUEST_TIMEOUT.as_u16()
-                || status == StatusCode::TOO_MANY_REQUESTS.as_u16())
-        {
+        let disposition = scout_outbox_http_disposition(status);
+        let result_category = scout_outbox_result_category(status);
+        if disposition == ScoutOutboxDisposition::PermanentReject {
             eprintln!(
                 "ERROR Discarding permanently rejected Scout outbox item: status={status} kind={} detail={}",
                 match item {
@@ -5421,16 +5680,35 @@ async fn flush_scout_outbox(
                 },
                 detail.chars().take(512).collect::<String>(),
             );
-        } else if status >= 400 {
-            acknowledge_scout_outbox(scout, acknowledged).await?;
+        } else if disposition == ScoutOutboxDisposition::Retryable {
+            let commit_result =
+                acknowledge_scout_outbox_with_dispositions(scout, acknowledged, &mut dispositions)
+                    .await;
+            let queue_depth = scout.data.lock().await.outbox.len();
+            if let Some(record) = scout_outbox_disposition_record(
+                &item,
+                ScoutOutboxDisposition::Retryable,
+                result_category,
+                Some(status),
+            ) {
+                log_scout_outbox_disposition(&record, queue_depth, scout_now_ms(), "retained");
+            }
+            commit_result?;
             return Err((
                 StatusCode::BAD_GATEWAY,
                 format!("Scout outbox RSocket delivery failed with {status}: {detail}"),
             ));
         }
+        dispositions.push(scout_outbox_disposition_record(
+            &item,
+            disposition,
+            result_category,
+            Some(status),
+        ));
         acknowledged += 1;
         if acknowledged >= SCOUT_OUTBOX_ACK_BATCH_SIZE {
-            acknowledge_scout_outbox(scout, acknowledged).await?;
+            acknowledge_scout_outbox_with_dispositions(scout, acknowledged, &mut dispositions)
+                .await?;
             acknowledged = 0;
         }
     }

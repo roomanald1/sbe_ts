@@ -577,68 +577,20 @@ async fn evaluate_position_exit(
             .get_mut(&symbol)
             .and_then(|lots| lots.get_mut(&strategy_key))
         {
-            let should_sample = trade_price_path_sample_due(
-                current.price_path.last().map(|sample| sample.timestamp),
-                current.entry_timestamp_ms,
+            let path_update = record_executable_price_path_observation(
+                current,
                 observed_at,
-            );
-            let quote_identity = quote_source_event_identity(
+                bid,
+                ask,
+                source_updated_at_ms,
+                freshness_contract_version,
+                freshness_max_age_ms,
+                source_fresh,
                 quote_source_system.as_deref(),
                 quote_source_epoch.as_deref(),
                 quote_source_cursor,
                 quote_source_record_id.as_deref(),
             );
-            let return_percent = (source_fresh == Some(true))
-                .then(|| {
-                    gross_executable_return_percent(
-                        position.quantity,
-                        position.average_entry_price,
-                        bid,
-                        ask,
-                    )
-                })
-                .flatten();
-            let event_updated = record_event_driven_gross_excursion(
-                current,
-                observed_at,
-                return_percent,
-                quote_identity,
-                source_fresh == Some(true),
-            );
-            if should_sample {
-                if current.price_path_epoch.is_none() {
-                    current.price_path_epoch = current.trade_id.as_ref().map(|trade_id| {
-                        format!(
-                            "auto-trader-position-path:v1:{}:{trade_id}",
-                            current.entry_timestamp_ms
-                        )
-                    });
-                }
-                let sequence = current
-                    .price_path_total_samples
-                    .max(current.price_path.len() as u64)
-                    .saturating_add(1);
-                current.price_path.push(TradePriceSample {
-                    timestamp: observed_at,
-                    bid,
-                    ask,
-                    sequence,
-                    epoch: current.price_path_epoch.clone(),
-                    source_updated_at_ms,
-                    freshness_contract_version,
-                    freshness_max_age_ms,
-                    source_fresh,
-                    quote_source_system: quote_source_system.clone(),
-                    quote_source_epoch: quote_source_epoch.clone(),
-                    quote_source_cursor,
-                    quote_source_record_id: quote_source_record_id.clone(),
-                });
-                current.price_path_total_samples = sequence;
-                if current.price_path.len() > 4096 {
-                    current.price_path.drain(..current.price_path.len() - 4096);
-                    current.price_path_memory_window_truncated = true;
-                }
-            }
             position.price_path = current.price_path.clone();
             position.price_path_total_samples = current.price_path_total_samples;
             position.price_path_truncated = current.price_path_truncated;
@@ -651,7 +603,7 @@ async fn evaluate_position_exit(
             position.price_path_last_event_timestamp_ms =
                 current.price_path_last_event_timestamp_ms;
             position.price_path_event_maximum_gap_ms = current.price_path_event_maximum_gap_ms;
-            if should_sample || event_updated {
+            if path_update.changed {
                 request_price_path_persist_if_due(state)?;
             }
         }
@@ -772,56 +724,7 @@ async fn evaluate_position_exit(
             if (current.quantity - position.quantity).abs() <= 1e-12
                 && (current.average_entry_price - position.average_entry_price).abs() <= 1e-12
             {
-                let mut changed = false;
-                for crossing in threshold_crossings {
-                    let kind = crossing
-                        .get("threshold_type")
-                        .and_then(serde_json::Value::as_str);
-                    if kind.is_some_and(|kind| {
-                        current
-                            .price_path_threshold_crossings
-                            .iter()
-                            .any(|existing| {
-                                existing
-                                    .get("threshold_type")
-                                    .and_then(serde_json::Value::as_str)
-                                    == Some(kind)
-                            })
-                    }) {
-                        continue;
-                    }
-                    current.price_path_threshold_crossings.push(crossing);
-                    changed = true;
-                }
-                current
-                    .price_path_threshold_crossings
-                    .sort_by(|left, right| {
-                        left.get("timestamp_ms")
-                            .and_then(serde_json::Value::as_u64)
-                            .cmp(
-                                &right
-                                    .get("timestamp_ms")
-                                    .and_then(serde_json::Value::as_u64),
-                            )
-                            .then_with(|| {
-                                left.get("quote_source_epoch")
-                                    .and_then(serde_json::Value::as_str)
-                                    .cmp(
-                                        &right
-                                            .get("quote_source_epoch")
-                                            .and_then(serde_json::Value::as_str),
-                                    )
-                            })
-                            .then_with(|| {
-                                left.get("quote_source_cursor")
-                                    .and_then(serde_json::Value::as_u64)
-                                    .cmp(
-                                        &right
-                                            .get("quote_source_cursor")
-                                            .and_then(serde_json::Value::as_u64),
-                                    )
-                            })
-                    });
+                let changed = merge_price_path_threshold_crossings(current, threshold_crossings);
                 if changed {
                     position.price_path_threshold_crossings =
                         current.price_path_threshold_crossings.clone();
@@ -1515,6 +1418,30 @@ mod position_exit_profit_protection_tests {
     }
 
     #[test]
+    fn monthly_momentum_global_fallbacks_do_not_create_fixed_protection() {
+        let strategy = Strategy::from_name("risk-adjusted-monthly-momentum").unwrap();
+        assert!(!strategy.uses_protective_stops());
+        assert!(!strategy.uses_fixed_take_profit());
+
+        // The configured global defaults are not an active stop or target for
+        // this strategy. Its exits come from strategy invalidation/rebalance.
+        assert_eq!(
+            position_exit_reason(
+                false, false, false, false, true, -0.01, 0.5, false, false, false, false, 0.01,
+                0.75,
+            ),
+            None
+        );
+        assert_eq!(
+            position_exit_reason(
+                false, false, true, false, true, -0.01, 0.5, false, false, false, false, 0.01,
+                0.75,
+            ),
+            Some("research-regime-exit")
+        );
+    }
+
+    #[test]
     fn profile_trailing_policy_uses_net_executable_peak_and_is_restart_durable() {
         let mut position = position(
             1.0,
@@ -1572,8 +1499,8 @@ mod position_exit_profit_protection_tests {
         assert!(!off.breakeven_activated);
         assert!(!off.breakeven_exit);
 
-        disabled.strategy_decision.as_mut().unwrap()["strategy_parameters"]["breakeven_activation_percent"] =
-            serde_json::json!(0.25);
+        disabled.strategy_decision.as_mut().unwrap()["strategy_parameters"]
+            ["breakeven_activation_percent"] = serde_json::json!(0.25);
         disabled.breakeven_protection_activated = true;
         let at_flat = profile_exit_protection_state(&disabled, 0.0);
         assert!(at_flat.breakeven_exit);

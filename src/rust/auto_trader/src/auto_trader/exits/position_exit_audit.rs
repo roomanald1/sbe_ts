@@ -132,6 +132,172 @@ fn record_event_driven_gross_excursion(
     true
 }
 
+#[derive(Clone, Copy, Debug, Default)]
+struct PricePathObservationUpdate {
+    changed: bool,
+    new_source_event: bool,
+}
+
+fn record_executable_price_path_observation(
+    position: &mut TraderPosition,
+    observed_at_ms: u64,
+    bid: f64,
+    ask: f64,
+    source_updated_at_ms: Option<u64>,
+    freshness_contract_version: Option<u16>,
+    freshness_max_age_ms: Option<u64>,
+    source_fresh: Option<bool>,
+    quote_source_system: Option<&str>,
+    quote_source_epoch: Option<&str>,
+    quote_source_cursor: Option<u64>,
+    quote_source_record_id: Option<&str>,
+) -> PricePathObservationUpdate {
+    let should_sample = trade_price_path_sample_due(
+        position.price_path.last().map(|sample| sample.timestamp),
+        position.entry_timestamp_ms,
+        observed_at_ms,
+    );
+    let quote_identity = quote_source_event_identity(
+        quote_source_system,
+        quote_source_epoch,
+        quote_source_cursor,
+        quote_source_record_id,
+    );
+    let quote_epoch_changed = quote_identity.is_some_and(|(system, epoch, _, _)| {
+        position
+            .price_path_last_event_quote_source_system
+            .as_deref()
+            .is_some_and(|previous| previous != system)
+            || position
+                .price_path_last_event_quote_source_epoch
+                .as_deref()
+                .is_some_and(|previous| previous != epoch)
+    });
+    if quote_epoch_changed {
+        position.price_path_event_metrics_complete = false;
+    }
+    let return_percent = (source_fresh == Some(true))
+        .then(|| {
+            gross_executable_return_percent(
+                position.quantity,
+                position.average_entry_price,
+                bid,
+                ask,
+            )
+        })
+        .flatten();
+    let new_source_event = record_event_driven_gross_excursion(
+        position,
+        observed_at_ms,
+        return_percent,
+        quote_identity,
+        source_fresh == Some(true),
+    );
+    let quote_identity_missing = quote_identity.is_none();
+    // Repeated polls of the same authoritative record are not new path points.
+    // Missing identity is retained as explicitly incomplete evidence.
+    let record_sample = should_sample && (new_source_event || quote_identity_missing);
+    if record_sample {
+        if position.price_path_epoch.is_none() {
+            position.price_path_epoch = position.trade_id.as_ref().map(|trade_id| {
+                format!(
+                    "auto-trader-position-path:v1:{}:{trade_id}",
+                    position.entry_timestamp_ms
+                )
+            });
+        }
+        let sequence = position
+            .price_path_total_samples
+            .max(position.price_path.len() as u64)
+            .saturating_add(1);
+        position.price_path.push(TradePriceSample {
+            timestamp: observed_at_ms,
+            bid,
+            ask,
+            sequence,
+            epoch: position.price_path_epoch.clone(),
+            source_updated_at_ms,
+            freshness_contract_version,
+            freshness_max_age_ms,
+            source_fresh,
+            quote_source_system: quote_source_system.map(str::to_owned),
+            quote_source_epoch: quote_source_epoch.map(str::to_owned),
+            quote_source_cursor,
+            quote_source_record_id: quote_source_record_id.map(str::to_owned),
+        });
+        position.price_path_total_samples = sequence;
+        if position.price_path.len() > 4_096 {
+            position
+                .price_path
+                .drain(..position.price_path.len() - 4_096);
+            position.price_path_memory_window_truncated = true;
+        }
+    }
+    PricePathObservationUpdate {
+        changed: record_sample || new_source_event,
+        new_source_event,
+    }
+}
+
+fn merge_price_path_threshold_crossings(
+    position: &mut TraderPosition,
+    crossings: Vec<serde_json::Value>,
+) -> bool {
+    let mut changed = false;
+    for crossing in crossings {
+        let kind = crossing
+            .get("threshold_type")
+            .and_then(serde_json::Value::as_str);
+        if kind.is_some_and(|kind| {
+            position
+                .price_path_threshold_crossings
+                .iter()
+                .any(|existing| {
+                    existing
+                        .get("threshold_type")
+                        .and_then(serde_json::Value::as_str)
+                        == Some(kind)
+                })
+        }) {
+            continue;
+        }
+        position.price_path_threshold_crossings.push(crossing);
+        changed = true;
+    }
+    if changed {
+        position
+            .price_path_threshold_crossings
+            .sort_by(|left, right| {
+                left.get("timestamp_ms")
+                    .and_then(serde_json::Value::as_u64)
+                    .cmp(
+                        &right
+                            .get("timestamp_ms")
+                            .and_then(serde_json::Value::as_u64),
+                    )
+                    .then_with(|| {
+                        left.get("quote_source_epoch")
+                            .and_then(serde_json::Value::as_str)
+                            .cmp(
+                                &right
+                                    .get("quote_source_epoch")
+                                    .and_then(serde_json::Value::as_str),
+                            )
+                    })
+                    .then_with(|| {
+                        left.get("quote_source_cursor")
+                            .and_then(serde_json::Value::as_u64)
+                            .cmp(
+                                &right
+                                    .get("quote_source_cursor")
+                                    .and_then(serde_json::Value::as_u64),
+                            )
+                    })
+            });
+    }
+    changed
+}
+
 fn price_path_threshold_crossings_for_event(
     position: &TraderPosition,
     observed_at_ms: u64,
@@ -245,16 +411,48 @@ fn counterfactual_exit_fee_attribution(
     }
     let fill_schedule_matches = |fill: &serde_json::Value| {
         let event = &fill["paper_exchange_fee_schedule_evidence"];
+        let order_class = fill["paper_exchange_fee_order_class"].as_str();
+        let quantity = fill["quantity"].as_f64();
+        let execution_price = fill["execution_price"].as_f64();
+        let fee_amount = fill["paper_exchange_fee_amount"].as_f64();
+        let rate = match order_class {
+            Some("maker") => event["maker_rate"].as_f64(),
+            Some("taker") => event["taker_rate"].as_f64(),
+            _ => None,
+        };
+        let fee_matches_schedule = quantity
+            .zip(execution_price)
+            .zip(rate)
+            .zip(fee_amount)
+            .is_some_and(|(((quantity, price), rate), amount)| {
+                let expected_signed_fee = -(quantity * price * rate);
+                quantity.is_finite()
+                    && quantity > 0.0
+                    && price.is_finite()
+                    && price > 0.0
+                    && rate.is_finite()
+                    && rate >= 0.0
+                    && amount.is_finite()
+                    && amount < 0.0
+                    && expected_signed_fee.is_finite()
+                    && (amount - expected_signed_fee).abs()
+                        <= 1e-9 * expected_signed_fee.abs().max(1e-12)
+            });
         fill["paper_exchange_fee_currency"].as_str() == Some(quote_currency)
             && event["fee_schedule_id"].as_str() == fill["paper_exchange_fee_schedule_id"].as_str()
             && event["fee_schedule_version"].as_str()
                 == fill["paper_exchange_fee_schedule_version"].as_str()
-            && fill["paper_exchange_fee_amount"]
-                .as_f64()
-                .is_some_and(|fee| fee.is_finite() && fee >= 0.0)
-            && fill["paper_exchange_fee_order_class"]
-                .as_str()
-                .is_some_and(|class| matches!(class, "maker" | "taker"))
+            && event["schema_version"].as_str() == Some("paper_exchange_financial_evidence:v1")
+            && event["event_type"].as_str() == Some("fee_schedule")
+            && event["source_system"].as_str() == Some("paper_exchange_simulator_configuration")
+            && event["symbol"].as_str() == Some(symbol)
+            && event["event_id"].as_str()
+                == event["fee_schedule_id"]
+                    .as_str()
+                    .zip(event["fee_schedule_version"].as_str())
+                    .map(|(id, version)| format!("paper-fee-schedule:{id}:{version}:{symbol}"))
+                    .as_deref()
+            && fee_matches_schedule
     };
     if entry_fills
         .iter()
@@ -282,7 +480,7 @@ fn counterfactual_exit_fee_attribution(
     {
         if event["schema_version"].as_str() != Some("paper_exchange_financial_evidence:v1")
             || event["event_type"].as_str() != Some("fee_schedule")
-            || event["source_system"].as_str() != Some("paper_exchange_simulator")
+            || event["source_system"].as_str() != Some("paper_exchange_simulator_configuration")
         {
             return None;
         }
@@ -292,9 +490,11 @@ fn counterfactual_exit_fee_attribution(
         let taker_rate = event["taker_rate"].as_f64()?;
         let effective_from = event["effective_from_utc_ms"].as_u64()?;
         let source_timestamp = event["source_timestamp_utc_ms"].as_u64()?;
+        let expected_source_record_id =
+            format!("configured-fee-schedule:{schedule_id}:{schedule_version}:{symbol}");
         if event["symbol"].as_str() != Some(symbol)
             || event["source_epoch"].as_str().is_none_or(str::is_empty)
-            || event["source_record_id"].as_str().is_none_or(str::is_empty)
+            || event["source_record_id"].as_str() != Some(expected_source_record_id.as_str())
             || event["source_cursor"]
                 .as_u64()
                 .is_none_or(|cursor| cursor == 0)
@@ -485,6 +685,10 @@ fn price_path_excursion_evidence(
     } else {
         "incomplete_or_unverified_source_cadence"
     });
+    // Post-exit continuation belongs to the exact active source/path epoch at
+    // close. Keep it explicit instead of trying to infer it from the set of
+    // epochs retained across earlier process restarts.
+    evidence["active_path_epoch"] = serde_json::json!(position.price_path_epoch);
     let identity = position.lifecycle_identity.as_ref();
     let identity_complete = identity.is_some_and(|identity| {
         identity.schema_version == 1
@@ -498,6 +702,9 @@ fn price_path_excursion_evidence(
         .as_array()
         .cloned()
         .unwrap_or_default();
+    if !event_metrics_complete {
+        missing_coverage.push(serde_json::json!("event_driven_excursion_incomplete"));
+    }
     let active_epoch_matches = position.price_path_epoch.as_deref().is_some_and(|active| {
         position
             .price_path
@@ -592,6 +799,8 @@ fn price_path_excursion_evidence_for_samples(
     let mut unknown_sequence_samples = 0_usize;
     let mut missing_epoch_samples = 0_usize;
     let mut path_epochs = std::collections::BTreeSet::new();
+    let mut quote_source_epochs = std::collections::BTreeSet::new();
+    let mut missing_quote_identity_samples = 0_usize;
 
     for (index, sample) in price_path.iter().enumerate() {
         if index > 0 {
@@ -614,6 +823,22 @@ fn price_path_excursion_evidence_for_samples(
             path_epochs.insert(epoch.to_owned());
         } else {
             missing_epoch_samples += 1;
+        }
+        match (
+            sample.quote_source_system.as_deref(),
+            sample.quote_source_epoch.as_deref(),
+            sample.quote_source_cursor,
+            sample.quote_source_record_id.as_deref(),
+        ) {
+            (Some(system), Some(epoch), Some(cursor), Some(record_id))
+                if !system.trim().is_empty()
+                    && !epoch.trim().is_empty()
+                    && cursor > 0
+                    && !record_id.trim().is_empty() =>
+            {
+                quote_source_epochs.insert(format!("{system}:{epoch}"));
+            }
+            _ => missing_quote_identity_samples += 1,
         }
         if sample.source_fresh != Some(true)
             || sample.freshness_contract_version != Some(1)
@@ -670,6 +895,12 @@ fn price_path_excursion_evidence_for_samples(
     }
     if path_epochs.len() > 1 {
         missing.push("path_spans_multiple_epochs");
+    }
+    if missing_quote_identity_samples > 0 {
+        missing.push("quote_source_identity_missing");
+    }
+    if quote_source_epochs.len() > 1 {
+        missing.push("quote_source_spans_multiple_epochs");
     }
 
     let first_timestamp = price_path.first().map(|sample| sample.timestamp);
@@ -1237,20 +1468,43 @@ fn position_exit_audit_payload(
     payload
 }
 
-fn queue_post_exit_observation(settings: &mut Settings, payload: &serde_json::Value) {
+fn queue_post_exit_observation(
+    settings: &mut Settings,
+    payload: &serde_json::Value,
+) -> Option<String> {
     let reason = payload["reason"].as_str().unwrap_or_default();
     if !matches!(
         reason,
         "take-profit" | "stop-loss" | "profit-protection" | "thesis-failure"
     ) || payload["trade_closed"].as_bool() != Some(true)
     {
-        return;
+        return None;
     }
     let Some(exit_price) = payload["exit_average_price"]
         .as_f64()
         .filter(|value| *value > 0.0)
     else {
-        return;
+        return None;
+    };
+    // A lifecycle identity marked complete is the authoritative key for path
+    // retention. Do not let a decision ID alias the canonical trade's path.
+    let payload_trade_id = payload["trade_id"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty());
+    let lifecycle_trade_id = payload["canonical_lifecycle_identity"]["trade_id"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty());
+    let trade_id = if payload["canonical_identity_status"].as_str() == Some("complete")
+        && payload["canonical_lifecycle_identity"]["schema_version"].as_u64() == Some(1)
+    {
+        let Some(lifecycle_trade_id) = lifecycle_trade_id else {
+            return None;
+        };
+        lifecycle_trade_id
+    } else if let Some(payload_trade_id) = payload_trade_id {
+        payload_trade_id
+    } else {
+        return None;
     };
     let direction = if payload["side"].as_str() == Some("sell") {
         1.0
@@ -1258,21 +1512,18 @@ fn queue_post_exit_observation(settings: &mut Settings, payload: &serde_json::Va
         -1.0
     };
     let now = current_time_ms();
-    let event_id = format!(
-        "exit-timing:{}",
-        payload["trade_id"].as_str().unwrap_or_default()
-    );
+    let event_id = format!("exit-timing:{trade_id}");
     if settings
         .post_exit_observations
         .iter()
         .any(|item| item["event_id"] == event_id)
     {
-        return;
+        return Some(event_id);
     }
     settings.post_exit_observations.push(serde_json::json!({
-        "event_id": event_id,
+        "event_id": event_id.clone(),
         "decision_id": payload["decision_id"],
-        "trade_id": payload["trade_id"],
+        "trade_id": trade_id,
         "symbol": payload["symbol"],
         "strategy": payload["strategy"],
         "reason": reason,
@@ -1301,6 +1552,20 @@ fn queue_post_exit_observation(settings: &mut Settings, payload: &serde_json::Va
         "strategy_decision": payload["entry_context"]["strategy_decision"],
         "learning_context": payload["entry_context"]["learning_context"]
     }));
+    Some(event_id)
+}
+
+async fn durably_checkpoint_post_exit_observation(state: &AutoTraderState, event_id: &str) {
+    if let Err(error) = persist_settings_snapshot_durable(state).await {
+        // The fill/close is already authoritative. Keep the in-memory tracker
+        // queued for the normal coalescing writer and fail What-if closed until
+        // its durable sample rows exist; never roll back the completed trade.
+        crate::service_log!(
+            "ERROR",
+            "Could not durably checkpoint post-exit tracker {event_id}; tracker retained for retry: {}",
+            error.1
+        );
+    }
 }
 
 fn exit_fill_status(filled: f64, quantity: f64) -> &'static str {
@@ -1511,6 +1776,136 @@ mod tests {
     }
 
     #[test]
+    fn exit_path_evidence_exposes_the_exact_active_epoch_for_post_exit_capture() {
+        let active_epoch = "auto-trader-position-path:v1:restart:2000:trade-1";
+        let position = TraderPosition {
+            trade_id: Some("trade-1".into()),
+            entry_timestamp_ms: 1_000,
+            price_path_epoch: Some(active_epoch.into()),
+            ..TraderPosition::default()
+        };
+        let evidence = price_path_excursion_evidence(&position, 3_000);
+        assert_eq!(evidence["active_path_epoch"], active_epoch);
+    }
+
+    #[test]
+    fn durable_path_points_follow_new_fresh_source_records_and_skip_repeat_polls() {
+        let mut position = TraderPosition {
+            trade_id: Some("trade-path-1".into()),
+            entry_timestamp_ms: 1_000,
+            quantity: 1.0,
+            average_entry_price: 100.0,
+            ..TraderPosition::default()
+        };
+        let record = |cursor| format!("paper-book:v1:epoch-1:BTC-USDT:{cursor}");
+        let update = record_executable_price_path_observation(
+            &mut position,
+            1_000,
+            102.0,
+            103.0,
+            Some(1_000),
+            Some(1),
+            Some(5_000),
+            Some(true),
+            Some("paper_exchange.market_data_cache"),
+            Some("epoch-1"),
+            Some(1),
+            Some(&record(1)),
+        );
+        assert!(update.changed && update.new_source_event);
+        assert_eq!(position.price_path.len(), 1);
+        assert_eq!(position.price_path[0].quote_source_cursor, Some(1));
+        assert!((position.price_path_gross_mfe_percent.unwrap() - 2.0).abs() < 1e-12);
+        assert_eq!(position.price_path_event_metrics_complete, true);
+
+        let repeated = record_executable_price_path_observation(
+            &mut position,
+            2_000,
+            102.0,
+            103.0,
+            Some(1_000),
+            Some(1),
+            Some(5_000),
+            Some(true),
+            Some("paper_exchange.market_data_cache"),
+            Some("epoch-1"),
+            Some(1),
+            Some(&record(1)),
+        );
+        assert!(!repeated.changed);
+        assert_eq!(position.price_path.len(), 1);
+
+        let next = record_executable_price_path_observation(
+            &mut position,
+            2_000,
+            101.0,
+            102.0,
+            Some(2_000),
+            Some(1),
+            Some(5_000),
+            Some(true),
+            Some("paper_exchange.market_data_cache"),
+            Some("epoch-1"),
+            Some(2),
+            Some(&record(2)),
+        );
+        assert!(next.changed && next.new_source_event);
+        assert_eq!(position.price_path_total_samples, 2);
+        assert_eq!(position.price_path_event_sample_count, 2);
+        assert!((position.price_path_gross_mfe_percent.unwrap() - 2.0).abs() < 1e-12);
+        assert!((position.price_path_gross_mae_percent.unwrap() - 1.0).abs() < 1e-12);
+        assert_eq!(position.price_path_event_maximum_gap_ms, 1_000);
+        assert_eq!(position.price_path_event_metrics_complete, true);
+
+        let restarted_feed = record_executable_price_path_observation(
+            &mut position,
+            3_000,
+            103.0,
+            104.0,
+            Some(3_000),
+            Some(1),
+            Some(5_000),
+            Some(true),
+            Some("paper_exchange.market_data_cache"),
+            Some("epoch-2"),
+            Some(1),
+            Some("paper-book:v1:epoch-2:BTC-USDT:1"),
+        );
+        assert!(restarted_feed.new_source_event);
+        assert_eq!(position.price_path_event_metrics_complete, false);
+        let evidence = price_path_excursion_evidence(&position, 3_000);
+        assert!(
+            evidence["missing_coverage"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason == "quote_source_spans_multiple_epochs")
+        );
+    }
+
+    #[test]
+    fn threshold_crossings_are_chronological_and_deduplicated_by_kind() {
+        let mut position = TraderPosition::default();
+        let make_crossing = |kind: &str, timestamp_ms| serde_json::json!({"threshold_type":kind,"timestamp_ms":timestamp_ms});
+        assert!(merge_price_path_threshold_crossings(
+            &mut position,
+            vec![
+                make_crossing("take_profit", 20),
+                make_crossing("stop_loss", 10)
+            ],
+        ));
+        assert_eq!(
+            position.price_path_threshold_crossings[0]["threshold_type"],
+            "stop_loss"
+        );
+        assert!(!merge_price_path_threshold_crossings(
+            &mut position,
+            vec![make_crossing("stop_loss", 30)],
+        ));
+        assert_eq!(position.price_path_threshold_crossings.len(), 2);
+    }
+
+    #[test]
     fn event_driven_extrema_continue_between_coarse_raw_snapshots() {
         let entry = 1_000_u64;
         let coarse_started = entry + TRADE_PRICE_PATH_FINE_WINDOW_MS;
@@ -1599,51 +1994,52 @@ mod tests {
         );
     }
 
-    fn fee_schedule_event(from_ms: u64, to_ms: Option<u64>) -> serde_json::Value {
-        serde_json::json!({
-            "schema_version":"paper_exchange_financial_evidence:v1",
-            "event_type":"fee_schedule",
-            "event_id":"schedule-event-1",
-            "source_system":"paper_exchange_simulator",
-            "source_epoch":"paper-epoch-1",
-            "source_cursor":7,
-            "source_record_id":"paper-record-7",
-            "source_timestamp_utc_ms":from_ms,
-            "fee_schedule_id":"schedule-1",
-            "fee_schedule_version":"v1",
-            "symbol":"BTC-USDT",
-            "effective_from_utc_ms":from_ms,
-            "effective_to_utc_ms":to_ms,
-            "maker_rate":0.0008,
-            "taker_rate":0.001
-        })
-    }
-
     #[test]
     fn counterfactual_fee_attribution_requires_exact_schedule_and_quote_provenance() {
-        let schedule = fee_schedule_event(1_000, None);
+        let schedule = serde_json::json!({
+            "schema_version":"paper_exchange_financial_evidence:v1",
+            "event_type":"fee_schedule",
+            "event_id":"paper-fee-schedule:v35-paper-sim-spot:v1:AVAX-USDT",
+            "source_system":"paper_exchange_simulator_configuration",
+            "source_epoch":"d2b74b4748166b230caf43ef0676cc32",
+            "source_cursor":1214,
+            "source_record_id":"configured-fee-schedule:v35-paper-sim-spot:v1:AVAX-USDT",
+            "source_timestamp_utc_ms":1795855133347u64,
+            "fee_schedule_id":"v35-paper-sim-spot",
+            "fee_schedule_version":"v1",
+            "symbol":"AVAX-USDT",
+            "effective_from_utc_ms":1795855133347u64,
+            "effective_to_utc_ms":null,
+            "maker_rate":0.0008,
+            "taker_rate":0.001
+        });
+        let trade_quantity = 0.29522556117521753;
         let entry_links = vec![PositionEntryFillLink {
-            paper_exchange_fee_amount: Some(0.01),
+            quantity: trade_quantity,
+            execution_price: 6.323,
+            paper_exchange_fee_amount: Some(-0.0014933689786487206),
             paper_exchange_fee_currency: Some("USDT".into()),
-            paper_exchange_fee_schedule_id: Some("schedule-1".into()),
+            paper_exchange_fee_schedule_id: Some("v35-paper-sim-spot".into()),
             paper_exchange_fee_schedule_version: Some("v1".into()),
-            paper_exchange_fee_order_class: Some("taker".into()),
+            paper_exchange_fee_order_class: Some("maker".into()),
             paper_exchange_fee_schedule_evidence: Some(schedule.clone()),
             ..PositionEntryFillLink::default()
         }];
         let exit_evidence = serde_json::json!({
             "fees_complete":true,
             "fills":[{
-                "paper_exchange_fee_amount":0.01,
+                "quantity":trade_quantity,
+                "execution_price":6.344,
+                "paper_exchange_fee_amount":-0.0018729109600955805,
                 "paper_exchange_fee_currency":"USDT",
-                "paper_exchange_fee_schedule_id":"schedule-1",
+                "paper_exchange_fee_schedule_id":"v35-paper-sim-spot",
                 "paper_exchange_fee_schedule_version":"v1",
                 "paper_exchange_fee_order_class":"taker",
                 "paper_exchange_fee_schedule_evidence":schedule
             }]
         });
         let quotes = vec![serde_json::json!({
-            "timestamp":1_500,
+            "timestamp":1795943517000u64,
             "sequence":1,
             "epoch":"path-epoch-1",
             "source_updated_at_ms":1_490,
@@ -1657,24 +2053,66 @@ mod tests {
         })];
 
         let attribution = counterfactual_exit_fee_attribution(
-            "BTC-USDT",
-            2_000,
+            "AVAX-USDT",
+            1795943517969,
             &serde_json::json!(entry_links),
             &exit_evidence,
             &quotes,
         )
         .expect("exact schedule and quote sources allow a fee contract");
         assert_eq!(attribution["schema_version"], 1);
-        assert_eq!(attribution["fee_schedules"][0]["source_cursor"], 7);
+        assert_eq!(attribution["fee_schedules"][0]["source_cursor"], 1214);
         assert_eq!(attribution["quote_observations"][0][2], "v1");
         assert_eq!(attribution["exit_fee_schedule_ref"]["applied_rate"], 0.001);
+
+        let mut wrong_source = entry_links.clone();
+        wrong_source[0]
+            .paper_exchange_fee_schedule_evidence
+            .as_mut()
+            .unwrap()["source_system"] = serde_json::json!("paper_exchange_simulator");
+        assert!(
+            counterfactual_exit_fee_attribution(
+                "AVAX-USDT",
+                1795943517969,
+                &serde_json::json!(wrong_source),
+                &exit_evidence,
+                &quotes,
+            )
+            .is_none()
+        );
+
+        let mut positive_fee = entry_links.clone();
+        positive_fee[0].paper_exchange_fee_amount = Some(0.0014933689786487206);
+        assert!(
+            counterfactual_exit_fee_attribution(
+                "AVAX-USDT",
+                1795943517969,
+                &serde_json::json!(positive_fee),
+                &exit_evidence,
+                &quotes,
+            )
+            .is_none()
+        );
+
+        let mut mismatched_fee = entry_links.clone();
+        mismatched_fee[0].paper_exchange_fee_amount = Some(-0.002);
+        assert!(
+            counterfactual_exit_fee_attribution(
+                "AVAX-USDT",
+                1795943517969,
+                &serde_json::json!(mismatched_fee),
+                &exit_evidence,
+                &quotes,
+            )
+            .is_none()
+        );
 
         let mut stale_quotes = quotes;
         stale_quotes[0]["source_fresh"] = serde_json::Value::Bool(false);
         assert!(
             counterfactual_exit_fee_attribution(
-                "BTC-USDT",
-                2_000,
+                "AVAX-USDT",
+                1795943517969,
                 &serde_json::json!(entry_links),
                 &exit_evidence,
                 &stale_quotes,
@@ -2027,6 +2465,10 @@ mod tests {
             freshness_contract_version: Some(1),
             freshness_max_age_ms: Some(1_000),
             source_fresh: Some(true),
+            quote_source_system: Some("paper_exchange.market_data_cache".into()),
+            quote_source_epoch: Some("test-source-epoch".into()),
+            quote_source_cursor: Some(timestamp / 1_000),
+            quote_source_record_id: Some(format!("btc-book-{timestamp}")),
             ..TradePriceSample::default()
         };
         let long = TraderPosition {
@@ -2129,7 +2571,7 @@ mod tests {
             "effective_take_profit_percent": 0.8,
             "price_path": [{"timestamp": 123, "bid": 99.4, "ask": 99.6}],
             "exit_fill_evidence": {"coverage_status":"complete", "exit_fill_ids":["pm-fill:v1:e:1"]},
-            "canonical_lifecycle_identity": {"trade_id":"trade-early-exit"},
+            "canonical_lifecycle_identity": {"schema_version":1,"trade_id":"trade-early-exit"},
             "canonical_identity_status":"complete",
             "lineage_status":"complete",
             "entry_context": {
@@ -2140,7 +2582,10 @@ mod tests {
             }
         });
 
-        queue_post_exit_observation(&mut settings, &payload);
+        assert_eq!(
+            queue_post_exit_observation(&mut settings, &payload).as_deref(),
+            Some("exit-timing:trade-early-exit")
+        );
 
         assert_eq!(settings.post_exit_observations.len(), 1);
         assert_eq!(
@@ -2163,5 +2608,33 @@ mod tests {
             "trade-early-exit"
         );
         assert_eq!(observation["lineage_status"], "complete");
+    }
+
+    #[test]
+    fn post_exit_queue_uses_validated_canonical_trade_identity() {
+        let mut settings = Settings::default();
+        let payload = serde_json::json!({
+            "reason":"profit-protection",
+            "trade_closed":true,
+            "exit_average_price":99.5,
+            "trade_id":"decision-alias",
+            "canonical_identity_status":"complete",
+            "canonical_lifecycle_identity":{"schema_version":1,"trade_id":"canonical-trade"},
+            "side":"sell",
+            "symbol":"BTC-USDT",
+            "strategy":"live-momentum",
+            "entry_context":{"quantity":1.0,"average_price":100.0}
+        });
+
+        assert_eq!(
+            queue_post_exit_observation(&mut settings, &payload).as_deref(),
+            Some("exit-timing:canonical-trade")
+        );
+        assert_eq!(
+            settings.post_exit_observations[0]["trade_id"],
+            "canonical-trade"
+        );
+
+        assert_eq!(settings.post_exit_observations.len(), 1);
     }
 }

@@ -22,7 +22,7 @@ p.add_argument(
     choices=[1, 6, 24, 168, 720]
 )
 p.add_argument("--param", action="append", default=[], metavar="NAME=VALUE",
-               help="Read-only route query parameter (currently positions.trades only)")
+               help="Read-only route query parameter (supported route-specific filters)")
 a = p.parse_args()
 
 since = (

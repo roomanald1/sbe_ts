@@ -94,25 +94,19 @@ export function AutoTraderExcursionsPanel({
     row.initialRiskEligible
       ? `${format(row.trade.initialRiskEvidence?.quoteAmount)} ${row.trade.initialRiskEvidence?.quoteCurrency ?? ''} · R eligible`
       : 'Unavailable · R ineligible';
-  const timeline = (row: (typeof state.trades)[number]) => {
-    const policy = row.trade.exitParameterProvenance;
-    const barrier = row.trade.currentPmBarrier;
-    return (
-      [
-        policy?.selected_at_ms
-          ? `Selected ${new Date(policy.selected_at_ms).toLocaleString()}`
-          : undefined,
-        barrier ? `PM barrier ${barrier.status ?? 'present'}` : undefined,
-        row.trade.profitProtection?.triggered
-          ? 'Profit protection triggered'
-          : undefined,
-        row.trade.closedAt
-          ? `Closed ${new Date(row.trade.closedAt).toLocaleString()}`
-          : undefined,
-      ]
-        .filter(Boolean)
-        .join(' → ') || 'Unavailable from source evidence'
-    );
+  const acquisitionSnapshotLabel = (row: (typeof state.trades)[number]) => {
+    const freshness = row.acquisitionSnapshotFreshness;
+    const age =
+      freshness.ageMs === undefined
+        ? undefined
+        : freshness.ageMs < 60_000
+          ? `${Math.floor(freshness.ageMs / 1_000)}s`
+          : `${Math.floor(freshness.ageMs / 60_000)}m`;
+    if (freshness.status === 'fresh')
+      return `Snapshot fresh · last durable read ${age} ago`;
+    if (freshness.status === 'stale')
+      return `Stale acquisition snapshot · last durable read ${age ?? 'unavailable'} ago${freshness.error ? ` · refresh failed: ${freshness.error}` : ''}`;
+    return `Acquisition snapshot unavailable${freshness.error ? ` · ${freshness.error}` : ''}`;
   };
   return (
     <section
@@ -420,6 +414,7 @@ export function AutoTraderExcursionsPanel({
                 <tr>
                   <th>Trade</th>
                   <th>Path history</th>
+                  <th>Open-path acquisition</th>
                   <th>Missing path evidence</th>
                   <th>Threshold crossings</th>
                   <th>Replay path MFE</th>
@@ -450,7 +445,67 @@ export function AutoTraderExcursionsPanel({
                     <td>
                       {row.executablePathComplete
                         ? 'Complete source path'
-                        : 'Incomplete source path'}
+                        : row.openPathAcquisitionProgress
+                              ?.acquisitionClassification ===
+                            'ongoing_live_acquisition'
+                          ? 'Ongoing acquisition · incomplete'
+                          : 'Incomplete source path'}
+                    </td>
+                    <td>
+                      {row.openPathAcquisitionProgress ? (
+                        <>
+                          {row.openPathAcquisitionProgress.totalSampleCount?.toLocaleString() ??
+                            'Unavailable'}{' '}
+                          durable samples ·{' '}
+                          {row.openPathAcquisitionProgress
+                            .storageIdentityStatus ??
+                            'Storage identity unavailable'}{' '}
+                          · replay{' '}
+                          {row.openPathAcquisitionProgress
+                            .replayEligibilityStatus ??
+                            'eligibility unavailable'}
+                          {' · event samples '}
+                          {row.openPathAcquisitionProgress.lifetimeEventSampleCount?.toLocaleString() ??
+                            'Unavailable'}
+                          {' · extrema '}
+                          {row.openPathAcquisitionProgress
+                            .lifetimeEventComplete === true
+                            ? 'complete'
+                            : 'incomplete'}
+                          {row.openPathAcquisitionProgress.durableReadAtMs !==
+                            undefined && (
+                            <small>
+                              {' · read '}
+                              {new Date(
+                                row.openPathAcquisitionProgress.durableReadAtMs,
+                              ).toLocaleTimeString()}
+                            </small>
+                          )}
+                          <small
+                            role={
+                              row.acquisitionSnapshotFreshness.status ===
+                              'stale'
+                                ? 'alert'
+                                : 'status'
+                            }
+                            aria-label={`Acquisition snapshot ${row.acquisitionSnapshotFreshness.status}`}
+                          >
+                            {acquisitionSnapshotLabel(row)}
+                          </small>
+                        </>
+                      ) : row.trade.status === 'Open' ? (
+                        <>
+                          Acquisition progress unavailable
+                          <small
+                            role="status"
+                            aria-label="Acquisition snapshot unavailable"
+                          >
+                            {acquisitionSnapshotLabel(row)}
+                          </small>
+                        </>
+                      ) : (
+                        'No open acquisition snapshot'
+                      )}
                     </td>
                     <td>{row.incompletePathReason ?? '—'}</td>
                     <td>
@@ -493,7 +548,7 @@ export function AutoTraderExcursionsPanel({
                   {selected.trade.symbol ?? selected.id} · exit and protection
                   timeline
                 </strong>
-                <p>{timeline(selected)}</p>
+                <p>{selected.replayTimelineLabel}</p>
                 <p>
                   Profile: {selected.trade.exitProfileId ?? 'Unavailable'} ·
                   version: {selected.trade.exitProfileVersion ?? 'Unavailable'}{' '}
@@ -503,11 +558,9 @@ export function AutoTraderExcursionsPanel({
                     : 'Unavailable'}
                 </p>
                 <p>
-                  Stop loss:{' '}
-                  {format(selected.trade.selectedStopLossPercent, '%')} · take
-                  profit:{' '}
-                  {format(selected.trade.selectedTakeProfitPercent, '%')} · exit
-                  reason: {selected.trade.exitReason ?? 'Unavailable'}
+                  Active stop loss: {selected.replayStopLossLabel} · active take
+                  profit: {selected.replayTakeProfitLabel} · exit reason:{' '}
+                  {selected.replayExitReasonLabel}
                 </p>
                 <p>
                   Net excursion: Unavailable from source contract · executable
@@ -655,6 +708,18 @@ export function AutoTraderExcursionsPanel({
             <h3>
               {selected?.trade.symbol ?? 'Trade'} · chronological quote path
             </h3>
+            {selected && (
+              <>
+                <p aria-label="Replay exit and protection timeline">
+                  {selected.replayTimelineLabel}
+                </p>
+                <p aria-label="Replay exit and protection status">
+                  Active stop loss: {selected.replayStopLossLabel} · active take
+                  profit: {selected.replayTakeProfitLabel} · exit reason:{' '}
+                  {selected.replayExitReasonLabel}
+                </p>
+              </>
+            )}
             {state.pathError && <p role="status">{state.pathError}</p>}
             {state.pathLoading && <p role="status">Loading path samples…</p>}
             {selectedPath && (
@@ -668,6 +733,18 @@ export function AutoTraderExcursionsPanel({
                   {selectedPath.totalSampleCount} stored samples ·{' '}
                   {selectedPath.segments.length} source segments
                 </p>
+                {selectedPath.horizonCoverage?.length ? (
+                  <p role="note">
+                    Horizon metadata: {selectedPath.horizonCoverage.length}{' '}
+                    records across {selectedPath.segments.length} source
+                    segments.{' '}
+                    {selectedPath.horizonCoverage.filter(
+                      (horizon) => horizon.sampleCount === null,
+                    ).length > 0
+                      ? `${selectedPath.horizonCoverage.filter((horizon) => horizon.sampleCount === null).length} records lack entry timestamps, so their per-horizon sample counts are unavailable and cannot be reconciled to the loaded/stored path totals.`
+                      : 'Per-horizon sample counts are reported by the source and remain separate from the loaded/stored path totals.'}
+                  </p>
+                ) : null}
                 <p className="muted">
                   Timestamped sampled source quotes only. The path table does
                   not represent event-driven lifetime extrema or infer fills.
@@ -878,8 +955,11 @@ export function AutoTraderExcursionsPanel({
                       </thead>
                       <tbody>
                         {selectedPath.horizonCoverage.map((horizon) => (
-                          <tr key={horizon.horizon}>
+                          <tr
+                            key={`${horizon.segmentIndex}:${horizon.horizon}`}
+                          >
                             <td>
+                              Segment {horizon.segmentIndex} ·{' '}
                               {horizon.horizon === 'fine_0_30m'
                                 ? 'Fine · first 30m'
                                 : 'Coarse · after 30m'}
@@ -893,7 +973,11 @@ export function AutoTraderExcursionsPanel({
                             <td>
                               {horizon.targetIntervalMs.toLocaleString()} ms
                             </td>
-                            <td>{horizon.sampleCount.toLocaleString()}</td>
+                            <td>
+                              {horizon.sampleCount === null
+                                ? 'Unavailable · entry timestamp unavailable'
+                                : horizon.sampleCount.toLocaleString()}
+                            </td>
                             <td>
                               {horizon.maximumObservedGapMs === undefined
                                 ? 'Unavailable'

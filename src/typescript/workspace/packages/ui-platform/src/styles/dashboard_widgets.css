@@ -68,11 +68,6 @@
   flex: 1 1 0;
 }
 
-/* Prevent legacy horizontal overflow rules from becoming sticky scrollports. */
-.dashboard-widget-content .operator-panel__body .operator-compact-table-scroll {
-  overflow: visible;
-}
-
 /* Raw operator-panel variants without header/body slots own their full scroll. */
 .dashboard-widget-content .operator-panel:not(:has(> .operator-panel__body)) {
   overflow: auto;

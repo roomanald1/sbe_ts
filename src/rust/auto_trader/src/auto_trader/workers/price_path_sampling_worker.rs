@@ -1,0 +1,419 @@
+const PRICE_PATH_SAMPLING_INTERVAL: Duration = Duration::from_secs(1);
+
+fn price_path_quote_timestamp_ms(
+    observed_at_ms: u64,
+    source_updated_at_ms: Option<u64>,
+) -> Option<u64> {
+    source_updated_at_ms.filter(|timestamp| *timestamp > 0 && *timestamp <= observed_at_ms)
+}
+
+fn lifecycle_trade_id_for_position<'a>(
+    position: &'a TraderPosition,
+    canonical_links: &'a BTreeMap<String, CanonicalLifecycleIdentity>,
+) -> Option<&'a str> {
+    position
+        .lifecycle_identity
+        .as_ref()
+        .or_else(|| {
+            position
+                .entry_decision_id
+                .as_deref()
+                .and_then(|decision_id| canonical_links.get(decision_id))
+        })
+        .map(|identity| identity.trade_id.as_str())
+        .filter(|trade_id| !trade_id.trim().is_empty())
+}
+
+fn align_unstarted_price_path_with_lifecycle_identity(
+    position: &mut TraderPosition,
+    lifecycle_trade_id: &str,
+) -> bool {
+    if lifecycle_trade_id.trim().is_empty()
+        || !position.price_path.is_empty()
+        || position.price_path_total_samples > 0
+        || position.price_path_truncated
+        || position.price_path_memory_window_truncated
+        || position.price_path_finalized
+        || position.price_path_event_sample_count > 0
+        || position.price_path_event_maximum_gap_ms > 0
+        || position.price_path_gross_mfe_percent.is_some()
+        || position.price_path_gross_mae_percent.is_some()
+        || position.price_path_last_event_timestamp_ms.is_some()
+        || position.price_path_last_event_quote_source_system.is_some()
+        || position.price_path_last_event_quote_source_epoch.is_some()
+        || position.price_path_last_event_quote_source_cursor.is_some()
+        || position
+            .price_path_last_event_quote_source_record_id
+            .is_some()
+        || !position.price_path_threshold_crossings.is_empty()
+    {
+        return false;
+    }
+
+    let expected_epoch = format!(
+        "auto-trader-position-path:v1:{}:{lifecycle_trade_id}",
+        position.entry_timestamp_ms
+    );
+    if position.trade_id.as_deref() == Some(lifecycle_trade_id)
+        && position.price_path_epoch.as_deref() == Some(expected_epoch.as_str())
+        && !position.price_path_event_metrics_complete
+    {
+        return false;
+    }
+
+    // Newer lifecycle records use a canonical trade ID while older position
+    // snapshots retained the decision ID here. Re-key only before any path
+    // evidence exists so existing durable and in-memory history is untouched.
+    position.trade_id = Some(lifecycle_trade_id.to_owned());
+    position.price_path_epoch = Some(expected_epoch);
+    position.price_path_event_metrics_complete = false;
+    true
+}
+
+async fn run_trade_price_path_sampling(
+    state: &AutoTraderState,
+) -> Result<(), (StatusCode, String)> {
+    let positions = {
+        let settings = state.settings.lock().await;
+        settings
+            .strategy_positions
+            .iter()
+            .flat_map(|(symbol, lots)| {
+                lots.iter()
+                    .filter(|(_, position)| position.quantity.abs() > 1e-12)
+                    .map(|(strategy, position)| {
+                        (symbol.clone(), strategy.clone(), position.clone())
+                    })
+            })
+            .collect::<Vec<_>>()
+    };
+    if positions.is_empty() {
+        return Ok(());
+    }
+
+    let symbols = positions
+        .iter()
+        .map(|(symbol, _, _)| symbol.clone())
+        .collect::<BTreeSet<_>>();
+    let mut input_tasks = JoinSet::new();
+    for symbol in symbols {
+        input_tasks.spawn(async move {
+            let result = crate::service_rpc::execution_get(&format!(
+                "/internal/market-mark?symbol={symbol}"
+            ))
+            .await;
+            (symbol, result)
+        });
+    }
+    let mut marks = BTreeMap::new();
+    while let Some(result) = input_tasks.join_next().await {
+        let (symbol, mark) = result.map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Price-path market task failed: {error}"),
+            )
+        })?;
+        if let Ok(mark) = mark {
+            marks.insert(symbol, mark);
+        }
+    }
+
+    for (symbol, strategy_key, position) in positions {
+        let Some(mark) = marks.get(&symbol) else {
+            mark_price_path_source_incomplete(state, &symbol, &strategy_key, &position).await?;
+            continue;
+        };
+        let bid = mark["bid"].as_f64();
+        let ask = mark["ask"].as_f64();
+        let Some((bid, ask)) = bid
+            .zip(ask)
+            .filter(|(bid, ask)| bid.is_finite() && ask.is_finite() && *bid > 0.0 && *ask >= *bid)
+        else {
+            mark_price_path_source_incomplete(state, &symbol, &strategy_key, &position).await?;
+            continue;
+        };
+
+        let observed_at_ms = current_time_ms();
+        let source_updated_at_ms = mark["updated_at_ms"].as_u64();
+        // Path timestamps describe when the executable quote existed, not
+        // when AutoTrader happened to poll the mark endpoint. If the source
+        // timestamp is absent or impossible, mark coverage incomplete and do
+        // not save a poll-time value as though it were a market observation.
+        let Some(quote_timestamp_ms) =
+            price_path_quote_timestamp_ms(observed_at_ms, source_updated_at_ms)
+        else {
+            mark_price_path_source_incomplete(state, &symbol, &strategy_key, &position).await?;
+            continue;
+        };
+        let freshness_contract_version = mark["symbol_freshness"]["contract_version"]
+            .as_u64()
+            .and_then(|version| u16::try_from(version).ok());
+        let freshness_max_age_ms = mark["symbol_freshness"]["max_age_ms"].as_u64();
+        let quote_source_system = mark["source_system"].as_str().map(str::to_owned);
+        let quote_source_epoch = mark["source_epoch"].as_str().map(str::to_owned);
+        let quote_source_cursor = mark["source_cursor"].as_u64();
+        let quote_source_record_id = mark["source_record_id"].as_str().map(str::to_owned);
+        let source_fresh = match (
+            freshness_contract_version,
+            mark["symbol_freshness"]["state"].as_str(),
+            mark["symbol"].as_str(),
+            source_updated_at_ms,
+            freshness_max_age_ms,
+        ) {
+            (Some(1), Some("fresh"), Some(mark_symbol), Some(updated_at), Some(max_age)) => Some(
+                mark_symbol == symbol.as_str()
+                    && updated_at <= observed_at_ms
+                    && observed_at_ms - updated_at <= max_age,
+            ),
+            (Some(1), _, _, _, _) => Some(false),
+            _ => None,
+        };
+
+        let settings_snapshot = state.settings.lock().await;
+        let closed_trade_returns = closed_trade_learning_returns(&settings_snapshot);
+        let global_stop_loss_percent = settings_snapshot.stop_loss_percent;
+        let global_take_profit_percent = settings_snapshot.take_profit_percent;
+        // Older persisted positions may not embed the lifecycle identity even
+        // though their entry reservation is still available in the canonical
+        // link table. Resolve that exact decision link so a path with no prior
+        // evidence starts under its canonical trade ID. Populated paths retain
+        // their original storage key; their evidence is never re-keyed.
+        let lifecycle_trade_id = lifecycle_trade_id_for_position(
+            &position,
+            &settings_snapshot.canonical_lifecycle_links,
+        )
+        .map(str::to_owned);
+        let now_ms = observed_at_ms;
+        let mut settings = settings_snapshot;
+        let Some(current) = settings
+            .strategy_positions
+            .get_mut(&symbol)
+            .and_then(|lots| lots.get_mut(&strategy_key))
+        else {
+            continue;
+        };
+        if (current.quantity - position.quantity).abs() > 1e-12
+            || (current.average_entry_price - position.average_entry_price).abs() > 1e-12
+        {
+            continue;
+        }
+
+        let identity_aligned = lifecycle_trade_id.as_deref().is_some_and(|trade_id| {
+            align_unstarted_price_path_with_lifecycle_identity(current, trade_id)
+        });
+
+        let update = record_executable_price_path_observation(
+            current,
+            quote_timestamp_ms,
+            bid,
+            ask,
+            source_updated_at_ms,
+            freshness_contract_version,
+            freshness_max_age_ms,
+            source_fresh,
+            quote_source_system.as_deref(),
+            quote_source_epoch.as_deref(),
+            quote_source_cursor,
+            quote_source_record_id.as_deref(),
+        );
+        let mut changed = update.changed || identity_aligned;
+        if source_fresh != Some(true) && current.price_path_event_metrics_complete {
+            current.price_path_event_metrics_complete = false;
+            changed = true;
+        }
+        if update.new_source_event && source_fresh == Some(true) {
+            let stop_loss_percent = current
+                .stop_loss_percent
+                .unwrap_or(global_stop_loss_percent);
+            let (candidate_take_profit, take_profit_source) =
+                position_take_profit_candidate(current, global_take_profit_percent);
+            let learned_exit_policy = position_uses_learned_exit_policy(current);
+            let take_profit_percent = if learned_exit_policy {
+                candidate_take_profit
+            } else {
+                confidence_adjusted_take_profit_percent(
+                    &closed_trade_returns,
+                    candidate_take_profit,
+                    stop_loss_percent,
+                )
+            };
+            let take_profit_percent = if learned_exit_policy {
+                take_profit_percent
+            } else {
+                age_adjusted_take_profit_percent(
+                    current.strategy.as_deref(),
+                    current.entry_timestamp_ms,
+                    now_ms,
+                    take_profit_percent,
+                )
+            };
+            let exit_price = if current.quantity > 0.0 { bid } else { ask };
+            let immediate_exit_fee_rate = position_exit_fee_rate(current, false);
+            let profit_exit_fee_rate = position_exit_fee_rate(current, true);
+            let immediate_net_return_percent =
+                net_exit_return_fraction(current, exit_price, immediate_exit_fee_rate) * 100.0;
+            let profit_net_return_percent =
+                net_exit_return_fraction(current, exit_price, profit_exit_fee_rate) * 100.0;
+            let crossings = price_path_threshold_crossings_for_event(
+                current,
+                quote_timestamp_ms,
+                bid,
+                ask,
+                source_fresh,
+                quote_source_system.as_deref(),
+                quote_source_epoch.as_deref(),
+                quote_source_cursor,
+                quote_source_record_id.as_deref(),
+                stop_loss_percent,
+                take_profit_percent,
+                immediate_net_return_percent,
+                profit_net_return_percent,
+                immediate_exit_fee_rate,
+                profit_exit_fee_rate,
+                current
+                    .exit_parameter_provenance
+                    .as_ref()
+                    .and_then(|provenance| provenance["stop_loss"]["source"].as_str())
+                    .unwrap_or(if current.stop_loss_percent.is_some() {
+                        "persisted_position_parameter"
+                    } else {
+                        "global_fallback"
+                    }),
+                take_profit_source,
+            );
+            changed |= merge_price_path_threshold_crossings(current, crossings);
+        }
+        drop(settings);
+        if changed {
+            request_price_path_persist_if_due(state)?;
+        }
+    }
+    Ok(())
+}
+
+async fn mark_price_path_source_incomplete(
+    state: &AutoTraderState,
+    symbol: &str,
+    strategy_key: &str,
+    position: &TraderPosition,
+) -> Result<(), (StatusCode, String)> {
+    let mut settings = state.settings.lock().await;
+    let Some(current) = settings
+        .strategy_positions
+        .get_mut(symbol)
+        .and_then(|lots| lots.get_mut(strategy_key))
+    else {
+        return Ok(());
+    };
+    if (current.quantity - position.quantity).abs() > 1e-12
+        || (current.average_entry_price - position.average_entry_price).abs() > 1e-12
+    {
+        return Ok(());
+    }
+    current.price_path_event_metrics_complete = false;
+    drop(settings);
+    request_price_path_persist_if_due(state)
+}
+
+#[cfg(test)]
+mod price_path_sampling_identity_tests {
+    use super::*;
+
+    fn lifecycle_identity(trade_id: &str) -> CanonicalLifecycleIdentity {
+        CanonicalLifecycleIdentity {
+            schema_version: 1,
+            opportunity_id: "opportunity-1".into(),
+            episode_id: "episode-1".into(),
+            trade_id: trade_id.into(),
+            profile_id: None,
+            profile_hash: None,
+            profile_version: None,
+            execution_mode: "paper".into(),
+            entry_policy: "strict".into(),
+            source: "auto_trader_entry_reservation".into(),
+        }
+    }
+
+    #[test]
+    fn path_observations_use_source_quote_time_and_reject_future_source_time() {
+        assert_eq!(
+            price_path_quote_timestamp_ms(2_000, Some(1_500)),
+            Some(1_500)
+        );
+        assert_eq!(price_path_quote_timestamp_ms(2_000, Some(2_001)), None);
+        assert_eq!(price_path_quote_timestamp_ms(2_000, Some(0)), None);
+        assert_eq!(price_path_quote_timestamp_ms(2_000, None), None);
+    }
+
+    #[test]
+    fn missing_or_future_quote_time_cannot_become_a_market_sample() {
+        for source_updated_at_ms in [None, Some(2_001), Some(0)] {
+            assert_eq!(
+                price_path_quote_timestamp_ms(2_000, source_updated_at_ms),
+                None
+            );
+        }
+    }
+
+    #[test]
+    fn canonical_lifecycle_id_rekeys_only_an_unstarted_price_path() {
+        let mut position = TraderPosition {
+            quantity: 1.0,
+            entry_timestamp_ms: 100,
+            entry_decision_id: Some("decision-1".into()),
+            trade_id: Some("decision-1".into()),
+            price_path_epoch: Some("auto-trader-position-path:v1:100:decision-1".into()),
+            lifecycle_identity: Some(lifecycle_identity("canonical-trade-1")),
+            ..TraderPosition::default()
+        };
+
+        assert!(align_unstarted_price_path_with_lifecycle_identity(
+            &mut position,
+            "canonical-trade-1"
+        ));
+        assert_eq!(position.trade_id.as_deref(), Some("canonical-trade-1"));
+        assert_eq!(
+            position.price_path_epoch.as_deref(),
+            Some("auto-trader-position-path:v1:100:canonical-trade-1")
+        );
+        assert!(position.price_path.is_empty());
+        assert_eq!(position.price_path_total_samples, 0);
+
+        let mut existing_path = TraderPosition {
+            trade_id: Some("decision-2".into()),
+            price_path_total_samples: 1,
+            ..TraderPosition::default()
+        };
+        assert!(!align_unstarted_price_path_with_lifecycle_identity(
+            &mut existing_path,
+            "canonical-trade-2"
+        ));
+        assert_eq!(existing_path.trade_id.as_deref(), Some("decision-2"));
+    }
+
+    #[test]
+    fn legacy_position_resolves_only_its_exact_entry_decision_lifecycle_link() {
+        let position = TraderPosition {
+            entry_decision_id: Some("decision-1".into()),
+            trade_id: Some("decision-1".into()),
+            lifecycle_identity: None,
+            ..TraderPosition::default()
+        };
+        let links =
+            BTreeMap::from([("decision-1".into(), lifecycle_identity("canonical-trade-1"))]);
+        assert_eq!(
+            lifecycle_trade_id_for_position(&position, &links),
+            Some("canonical-trade-1")
+        );
+        assert_eq!(
+            lifecycle_trade_id_for_position(
+                &TraderPosition {
+                    entry_decision_id: Some("decision-missing".into()),
+                    ..position
+                },
+                &links
+            ),
+            None
+        );
+    }
+}

@@ -293,6 +293,7 @@ mod tests {
             outcomes: (0..MAX_OUTCOMES_PER_VARIANT + 3)
                 .map(|index| LearningOutcome {
                     observed_at_ms: index as u64 + 1,
+                    source_event_id: None,
                     net_return_percent: 0.25,
                     evidence_group_id: Some(format!("group-{index}")),
                     independence_block_id: None,
@@ -536,6 +537,7 @@ mod tests {
     fn outcome(observed_at_ms: u64) -> LearningOutcome {
         LearningOutcome {
             observed_at_ms,
+            source_event_id: None,
             net_return_percent: 0.0,
             evidence_group_id: None,
             independence_block_id: None,

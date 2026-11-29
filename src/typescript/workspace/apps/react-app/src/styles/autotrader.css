@@ -339,7 +339,8 @@
 }
 
 .orders-positions-redesign .operator-compact-table-scroll {
-  overflow-x: auto;
+  /* The panel body owns both scroll axes so expanded rows do not trap sticky
+     headers in a nested horizontal scroller. */
   border-top: 0;
   border-bottom: 1px solid #293747;
 }
@@ -1567,6 +1568,21 @@
   max-height: min(88vh, 900px);
   flex-direction: column;
   overflow: hidden;
+}
+.auto-trader-strategy-rejection-dialog {
+  width: min(720px, calc(100vw - 32px));
+  max-height: min(88vh, 820px);
+  overflow: auto;
+  overflow-wrap: anywhere;
+}
+.auto-trader-strategy-rejection-dialog pre {
+  max-height: min(52vh, 480px);
+  margin: 8px 0 14px;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: #c8d1dc;
+  font: 11px/1.45 var(--mono);
 }
 .auto-trader-learning-details-summary {
   margin: 0;

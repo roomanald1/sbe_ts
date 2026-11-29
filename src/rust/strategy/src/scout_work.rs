@@ -9,6 +9,7 @@ use rsocket_rust::{Client, prelude::*, utils::EchoRSocket};
 use rsocket_rust_transport_websocket::WebsocketClientTransport;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{Arc, Mutex, OnceLock},
@@ -129,6 +130,76 @@ pub struct ScoutCandidateBatchResult {
     pub assignments: Vec<ScoutWorkResult>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub struct ScoutCandidateBatchDurableResult {
+    pub result: ScoutCandidateBatchResult,
+    /// SHA-256 of the exact durable CandidateBatch request representation
+    /// accepted by Learning. The sender must acknowledge this receipt hash.
+    pub payload_hash: String,
+}
+
+pub fn serialize_scout_candidate_batch_durable(
+    request: &ScoutCandidateBatch,
+) -> anyhow::Result<Vec<u8>> {
+    Ok(serde_json::to_vec(
+        &ScoutCoordinatorRequest::CandidateBatchDurable(request.clone()),
+    )?)
+}
+
+pub fn canonical_scout_candidate_batch_payload_hash(
+    request: &ScoutCandidateBatch,
+) -> anyhow::Result<Vec<u8>> {
+    let typed = serde_json::to_value(ScoutCoordinatorRequest::CandidateBatchDurable(
+        request.clone(),
+    ))?;
+    let canonical = canonicalize_scout_json(&typed);
+    Ok(Sha256::digest(serde_json::to_vec(&canonical)?).to_vec())
+}
+
+pub fn canonical_scout_candidate_batch_payload_hash_from_serialized(
+    payload: &[u8],
+) -> anyhow::Result<Vec<u8>> {
+    let request: ScoutCoordinatorRequest = serde_json::from_slice(payload)?;
+    let batch = match request {
+        ScoutCoordinatorRequest::CandidateBatchDurable(batch)
+        | ScoutCoordinatorRequest::CandidateBatch(batch) => batch,
+        _ => bail!("serialized request is not a Scout CandidateBatch"),
+    };
+    canonical_scout_candidate_batch_payload_hash(&batch)
+}
+
+pub fn canonical_scout_candidate_batch_payload_hash_hex(
+    request: &ScoutCandidateBatch,
+) -> anyhow::Result<String> {
+    Ok(canonical_scout_candidate_batch_payload_hash(request)?
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect())
+}
+
+fn canonicalize_scout_json(value: &Value) -> Value {
+    match value {
+        Value::Object(object) => {
+            let mut entries = object.iter().collect::<Vec<_>>();
+            entries.sort_by(|(left, _), (right, _)| left.cmp(right));
+            let mut canonical = serde_json::Map::new();
+            for (key, value) in entries {
+                canonical.insert(key.clone(), canonicalize_scout_json(value));
+            }
+            Value::Object(canonical)
+        }
+        Value::Array(values) => Value::Array(values.iter().map(canonicalize_scout_json).collect()),
+        _ => value.clone(),
+    }
+}
+
+pub fn hex_scout_candidate_batch_payload_hash(payload_hash: &[u8]) -> String {
+    payload_hash
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect()
+}
+
 /// Learning's durable scout update stream. State updates are retained by
 /// workers as their latest cache entry; assignments are delivered once and
 /// acknowledged separately with `AssignmentResult`.
@@ -223,6 +294,11 @@ pub struct ScoutFeedbackAcknowledgement {
 #[serde(tag = "operation", content = "request", rename_all = "snake_case")]
 pub enum ScoutCoordinatorRequest {
     CandidateBatch(ScoutCandidateBatch),
+    CandidateBatchDurable(ScoutCandidateBatch),
+    CandidateBatchAcknowledged {
+        request_id: String,
+        payload_hash: String,
+    },
     StrategyReplay(StrategyReplayRequest),
     WorkerRoute(ScoutCoordinatorRouteCommand),
     LearningRoute(ScoutCoordinatorRouteCommand),
@@ -250,6 +326,8 @@ pub enum ScoutCoordinatorRequest {
 #[serde(tag = "operation", content = "response", rename_all = "snake_case")]
 pub enum ScoutCoordinatorResponse {
     CandidateBatch(ScoutCandidateBatchResult),
+    CandidateBatchDurable(ScoutCandidateBatchDurableResult),
+    CandidateBatchAcknowledged { request_id: String },
     StrategyReplay(StrategyReplayResponse),
     WorkerRoute(ScoutCoordinatorRouteResult),
     LearningRoute(ScoutCoordinatorRouteResult),
@@ -277,14 +355,12 @@ pub enum ScoutWorkerResponse {
 pub async fn request_scout_candidate_batch(
     learning_rsocket_url: &str,
     request: &ScoutCandidateBatch,
-) -> anyhow::Result<ScoutCandidateBatchResult> {
+) -> anyhow::Result<ScoutCandidateBatchDurableResult> {
     validate_learning_rsocket_url(learning_rsocket_url)?;
     let response = pooled_request(
         learning_rsocket_url,
         Payload::builder()
-            .set_data(serde_json::to_vec(
-                &ScoutCoordinatorRequest::CandidateBatch(request.clone()),
-            )?)
+            .set_data(serialize_scout_candidate_batch_durable(request)?)
             .build(),
     )
     .await
@@ -296,7 +372,20 @@ pub async fn request_scout_candidate_batch(
     )
     .context("Learning coordinator response was not a valid result")?
     {
-        ScoutCoordinatorResponse::CandidateBatch(response) => Ok(response),
+        ScoutCoordinatorResponse::CandidateBatchDurable(response) => {
+            anyhow::ensure!(
+                response.payload_hash.len() == 64
+                    && response
+                        .payload_hash
+                        .bytes()
+                        .all(|byte| byte.is_ascii_hexdigit()),
+                "Learning returned an invalid durable CandidateBatch receipt hash"
+            );
+            Ok(response)
+        }
+        ScoutCoordinatorResponse::CandidateBatch(_) => {
+            bail!("Learning returned the legacy response to a durable CandidateBatch")
+        }
         ScoutCoordinatorResponse::StrategyReplay(_) => {
             bail!("Learning returned the wrong Scout operation response")
         }
@@ -315,9 +404,48 @@ pub async fn request_scout_candidate_batch(
         ScoutCoordinatorResponse::AssignmentAcknowledged { .. } => {
             bail!("Learning returned the wrong Scout operation response")
         }
+        ScoutCoordinatorResponse::CandidateBatchAcknowledged { .. } => {
+            bail!("Learning returned the wrong Scout operation response")
+        }
         ScoutCoordinatorResponse::ReplayAcknowledged { .. } => {
             bail!("Learning returned the wrong Scout operation response")
         }
+    }
+}
+
+pub async fn acknowledge_scout_candidate_batch(
+    learning_rsocket_url: &str,
+    request_id: &str,
+    payload_hash: &str,
+) -> anyhow::Result<()> {
+    validate_learning_rsocket_url(learning_rsocket_url)?;
+    let response = pooled_request(
+        learning_rsocket_url,
+        Payload::builder()
+            .set_data(serde_json::to_vec(
+                &ScoutCoordinatorRequest::CandidateBatchAcknowledged {
+                    request_id: request_id.to_owned(),
+                    payload_hash: payload_hash.to_owned(),
+                },
+            )?)
+            .build(),
+    )
+    .await
+    .context("Learning Scout candidate batch acknowledgement failed")?;
+    match serde_json::from_slice::<ScoutCoordinatorResponse>(
+        response
+            .data()
+            .context("Learning coordinator response had no data")?,
+    )
+    .context("Learning coordinator response was not a valid acknowledgement")?
+    {
+        ScoutCoordinatorResponse::CandidateBatchAcknowledged {
+            request_id: acknowledged,
+        } if acknowledged == request_id => Ok(()),
+        ScoutCoordinatorResponse::CandidateBatchAcknowledged { .. } => {
+            bail!("Learning acknowledged a different Scout candidate batch")
+        }
+        _ => bail!("Learning returned the wrong Scout acknowledgement response"),
     }
 }
 
@@ -784,6 +912,79 @@ mod tests {
         let decoded: ScoutWorkResult =
             serde_json::from_slice(&serde_json::to_vec(&result).unwrap()).unwrap();
         assert_eq!(decoded, result);
+    }
+
+    #[test]
+    fn candidate_batch_and_durable_ack_keep_source_identity_in_protocol_codec() {
+        let request = ScoutCandidateBatch {
+            request_id: "insights-scout-evaluate-v1:abcd".into(),
+            mode: ScoutWorkMode::Evaluate,
+            signals: vec![serde_json::json!({"symbol":"BTC-USDT","direction":"bullish"})],
+        };
+        let request = ScoutCoordinatorRequest::CandidateBatch(request);
+        let decoded: ScoutCoordinatorRequest =
+            serde_json::from_slice(&serde_json::to_vec(&request).unwrap()).unwrap();
+        assert_eq!(decoded, request);
+
+        let durable_request = ScoutCoordinatorRequest::CandidateBatchDurable(ScoutCandidateBatch {
+            request_id: "insights-scout-evaluate-v1:durable".into(),
+            mode: ScoutWorkMode::Evaluate,
+            signals: vec![serde_json::json!({"symbol":"BTC-USDT","direction":"bearish"})],
+        });
+        let decoded: ScoutCoordinatorRequest =
+            serde_json::from_slice(&serde_json::to_vec(&durable_request).unwrap()).unwrap();
+        assert_eq!(decoded, durable_request);
+        let durable_response =
+            ScoutCoordinatorResponse::CandidateBatchDurable(ScoutCandidateBatchDurableResult {
+                result: ScoutCandidateBatchResult {
+                    request_id: "insights-scout-evaluate-v1:durable".into(),
+                    assignments: Vec::new(),
+                },
+                payload_hash: "a".repeat(64),
+            });
+        let decoded: ScoutCoordinatorResponse =
+            serde_json::from_slice(&serde_json::to_vec(&durable_response).unwrap()).unwrap();
+        assert_eq!(decoded, durable_response);
+
+        let ack = ScoutCoordinatorRequest::CandidateBatchAcknowledged {
+            request_id: "insights-scout-evaluate-v1:abcd".into(),
+            payload_hash: "a".repeat(64),
+        };
+        let decoded: ScoutCoordinatorRequest =
+            serde_json::from_slice(&serde_json::to_vec(&ack).unwrap()).unwrap();
+        assert_eq!(decoded, ack);
+        let response = ScoutCoordinatorResponse::CandidateBatchAcknowledged {
+            request_id: "insights-scout-evaluate-v1:abcd".into(),
+        };
+        let decoded: ScoutCoordinatorResponse =
+            serde_json::from_slice(&serde_json::to_vec(&response).unwrap()).unwrap();
+        assert_eq!(decoded, response);
+    }
+
+    #[test]
+    fn durable_candidate_hash_is_independent_of_nested_json_key_order() {
+        let make_batch = |signal: &str| ScoutCandidateBatch {
+            request_id: "same-source-id".into(),
+            mode: ScoutWorkMode::Evaluate,
+            signals: vec![serde_json::from_str(signal).unwrap()],
+        };
+        let unsorted = make_batch(
+            r#"{"symbol":"BTC-USDT","components":{"z_metric":1.0,"a_metric":{"y":2,"b":3}},"direction":"bullish"}"#,
+        );
+        let sorted = make_batch(
+            r#"{"components":{"a_metric":{"b":3,"y":2},"z_metric":1.0},"direction":"bullish","symbol":"BTC-USDT"}"#,
+        );
+        assert_eq!(
+            canonical_scout_candidate_batch_payload_hash(&unsorted).unwrap(),
+            canonical_scout_candidate_batch_payload_hash(&sorted).unwrap()
+        );
+        let changed = make_batch(
+            r#"{"components":{"a_metric":{"b":4,"y":2},"z_metric":1.0},"direction":"bullish","symbol":"BTC-USDT"}"#,
+        );
+        assert_ne!(
+            canonical_scout_candidate_batch_payload_hash(&sorted).unwrap(),
+            canonical_scout_candidate_batch_payload_hash(&changed).unwrap()
+        );
     }
 
     #[test]

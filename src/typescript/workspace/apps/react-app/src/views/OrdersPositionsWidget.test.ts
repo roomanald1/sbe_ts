@@ -1,5 +1,6 @@
 import { after, before, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
@@ -85,6 +86,20 @@ function render(
 }
 
 describe('OrdersPositionsPanel compact operator redesign', () => {
+  it('keeps the panel body as the only table scrollport so expanded details preserve sticky headers', () => {
+    const styles = readFileSync(
+      new URL('../styles/autotrader.css', import.meta.url),
+      'utf8',
+    );
+    const tableScrollRule = styles.match(
+      /\.orders-positions-redesign \.operator-compact-table-scroll\s*\{([^}]*)\}/s,
+    )?.[1];
+
+    assert.ok(tableScrollRule);
+    assert.doesNotMatch(tableScrollRule, /overflow\s*:/);
+    assert.doesNotMatch(tableScrollRule, /overflow-[xy]\s*:/);
+  });
+
   it('shows the compact summary, open/closed navigation and explicit empty state', () => {
     const html = render({
       ...emptyState,
@@ -179,6 +194,9 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
         executable_close_side: 'bid',
         executable_mark: 100.32,
         mark_age_ms: 250,
+        mark_source_system: 'paper_exchange.market_data_cache',
+        mark_source_epoch: 'pex-market-epoch-6',
+        mark_source_cursor: 91,
         mark_source_record_id: 'mark-123',
         gross_unrealized_quote: 0.112,
         net_unrealized_quote: 0.08,
@@ -186,6 +204,11 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
         gross_exposure_usd: 35.112,
         signed_exposure_usd: 35.112,
         net_edge_vs_breakeven_percent: 0.32,
+        exit_fee_schedule_ledger_epoch: 'pex-ledger-4',
+        exit_fee_schedule_ledger_high_water_cursor: 812,
+        exit_fee_schedule_source_epoch: 'pex-fees-epoch-7',
+        exit_fee_schedule_source_cursor: 799,
+        exit_fee_schedule_source_record_id: 'fee-schedule-record-22',
         valuation_status: 'complete',
         protection_status: 'active',
         protection_exception: false,
@@ -211,10 +234,155 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     );
     assert.match(
       html,
+      /Executable source[\s\S]*?paper_exchange\.market_data_cache \/ pex-market-epoch-6 \/ 91 \/ mark-123/,
+    );
+    assert.match(
+      html,
       /Gross \/ net unrealised[\s\S]*?0\.112 USDT \/ 0\.08 USDT \(\$0\.08\)/,
     );
     assert.match(html, /Protection exception[\s\S]*?active/);
+    assert.match(
+      html,
+      /Exit fee schedule evidence[\s\S]*?ledger pex-ledger-4 through 812 · pex-fees-epoch-7 \/ 799 \/ fee-schedule-record-22/,
+    );
     assert.match(html, /barrier-a · armed · trigger 99\.58/);
+  });
+
+  it('renders the live operational DTO entry value while withholding invalid mark and fee-derived outputs', () => {
+    const tradeId = 'autotrader:v1:trade:1-1795681404740534228:78';
+    const row = position({
+      tradeId,
+      exitControlMode: 'signal_managed',
+      fallbackStopLossPercent: 0.5,
+      fallbackTakeProfitPercent: 0.75,
+      currentEffectiveStopLossPercent: 0.5,
+      currentEffectiveTakeProfitPercent: 0.75,
+      quantity: 5.6857495695905344e-5,
+      signedQuantity: 5.6857495695905344e-5,
+      entryPrice: 61_634.4,
+      operationalPosition: {
+        symbol: 'BTC-USDT',
+        position_identity:
+          'pm-position:v1:pm-fill:v1:1795715898245-1-1795715898245817963-0:29',
+        canonical_trade_ids: [tradeId],
+        quantity: 5.6857495695905344e-5,
+        average_entry_price: 61_634.4,
+        realized_pnl: 0,
+        entry_fees: 0.0012,
+        fees_paid: 0.0012,
+        last_trade_timestamp: 1_795_681_404_740,
+        quote_currency: 'USDT',
+        entry_value_quote: 3.5043776327197085,
+        entry_value_usd: 3.501258736626588,
+        quote_fx_rate: 0.99911,
+        quote_fx_updated_at_ms: 1_795_858_383_000,
+        quote_fx_source_record_id: 'fx-record-1',
+        executable_close_side: null,
+        executable_mark: null,
+        mark_age_ms: 1_078,
+        mark_source_system: 'paper_exchange.market_data_cache',
+        mark_source_epoch: null,
+        mark_source_cursor: null,
+        mark_source_record_id: null,
+        mark_updated_at_ms: 1_795_858_383_209,
+        gross_unrealized_quote: null,
+        net_unrealized_quote: null,
+        net_unrealized_usd: null,
+        net_pnl_cost_scope:
+          'gross mark-to-entry less known quote-denominated entry fees and estimated taker close fee; excludes FX/reconciliation adjustments',
+        entry_fees_quote: null,
+        estimated_exit_fee_rate: 0,
+        projected_exit_fee_rate: null,
+        fee_schedule_status: 'unavailable_or_unproven',
+        exit_fee_schedule_id: null,
+        exit_fee_schedule_version: null,
+        exit_fee_schedule_ledger_epoch: null,
+        exit_fee_schedule_ledger_high_water_cursor: null,
+        exit_fee_schedule_source_epoch: null,
+        exit_fee_schedule_source_cursor: null,
+        exit_fee_schedule_source_record_id: null,
+        exit_fee_schedule_source_timestamp_ms: null,
+        known_fee_fills: 0,
+        unknown_fee_fills: 1,
+        signed_exposure_quote: null,
+        gross_exposure_quote: null,
+        signed_exposure_usd: null,
+        gross_exposure_usd: null,
+        breakeven_price: null,
+        net_edge_vs_breakeven_quote: null,
+        net_edge_vs_breakeven_percent: null,
+        valuation_status: 'incomplete',
+        valuation_reasons: [
+          'executable_mark_stale_or_unproven',
+          'active_entry_fee_source_evidence_missing_or_mismatched',
+          'authoritative_exit_fee_schedule_missing_ambiguous_or_stale',
+          'estimated_exit_fee_rate_unavailable_or_invalid',
+        ],
+        protection_status: 'unknown_no_exact_barrier_link',
+        protection_exception: null,
+        protection_orders: [],
+        protection_markers: [],
+      },
+    });
+    const html = render({
+      ...emptyState,
+      positions: [row],
+      operationalSummary: {
+        capturedAtMs: 1_795_858_384_287,
+        stale: false,
+        grossExposureUsd: null,
+        netUnrealizedUsd: null,
+        protectionExceptionCount: null,
+        valuationStatus: 'incomplete',
+        valuationReasons: ['executable_mark_stale_or_unproven'],
+      },
+    });
+
+    assert.match(html, /\$3\.50<small> entry<\/small>/);
+    assert.match(html, /Executable mark unavailable · net return unavailable/);
+    assert.match(html, /Net breakeven unavailable/);
+    assert.match(html, /gross exposure[\s\S]*?—/i);
+    assert.match(
+      html,
+      /Valuation evidence[\s\S]*?incomplete · executable_mark_stale_or_unproven/,
+    );
+    assert.match(
+      html,
+      /Protection exception[\s\S]*?Signal managed · no hard barrier/,
+    );
+    assert.match(
+      html,
+      /Protection orders[\s\S]*?No hard barrier configured · signal-managed exits/,
+    );
+    assert.match(
+      html,
+      /no hard downside stop is active[\s\S]*?displayed fallback percentages are not active barriers/,
+    );
+    assert.match(
+      html,
+      /Active stop \/ target[\s\S]*?None · signal-managed exit contract/,
+    );
+    assert.match(
+      html,
+      /Configured fallback stop \/ target · inactive[\s\S]*?0\.5% · inactive fallback \/ 0\.75% · inactive fallback/,
+    );
+    assert.match(
+      html,
+      /Durable barrier[\s\S]*?Not applicable · signal-managed exit contract/,
+    );
+    assert.doesNotMatch(html, /Effective stop \/ target/);
+    assert.match(html, /Protection exceptions[\s\S]*?>Unknown<\/dd>/);
+    assert.match(
+      html,
+      /PM count unavailable; signal-managed positions have no hard barrier, and fallback percentages are not active stops\./,
+    );
+    assert.match(
+      html,
+      /Paper execution · PM operational valuation incomplete: executable_mark_stale_or_unproven\./,
+    );
+    assert.match(html, /No hard barrier for 1 signal-managed position/);
+    assert.doesNotMatch(html, /missing marks and evidence remain unavailable/);
+    assert.match(html, /ledger — through —/);
   });
 
   it('renders only backend operational aggregates in the summary strip', () => {
@@ -232,6 +400,20 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.match(html, /Exposure[\s\S]*?\$35\.11/);
     assert.match(html, /Net unrealised[\s\S]*?\$0\.08/);
     assert.match(html, /Protection exceptions[\s\S]*?>1<\/dd>/);
+    assert.match(
+      html,
+      /Paper execution · PM operational valuation complete\. Protection status is shown per position\./,
+    );
+
+    const unavailableHtml = render({
+      ...emptyState,
+      operationalSummary: null,
+    });
+    assert.match(
+      unavailableHtml,
+      /Protection exceptions[\s\S]*?>Unavailable<\/dd>/,
+    );
+    assert.match(unavailableHtml, /PM operational valuation unavailable/);
   });
 
   it('labels signal-managed exits without inventing a fixed protective threshold', () => {
@@ -256,7 +438,7 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     });
     assert.match(
       html,
-      /Signal-managed strategy exits; a fixed PM stop\/target is not required/,
+      /no hard downside stop is active[\s\S]*?displayed fallback percentages are not active barriers/,
     );
     assert.match(
       html,

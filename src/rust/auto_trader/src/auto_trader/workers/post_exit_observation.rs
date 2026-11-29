@@ -6,6 +6,32 @@ const EXIT_TIMING_FEEDBACK_MAX_BYTES: usize = 15 * 1024;
 const EXIT_TIMING_PRE_EXIT_PATH_MAX_POINTS: usize = 96;
 const EXIT_TIMING_POST_EXIT_PATH_MAX_POINTS: usize = 32;
 
+fn attach_post_exit_path_lineage_metadata(
+    payload: &mut serde_json::Value,
+    observation: &serde_json::Value,
+) {
+    let Some(payload) = payload.as_object_mut() else {
+        return;
+    };
+    payload.insert(
+        "pre_exit_price_path_evidence".into(),
+        observation["pre_exit_price_path_evidence"].clone(),
+    );
+    payload.insert(
+        "canonical_lifecycle_identity".into(),
+        observation["canonical_lifecycle_identity"].clone(),
+    );
+    payload.insert(
+        "canonical_identity_status".into(),
+        observation["canonical_identity_status"].clone(),
+    );
+    payload.insert("decision_id".into(), observation["decision_id"].clone());
+}
+
+fn is_post_exit_source_quote(exit_timestamp_ms: u64, source_timestamp_ms: Option<u64>) -> bool {
+    source_timestamp_ms.is_some_and(|timestamp| timestamp > exit_timestamp_ms)
+}
+
 fn start_post_exit_observation_worker(state: &AutoTraderState) {
     let worker_state = state.clone();
     tokio::spawn(async move {
@@ -72,6 +98,21 @@ async fn collect_due_post_exit_observations(state: &AutoTraderState) -> Result<(
                 .await?;
             continue;
         }
+        if !is_post_exit_source_quote(
+            observation["exit_timestamp_ms"]
+                .as_u64()
+                .unwrap_or_default(),
+            Some(book_updated_at),
+        ) {
+            defer_post_exit_observation(
+                state,
+                &observation,
+                observed_at,
+                "awaiting_source_quote_after_exit_timestamp",
+            )
+            .await?;
+            continue;
+        }
         let bid = market["bid"].as_f64();
         let ask = market["ask"].as_f64();
         let (Some(bid), Some(ask)) = (bid, ask) else {
@@ -96,14 +137,26 @@ async fn collect_due_post_exit_observations(state: &AutoTraderState) -> Result<(
             .as_array()
             .cloned()
             .unwrap_or_default();
-        let path_epoch = observation["pre_exit_price_path_evidence"]["path_epoch"].clone();
+        let path_epoch = observation["pre_exit_price_path_evidence"]["active_path_epoch"].clone();
+        if path_epoch.as_str().is_none_or(str::is_empty) {
+            defer_post_exit_observation(
+                state,
+                &observation,
+                observed_at,
+                "active_pre_exit_path_epoch_missing",
+            )
+            .await?;
+            continue;
+        }
         let path_sequence = observation["pre_exit_price_path_evidence"]["total_sample_count"]
             .as_u64()
             .unwrap_or_default()
             .saturating_add(price_path.len() as u64)
             .saturating_add(1);
         let sample = serde_json::json!({
-            "timestamp": observed_at,
+            // Preserve source event time. The collector's wake-up time is not
+            // the time at which the executable quote existed.
+            "timestamp": book_updated_at,
             "bid": bid,
             "ask": ask,
             "mid": mark,
@@ -121,7 +174,7 @@ async fn collect_due_post_exit_observations(state: &AutoTraderState) -> Result<(
         });
         if price_path
             .last()
-            .is_none_or(|last| last["timestamp"].as_u64() != Some(observed_at))
+            .is_none_or(|last| last["timestamp"].as_u64() != Some(book_updated_at))
         {
             price_path.push(sample);
         }
@@ -253,6 +306,7 @@ async fn collect_due_post_exit_observations(state: &AutoTraderState) -> Result<(
             &price_path,
             path_returns.len(),
             completed,
+            observation["path_restart_interrupted"].as_bool() == Some(true),
             observed_at,
             expected_first_at_ms,
             expected_last_at_ms,
@@ -271,7 +325,7 @@ async fn collect_due_post_exit_observations(state: &AutoTraderState) -> Result<(
             "fee_adjusted": false,
             "missing_reason": if path_coverage_complete { serde_json::Value::Null } else { serde_json::json!("path_has_missing_or_incomplete_coverage") },
         });
-        let post_exit_observation = serde_json::json!({
+        let mut post_exit_observation = serde_json::json!({
             "event_id": event_id,
             "horizon_ms": POST_EXIT_OBSERVATION_HORIZON_MS,
             "exit_timestamp_ms": observation["exit_timestamp_ms"],
@@ -306,6 +360,7 @@ async fn collect_due_post_exit_observations(state: &AutoTraderState) -> Result<(
             "learning_context": observation["learning_context"],
             "strategy_decision": observation["strategy_decision"]
         });
+        attach_post_exit_path_lineage_metadata(&mut post_exit_observation, &observation);
         let payload = serde_json::json!({
             "record_schema_version": 1,
             "decision_id": observation["decision_id"],
@@ -423,12 +478,25 @@ fn post_exit_sample_has_valid_freshness(sample: &serde_json::Value) -> bool {
             .is_some_and(|((timestamp, updated), maximum_age)| {
                 timestamp.saturating_sub(updated) <= maximum_age
             })
+        && sample["quote_source_system"]
+            .as_str()
+            .is_some_and(|value| !value.trim().is_empty())
+        && sample["quote_source_epoch"]
+            .as_str()
+            .is_some_and(|value| !value.trim().is_empty())
+        && sample["quote_source_cursor"]
+            .as_u64()
+            .is_some_and(|cursor| cursor > 0)
+        && sample["quote_source_record_id"]
+            .as_str()
+            .is_some_and(|value| !value.trim().is_empty())
 }
 
 fn post_exit_path_coverage_complete(
     price_path: &[serde_json::Value],
     usable_sample_count: usize,
     completed: bool,
+    restart_interrupted: bool,
     observed_at: u64,
     expected_first_at_ms: u64,
     expected_last_at_ms: u64,
@@ -445,6 +513,7 @@ fn post_exit_path_coverage_complete(
         .max()
         .unwrap_or_default();
     completed
+        && !restart_interrupted
         && !price_path.is_empty()
         && usable_sample_count == price_path.len()
         && timestamps.len() == price_path.len()
@@ -862,6 +931,44 @@ fn exit_timing_feedback_queue_lag(settings: &Settings, now_ms: u64) -> (usize, O
 mod post_exit_feedback_tests {
     use super::*;
 
+    #[test]
+    fn exit_timing_payload_carries_exact_canonical_path_reference() {
+        let tracker = serde_json::json!({
+            "trade_id":"autotrader:v1:trade:1-42:3",
+            "decision_id":"decision-42",
+            "canonical_lifecycle_identity":{
+                "schema_version":1,
+                "trade_id":"autotrader:v1:trade:1-42:3",
+                "episode_id":"episode-v1",
+                "opportunity_id":"opportunity-v1"
+            },
+            "canonical_identity_status":"complete",
+            "pre_exit_price_path_evidence":{
+                "active_path_epoch":"auto-trader-position-path:v1:1000:autotrader:v1:trade:1-42:3",
+                "complete":true,
+                "status":"complete",
+                "sample_count":12,
+                "missing_coverage":[]
+            }
+        });
+
+        let mut payload = serde_json::json!({"event_id":"exit-timing:fixture"});
+        attach_post_exit_path_lineage_metadata(&mut payload, &tracker);
+        assert_eq!(
+            payload["canonical_lifecycle_identity"]["trade_id"],
+            tracker["trade_id"]
+        );
+        assert_eq!(payload["decision_id"], "decision-42");
+        assert_eq!(payload["canonical_identity_status"], "complete");
+        assert_eq!(
+            payload["pre_exit_price_path_evidence"]["active_path_epoch"],
+            "auto-trader-position-path:v1:1000:autotrader:v1:trade:1-42:3"
+        );
+        assert_eq!(payload["pre_exit_price_path_evidence"]["complete"], true);
+        assert_eq!(payload["pre_exit_price_path_evidence"]["sample_count"], 12);
+        assert!(payload.get("pre_exit_price_path").is_none());
+    }
+
     fn executable_path_sample(timestamp: u64, source_updated_at_ms: u64) -> serde_json::Value {
         serde_json::json!({
             "timestamp": timestamp,
@@ -869,6 +976,10 @@ mod post_exit_feedback_tests {
             "ask": 100.1,
             "source_updated_at_ms": source_updated_at_ms,
             "source_fresh": true,
+            "quote_source_system":"paper_exchange",
+            "quote_source_epoch":"pex-epoch",
+            "quote_source_cursor":timestamp,
+            "quote_source_record_id":format!("quote-{timestamp}"),
             "symbol_freshness": {
                 "contract_version": 1,
                 "scope": "symbol",
@@ -887,6 +998,7 @@ mod post_exit_feedback_tests {
             path,
             usable_sample_count,
             true,
+            false,
             3_000,
             1_000,
             3_000,
@@ -924,6 +1036,37 @@ mod post_exit_feedback_tests {
         let mut invalid_freshness = ordered;
         invalid_freshness[1]["symbol_freshness"]["state"] = serde_json::json!("stale");
         assert!(!path_is_complete(&invalid_freshness));
+    }
+
+    #[test]
+    fn a_pre_exit_or_equal_timestamp_quote_is_not_post_exit_evidence() {
+        assert!(!is_post_exit_source_quote(2_000, None));
+        assert!(!is_post_exit_source_quote(2_000, Some(1_999)));
+        assert!(!is_post_exit_source_quote(2_000, Some(2_000)));
+        assert!(is_post_exit_source_quote(2_000, Some(2_001)));
+    }
+
+    #[test]
+    fn post_exit_restart_gap_remains_incomplete_even_if_samples_cover_the_horizon() {
+        let ordered = vec![
+            executable_path_sample(1_000, 1_000),
+            executable_path_sample(2_000, 2_000),
+            executable_path_sample(3_000, 3_000),
+        ];
+        let usable_sample_count = ordered
+            .iter()
+            .filter(|sample| post_exit_sample_has_valid_freshness(sample))
+            .count();
+        assert!(!post_exit_path_coverage_complete(
+            &ordered,
+            usable_sample_count,
+            true,
+            true,
+            3_000,
+            1_000,
+            3_000,
+            1_000,
+        ));
     }
 
     #[test]

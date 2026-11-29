@@ -46,9 +46,21 @@ struct StatusResponse {
     latest_signal_diagnostic: String,
     latest_entry_diagnostic: Option<LatestEntryDiagnostic>,
     entry_diagnostic_history: Vec<LatestEntryDiagnostic>,
+    entry_diagnostic_history_retention: EntryDiagnosticHistoryRetention,
     latest_symbol_entry_results: Vec<SymbolEntryResult>,
     strategy_diagnostics: Vec<StrategyDiagnostic>,
     latest_strategy_blockers: Vec<StrategyBlocker>,
+}
+const MAX_ENTRY_DIAGNOSTIC_HISTORY: usize = 100;
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EntryDiagnosticHistoryRetention {
+    basis: &'static str,
+    maximum_cycles: usize,
+    observed_cycles: usize,
+    time_window_ms: Option<u64>,
+    oldest_timestamp_ms: Option<u64>,
+    newest_timestamp_ms: Option<u64>,
 }
 #[derive(Deserialize)]
 struct DailyStrategyDiagnosticsUpdate {
@@ -71,6 +83,7 @@ struct SymbolEntryResult {
     decision: Option<strategy::LiveStrategyDecision>,
     reason: String,
     timestamp_ms: Option<u64>,
+    gate_measurements: Vec<EntryGateMeasurement>,
 }
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -147,11 +160,18 @@ enum EntryCycleOutcome {
     GlobalRiskBlock,
     CycleError,
 }
+#[derive(Clone, Copy, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum EntryDiagnosticTimestampBasis {
+    AutoTraderObservedAt,
+    WorkerEventTime,
+}
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct LatestEntryDiagnostic {
     cycle_id: String,
     timestamp_ms: u64,
+    timestamp_basis: EntryDiagnosticTimestampBasis,
     worker_event_ids: Vec<String>,
     candidate_decision_ids: Vec<String>,
     gate_counts: Vec<GateHit>,
@@ -168,10 +188,9 @@ struct LatestEntryDiagnostic {
     position_blocked_candidate_count: usize,
     strategy_rejected_candidate_count: usize,
     evidence_present_candidate_count: usize,
-    /// Fresh directional candidates before production selection. This is not
-    /// strict/exploratory eligibility; those classifications are per-row and
-    /// nullable below because only the actual selection path establishes them.
-    eligible_candidate_count: usize,
+    /// Exact eligible count only when the corresponding selection stage
+    /// measured it. `None` means that stage did not produce a population count.
+    eligible_candidate_count: Option<usize>,
     rejected_candidate_count: usize,
     selected_candidate_count: usize,
     order_attempt_count: usize,
@@ -205,6 +224,7 @@ enum CandidateDiagnosticCoverageState {
 struct EntryCandidateDiagnostic {
     decision_id: String,
     worker_event_id: Option<String>,
+    worker_event_timestamp_ms: Option<u64>,
     profile_id: Option<String>,
     symbol: String,
     strategy: Option<String>,

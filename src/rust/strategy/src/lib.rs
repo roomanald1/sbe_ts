@@ -62,16 +62,22 @@ pub use parameter_types::{
     StrategyParameterProfile, StrategyParameterScoutVariant, StrategyParameterValue,
 };
 pub use scout_work::{
-    MAX_REPLAY_SIGNALS, ScoutCandidateBatch, ScoutCandidateBatchResult, ScoutCoordinatorRequest,
-    ScoutCoordinatorResponse, ScoutCoordinatorRouteCommand, ScoutCoordinatorRouteResult,
-    ScoutDataUpdate, ScoutFeedbackAcknowledgement, ScoutStreamEnvelope, ScoutStreamSubscription,
+    MAX_REPLAY_SIGNALS, ScoutCandidateBatch, ScoutCandidateBatchDurableResult,
+    ScoutCandidateBatchResult, ScoutCoordinatorRequest, ScoutCoordinatorResponse,
+    ScoutCoordinatorRouteCommand, ScoutCoordinatorRouteResult, ScoutDataUpdate,
+    ScoutFeedbackAcknowledgement, ScoutStreamEnvelope, ScoutStreamSubscription,
     ScoutWorkAssignment, ScoutWorkDecision, ScoutWorkMode, ScoutWorkResult, ScoutWorkerHttpMethod,
     ScoutWorkerRequest, ScoutWorkerResponse, ScoutWorkerRouteCommand, ScoutWorkerRouteResult,
     StrategyReplayDecisionPoint, StrategyReplayPoint, StrategyReplayRequest,
-    StrategyReplayResponse, request_learning_route, request_scout_candidate_batch,
-    request_scout_feedback, request_scout_profile_snapshot, request_scout_profile_snapshot_for,
+    StrategyReplayResponse, acknowledge_scout_candidate_batch,
+    canonical_scout_candidate_batch_payload_hash,
+    canonical_scout_candidate_batch_payload_hash_from_serialized,
+    canonical_scout_candidate_batch_payload_hash_hex, hex_scout_candidate_batch_payload_hash,
+    request_learning_route, request_scout_candidate_batch, request_scout_feedback,
+    request_scout_profile_snapshot, request_scout_profile_snapshot_for,
     request_scout_service_route, request_scout_service_route_with_timeouts,
     request_scout_strategy_replay, request_scout_worker_route,
+    serialize_scout_candidate_batch_durable,
 };
 #[cfg(feature = "live_socket_client")]
 pub use scout_work::{request_learning_snapshot_push, request_live_strategy_socket};

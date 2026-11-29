@@ -1053,7 +1053,12 @@ fn strategy_rejection_entry_diagnostic(
                 observed[key] = value.clone();
             }
         }
-        for key in ["btc_sma", "btc_window_days", "primary_rule", "primary_level"] {
+        for key in [
+            "btc_sma",
+            "btc_window_days",
+            "primary_rule",
+            "primary_level",
+        ] {
             if let Some(value) = details.get(key) {
                 required[key] = value.clone();
             }
@@ -1067,6 +1072,7 @@ fn strategy_rejection_entry_diagnostic(
     LatestEntryDiagnostic {
         cycle_id: format!("strategy-worker-{}", report.event_id),
         timestamp_ms: report.event_time_ms,
+        timestamp_basis: EntryDiagnosticTimestampBasis::WorkerEventTime,
         worker_event_ids: vec![report.event_id.clone()],
         candidate_decision_ids: vec![decision_id.clone()],
         gate_counts: vec![GateHit {
@@ -1091,6 +1097,7 @@ fn strategy_rejection_entry_diagnostic(
         candidate_details: vec![EntryCandidateDiagnostic {
             decision_id,
             worker_event_id: Some(report.event_id.clone()),
+            worker_event_timestamp_ms: Some(report.event_time_ms),
             profile_id: Some(report.profile_id.clone()),
             symbol: report.symbol.clone(),
             strategy: Some(report.strategy.as_str().to_owned()),
@@ -1121,7 +1128,7 @@ fn strategy_rejection_entry_diagnostic(
         evidence_present_candidate_count: usize::from(
             details.is_some_and(|decision| decision.get("strategy_walk_forward").is_some()),
         ),
-        eligible_candidate_count: 0,
+        eligible_candidate_count: Some(0),
         rejected_candidate_count: 1,
         selected_candidate_count: 0,
         order_attempt_count: 0,
@@ -1149,8 +1156,7 @@ fn update_entry_candidate_diagnostic(
         .unwrap_or_else(|| {
             if diagnostic.candidate_details.len() >= MAX_CANDIDATE_DETAILS_PER_CYCLE {
                 diagnostic.candidate_coverage.truncated = true;
-                diagnostic.candidate_coverage.state =
-                    CandidateDiagnosticCoverageState::Bounded;
+                diagnostic.candidate_coverage.state = CandidateDiagnosticCoverageState::Bounded;
                 if diagnostic
                     .candidate_coverage
                     .observed
@@ -1168,6 +1174,12 @@ fn update_entry_candidate_diagnostic(
                     .and_then(|decision| decision.get("live_worker_event_id"))
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned),
+                worker_event_timestamp_ms: signal
+                    .strategy_decision
+                    .as_ref()
+                    .and_then(|decision| decision.get("live_worker_event_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(|_| signal.timestamp),
                 profile_id: signal
                     .strategy_decision
                     .as_ref()
@@ -1241,8 +1253,9 @@ fn parse_reported_gate_measurements(gate_id: &str, detail: &str) -> Vec<EntryGat
         value.is_finite().then_some(value)
     }
 
-    detail
-        .split([';', '|', '·', ','])
+    let normalized = detail.replace(" and ", ";");
+    normalized
+        .split([';', '|', '·', ',', '/'])
         .filter_map(|segment| {
             [">=", "<=", ">", "<"].into_iter().find_map(|operator| {
                 let (left, right) = segment.split_once(operator)?;
@@ -1413,6 +1426,7 @@ async fn run_cycle_inner(
     let mut entry_diagnostic = LatestEntryDiagnostic {
         cycle_id,
         timestamp_ms,
+        timestamp_basis: EntryDiagnosticTimestampBasis::AutoTraderObservedAt,
         worker_event_ids: dashboard
             .best
             .iter()
@@ -1449,7 +1463,7 @@ async fn run_cycle_inner(
         position_blocked_candidate_count: 0,
         strategy_rejected_candidate_count: 0,
         evidence_present_candidate_count: 0,
-        eligible_candidate_count: 0,
+        eligible_candidate_count: None,
         rejected_candidate_count: 0,
         selected_candidate_count: 0,
         order_attempt_count: 0,
@@ -1908,6 +1922,12 @@ async fn run_cycle_inner(
                     .and_then(|decision| decision.get("live_worker_event_id"))
                     .and_then(serde_json::Value::as_str)
                     .map(str::to_owned),
+                worker_event_timestamp_ms: signal
+                    .strategy_decision
+                    .as_ref()
+                    .and_then(|decision| decision.get("live_worker_event_id"))
+                    .and_then(serde_json::Value::as_str)
+                    .map(|_| signal.timestamp),
                 profile_id: signal
                     .strategy_decision
                     .as_ref()
@@ -2008,7 +2028,8 @@ async fn run_cycle_inner(
         .iter()
         .filter(|candidate| candidate.checks["strategy_walk_forward_evidence_present"] == true)
         .count();
-    entry_diagnostic.eligible_candidate_count = fresh_directional.len();
+    // A fresh directional signal is not necessarily strict or exploratory
+    // eligible. Keep this unknown until an entry-selection gate measures it.
     entry_diagnostic.rejected_candidate_count = strategy_rejected_count;
     if stale_signal_count > 0 {
         state
@@ -2271,6 +2292,7 @@ async fn run_cycle_inner(
     let (mut signal, mut exploratory) = match selection_result {
         Ok((signal, exploratory)) => (signal.clone(), exploratory),
         Err(result) => {
+            entry_diagnostic.eligible_candidate_count = Some(0);
             let audit_timestamp = now.saturating_mul(1000);
             let cycle_reason = result
                 .reason
@@ -2761,6 +2783,7 @@ mod parallel_daily_cycle_tests {
         LatestEntryDiagnostic {
             cycle_id: "diagnostic-test".into(),
             timestamp_ms: 1,
+            timestamp_basis: EntryDiagnosticTimestampBasis::AutoTraderObservedAt,
             worker_event_ids: Vec::new(),
             candidate_decision_ids: Vec::new(),
             gate_counts: Vec::new(),
@@ -2777,7 +2800,7 @@ mod parallel_daily_cycle_tests {
             position_blocked_candidate_count: 0,
             strategy_rejected_candidate_count: 0,
             evidence_present_candidate_count: 0,
-            eligible_candidate_count: observed,
+            eligible_candidate_count: Some(observed),
             rejected_candidate_count: 0,
             selected_candidate_count: 0,
             order_attempt_count: 0,
@@ -2787,6 +2810,17 @@ mod parallel_daily_cycle_tests {
             primary_blocker: None,
             detail: String::new(),
         }
+    }
+
+    #[test]
+    fn eligible_population_is_not_inferred_from_fresh_directional_count() {
+        let mut diagnostic = test_diagnostic(1);
+        diagnostic.eligible_candidate_count = None;
+
+        let payload = serde_json::to_value(diagnostic).unwrap();
+        assert_eq!(payload["freshDirectionalCandidateCount"], 1);
+        assert!(payload["eligibleCandidateCount"].is_null());
+        assert_eq!(payload["timestampBasis"], "auto_trader_observed_at");
     }
 
     #[test]
@@ -2872,6 +2906,7 @@ mod parallel_daily_cycle_tests {
         let payload = serde_json::to_value(diagnostic).unwrap();
 
         assert_eq!(payload["cycleId"], "strategy-worker-worker-event-1");
+        assert_eq!(payload["timestampBasis"], "worker_event_time");
         assert_eq!(payload["outcome"], "candidates_rejected");
         assert_eq!(payload["primaryGateId"], "btc_trend_gate");
         assert_eq!(payload["rawSignalCount"], 1);
@@ -2879,14 +2914,39 @@ mod parallel_daily_cycle_tests {
         assert_eq!(payload["strategyRejectedCandidateCount"], 1);
         assert_eq!(payload["eligibleCandidateCount"], 0);
         assert_eq!(payload["candidateCoverage"]["state"], "unavailable");
-        assert_eq!(payload["candidateCoverage"]["observed"], serde_json::Value::Null);
-        assert_eq!(payload["candidateDetails"][0]["workerEventId"], "worker-event-1");
+        assert_eq!(
+            payload["candidateCoverage"]["observed"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            payload["candidateDetails"][0]["workerEventId"],
+            "worker-event-1"
+        );
+        assert_eq!(
+            payload["candidateDetails"][0]["workerEventTimestampMs"],
+            1_000
+        );
         assert_eq!(payload["candidateDetails"][0]["profileId"], "profile-1");
-        assert_eq!(payload["candidateDetails"][0]["strictEligibility"], serde_json::Value::Null);
-        assert_eq!(payload["candidateDetails"][0]["exploratoryEligibility"], serde_json::Value::Null);
-        assert_eq!(payload["candidateDetails"][0]["observed"]["btc_close"], 60_458.01);
-        assert_eq!(payload["candidateDetails"][0]["required"]["btc_sma"], 72_088.27);
-        assert_eq!(payload["candidateDetails"][0]["measurements"][0]["status"], "failed");
+        assert_eq!(
+            payload["candidateDetails"][0]["strictEligibility"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            payload["candidateDetails"][0]["exploratoryEligibility"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            payload["candidateDetails"][0]["observed"]["btc_close"],
+            60_458.01
+        );
+        assert_eq!(
+            payload["candidateDetails"][0]["required"]["btc_sma"],
+            72_088.27
+        );
+        assert_eq!(
+            payload["candidateDetails"][0]["measurements"][0]["status"],
+            "failed"
+        );
     }
 
     fn signal(strategy: &str) -> Signal {
@@ -3112,7 +3172,7 @@ mod parallel_daily_cycle_tests {
         assert_eq!(candidate["selectionMode"], serde_json::Value::Null);
         assert_eq!(candidate["strictEligibility"], serde_json::Value::Null);
         assert_eq!(candidate["exploratoryEligibility"], serde_json::Value::Null);
-        assert_eq!(diagnostic.eligible_candidate_count, 1);
+        assert_eq!(diagnostic.eligible_candidate_count, None);
         assert_eq!(candidate["stage"], "selection_rejected");
     }
 
@@ -3121,14 +3181,9 @@ mod parallel_daily_cycle_tests {
         let strict_signal = test_signal(20);
         let mut strict = test_diagnostic(1);
         update_entry_candidate_diagnostic(&mut strict, &strict_signal, "selected", None);
-        set_candidate_selection_classification(
-            &mut strict,
-            &strict_signal,
-            "strict",
-            true,
-            false,
-        );
-        let strict_candidate = serde_json::to_value(&strict).unwrap()["candidateDetails"][0].clone();
+        set_candidate_selection_classification(&mut strict, &strict_signal, "strict", true, false);
+        let strict_candidate =
+            serde_json::to_value(&strict).unwrap()["candidateDetails"][0].clone();
         assert_eq!(strict_candidate["selectionMode"], "strict");
         assert_eq!(strict_candidate["strictEligibility"], true);
         assert_eq!(strict_candidate["exploratoryEligibility"], false);
@@ -3137,12 +3192,7 @@ mod parallel_daily_cycle_tests {
         // selection result still classifies mode without implying evidence.
         let exploratory_signal = test_signal(21);
         let mut exploratory = test_diagnostic(1);
-        update_entry_candidate_diagnostic(
-            &mut exploratory,
-            &exploratory_signal,
-            "selected",
-            None,
-        );
+        update_entry_candidate_diagnostic(&mut exploratory, &exploratory_signal, "selected", None);
         set_candidate_selection_classification(
             &mut exploratory,
             &exploratory_signal,
@@ -3155,18 +3205,27 @@ mod parallel_daily_cycle_tests {
         assert_eq!(exploratory_candidate["selectionMode"], "exploratory");
         assert_eq!(exploratory_candidate["strictEligibility"], false);
         assert_eq!(exploratory_candidate["exploratoryEligibility"], true);
-        assert_eq!(exploratory_candidate["evidenceContract"], serde_json::Value::Null);
+        assert_eq!(
+            exploratory_candidate["evidenceContract"],
+            serde_json::Value::Null
+        );
     }
 
     #[test]
     fn candidate_coverage_distinguishes_complete_bounded_and_unavailable() {
         let complete = candidate_diagnostic_coverage(0, 0);
-        assert!(matches!(complete.state, CandidateDiagnosticCoverageState::Complete));
+        assert!(matches!(
+            complete.state,
+            CandidateDiagnosticCoverageState::Complete
+        ));
         assert_eq!(complete.observed, Some(0));
         assert!(!complete.truncated);
 
         let bounded = candidate_diagnostic_coverage(129, 128);
-        assert!(matches!(bounded.state, CandidateDiagnosticCoverageState::Bounded));
+        assert!(matches!(
+            bounded.state,
+            CandidateDiagnosticCoverageState::Bounded
+        ));
         assert_eq!(bounded.retained, 128);
         assert_eq!(bounded.observed, Some(129));
         assert!(bounded.truncated);
@@ -3193,10 +3252,22 @@ mod parallel_daily_cycle_tests {
                 None,
             );
         }
-        assert_eq!(diagnostic.candidate_details.len(), MAX_CANDIDATE_DETAILS_PER_CYCLE);
-        assert_eq!(diagnostic.candidate_coverage.retained, MAX_CANDIDATE_DETAILS_PER_CYCLE);
-        assert_eq!(diagnostic.candidate_coverage.observed, Some(MAX_CANDIDATE_DETAILS_PER_CYCLE + 1));
+        assert_eq!(
+            diagnostic.candidate_details.len(),
+            MAX_CANDIDATE_DETAILS_PER_CYCLE
+        );
+        assert_eq!(
+            diagnostic.candidate_coverage.retained,
+            MAX_CANDIDATE_DETAILS_PER_CYCLE
+        );
+        assert_eq!(
+            diagnostic.candidate_coverage.observed,
+            Some(MAX_CANDIDATE_DETAILS_PER_CYCLE + 1)
+        );
         assert!(diagnostic.candidate_coverage.truncated);
-        assert!(matches!(diagnostic.candidate_coverage.state, CandidateDiagnosticCoverageState::Bounded));
+        assert!(matches!(
+            diagnostic.candidate_coverage.state,
+            CandidateDiagnosticCoverageState::Bounded
+        ));
     }
 }

@@ -37,6 +37,7 @@ export type AutoTraderOrder = {
   realized_pnl: number;
   realized_pnl_usd?: number | null;
 };
+export type ActivitySnapshotState = 'fresh' | 'stale' | 'warming' | 'unknown';
 const defaultScoutStrategies: Strategy[] = [
   'live-momentum',
   'live-trade-flow',
@@ -376,7 +377,7 @@ export type LatestEntryDiagnostic = {
   positionBlockedCandidateCount?: number;
   strategyRejectedCandidateCount?: number;
   evidencePresentCandidateCount?: number;
-  eligibleCandidateCount: number;
+  eligibleCandidateCount: number | null;
   rejectedCandidateCount: number;
   selectedCandidateCount: number;
   orderAttemptCount: number;
@@ -415,6 +416,14 @@ export type LatestEntryDiagnostic = {
     reasons: string[];
   }>;
   detail: string;
+};
+export type EntryDiagnosticHistoryRetention = {
+  basis: string;
+  maximumCycles: number;
+  observedCycles: number;
+  timeWindowMs?: number | null;
+  oldestTimestampMs?: number | null;
+  newestTimestampMs?: number | null;
 };
 export type AutoTraderState = {
   enabled: boolean;
@@ -472,10 +481,20 @@ export type AutoTraderState = {
   latestSignalDiagnostic: string;
   latestEntryDiagnostic: LatestEntryDiagnostic | null;
   entryDiagnosticHistory: LatestEntryDiagnostic[];
+  entryDiagnosticHistoryRetention: EntryDiagnosticHistoryRetention | null;
   latestSymbolEntryResults: SymbolEntryResult[];
   strategyDiagnostics: StrategyDiagnostic[];
   latestStrategyBlockers: StrategyBlocker[];
+  autoTraderStatusLastSuccessAtMs: number | null;
+  autoTraderStatusRefreshError: string | null;
   orders: AutoTraderOrder[];
+  activitySnapshotState: ActivitySnapshotState;
+  activitySnapshotGeneratedAtMs: number | null;
+  activitySnapshotAgeMs: number | null;
+  activitySnapshotLastAttemptAtMs: number | null;
+  activitySnapshotLastFailureAtMs: number | null;
+  activitySnapshotFailureCount: number | null;
+  activitySnapshotLastError: string | null;
   openPositionSymbols: string[];
   ledgerOpenPositionSymbols: string[];
   executionQuality: AutoTraderExecutionQuality;
@@ -613,12 +632,96 @@ type TraderStatus = {
   latest_signal_diagnostic?: string;
   latest_entry_diagnostic?: LatestEntryDiagnostic | null;
   entry_diagnostic_history?: LatestEntryDiagnostic[];
+  entry_diagnostic_history_retention?: EntryDiagnosticHistoryRetention | null;
   latest_symbol_entry_results?: SymbolEntryResult[];
   strategy_diagnostics?: StrategyDiagnostic[];
   latest_strategy_blockers?: StrategyBlocker[];
 };
+
+type WorkerDecisionStatus = Pick<
+  TraderStatus,
+  | 'last_decision_at'
+  | 'latest_symbol_entry_results'
+  | 'latest_strategy_blockers'
+  | 'latest_entry_diagnostic'
+  | 'entry_diagnostic_history'
+  | 'entry_diagnostic_history_retention'
+>;
+
+/** Project the lightweight status poll into the diagnostic state it owns. */
+export function projectWorkerDecisionStatus(
+  current: AutoTraderState,
+  status: WorkerDecisionStatus,
+): Partial<AutoTraderState> | undefined {
+  const sameJson = (left: unknown, right: unknown) =>
+    JSON.stringify(left) === JSON.stringify(right);
+  const latestSymbolEntryResults = status.latest_symbol_entry_results;
+  const latestStrategyBlockers = status.latest_strategy_blockers;
+  const latestEntryDiagnostic = status.latest_entry_diagnostic;
+  const lastDecisionAt = status.last_decision_at;
+  const validLastDecisionAt =
+    typeof lastDecisionAt === 'number' &&
+    Number.isSafeInteger(lastDecisionAt) &&
+    lastDecisionAt >= 0;
+  const entryDiagnosticHistory = status.entry_diagnostic_history;
+  const entryDiagnosticHistoryRetention =
+    status.entry_diagnostic_history_retention;
+  const historyChanged =
+    entryDiagnosticHistory !== undefined &&
+    (entryDiagnosticHistory.length !== current.entryDiagnosticHistory.length ||
+      entryDiagnosticHistory.some((diagnostic, index) => {
+        const previous = current.entryDiagnosticHistory[index];
+        return (
+          !previous ||
+          diagnostic.cycleId !== previous.cycleId ||
+          diagnostic.timestampMs !== previous.timestampMs
+        );
+      }));
+  const changed =
+    (validLastDecisionAt && lastDecisionAt !== current.lastDecisionAt) ||
+    (latestSymbolEntryResults !== undefined &&
+      !sameJson(latestSymbolEntryResults, current.latestSymbolEntryResults)) ||
+    (latestStrategyBlockers !== undefined &&
+      !sameJson(latestStrategyBlockers, current.latestStrategyBlockers)) ||
+    (latestEntryDiagnostic !== undefined &&
+      !sameJson(latestEntryDiagnostic, current.latestEntryDiagnostic)) ||
+    historyChanged ||
+    (entryDiagnosticHistoryRetention !== undefined &&
+      !sameJson(
+        entryDiagnosticHistoryRetention,
+        current.entryDiagnosticHistoryRetention,
+      ));
+  if (!changed) return undefined;
+  return {
+    lastDecisionAt: validLastDecisionAt
+      ? lastDecisionAt
+      : current.lastDecisionAt,
+    latestSymbolEntryResults:
+      latestSymbolEntryResults ?? current.latestSymbolEntryResults,
+    latestStrategyBlockers:
+      latestStrategyBlockers ?? current.latestStrategyBlockers,
+    latestEntryDiagnostic:
+      latestEntryDiagnostic === undefined
+        ? current.latestEntryDiagnostic
+        : latestEntryDiagnostic,
+    entryDiagnosticHistory:
+      entryDiagnosticHistory ?? current.entryDiagnosticHistory,
+    entryDiagnosticHistoryRetention:
+      entryDiagnosticHistoryRetention === undefined
+        ? current.entryDiagnosticHistoryRetention
+        : entryDiagnosticHistoryRetention,
+  };
+}
+
 type TraderActivity = {
   orders: AutoTraderOrder[];
+  snapshot_state?: ActivitySnapshotState;
+  snapshot_generated_at_ms?: number | null;
+  snapshot_age_ms?: number | null;
+  snapshot_last_attempt_at_ms?: number | null;
+  snapshot_last_failure_at_ms?: number | null;
+  snapshot_failure_count?: number | null;
+  snapshot_last_error?: string | null;
   open_position_symbols?: string[];
   realized_pnl?: number | null;
   realized_pnl_by_quote?: Record<string, number> | null;
@@ -675,10 +778,20 @@ export class AutoTraderModel {
     latestSignalDiagnostic: '',
     latestEntryDiagnostic: null,
     entryDiagnosticHistory: [],
+    entryDiagnosticHistoryRetention: null,
     latestSymbolEntryResults: [],
     strategyDiagnostics: [],
     latestStrategyBlockers: [],
+    autoTraderStatusLastSuccessAtMs: null,
+    autoTraderStatusRefreshError: null,
     orders: [],
+    activitySnapshotState: 'unknown',
+    activitySnapshotGeneratedAtMs: null,
+    activitySnapshotAgeMs: null,
+    activitySnapshotLastAttemptAtMs: null,
+    activitySnapshotLastFailureAtMs: null,
+    activitySnapshotFailureCount: null,
+    activitySnapshotLastError: null,
     openPositionSymbols: [],
     ledgerOpenPositionSymbols: [],
     executionQuality: emptyExecutionQuality,
@@ -1180,12 +1293,49 @@ export class AutoTraderModel {
         latestSignalDiagnostic: status.latest_signal_diagnostic ?? '',
         latestEntryDiagnostic: status.latest_entry_diagnostic ?? null,
         entryDiagnosticHistory: status.entry_diagnostic_history ?? [],
+        entryDiagnosticHistoryRetention:
+          status.entry_diagnostic_history_retention ?? null,
         latestSymbolEntryResults: status.latest_symbol_entry_results ?? [],
         strategyDiagnostics: projectStrategyDiagnostics(
           status.strategy_diagnostics,
         ),
         latestStrategyBlockers: status.latest_strategy_blockers ?? [],
         orders,
+        activitySnapshotState:
+          activity.snapshot_state === 'fresh' ||
+          activity.snapshot_state === 'stale' ||
+          activity.snapshot_state === 'warming'
+            ? activity.snapshot_state
+            : 'unknown',
+        activitySnapshotGeneratedAtMs:
+          typeof activity.snapshot_generated_at_ms === 'number' &&
+          Number.isFinite(activity.snapshot_generated_at_ms)
+            ? activity.snapshot_generated_at_ms
+            : null,
+        activitySnapshotAgeMs:
+          typeof activity.snapshot_age_ms === 'number' &&
+          Number.isFinite(activity.snapshot_age_ms)
+            ? activity.snapshot_age_ms
+            : null,
+        activitySnapshotLastAttemptAtMs:
+          typeof activity.snapshot_last_attempt_at_ms === 'number' &&
+          Number.isFinite(activity.snapshot_last_attempt_at_ms)
+            ? activity.snapshot_last_attempt_at_ms
+            : null,
+        activitySnapshotLastFailureAtMs:
+          typeof activity.snapshot_last_failure_at_ms === 'number' &&
+          Number.isFinite(activity.snapshot_last_failure_at_ms)
+            ? activity.snapshot_last_failure_at_ms
+            : null,
+        activitySnapshotFailureCount:
+          typeof activity.snapshot_failure_count === 'number' &&
+          Number.isFinite(activity.snapshot_failure_count)
+            ? activity.snapshot_failure_count
+            : null,
+        activitySnapshotLastError:
+          typeof activity.snapshot_last_error === 'string'
+            ? activity.snapshot_last_error
+            : null,
         openPositionSymbols: activity.open_position_symbols ?? [],
         ledgerOpenPositionSymbols,
         scoutOpenPositions: scoutStatus.active_samples,
@@ -1209,6 +1359,8 @@ export class AutoTraderModel {
           0, 0, 0,
         ],
         loading: false,
+        autoTraderStatusLastSuccessAtMs: Date.now(),
+        autoTraderStatusRefreshError: null,
         error: undefined,
       });
     } catch (error) {
@@ -1382,68 +1534,34 @@ export class AutoTraderModel {
     }, delay);
   }
 
-  private async refreshWorkerDecisionStatus() {
+  async refreshWorkerDecisionStatus() {
     if (this.workerDecisionStatusRefreshInFlight) return;
     this.workerDecisionStatusRefreshInFlight = true;
     try {
       const response = await autoTraderRpc('GET', '/positions/auto-trader');
-      if (!response.ok) return;
-      const status = (await response.json()) as Pick<
-        TraderStatus,
-        'latest_symbol_entry_results' | 'latest_strategy_blockers'
-      >;
+      if (!response.ok) {
+        throw new Error(
+          `AutoTrader status request returned HTTP ${response.status}`,
+        );
+      }
+      const status = (await response.json()) as WorkerDecisionStatus;
       const current = this.state$.value;
-      const resultsChanged =
-        status.latest_symbol_entry_results?.some((result, index) => {
-          const previous = current.latestSymbolEntryResults[index];
-          return (
-            !previous ||
-            result.strategy !== previous.strategy ||
-            result.symbol !== previous.symbol ||
-            result.profile_id !== previous.profile_id ||
-            result.event_id !== previous.event_id ||
-            result.decision !== previous.decision ||
-            result.reason !== previous.reason ||
-            result.timestamp_ms !== previous.timestamp_ms
-          );
-        }) ?? false;
-      const resultCountChanged =
-        status.latest_symbol_entry_results !== undefined &&
-        status.latest_symbol_entry_results.length !==
-          current.latestSymbolEntryResults.length;
-      const blockersChanged =
-        status.latest_strategy_blockers?.some((blocker, index) => {
-          const previous = current.latestStrategyBlockers[index];
-          return (
-            !previous ||
-            blocker.strategy !== previous.strategy ||
-            blocker.symbol !== previous.symbol ||
-            blocker.reason !== previous.reason ||
-            blocker.timestamp_ms !== previous.timestamp_ms
-          );
-        }) ?? false;
-      const blockerCountChanged =
-        status.latest_strategy_blockers !== undefined &&
-        status.latest_strategy_blockers.length !==
-          current.latestStrategyBlockers.length;
-      if (
-        !resultsChanged &&
-        !resultCountChanged &&
-        !blockersChanged &&
-        !blockerCountChanged
-      )
-        return;
+      const projected = projectWorkerDecisionStatus(current, status);
       this.state$.next({
         ...current,
-        latestSymbolEntryResults:
-          status.latest_symbol_entry_results ??
-          current.latestSymbolEntryResults,
-        latestStrategyBlockers:
-          status.latest_strategy_blockers ?? current.latestStrategyBlockers,
+        ...(projected ?? {}),
+        autoTraderStatusLastSuccessAtMs: Date.now(),
+        autoTraderStatusRefreshError: null,
       });
-    } catch {
-      // The normal refresh path reports broader service errors; retry this
-      // lightweight status request on the next two-second tick.
+    } catch (error) {
+      const current = this.state$.value;
+      this.state$.next({
+        ...current,
+        autoTraderStatusRefreshError:
+          error instanceof Error
+            ? error.message
+            : 'AutoTrader status request failed',
+      });
     } finally {
       this.workerDecisionStatusRefreshInFlight = false;
     }

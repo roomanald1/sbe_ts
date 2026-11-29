@@ -1019,6 +1019,7 @@ fn learning_outcome(event: &FeedbackEvent) -> LearningOutcome {
     };
     LearningOutcome {
         observed_at_ms: event_observed_at(event),
+        source_event_id: Some(event_parts(event).0.to_owned()),
         net_return_percent: event_net_return_percent(event),
         evidence_group_id: event_evidence_group_id(event),
         independence_block_id: event_independence_block_id(event),
@@ -2287,7 +2288,7 @@ mod tests {
 
     #[test]
     fn evidence_gain_event_is_idempotent_across_sqlite_restart_and_closes_exact_request() {
-        let now = 3 * 86_400_000;
+        let now = now_ms();
         let event = scoped_scout_event("scout-event-1", now - 1_000);
         let (request_id, request) = pending_evidence_request(now);
         let mut state = LearningState::default();
@@ -2301,6 +2302,12 @@ mod tests {
         );
         assert_eq!(before.status, "missing");
         add_scout_outcome(&mut state, &event);
+        assert_eq!(
+            state.variants.values().next().unwrap().outcomes[0]
+                .source_event_id
+                .as_deref(),
+            Some("scout-event-1")
+        );
         assert!(record_evidence_gain_event(
             &mut state,
             &event,
@@ -2329,6 +2336,12 @@ mod tests {
         persist(&path, &state).unwrap();
         let mut restarted = super::super::load_state(&path).unwrap();
         assert_eq!(restarted.evidence_gain_records.len(), 1);
+        assert_eq!(
+            restarted.variants.values().next().unwrap().outcomes[0]
+                .source_event_id
+                .as_deref(),
+            Some("scout-event-1")
+        );
         assert!(!record_evidence_gain_event(
             &mut restarted,
             &event,
@@ -3173,6 +3186,7 @@ mod tests {
         let family = "family-v1";
         let outcome = |group: &str, block: u64, value: f64| LearningOutcome {
             observed_at_ms: block * 86_400_000,
+            source_event_id: None,
             net_return_percent: value,
             evidence_group_id: Some(group.into()),
             independence_block_id: Some(block),
@@ -3346,6 +3360,7 @@ mod tests {
         let outcome =
             |baseline: BTreeMap<String, f64>, value: f64, group: Option<&str>| LearningOutcome {
                 observed_at_ms: 100,
+                source_event_id: None,
                 net_return_percent: value,
                 evidence_group_id: group.map(str::to_owned),
                 independence_block_id: None,
@@ -3458,6 +3473,7 @@ mod tests {
         let outcomes = (0..MINIMUM_SCOUT_PARAMETER_SAMPLES)
             .map(|index| LearningOutcome {
                 observed_at_ms: index as u64 + 1,
+                source_event_id: None,
                 net_return_percent: 0.1,
                 evidence_group_id: Some(format!("risk-probe-{index}")),
                 independence_block_id: Some(index as u64),

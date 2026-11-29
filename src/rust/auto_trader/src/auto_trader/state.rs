@@ -11,6 +11,16 @@ struct AutoTraderState {
     enabled: Arc<AtomicBool>,
     settings: Arc<Mutex<Settings>>,
     activity_snapshot: Arc<Mutex<Option<axum::body::Bytes>>>,
+    activity_snapshot_generated_at_ms: Arc<AtomicU64>,
+    activity_snapshot_last_attempt_at_ms: Arc<AtomicU64>,
+    activity_snapshot_last_failure_at_ms: Arc<AtomicU64>,
+    activity_snapshot_failure_count: Arc<AtomicU64>,
+    activity_snapshot_last_error: Arc<Mutex<Option<String>>>,
+    price_path_sampler_last_attempt_at_ms: Arc<AtomicU64>,
+    price_path_sampler_last_success_at_ms: Arc<AtomicU64>,
+    price_path_sampler_last_failure_at_ms: Arc<AtomicU64>,
+    price_path_sampler_failure_count: Arc<AtomicU64>,
+    price_path_sampler_last_error: Arc<Mutex<Option<String>>>,
     settings_persist_notify: Arc<Notify>,
     settings_persist_write_lock: Arc<Mutex<()>>,
     /// Mutation generation acknowledged by a serialized SQLite snapshot.
@@ -645,6 +655,9 @@ struct InitialRiskReference {
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct PositionEntryFillLink {
     fill_id: String,
+    /// Exact Position Management trade-row identity for this stable fill ID.
+    #[serde(default)]
+    position_manager_row_id: Option<String>,
     client_order_id: String,
     symbol: String,
     side: String,
@@ -656,6 +669,23 @@ struct PositionEntryFillLink {
     fee_known: bool,
     fee_amount: Option<f64>,
     fee_currency: Option<String>,
+    /// Match identity is retained separately from PM fee accounting.
+    #[serde(default)]
+    paper_exchange_schema_version: Option<String>,
+    #[serde(default)]
+    paper_exchange_source_epoch: Option<String>,
+    #[serde(default)]
+    paper_exchange_source_cursor: Option<u64>,
+    #[serde(default)]
+    paper_exchange_request_fingerprint: Option<String>,
+    #[serde(default)]
+    paper_exchange_execution_id: Option<String>,
+    #[serde(default)]
+    paper_exchange_source_quantity: Option<f64>,
+    #[serde(default)]
+    paper_exchange_source_price: Option<f64>,
+    #[serde(default)]
+    paper_exchange_source_complete: Option<bool>,
     /// Independent Paper Exchange schedule evidence, retained separately from
     /// PM's fee amount/currency accounting projection.
     #[serde(default)]

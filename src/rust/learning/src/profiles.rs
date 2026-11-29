@@ -9,12 +9,162 @@ fn outcome_decay_weight(observed_at_ms: u64, now_ms: u64) -> f64 {
     0.5_f64.powf(age_ms as f64 / OUTCOME_HALF_LIFE_MS as f64)
 }
 
+type ExitPolicyProfileKey = (String, String, String, u64);
+
+static EXIT_POLICY_EVALUATION_SLOT: std::sync::OnceLock<tokio::sync::Semaphore> =
+    std::sync::OnceLock::new();
+
+async fn evaluate_exit_policy_profiles(
+    profiles: &[StrategyProfile],
+    observations: &[serde_json::Value],
+    cutoff_timestamp_ms: u64,
+    _permit: tokio::sync::SemaphorePermit<'static>,
+) -> BTreeMap<
+    ExitPolicyProfileKey,
+    Result<Option<crate::exit_policy::ExitPolicyEvidence>, &'static str>,
+> {
+    use crate::exit_policy::{
+        observation_matches_profile_version, parse_exit_policy_observation_for_profile,
+        quote_path_bytes_for_rows, replay_observation_path_bytes, replay_observation_path_rows,
+        select_exit_policy_from_samples,
+    };
+
+    let mut results = BTreeMap::new();
+    for profile in profiles {
+        let key = (
+            profile.symbol.clone(),
+            profile.strategy.clone(),
+            profile.profile_id.clone(),
+            profile.version,
+        );
+        let mut matching = observations
+            .iter()
+            .filter(|observation| {
+                observation["symbol"].as_str() == Some(profile.symbol.as_str())
+                    && observation["strategy"].as_str() == Some(profile.strategy.as_str())
+                    && observation["observed_at_ms"]
+                        .as_u64()
+                        .is_some_and(|timestamp| timestamp <= cutoff_timestamp_ms)
+                    && observation_matches_profile_version(
+                        observation,
+                        &profile.profile_id,
+                        profile.version,
+                    )
+                    && matches!(
+                        observation["reason"].as_str(),
+                        Some("profit-protection" | "take-profit" | "stop-loss")
+                    )
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        matching.sort_by_key(|observation| {
+            (
+                observation["exit_timestamp_ms"]
+                    .as_u64()
+                    .unwrap_or_default(),
+                observation["observed_at_ms"].as_u64().unwrap_or_default(),
+                observation["event_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            )
+        });
+        if matching.len() > crate::exit_timing_path::MAX_PROFILE_EVENTS {
+            results.insert(key, Err("exit_policy_profile_event_limit_exceeded"));
+            continue;
+        }
+
+        let mut samples = Vec::with_capacity(matching.len());
+        let mut total_rows = 0usize;
+        let mut total_typed_bytes = 0usize;
+        let mut failure = None;
+        for observation in matching {
+            let hydrated = if observation["durable_path_hydration"]["schema_version"].as_u64()
+                == Some(1)
+            {
+                let reference = &observation["durable_path_hydration"];
+                let expected_rows = reference["total_sample_count"].as_u64().unwrap_or(u64::MAX);
+                let expected_rows = usize::try_from(expected_rows).unwrap_or(usize::MAX);
+                let source_page_bytes = reference["source_response_bytes"]
+                    .as_u64()
+                    .and_then(|bytes| usize::try_from(bytes).ok())
+                    .unwrap_or(usize::MAX);
+                let encoded_path_bytes = reference["serialized_bytes"]
+                    .as_u64()
+                    .and_then(|bytes| usize::try_from(bytes).ok())
+                    .unwrap_or(usize::MAX);
+                let one_path_bytes = source_page_bytes.saturating_add(encoded_path_bytes);
+                let expected_working_bytes = total_typed_bytes
+                    .saturating_add(one_path_bytes)
+                    .saturating_add(quote_path_bytes_for_rows(expected_rows))
+                    .saturating_add(4 * 1024);
+                if expected_rows > crate::exit_timing_path::MAX_PROFILE_TYPED_QUOTE_ROWS
+                    || expected_working_bytes
+                        > crate::exit_timing_path::MAX_PROFILE_TYPED_QUOTE_BYTES
+                {
+                    failure = Some("exit_policy_profile_path_resource_limit_exceeded");
+                    break;
+                }
+                match crate::exit_timing_path::hydrate_paths_for_evaluation(&observation).await {
+                    Ok(hydrated) => hydrated,
+                    Err(_) => {
+                        failure = Some("durable_exit_path_refetch_or_hash_mismatch");
+                        break;
+                    }
+                }
+            } else {
+                observation
+            };
+            let Some(sample) = parse_exit_policy_observation_for_profile(
+                &hydrated,
+                &profile.symbol,
+                &profile.strategy,
+                &profile.profile_id,
+                profile.version,
+                cutoff_timestamp_ms,
+            ) else {
+                continue;
+            };
+            total_rows = total_rows.saturating_add(replay_observation_path_rows(&sample));
+            total_typed_bytes = total_typed_bytes
+                .saturating_add(replay_observation_path_bytes(&sample))
+                .saturating_add(4 * 1024);
+            if total_rows > crate::exit_timing_path::MAX_PROFILE_TYPED_QUOTE_ROWS
+                || total_typed_bytes > crate::exit_timing_path::MAX_PROFILE_TYPED_QUOTE_BYTES
+            {
+                failure = Some("exit_policy_profile_path_resource_limit_exceeded");
+                break;
+            }
+            samples.push(sample);
+            // Drop the full JSON path before fetching the next event. The
+            // retained value is the optimizer's compact typed quote vector.
+            drop(hydrated);
+        }
+        let result = if let Some(reason) = failure {
+            Err(reason)
+        } else {
+            Ok(select_exit_policy_from_samples(samples, &profile.strategy))
+        };
+        results.insert(key, result);
+    }
+    results
+}
+
 pub(super) fn scout_context_direction<'a>(
     learning_context: &'a str,
     symbol: &str,
     strategy: &str,
     regime: &str,
 ) -> Option<&'a str> {
+    let (direction, context_regime) = scout_context_dimensions(learning_context, symbol, strategy)?;
+    (context_regime == regime).then_some(direction)
+}
+
+fn scout_context_dimensions<'a>(
+    learning_context: &'a str,
+    symbol: &str,
+    strategy: &str,
+) -> Option<(&'a str, &'a str)> {
     let context = learning_context
         .strip_prefix("scout:")?
         .strip_suffix(":trade")?;
@@ -26,10 +176,10 @@ pub(super) fn scout_context_direction<'a>(
         (first, parts.next()?, parts.next()?, parts.next()?)
     };
     (matches!(direction, "long" | "short")
-        && context_regime == regime
+        && matches!(context_regime, "range" | "trend" | "volatile" | "mixed")
         && context_symbol == symbol
         && context_strategy == strategy)
-        .then_some(direction)
+        .then_some((direction, context_regime))
 }
 
 /// Compact Scout evidence for workers that need to schedule additional
@@ -42,6 +192,7 @@ pub(crate) fn walk_forward_priority_snapshot(
     let mut cohorts = BTreeMap::<String, BTreeMap<u64, f64>>::new();
     let mut counts = BTreeMap::<String, usize>::new();
     let mut last_samples = BTreeMap::<String, u64>::new();
+    let mut last_source_event_ids = BTreeMap::<String, Option<String>>::new();
     let mut max_age_ms_by_cohort = BTreeMap::<String, u64>::new();
     let mut seen = BTreeSet::<String>::new();
     let profile_max_age_ms = |profile: &StrategyProfile| {
@@ -138,10 +289,26 @@ pub(crate) fn walk_forward_priority_snapshot(
                 continue;
             }
             let day = outcome.observed_at_ms / 86_400_000;
-            let regime = outcome
+            let explicit_regime = outcome
                 .market_regime
                 .as_deref()
-                .filter(|value| matches!(*value, "range" | "trend" | "volatile" | "mixed"))
+                .filter(|value| matches!(*value, "range" | "trend" | "volatile" | "mixed"));
+            let context_dimensions = outcome
+                .learning_context
+                .as_deref()
+                .and_then(|context| scout_context_dimensions(context, symbol, strategy_name));
+            // A canonical regime encoded in the exact Scout context is an
+            // explicit source dimension when the separate field is absent.
+            // If both fields exist, the context must agree before it can seed
+            // a direction-specific scope.
+            let regime = explicit_regime
+                .or_else(|| {
+                    outcome
+                        .market_regime
+                        .is_none()
+                        .then(|| context_dimensions.map(|(_, regime)| regime))
+                        .flatten()
+                })
                 .unwrap_or("unknown");
             let horizon = outcome
                 .horizon_seconds
@@ -163,10 +330,8 @@ pub(crate) fn walk_forward_priority_snapshot(
                 exact_case_cohort,
                 exact_case_profile,
             ];
-            if let Some(direction) = outcome
-                .learning_context
-                .as_deref()
-                .and_then(|context| scout_context_direction(context, symbol, strategy_name, regime))
+            if let Some((direction, _context_regime)) =
+                context_dimensions.filter(|(_, context_regime)| *context_regime == regime)
             {
                 keys.push(format!(
                     "{exact_profile}|regime:{regime}|horizon:{horizon}|direction:{direction}"
@@ -184,10 +349,19 @@ pub(crate) fn walk_forward_priority_snapshot(
                     continue;
                 }
                 *counts.entry(key.clone()).or_default() += 1;
-                last_samples
-                    .entry(key.clone())
-                    .and_modify(|latest| *latest = (*latest).max(outcome.observed_at_ms))
-                    .or_insert(outcome.observed_at_ms);
+                match last_samples.entry(key.clone()) {
+                    std::collections::btree_map::Entry::Occupied(mut latest)
+                        if outcome.observed_at_ms > *latest.get() =>
+                    {
+                        latest.insert(outcome.observed_at_ms);
+                        last_source_event_ids.insert(key.clone(), outcome.source_event_id.clone());
+                    }
+                    std::collections::btree_map::Entry::Vacant(latest) => {
+                        latest.insert(outcome.observed_at_ms);
+                        last_source_event_ids.insert(key.clone(), outcome.source_event_id.clone());
+                    }
+                    _ => {}
+                }
                 *cohorts
                     .entry(key.clone())
                     .or_default()
@@ -220,13 +394,16 @@ pub(crate) fn walk_forward_priority_snapshot(
             } else {
                 "fresh"
             };
+            let last_sample_source_event_id = last_source_event_ids.get(&key).cloned().flatten();
             (
                 key,
                 serde_json::json!({
                     "sampleCount": sample_count,
                     "effectiveSampleSize": effective_sample_size,
                     "lastSampleTimestampMs": last_sample_timestamp_ms,
+                    "lastSampleSourceEventId": last_sample_source_event_id,
                     "freshnessStatus": freshness_status,
+                    "scopeOrigin": "observed_outcome_or_request",
                 }),
             )
         })
@@ -355,10 +532,34 @@ fn decayed_profile(
     let mut decayed = profile.clone();
     for spec in &variant.specs {
         if let Some(value) = decayed.parameters.get_mut(&spec.key) {
-            *value = (spec.default + (*value - spec.default) * weight).clamp(spec.min, spec.max);
+            let bounded =
+                (spec.default + (*value - spec.default) * weight).clamp(spec.min, spec.max);
+            if spec.step.is_finite() && spec.step > 0.0 {
+                let step_count = ((bounded - spec.min) / spec.step).round();
+                let projected = (spec.min + step_count * spec.step).clamp(spec.min, spec.max);
+                let decimal_places = decimal_places(spec.min)
+                    .max(decimal_places(spec.step))
+                    .min(15);
+                let scale = 10_f64.powi(decimal_places as i32);
+                *value = ((projected * scale).round() / scale).clamp(spec.min, spec.max);
+            } else {
+                *value = bounded;
+            }
         }
     }
+    // Profile IDs are hashes of their exact parameters. Decay must retain the
+    // strategy catalog grid and update the ID whenever the projected values
+    // move to a different grid point.
+    decayed.profile_id =
+        strategy::profile_id(&decayed.symbol, &decayed.strategy, &decayed.parameters);
     decayed
+}
+
+fn decimal_places(value: f64) -> usize {
+    value
+        .to_string()
+        .split_once('.')
+        .map_or(0, |(_, fractional)| fractional.len())
 }
 
 pub(super) async fn get_profiles(
@@ -379,6 +580,52 @@ pub(super) async fn get_decision_snapshot(
     State(service): State<ServiceState>,
 ) -> Json<LearningDecisionSnapshotResponse> {
     let snapshot_now_ms = now_ms();
+    let slot = EXIT_POLICY_EVALUATION_SLOT.get_or_init(|| tokio::sync::Semaphore::const_new(1));
+    let evaluation_permit = slot.try_acquire().ok();
+    let (profiles_for_exit_evaluation, exit_timing_observations) = {
+        let state = service.state.lock().await;
+        (
+            state
+                .active_profiles
+                .values()
+                .map(|profile| decayed_profile(profile, &state, snapshot_now_ms))
+                .collect::<Vec<_>>(),
+            if evaluation_permit.is_some() {
+                state
+                    .exit_timing_observations
+                    .values()
+                    .cloned()
+                    .collect::<Vec<_>>()
+            } else {
+                Vec::new()
+            },
+        )
+    };
+    let exit_policy_results = match evaluation_permit {
+        Some(permit) => {
+            evaluate_exit_policy_profiles(
+                &profiles_for_exit_evaluation,
+                &exit_timing_observations,
+                snapshot_now_ms,
+                permit,
+            )
+            .await
+        }
+        None => profiles_for_exit_evaluation
+            .iter()
+            .map(|profile| {
+                (
+                    (
+                        profile.symbol.clone(),
+                        profile.strategy.clone(),
+                        profile.profile_id.clone(),
+                        profile.version,
+                    ),
+                    Err("exit_policy_evaluation_slot_unavailable"),
+                )
+            })
+            .collect(),
+    };
     let state = service.state.lock().await;
     let profiles = state
         .active_profiles
@@ -567,24 +814,37 @@ pub(super) async fn get_decision_snapshot(
     let mut exit_protection_policies = Vec::new();
     let mut exit_policy_assessments = Vec::new();
     for profile in &profiles {
-        let Some(evidence) = crate::exit_policy::select_exit_policy_for_profile(
-            state.exit_timing_observations.values(),
-            &profile.symbol,
-            &profile.strategy,
-            &profile.profile_id,
+        let key = (
+            profile.symbol.clone(),
+            profile.strategy.clone(),
+            profile.profile_id.clone(),
             profile.version,
-            snapshot_now_ms,
-        ) else {
-            exit_policy_assessments.push(
-                crate::exit_policy::unavailable_exit_policy_assessment_for_profile(
-                    state.exit_timing_observations.values(),
-                    &profile.symbol,
-                    &profile.strategy,
-                    &profile.profile_id,
-                    profile.version,
-                    snapshot_now_ms,
-                ),
+        );
+        let evaluation = exit_policy_results.get(&key);
+        let evidence = evaluation.and_then(|result| result.as_ref().ok().and_then(Option::as_ref));
+        let Some(evidence) = evidence else {
+            let mut assessment = crate::exit_policy::unavailable_exit_policy_assessment_for_profile(
+                state.exit_timing_observations.values(),
+                &profile.symbol,
+                &profile.strategy,
+                &profile.profile_id,
+                profile.version,
+                snapshot_now_ms,
             );
+            if let Some(Err(blocker)) = evaluation {
+                assessment
+                    .metrics
+                    .promotion_blockers
+                    .push((*blocker).to_owned());
+                assessment.metrics.promotion_blockers.sort();
+                assessment.metrics.promotion_blockers.dedup();
+            } else if evaluation.is_none() {
+                assessment
+                    .metrics
+                    .promotion_blockers
+                    .push("profile_changed_during_exit_path_evaluation".to_owned());
+            }
+            exit_policy_assessments.push(assessment);
             continue;
         };
         exit_policy_assessments.push(strategy::LearnedExitPolicyAssessment {
@@ -1679,6 +1939,10 @@ mod tests {
             snapshot["BTC-USDT|live-momentum|profile:momentum-v1|regime:trend|horizon:300"]["sampleCount"],
             1
         );
+        assert_eq!(
+            snapshot["BTC-USDT|live-momentum|profile:momentum-v1|regime:trend|horizon:300"]["lastSampleSourceEventId"],
+            "scout-event-0"
+        );
         assert!(
             !snapshot.contains_key(
                 "BTC-USDT|live-momentum|profile:momentum-v1|regime:range|horizon:300"
@@ -1782,6 +2046,97 @@ mod tests {
     }
 
     #[test]
+    fn walk_forward_priority_uses_one_rows_exact_regime_horizon_and_direction_tuple() {
+        let now = 5 * 86_400_000;
+        let mut variant = scout_variant("BTC-USDT", &[0.2]);
+        variant.profile.strategy = "live-momentum".into();
+        variant.profile.profile_id = "profile-btc-live-momentum".into();
+        let profile_id = variant.profile.profile_id.clone();
+        let outcome = &mut variant.outcomes[0];
+        outcome.observed_at_ms = now - 1_000;
+        outcome.market_regime = None;
+        outcome.learning_context = Some("scout:v1:long:trend:BTC-USDT:live-momentum:trade".into());
+        outcome.horizon_seconds = Some(300);
+        let state = LearningState {
+            variants: BTreeMap::from([("profile".into(), variant)]),
+            ..LearningState::default()
+        };
+
+        let snapshot = walk_forward_priority_snapshot(&state, now);
+        let target = format!(
+            "BTC-USDT|live-momentum|profile:{profile_id}|regime:trend|horizon:300|direction:long"
+        );
+        assert_eq!(snapshot[&target]["sampleCount"], 1);
+        assert_eq!(
+            snapshot[&target]["lastSampleSourceEventId"],
+            "scout-event-0"
+        );
+        assert_eq!(
+            snapshot[&target]["scopeOrigin"],
+            "observed_outcome_or_request"
+        );
+    }
+
+    #[test]
+    fn walk_forward_priority_does_not_cross_pair_dimensions_from_separate_outcomes() {
+        let now = 5 * 86_400_000;
+        let mut variant = scout_variant("BTC-USDT", &[0.2, 0.3]);
+        variant.profile.strategy = "live-momentum".into();
+        variant.profile.profile_id = "profile-disjoint-dimensions".into();
+        variant.outcomes[0].observed_at_ms = now - 1_000;
+        variant.outcomes[0].market_regime = Some("trend".into());
+        variant.outcomes[0].learning_context =
+            Some("scout:v1:short:trend:BTC-USDT:live-momentum:trade".into());
+        variant.outcomes[0].horizon_seconds = None;
+        variant.outcomes[1].observed_at_ms = now - 2_000;
+        variant.outcomes[1].market_regime = Some("range".into());
+        variant.outcomes[1].learning_context = None;
+        variant.outcomes[1].horizon_seconds = Some(900);
+        let state = LearningState {
+            variants: BTreeMap::from([("disjoint-dimensions".into(), variant)]),
+            ..LearningState::default()
+        };
+
+        let snapshot = walk_forward_priority_snapshot(&state, now);
+        assert!(!snapshot.contains_key(
+            "BTC-USDT|live-momentum|profile:profile-disjoint-dimensions|regime:trend|horizon:900|direction:short"
+        ));
+        assert!(!snapshot.contains_key(
+            "BTC-USDT|live-momentum|profile:profile-disjoint-dimensions|regime:range|horizon:900|direction:short"
+        ));
+    }
+
+    #[test]
+    fn walk_forward_priority_rejects_context_that_conflicts_with_explicit_regime() {
+        let now = 5 * 86_400_000;
+        let mut variant = scout_variant("BTC-USDT", &[0.2]);
+        variant.profile.strategy = "live-momentum".into();
+        variant.profile.profile_id = "profile-conflicting-context".into();
+        variant.outcomes[0].observed_at_ms = now - 1_000;
+        variant.outcomes[0].market_regime = Some("range".into());
+        variant.outcomes[0].learning_context =
+            Some("scout:v1:long:trend:BTC-USDT:live-momentum:trade".into());
+        variant.outcomes[0].horizon_seconds = Some(300);
+        let state = LearningState {
+            variants: BTreeMap::from([("conflicting-context".into(), variant)]),
+            ..LearningState::default()
+        };
+
+        let snapshot = walk_forward_priority_snapshot(&state, now);
+        assert!(!snapshot.keys().any(|key| {
+            key.starts_with(
+                "BTC-USDT|live-momentum|profile:profile-conflicting-context|regime:range|horizon:300|direction:"
+            )
+        }));
+        assert_eq!(
+            snapshot["BTC-USDT|live-momentum|profile:profile-conflicting-context|regime:range|horizon:300"]
+                ["sampleCount"],
+            1,
+            "conflicting context does not erase the explicit-regime aggregate"
+        );
+    }
+
+    #[test]
     fn stale_profile_parameters_decay_toward_catalog_defaults() {
         let now = now_ms();
         let mut variant = scout_variant("BTC-USDT", &[0.01]);
@@ -1796,6 +2151,57 @@ mod tests {
 
         assert!((decayed.parameters["threshold"] - 0.6).abs() < 1e-9);
         assert_eq!(profile.parameters["threshold"], 0.7);
+    }
+
+    #[test]
+    fn decayed_profile_stays_on_catalog_grid_and_hashes_projected_parameters() {
+        let now = now_ms();
+        let mut variant = scout_variant("LTC-USDT", &[0.01]);
+        variant.profile.strategy = "live-trade-flow".into();
+        variant.profile.parameters = BTreeMap::from([("minimum_signal_strength".into(), 0.35)]);
+        variant.profile.profile_id = strategy::profile_id(
+            &variant.profile.symbol,
+            &variant.profile.strategy,
+            &variant.profile.parameters,
+        );
+        variant.specs = vec![ParameterSpec {
+            key: "minimum_signal_strength".into(),
+            label: "Minimum signal strength".into(),
+            default: 0.3,
+            min: 0.0,
+            max: 1.0,
+            step: 0.05,
+            unit: "strength".into(),
+            learning_direction: 1.0,
+        }];
+        variant.outcomes[0].observed_at_ms = now;
+        let profile = variant.profile.clone();
+        let state = LearningState {
+            variants: BTreeMap::from([(variant_key(&variant.profile), variant)]),
+            ..LearningState::default()
+        };
+
+        let recently_decayed = decayed_profile(&profile, &state, now.saturating_add(86_400_000));
+        assert_eq!(recently_decayed.parameters["minimum_signal_strength"], 0.35);
+        assert_eq!(
+            recently_decayed.profile_id,
+            strategy::profile_id(
+                &recently_decayed.symbol,
+                &recently_decayed.strategy,
+                &recently_decayed.parameters
+            )
+        );
+
+        let aged_decayed = decayed_profile(&profile, &state, now.saturating_add(45 * 86_400_000));
+        assert_eq!(aged_decayed.parameters["minimum_signal_strength"], 0.3);
+        assert_eq!(
+            aged_decayed.profile_id,
+            strategy::profile_id(
+                &aged_decayed.symbol,
+                &aged_decayed.strategy,
+                &aged_decayed.parameters
+            )
+        );
     }
 
     fn scout_variant(symbol: &str, returns: &[f64]) -> RegisteredProfile {
@@ -1828,6 +2234,7 @@ mod tests {
                 .enumerate()
                 .map(|(index, value)| LearningOutcome {
                     observed_at_ms: index as u64,
+                    source_event_id: Some(format!("scout-event-{index}")),
                     net_return_percent: *value,
                     evidence_group_id: Some(format!("{symbol}-comparison-{index}")),
                     independence_block_id: Some(index as u64),

@@ -137,7 +137,7 @@ impl SignalStore {
         let limit = limit.clamp(1, 5_000);
         let connection = Self::open_database_path(path)?;
         let mut statement = connection.prepare(
-            "SELECT rowid, payload FROM auto_trader_audit WHERE (stage = 'entry' OR stage LIKE 'exit%') AND (?1 IS NULL OR rowid < ?1) AND (?2 IS NULL OR timestamp >= ?2) ORDER BY rowid DESC LIMIT ?3",
+            "SELECT rowid, payload FROM auto_trader_audit WHERE (stage = 'entry' OR stage = 'entry_fill' OR stage LIKE 'exit%') AND (?1 IS NULL OR rowid < ?1) AND (?2 IS NULL OR timestamp >= ?2) ORDER BY rowid DESC LIMIT ?3",
         )?;
         let rows = statement.query_map(
             params![
@@ -343,9 +343,9 @@ impl SignalStore {
     ) -> Result<Vec<serde_json::Value>> {
         let connection = Self::open_database_path(path)?;
         let sql = if since.is_some() {
-            "SELECT payload FROM auto_trader_audit WHERE (stage = 'entry' OR stage LIKE 'exit%') AND timestamp >= ?1 ORDER BY timestamp DESC, rowid DESC LIMIT ?2"
+            "SELECT payload FROM auto_trader_audit WHERE (stage = 'entry' OR stage = 'entry_fill' OR stage LIKE 'exit%') AND timestamp >= ?1 ORDER BY timestamp DESC, rowid DESC LIMIT ?2"
         } else {
-            "SELECT payload FROM auto_trader_audit WHERE (stage = 'entry' OR stage LIKE 'exit%') ORDER BY timestamp DESC, rowid DESC LIMIT ?1"
+            "SELECT payload FROM auto_trader_audit WHERE (stage = 'entry' OR stage = 'entry_fill' OR stage LIKE 'exit%') ORDER BY timestamp DESC, rowid DESC LIMIT ?1"
         };
         let mut statement = connection.prepare(sql)?;
         let row_limit = limit.clamp(1, 50_000) as i64;
@@ -927,7 +927,7 @@ mod decision_audit_window_tests {
     }
 
     #[test]
-    fn decision_quality_loads_cumulative_entry_fills_without_changing_execution_samples() {
+    fn execution_audit_loads_entry_fill_updates_and_exit_fills() {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -947,16 +947,98 @@ mod decision_audit_window_tests {
         insert_compressed_audit(&connection, "exit_fill", 130, "exit");
         drop(connection);
 
-        let execution = SignalStore::load_auto_trader_execution_audit_sync(&path, None, 100).unwrap();
-        assert_eq!(execution.iter().map(|row| row["stage"].as_str().unwrap()).collect::<Vec<_>>(),
-            vec!["entry", "exit_fill"]);
+        let execution =
+            SignalStore::load_auto_trader_execution_audit_sync(&path, None, 100).unwrap();
+        assert_eq!(
+            execution
+                .iter()
+                .map(|row| row["stage"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["entry", "entry_fill", "entry_fill", "exit_fill"]
+        );
+        let page = SignalStore::load_auto_trader_execution_audit_page_sync(&path, None, None, 100)
+            .unwrap();
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|row| row["stage"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["entry", "entry_fill", "entry_fill", "exit_fill"]
+        );
 
-        let decision = SignalStore::load_auto_trader_decision_quality_audit_sync(&path, Some(110), 100).unwrap();
-        assert_eq!(decision.iter().map(|row| row["record_id"].as_str().unwrap()).collect::<Vec<_>>(),
-            vec!["partial", "complete", "exit"]);
+        let decision =
+            SignalStore::load_auto_trader_decision_quality_audit_sync(&path, Some(110), 100)
+                .unwrap();
+        assert_eq!(
+            decision
+                .iter()
+                .map(|row| row["record_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["partial", "complete", "exit"]
+        );
         assert_eq!(decision.last().unwrap()["filled_quantity"], 3.0);
 
         std::fs::remove_file(path).unwrap();
+    }
+
+    #[tokio::test]
+    async fn execution_quality_joins_persisted_entry_fill_into_one_order() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "insights-execution-entry-fill-{}-{unique}.sqlite",
+            std::process::id()
+        ));
+        let store = test_store(path.clone());
+        let audit_path = store.audit_path.clone();
+        let connection = Connection::open(&audit_path).unwrap();
+        insert_audit_payload(
+            &connection,
+            serde_json::json!({
+                "decision_id":"decision-fill-1", "trade_id":"decision-fill-1",
+                "stage":"entry", "timestamp":100, "response_received_at":101,
+                "symbol":"AVAX-USDT", "side":"sell", "order_quantity":2.0,
+                "filled_quantity":0.0, "average_price":null, "fees":0.0,
+                "decision_mid_price":100.0, "submit_response_ms":10.0
+            }),
+        );
+        insert_audit_payload(
+            &connection,
+            serde_json::json!({
+                "decision_id":"decision-fill-1", "trade_id":"decision-fill-1",
+                "stage":"entry_fill", "timestamp":120, "symbol":"AVAX-USDT",
+                "side":"sell", "order_quantity":2.0, "filled_quantity":2.0,
+                "average_price":102.0, "fees":0.2
+            }),
+        );
+        drop(connection);
+
+        let summary = store
+            .compute_auto_trader_execution_quality(None)
+            .await
+            .unwrap();
+        assert_eq!(summary.order_samples, 1);
+        assert_eq!(summary.filled_order_samples, 1);
+        assert_eq!(summary.partial_fill_samples, 0);
+        assert_eq!(summary.unfilled_order_samples, 0);
+        assert_eq!(summary.measured_fill_samples, 1);
+        assert_eq!(summary.average_fill_rate, Some(1.0));
+        assert_eq!(summary.last_updated_at, Some(120));
+        assert_eq!(summary.reference_price_coverage_percent, Some(100.0));
+        assert!(
+            (summary.average_fee_bps.unwrap() - (0.2 / (2.0 * 102.0)) * 10_000.0).abs() < 1e-12
+        );
+        assert!(
+            (summary.average_implementation_shortfall_bps.unwrap() + 200.0).abs() < 1e-9
+        );
+
+        let audit_path = store.audit_path.clone();
+        drop(store);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(audit_path);
     }
 
     #[test]
@@ -970,10 +1052,12 @@ mod decision_audit_window_tests {
             std::process::id()
         ));
         let connection = Connection::open(&path).unwrap();
-        connection.execute(
-            "CREATE TABLE auto_trader_audit (stage TEXT, timestamp INTEGER, payload BLOB)",
-            [],
-        ).unwrap();
+        connection
+            .execute(
+                "CREATE TABLE auto_trader_audit (stage TEXT, timestamp INTEGER, payload BLOB)",
+                [],
+            )
+            .unwrap();
         insert_compressed_audit(&connection, "entry_fill", 110, "first");
         insert_compressed_audit(&connection, "entry_fill", 110, "second");
         drop(connection);

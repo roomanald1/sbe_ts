@@ -1063,6 +1063,7 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2",
  "strategy",
  "tokio",
  "tower",

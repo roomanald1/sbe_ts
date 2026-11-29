@@ -8,8 +8,10 @@ import {
   projectExecutableThresholdCrossings,
   parseLearningSummary,
   projectInitialRiskEvidence,
+  projectOpenPathAcquisitionProgress,
   projectOpenPositionLifecycleIdentity,
   projectLedgerLifecycleIdentity,
+  projectCurrentEffectiveThresholds,
   projectSelectedExitParameters,
   resolveLedgerOrder,
   strategyInstanceForClose,
@@ -103,6 +105,36 @@ describe('AutoTraderOutcomesModel', () => {
           'activity.strategy_positions.selected_stop_loss_percent',
         selectedTakeProfitEvidenceSource:
           'activity.strategy_positions.selected_take_profit_percent',
+      },
+    );
+  });
+
+  it('does not project fallback or compatibility thresholds as effective for signal-managed exits', () => {
+    assert.deepEqual(
+      projectCurrentEffectiveThresholds(
+        {
+          exit_control_mode: 'signal_managed',
+          stop_loss_percent: null,
+          take_profit_percent: null,
+          effective_stop_loss_percent: 0.5,
+          effective_take_profit_percent: 0.75,
+        },
+        { stop_loss_percent: 0.5, take_profit_percent: 0.75 },
+      ),
+      {
+        currentEffectiveStopLossPercent: undefined,
+        currentEffectiveTakeProfitPercent: undefined,
+      },
+    );
+    assert.deepEqual(
+      projectCurrentEffectiveThresholds({
+        exit_control_mode: 'threshold_managed',
+        stop_loss_percent: 0.4,
+        take_profit_percent: 0.8,
+      }),
+      {
+        currentEffectiveStopLossPercent: 0.4,
+        currentEffectiveTakeProfitPercent: 0.8,
       },
     );
   });
@@ -206,6 +238,47 @@ describe('AutoTraderOutcomesModel', () => {
     assert.equal(projected.entryPolicy, 'exploratory');
     assert.equal(projected.lifecycleSource, 'auto_trader_entry_reservation');
     assert.equal(projectOpenPositionLifecycleIdentity(row, undefined), row);
+  });
+
+  it('projects open durable-path acquisition metadata without granting completeness', () => {
+    const progress = projectOpenPathAcquisitionProgress({
+      coverage_status: 'incomplete',
+      history_complete: false,
+      total_sample_count: 4_285,
+      acquisition_classification: 'ongoing_live_acquisition',
+      storage_identity_status: 'exact_entry_decision_alias',
+      storage_trade_id: 'decision-btc-open',
+      durable_read_at_ms: 1_800_000_000_000,
+      missing_reasons: ['lifetime_event_summary_not_persisted'],
+      replay_eligibility: {
+        status: 'incomplete',
+        reason: 'durable_path_incomplete',
+      },
+      lifetime_excursion_evidence: {
+        gross_mfe_percent: null,
+        gross_mae_percent: null,
+        event_sample_count: 0,
+        complete: false,
+      },
+    });
+
+    assert.deepEqual(progress, {
+      coverageStatus: 'incomplete',
+      historyComplete: false,
+      totalSampleCount: 4_285,
+      acquisitionClassification: 'ongoing_live_acquisition',
+      storageIdentityStatus: 'exact_entry_decision_alias',
+      storageTradeId: 'decision-btc-open',
+      durableReadAtMs: 1_800_000_000_000,
+      missingReasons: ['lifetime_event_summary_not_persisted'],
+      lifetimeEventSampleCount: 0,
+      lifetimeEventMaximumGapMs: undefined,
+      lifetimeEventComplete: false,
+      lifetimeEventMfePercent: undefined,
+      lifetimeEventMaePercent: undefined,
+      replayEligibilityStatus: 'incomplete',
+      replayEligibilityReason: 'durable_path_incomplete',
+    });
   });
 
   it('projects only explicit ledger lifecycle IDs onto the outcome row', () => {

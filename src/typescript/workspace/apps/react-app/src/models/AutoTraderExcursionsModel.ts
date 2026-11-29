@@ -4,6 +4,7 @@ import {
   type AutoTraderOutcome,
   type AutoTraderOutcomesModel,
   type ExecutableThresholdCrossing,
+  type OpenPathAcquisitionProgress,
 } from './AutoTraderOutcomesModel';
 import { autoTraderRpc } from '../auto_trader_rsocket';
 
@@ -17,6 +18,7 @@ export type ExcursionView =
 export type ExcursionSource = 'all' | 'autotrader' | 'scouts';
 export type ExcursionRange = '30d' | '90d' | 'all';
 export const EXCURSION_PATH_PAGE_SIZE = 250;
+export const EXCURSION_PATH_PROGRESS_STALE_AFTER_MS = 15_000;
 export const WHAT_IF_CANDIDATE_POLICY_ID = 'what-if-draft';
 export const WHAT_IF_CANDIDATE_POLICY_VERSION = 'draft-v1';
 
@@ -150,11 +152,14 @@ export type TradePathReplayEligibility = {
 };
 
 export type TradePathHorizonCoverage = {
+  /** One-based position in the backend's per-segment horizon coverage array. */
+  segmentIndex: number;
   horizon: 'fine_0_30m' | 'coarse_after_30m';
   offsetStartMs?: number;
   offsetEndMs?: number;
   targetIntervalMs: number;
-  sampleCount: number;
+  /** Null when the source cannot attribute samples without an entry timestamp. */
+  sampleCount: number | null;
   maximumObservedGapMs?: number;
   complete: boolean;
   horizonReached: boolean;
@@ -678,7 +683,7 @@ export function parseTradePricePathPage(
       : undefined;
   const rawHorizons = root.horizon_coverage;
   const horizonCoverage = Array.isArray(rawHorizons)
-    ? rawHorizons.flatMap((item): TradePathHorizonCoverage[] => {
+    ? rawHorizons.flatMap((item, index): TradePathHorizonCoverage[] => {
         const horizon = record(item);
         const id = horizon?.horizon;
         const targetIntervalMs = finite(horizon?.target_interval_ms);
@@ -693,11 +698,15 @@ export function parseTradePricePathPage(
         )
           return [];
         const missingReasons = textArray(horizon.missing_reasons);
+        const entryTimestampUnavailable = missingReasons.includes(
+          'entry_timestamp_unavailable',
+        );
         const entryOffsetKnown = !missingReasons.includes(
           'entry_timestamp_unavailable',
         );
         return [
           {
+            segmentIndex: Math.floor(index / 2) + 1,
             horizon: id,
             ...(entryOffsetKnown
               ? {
@@ -706,7 +715,7 @@ export function parseTradePricePathPage(
                 }
               : {}),
             targetIntervalMs,
-            sampleCount,
+            sampleCount: entryTimestampUnavailable ? null : sampleCount,
             maximumObservedGapMs,
             complete: horizon.complete && missingReasons.length === 0,
             horizonReached: horizon.horizon_reached === true,
@@ -778,7 +787,17 @@ export type ExcursionTrade = {
   id: string;
   stableTradeId?: string;
   trade: AutoTraderOutcome;
+  replayStopLossLabel: string;
+  replayTakeProfitLabel: string;
+  replayExitReasonLabel: string;
+  replayTimelineLabel: string;
   executablePathComplete: boolean;
+  openPathAcquisitionProgress?: OpenPathAcquisitionProgress;
+  acquisitionSnapshotFreshness: {
+    status: 'fresh' | 'stale' | 'unavailable';
+    ageMs?: number;
+    error?: string;
+  };
   incompletePathReason?: string;
   grossMfePercent?: number;
   grossMaePercent?: number;
@@ -790,8 +809,80 @@ export type ExcursionTrade = {
   profileProvenanceAvailable: boolean;
 };
 
+export function projectAcquisitionSnapshotFreshness(
+  progress: OpenPathAcquisitionProgress | undefined,
+  nowMs: number,
+  refreshError?: string,
+): ExcursionTrade['acquisitionSnapshotFreshness'] {
+  const readAt = progress?.durableReadAtMs;
+  const ageMs =
+    typeof readAt === 'number' && Number.isFinite(readAt)
+      ? nowMs - readAt
+      : undefined;
+  if (refreshError)
+    return {
+      status: ageMs === undefined ? 'unavailable' : 'stale',
+      ageMs,
+      error: refreshError,
+    };
+  if (ageMs === undefined || ageMs < 0) return { status: 'unavailable' };
+  return {
+    status: ageMs > EXCURSION_PATH_PROGRESS_STALE_AFTER_MS ? 'stale' : 'fresh',
+    ageMs,
+  };
+}
+
+function replayProtectionLabel(
+  trade: AutoTraderOutcome,
+  threshold: number | undefined,
+): string {
+  // This exact AutoTrader strategy contract is confirmed as signal-managed
+  // with both hard barriers disabled. Do not display its inactive fallback
+  // percentages as active stops or targets.
+  if (
+    trade.strategy === 'risk-adjusted-monthly-momentum' &&
+    trade.exitControlMode === 'signal_managed'
+  )
+    return 'None · signal-managed; no hard barrier';
+  return typeof threshold === 'number' && Number.isFinite(threshold)
+    ? `${threshold.toFixed(3)}%`
+    : 'Unavailable from source evidence';
+}
+
+function replayExitReasonLabel(trade: AutoTraderOutcome): string {
+  if (trade.status !== 'Closed' || trade.closedAt === undefined)
+    return 'Pending · position open';
+  return trade.exitReason || 'Unavailable from source evidence';
+}
+
+function replayTimelineLabel(trade: AutoTraderOutcome): string {
+  const recorded = [
+    trade.exitParameterProvenance?.selected_at_ms
+      ? `Selected ${new Date(trade.exitParameterProvenance.selected_at_ms).toLocaleString()}`
+      : undefined,
+    trade.currentPmBarrier
+      ? `PM barrier ${trade.currentPmBarrier.status ?? 'present'}`
+      : undefined,
+    trade.profitProtection?.triggered
+      ? 'Profit protection triggered'
+      : undefined,
+    trade.closedAt
+      ? `Closed ${new Date(trade.closedAt).toLocaleString()}`
+      : undefined,
+  ].filter((value): value is string => Boolean(value));
+  if (recorded.length > 0) return recorded.join(' → ');
+  if (
+    trade.strategy === 'risk-adjusted-monthly-momentum' &&
+    trade.exitControlMode === 'signal_managed' &&
+    trade.status !== 'Closed'
+  )
+    return 'Signal-managed exit · no hard barrier · position open';
+  return 'Unavailable from source evidence';
+}
+
 export type AutoTraderExcursionsState = {
   active: boolean;
+  nowMs: number;
   loading: boolean;
   error?: string;
   view: ExcursionView;
@@ -817,6 +908,7 @@ export type AutoTraderExcursionsState = {
 export class AutoTraderExcursionsModel {
   readonly state$ = new BehaviorSubject<AutoTraderExcursionsState>({
     active: false,
+    nowMs: Date.now(),
     loading: true,
     view: 'overview',
     source: 'all',
@@ -839,6 +931,8 @@ export class AutoTraderExcursionsModel {
   private readonly outcomes: AutoTraderOutcomesModel;
   private readonly fetchPath: ExcursionPathFetcher;
   private readonly fetchWhatIf: ExcursionWhatIfFetcher;
+  private readonly now: () => number;
+  private freshnessTimer?: ReturnType<typeof setInterval>;
   private pathRequestGeneration = 0;
   private whatIfRequestGeneration = 0;
 
@@ -847,10 +941,13 @@ export class AutoTraderExcursionsModel {
     fetchPath: ExcursionPathFetcher = (path) => autoTraderRpc('GET', path),
     fetchWhatIf: ExcursionWhatIfFetcher = (path, body) =>
       autoTraderRpc('POST', path, body),
+    now: () => number = Date.now,
   ) {
     this.outcomes = outcomes;
     this.fetchPath = fetchPath;
     this.fetchWhatIf = fetchWhatIf;
+    this.now = now;
+    this.state$.next({ ...this.state$.value, nowMs: now() });
   }
 
   start() {
@@ -858,11 +955,18 @@ export class AutoTraderExcursionsModel {
     this.outcomes.start();
     this.subscription = this.outcomes.state$.subscribe((state) => {
       this.sourceLoading = state.loading;
-      this.sourceError = state.error;
+      this.sourceError =
+        state.error ===
+        'AutoTrader positions or closed trade audit are unavailable.'
+          ? state.error
+          : state.operationalSummary?.stale
+            ? (state.operationalSummary.error ?? state.error)
+            : undefined;
       this.sourceRows = [...state.rows, ...state.closedLedgerRows];
       this.project();
     });
     this.state$.next({ ...this.state$.value, active: true });
+    this.freshnessTimer = setInterval(() => this.refreshClock(), 5_000);
     const state = this.state$.value;
     if (state.view === 'replay' && state.selectedTradeId && !state.pathPage)
       void this.loadSelectedPath(false);
@@ -872,6 +976,8 @@ export class AutoTraderExcursionsModel {
     if (!this.subscription && !this.state$.value.active) return;
     this.subscription?.unsubscribe();
     this.subscription = undefined;
+    if (this.freshnessTimer) clearInterval(this.freshnessTimer);
+    this.freshnessTimer = undefined;
     this.outcomes.stop();
     this.pathRequestGeneration++;
     this.cancelWhatIf();
@@ -880,6 +986,11 @@ export class AutoTraderExcursionsModel {
       active: false,
       pathLoading: false,
     });
+  }
+
+  refreshClock(nowMs = this.now()) {
+    this.state$.next({ ...this.state$.value, nowMs });
+    this.project();
   }
 
   setView(view: ExcursionView) {
@@ -1206,10 +1317,11 @@ export class AutoTraderExcursionsModel {
 
   private project() {
     const state = this.state$.value;
+    const nowMs = state.nowMs;
     const since =
       state.range === 'all'
         ? undefined
-        : Date.now() - (state.range === '30d' ? 30 : 90) * 86_400_000;
+        : nowMs - (state.range === '30d' ? 30 : 90) * 86_400_000;
     const unique = new Map<string, AutoTraderOutcome>();
     for (const row of this.sourceRows)
       unique.set(row.tradeId ?? row.rowId, row);
@@ -1237,8 +1349,24 @@ export class AutoTraderExcursionsModel {
           ? trade.ledgerTrade.lifecycle.trade_id
           : undefined),
       trade,
+      replayStopLossLabel: replayProtectionLabel(
+        trade,
+        trade.selectedStopLossPercent ?? trade.stopLossPercent,
+      ),
+      replayTakeProfitLabel: replayProtectionLabel(
+        trade,
+        trade.selectedTakeProfitPercent ?? trade.takeProfitPercent,
+      ),
+      replayExitReasonLabel: replayExitReasonLabel(trade),
+      replayTimelineLabel: replayTimelineLabel(trade),
       executablePathComplete:
         trade.executablePricePathEvidence?.complete === true,
+      openPathAcquisitionProgress: trade.openPathAcquisitionProgress,
+      acquisitionSnapshotFreshness: projectAcquisitionSnapshotFreshness(
+        trade.openPathAcquisitionProgress,
+        nowMs,
+        this.sourceError,
+      ),
       incompletePathReason:
         trade.executablePricePathEvidence?.complete === true
           ? undefined

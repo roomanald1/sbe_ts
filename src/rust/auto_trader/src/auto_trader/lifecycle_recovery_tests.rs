@@ -3103,7 +3103,7 @@ async fn executable_path_restart_and_learning_gate_exclude_interrupted_trade_evi
     );
 
     let mut pending_settings = Settings::default();
-    queue_post_exit_observation(&mut pending_settings, &complete_audit);
+    let _ = queue_post_exit_observation(&mut pending_settings, &complete_audit);
     let pending = pending_settings
         .post_exit_observations
         .first()

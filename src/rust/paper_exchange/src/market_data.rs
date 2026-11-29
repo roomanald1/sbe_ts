@@ -408,6 +408,29 @@ impl MarketData {
             .cloned()
     }
 
+    async fn latest_executable_book(&self, symbol: &str) -> Option<BookSnapshot> {
+        let histories = self.histories.lock().await;
+        let path = histories.executable_paths.get(symbol)?;
+        let sample = path.samples.back()?;
+        Some(BookSnapshot {
+            bids: vec![BookLevel {
+                price: sample.bid,
+                size: 0.0,
+            }],
+            asks: vec![BookLevel {
+                price: sample.ask,
+                size: 0.0,
+            }],
+            updated_at_ms: sample.timestamp_ms,
+            source_epoch: Some(path.source_epoch.clone()),
+            source_cursor: Some(sample.source_cursor),
+            source_record_id: Some(format!(
+                "paper-book:v1:{}:{symbol}:{}",
+                path.source_epoch, sample.source_cursor
+            )),
+        })
+    }
+
     pub async fn history(&self, symbol: &str) -> Vec<(u64, f64)> {
         self.histories
             .lock()
@@ -574,7 +597,8 @@ async fn get_market_mark(
         .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
     let now = now_ms().map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     let book = data
-        .book(&symbol)
+        .latest_executable_book(&symbol)
+        .await
         .filter(|book| {
             now.saturating_sub(book.updated_at_ms) <= MARKET_MARK_FRESHNESS.as_millis() as u64
         })
@@ -1847,6 +1871,116 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn executable_mark_uses_latest_one_second_source_sample() {
+        let data = Arc::new(empty_data());
+        let start = now_ms().unwrap().saturating_sub(2_500);
+        let subscription = Arc::new(BookSubscriptionState::new());
+        subscription.0.store(SUBSCRIPTION_ACTIVE, Ordering::Release);
+        data.subscriptions
+            .lock()
+            .await
+            .insert("BTC-USDT".to_owned(), subscription);
+        let mut history_sampled = Vec::new();
+
+        for offset in 0..3_u64 {
+            let timestamp_ms = start + offset * EXECUTABLE_PATH_SAMPLE_INTERVAL.as_millis() as u64;
+            let source_cursor = offset + 1;
+            let mut book = BookSnapshot {
+                bids: vec![BookLevel {
+                    price: 99.0 + offset as f64,
+                    size: 1.0,
+                }],
+                asks: vec![BookLevel {
+                    price: 101.0 + offset as f64,
+                    size: 1.0,
+                }],
+                updated_at_ms: timestamp_ms,
+                source_epoch: None,
+                source_cursor: None,
+                source_record_id: None,
+            };
+            attach_book_source_identity(
+                &mut book,
+                "BTC-USDT",
+                Some("paper-exchange-market-data:v1:test"),
+                source_cursor,
+            );
+
+            let sampled = data.record_executable_path_sample("BTC-USDT", &book).await;
+            assert!(sampled);
+            history_sampled.push(
+                data.record_history_sample("BTC-USDT", timestamp_ms, 100.0 + offset as f64)
+                    .await,
+            );
+        }
+
+        assert_eq!(history_sampled, vec![true, false, false]);
+        let sampled_mark = data.latest_executable_book("BTC-USDT").await.unwrap();
+        assert_eq!(sampled_mark.source_cursor, Some(3));
+        assert_eq!(sampled_mark.updated_at_ms, start + 2_000);
+        assert_eq!(
+            sampled_mark.source_record_id.as_deref(),
+            Some("paper-book:v1:paper-exchange-market-data:v1:test:BTC-USDT:3")
+        );
+        let response = get_market_mark(
+            State(Arc::clone(&data)),
+            Query(SymbolQuery {
+                symbol: "BTC-USDT".to_owned(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(response.bid, Some(101.0));
+        assert_eq!(response.ask, Some(103.0));
+        assert_eq!(response.source_cursor, Some(3));
+        let mut newer_unpersisted = BookSnapshot {
+            bids: vec![BookLevel {
+                price: 103.0,
+                size: 1.0,
+            }],
+            asks: vec![BookLevel {
+                price: 105.0,
+                size: 1.0,
+            }],
+            updated_at_ms: start + 2_250,
+            source_epoch: None,
+            source_cursor: None,
+            source_record_id: None,
+        };
+        attach_book_source_identity(
+            &mut newer_unpersisted,
+            "BTC-USDT",
+            Some("paper-exchange-market-data:v1:test"),
+            4,
+        );
+        assert!(
+            !data
+                .record_executable_path_sample("BTC-USDT", &newer_unpersisted)
+                .await
+        );
+        clear_book_source_identity(&mut newer_unpersisted);
+        data.books
+            .write()
+            .unwrap()
+            .insert("BTC-USDT".to_owned(), Arc::new(newer_unpersisted));
+        let sampled_mark_after_update = data.latest_executable_book("BTC-USDT").await.unwrap();
+        assert_eq!(sampled_mark_after_update.source_cursor, Some(3));
+        assert_eq!(sampled_mark_after_update.updated_at_ms, start + 2_000);
+        let response_after_unsampled_book = get_market_mark(
+            State(Arc::clone(&data)),
+            Query(SymbolQuery {
+                symbol: "BTC-USDT".to_owned(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(response_after_unsampled_book.bid, Some(101.0));
+        assert_eq!(response_after_unsampled_book.source_cursor, Some(3));
+    }
+
+    #[tokio::test]
     async fn executable_quote_path_endpoint_exposes_chronological_source_identity() {
         let data = empty_data();
         {
@@ -2017,14 +2151,37 @@ mod tests {
     fn sampled_mark_evidence_is_retained_within_per_symbol_resource_bound() {
         let path = test_database_path("retention-bound");
         let start = now_ms().unwrap();
-        for cursor in 1..=(MAX_MARK_EVIDENCE_PER_SYMBOL as u64 + 1) {
-            let evidence = sample_evidence(
-                "market-epoch-retention",
-                cursor,
-                start + (cursor - 1) * TICKER_HISTORY_SAMPLE_INTERVAL.as_millis() as u64,
-            );
-            persist_mark_evidence_sync(&path, &evidence).unwrap();
+        let connection = mark_evidence_db(&path).unwrap();
+        let transaction = connection.unchecked_transaction().unwrap();
+        {
+            let mut insert = transaction
+                .prepare(
+                    "INSERT INTO executable_market_mark_evidence
+                     (symbol, quote_timestamp_ms, bid, ask, source_epoch, source_cursor, source_record_id)
+                     VALUES ('BTC-USDT', ?1, 99.0, 101.0, 'market-epoch-retention', ?2, ?3)",
+                )
+                .unwrap();
+            for cursor in 1..=(MAX_MARK_EVIDENCE_PER_SYMBOL as u64) {
+                let timestamp =
+                    start + (cursor - 1) * TICKER_HISTORY_SAMPLE_INTERVAL.as_millis() as u64;
+                insert
+                    .execute(params![
+                        timestamp as i64,
+                        cursor as i64,
+                        format!("paper-book:v1:market-epoch-retention:BTC-USDT:{cursor}")
+                    ])
+                    .unwrap();
+            }
         }
+        transaction.commit().unwrap();
+        drop(connection);
+        let next_cursor = MAX_MARK_EVIDENCE_PER_SYMBOL as u64 + 1;
+        let next_sample = sample_evidence(
+            "market-epoch-retention",
+            next_cursor,
+            start + (next_cursor - 1) * TICKER_HISTORY_SAMPLE_INTERVAL.as_millis() as u64,
+        );
+        persist_mark_evidence_sync(&path, &next_sample).unwrap();
 
         let connection = Connection::open(&path).unwrap();
         let count: i64 = connection

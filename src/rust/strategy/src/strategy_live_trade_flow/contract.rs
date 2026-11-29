@@ -2,7 +2,7 @@ use super::super::{Strategy, StrategyContract, StrategyDefinition};
 pub(super) fn contract() -> StrategyContract {
     StrategyContract {
         insight: "live trade-flow insight",
-        entry: "signed flow over the learned window agrees with strategy direction and exceeds its learned minimum imbalance",
+        entry: "signed notional flow over the configured window agrees with direction and exceeds its learned minimum; choppy and high-volatility states also require same-side 10s price confirmation",
         exit: super::evaluate::description(),
         entry_order: "passive PostOnlyLimit by default; IOC is reserved for high urgency; VWAP/TWAP use configured duration and participation",
         exit_order: "StopMarket protective order; IOC close order for strategy and take-profit exits",

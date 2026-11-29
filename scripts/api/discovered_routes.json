@@ -7,7 +7,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1388
+        "line": 1535
       }
     ],
     "financially_verified": false,
@@ -21,7 +21,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1375
+        "line": 1522
       }
     ],
     "financially_verified": false,
@@ -35,7 +35,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1350
+        "line": 1497
       }
     ],
     "financially_verified": false,
@@ -49,7 +49,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1376
+        "line": 1523
       }
     ],
     "financially_verified": false,
@@ -63,7 +63,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1331
+        "line": 1478
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
@@ -85,7 +85,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1366
+        "line": 1513
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
@@ -115,7 +115,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1332
+        "line": 1479
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
@@ -137,7 +137,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1380
+        "line": 1527
       }
     ],
     "financially_verified": false,
@@ -151,7 +151,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1384
+        "line": 1531
       }
     ],
     "financially_verified": false,
@@ -165,7 +165,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1358
+        "line": 1505
       }
     ],
     "financially_verified": false,
@@ -179,7 +179,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1338
+        "line": 1485
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
@@ -201,7 +201,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1346
+        "line": 1493
       }
     ],
     "financially_verified": false,
@@ -215,7 +215,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1342
+        "line": 1489
       }
     ],
     "financially_verified": false,
@@ -229,7 +229,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1367
+        "line": 1514
       }
     ],
     "financially_verified": false,

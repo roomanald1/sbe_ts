@@ -583,8 +583,10 @@ pub struct ProductionPathBenchmarkMeasurements {
     pub position_management_rsocket: Option<BenchmarkLatencyDistribution>,
     pub event_count: usize,
     pub candidate_event_count: usize,
-    pub eligible_event_count: usize,
-    pub eligible_candidate_count: usize,
+    pub eligible_event_count: Option<usize>,
+    pub eligible_candidate_count: Option<usize>,
+    pub eligibility_diagnostics_observed_events: usize,
+    pub eligibility_diagnostics_missing_events: usize,
     pub successful_events: usize,
     pub submitted_order_events: usize,
     pub non_submitted_events: usize,
@@ -695,8 +697,10 @@ where
             .then(|| BenchmarkLatencyDistribution::from_samples_ms(transport_samples_ms)),
         event_count,
         candidate_event_count: 0,
-        eligible_event_count: 0,
-        eligible_candidate_count: 0,
+        eligible_event_count: None,
+        eligible_candidate_count: None,
+        eligibility_diagnostics_observed_events: 0,
+        eligibility_diagnostics_missing_events: event_count,
         successful_events,
         submitted_order_events,
         non_submitted_events: event_count.saturating_sub(submitted_order_events),
@@ -739,8 +743,10 @@ pub struct AutoTraderPerformanceEvidence {
     pub acceptance_state: String,
     pub event_count: usize,
     pub candidate_event_count: usize,
-    pub eligible_event_count: usize,
-    pub eligible_candidate_count: usize,
+    pub eligible_event_count: Option<usize>,
+    pub eligible_candidate_count: Option<usize>,
+    pub eligibility_diagnostics_observed_events: usize,
+    pub eligibility_diagnostics_missing_events: usize,
     pub successful_events: usize,
     pub submitted_order_events: usize,
     pub non_submitted_events: usize,
@@ -750,7 +756,7 @@ pub struct AutoTraderPerformanceEvidence {
     /// production cycle's eligibility diagnostics. This is the rate relevant
     /// to the v35 eligible-ingress threshold; it can differ from submissions
     /// when downstream capital or position gates reject an entry.
-    pub eligible_signals_per_second: f64,
+    pub eligible_signals_per_second: Option<f64>,
     /// Actual order-submitting events per second. Kept separately from eligible
     /// signal rate so utilization/risk gates do not redefine ingress throughput.
     pub submitted_order_rate_per_second: f64,
@@ -806,11 +812,8 @@ fn cycle_submission_decision_id(cycle: &CycleResult) -> Option<String> {
         .cloned()
 }
 
-fn cycle_eligible_candidate_count(cycle: &CycleResult) -> usize {
-    cycle
-        .entry_diagnostic
-        .as_ref()
-        .map_or(0, |diagnostic| diagnostic.eligible_candidate_count)
+fn cycle_eligible_candidate_count(cycle: &CycleResult) -> Option<usize> {
+    cycle.entry_diagnostic.as_ref()?.eligible_candidate_count
 }
 
 async fn wait_for_shared_state_order_timings(
@@ -863,8 +866,10 @@ fn production_path_measurements(
     successful_events: usize,
     submitted_order_events: usize,
     candidate_event_count: usize,
-    eligible_event_count: usize,
-    eligible_candidate_count: usize,
+    eligible_event_count: Option<usize>,
+    eligible_candidate_count: Option<usize>,
+    eligibility_diagnostics_observed_events: usize,
+    eligibility_diagnostics_missing_events: usize,
     dropped_telemetry_events: usize,
     measured_elapsed: std::time::Duration,
     concurrent_events: Option<usize>,
@@ -887,6 +892,8 @@ fn production_path_measurements(
         candidate_event_count,
         eligible_event_count,
         eligible_candidate_count,
+        eligibility_diagnostics_observed_events,
+        eligibility_diagnostics_missing_events,
         successful_events,
         submitted_order_events,
         non_submitted_events: event_count.saturating_sub(submitted_order_events),
@@ -938,6 +945,8 @@ where
     let mut successful_events = 0;
     let mut eligible_event_count = 0;
     let mut eligible_candidate_count = 0;
+    let mut eligibility_diagnostics_observed_events = 0;
+    let mut eligibility_diagnostics_missing_events = 0;
     let mut pending_decision_ids = Vec::with_capacity(event_count);
     let mut queue_wait_samples_ms = Vec::with_capacity(event_count);
     let mut dropped_telemetry_events = 0_usize;
@@ -962,12 +971,17 @@ where
         let result = run_cycle_inner(&state, dashboard).await;
         event_samples_ms.push(started.elapsed().as_secs_f64() * 1_000.0);
         successful_events += usize::from(result.is_ok());
-        let eligible_candidates = result
+        if let Some(eligible_candidates) = result
             .as_ref()
-            .map(cycle_eligible_candidate_count)
-            .unwrap_or_default();
-        eligible_event_count += usize::from(eligible_candidates > 0);
-        eligible_candidate_count += eligible_candidates;
+            .ok()
+            .and_then(cycle_eligible_candidate_count)
+        {
+            eligibility_diagnostics_observed_events += 1;
+            eligible_event_count += usize::from(eligible_candidates > 0);
+            eligible_candidate_count += eligible_candidates;
+        } else {
+            eligibility_diagnostics_missing_events += 1;
+        }
         let decision_id = match &result {
             Ok(cycle) if cycle.status == "order_submitting" => cycle_submission_decision_id(cycle),
             _ => None,
@@ -1006,8 +1020,10 @@ where
         successful_events,
         submitted_order_events,
         event_count,
-        eligible_event_count,
-        eligible_candidate_count,
+        (eligibility_diagnostics_missing_events == 0).then_some(eligible_event_count),
+        (eligibility_diagnostics_missing_events == 0).then_some(eligible_candidate_count),
+        eligibility_diagnostics_observed_events,
+        eligibility_diagnostics_missing_events,
         dropped_telemetry_events,
         measured_elapsed,
         None,
@@ -1086,8 +1102,8 @@ where
                 result.is_ok(),
                 result
                     .as_ref()
-                    .map(cycle_eligible_candidate_count)
-                    .unwrap_or_default(),
+                    .ok()
+                    .and_then(cycle_eligible_candidate_count),
                 decision_id,
             )
         });
@@ -1103,6 +1119,8 @@ where
     let mut successful_events = 0;
     let mut eligible_event_count = 0;
     let mut eligible_candidate_count = 0;
+    let mut eligibility_diagnostics_observed_events = 0;
+    let mut eligibility_diagnostics_missing_events = 0;
     let mut submitted_order_events = 0;
     let mut pending_decision_ids = Vec::new();
     while let Some(result) = tasks.join_next().await {
@@ -1111,8 +1129,13 @@ where
                 event_samples_ms.push(latency_ms);
                 queue_wait_samples_ms.push(queue_wait_ms);
                 successful_events += usize::from(successful);
-                eligible_event_count += usize::from(eligible_candidates > 0);
-                eligible_candidate_count += eligible_candidates;
+                if let Some(eligible_candidates) = eligible_candidates {
+                    eligibility_diagnostics_observed_events += 1;
+                    eligible_event_count += usize::from(eligible_candidates > 0);
+                    eligible_candidate_count += eligible_candidates;
+                } else {
+                    eligibility_diagnostics_missing_events += 1;
+                }
                 if let Some(decision_id) = decision_id {
                     submitted_order_events += 1;
                     pending_decision_ids.push(decision_id);
@@ -1122,6 +1145,7 @@ where
                 // A worker panic still contributes an event sample and reduces
                 // the success count; the enclosing burst keeps every outcome.
                 event_samples_ms.push(workload_started.elapsed().as_secs_f64() * 1_000.0);
+                eligibility_diagnostics_missing_events += 1;
             }
         }
     }
@@ -1155,8 +1179,10 @@ where
         successful_events,
         submitted_order_events,
         event_count,
-        eligible_event_count,
-        eligible_candidate_count,
+        (eligibility_diagnostics_missing_events == 0).then_some(eligible_event_count),
+        (eligibility_diagnostics_missing_events == 0).then_some(eligible_candidate_count),
+        eligibility_diagnostics_observed_events,
+        eligibility_diagnostics_missing_events,
         dropped_telemetry_events,
         measured_elapsed,
         Some(event_count),
@@ -1556,43 +1582,62 @@ pub async fn run_local_production_path_benchmarks(
         burst.concurrent_events,
         burst.distinct_symbols,
     );
+    let multithread_eligible_events = multithread
+        .eligible_event_count
+        .ok_or_else(|| anyhow::anyhow!("multi-thread eligibility diagnostics are unavailable"))?;
+    let multithread_eligible_candidates = multithread
+        .eligible_candidate_count
+        .ok_or_else(|| anyhow::anyhow!("multi-thread eligibility diagnostics are unavailable"))?;
     anyhow::ensure!(
         multithread.event_count == burst_event_count
             && multithread.candidate_event_count == burst_event_count
-            && multithread.eligible_event_count <= burst_event_count
-            && multithread.eligible_candidate_count <= burst_event_count
+            && multithread.eligibility_diagnostics_observed_events == burst_event_count
+            && multithread.eligibility_diagnostics_missing_events == 0
+            && multithread_eligible_events <= burst_event_count
+            && multithread_eligible_candidates <= burst_event_count
             && multithread.concurrent_events == Some(burst_event_count)
             && multithread.distinct_symbols == Some(strategy::autotrader_allowed_symbols().len())
             && multithread.event_latency.sample_count == burst_event_count
-            && multithread.submitted_order_events <= multithread.eligible_candidate_count
+            && multithread.submitted_order_events <= multithread_eligible_candidates
             && multithread.submitted_order_events > 0
             && multithread.response_timing_sample_count <= multithread.submitted_order_events,
         "multi-thread allowlisted ingress evidence incomplete: {} candidate events, {} eligible events, {} eligible candidates, {} symbols, {} submits, {} responses",
         multithread.event_count,
-        multithread.eligible_event_count,
-        multithread.eligible_candidate_count,
+        multithread_eligible_events,
+        multithread_eligible_candidates,
         multithread.distinct_symbols.unwrap_or_default(),
         multithread.submitted_order_events,
         multithread.response_timing_sample_count,
     );
+    let sustained_eligible_events =
+        multithread_sustained.eligible_event_count.ok_or_else(|| {
+            anyhow::anyhow!("sustained multi-thread eligibility diagnostics are unavailable")
+        })?;
+    let sustained_eligible_candidates =
+        multithread_sustained
+            .eligible_candidate_count
+            .ok_or_else(|| {
+                anyhow::anyhow!("sustained multi-thread eligibility diagnostics are unavailable")
+            })?;
     anyhow::ensure!(
         multithread_sustained.event_count == burst_event_count
             && multithread_sustained.candidate_event_count == burst_event_count
-            && multithread_sustained.eligible_event_count <= burst_event_count
-            && multithread_sustained.eligible_candidate_count <= burst_event_count
+            && multithread_sustained.eligibility_diagnostics_observed_events == burst_event_count
+            && multithread_sustained.eligibility_diagnostics_missing_events == 0
+            && sustained_eligible_events <= burst_event_count
+            && sustained_eligible_candidates <= burst_event_count
             && multithread_sustained.concurrent_events == Some(burst_event_count)
             && multithread_sustained.distinct_symbols
                 == Some(strategy::autotrader_allowed_symbols().len())
             && multithread_sustained.event_latency.sample_count == burst_event_count
-            && multithread_sustained.submitted_order_events
-                <= multithread_sustained.eligible_candidate_count
+            && multithread_sustained.submitted_order_events <= sustained_eligible_candidates
             && multithread_sustained.submitted_order_events > 0
             && multithread_sustained.response_timing_sample_count
                 <= multithread_sustained.submitted_order_events,
         "bounded multi-thread ingress evidence incomplete: {} candidate events, {} eligible events, {} eligible candidates, {} symbols, {} submits, {} responses",
         multithread_sustained.event_count,
-        multithread_sustained.eligible_event_count,
-        multithread_sustained.eligible_candidate_count,
+        sustained_eligible_events,
+        sustained_eligible_candidates,
         multithread_sustained.distinct_symbols.unwrap_or_default(),
         multithread_sustained.submitted_order_events,
         multithread_sustained.response_timing_sample_count,
@@ -1759,6 +1804,19 @@ impl AutoTraderPerformanceEvidence {
         for (name, distribution) in &measurements.auxiliary_timings {
             distributions.insert(format!("{workload_id}.{name}"), distribution.clone());
         }
+        let eligible_events_label = measurements
+            .eligible_event_count
+            .map_or_else(|| "unavailable".to_owned(), |count| count.to_string());
+        let eligible_candidates_label = measurements
+            .eligible_candidate_count
+            .map_or_else(|| "unavailable".to_owned(), |count| count.to_string());
+        let eligible_rate_label = measurements
+            .eligible_candidate_count
+            .and_then(|count| {
+                (measurements.elapsed_ms > 0.0)
+                    .then_some(count as f64 * 1_000.0 / measurements.elapsed_ms)
+            })
+            .map_or_else(|| "unavailable".to_owned(), |rate| format!("{rate:.3}"));
         Self {
             hardware,
             git_head,
@@ -1771,21 +1829,16 @@ impl AutoTraderPerformanceEvidence {
                 "evaluate_position_exit return after production IOC submission response".into()
             },
             measurement_definition: format!(
-                "event latency measured at the documented production wrapper boundary; {} total events, {} input candidate events, {} eligible events with {} eligible candidates from cycle diagnostics, {} completed operations, {} order-submitting events, {} rejected/skipped events, {:.3} dispatched events/sec, {:.3} eligible candidate signals/sec, {:.3} submitted-order events/sec; submit-ready and RSocket distributions use {} response timing samples; {} audit telemetry events dropped; concurrency={:?}; distinct_symbols={:?}; max_in_flight={:?}; dispatch_interval_ms={:?}; burst_throughput_events_per_second={:?}; cycle_lock_wait_samples={}",
+                "event latency measured at the documented production wrapper boundary; {} total events, {} input candidate events, {} eligible events with {} eligible candidates from cycle diagnostics, {} completed operations, {} order-submitting events, {} rejected/skipped events, {:.3} dispatched events/sec, {} eligible candidate signals/sec, {:.3} submitted-order events/sec; submit-ready and RSocket distributions use {} response timing samples; {} audit telemetry events dropped; concurrency={:?}; distinct_symbols={:?}; max_in_flight={:?}; dispatch_interval_ms={:?}; burst_throughput_events_per_second={:?}; cycle_lock_wait_samples={}",
                 measurements.event_count,
                 measurements.candidate_event_count,
-                measurements.eligible_event_count,
-                measurements.eligible_candidate_count,
+                eligible_events_label,
+                eligible_candidates_label,
                 measurements.successful_events,
                 measurements.submitted_order_events,
                 measurements.non_submitted_events,
                 measurements.events_per_second,
-                if measurements.elapsed_ms > 0.0 {
-                    measurements.eligible_candidate_count as f64 * 1_000.0
-                        / measurements.elapsed_ms
-                } else {
-                    0.0
-                },
+                eligible_rate_label,
                 if measurements.elapsed_ms > 0.0 {
                     measurements.submitted_order_events as f64 * 1_000.0
                         / measurements.elapsed_ms
@@ -1815,17 +1868,20 @@ impl AutoTraderPerformanceEvidence {
             candidate_event_count: measurements.candidate_event_count,
             eligible_event_count: measurements.eligible_event_count,
             eligible_candidate_count: measurements.eligible_candidate_count,
+            eligibility_diagnostics_observed_events: measurements
+                .eligibility_diagnostics_observed_events,
+            eligibility_diagnostics_missing_events: measurements
+                .eligibility_diagnostics_missing_events,
             successful_events: measurements.successful_events,
             submitted_order_events: measurements.submitted_order_events,
             non_submitted_events: measurements.non_submitted_events,
             response_timing_sample_count: measurements.response_timing_sample_count,
             events_per_second: measurements.events_per_second,
-            eligible_signals_per_second: if measurements.elapsed_ms > 0.0 {
-                measurements.eligible_candidate_count as f64 * 1_000.0
-                    / measurements.elapsed_ms
-            } else {
-                0.0
-            },
+            eligible_signals_per_second: measurements
+                .eligible_candidate_count
+                .and_then(|count| (measurements.elapsed_ms > 0.0).then_some(
+                    count as f64 * 1_000.0 / measurements.elapsed_ms,
+                )),
             submitted_order_rate_per_second: if measurements.elapsed_ms > 0.0 {
                 measurements.submitted_order_events as f64 * 1_000.0
                     / measurements.elapsed_ms
@@ -2016,14 +2072,35 @@ mod benchmark_measurement_tests {
             assert!(record.successful_events <= EVENT_COUNT);
             assert!(record.submitted_order_events <= EVENT_COUNT);
             assert!(record.candidate_event_count <= EVENT_COUNT);
-            assert!(record.eligible_event_count <= record.candidate_event_count);
-            assert!(record.eligible_candidate_count <= record.candidate_event_count);
+            assert_eq!(
+                record.eligibility_diagnostics_observed_events
+                    + record.eligibility_diagnostics_missing_events,
+                record.event_count
+            );
+            assert!(
+                record
+                    .eligible_event_count
+                    .is_none_or(|count| count <= record.candidate_event_count)
+            );
+            assert!(
+                record
+                    .eligible_candidate_count
+                    .is_none_or(|count| count <= record.candidate_event_count)
+            );
             if record.workload_id.contains("precomputed-ingress") {
                 assert_eq!(record.candidate_event_count, EVENT_COUNT);
-                assert!(record.submitted_order_events <= record.eligible_candidate_count);
+                assert_eq!(record.eligibility_diagnostics_missing_events, 0);
+                assert_eq!(record.eligibility_diagnostics_observed_events, EVENT_COUNT);
+                assert!(
+                    record.submitted_order_events
+                        <= record
+                            .eligible_candidate_count
+                            .expect("measured eligibility count")
+                );
             } else {
                 assert_eq!(record.candidate_event_count, 0);
-                assert_eq!(record.eligible_candidate_count, 0);
+                assert_eq!(record.eligible_candidate_count, None);
+                assert_eq!(record.eligible_event_count, None);
             }
             assert_eq!(
                 record.non_submitted_events,
@@ -2042,14 +2119,21 @@ mod benchmark_measurement_tests {
                     .abs()
                     < 1e-6
             );
-            assert!(record.eligible_signals_per_second.is_finite());
+            if let Some(rate) = record.eligible_signals_per_second {
+                assert!(rate.is_finite());
+            }
             assert_eq!(
                 record.submitted_order_rate_per_second, record.signals_per_second,
                 "submitted-order rate has an explicit name while retaining the old alias"
             );
             assert!(
-                (record.eligible_signals_per_second
-                    - record.events_per_second * record.eligible_candidate_count as f64
+                (record
+                    .eligible_signals_per_second
+                    .expect("measured eligibility rate")
+                    - record.events_per_second
+                        * record
+                            .eligible_candidate_count
+                            .expect("measured eligibility count") as f64
                         / record.event_count as f64)
                     .abs()
                     < 1e-9
@@ -2109,10 +2193,18 @@ mod benchmark_measurement_tests {
                         record.distinct_symbols,
                         Some(strategy::autotrader_allowed_symbols().len())
                     );
-                    assert!(record.eligible_event_count > 0);
-                    assert!(record.eligible_candidate_count > 0);
+                    assert_eq!(record.eligibility_diagnostics_missing_events, 0);
+                    assert_eq!(record.eligibility_diagnostics_observed_events, EVENT_COUNT);
+                    let eligible_events = record
+                        .eligible_event_count
+                        .expect("burst eligibility diagnostics must be complete");
+                    let eligible_candidates = record
+                        .eligible_candidate_count
+                        .expect("burst eligibility diagnostics must be complete");
+                    assert!(eligible_events > 0);
+                    assert!(eligible_candidates > 0);
                     assert!(record.submitted_order_events > 0);
-                    assert!(record.submitted_order_events <= record.eligible_candidate_count);
+                    assert!(record.submitted_order_events <= eligible_candidates);
                 }
                 assert!(record.response_timing_sample_count <= record.submitted_order_events);
                 assert!(
@@ -2492,6 +2584,16 @@ fn benchmark_snapshot_state(settings: Settings) -> AutoTraderState {
         enabled: Arc::new(AtomicBool::new(true)),
         settings: Arc::new(Mutex::new(settings)),
         activity_snapshot: Arc::new(Mutex::new(None)),
+        activity_snapshot_generated_at_ms: Arc::new(AtomicU64::new(0)),
+        activity_snapshot_last_attempt_at_ms: Arc::new(AtomicU64::new(0)),
+        activity_snapshot_last_failure_at_ms: Arc::new(AtomicU64::new(0)),
+        activity_snapshot_failure_count: Arc::new(AtomicU64::new(0)),
+        activity_snapshot_last_error: Arc::new(Mutex::new(None)),
+        price_path_sampler_last_attempt_at_ms: Arc::new(AtomicU64::new(0)),
+        price_path_sampler_last_success_at_ms: Arc::new(AtomicU64::new(0)),
+        price_path_sampler_last_failure_at_ms: Arc::new(AtomicU64::new(0)),
+        price_path_sampler_failure_count: Arc::new(AtomicU64::new(0)),
+        price_path_sampler_last_error: Arc::new(Mutex::new(None)),
         settings_persist_notify: Arc::new(Notify::new()),
         settings_persist_write_lock: Arc::new(Mutex::new(())),
         settings_persist_revision: Arc::new(AtomicU64::new(0)),

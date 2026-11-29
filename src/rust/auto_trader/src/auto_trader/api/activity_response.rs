@@ -42,6 +42,29 @@ async fn apply_protection_order_failure_reasons(
 }
 
 const ACTIVITY_SNAPSHOT_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
+const ACTIVITY_SNAPSHOT_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
+const ACTIVITY_SNAPSHOT_STALE_AFTER_MS: u64 = 15_000;
+
+fn activity_snapshot_freshness_state(generated_at_ms: u64, now_ms: u64) -> &'static str {
+    if generated_at_ms == 0 || generated_at_ms > now_ms {
+        "unknown"
+    } else if now_ms - generated_at_ms > ACTIVITY_SNAPSHOT_STALE_AFTER_MS {
+        "stale"
+    } else {
+        "fresh"
+    }
+}
+
+async fn record_activity_snapshot_failure(state: &AutoTraderState, error: String) {
+    let now_ms = current_time_ms();
+    state
+        .activity_snapshot_last_failure_at_ms
+        .store(now_ms, Ordering::Release);
+    state
+        .activity_snapshot_failure_count
+        .fetch_add(1, Ordering::Relaxed);
+    *state.activity_snapshot_last_error.lock().await = Some(error);
+}
 
 fn start_activity_snapshot_worker(state: &AutoTraderState) {
     let worker_state = state.clone();
@@ -51,25 +74,55 @@ fn start_activity_snapshot_worker(state: &AutoTraderState) {
         loop {
             ticker.tick().await;
             let started = Instant::now();
-            let activity = match build_activity_response(&worker_state).await {
-                Ok(activity) => activity,
-                Err(error) => {
+            worker_state
+                .activity_snapshot_last_attempt_at_ms
+                .store(current_time_ms(), Ordering::Release);
+            let activity = match tokio::time::timeout(
+                ACTIVITY_SNAPSHOT_REFRESH_TIMEOUT,
+                build_activity_response(&worker_state),
+            )
+            .await
+            {
+                Ok(Ok(activity)) => activity,
+                Ok(Err(error)) => {
+                    record_activity_snapshot_failure(&worker_state, error.clone()).await;
                     crate::service_log!(
                         "WARN",
                         "AutoTrader background activity snapshot refresh failed: {error}"
                     );
                     continue;
                 }
+                Err(_) => {
+                    let error = format!(
+                        "activity snapshot refresh timed out after {} ms",
+                        ACTIVITY_SNAPSHOT_REFRESH_TIMEOUT.as_millis()
+                    );
+                    record_activity_snapshot_failure(&worker_state, error.clone()).await;
+                    crate::service_log!("WARN", "AutoTrader background {error}");
+                    continue;
+                }
             };
             let serialized = match serde_json::to_vec(&activity) {
                 Ok(serialized) => serialized,
                 Err(error) => {
-                    crate::service_log!("ERROR", "AutoTrader activity snapshot serialization failed: {error}");
+                    record_activity_snapshot_failure(
+                        &worker_state,
+                        format!("activity snapshot serialization failed: {error}"),
+                    )
+                    .await;
+                    crate::service_log!(
+                        "ERROR",
+                        "AutoTrader activity snapshot serialization failed: {error}"
+                    );
                     continue;
                 }
             };
             *worker_state.activity_snapshot.lock().await =
                 Some(axum::body::Bytes::from(serialized));
+            worker_state
+                .activity_snapshot_generated_at_ms
+                .store(current_time_ms(), Ordering::Release);
+            *worker_state.activity_snapshot_last_error.lock().await = None;
             let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
             if elapsed_ms >= 500.0 {
                 crate::service_log!(
@@ -84,16 +137,91 @@ fn start_activity_snapshot_worker(state: &AutoTraderState) {
 
 async fn get_activity(State(state): State<AutoTraderState>) -> axum::response::Response {
     let cached = state.activity_snapshot.lock().await.clone();
-    let mut response = match cached {
-        Some(cached) => axum::response::Response::new(axum::body::Body::from(cached)),
-        None => {
-            let mut response = axum::response::Response::new(axum::body::Body::from(
-                "AutoTrader activity snapshot is warming",
-            ));
+    let Some(cached) = cached else {
+        let error = state.activity_snapshot_last_error.lock().await.clone();
+        let mut response = axum::response::Response::new(axum::body::Body::from(
+            serde_json::to_vec(&serde_json::json!({
+                "snapshot_state": "warming",
+                "snapshot_generated_at_ms": null,
+                "snapshot_last_attempt_at_ms": state.activity_snapshot_last_attempt_at_ms.load(Ordering::Acquire),
+                "snapshot_last_failure_at_ms": state.activity_snapshot_last_failure_at_ms.load(Ordering::Acquire),
+                "snapshot_failure_count": state.activity_snapshot_failure_count.load(Ordering::Relaxed),
+                "snapshot_last_error": error,
+                "price_path_sampler_last_attempt_at_ms": state.price_path_sampler_last_attempt_at_ms.load(Ordering::Acquire),
+                "price_path_sampler_last_success_at_ms": state.price_path_sampler_last_success_at_ms.load(Ordering::Acquire),
+                "price_path_sampler_last_failure_at_ms": state.price_path_sampler_last_failure_at_ms.load(Ordering::Acquire),
+                "price_path_sampler_failure_count": state.price_path_sampler_failure_count.load(Ordering::Relaxed),
+                "price_path_sampler_last_error": state.price_path_sampler_last_error.lock().await.clone(),
+            }))
+            .unwrap_or_default(),
+        ));
+        *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        response.headers_mut().insert(
+            axum::http::header::CONTENT_TYPE,
+            axum::http::HeaderValue::from_static("application/json"),
+        );
+        return response;
+    };
+    let generated_at_ms = state
+        .activity_snapshot_generated_at_ms
+        .load(Ordering::Acquire);
+    let now_ms = current_time_ms();
+    let last_error = state.activity_snapshot_last_error.lock().await.clone();
+    let snapshot_state = activity_snapshot_freshness_state(generated_at_ms, now_ms);
+    let mut body: serde_json::Value = match serde_json::from_slice(&cached) {
+        Ok(body) => body,
+        Err(error) => {
+            let mut response = axum::response::Response::new(axum::body::Body::from(format!(
+                "AutoTrader activity snapshot decode failed: {error}"
+            )));
             *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
             return response;
         }
     };
+    body["snapshot_state"] = serde_json::json!(snapshot_state);
+    body["snapshot_generated_at_ms"] = serde_json::json!(generated_at_ms);
+    body["snapshot_age_ms"] = serde_json::json!(now_ms.checked_sub(generated_at_ms));
+    body["snapshot_last_attempt_at_ms"] = serde_json::json!(
+        state
+            .activity_snapshot_last_attempt_at_ms
+            .load(Ordering::Acquire)
+    );
+    body["snapshot_last_failure_at_ms"] = serde_json::json!(
+        state
+            .activity_snapshot_last_failure_at_ms
+            .load(Ordering::Acquire)
+    );
+    body["snapshot_failure_count"] = serde_json::json!(
+        state
+            .activity_snapshot_failure_count
+            .load(Ordering::Relaxed)
+    );
+    body["snapshot_last_error"] = serde_json::json!(last_error);
+    body["price_path_sampler_last_attempt_at_ms"] = serde_json::json!(
+        state
+            .price_path_sampler_last_attempt_at_ms
+            .load(Ordering::Acquire)
+    );
+    body["price_path_sampler_last_success_at_ms"] = serde_json::json!(
+        state
+            .price_path_sampler_last_success_at_ms
+            .load(Ordering::Acquire)
+    );
+    body["price_path_sampler_last_failure_at_ms"] = serde_json::json!(
+        state
+            .price_path_sampler_last_failure_at_ms
+            .load(Ordering::Acquire)
+    );
+    body["price_path_sampler_failure_count"] = serde_json::json!(
+        state
+            .price_path_sampler_failure_count
+            .load(Ordering::Relaxed)
+    );
+    body["price_path_sampler_last_error"] =
+        serde_json::json!(state.price_path_sampler_last_error.lock().await.clone());
+    let mut response = axum::response::Response::new(axum::body::Body::from(
+        serde_json::to_vec(&body).unwrap_or_default(),
+    ));
     response.headers_mut().insert(
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static("application/json"),
@@ -113,19 +241,22 @@ fn matching_activity_protective_barrier(
         .and_then(|identity| identity["trade_id"].as_str());
     let barrier = barriers.iter().find(|barrier| {
         let id_matches = barrier["id"].as_str().is_some_and(|id| {
-            position.protective_barrier_ids.iter().any(|expected| expected == id)
-        }) || trade_id.is_some_and(|trade_id| {
-            barrier["lifecycle"]["trade_id"].as_str() == Some(trade_id)
-        });
+            position
+                .protective_barrier_ids
+                .iter()
+                .any(|expected| expected == id)
+        }) || trade_id
+            .is_some_and(|trade_id| barrier["lifecycle"]["trade_id"].as_str() == Some(trade_id));
         let market_matches = barrier["symbol"].as_str() == Some(position.symbol.as_str());
-        let barrier_profile_id = barrier["lifecycle"]["profile_id"].as_str().or_else(|| {
-            barrier["trigger_adjustments"].as_array()?.last()?["profile_id"].as_str()
-        });
-        let barrier_profile_version = barrier["lifecycle"]["profile_version"]
-            .as_u64()
-            .or_else(|| {
-                barrier["trigger_adjustments"].as_array()?.last()?["profile_version"].as_u64()
-            });
+        let barrier_profile_id = barrier["lifecycle"]["profile_id"]
+            .as_str()
+            .or_else(|| barrier["trigger_adjustments"].as_array()?.last()?["profile_id"].as_str());
+        let barrier_profile_version =
+            barrier["lifecycle"]["profile_version"]
+                .as_u64()
+                .or_else(|| {
+                    barrier["trigger_adjustments"].as_array()?.last()?["profile_version"].as_u64()
+                });
         let profile_matches = match (profile_id, profile_version) {
             (Some(id), Some(version)) => {
                 barrier_profile_id == Some(id) && barrier_profile_version == Some(version)
@@ -168,9 +299,143 @@ async fn attach_activity_protective_barriers(positions: &mut [OpenStrategyPositi
     }
 }
 
-async fn build_activity_response(
+fn durable_path_progress_summary(
+    mut page: serde_json::Value,
+    canonical_trade_id: &str,
+    storage_trade_id: &str,
+    classification: &str,
+) -> serde_json::Value {
+    if let Some(object) = page.as_object_mut() {
+        object.remove("samples");
+        object.remove("next_timestamp_ms");
+        object.remove("next_cursor");
+        object.remove("has_more");
+    }
+    page["trade_id"] = serde_json::json!(canonical_trade_id);
+    page["storage_trade_id"] = serde_json::json!(storage_trade_id);
+    page["storage_identity_status"] =
+        serde_json::json!(if canonical_trade_id == storage_trade_id {
+            "canonical"
+        } else {
+            "exact_entry_decision_alias"
+        });
+    page["acquisition_classification"] = serde_json::json!(classification);
+    page["acquisition_classification_basis"] =
+        serde_json::json!("durable_sqlite_path_and_current_open_position");
+    page["durable_read_at_ms"] = serde_json::json!(current_time_ms());
+    page
+}
+
+fn exact_decision_alias_for_activity_path<'a>(
+    position: &'a OpenStrategyPosition,
+    lifecycle_match_count: usize,
+) -> Option<&'a str> {
+    if lifecycle_match_count != 1 {
+        return None;
+    }
+    let canonical_trade_id = position
+        .lifecycle
+        .as_ref()
+        .and_then(|lifecycle| lifecycle["trade_id"].as_str())
+        .filter(|trade_id| !trade_id.trim().is_empty())?;
+    position
+        .decision_id
+        .as_deref()
+        .filter(|decision_id| !decision_id.trim().is_empty() && *decision_id != canonical_trade_id)
+}
+
+async fn attach_durable_trade_path_progress(
     state: &AutoTraderState,
-) -> Result<ActivityResponse, String> {
+    positions: &mut [OpenStrategyPosition],
+) {
+    let database_path = settings_database_path(&state.settings_path);
+    let mut lifecycle_counts = BTreeMap::<String, usize>::new();
+    for position in positions.iter() {
+        if let Some(trade_id) = position
+            .lifecycle
+            .as_ref()
+            .and_then(|lifecycle| lifecycle["trade_id"].as_str())
+            .filter(|trade_id| !trade_id.trim().is_empty())
+        {
+            *lifecycle_counts.entry(trade_id.to_owned()).or_default() += 1;
+        }
+    }
+    let mut tasks = JoinSet::new();
+    for (index, position) in positions.iter_mut().enumerate() {
+        let trade_id = position
+            .lifecycle
+            .as_ref()
+            .and_then(|lifecycle| lifecycle["trade_id"].as_str())
+            .filter(|trade_id| !trade_id.trim().is_empty());
+        let Some(trade_id) = trade_id.map(str::to_owned) else {
+            position.price_path_evidence = Some(serde_json::json!({
+                "coverage_status": "unavailable",
+                "history_complete": false,
+                "acquisition_classification": "unavailable",
+                "missing_reasons": ["stable_trade_id_unavailable"]
+            }));
+            continue;
+        };
+        let decision_id = exact_decision_alias_for_activity_path(
+            position,
+            lifecycle_counts.get(&trade_id).copied().unwrap_or_default(),
+        )
+        .map(str::to_owned);
+        position.price_path_evidence = Some(serde_json::json!({
+            "coverage_status": "unavailable",
+            "history_complete": false,
+            "acquisition_classification": "ongoing_live_acquisition",
+            "missing_reasons": ["durable_path_progress_read_pending"]
+        }));
+        let path = database_path.clone();
+        tasks.spawn(async move {
+            let canonical_trade_id = trade_id.clone();
+            let page = tokio::task::spawn_blocking(move || {
+                read_trade_price_path_progress_for_lifecycle(
+                    &path,
+                    &canonical_trade_id,
+                    decision_id.as_deref(),
+                )
+            })
+            .await;
+            (index, trade_id, page)
+        });
+    }
+    while let Some(result) = tasks.join_next().await {
+        let Ok((index, trade_id, page)) = result else {
+            continue;
+        };
+        let summary = match page {
+            Ok(Ok((page, storage_trade_id))) => durable_path_progress_summary(
+                page,
+                &trade_id,
+                &storage_trade_id,
+                "ongoing_live_acquisition",
+            ),
+            Ok(Err((_, error))) => serde_json::json!({
+                "schema_version": 1,
+                "trade_id": trade_id,
+                "coverage_status": "unavailable",
+                "history_complete": false,
+                "acquisition_classification": "ongoing_live_acquisition",
+                "missing_reasons": [format!("durable_path_read_failed:{error}")]
+            }),
+            Err(error) => serde_json::json!({
+                "schema_version": 1,
+                "trade_id": trade_id,
+                "coverage_status": "unavailable",
+                "history_complete": false,
+                "acquisition_classification": "ongoing_live_acquisition",
+                "missing_reasons": [format!("durable_path_query_failed:{error}")]
+            }),
+        };
+        if let Some(position) = positions.get_mut(index) {
+            position.price_path_evidence = Some(summary);
+        }
+    }
+}
+
+async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResponse, String> {
     let today_start = utc_day_start_ms();
     let ActivityPositionSnapshot {
         mut orders,
@@ -183,6 +448,7 @@ async fn build_activity_response(
         let settings = state.settings.lock().await;
         snapshot_activity_positions(&settings, today_start)
     };
+    attach_durable_trade_path_progress(state, &mut strategy_positions).await;
     attach_activity_protective_barriers(&mut strategy_positions).await;
     let carry_positions = state.dated_carry.lock().await.positions.clone();
     strategy_positions.extend(
@@ -224,6 +490,12 @@ async fn build_activity_response(
                 take_profit_active: false,
                 exit_control_mode: "not_applicable".into(),
                 carry_details: Some(position),
+                price_path_evidence: Some(serde_json::json!({
+                    "complete": false,
+                    "coverage_status": "unavailable",
+                    "missing_coverage": ["dated_carry_lifetime_path_not_persisted"],
+                    "replay_eligibility": {"status": "unavailable"}
+                })),
             }),
     );
     apply_protection_order_failure_reasons(&mut orders, &open_position_symbols).await;
@@ -238,17 +510,16 @@ async fn build_activity_response(
     let ledger_pnl = fetch_ledger_realized_pnl()
         .await
         .map_err(|(_, error)| format!("fetching Auto realized P&L: {error}"))?;
-    let realized_by_parent = crate::service_rpc::position_get(
-        "/positions/realized-pnl?source=auto&since_ms=0",
-    )
-    .await
-    .ok()
-    .and_then(|value| {
-        serde_json::from_value::<BTreeMap<String, f64>>(
-            value["realized_pnl_all_time_by_parent_order"].clone(),
-        )
-        .ok()
-    });
+    let realized_by_parent =
+        crate::service_rpc::position_get("/positions/realized-pnl?source=auto&since_ms=0")
+            .await
+            .ok()
+            .and_then(|value| {
+                serde_json::from_value::<BTreeMap<String, f64>>(
+                    value["realized_pnl_all_time_by_parent_order"].clone(),
+                )
+                .ok()
+            });
     let (mut realized_pnl, mut realized_pnl_by_quote, mut pnl_breakdown) =
         activity_realized_pnl(&mut orders, Some(&ledger_pnl));
     // Closed-position ledger rows are supplied by the backend activity contract
@@ -264,7 +535,9 @@ async fn build_activity_response(
     );
     for position in carry_positions.iter().filter(|position| {
         position.status.starts_with("closed")
-            && position.closed_at_ms.is_some_and(|closed_at| closed_at >= today_start)
+            && position
+                .closed_at_ms
+                .is_some_and(|closed_at| closed_at >= today_start)
     }) {
         let Some(net) = position.net_pnl_usdt.filter(|value| value.is_finite()) else {
             continue;
@@ -389,6 +662,62 @@ async fn build_activity_response(
 mod activity_barrier_contract_tests {
     use super::*;
 
+    #[test]
+    fn cached_activity_freshness_is_explicit_and_bounded() {
+        assert_eq!(activity_snapshot_freshness_state(0, 20_000), "unknown");
+        assert_eq!(activity_snapshot_freshness_state(10_000, 25_000), "fresh");
+        assert_eq!(activity_snapshot_freshness_state(10_000, 25_001), "stale");
+        assert_eq!(activity_snapshot_freshness_state(25_001, 25_000), "unknown");
+    }
+
+    #[test]
+    fn durable_alias_requires_one_exact_open_lifecycle() {
+        let mut position = position();
+        position.decision_id = Some("decision-1".into());
+        position.lifecycle = Some(serde_json::json!({"trade_id":"trade-1"}));
+        assert_eq!(
+            exact_decision_alias_for_activity_path(&position, 1),
+            Some("decision-1")
+        );
+        assert_eq!(exact_decision_alias_for_activity_path(&position, 2), None);
+        position.decision_id = Some("trade-1".into());
+        assert_eq!(exact_decision_alias_for_activity_path(&position, 1), None);
+        position.lifecycle = None;
+        position.decision_id = Some("decision-1".into());
+        assert_eq!(exact_decision_alias_for_activity_path(&position, 1), None);
+    }
+
+    #[test]
+    fn open_path_progress_uses_durable_summary_without_embedding_raw_sample_pages() {
+        let page = serde_json::json!({
+            "trade_id":"trade-a",
+            "coverage_status":"incomplete",
+            "history_complete":false,
+            "total_sample_count":123,
+            "samples":[{"timestamp_ms":1_000}],
+            "next_timestamp_ms":1_000,
+            "next_cursor":7,
+            "has_more":true,
+            "lifetime_excursion_evidence":{"gross_mfe_percent":1.25}
+        });
+        let summary =
+            durable_path_progress_summary(page, "trade-a", "trade-a", "ongoing_live_acquisition");
+
+        assert_eq!(summary["total_sample_count"], 123);
+        assert_eq!(summary["storage_trade_id"], "trade-a");
+        assert_eq!(summary["storage_identity_status"], "canonical");
+        assert_eq!(
+            summary["lifetime_excursion_evidence"]["gross_mfe_percent"],
+            1.25
+        );
+        assert_eq!(
+            summary["acquisition_classification"],
+            "ongoing_live_acquisition"
+        );
+        assert!(summary.get("samples").is_none());
+        assert!(summary.get("next_cursor").is_none());
+    }
+
     fn position() -> OpenStrategyPosition {
         OpenStrategyPosition {
             symbol: "BTC-USDT".into(),
@@ -424,6 +753,7 @@ mod activity_barrier_contract_tests {
             take_profit_active: true,
             exit_control_mode: "protective_stop_and_target".into(),
             carry_details: None,
+            price_path_evidence: None,
         }
     }
 
@@ -435,14 +765,24 @@ mod activity_barrier_contract_tests {
             "lifecycle":{"trade_id":"trade-a", "profile_id":"profile-a", "profile_version":3},
             "trigger_adjustments":[{"request_id":"r1", "reason":"breakeven-protection", "expected_trigger_price":99.5, "new_trigger_price":100.1, "policy_source":"validated_profile", "adjusted_at_ms":2, "profile_id":"profile-a", "profile_version":3}]
         });
-        let summary = matching_activity_protective_barrier(&position_row, std::slice::from_ref(&barrier))
-            .expect("matching barrier should be exposed");
+        let summary =
+            matching_activity_protective_barrier(&position_row, std::slice::from_ref(&barrier))
+                .expect("matching barrier should be exposed");
         assert_eq!(summary["trigger_price"], 99.5);
-        assert_eq!(summary["trigger_adjustments"][0]["new_trigger_price"], 100.1);
+        assert_eq!(
+            summary["trigger_adjustments"][0]["new_trigger_price"],
+            100.1
+        );
 
         let mut without_saved_barrier_id = position();
         without_saved_barrier_id.protective_barrier_ids.clear();
-        assert!(matching_activity_protective_barrier(&without_saved_barrier_id, std::slice::from_ref(&barrier)).is_some());
+        assert!(
+            matching_activity_protective_barrier(
+                &without_saved_barrier_id,
+                std::slice::from_ref(&barrier)
+            )
+            .is_some()
+        );
 
         let mismatched = serde_json::json!({
             "id":"barrier-1", "symbol":"BTC-USDT", "status":"armed", "trigger_price":99.5,
@@ -459,8 +799,14 @@ mod activity_barrier_contract_tests {
     #[test]
     fn activity_barrier_response_accepts_authoritative_array_and_wrapped_contract() {
         let rows = vec![serde_json::json!({"id":"barrier-1"})];
-        assert_eq!(activity_barrier_rows(&serde_json::json!(rows)), Some(&[serde_json::json!({"id":"barrier-1"})][..]));
+        assert_eq!(
+            activity_barrier_rows(&serde_json::json!(rows)),
+            Some(&[serde_json::json!({"id":"barrier-1"})][..])
+        );
         let wrapped = serde_json::json!({"barriers":[{"id":"barrier-2"}]});
-        assert_eq!(activity_barrier_rows(&wrapped).unwrap()[0]["id"], "barrier-2");
+        assert_eq!(
+            activity_barrier_rows(&wrapped).unwrap()[0]["id"],
+            "barrier-2"
+        );
     }
 }

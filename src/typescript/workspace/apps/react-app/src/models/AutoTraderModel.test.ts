@@ -1,6 +1,10 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { AutoTraderModel, projectStrategyDiagnostics } from './AutoTraderModel';
+import {
+  AutoTraderModel,
+  projectStrategyDiagnostics,
+  projectWorkerDecisionStatus,
+} from './AutoTraderModel';
 import { setAutoTraderRpcRequesterForTests } from '../auto_trader_rsocket';
 
 describe('AutoTraderModel', () => {
@@ -45,6 +49,175 @@ describe('AutoTraderModel', () => {
       ],
     );
     assert.deepEqual(projectStrategyDiagnostics(undefined), []);
+  });
+
+  it('projects fresh diagnostic reports from the lightweight authoritative status poll', () => {
+    const model = new AutoTraderModel();
+    const current = model.state$.value;
+    const latestEntryDiagnostic = {
+      cycleId: 'cycle-current',
+      timestampMs: 1_900_000_000_000,
+      outcome: 'candidates_rejected' as const,
+      rawSignalCount: 2,
+      allowedSignalCount: 2,
+      strategyCandidateCount: 2,
+      eligibleCandidateCount: 0,
+      rejectedCandidateCount: 2,
+      selectedCandidateCount: 0,
+      orderAttemptCount: 0,
+      submittedOrderCount: 0,
+      fillConfirmed: false,
+      primaryBlocker: 'Fresh authoritative blocker',
+      candidateDetails: [],
+      detail: 'Current cycle report',
+    };
+    const entryDiagnosticHistory = [latestEntryDiagnostic];
+    const entryDiagnosticHistoryRetention = {
+      basis: 'bounded_cycle_count',
+      maximumCycles: 100,
+      observedCycles: 1,
+      oldestTimestampMs: latestEntryDiagnostic.timestampMs,
+      newestTimestampMs: latestEntryDiagnostic.timestampMs,
+    };
+
+    const projected = projectWorkerDecisionStatus(current, {
+      last_decision_at: latestEntryDiagnostic.timestampMs,
+      latest_entry_diagnostic: latestEntryDiagnostic,
+      entry_diagnostic_history: entryDiagnosticHistory,
+      entry_diagnostic_history_retention: entryDiagnosticHistoryRetention,
+      latest_strategy_blockers: [],
+      latest_symbol_entry_results: [],
+    });
+
+    assert.ok(projected);
+    assert.equal(projected.lastDecisionAt, latestEntryDiagnostic.timestampMs);
+    assert.equal(projected.latestEntryDiagnostic?.cycleId, 'cycle-current');
+    assert.deepEqual(projected.entryDiagnosticHistory, entryDiagnosticHistory);
+    assert.deepEqual(
+      projected.entryDiagnosticHistoryRetention,
+      entryDiagnosticHistoryRetention,
+    );
+    assert.equal(
+      projectWorkerDecisionStatus(
+        { ...current, ...projected },
+        {
+          last_decision_at: latestEntryDiagnostic.timestampMs,
+          latest_entry_diagnostic: latestEntryDiagnostic,
+          entry_diagnostic_history: entryDiagnosticHistory,
+          entry_diagnostic_history_retention: entryDiagnosticHistoryRetention,
+          latest_strategy_blockers: [],
+          latest_symbol_entry_results: [],
+        },
+      ),
+      undefined,
+    );
+    model.stop();
+  });
+
+  it('projects the authoritative last decision timestamp independently of activity counts', () => {
+    const model = new AutoTraderModel();
+    const current = {
+      ...model.state$.value,
+      lastDecisionAt: 1_800_000_000_000,
+    };
+    const projected = projectWorkerDecisionStatus(current, {
+      last_decision_at: 1_800_000_120_000,
+    });
+    assert.equal(projected?.lastDecisionAt, 1_800_000_120_000);
+    assert.equal(
+      projectWorkerDecisionStatus(
+        { ...current, ...(projected ?? {}) },
+        { last_decision_at: 1_800_000_120_000 },
+      ),
+      undefined,
+    );
+    assert.equal(
+      projectWorkerDecisionStatus(current, {
+        last_decision_at: null as unknown as number,
+      }),
+      undefined,
+    );
+    model.stop();
+  });
+
+  it('retains stale reports with a status error, then replaces them after recovery', async () => {
+    const model = new AutoTraderModel();
+    const current = model.state$.value;
+    const report = (cycleId: string, timestampMs: number) => ({
+      cycleId,
+      timestampMs,
+      outcome: 'candidates_rejected' as const,
+      rawSignalCount: 1,
+      allowedSignalCount: 1,
+      strategyCandidateCount: 1,
+      eligibleCandidateCount: 0,
+      rejectedCandidateCount: 1,
+      selectedCandidateCount: 0,
+      orderAttemptCount: 0,
+      submittedOrderCount: 0,
+      fillConfirmed: false,
+      primaryBlocker: `blocker-${cycleId}`,
+      candidateDetails: [],
+      detail: `report-${cycleId}`,
+    });
+    const retained = report('cycle-old', 1_800_000_000_000);
+    const recovered = report('cycle-recovered', 1_900_000_000_000);
+    model.state$.next({
+      ...current,
+      lastDecisionAt: 1_800_000_000_000,
+      latestEntryDiagnostic: retained,
+      entryDiagnosticHistory: [retained],
+    });
+    setAutoTraderRpcRequesterForTests(async () => {
+      throw new Error('WebSocket opening handshake timed out');
+    });
+    try {
+      await model.refreshWorkerDecisionStatus();
+      assert.equal(
+        model.state$.value.latestEntryDiagnostic?.cycleId,
+        'cycle-old',
+      );
+      assert.equal(model.state$.value.lastDecisionAt, 1_800_000_000_000);
+      assert.equal(
+        model.state$.value.autoTraderStatusRefreshError,
+        'WebSocket opening handshake timed out',
+      );
+      assert.match(
+        model.state$.value.autoTraderStatusRefreshError ?? '',
+        /handshake timed out/,
+      );
+
+      setAutoTraderRpcRequesterForTests(
+        async () =>
+          new Response(
+            JSON.stringify({
+              last_decision_at: recovered.timestampMs,
+              latest_entry_diagnostic: recovered,
+              entry_diagnostic_history: [recovered],
+              entry_diagnostic_history_retention: {
+                basis: 'bounded_cycle_count',
+                maximumCycles: 100,
+                observedCycles: 1,
+                oldestTimestampMs: recovered.timestampMs,
+                newestTimestampMs: recovered.timestampMs,
+              },
+              latest_strategy_blockers: [],
+              latest_symbol_entry_results: [],
+            }),
+          ),
+      );
+      await model.refreshWorkerDecisionStatus();
+      assert.equal(
+        model.state$.value.latestEntryDiagnostic?.cycleId,
+        'cycle-recovered',
+      );
+      assert.equal(model.state$.value.lastDecisionAt, recovered.timestampMs);
+      assert.equal(model.state$.value.autoTraderStatusRefreshError, null);
+      assert.ok(model.state$.value.autoTraderStatusLastSuccessAtMs);
+    } finally {
+      setAutoTraderRpcRequesterForTests();
+      model.stop();
+    }
   });
 
   it('updates global risk limits without creating strategy budgets', () => {

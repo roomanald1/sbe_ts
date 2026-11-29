@@ -1081,6 +1081,71 @@ fn insight_profile_parameters(
         .collect()
 }
 
+fn daily_strategy_evaluation_audit(
+    base_signal: &serde_json::Value,
+    decision_id: &str,
+    timestamp_ms: u64,
+) -> anyhow::Result<serde_json::Value> {
+    let symbol = base_signal
+        .get("symbol")
+        .and_then(serde_json::Value::as_str)
+        .context("daily strategy base signal is missing symbol")?;
+    let strategy = base_signal
+        .get("strategy")
+        .and_then(serde_json::Value::as_str)
+        .context("daily strategy base signal is missing strategy")?;
+    let decision = base_signal
+        .get("strategy_decision")
+        .cloned()
+        .context("daily strategy base signal is missing decision")?;
+    Ok(serde_json::json!({
+        "record_schema_version": 1,
+        "decision_id": decision_id,
+        "stage": "strategy:evaluation",
+        "timestamp": timestamp_ms,
+        "symbol": symbol,
+        "strategy": strategy,
+        "strategy_decision": decision,
+        "status": "signal-published",
+    }))
+}
+
+#[cfg(test)]
+mod daily_strategy_evaluation_audit_tests {
+    use super::daily_strategy_evaluation_audit;
+
+    #[test]
+    fn evaluation_audit_uses_strategy_from_the_base_signal_not_its_id() {
+        let base_signal = serde_json::json!({
+            "symbol": "LINK-USDT",
+            "strategy": "live-momentum",
+            "strategy_decision": {"primary_passed": true}
+        });
+        let audit = daily_strategy_evaluation_audit(
+            &base_signal,
+            "risk-adjusted-monthly-momentum:LINK-USDT:1795900000000",
+            1_795_900_000_001,
+        )
+        .unwrap();
+
+        assert_eq!(audit["stage"], "strategy:evaluation");
+        assert_eq!(audit["decision_id"], "risk-adjusted-monthly-momentum:LINK-USDT:1795900000000");
+        assert_eq!(audit["symbol"], "LINK-USDT");
+        assert_eq!(audit["strategy"], "live-momentum");
+        assert_eq!(audit["strategy_decision"], base_signal["strategy_decision"]);
+        assert_eq!(audit["timestamp"], 1_795_900_000_001_u64);
+    }
+
+    #[test]
+    fn evaluation_audit_does_not_guess_missing_strategy() {
+        let base_signal = serde_json::json!({
+            "symbol": "LINK-USDT",
+            "strategy_decision": {"primary_passed": true}
+        });
+        assert!(daily_strategy_evaluation_audit(&base_signal, "id-with-strategy", 1).is_err());
+    }
+}
+
 fn insight_daily_batch(
     strategies: &[String],
     profiles: &serde_json::Value,
@@ -1331,12 +1396,6 @@ fn insight_daily_batch(
                 "{strategy}:{symbol}:{}",
                 bars.last().map_or(0, |bar| bar.close_time_ms)
             );
-            audits.push(serde_json::json!({
-                "record_schema_version": 1, "decision_id": audit_key,
-                "stage": "strategy:evaluation", "timestamp": now,
-                "symbol": symbol, "strategy_decision": decision,
-                "status": "signal-published",
-            }));
             let base_signal = serde_json::json!({
                 "symbol": symbol, "direction": "bullish", "strength": 1.0,
                 "timestamp": now, "stale": false, "score": 1.0,
@@ -1347,6 +1406,7 @@ fn insight_daily_batch(
                     format!("btc-above-sma{}", regime.window_days)
                 } else { format!("btc-below-sma{}", regime.window_days) }),
             });
+            audits.push(daily_strategy_evaluation_audit(&base_signal, &audit_key, now)?);
             signals.push(base_signal.clone());
             let local_probes;
             let probes = if let Some(remote) = remote_scout_variants {

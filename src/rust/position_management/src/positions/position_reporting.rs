@@ -901,9 +901,27 @@ fn active_entry_fee_evidence_valid(
     trade: &PositionTrade,
     symbol: &str,
     quote_currency: &str,
+    execution_timestamp_ms: u64,
+    settled_execution_evidence: Option<&serde_json::Value>,
 ) -> bool {
-    let Some(event) = trade.paper_exchange_fee_schedule_evidence.as_ref() else {
-        return false;
+    let exact_join_verified = settled_execution_evidence.is_some_and(|evidence| {
+        exact_settled_entry_execution_valid(trade, symbol, quote_currency, Some(evidence))
+    });
+    let stored_event = trade.paper_exchange_fee_schedule_evidence.as_ref();
+    let event = match stored_event {
+        Some(event) => event,
+        None if exact_join_verified => {
+            let evidence = settled_execution_evidence.expect("verified evidence exists");
+            let entry = evidence.get("entry").unwrap_or(evidence);
+            let Some(event) = entry
+                .get("fee_schedule")
+                .and_then(|schedule| schedule.get("event"))
+            else {
+                return false;
+            };
+            event
+        }
+        None => return false,
     };
     let payload_symbol = event.get("symbol").and_then(serde_json::Value::as_str);
     let schedule_id = event
@@ -930,26 +948,523 @@ fn active_entry_fee_evidence_valid(
     let source_cursor = event
         .get("source_cursor")
         .and_then(serde_json::Value::as_u64);
-    let order_class = trade.paper_exchange_fee_order_class.as_deref();
+    let settled_event = settled_execution_evidence
+        .and_then(|evidence| evidence.get("entry").or(Some(evidence)))
+        .and_then(|entry| entry.get("settlement"))
+        .and_then(|settlement| settlement.get("event"));
+    let settled_order_class = settled_event
+        .and_then(|settlement| settlement.get("execution_origin"))
+        .and_then(serde_json::Value::as_str)
+        .map(|origin| match origin {
+            "resting_limit" => "maker",
+            "market_match" | "protective_barrier" | "vwap" | "twap" | "other" => "taker",
+            _ => "unknown",
+        });
+    let order_class = trade
+        .paper_exchange_fee_order_class
+        .as_deref()
+        .or_else(|| exact_join_verified.then_some(settled_order_class).flatten());
     let independent_fee = trade.paper_exchange_fee_amount;
     let independent_currency = trade.paper_exchange_fee_currency.as_deref();
     event.get("event_type").and_then(serde_json::Value::as_str) == Some("fee_schedule")
+        && event
+            .get("schema_version")
+            .and_then(serde_json::Value::as_str)
+            == Some("paper_exchange_financial_evidence:v1")
+        && event
+            .get("event_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+        && event
+            .get("source_system")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
         && payload_symbol == Some(symbol)
-        && schedule_id == trade.paper_exchange_fee_schedule_id.as_deref()
-        && schedule_version == trade.paper_exchange_fee_schedule_version.as_deref()
-        && schedule_time.is_some_and(|time| time <= trade.timestamp)
-        && effective_from.is_some_and(|start| start > 0 && start <= trade.timestamp)
-        && effective_to.is_none_or(|end| trade.timestamp < end)
+        && schedule_id.is_some_and(|value| !value.trim().is_empty())
+        && schedule_version.is_some_and(|value| !value.trim().is_empty())
+        && trade
+            .paper_exchange_fee_schedule_id
+            .as_deref()
+            .map_or(exact_join_verified, |stored| schedule_id == Some(stored))
+        && trade
+            .paper_exchange_fee_schedule_version
+            .as_deref()
+            .map_or(exact_join_verified, |stored| {
+                schedule_version == Some(stored)
+            })
+        && schedule_time.is_some_and(|time| time <= execution_timestamp_ms)
+        && effective_from.is_some_and(|start| start > 0 && start <= execution_timestamp_ms)
+        && effective_to.is_none_or(|end| execution_timestamp_ms < end)
         && source_epoch.is_some_and(|value| !value.trim().is_empty())
         && source_record_id.is_some_and(|value| !value.trim().is_empty())
         && source_cursor.is_some_and(|cursor| cursor > 0)
+        && event
+            .get("maker_rate")
+            .and_then(serde_json::Value::as_f64)
+            .is_some_and(|rate| rate.is_finite() && (0.0..=0.1).contains(&rate))
+        && event
+            .get("taker_rate")
+            .and_then(serde_json::Value::as_f64)
+            .is_some_and(|rate| rate.is_finite() && (0.0..=0.1).contains(&rate))
         && matches!(order_class, Some("maker" | "taker"))
+        && trade
+            .paper_exchange_fee_order_class
+            .as_deref()
+            .map_or(exact_join_verified, |stored| {
+                matches!(stored, "maker" | "taker")
+                    && settled_order_class.is_none_or(|settled| settled == stored)
+            })
         && trade.fee_known
         && trade.fee_currency == quote_currency
-        && independent_currency == Some(quote_currency)
-        && independent_fee.is_some_and(|fee| {
+        && independent_currency.map_or(exact_join_verified, |currency| currency == quote_currency)
+        && independent_fee.map_or(exact_join_verified, |fee| {
             fee.is_finite() && (fee.abs() - trade.fee.abs()).abs() <= 1e-8_f64.max(fee.abs() * 1e-8)
         })
+}
+
+fn exact_settled_entry_execution_valid(
+    trade: &PositionTrade,
+    symbol: &str,
+    quote_currency: &str,
+    lookup: Option<&serde_json::Value>,
+) -> bool {
+    let Some(lookup) = lookup else {
+        return false;
+    };
+    let match_ledger_epoch = lookup
+        .get("match_ledger_epoch")
+        .and_then(serde_json::Value::as_str);
+    let observed_max_cursor = lookup
+        .get("observed_max_cursor")
+        .and_then(serde_json::Value::as_u64);
+    let entry = lookup.get("entry").unwrap_or(lookup);
+    let execution_id = trade.paper_exchange_execution_id.as_deref();
+    let source_epoch = trade.paper_exchange_source_epoch.as_deref();
+    let source_cursor = trade.paper_exchange_source_cursor;
+    let Some(settlement) = entry.get("settlement") else {
+        return false;
+    };
+    let Some(settlement_event) = settlement.get("event") else {
+        return false;
+    };
+    let Some(fee_schedule) = entry.get("fee_schedule") else {
+        return false;
+    };
+    let Some(schedule_event) = fee_schedule.get("event") else {
+        return false;
+    };
+    let stored_schedule_event = trade.paper_exchange_fee_schedule_evidence.as_ref();
+    let Some(execution_id) = execution_id.filter(|id| !id.trim().is_empty()) else {
+        return false;
+    };
+    let Some(source_epoch) = source_epoch.filter(|epoch| !epoch.trim().is_empty()) else {
+        return false;
+    };
+    let Some(source_cursor) = source_cursor.filter(|cursor| *cursor > 0) else {
+        return false;
+    };
+    let local_cursor = settlement
+        .get("local_cursor")
+        .and_then(serde_json::Value::as_u64);
+    let settlement_provider_cursor = settlement
+        .get("provider_cursor")
+        .and_then(serde_json::Value::as_u64);
+    let settlement_source_epoch = settlement
+        .get("source_epoch")
+        .and_then(serde_json::Value::as_str);
+    let settlement_record_id = settlement
+        .get("source_record_id")
+        .and_then(serde_json::Value::as_str);
+    let settlement_time = settlement
+        .get("source_timestamp_utc_ms")
+        .and_then(serde_json::Value::as_u64);
+    let schedule_local_cursor = fee_schedule
+        .get("local_cursor")
+        .and_then(serde_json::Value::as_u64);
+    let schedule_provider_cursor = fee_schedule
+        .get("provider_cursor")
+        .and_then(serde_json::Value::as_u64);
+    let schedule_source_epoch = fee_schedule
+        .get("source_epoch")
+        .and_then(serde_json::Value::as_str);
+    let schedule_record_id = fee_schedule
+        .get("source_record_id")
+        .and_then(serde_json::Value::as_str);
+    let schedule_source_time = fee_schedule
+        .get("source_timestamp_utc_ms")
+        .and_then(serde_json::Value::as_u64);
+    let event_order_class = match settlement_event
+        .get("execution_origin")
+        .and_then(serde_json::Value::as_str)
+    {
+        Some("resting_limit") => "maker",
+        Some("market_match" | "protective_barrier" | "vwap" | "twap" | "other") => "taker",
+        _ => return false,
+    };
+    let pm_side = serde_json::to_value(&trade.side)
+        .ok()
+        .and_then(|side| side.as_str().map(str::to_owned));
+    let approximately_equal = |left: f64, right: f64| {
+        left.is_finite()
+            && right.is_finite()
+            && (left - right).abs() <= 1e-9 * left.abs().max(right.abs()).max(1.0)
+    };
+    let schedule_meta_matches = stored_schedule_event.is_none_or(|stored| {
+        [
+            "schema_version",
+            "source_system",
+            "source_epoch",
+            "source_cursor",
+            "source_record_id",
+            "source_timestamp_utc_ms",
+            "event_id",
+            "fee_schedule_id",
+            "fee_schedule_version",
+            "symbol",
+            "effective_from_utc_ms",
+            "effective_to_utc_ms",
+            "maker_rate",
+            "taker_rate",
+        ]
+        .iter()
+        .all(|key| stored.get(*key) == schedule_event.get(*key))
+    });
+    let quantity = settlement_event
+        .get("quantity")
+        .and_then(serde_json::Value::as_f64);
+    let price = settlement_event
+        .get("price")
+        .and_then(serde_json::Value::as_f64);
+    let fee = settlement_event
+        .get("fee")
+        .and_then(serde_json::Value::as_f64);
+    let fee_currency = settlement_event
+        .get("fee_currency")
+        .and_then(serde_json::Value::as_str);
+    let schedule_id = settlement_event
+        .get("fee_schedule_id")
+        .and_then(serde_json::Value::as_str);
+    let schedule_version = settlement_event
+        .get("fee_schedule_version")
+        .and_then(serde_json::Value::as_str);
+    let execution_time_is_covered = settlement_time.is_some_and(|at| {
+        schedule_event
+            .get("effective_from_utc_ms")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|from| from > 0 && from <= at)
+            && schedule_event
+                .get("effective_to_utc_ms")
+                .and_then(serde_json::Value::as_u64)
+                .is_none_or(|to| at < to)
+            && schedule_event
+                .get("source_timestamp_utc_ms")
+                .and_then(serde_json::Value::as_u64)
+                .is_some_and(|timestamp| timestamp > 0 && timestamp <= at)
+    });
+    let applied_rate = match event_order_class {
+        "maker" => schedule_event.get("maker_rate"),
+        _ => schedule_event.get("taker_rate"),
+    }
+    .and_then(serde_json::Value::as_f64);
+    let applied_rate_is_valid =
+        applied_rate.is_some_and(|rate| rate.is_finite() && (0.0..=0.1).contains(&rate));
+    let expected_fee = quantity
+        .zip(price)
+        .zip(applied_rate)
+        .map(|((quantity, price), rate)| -(quantity * price * rate));
+    entry
+        .get("execution_id")
+        .and_then(serde_json::Value::as_str)
+        == Some(execution_id)
+        && entry
+            .get("execution_status")
+            .and_then(serde_json::Value::as_str)
+            == Some("matched")
+        && entry
+            .get("fee_schedule_status")
+            .and_then(serde_json::Value::as_str)
+            == Some("matched")
+        && match_ledger_epoch == Some(source_epoch)
+        && observed_max_cursor
+            .is_some_and(|max| local_cursor.is_some_and(|cursor| cursor > 0 && cursor <= max))
+        && settlement
+            .get("source_system")
+            .and_then(serde_json::Value::as_str)
+            == Some("paper_exchange_simulator")
+        && settlement_source_epoch == Some(source_epoch)
+        && settlement_provider_cursor == Some(source_cursor)
+        && settlement_record_id == Some(execution_id)
+        && settlement_time.is_some_and(|at| at > 0)
+        && trade.paper_exchange_schema_version.as_deref() == Some("paper_exchange_match:v1")
+        && trade
+            .paper_exchange_request_fingerprint
+            .as_deref()
+            .is_some_and(|fingerprint| !fingerprint.trim().is_empty())
+        && settlement_event
+            .get("schema_version")
+            .and_then(serde_json::Value::as_str)
+            == Some("paper_exchange_financial_evidence:v1")
+        && settlement_event
+            .get("event_type")
+            .and_then(serde_json::Value::as_str)
+            == Some("settled_execution")
+        && settlement_event
+            .get("event_id")
+            .and_then(serde_json::Value::as_str)
+            == Some(format!("paper-settlement:{execution_id}").as_str())
+        && settlement_event
+            .get("source_system")
+            .and_then(serde_json::Value::as_str)
+            == Some("paper_exchange_simulator")
+        && settlement_event
+            .get("source_epoch")
+            .and_then(serde_json::Value::as_str)
+            == Some(source_epoch)
+        && settlement_event
+            .get("source_cursor")
+            .and_then(serde_json::Value::as_u64)
+            == Some(source_cursor)
+        && settlement_event
+            .get("source_record_id")
+            .and_then(serde_json::Value::as_str)
+            == Some(execution_id)
+        && settlement_event
+            .get("source_timestamp_utc_ms")
+            .and_then(serde_json::Value::as_u64)
+            == settlement_time
+        && schedule_local_cursor.is_some_and(|cursor| {
+            cursor > 0 && observed_max_cursor.is_some_and(|max| cursor <= max)
+        })
+        && fee_schedule
+            .get("source_system")
+            .and_then(serde_json::Value::as_str)
+            == schedule_event
+                .get("source_system")
+                .and_then(serde_json::Value::as_str)
+        && schedule_source_epoch
+            == schedule_event
+                .get("source_epoch")
+                .and_then(serde_json::Value::as_str)
+        && schedule_provider_cursor
+            == schedule_event
+                .get("source_cursor")
+                .and_then(serde_json::Value::as_u64)
+        && schedule_record_id
+            == schedule_event
+                .get("source_record_id")
+                .and_then(serde_json::Value::as_str)
+        && schedule_source_time
+            == schedule_event
+                .get("source_timestamp_utc_ms")
+                .and_then(serde_json::Value::as_u64)
+        && settlement_event
+            .get("execution_id")
+            .and_then(serde_json::Value::as_str)
+            == Some(execution_id)
+        && settlement_event
+            .get("symbol")
+            .and_then(serde_json::Value::as_str)
+            == Some(symbol)
+        && settlement_event
+            .get("side")
+            .and_then(serde_json::Value::as_str)
+            == pm_side.as_deref()
+        && quantity.is_some_and(|value| approximately_equal(value, trade.quantity))
+        && price.is_some_and(|value| approximately_equal(value, trade.execution_price))
+        && quantity.is_some_and(|value| {
+            trade
+                .paper_exchange_source_quantity
+                .is_some_and(|source| approximately_equal(value, source))
+        })
+        && price.is_some_and(|value| {
+            trade
+                .paper_exchange_source_price
+                .is_some_and(|source| approximately_equal(value, source))
+        })
+        && entry
+            .get("match_fill_cursor")
+            .and_then(serde_json::Value::as_u64)
+            == Some(source_cursor)
+        && entry
+            .get("match_symbol")
+            .and_then(serde_json::Value::as_str)
+            == Some(symbol)
+        && entry.get("match_side").and_then(serde_json::Value::as_str) == pm_side.as_deref()
+        && entry
+            .get("match_quantity")
+            .and_then(serde_json::Value::as_f64)
+            .is_some_and(|value| approximately_equal(value, trade.quantity))
+        && entry
+            .get("match_price")
+            .and_then(serde_json::Value::as_f64)
+            .is_some_and(|value| approximately_equal(value, trade.execution_price))
+        && trade.paper_exchange_source_complete == Some(true)
+        && trade
+            .paper_exchange_fee_order_class
+            .as_deref()
+            .is_none_or(|order_class| order_class == event_order_class)
+        && fee_currency == Some(quote_currency)
+        && trade
+            .paper_exchange_fee_currency
+            .as_deref()
+            .is_none_or(|currency| currency == quote_currency)
+        && fee.is_some_and(|value| {
+            trade
+                .paper_exchange_fee_amount
+                .is_none_or(|source| approximately_equal(value, source))
+                && approximately_equal(value.abs(), trade.fee.abs())
+        })
+        && trade
+            .paper_exchange_fee_schedule_id
+            .as_deref()
+            .is_none_or(|stored| Some(stored) == schedule_id)
+        && trade
+            .paper_exchange_fee_schedule_version
+            .as_deref()
+            .is_none_or(|stored| Some(stored) == schedule_version)
+        && schedule_event
+            .get("event_type")
+            .and_then(serde_json::Value::as_str)
+            == Some("fee_schedule")
+        && schedule_event
+            .get("schema_version")
+            .and_then(serde_json::Value::as_str)
+            == Some("paper_exchange_financial_evidence:v1")
+        && schedule_event
+            .get("event_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|id| !id.trim().is_empty())
+        && schedule_event
+            .get("source_system")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+        && schedule_event
+            .get("source_epoch")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+        && schedule_event
+            .get("source_cursor")
+            .and_then(serde_json::Value::as_u64)
+            .is_some_and(|cursor| cursor > 0)
+        && schedule_event
+            .get("source_record_id")
+            .and_then(serde_json::Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+        && schedule_event
+            .get("symbol")
+            .and_then(serde_json::Value::as_str)
+            == Some(symbol)
+        && schedule_event
+            .get("fee_schedule_id")
+            .and_then(serde_json::Value::as_str)
+            == schedule_id
+        && schedule_event
+            .get("fee_schedule_version")
+            .and_then(serde_json::Value::as_str)
+            == schedule_version
+        && schedule_meta_matches
+        && execution_time_is_covered
+        && applied_rate_is_valid
+        && expected_fee
+            .is_some_and(|expected| fee.is_some_and(|actual| approximately_equal(expected, actual)))
+}
+
+async fn current_operational_settled_execution_evidence(
+    execution_ids: &[String],
+) -> std::collections::HashMap<String, serde_json::Value> {
+    const MAX_EXECUTION_IDS: usize = 128;
+    if execution_ids.is_empty() || execution_ids.len() > MAX_EXECUTION_IDS {
+        return std::collections::HashMap::new();
+    }
+    let unique_ids = execution_ids
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>();
+    if unique_ids.iter().any(|id| {
+        id.is_empty()
+            || id.len() > 256
+            || id.chars().any(|character| {
+                !character.is_ascii_alphanumeric() && !matches!(character, '-' | '_' | '.' | ':')
+            })
+    }) {
+        return std::collections::HashMap::new();
+    }
+    let path = format!(
+        "/internal/financial/settled-executions?execution_ids={}",
+        unique_ids
+            .iter()
+            .map(|id| id.as_str())
+            .collect::<Vec<_>>()
+            .join(",")
+    );
+    if path.len() > 8_192 {
+        return std::collections::HashMap::new();
+    }
+    let Some(snapshot) = paper_exchange_client::paper_exchange_get(&path).await.ok() else {
+        return std::collections::HashMap::new();
+    };
+    let (
+        Some(match_ledger_epoch),
+        Some(financial_evidence_epoch),
+        Some(observed_max_cursor),
+        Some(entries),
+    ) = (
+        snapshot
+            .get("match_ledger_epoch")
+            .and_then(serde_json::Value::as_str),
+        snapshot
+            .get("financial_evidence_epoch")
+            .and_then(serde_json::Value::as_str),
+        snapshot
+            .get("observed_max_cursor")
+            .and_then(serde_json::Value::as_u64),
+        snapshot
+            .get("executions")
+            .and_then(serde_json::Value::as_array),
+    )
+    else {
+        return std::collections::HashMap::new();
+    };
+    if match_ledger_epoch.trim().is_empty()
+        || financial_evidence_epoch.trim().is_empty()
+        || snapshot
+            .get("schema_version")
+            .and_then(serde_json::Value::as_str)
+            != Some("paper_exchange_financial_evidence:v1")
+        || snapshot
+            .get("evidence_kind")
+            .and_then(serde_json::Value::as_str)
+            != Some("paper_exchange_settled_execution_exact_id_lookup")
+    {
+        return std::collections::HashMap::new();
+    }
+    let mut result = std::collections::HashMap::new();
+    let mut seen = std::collections::HashSet::new();
+    for entry in entries {
+        let Some(execution_id) = entry
+            .get("execution_id")
+            .and_then(serde_json::Value::as_str)
+        else {
+            continue;
+        };
+        if !unique_ids
+            .iter()
+            .any(|requested| requested.as_str() == execution_id)
+            || !seen.insert(execution_id.to_owned())
+        {
+            result.remove(execution_id);
+            continue;
+        }
+        result.insert(
+            execution_id.to_owned(),
+            serde_json::json!({
+                "match_ledger_epoch": match_ledger_epoch,
+                "financial_evidence_epoch": financial_evidence_epoch,
+                "observed_max_cursor": observed_max_cursor,
+                "entry": entry,
+            }),
+        );
+    }
+    result
 }
 
 #[derive(Clone)]
@@ -1259,6 +1774,25 @@ async fn get_operational_positions(
         .into_iter()
         .collect::<Vec<_>>();
     let fee_schedules = current_operational_fee_schedules(&active_symbols, captured_at_ms).await;
+    let active_entry_execution_ids = summary
+        .positions
+        .iter()
+        .filter(|position| position.quantity.abs() > EPSILON)
+        .flat_map(|position| {
+            active_position_fill_identities(&trades, &position.symbol, query.source.as_deref())
+                .entry_fill_ids
+        })
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|fill_id| {
+            trades
+                .iter()
+                .find(|trade| trade.fill_id.as_deref() == Some(fill_id.as_str()))
+                .and_then(|trade| trade.paper_exchange_execution_id.clone())
+        })
+        .collect::<Vec<_>>();
+    let entry_execution_evidence =
+        current_operational_settled_execution_evidence(&active_entry_execution_ids).await;
     let positions: Vec<OperationalPositionResponse> = summary.positions.into_iter().filter(|position| position.quantity.abs() > EPSILON).map(|position| {
         const MAX_MARK_AGE_MS: u64 = 5_000;
         let mut reasons = Vec::new();
@@ -1297,8 +1831,32 @@ async fn get_operational_positions(
         let fee_currency_is_quote = quote_currency.is_some() && identity.position_identity.is_some()
             && identity.all_entry_fills_known && identity.entry_fee_currency_is_quote
             && !active_fills.is_empty() && active_fills.len() == identity.entry_fill_ids.len();
-        let entry_fee_evidence_valid = fee_currency_is_quote && active_fills.iter()
-            .all(|trade| active_entry_fee_evidence_valid(trade, &position.symbol, quote_currency.unwrap()));
+        let entry_fee_evidence_valid = fee_currency_is_quote && active_fills.iter().all(|trade| {
+            let exact_evidence = trade
+                .paper_exchange_execution_id
+                .as_ref()
+                .and_then(|execution_id| entry_execution_evidence.get(execution_id));
+            let execution_timestamp_ms = exact_evidence
+                .and_then(|evidence| evidence.get("entry"))
+                .and_then(|entry| entry.get("settlement"))
+                .and_then(|settlement| settlement.get("source_timestamp_utc_ms"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(trade.timestamp);
+            active_entry_fee_evidence_valid(
+                trade,
+                &position.symbol,
+                quote_currency.unwrap(),
+                execution_timestamp_ms,
+                exact_evidence,
+            ) && exact_evidence.is_some_and(|evidence| {
+                        exact_settled_entry_execution_valid(
+                            trade,
+                            &position.symbol,
+                            quote_currency.unwrap(),
+                            Some(evidence),
+                        )
+                    })
+        });
         if !identity.all_entry_fills_known { reasons.push("active_entry_fee_unknown_or_identity_missing"); }
         if !fee_currency_is_quote { reasons.push("fee_currency_not_proven_in_quote_currency"); }
         if !entry_fee_evidence_valid { reasons.push("active_entry_fee_source_evidence_missing_or_mismatched"); }
@@ -1718,19 +2276,243 @@ mod financial_snapshot_tests {
         fill.paper_exchange_fee_schedule_version = Some("v1".into());
         fill.paper_exchange_fee_order_class = Some("taker".into());
         fill.paper_exchange_fee_schedule_evidence = Some(serde_json::json!({
-            "schema_version":"paper_exchange_financial_evidence.v1", "event_id":"fees-1",
+            "schema_version":"paper_exchange_financial_evidence:v1", "event_id":"fees-1",
             "source_system":"simulator", "source_epoch":"epoch-1", "source_cursor":7,
             "source_record_id":"record-7", "source_timestamp_utc_ms":9,
             "event_type":"fee_schedule", "fee_schedule_id":"spot-fees", "fee_schedule_version":"v1",
             "symbol":"BTC-USDT", "effective_from_utc_ms":1, "effective_to_utc_ms":null,
             "maker_rate":0.0, "taker_rate":0.001
         }));
-        assert!(active_entry_fee_evidence_valid(&fill, "BTC-USDT", "USDT"));
+        assert!(active_entry_fee_evidence_valid(
+            &fill,
+            "BTC-USDT",
+            "USDT",
+            fill.timestamp,
+            None,
+        ));
         fill.paper_exchange_fee_schedule_version = Some("v2".into());
-        assert!(!active_entry_fee_evidence_valid(&fill, "BTC-USDT", "USDT"));
+        assert!(!active_entry_fee_evidence_valid(
+            &fill,
+            "BTC-USDT",
+            "USDT",
+            fill.timestamp,
+            None,
+        ));
         fill.paper_exchange_fee_schedule_version = Some("v1".into());
         fill.paper_exchange_fee_schedule_evidence = None;
-        assert!(!active_entry_fee_evidence_valid(&fill, "BTC-USDT", "USDT"));
+        assert!(!active_entry_fee_evidence_valid(
+            &fill,
+            "BTC-USDT",
+            "USDT",
+            fill.timestamp,
+            None,
+        ));
+    }
+
+    fn exact_settled_execution_fixture() -> (PositionTrade, serde_json::Value) {
+        let mut fill = trade(
+            "entry-fill",
+            TradeSide::Buy,
+            1.0,
+            100.0,
+            1_000,
+            -0.1,
+            true,
+            Some("entry-order"),
+        );
+        fill.paper_exchange_schema_version = Some("paper_exchange_match:v1".into());
+        fill.paper_exchange_source_epoch = Some("pex-epoch-1".into());
+        fill.paper_exchange_source_cursor = Some(30);
+        fill.paper_exchange_request_fingerprint = Some("sha256:v1:request-1204".into());
+        fill.paper_exchange_execution_id = Some("paper-match-1204-0".into());
+        fill.paper_exchange_source_quantity = Some(1.0);
+        fill.paper_exchange_source_price = Some(100.0);
+        fill.paper_exchange_source_complete = Some(true);
+        fill.paper_exchange_fee_amount = Some(-0.1);
+        fill.paper_exchange_fee_currency = Some("USDT".into());
+        fill.paper_exchange_fee_schedule_id = Some("spot-fees".into());
+        fill.paper_exchange_fee_schedule_version = Some("v1".into());
+        fill.paper_exchange_fee_order_class = Some("taker".into());
+        let schedule_event = serde_json::json!({
+            "schema_version":"paper_exchange_financial_evidence:v1",
+            "event_id":"paper-fee-schedule:spot-fees:v1:BTC-USDT",
+            "source_system":"paper_exchange_simulator_configuration",
+            "source_epoch":"pex-epoch-1", "source_cursor":29,
+            "source_record_id":"schedule-record-29", "source_timestamp_utc_ms":800,
+            "event_type":"fee_schedule", "fee_schedule_id":"spot-fees",
+            "fee_schedule_version":"v1", "symbol":"BTC-USDT",
+            "effective_from_utc_ms":100, "effective_to_utc_ms":null,
+            "maker_rate":0.0, "taker_rate":0.001
+        });
+        fill.paper_exchange_fee_schedule_evidence = Some(schedule_event.clone());
+        let lookup = serde_json::json!({
+            "match_ledger_epoch":"pex-epoch-1",
+            "financial_evidence_epoch":"financial-epoch-1",
+            "observed_max_cursor":43389,
+            "entry": {
+                "execution_id":"paper-match-1204-0", "execution_status":"matched",
+                "fee_schedule_status":"matched", "match_fill_cursor":30,
+                "match_symbol":"BTC-USDT", "match_side":"buy",
+                "match_quantity":1.0, "match_price":100.0,
+                "settlement": {
+                    "local_cursor":43389, "source_system":"paper_exchange_simulator",
+                    "source_epoch":"pex-epoch-1", "provider_cursor":30,
+                    "source_record_id":"paper-match-1204-0", "source_timestamp_utc_ms":900,
+                    "event": {
+                        "schema_version":"paper_exchange_financial_evidence:v1",
+                        "event_id":"paper-settlement:paper-match-1204-0",
+                        "source_system":"paper_exchange_simulator", "source_epoch":"pex-epoch-1",
+                        "source_cursor":30, "source_record_id":"paper-match-1204-0",
+                        "source_timestamp_utc_ms":900, "event_type":"settled_execution",
+                        "execution_id":"paper-match-1204-0", "order_id":"entry-order",
+                        "symbol":"BTC-USDT", "side":"buy", "quantity":1.0, "price":100.0,
+                        "fee":-0.1, "fee_currency":"USDT", "fee_schedule_id":"spot-fees",
+                        "fee_schedule_version":"v1", "execution_origin":"market_match"
+                    }
+                },
+                "fee_schedule": {
+                    "local_cursor":41587,
+                    "source_system":"paper_exchange_simulator_configuration",
+                    "source_epoch":"pex-epoch-1", "provider_cursor":29,
+                    "source_record_id":"schedule-record-29", "source_timestamp_utc_ms":800,
+                    "event": schedule_event
+                }
+            }
+        });
+        (fill, lookup)
+    }
+
+    #[test]
+    fn active_entry_fee_requires_exact_settled_execution_and_schedule_join() {
+        let (fill, lookup) = exact_settled_execution_fixture();
+        assert!(active_entry_fee_evidence_valid(
+            &fill,
+            "BTC-USDT",
+            "USDT",
+            900,
+            Some(&lookup),
+        ));
+        assert!(exact_settled_entry_execution_valid(
+            &fill,
+            "BTC-USDT",
+            "USDT",
+            Some(&lookup)
+        ));
+        assert!(!exact_settled_entry_execution_valid(
+            &fill, "BTC-USDT", "USDT", None
+        ));
+
+        for (path, replacement) in [
+            (
+                vec!["entry", "settlement", "event", "source_cursor"],
+                serde_json::json!(31),
+            ),
+            (
+                vec!["entry", "settlement", "event", "price"],
+                serde_json::json!(101.0),
+            ),
+            (
+                vec!["entry", "settlement", "event", "quantity"],
+                serde_json::json!(2.0),
+            ),
+            (
+                vec!["entry", "settlement", "event", "side"],
+                serde_json::json!("sell"),
+            ),
+            (
+                vec!["entry", "settlement", "event", "source_epoch"],
+                serde_json::json!("wrong-epoch"),
+            ),
+            (
+                vec!["entry", "settlement", "event", "fee_currency"],
+                serde_json::json!("BTC"),
+            ),
+            (
+                vec!["entry", "settlement", "event", "execution_origin"],
+                serde_json::json!("resting_limit"),
+            ),
+            (
+                vec!["entry", "fee_schedule", "event", "fee_schedule_version"],
+                serde_json::json!("v2"),
+            ),
+            (
+                vec!["entry", "fee_schedule", "event", "source_epoch"],
+                serde_json::json!("wrong-epoch"),
+            ),
+            (
+                vec!["entry", "fee_schedule", "event", "source_cursor"],
+                serde_json::json!(28),
+            ),
+            (
+                vec!["entry", "fee_schedule", "event", "source_record_id"],
+                serde_json::json!("wrong-record"),
+            ),
+            (
+                vec!["entry", "fee_schedule", "event", "taker_rate"],
+                serde_json::json!(0.002),
+            ),
+            (
+                vec!["entry", "fee_schedule", "event", "effective_from_utc_ms"],
+                serde_json::json!(950),
+            ),
+        ] {
+            let mut mismatched = lookup.clone();
+            let mut cursor = &mut mismatched;
+            for key in &path[..path.len() - 1] {
+                cursor = &mut cursor[*key];
+            }
+            cursor[path[path.len() - 1]] = replacement;
+            assert!(
+                !exact_settled_entry_execution_valid(&fill, "BTC-USDT", "USDT", Some(&mismatched)),
+                "mismatch at {:?} must stay unavailable",
+                path
+            );
+        }
+    }
+
+    #[test]
+    fn exact_settled_execution_can_supply_missing_legacy_pm_fee_schedule_projection() {
+        let (mut fill, lookup) = exact_settled_execution_fixture();
+        fill.paper_exchange_fee_schedule_evidence = None;
+        fill.paper_exchange_fee_schedule_id = None;
+        fill.paper_exchange_fee_schedule_version = None;
+        fill.paper_exchange_fee_order_class = None;
+        fill.paper_exchange_fee_amount = None;
+        fill.paper_exchange_fee_currency = None;
+
+        assert!(exact_settled_entry_execution_valid(
+            &fill,
+            "BTC-USDT",
+            "USDT",
+            Some(&lookup)
+        ));
+        assert!(active_entry_fee_evidence_valid(
+            &fill,
+            "BTC-USDT",
+            "USDT",
+            900,
+            Some(&lookup)
+        ));
+        assert!(!active_entry_fee_evidence_valid(
+            &fill, "BTC-USDT", "USDT", 900, None
+        ));
+
+        let mut wrong_join = lookup.clone();
+        wrong_join["entry"]["fee_schedule"]["event"]["source_record_id"] =
+            serde_json::json!("different-record");
+        assert!(!exact_settled_entry_execution_valid(
+            &fill,
+            "BTC-USDT",
+            "USDT",
+            Some(&wrong_join)
+        ));
+        assert!(!active_entry_fee_evidence_valid(
+            &fill,
+            "BTC-USDT",
+            "USDT",
+            900,
+            Some(&wrong_join)
+        ));
     }
 
     #[test]
@@ -1838,16 +2620,18 @@ mod financial_snapshot_tests {
         assert_eq!(response.positions.len(), 1);
         assert_eq!(response.gross_exposure_usd, Some(208.0));
         assert_eq!(response.protection_exception_count, None);
-        assert_eq!(response.aggregate_valuation_status, "complete");
+        assert_eq!(response.aggregate_valuation_status, "incomplete");
         let position = &response.positions[0];
         assert_eq!(position.executable_close_side.as_deref(), Some("bid"));
         assert_eq!(position.executable_mark, Some(104.0));
         assert_eq!(position.entry_value_quote, Some(200.0));
         assert_eq!(position.gross_unrealized_quote, Some(8.0));
-        assert!((position.net_unrealized_quote.unwrap() - 7.592).abs() < 1e-12);
+        assert_eq!(position.net_unrealized_quote, None);
+        assert_eq!(position.net_edge_vs_breakeven_percent, None);
         assert!(
-            (position.net_edge_vs_breakeven_percent.unwrap() - (7.592 / 200.0 * 100.0)).abs()
-                < 1e-12
+            position
+                .valuation_reasons
+                .contains(&"active_entry_fee_source_evidence_missing_or_mismatched")
         );
         assert_eq!(
             position.mark_source_record_id.as_deref(),

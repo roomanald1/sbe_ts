@@ -234,7 +234,19 @@ fn record_strategy_trade_outcome(
         return false;
     };
     let event_id = format!("trade:{trade_id}");
-    let lifecycle_identity = settings.canonical_lifecycle_links.get(trade_id);
+    // Reservations are keyed by their decision ID, while close callbacks carry
+    // the stable trade ID. Keep both lookup forms because older persisted
+    // positions can retain a trade-keyed link, but the canonical reservation
+    // path stores the decision-keyed link.
+    let lifecycle_identity = settings
+        .canonical_lifecycle_links
+        .get(trade_id)
+        .or_else(|| {
+            settings
+                .canonical_lifecycle_links
+                .values()
+                .find(|identity| identity.trade_id == trade_id)
+        });
     if _scout || lifecycle_identity.is_some_and(|identity| identity.entry_policy == "exploratory") {
         if !lifecycle_identity.is_some_and(|identity| {
             authoritative_outcome_lineage_is_complete(identity, replay_context.as_ref(), &event_id)
@@ -365,7 +377,9 @@ fn replay_context_from_close_audit(
     let (mut quantity, mut notional, mut exit_fees, mut exit_timestamp_ms) = (0.0, 0.0, 0.0, 0);
     for fill in fills {
         let fill_quantity = fill["quantity"].as_f64()?;
-        let fill_price = fill["execution_price"].as_f64()?;
+        let fill_price = fill["execution_price"]
+            .as_f64()
+            .or_else(|| fill["price"].as_f64())?;
         let fill_timestamp = fill["timestamp"].as_u64()?;
         let fee = fill["fee"].as_f64().unwrap_or_default();
         if !fill_quantity.is_finite()
@@ -618,6 +632,19 @@ mod feedback_outbox_tests {
     }
 
     #[test]
+    fn external_close_fill_price_alias_builds_replay_context() {
+        let context = replay_context_from_close_audit(&serde_json::json!({
+            "symbol":"ETH-USDT", "entry_timestamp_ms":1_000,
+            "entry_position_side":"long", "entry_average_price":100.0,
+            "entry_quantity":1.0, "entry_fees_paid":0.1,
+            "exit_fills":[{"timestamp":2_000,"quantity":1.0,"price":101.0,"fee":0.05}]
+        }))
+        .expect("external audit uses the legacy price field");
+        assert_eq!(context.exit_price, 101.0);
+        assert_eq!(context.exit_timestamp_ms, 2_000);
+    }
+
+    #[test]
     fn completed_trade_is_queued_for_external_learning_with_its_exact_profile() {
         let mut settings = Settings::default();
         settings.canonical_lifecycle_links.insert(
@@ -802,6 +829,47 @@ mod feedback_outbox_tests {
         assert_eq!(lineage.exit_fill_ids, ["pm-fill-exit-1"]);
         assert_eq!(lineage.fee_currency.as_deref(), Some("USDT"));
         assert!(lineage.fees_complete);
+    }
+
+    #[test]
+    fn exploratory_close_resolves_decision_keyed_lifecycle_by_trade_id() {
+        let mut settings = Settings::default();
+        let mut identity = exploratory_identity();
+        identity.trade_id = "trade-42".into();
+        settings
+            .canonical_lifecycle_links
+            .insert("decision-42".into(), identity.clone());
+        let context = attributed_exploratory_context("trade-42", &identity);
+        let position = TraderPosition {
+            trade_id: Some("trade-42".into()),
+            lifecycle_identity: Some(identity),
+            exploratory: true,
+            scout_entry: true,
+            ..TraderPosition::default()
+        };
+        let audit = closed_trade_audit_for_position(&position, "BTC-USDT", Some(&context));
+        assert_eq!(audit.status, ClosedTradeAuditStatus::Eligible);
+        record_closed_trade_outcome(&mut settings, 1.0, 1.0, 0.2, audit);
+
+        assert!(record_strategy_trade_outcome(
+            &mut settings,
+            "BTC-USDT",
+            Some("live-momentum"),
+            Some("exploratory"),
+            true,
+            1.0,
+            Some(1.0),
+            Some(&serde_json::json!({
+                "live_worker_event_id": "worker-event-42",
+                "strategy_parameters": {"minimum_momentum": 0.003}
+            })),
+            Some("trade-42"),
+            Some(context),
+        ));
+        assert!(matches!(
+            settings.feedback_outbox.first(),
+            Some(FeedbackEvent::TradeOutcome { event_id, .. }) if event_id == "trade:trade-42"
+        ));
     }
 
     #[test]

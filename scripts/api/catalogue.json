@@ -2,7 +2,9 @@
   "learning": {
     "summary": "/summary",
     "profiles": "/profiles",
-    "decision-snapshot": "/decision-snapshot"
+    "decision-snapshot": "/decision-snapshot",
+    "evidence-requests": "/evidence-requests",
+    "evidence-gains": "/evidence-gains"
   },
   "autotrader": {
     "status": "/positions/auto-trader",
@@ -11,16 +13,21 @@
     "open-position-counts": "/internal/strategy/open-position-counts",
     "decision-parameters": "/positions/auto-trader/parameters",
     "activity": "/positions/auto-trader/activity",
-    "dated-carry": "/positions/auto-trader/dated-carry"
+    "dated-carry": "/positions/auto-trader/dated-carry",
+    "trade-price-path": "/positions/auto-trader/trade-price-path"
   },
   "insights": {
     "dashboard": "/signals/dashboard",
     "best": "/signals/best",
     "decision-quality": "/signals/auto-trader-decision-quality",
-    "execution-quality": "/signals/auto-trader-execution-quality"
+    "execution-quality": "/signals/auto-trader-execution-quality",
+    "auto-trader-audit": "/signals/auto-trader-audit",
+    "auto-trader-funnel": "/signals/auto-trader-funnel",
+    "auto-trader-funnel-details": "/signals/auto-trader-funnel-details"
   },
   "positions": {
     "positions": "/positions",
+    "operational": "/positions/operational",
     "account": "/positions/account",
     "realized-pnl": "/positions/realized-pnl",
     "fee-summary": "/positions/fee-summary",

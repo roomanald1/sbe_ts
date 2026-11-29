@@ -111,6 +111,66 @@ describe('AutoTrader RSocket API client', () => {
     }
   });
 
+  it('retries a read-only status GET on a fresh socket after handshake failure', async () => {
+    let connectionAttempts = 0;
+    const currentCycle = {
+      cycleId: 'cycle-after-reconnect',
+      timestampMs: 1_800_000_000_000,
+    };
+    setAutoTraderRpcRequesterForTests();
+    setAutoTraderSocketFactoryForTests(async () => {
+      connectionAttempts += 1;
+      if (connectionAttempts === 1)
+        throw new Error('WebSocket opening handshake timed out');
+      return {
+        connectionStatus: () => ({
+          subscribe: (observer: {
+            onSubscribe: (subscription: {
+              cancel: () => void;
+              request: (count: number) => void;
+            }) => void;
+          }) =>
+            observer.onSubscribe({
+              cancel: () => undefined,
+              request: () => undefined,
+            }),
+        }),
+        requestResponse: () => ({
+          subscribe: (observer: {
+            onSubscribe: (cancel: () => void) => void;
+            onComplete: (payload: { data: Uint8Array }) => void;
+          }) => {
+            observer.onSubscribe(() => undefined);
+            observer.onComplete({
+              data: Buffer.from(
+                JSON.stringify({
+                  status: 200,
+                  body: { latest_entry_diagnostic: currentCycle },
+                }),
+              ),
+            });
+          },
+        }),
+        close: () => undefined,
+      };
+    });
+
+    try {
+      const response = await autoTraderRpc('GET', '/positions/auto-trader');
+      const body = (await response.json()) as {
+        latest_entry_diagnostic: { cycleId: string };
+      };
+      assert.equal(response.status, 200);
+      assert.equal(connectionAttempts, 2);
+      assert.equal(
+        body.latest_entry_diagnostic.cycleId,
+        'cycle-after-reconnect',
+      );
+    } finally {
+      setAutoTraderSocketFactoryForTests();
+    }
+  });
+
   it('reports synchronous request failures so the shared stream can retry', async () => {
     setAutoTraderSocketFactoryForTests(async () => ({
       connectionStatus: () => ({

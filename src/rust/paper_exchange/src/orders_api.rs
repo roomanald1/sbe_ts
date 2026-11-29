@@ -16,6 +16,7 @@ const MATCH_REQUEST_SCHEMA_VERSION: &str = "paper_exchange_match_request:v2";
 const LEDGER_SCHEMA_VERSION: &str = "paper_exchange_match_ledger:v1";
 const FINANCIAL_EVIDENCE_SCHEMA_VERSION: &str = "paper_exchange_financial_evidence:v1";
 const MAX_LEDGER_PAGE_SIZE: usize = 500;
+const MAX_SETTLED_EXECUTION_LOOKUP_IDS: usize = 128;
 
 #[derive(Clone, Deserialize, Serialize)]
 pub struct MatchRequest {
@@ -310,6 +311,46 @@ struct EffectiveFeeScheduleEntry {
     source_timestamp_utc_ms: Option<u64>,
 }
 
+#[derive(Deserialize)]
+struct SettledExecutionEvidenceQuery {
+    execution_ids: String,
+}
+
+#[derive(Serialize)]
+struct SettledExecutionEvidenceSnapshot {
+    schema_version: &'static str,
+    evidence_kind: &'static str,
+    match_ledger_epoch: String,
+    financial_evidence_epoch: String,
+    observed_max_cursor: u64,
+    executions: Vec<SettledExecutionEvidenceEntry>,
+}
+
+#[derive(Serialize)]
+struct SettledExecutionEvidenceEntry {
+    execution_id: String,
+    execution_status: &'static str,
+    fee_schedule_status: &'static str,
+    match_fill_cursor: Option<u64>,
+    match_symbol: Option<String>,
+    match_side: Option<String>,
+    match_quantity: Option<f64>,
+    match_price: Option<f64>,
+    settlement: Option<StoredExactFinancialEvent>,
+    fee_schedule: Option<StoredExactFinancialEvent>,
+}
+
+#[derive(Serialize)]
+struct StoredExactFinancialEvent {
+    local_cursor: u64,
+    source_system: String,
+    source_epoch: String,
+    provider_cursor: u64,
+    source_record_id: String,
+    source_timestamp_utc_ms: u64,
+    event: FinancialEvidenceEvent,
+}
+
 async fn match_order(
     State(state): State<OrderApiState>,
     Json(request): Json<MatchRequest>,
@@ -593,7 +634,7 @@ fn effective_fee_schedule_snapshot(
         let mut statement = transaction.prepare(
             "SELECT s.fee_schedule_id,s.fee_schedule_version,s.effective_from_utc_ms,
                     s.effective_to_utc_ms,s.maker_rate,s.taker_rate,e.source_epoch,
-                    e.source_cursor,e.source_record_id,e.source_timestamp_utc_ms,e.event_json
+                    e.provider_cursor,e.source_record_id,e.source_timestamp_utc_ms,e.event_json
              FROM financial_fee_schedules s
              JOIN financial_evidence_events e ON e.source_cursor=s.event_cursor
              WHERE s.symbol=?1 AND s.effective_from_utc_ms<=?2
@@ -665,13 +706,21 @@ fn effective_fee_schedule_snapshot(
                 && cursor > 0
                 && !record_id.trim().is_empty()
                 && timestamp > 0
-                && event.get("source_epoch").and_then(serde_json::Value::as_str)
+                && event
+                    .get("source_epoch")
+                    .and_then(serde_json::Value::as_str)
                     == Some(epoch.as_str())
-                && event.get("source_cursor").and_then(serde_json::Value::as_u64)
+                && event
+                    .get("source_cursor")
+                    .and_then(serde_json::Value::as_u64)
                     == u64::try_from(cursor).ok()
-                && event.get("source_record_id").and_then(serde_json::Value::as_str)
+                && event
+                    .get("source_record_id")
+                    .and_then(serde_json::Value::as_str)
                     == Some(record_id.as_str())
-                && event.get("source_timestamp_utc_ms").and_then(serde_json::Value::as_u64)
+                && event
+                    .get("source_timestamp_utc_ms")
+                    .and_then(serde_json::Value::as_u64)
                     == u64::try_from(timestamp).ok()
                 && effective_from > 0
                 && maker.is_finite()
@@ -733,6 +782,439 @@ fn effective_fee_schedule_snapshot(
         observed_max_cursor,
         schedules,
     })
+}
+
+async fn settled_execution_evidence(
+    State(state): State<OrderApiState>,
+    Query(query): Query<SettledExecutionEvidenceQuery>,
+) -> Result<Json<SettledExecutionEvidenceSnapshot>, (StatusCode, String)> {
+    let ids = query
+        .execution_ids
+        .split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(str::to_owned)
+        .collect::<std::collections::BTreeSet<_>>();
+    if query.execution_ids.len() > 8_192
+        || ids.is_empty()
+        || ids.len() > MAX_SETTLED_EXECUTION_LOOKUP_IDS
+        || ids
+            .iter()
+            .any(|id| id.len() > 256 || id.chars().any(char::is_control) || id.contains(','))
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "execution_ids must contain 1..={MAX_SETTLED_EXECUTION_LOOKUP_IDS} bounded stable IDs"
+            ),
+        ));
+    }
+    let path = state.ledger_path;
+    let snapshot = tokio::task::spawn_blocking(move || {
+        read_settled_execution_evidence(&path, &ids.into_iter().collect::<Vec<_>>())
+    })
+    .await
+    .map_err(database_join_error)?
+    .map_err(database_error)?;
+    Ok(Json(snapshot))
+}
+
+fn read_settled_execution_evidence(
+    path: &PathBuf,
+    execution_ids: &[String],
+) -> anyhow::Result<SettledExecutionEvidenceSnapshot> {
+    let mut connection = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    connection.busy_timeout(std::time::Duration::from_secs(5))?;
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+    let match_ledger_epoch = ledger_source_epoch(&transaction)?;
+    let financial_evidence_epoch = financial_evidence_source_epoch(&transaction)?;
+    let observed_max_cursor = transaction.query_row(
+        "SELECT COALESCE(MAX(source_cursor), 0) FROM financial_evidence_events",
+        [],
+        |row| row.get::<_, i64>(0),
+    )?;
+    let observed_max_cursor = u64::try_from(observed_max_cursor)?;
+    let mut executions = Vec::with_capacity(execution_ids.len());
+    for execution_id in execution_ids {
+        let mut statement = transaction.prepare(
+            "SELECT source_cursor, event_type, source_system, source_epoch, provider_cursor,
+                    source_record_id, source_timestamp_utc_ms, event_json
+             FROM financial_evidence_events
+             WHERE source_record_id=?1
+             ORDER BY source_cursor LIMIT 2",
+        )?;
+        let rows = statement
+            .query_map([execution_id], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, String>(7)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if rows.is_empty() {
+            executions.push(missing_execution_evidence(execution_id));
+            continue;
+        }
+        if rows.len() != 1 {
+            executions.push(ambiguous_execution_evidence(execution_id));
+            continue;
+        }
+        let (
+            local_cursor,
+            event_type,
+            source_system,
+            source_epoch,
+            provider_cursor,
+            source_record_id,
+            source_timestamp,
+            event_json,
+        ) = rows.into_iter().next().expect("one exact execution event");
+        if event_type != "settled_execution" {
+            executions.push(mismatched_execution_evidence(execution_id));
+            continue;
+        }
+        let event: FinancialEvidenceEvent = match serde_json::from_str(&event_json) {
+            Ok(event) => event,
+            Err(_) => {
+                executions.push(mismatched_execution_evidence(execution_id));
+                continue;
+            }
+        };
+        let (
+            order_id,
+            symbol,
+            side,
+            quantity,
+            price,
+            fee,
+            fee_currency,
+            fee_schedule_id,
+            fee_schedule_version,
+            execution_origin,
+        ) = match &event.payload {
+            FinancialEvidencePayload::SettledExecution {
+                execution_id: event_execution_id,
+                order_id,
+                symbol,
+                side,
+                quantity,
+                price,
+                fee,
+                fee_currency,
+                fee_schedule_id,
+                fee_schedule_version,
+                execution_origin,
+            } if event_execution_id == execution_id => (
+                order_id.as_str(),
+                symbol.as_str(),
+                side.as_str(),
+                *quantity,
+                *price,
+                *fee,
+                fee_currency.as_str(),
+                fee_schedule_id.as_str(),
+                fee_schedule_version.as_str(),
+                execution_origin.as_str(),
+            ),
+            _ => {
+                executions.push(mismatched_execution_evidence(execution_id));
+                continue;
+            }
+        };
+        let identity_matches = event.schema_version == FINANCIAL_EVIDENCE_SCHEMA_VERSION
+            && event.event_id == format!("paper-settlement:{execution_id}")
+            && event.source_system == source_system
+            && event.source_epoch == source_epoch
+            && source_epoch == match_ledger_epoch
+            && event.source_cursor == u64::try_from(provider_cursor).unwrap_or_default()
+            && event.source_record_id == source_record_id
+            && event.source_timestamp_utc_ms == u64::try_from(source_timestamp).unwrap_or_default()
+            && source_record_id.as_str() == execution_id
+            && !source_epoch.trim().is_empty()
+            && local_cursor > 0
+            && provider_cursor > 0
+            && source_timestamp > 0;
+        let match_row = transaction
+            .query_row(
+                "SELECT f.source_cursor, f.symbol, f.side, f.quantity, f.price,
+                        f.recorded_at_utc_ms, f.order_id, r.execution_origin
+                 FROM match_fills f
+                 JOIN match_requests r ON r.source_cursor=f.request_cursor
+                 WHERE f.source_execution_id=?1
+                 ORDER BY f.source_cursor LIMIT 2",
+                [execution_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, f64>(3)?,
+                        row.get::<_, f64>(4)?,
+                        row.get::<_, i64>(5)?,
+                        row.get::<_, String>(6)?,
+                        row.get::<_, String>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let (match_fill_cursor, match_symbol, match_side, match_quantity, match_price) = match_row
+            .as_ref()
+            .map(|(cursor, symbol, side, quantity, price, _, _, _)| {
+                (
+                    u64::try_from(*cursor).ok(),
+                    Some(symbol.clone()),
+                    Some(side.clone()),
+                    Some(*quantity),
+                    Some(*price),
+                )
+            })
+            .unwrap_or((None, None, None, None, None));
+        let match_matches = match_row.as_ref().is_some_and(
+            |(
+                cursor,
+                match_symbol,
+                match_side,
+                match_quantity,
+                match_price,
+                recorded_at,
+                match_order_id,
+                match_origin,
+            )| {
+                *cursor > 0
+                    && match_symbol.as_str() == symbol
+                    && match_side.as_str() == side
+                    && *match_quantity == quantity
+                    && *match_price == price
+                    && u64::try_from(*recorded_at).ok() == Some(event.source_timestamp_utc_ms)
+                    && match_order_id == order_id
+                    && match_origin == execution_origin
+            },
+        );
+        let execution_status = if identity_matches && match_matches {
+            "matched"
+        } else {
+            "mismatched_source_record"
+        };
+        let (fee_schedule_status, fee_schedule) = exact_execution_fee_schedule(
+            &transaction,
+            symbol,
+            fee_schedule_id,
+            fee_schedule_version,
+            u64::try_from(source_timestamp)?,
+            quantity,
+            price,
+            fee,
+            fee_currency,
+            execution_origin,
+        )?;
+        let settlement = Some(StoredExactFinancialEvent {
+            local_cursor: u64::try_from(local_cursor)?,
+            source_system,
+            source_epoch,
+            provider_cursor: u64::try_from(provider_cursor)?,
+            source_record_id,
+            source_timestamp_utc_ms: u64::try_from(source_timestamp)?,
+            event,
+        });
+        executions.push(SettledExecutionEvidenceEntry {
+            execution_id: execution_id.clone(),
+            execution_status,
+            fee_schedule_status,
+            match_fill_cursor,
+            match_symbol,
+            match_side,
+            match_quantity,
+            match_price,
+            settlement,
+            fee_schedule,
+        });
+    }
+    transaction.commit()?;
+    Ok(SettledExecutionEvidenceSnapshot {
+        schema_version: FINANCIAL_EVIDENCE_SCHEMA_VERSION,
+        evidence_kind: "paper_exchange_settled_execution_exact_id_lookup",
+        match_ledger_epoch,
+        financial_evidence_epoch,
+        observed_max_cursor,
+        executions,
+    })
+}
+
+fn missing_execution_evidence(execution_id: &str) -> SettledExecutionEvidenceEntry {
+    execution_evidence_status(execution_id, "missing", "missing")
+}
+
+fn ambiguous_execution_evidence(execution_id: &str) -> SettledExecutionEvidenceEntry {
+    execution_evidence_status(execution_id, "ambiguous", "unavailable")
+}
+
+fn mismatched_execution_evidence(execution_id: &str) -> SettledExecutionEvidenceEntry {
+    execution_evidence_status(execution_id, "mismatched_source_record", "unavailable")
+}
+
+fn execution_evidence_status(
+    execution_id: &str,
+    execution_status: &'static str,
+    fee_schedule_status: &'static str,
+) -> SettledExecutionEvidenceEntry {
+    SettledExecutionEvidenceEntry {
+        execution_id: execution_id.to_owned(),
+        execution_status,
+        fee_schedule_status,
+        match_fill_cursor: None,
+        match_symbol: None,
+        match_side: None,
+        match_quantity: None,
+        match_price: None,
+        settlement: None,
+        fee_schedule: None,
+    }
+}
+
+fn exact_execution_fee_schedule(
+    transaction: &Transaction<'_>,
+    symbol: &str,
+    schedule_id: &str,
+    schedule_version: &str,
+    execution_timestamp_ms: u64,
+    quantity: f64,
+    price: f64,
+    fee: f64,
+    fee_currency: &str,
+    execution_origin: &str,
+) -> anyhow::Result<(&'static str, Option<StoredExactFinancialEvent>)> {
+    let mut statement = transaction.prepare(
+        "SELECT s.effective_from_utc_ms,s.effective_to_utc_ms,s.maker_rate,s.taker_rate,
+                e.source_cursor,e.source_system,e.source_epoch,e.provider_cursor,
+                e.source_record_id,e.source_timestamp_utc_ms,e.event_json
+         FROM financial_fee_schedules s
+         JOIN financial_evidence_events e ON e.source_cursor=s.event_cursor
+         WHERE s.symbol=?1 AND s.fee_schedule_id=?2 AND s.fee_schedule_version=?3
+         ORDER BY e.source_cursor LIMIT 2",
+    )?;
+    let rows = statement
+        .query_map(params![symbol, schedule_id, schedule_version], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, f64>(2)?,
+                row.get::<_, f64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+                row.get::<_, String>(6)?,
+                row.get::<_, i64>(7)?,
+                row.get::<_, String>(8)?,
+                row.get::<_, i64>(9)?,
+                row.get::<_, String>(10)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if rows.is_empty() {
+        return Ok(("missing", None));
+    }
+    if rows.len() != 1 {
+        return Ok(("ambiguous", None));
+    }
+    let (
+        effective_from,
+        effective_to,
+        maker_rate,
+        taker_rate,
+        local_cursor,
+        source_system,
+        source_epoch,
+        provider_cursor,
+        source_record_id,
+        source_timestamp,
+        event_json,
+    ) = rows.into_iter().next().expect("one fee schedule");
+    let event: FinancialEvidenceEvent = match serde_json::from_str(&event_json) {
+        Ok(event) => event,
+        Err(_) => return Ok(("mismatched_source_record", None)),
+    };
+    let order_class = match execution_origin {
+        "resting_limit" => "maker",
+        "market_match" | "protective_barrier" | "vwap" | "twap" | "other" => "taker",
+        _ => return Ok(("mismatched_source_record", None)),
+    };
+    let (event_id, event_version, event_symbol, event_from, event_to, event_maker, event_taker) =
+        match &event.payload {
+            FinancialEvidencePayload::FeeSchedule {
+                fee_schedule_id,
+                fee_schedule_version,
+                symbol,
+                effective_from_utc_ms,
+                effective_to_utc_ms,
+                maker_rate,
+                taker_rate,
+            } => (
+                fee_schedule_id.as_str(),
+                fee_schedule_version.as_str(),
+                symbol.as_str(),
+                *effective_from_utc_ms,
+                *effective_to_utc_ms,
+                *maker_rate,
+                *taker_rate,
+            ),
+            _ => return Ok(("mismatched_source_record", None)),
+        };
+    let schedule_matches = event.schema_version == FINANCIAL_EVIDENCE_SCHEMA_VERSION
+        && event.source_system == source_system
+        && event.source_epoch == source_epoch
+        && event.source_cursor == u64::try_from(provider_cursor).unwrap_or_default()
+        && event.source_record_id == source_record_id
+        && event.source_timestamp_utc_ms == u64::try_from(source_timestamp).unwrap_or_default()
+        && event_id == schedule_id
+        && event_version == schedule_version
+        && event_symbol == symbol
+        && event_from == u64::try_from(effective_from).unwrap_or_default()
+        && event_to == effective_to.and_then(|value| u64::try_from(value).ok())
+        && event_maker == maker_rate
+        && event_taker == taker_rate
+        && u64::try_from(effective_from)
+            .is_ok_and(|from| from > 0 && from <= execution_timestamp_ms)
+        && effective_to
+            .is_none_or(|to| u64::try_from(to).is_ok_and(|end| execution_timestamp_ms < end))
+        && u64::try_from(source_timestamp)
+            .is_ok_and(|timestamp| timestamp > 0 && timestamp <= execution_timestamp_ms)
+        && local_cursor > 0
+        && provider_cursor > 0
+        && !source_record_id.trim().is_empty()
+        && maker_rate.is_finite()
+        && taker_rate.is_finite()
+        && (0.0..=0.1).contains(&maker_rate)
+        && (0.0..=0.1).contains(&taker_rate);
+    let quote_currency = symbol.rsplit_once('-').map(|(_, quote)| quote);
+    let selected_rate = if order_class == "maker" {
+        maker_rate
+    } else {
+        taker_rate
+    };
+    let expected_fee = -(quantity * price * selected_rate);
+    let fee_matches = quote_currency == Some(fee_currency)
+        && fee.is_finite()
+        && expected_fee.is_finite()
+        && (fee - expected_fee).abs() <= 1e-9 * fee.abs().max(expected_fee.abs()).max(1.0);
+    let stored = StoredExactFinancialEvent {
+        local_cursor: u64::try_from(local_cursor)?,
+        source_system,
+        source_epoch,
+        provider_cursor: u64::try_from(provider_cursor)?,
+        source_record_id,
+        source_timestamp_utc_ms: u64::try_from(source_timestamp)?,
+        event,
+    };
+    if schedule_matches && fee_matches {
+        Ok(("matched", Some(stored)))
+    } else {
+        Ok(("mismatched_source_record", Some(stored)))
+    }
 }
 
 fn validate_financial_evidence(event: &FinancialEvidenceEvent) -> Result<(), String> {
@@ -1553,6 +2035,8 @@ fn open_ledger(path: &PathBuf) -> anyhow::Result<Connection> {
          );
          CREATE INDEX IF NOT EXISTS financial_evidence_source_page
              ON financial_evidence_events(source_system, source_epoch, provider_cursor);
+         CREATE INDEX IF NOT EXISTS financial_evidence_record_lookup
+             ON financial_evidence_events(source_record_id, source_cursor);
          CREATE TABLE IF NOT EXISTS financial_fee_schedules (
              fee_schedule_id TEXT NOT NULL,
              fee_schedule_version TEXT NOT NULL,
@@ -2140,6 +2624,10 @@ fn router_with_path(market: Arc<MarketData>, ledger_path: PathBuf) -> Router {
             "/internal/financial/fee-schedules",
             get(effective_fee_schedules),
         )
+        .route(
+            "/internal/financial/settled-executions",
+            get(settled_execution_evidence),
+        )
         .with_state(state)
 }
 
@@ -2231,6 +2719,23 @@ mod tests {
     #[test]
     fn effective_fee_schedule_lookup_is_bounded_and_fails_closed_for_overlap() {
         let path = temp_db("effective-fee-schedule");
+        append_financial_evidence_sync(
+            &path,
+            &financial_event(
+                "prior-schedule-event",
+                99,
+                FinancialEvidencePayload::FeeSchedule {
+                    fee_schedule_id: "prior-fees".into(),
+                    fee_schedule_version: "v1".into(),
+                    symbol: "SOL-USDT".into(),
+                    effective_from_utc_ms: 1_000,
+                    effective_to_utc_ms: None,
+                    maker_rate: 0.001,
+                    taker_rate: 0.002,
+                },
+            ),
+        )
+        .unwrap();
         append_financial_evidence_sync(&path, &fixture_fee_schedule()).unwrap();
         let mut db = open_ledger(&path).unwrap();
         let tx = db.transaction().unwrap();
@@ -2246,7 +2751,7 @@ mod tests {
         let matched =
             effective_fee_schedule_snapshot(&path, &["BTC-USDT".into(), "ETH-USDT".into()], 1_500)
                 .unwrap();
-        assert_eq!(matched.observed_max_cursor, 5_001);
+        assert_eq!(matched.observed_max_cursor, 5_002);
         assert_eq!(
             matched.schedules.len(),
             2,
@@ -2671,6 +3176,153 @@ mod tests {
             FinancialEvidencePayload::SettledExecution { fee, execution_origin, .. }
                 if *fee == -0.021 && execution_origin == "market_match"
         ));
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn settled_execution_lookup_joins_exact_fill_and_effective_fee_schedule() {
+        let path = temp_db("exact-settled-execution");
+        let order = request(Some("exact-execution-order"), 1.0);
+        let response = commit_match_with_config(
+            &path,
+            "exact-execution-order",
+            &request_fingerprint(&order),
+            &order,
+            match_book(&order, &book(), request_fingerprint(&order)),
+            Some(SimulatorFeeScheduleConfig {
+                fee_schedule_id: "paper-configured-fees".into(),
+                fee_schedule_version: "paper-config-v1".into(),
+                maker_rate: 0.001,
+                taker_rate: 0.002,
+            }),
+            Some(("paper-default".into(), 10_000.0)),
+        )
+        .unwrap();
+        let execution_id = response.fills[0]
+            .source_execution_id
+            .clone()
+            .expect("committed fill has a stable execution ID");
+        let match_epoch = response.source_epoch.clone().unwrap();
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "UPDATE financial_evidence_meta SET source_epoch='financial-evidence-epoch' WHERE id=1",
+                [],
+            )
+            .unwrap();
+        let evidence = read_settled_execution_evidence(&path, &[execution_id.clone()]).unwrap();
+        assert_eq!(evidence.match_ledger_epoch, match_epoch);
+        assert_eq!(
+            evidence.financial_evidence_epoch,
+            "financial-evidence-epoch"
+        );
+        assert_ne!(
+            evidence.match_ledger_epoch,
+            evidence.financial_evidence_epoch
+        );
+        assert_eq!(evidence.executions.len(), 1);
+        let entry = &evidence.executions[0];
+        assert_eq!(entry.execution_id, execution_id);
+        assert_eq!(entry.execution_status, "matched");
+        assert_eq!(entry.fee_schedule_status, "matched");
+        assert_eq!(entry.match_fill_cursor, response.fills[0].source_cursor);
+        assert_eq!(entry.match_symbol.as_deref(), Some("BTC-USDT"));
+        assert_eq!(entry.match_side.as_deref(), Some("buy"));
+        assert_eq!(entry.match_quantity, Some(response.fills[0].quantity));
+        assert_eq!(entry.match_price, Some(response.fills[0].price));
+        let settlement = entry.settlement.as_ref().unwrap();
+        assert_eq!(settlement.source_record_id, execution_id);
+        assert_eq!(
+            settlement.provider_cursor,
+            response.fills[0].source_cursor.unwrap()
+        );
+        assert!(settlement.local_cursor <= evidence.observed_max_cursor);
+        let schedule = entry.fee_schedule.as_ref().unwrap();
+        assert_eq!(
+            schedule.source_record_id,
+            "configured-fee-schedule:paper-configured-fees:paper-config-v1:BTC-USDT"
+        );
+        assert!(schedule.local_cursor <= evidence.observed_max_cursor);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn settled_execution_lookup_fails_closed_for_missing_or_corrupt_lineage() {
+        let path = temp_db("corrupt-settled-execution");
+        let order = request(Some("corrupt-execution-order"), 1.0);
+        let response = commit_match_with_config(
+            &path,
+            "corrupt-execution-order",
+            &request_fingerprint(&order),
+            &order,
+            match_book(&order, &book(), request_fingerprint(&order)),
+            Some(SimulatorFeeScheduleConfig {
+                fee_schedule_id: "paper-configured-fees".into(),
+                fee_schedule_version: "paper-config-v1".into(),
+                maker_rate: 0.001,
+                taker_rate: 0.002,
+            }),
+            Some(("paper-default".into(), 10_000.0)),
+        )
+        .unwrap();
+        let execution_id = response.fills[0].source_execution_id.as_deref().unwrap();
+        let mut connection = open_ledger(&path).unwrap();
+        let transaction = connection.transaction().unwrap();
+        let event_json: String = transaction
+            .query_row(
+                "SELECT event_json FROM financial_evidence_events WHERE source_record_id=?1",
+                [execution_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut event: serde_json::Value = serde_json::from_str(&event_json).unwrap();
+        event["quantity"] = serde_json::json!(0.5);
+        transaction
+            .execute(
+                "UPDATE financial_evidence_events SET event_json=?1 WHERE source_record_id=?2",
+                params![serde_json::to_string(&event).unwrap(), execution_id],
+            )
+            .unwrap();
+        transaction.commit().unwrap();
+
+        let evidence = read_settled_execution_evidence(&path, &[execution_id.to_owned()]).unwrap();
+        assert_eq!(
+            evidence.executions[0].execution_status,
+            "mismatched_source_record"
+        );
+        let missing =
+            read_settled_execution_evidence(&path, &["paper-match-absent".into()]).unwrap();
+        assert_eq!(missing.executions[0].execution_status, "missing");
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn exact_record_id_lookup_index_is_added_for_existing_financial_ledgers() {
+        let path = temp_db("record-id-index-migration");
+        let connection = open_ledger(&path).unwrap();
+        connection
+            .execute("DROP INDEX financial_evidence_record_lookup", [])
+            .unwrap();
+        drop(connection);
+
+        let connection = open_ledger(&path).unwrap();
+        let plan = connection
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT source_cursor FROM financial_evidence_events
+                 WHERE source_record_id=?1
+                 ORDER BY source_cursor LIMIT 2",
+            )
+            .unwrap()
+            .query_map(["paper-match-1204-0"], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            plan.iter()
+                .any(|detail| detail.contains("financial_evidence_record_lookup")),
+            "exact execution lookups should use the source-record index: {plan:?}"
+        );
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
 

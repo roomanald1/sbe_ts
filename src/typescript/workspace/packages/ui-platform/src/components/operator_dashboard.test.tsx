@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
+import { CompactTable } from './compact_operator.tsx';
 import {
   OperatorMetricStrip,
   OperatorPanel,
@@ -10,6 +11,27 @@ import {
 } from './operator_dashboard.tsx';
 
 describe('shared operator dashboard components', () => {
+  it('renders the labelled compact table inside a non-scrolling structural wrapper', () => {
+    const html = renderToStaticMarkup(
+      createElement(CompactTable, {
+        label: 'Open positions',
+        children: createElement(
+          'tbody',
+          null,
+          createElement('tr', null, createElement('td', null, 'BTC-USD')),
+        ),
+      }),
+    );
+
+    assert.match(html, /class="operator-compact-table-scroll"/);
+    assert.match(
+      html,
+      /<table class="operator-compact-table" aria-label="Open positions">/,
+    );
+    assert.match(html, /<td>BTC-USD<\/td>/);
+    assert.doesNotMatch(html, /overflow:/);
+  });
+
   it('renders a labelled panel with optional context, state, and footer', () => {
     const html = renderToStaticMarkup(
       createElement(OperatorPanel, {
@@ -29,6 +51,18 @@ describe('shared operator dashboard components', () => {
     assert.match(html, /data-tone="positive"/);
     assert.match(html, /No verified intervals available/);
     assert.match(html, /Last checked 12s ago/);
+  });
+
+  it('allows a nested panel to flow content into its outer scroll owner', () => {
+    const html = renderToStaticMarkup(
+      createElement(OperatorPanel, {
+        title: 'Nested diagnostics',
+        bodyScrollable: false,
+        children: createElement('p', null, 'Scrollable by the parent'),
+      }),
+    );
+    assert.match(html, /operator-panel--flow-body/);
+    assert.match(html, /operator-panel__body operator-panel__body--flow/);
   });
 
   it('keeps metric labels and caller-provided unavailable values explicit', () => {

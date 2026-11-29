@@ -4,6 +4,8 @@ use futures_util::{Stream, StreamExt, stream};
 use http_body_util::BodyExt;
 use rsocket_rust::{Client, prelude::*, utils::EchoRSocket};
 use rsocket_rust_transport_websocket::{WebsocketClientTransport, WebsocketServerTransport};
+use rusqlite::OptionalExtension;
+use sha2::Digest;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
@@ -12,13 +14,15 @@ use std::{
     time::Duration,
 };
 use strategy::{
-    MAX_REPLAY_SIGNALS, ScoutCandidateBatch, ScoutCandidateBatchResult, ScoutCoordinatorRequest,
-    ScoutCoordinatorResponse, ScoutCoordinatorRouteCommand, ScoutCoordinatorRouteResult,
-    ScoutDataUpdate, ScoutFeedbackAcknowledgement, ScoutStreamEnvelope, ScoutStreamSubscription,
+    MAX_REPLAY_SIGNALS, ScoutCandidateBatch, ScoutCandidateBatchDurableResult,
+    ScoutCandidateBatchResult, ScoutCoordinatorRequest, ScoutCoordinatorResponse,
+    ScoutCoordinatorRouteCommand, ScoutCoordinatorRouteResult, ScoutDataUpdate,
+    ScoutFeedbackAcknowledgement, ScoutStreamEnvelope, ScoutStreamSubscription,
     ScoutWorkAssignment, ScoutWorkDecision, ScoutWorkMode, ScoutWorkResult, ScoutWorkerHttpMethod,
     ScoutWorkerRequest, ScoutWorkerResponse, ScoutWorkerRouteCommand, ScoutWorkerRouteResult,
     Strategy, StrategyProfile, StrategyReplayPoint, StrategyReplayRequest, StrategyReplayResponse,
-    request_scout_service_route_with_timeouts,
+    canonical_scout_candidate_batch_payload_hash, hex_scout_candidate_batch_payload_hash,
+    request_scout_service_route_with_timeouts, serialize_scout_candidate_batch_durable,
 };
 use tokio::sync::{Mutex as AsyncMutex, Semaphore, broadcast, oneshot};
 use tower::ServiceExt;
@@ -35,6 +39,8 @@ const DEFAULT_OUTCOMES_WORKER_TIMEOUT_MS: usize = 60_000;
 // Replay reads walk durable per-worker SQLite history and can be much slower
 // than the small live coordinator routes, especially during concurrent scans.
 const DEFAULT_REPLAY_WORKER_TIMEOUT_MS: usize = 120_000;
+const DEFAULT_DECISION_FUNNEL_WORKER_TIMEOUT_MS: usize = 8_000;
+const MAX_SCOUT_WORKER_ROUTE_FANOUT: usize = 8;
 const MAX_REPLAY_TOTAL_SIGNALS: usize = 10_000;
 const MAX_REPLAY_TOTAL_PAGES: usize = 128;
 const MAX_REPLAY_TOTAL_RECORDS_SCANNED: usize = 524_288;
@@ -47,6 +53,9 @@ const MAX_CONTEXT_COVERAGE_ROWS: usize = 2_048;
 const MAX_CONTEXT_EVIDENCE_REQUEST_ROWS: usize = 4_096;
 const MAX_CONTEXT_MATCHING_REQUESTS_PER_ROW: usize = 32;
 const MAX_ACTIVE_SCOUT_ACTIVITY_ITEMS: usize = 512;
+const MAX_CANDIDATE_BATCH_RECEIPTS: usize = 4_096;
+const MAX_CANDIDATE_BATCH_RECEIPT_BYTES: usize = 64 * 1024 * 1024;
+const CANDIDATE_BATCH_RECEIPT_TTL_MS: u64 = 7 * 24 * 60 * 60 * 1_000;
 const MAX_REPLAY_ATTEMPTS: u32 = 5;
 const REPLAY_RETRY_BASE_MS: u64 = 5_000;
 const REPLAY_RETRY_MAX_MS: u64 = 60 * 60 * 1_000;
@@ -754,6 +763,8 @@ pub struct ScoutCoordinator {
     evidence_request_gate: Arc<Semaphore>,
     scout_updates: Arc<ScoutUpdateHub>,
     recent_scout_activity: Arc<AsyncMutex<Vec<serde_json::Value>>>,
+    candidate_batch_receipts: Arc<AsyncMutex<rusqlite::Connection>>,
+    candidate_batch_gates: Arc<AsyncMutex<HashMap<String, std::sync::Weak<AsyncMutex<()>>>>>,
 }
 
 impl ScoutCoordinator {
@@ -767,6 +778,23 @@ impl ScoutCoordinator {
         local_router: Router,
     ) -> Result<Self, String> {
         let worker_endpoints = parse_worker_endpoints(worker_endpoints)?;
+        let receipt_connection = if state.path.as_os_str().is_empty() {
+            rusqlite::Connection::open_in_memory().map_err(|error| error.to_string())?
+        } else {
+            crate::open_state_db(&state.path)?
+        };
+        receipt_connection
+            .execute_batch(
+                "CREATE TABLE IF NOT EXISTS learning_scout_candidate_receipts (
+                    request_id TEXT PRIMARY KEY,
+                    payload_hash BLOB NOT NULL,
+                    result_json BLOB,
+                    completed_at_ms INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS learning_scout_candidate_receipts_completed
+                    ON learning_scout_candidate_receipts(completed_at_ms);",
+            )
+            .map_err(|error| error.to_string())?;
         Ok(Self {
             state,
             local_router,
@@ -806,6 +834,8 @@ impl ScoutCoordinator {
             evidence_request_gate: Arc::new(Semaphore::new(4)),
             scout_updates: ScoutUpdateHub::new(),
             recent_scout_activity: Arc::new(AsyncMutex::new(Vec::new())),
+            candidate_batch_receipts: Arc::new(AsyncMutex::new(receipt_connection)),
+            candidate_batch_gates: Arc::new(AsyncMutex::new(HashMap::new())),
         })
     }
 
@@ -974,12 +1004,240 @@ impl ScoutCoordinator {
         &self,
         request: ScoutCandidateBatch,
     ) -> anyhow::Result<ScoutCandidateBatchResult> {
+        Ok(self.coordinate_durable(request).await?.result)
+    }
+
+    async fn coordinate_durable(
+        &self,
+        request: ScoutCandidateBatch,
+    ) -> anyhow::Result<ScoutCandidateBatchDurableResult> {
         if request.request_id.trim().is_empty() {
             bail!("Scout batch request ID is required");
         }
         if request.signals.len() > self.max_batch_signals {
             bail!("Scout batch exceeds the configured signal limit");
         }
+        let payload = serialize_scout_candidate_batch_durable(&request)?;
+        anyhow::ensure!(
+            payload.len() <= self.max_batch_bytes,
+            "Scout candidate batch exceeds the configured payload limit"
+        );
+        let canonical_hash = canonical_scout_candidate_batch_payload_hash(&request)?;
+        let legacy_hash = sha2::Sha256::digest(&payload).to_vec();
+        let gate = self.candidate_batch_gate(&request.request_id).await;
+        let _guard = gate.lock().await;
+        if let Some(result) = self
+            .candidate_batch_receipt(&request.request_id, &canonical_hash, &legacy_hash)
+            .await?
+        {
+            return Ok(ScoutCandidateBatchDurableResult {
+                result: result.0,
+                payload_hash: hex_scout_candidate_batch_payload_hash(&result.1),
+            });
+        }
+        let receipt_hash = self
+            .begin_candidate_batch_receipt(&request.request_id, &canonical_hash, &legacy_hash)
+            .await?;
+        let result = self.coordinate_candidate_batch(request).await?;
+        self.complete_candidate_batch_receipt(&result.request_id, &receipt_hash, &result)
+            .await?;
+        Ok(ScoutCandidateBatchDurableResult {
+            result,
+            payload_hash: hex_scout_candidate_batch_payload_hash(&receipt_hash),
+        })
+    }
+
+    async fn coordinate_legacy_candidate_batch(
+        &self,
+        request: ScoutCandidateBatch,
+    ) -> anyhow::Result<ScoutCandidateBatchResult> {
+        if request.request_id.trim().is_empty() {
+            bail!("Scout batch request ID is required");
+        }
+        if request.signals.len() > self.max_batch_signals {
+            bail!("Scout batch exceeds the configured signal limit");
+        }
+        self.coordinate_candidate_batch(request).await
+    }
+
+    async fn candidate_batch_gate(&self, request_id: &str) -> Arc<AsyncMutex<()>> {
+        let mut gates = self.candidate_batch_gates.lock().await;
+        gates.retain(|_, gate| gate.strong_count() > 0);
+        if let Some(gate) = gates.get(request_id).and_then(std::sync::Weak::upgrade) {
+            return gate;
+        }
+        let gate = Arc::new(AsyncMutex::new(()));
+        gates.insert(request_id.to_owned(), Arc::downgrade(&gate));
+        gate
+    }
+
+    async fn candidate_batch_receipt(
+        &self,
+        request_id: &str,
+        canonical_hash: &[u8],
+        legacy_hash: &[u8],
+    ) -> anyhow::Result<Option<(ScoutCandidateBatchResult, Vec<u8>)>> {
+        let connection = self.candidate_batch_receipts.lock().await;
+        let stored = connection
+            .query_row(
+                "SELECT payload_hash, result_json
+                 FROM learning_scout_candidate_receipts WHERE request_id = ?1",
+                [request_id],
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Option<Vec<u8>>>(1)?)),
+            )
+            .optional()?;
+        let Some((stored_hash, result_json)) = stored else {
+            return Ok(None);
+        };
+        anyhow::ensure!(
+            stored_hash == canonical_hash || stored_hash == legacy_hash,
+            "Scout candidate request ID was reused with a different payload"
+        );
+        if let Some(result_json) = result_json {
+            return Ok(Some((serde_json::from_slice(&result_json)?, stored_hash)));
+        }
+        // A durable pending receipt means an earlier coordinator attempt may
+        // have stopped after some stable assignment IDs were published. The
+        // exact same payload is safe to resume; worker result rows deduplicate
+        // those assignment IDs and reject changed assignment payloads.
+        Ok(None)
+    }
+
+    async fn begin_candidate_batch_receipt(
+        &self,
+        request_id: &str,
+        canonical_hash: &[u8],
+        legacy_hash: &[u8],
+    ) -> anyhow::Result<Vec<u8>> {
+        let mut connection = self.candidate_batch_receipts.lock().await;
+        let transaction = connection.transaction()?;
+        let now_ms = crate::now_ms();
+        let ttl_cutoff = now_ms.saturating_sub(CANDIDATE_BATCH_RECEIPT_TTL_MS);
+        transaction.execute(
+            "DELETE FROM learning_scout_candidate_receipts
+             WHERE completed_at_ms IS NOT NULL AND completed_at_ms < ?1",
+            [ttl_cutoff.min(i64::MAX as u64) as i64],
+        )?;
+        let existing_hash = transaction
+            .query_row(
+                "SELECT payload_hash FROM learning_scout_candidate_receipts WHERE request_id = ?1",
+                [request_id],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?;
+        if let Some(existing_hash) = existing_hash {
+            anyhow::ensure!(
+                existing_hash == canonical_hash || existing_hash == legacy_hash,
+                "Scout candidate request ID was reused with a different payload"
+            );
+            transaction.commit()?;
+            return Ok(existing_hash);
+        }
+        let (row_count, response_bytes) = transaction.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(length(result_json)), 0)
+             FROM learning_scout_candidate_receipts",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+        )?;
+        if row_count as usize >= MAX_CANDIDATE_BATCH_RECEIPTS
+            || response_bytes as usize >= MAX_CANDIDATE_BATCH_RECEIPT_BYTES
+        {
+            bail!("Learning Scout candidate receipt store is full; retry remains pending");
+        }
+        transaction.execute(
+            "INSERT INTO learning_scout_candidate_receipts
+                 (request_id, payload_hash, result_json, completed_at_ms)
+             VALUES (?1, ?2, NULL, NULL)",
+            rusqlite::params![request_id, canonical_hash],
+        )?;
+        transaction.commit()?;
+        Ok(canonical_hash.to_vec())
+    }
+
+    async fn complete_candidate_batch_receipt(
+        &self,
+        request_id: &str,
+        payload_hash: &[u8],
+        result: &ScoutCandidateBatchResult,
+    ) -> anyhow::Result<()> {
+        let result_json = serde_json::to_vec(result)?;
+        anyhow::ensure!(
+            result_json.len() <= MAX_CANDIDATE_BATCH_RECEIPT_BYTES,
+            "Learning Scout candidate result exceeds its durable receipt byte bound"
+        );
+        let connection = self.candidate_batch_receipts.lock().await;
+        let other_response_bytes = connection.query_row(
+            "SELECT COALESCE(SUM(length(result_json)), 0)
+             FROM learning_scout_candidate_receipts WHERE request_id != ?1",
+            [request_id],
+            |row| row.get::<_, i64>(0),
+        )? as usize;
+        anyhow::ensure!(
+            other_response_bytes.saturating_add(result_json.len())
+                <= MAX_CANDIDATE_BATCH_RECEIPT_BYTES,
+            "Learning Scout candidate receipt store is full; retry remains pending"
+        );
+        let updated = connection.execute(
+            "UPDATE learning_scout_candidate_receipts
+             SET result_json = ?3, completed_at_ms = ?4
+             WHERE request_id = ?1 AND payload_hash = ?2",
+            rusqlite::params![
+                request_id,
+                payload_hash,
+                result_json,
+                crate::now_ms().min(i64::MAX as u64) as i64
+            ],
+        )?;
+        anyhow::ensure!(
+            updated == 1,
+            "Learning Scout candidate receipt changed before completion"
+        );
+        Ok(())
+    }
+
+    async fn acknowledge_candidate_batch(
+        &self,
+        request_id: &str,
+        payload_hash_hex: &str,
+    ) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            payload_hash_hex.len() == 64
+                && payload_hash_hex
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit()),
+            "Learning Scout candidate acknowledgement hash is invalid"
+        );
+        let payload_hash = (0..payload_hash_hex.len())
+            .step_by(2)
+            .map(|index| u8::from_str_radix(&payload_hash_hex[index..index + 2], 16))
+            .collect::<Result<Vec<_>, _>>()?;
+        let connection = self.candidate_batch_receipts.lock().await;
+        let stored_hash = connection
+            .query_row(
+                "SELECT payload_hash FROM learning_scout_candidate_receipts WHERE request_id = ?1",
+                [request_id],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?;
+        if let Some(stored_hash) = stored_hash {
+            anyhow::ensure!(
+                stored_hash == payload_hash,
+                "Learning Scout candidate acknowledgement payload hash does not match"
+            );
+            connection.execute(
+                "DELETE FROM learning_scout_candidate_receipts
+                 WHERE request_id = ?1 AND payload_hash = ?2",
+                rusqlite::params![request_id, payload_hash],
+            )?;
+        }
+        // An acknowledgement for an already expired receipt is idempotent.
+        Ok(())
+    }
+
+    async fn coordinate_candidate_batch(
+        &self,
+        request: ScoutCandidateBatch,
+    ) -> anyhow::Result<ScoutCandidateBatchResult> {
         if !self.enabled {
             return Ok(ScoutCandidateBatchResult {
                 request_id: request.request_id,
@@ -1020,22 +1278,22 @@ impl ScoutCoordinator {
                     })?;
                 let candidate = candidates_for_profile(signal, &profile)?;
                 for candidate in candidate {
-                    if assignments.len() >= self.max_assignments {
-                        bail!("Scout batch exceeds the configured assignment limit");
-                    }
                     let direction = candidate["direction"].as_str().unwrap_or("neutral");
-                    let assignment_id = format!(
-                        "{}:{}:{}:{}:{}:{}",
-                        request.request_id,
-                        signal_index,
-                        symbol,
-                        strategy.as_str(),
-                        profile.profile_id,
-                        direction
-                    );
-                    let evidence =
-                        walk_forward_evidence(&state, &profile, signal_timestamp_ms(signal));
                     if request.mode == ScoutWorkMode::EvidenceOnly {
+                        if assignments.len() >= self.max_assignments {
+                            bail!("Scout batch exceeds the configured assignment limit");
+                        }
+                        let assignment_id = format!(
+                            "{}:{}:{}:{}:{}:{}",
+                            request.request_id,
+                            signal_index,
+                            symbol,
+                            strategy.as_str(),
+                            profile.profile_id,
+                            direction
+                        );
+                        let evidence =
+                            walk_forward_evidence(&state, &profile, signal_timestamp_ms(signal));
                         results.push(ScoutWorkResult {
                             assignment_id,
                             strategy,
@@ -1051,104 +1309,147 @@ impl ScoutCoordinator {
                         .or_else(|| signal["market_regime"].as_str())
                         .filter(|value| matches!(*value, "range" | "trend" | "volatile" | "mixed"))
                         .unwrap_or("unknown");
-                    let horizon = candidate["horizon_seconds"]
-                        .as_u64()
-                        .map(|value| value.to_string())
-                        .unwrap_or_else(|| "default".into());
                     let direction_scope = candidate
                         .get("direction")
                         .or_else(|| signal.get("direction"))
                         .and_then(serde_json::Value::as_str)
                         .and_then(context_direction_scope);
-                    let cohort_key = match direction_scope {
-                        Some(direction) => format!(
-                            "{}|{}|profile:{}|regime:{}|horizon:{}|direction:{}",
-                            profile.symbol,
-                            profile.strategy,
-                            profile.profile_id,
-                            regime,
-                            horizon,
-                            direction
-                        ),
-                        None => format!(
-                            "{}|{}|profile:{}|regime:{}|horizon:{}",
-                            profile.symbol, profile.strategy, profile.profile_id, regime, horizon
-                        ),
+                    let Some(direction_scope) = direction_scope else {
+                        continue;
                     };
-                    let freshness = priority_snapshot
-                        .get(&cohort_key)
-                        .and_then(|coverage| coverage["freshnessStatus"].as_str())
-                        .unwrap_or("missing");
-                    let evidence_permit = if request.mode == ScoutWorkMode::Evaluate
-                        && matches!(freshness, "missing" | "stale")
-                        && evidence_requests_scheduled < MAX_EVIDENCE_REQUESTS_PER_BATCH
-                    {
-                        self.evidence_request_gate.clone().try_acquire_owned().ok()
-                    } else {
-                        None
-                    };
-                    let evidence_key = crate::evidence_request_key_with_direction(
-                        &profile.symbol,
-                        &profile.strategy,
-                        &profile.profile_id,
+                    let horizon_scopes = profile_direction_horizon_scopes(
+                        &priority_snapshot,
+                        &profile,
                         regime,
-                        &horizon,
                         direction_scope,
                     );
-                    let should_schedule_evidence = evidence_permit.is_some()
-                        && evidence_requests_scheduled < MAX_EVIDENCE_REQUESTS_PER_BATCH;
-                    let should_reconcile_fresh_evidence = freshness == "fresh";
-                    let evidence_request_id = if request.mode == ScoutWorkMode::Evaluate
-                        && (should_schedule_evidence || should_reconcile_fresh_evidence)
-                    {
+                    let explicit_horizon = candidate["horizon_seconds"].as_u64();
+
+                    // Fresh scopes are used only to reconcile an already
+                    // requested gain transition. They do not create worker
+                    // assignments or new evidence requests.
+                    for scope in horizon_scopes.iter().filter(|scope| {
+                        scope.freshness == "fresh"
+                            && explicit_horizon
+                                .is_none_or(|horizon| horizon == scope.horizon_seconds)
+                    }) {
+                        let horizon = scope.horizon_seconds.to_string();
+                        let evidence_key = crate::evidence_request_key_with_direction(
+                            &profile.symbol,
+                            &profile.strategy,
+                            &profile.profile_id,
+                            regime,
+                            &horizon,
+                            Some(direction_scope),
+                        );
+                        if !state.evidence_requests.contains_key(&evidence_key) {
+                            continue;
+                        }
                         let previous_request = state.evidence_requests.get(&evidence_key).cloned();
-                        let id = crate::schedule_evidence_request_with_direction(
+                        let _ = crate::schedule_evidence_request_with_direction(
                             &mut state,
                             &profile.symbol,
                             &profile.strategy,
                             &profile.profile_id,
                             regime,
                             &horizon,
-                            direction_scope,
-                            freshness,
+                            Some(direction_scope),
+                            "fresh",
                             crate::now_ms(),
                         );
                         let mut changed =
                             state.evidence_requests.get(&evidence_key) != previous_request.as_ref();
-                        if freshness == "fresh" {
-                            changed |= crate::record_evidence_gain_request_completion(
+                        changed |= crate::record_evidence_gain_request_completion(
+                            &mut state,
+                            &evidence_key,
+                            crate::now_ms(),
+                        );
+                        evidence_requests_changed |= changed;
+                    }
+
+                    for scope in horizon_scopes.iter().filter(|scope| {
+                        matches!(scope.freshness.as_str(), "missing" | "stale")
+                            && explicit_horizon
+                                .is_none_or(|horizon| horizon == scope.horizon_seconds)
+                    }) {
+                        if assignments.len() >= self.max_assignments {
+                            bail!("Scout batch exceeds the configured assignment limit");
+                        }
+                        let horizon = scope.horizon_seconds.to_string();
+                        let mut candidate = candidate.clone();
+                        candidate["horizon_seconds"] = serde_json::json!(scope.horizon_seconds);
+                        let assignment_id = format!(
+                            "{}:{}:{}:{}:{}:{}:{}",
+                            request.request_id,
+                            signal_index,
+                            symbol,
+                            strategy.as_str(),
+                            profile.profile_id,
+                            direction,
+                            horizon,
+                        );
+                        let evidence =
+                            walk_forward_evidence(&state, &profile, signal_timestamp_ms(signal));
+                        let evidence_permit =
+                            if evidence_requests_scheduled < MAX_EVIDENCE_REQUESTS_PER_BATCH {
+                                self.evidence_request_gate.clone().try_acquire_owned().ok()
+                            } else {
+                                None
+                            };
+                        let should_schedule_evidence = evidence_permit.is_some()
+                            && evidence_requests_scheduled < MAX_EVIDENCE_REQUESTS_PER_BATCH;
+                        let evidence_key = crate::evidence_request_key_with_direction(
+                            &profile.symbol,
+                            &profile.strategy,
+                            &profile.profile_id,
+                            regime,
+                            &horizon,
+                            Some(direction_scope),
+                        );
+                        let evidence_request_id = if should_schedule_evidence {
+                            let previous_request =
+                                state.evidence_requests.get(&evidence_key).cloned();
+                            let id = crate::schedule_evidence_request_with_direction(
                                 &mut state,
-                                &evidence_key,
+                                &profile.symbol,
+                                &profile.strategy,
+                                &profile.profile_id,
+                                regime,
+                                &horizon,
+                                Some(direction_scope),
+                                &scope.freshness,
                                 crate::now_ms(),
                             );
-                        }
-                        if id.is_some() {
-                            evidence_requests_scheduled += 1;
-                        }
-                        if let Some(id) = id.as_deref() {
-                            changed |=
-                                crate::start_evidence_request(&mut state, id, crate::now_ms());
-                        }
-                        evidence_requests_changed |= changed;
-                        id
-                    } else {
-                        None
-                    };
-                    let evidence_permit = evidence_request_id.as_ref().and(evidence_permit);
-                    assignments.push((
-                        ScoutWorkAssignment {
-                            assignment_id,
-                            strategy,
-                            mode: request.mode,
-                            symbol: symbol.to_owned(),
-                            parameters: profile.parameters.clone(),
-                            candidate,
-                        },
-                        profile.clone(),
-                        evidence,
-                        evidence_request_id,
-                        evidence_permit,
-                    ));
+                            let mut changed = state.evidence_requests.get(&evidence_key)
+                                != previous_request.as_ref();
+                            if id.is_some() {
+                                evidence_requests_scheduled += 1;
+                            }
+                            if let Some(id) = id.as_deref() {
+                                changed |=
+                                    crate::start_evidence_request(&mut state, id, crate::now_ms());
+                            }
+                            evidence_requests_changed |= changed;
+                            id
+                        } else {
+                            None
+                        };
+                        let evidence_permit = evidence_request_id.as_ref().and(evidence_permit);
+                        assignments.push((
+                            ScoutWorkAssignment {
+                                assignment_id,
+                                strategy,
+                                mode: request.mode,
+                                symbol: symbol.to_owned(),
+                                parameters: profile.parameters.clone(),
+                                candidate,
+                            },
+                            profile.clone(),
+                            evidence,
+                            evidence_request_id,
+                            evidence_permit,
+                        ));
+                    }
                 }
             }
         }
@@ -2002,6 +2303,9 @@ impl ScoutCoordinator {
         }
         let targets = self.route_targets(&command).await?;
         if targets.is_empty() {
+            if command.path.split('?').next() == Some("/decision-funnel") {
+                return Ok(aggregate_decision_funnel_route(command, Vec::new()));
+            }
             return Ok(ScoutCoordinatorRouteResult {
                 request_id: command.request_id,
                 status: 204,
@@ -2010,19 +2314,27 @@ impl ScoutCoordinator {
         }
         let parallel_route = matches!(
             command.path.split('?').next(),
-            Some("/outcomes" | "/replay/outcomes" | "/replay/searches")
+            Some("/outcomes" | "/replay/outcomes" | "/replay/searches" | "/decision-funnel")
         );
         if parallel_route {
             let coordinator = self.clone();
             let route_path = command.path.split('?').next();
-            let timeout = if matches!(route_path, Some("/replay/outcomes" | "/replay/searches")) {
+            let timeout = if route_path == Some("/decision-funnel") {
+                Duration::from_millis(
+                    env_limit(
+                        "LEARNING_DECISION_FUNNEL_WORKER_TIMEOUT_MS",
+                        DEFAULT_DECISION_FUNNEL_WORKER_TIMEOUT_MS,
+                    )
+                    .map_err(|error| anyhow::anyhow!(error))? as u64,
+                )
+            } else if matches!(route_path, Some("/replay/outcomes" | "/replay/searches")) {
                 self.replay_worker_timeout
             } else if route_path == Some("/outcomes") {
                 self.outcomes_worker_timeout
             } else {
                 self.worker_timeout
             };
-            let results = futures_util::future::join_all(targets.into_iter().map(|strategy| {
+            let results = futures_util::stream::iter(targets.into_iter().map(|strategy| {
                 let coordinator = coordinator.clone();
                 let endpoint = self.worker_endpoints.get(strategy.as_str()).cloned();
                 let payload = command.payload.clone();
@@ -2060,6 +2372,8 @@ impl ScoutCoordinator {
                     })
                 }
             }))
+            .buffer_unordered(MAX_SCOUT_WORKER_ROUTE_FANOUT)
+            .collect::<Vec<_>>()
             .await;
             return Ok(aggregate_route_results(command, results));
         }
@@ -2375,6 +2689,7 @@ impl ScoutCoordinator {
         if path == "/outcomes"
             || path == "/replay/outcomes"
             || path == "/replay/searches"
+            || path == "/decision-funnel"
             || path == "/status"
             || path == "/configuration"
         {
@@ -2601,8 +2916,11 @@ fn learning_route_allowed(path: &str, method: ScoutWorkerHttpMethod) -> bool {
         (method, path),
         (ScoutWorkerHttpMethod::Get, "/profiles")
             | (ScoutWorkerHttpMethod::Get, "/scout-activity")
+            | (ScoutWorkerHttpMethod::Get, "/decision-funnel")
             | (ScoutWorkerHttpMethod::Get, "/decision-snapshot")
             | (ScoutWorkerHttpMethod::Get, "/summary")
+            | (ScoutWorkerHttpMethod::Get, "/evidence-requests")
+            | (ScoutWorkerHttpMethod::Get, "/evidence-gains")
             | (ScoutWorkerHttpMethod::Get, "/scout-replay/paired-returns")
             | (ScoutWorkerHttpMethod::Get, "/scout-replay/runs")
             | (ScoutWorkerHttpMethod::Post, "/profiles")
@@ -2680,6 +2998,9 @@ fn aggregate_route_results(
     results: Vec<ScoutWorkerRouteResult>,
 ) -> ScoutCoordinatorRouteResult {
     let path = command.path.split('?').next().unwrap_or(&command.path);
+    if path == "/decision-funnel" {
+        return aggregate_decision_funnel_route(command, results);
+    }
     if path == "/outcomes" {
         let errors = results
             .iter()
@@ -2743,6 +3064,112 @@ fn aggregate_route_results(
         return aggregated;
     }
     aggregate_route_results_without_replay_failures(command, results)
+}
+
+/// Preserve each worker's source-backed Scout funnel independently. Planner
+/// candidate IDs and Scout decision IDs are worker-local and must not be
+/// deduplicated or summed into a synthetic cross-worker funnel.
+fn aggregate_decision_funnel_route(
+    command: ScoutCoordinatorRouteCommand,
+    results: Vec<ScoutWorkerRouteResult>,
+) -> ScoutCoordinatorRouteResult {
+    let requested_value = |key: &str| {
+        command.path.split_once('?').and_then(|(_, query)| {
+            query.split('&').find_map(|pair| {
+                let (name, value) = pair.split_once('=')?;
+                (name == key).then_some(value)
+            })
+        })
+    };
+    let mut by_strategy = serde_json::Map::new();
+    let mut worker_errors = Vec::new();
+    let mut incomplete_strategies = Vec::new();
+    let mut responded_workers = 0usize;
+    let target_workers = results.len();
+
+    for result in results {
+        let strategy = result.strategy.as_str().to_owned();
+        let mut error_message = None;
+        let mut incomplete_populations = Vec::new();
+        let data = if result.status >= 400 {
+            error_message = Some(
+                result.body["error"]
+                    .as_str()
+                    .unwrap_or("Scout worker funnel request failed")
+                    .to_owned(),
+            );
+            serde_json::Value::Null
+        } else if !result.body["populations"].is_object() {
+            error_message = Some("Scout worker returned no funnel populations".to_owned());
+            serde_json::Value::Null
+        } else {
+            responded_workers += 1;
+            for population in ["planner", "simulatedInstances", "evaluatedOutcomes"] {
+                if result.body["populations"][population]["complete"].as_bool() != Some(true) {
+                    incomplete_populations.push(population);
+                }
+            }
+            if !incomplete_populations.is_empty() {
+                incomplete_strategies.push(serde_json::json!({
+                    "strategy": strategy,
+                    "populations": incomplete_populations,
+                }));
+            }
+            result.body
+        };
+        if let Some(error) = error_message {
+            worker_errors.push(serde_json::json!({
+                "strategy": strategy,
+                "status": result.status,
+                "error": error,
+            }));
+            by_strategy.insert(
+                strategy,
+                serde_json::json!({"status": result.status, "data": null, "error": error}),
+            );
+        } else {
+            by_strategy.insert(
+                strategy,
+                serde_json::json!({"status": result.status, "data": data}),
+            );
+        }
+    }
+
+    let failed_workers = worker_errors.len();
+    let incomplete_workers = incomplete_strategies.len();
+    let complete = target_workers > 0
+        && failed_workers == 0
+        && incomplete_workers == 0
+        && responded_workers == target_workers;
+    let page = requested_value("page").and_then(|value| value.parse::<usize>().ok());
+    let page_size = requested_value("page_size").and_then(|value| value.parse::<usize>().ok());
+    let body = serde_json::json!({
+        "datasetVersion": 1,
+        "source": "learning.scout_decision_funnel_fanout",
+        "requested": {
+            "window": requested_value("window"),
+            "groupBy": requested_value("group_by"),
+            "detailSource": requested_value("detail_source"),
+            "page": page,
+            "pageSize": page_size,
+        },
+        "coverage": {
+            "complete": complete,
+            "targetWorkers": target_workers,
+            "respondedWorkers": responded_workers,
+            "failedWorkers": failed_workers,
+            "incompleteWorkers": incomplete_workers,
+            "incompleteStrategies": incomplete_strategies,
+            "reason": if target_workers == 0 { Some("no_configured_workers") } else { None },
+        },
+        "byStrategy": by_strategy,
+        "workerErrors": worker_errors,
+    });
+    ScoutCoordinatorRouteResult {
+        request_id: command.request_id,
+        status: 200,
+        body,
+    }
 }
 
 fn aggregate_route_results_without_replay_failures(
@@ -3297,6 +3724,58 @@ fn context_direction_scope(direction: &str) -> Option<&'static str> {
     }
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ProfileDirectionHorizonScope {
+    horizon_seconds: u64,
+    freshness: String,
+}
+
+fn profile_direction_horizon_scopes(
+    priority_snapshot: &BTreeMap<String, serde_json::Value>,
+    profile: &StrategyProfile,
+    regime: &str,
+    direction: &str,
+) -> Vec<ProfileDirectionHorizonScope> {
+    let prefix = format!(
+        "{}|{}|profile:{}|regime:{}|horizon:",
+        profile.symbol, profile.strategy, profile.profile_id, regime
+    );
+    let suffix = format!("|direction:{direction}");
+    let mut scopes = BTreeMap::<u64, String>::new();
+    for (key, coverage) in priority_snapshot.range(prefix.clone()..) {
+        if !key.starts_with(&prefix) {
+            break;
+        }
+        let Some(horizon) = key
+            .strip_prefix(&prefix)
+            .and_then(|rest| rest.strip_suffix(&suffix))
+        else {
+            continue;
+        };
+        let Ok(horizon_seconds) = horizon.parse::<u64>() else {
+            continue;
+        };
+        if horizon_seconds == 0 || horizon_seconds.to_string() != horizon {
+            continue;
+        }
+        let Some(freshness) = coverage["freshnessStatus"].as_str() else {
+            continue;
+        };
+        if matches!(freshness, "missing" | "stale" | "fresh") {
+            scopes.insert(horizon_seconds, freshness.to_owned());
+        }
+    }
+    scopes
+        .into_iter()
+        .map(
+            |(horizon_seconds, freshness)| ProfileDirectionHorizonScope {
+                horizon_seconds,
+                freshness,
+            },
+        )
+        .collect()
+}
+
 fn context_walk_forward_coverage(
     context_learning: &serde_json::Value,
     evidence_requests: &[serde_json::Value],
@@ -3605,7 +4084,23 @@ impl RSocket for CoordinatorResponder {
             serde_json::from_slice(data).context("invalid Scout coordinator request")?;
         let result = match request {
             ScoutCoordinatorRequest::CandidateBatch(request) => {
-                ScoutCoordinatorResponse::CandidateBatch(self.0.coordinate(request).await?)
+                ScoutCoordinatorResponse::CandidateBatch(
+                    self.0.coordinate_legacy_candidate_batch(request).await?,
+                )
+            }
+            ScoutCoordinatorRequest::CandidateBatchDurable(request) => {
+                ScoutCoordinatorResponse::CandidateBatchDurable(
+                    self.0.coordinate_durable(request).await?,
+                )
+            }
+            ScoutCoordinatorRequest::CandidateBatchAcknowledged {
+                request_id,
+                payload_hash,
+            } => {
+                self.0
+                    .acknowledge_candidate_batch(&request_id, &payload_hash)
+                    .await?;
+                ScoutCoordinatorResponse::CandidateBatchAcknowledged { request_id }
             }
             ScoutCoordinatorRequest::StrategyReplay(request) => {
                 ScoutCoordinatorResponse::StrategyReplay(self.0.replay_strategy(request).await?)
@@ -3878,6 +4373,192 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn candidate_batch_receipt_is_idempotent_across_restart_and_rejects_changed_payload() {
+        let path = std::env::temp_dir().join(format!(
+            "learning-scout-candidate-receipts-{}-{}.sqlite",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let service = || ServiceState {
+            state: Arc::new(Mutex::new(LearningState::default())),
+            path: path.clone(),
+            state_updates: Arc::new(tokio::sync::Notify::new()),
+        };
+        let coordinator =
+            ScoutCoordinator::new(service(), "live-momentum=ws://127.0.0.1:1", Router::new())
+                .unwrap();
+        let request = ScoutCandidateBatch {
+            request_id: "stable-receipt-source".into(),
+            mode: ScoutWorkMode::Evaluate,
+            signals: vec![serde_json::json!({
+                "symbol":"BTC-USDT",
+                "strategy_candidate":true,
+                "direction":"bullish"
+            })],
+        };
+        let local_canonical_hash = canonical_scout_candidate_batch_payload_hash(&request).unwrap();
+        let first_delivery = coordinator
+            .coordinate_durable(request.clone())
+            .await
+            .unwrap();
+        let first = first_delivery.result.clone();
+        assert_eq!(
+            first_delivery.payload_hash,
+            hex_scout_candidate_batch_payload_hash(&local_canonical_hash),
+            "Strategy and Learning must agree on canonical durable request hash"
+        );
+        let duplicate = coordinator
+            .coordinate_durable(request.clone())
+            .await
+            .unwrap();
+        assert_eq!(duplicate.result, first);
+        assert_eq!(duplicate.payload_hash, first_delivery.payload_hash);
+
+        let legacy_payload = serialize_scout_candidate_batch_durable(&request).unwrap();
+        let legacy_receipt_hash = sha2::Sha256::digest(&legacy_payload).to_vec();
+        coordinator
+            .candidate_batch_receipts
+            .lock()
+            .await
+            .execute(
+                "UPDATE learning_scout_candidate_receipts SET payload_hash=?2 WHERE request_id=?1",
+                rusqlite::params![request.request_id, legacy_receipt_hash],
+            )
+            .unwrap();
+        let legacy_receipt_delivery = coordinator
+            .coordinate_durable(request.clone())
+            .await
+            .unwrap();
+        assert_eq!(legacy_receipt_delivery.result, first);
+        assert_eq!(
+            legacy_receipt_delivery.payload_hash,
+            hex_scout_candidate_batch_payload_hash(&sha2::Sha256::digest(&legacy_payload))
+        );
+
+        let restarted =
+            ScoutCoordinator::new(service(), "live-momentum=ws://127.0.0.1:1", Router::new())
+                .unwrap();
+        let restarted_delivery = restarted.coordinate_durable(request.clone()).await.unwrap();
+        assert_eq!(restarted_delivery.result, first);
+        assert_eq!(
+            restarted_delivery.payload_hash,
+            legacy_receipt_delivery.payload_hash
+        );
+        restarted
+            .coordinate_legacy_candidate_batch(ScoutCandidateBatch {
+                request_id: "legacy-candidate-batch".into(),
+                mode: ScoutWorkMode::Evaluate,
+                signals: vec![serde_json::json!({
+                    "symbol":"BTC-USDT",
+                    "strategy_candidate":true
+                })],
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            restarted
+                .candidate_batch_receipts
+                .lock()
+                .await
+                .query_row(
+                    "SELECT COUNT(*) FROM learning_scout_candidate_receipts",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            1,
+            "legacy senders must not fill the durable receipt store"
+        );
+
+        let mut changed = request.clone();
+        changed.signals[0]["direction"] = serde_json::json!("bearish");
+        assert!(restarted.coordinate_durable(changed).await.is_err());
+
+        restarted
+            .acknowledge_candidate_batch(&request.request_id, &legacy_receipt_delivery.payload_hash)
+            .await
+            .unwrap();
+        restarted
+            .acknowledge_candidate_batch(&request.request_id, &legacy_receipt_delivery.payload_hash)
+            .await
+            .expect("repeated durable-delete ack should be idempotent");
+        drop(restarted);
+        drop(coordinator);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[tokio::test]
+    async fn candidate_batch_receipt_ttl_prunes_only_completed_records() {
+        let path = std::env::temp_dir().join(format!(
+            "learning-scout-candidate-receipt-ttl-{}-{}.sqlite",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let service = ServiceState {
+            state: Arc::new(Mutex::new(LearningState::default())),
+            path: path.clone(),
+            state_updates: Arc::new(tokio::sync::Notify::new()),
+        };
+        let coordinator =
+            ScoutCoordinator::new(service, "live-momentum=ws://127.0.0.1:1", Router::new())
+                .unwrap();
+        {
+            let connection = coordinator.candidate_batch_receipts.lock().await;
+            connection
+                .execute(
+                    "INSERT INTO learning_scout_candidate_receipts
+                         (request_id, payload_hash, result_json, completed_at_ms)
+                     VALUES ('expired', ?1, X'7B7D', 1)",
+                    [vec![7_u8; 32]],
+                )
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO learning_scout_candidate_receipts
+                         (request_id, payload_hash, result_json, completed_at_ms)
+                     VALUES ('pending', ?1, NULL, NULL)",
+                    [vec![8_u8; 32]],
+                )
+                .unwrap();
+        }
+        coordinator
+            .coordinate(ScoutCandidateBatch {
+                request_id: "ttl-trigger".into(),
+                mode: ScoutWorkMode::Evaluate,
+                signals: vec![serde_json::json!({
+                    "symbol":"BTC-USDT",
+                    "strategy_candidate":true
+                })],
+            })
+            .await
+            .unwrap();
+        let connection = coordinator.candidate_batch_receipts.lock().await;
+        let expired_count = connection
+            .query_row(
+                "SELECT COUNT(*) FROM learning_scout_candidate_receipts WHERE request_id='expired'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        let pending_count = connection
+            .query_row(
+                "SELECT COUNT(*) FROM learning_scout_candidate_receipts WHERE request_id='pending'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(expired_count, 0);
+        assert_eq!(pending_count, 1);
+        drop(connection);
+        drop(coordinator);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
     #[test]
     fn context_coverage_separates_directional_history_and_request_states() {
         assert_eq!(context_direction_scope("BULLISH"), Some("long"));
@@ -4100,10 +4781,111 @@ mod tests {
             search_targets,
             vec![Strategy::DatedCarry, Strategy::LiveMomentum]
         );
+        let funnel_targets = coordinator
+            .route_targets(&ScoutCoordinatorRouteCommand {
+                request_id: "scout-funnel-test".into(),
+                strategy: None,
+                method: ScoutWorkerHttpMethod::Get,
+                path: "/decision-funnel?window=24h".into(),
+                payload: serde_json::Value::Null,
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            funnel_targets,
+            vec![Strategy::DatedCarry, Strategy::LiveMomentum]
+        );
+    }
+
+    #[test]
+    fn decision_funnel_fanout_preserves_per_strategy_populations_and_partial_coverage() {
+        let command = ScoutCoordinatorRouteCommand {
+            request_id: "funnel-aggregate-test".into(),
+            strategy: None,
+            method: ScoutWorkerHttpMethod::Get,
+            path: "/decision-funnel?window=24h&group_by=pair&detail_source=planner_candidates&page=2&page_size=10".into(),
+            payload: serde_json::Value::Null,
+        };
+        let results = vec![
+            ScoutWorkerRouteResult {
+                request_id: "funnel-aggregate-test:live-momentum".into(),
+                strategy: Strategy::LiveMomentum,
+                status: 200,
+                body: serde_json::json!({
+                    "populations": {
+                        "planner": {"requests": 2, "complete": true},
+                        "simulatedInstances": {"records": 1, "complete": true},
+                        "evaluatedOutcomes": {"records": 0, "complete": false}
+                    },
+                    "groups": [{"key": "BTC-USDT / alpha"}],
+                    "items": [{"request_id": "req-1", "candidate_id": "input:0"}]
+                }),
+            },
+            ScoutWorkerRouteResult {
+                request_id: "funnel-aggregate-test:dated-futures-carry".into(),
+                strategy: Strategy::DatedCarry,
+                status: 503,
+                body: serde_json::json!({"error": "worker timeout"}),
+            },
+        ];
+
+        let response = aggregate_route_results(command, results);
+        assert_eq!(response.status, 200);
+        assert_eq!(response.body["requested"]["window"], "24h");
+        assert_eq!(response.body["requested"]["groupBy"], "pair");
+        assert_eq!(
+            response.body["requested"]["detailSource"],
+            "planner_candidates"
+        );
+        assert_eq!(response.body["requested"]["page"], 2);
+        assert_eq!(response.body["requested"]["pageSize"], 10);
+        assert_eq!(response.body["coverage"]["complete"], false);
+        assert_eq!(response.body["coverage"]["targetWorkers"], 2);
+        assert_eq!(response.body["coverage"]["respondedWorkers"], 1);
+        assert_eq!(response.body["coverage"]["failedWorkers"], 1);
+        assert_eq!(response.body["coverage"]["incompleteWorkers"], 1);
+        assert_eq!(
+            response.body["coverage"]["incompleteStrategies"][0]["strategy"],
+            "live-momentum"
+        );
+        assert_eq!(
+            response.body["byStrategy"]["live-momentum"]["data"]["populations"]["planner"]["requests"],
+            2
+        );
+        assert_eq!(
+            response.body["byStrategy"]["dated-futures-carry"]["status"],
+            503
+        );
+        assert!(response.body["byStrategy"]["dated-futures-carry"]["data"].is_null());
+        assert_eq!(
+            response.body["workerErrors"][0]["strategy"],
+            "dated-futures-carry"
+        );
+        assert!(response.body.get("populations").is_none());
+
+        let no_workers = aggregate_decision_funnel_route(
+            ScoutCoordinatorRouteCommand {
+                request_id: "funnel-no-workers".into(),
+                strategy: None,
+                method: ScoutWorkerHttpMethod::Get,
+                path: "/decision-funnel".into(),
+                payload: serde_json::Value::Null,
+            },
+            Vec::new(),
+        );
+        assert_eq!(no_workers.body["coverage"]["complete"], false);
+        assert_eq!(
+            no_workers.body["coverage"]["reason"],
+            "no_configured_workers"
+        );
     }
 
     #[test]
     fn paired_return_stream_is_an_allowed_learning_route() {
+        assert!(learning_route_allowed(
+            "/decision-funnel",
+            ScoutWorkerHttpMethod::Get
+        ));
         assert!(learning_route_allowed(
             "/scout-replay/paired-returns",
             ScoutWorkerHttpMethod::Get
@@ -4111,6 +4893,18 @@ mod tests {
         assert!(learning_route_allowed(
             "/scout-replay/runs",
             ScoutWorkerHttpMethod::Get
+        ));
+        assert!(learning_route_allowed(
+            "/evidence-requests",
+            ScoutWorkerHttpMethod::Get
+        ));
+        assert!(learning_route_allowed(
+            "/evidence-gains",
+            ScoutWorkerHttpMethod::Get
+        ));
+        assert!(!learning_route_allowed(
+            "/evidence-gains",
+            ScoutWorkerHttpMethod::Post
         ));
     }
 
@@ -4493,6 +5287,124 @@ mod tests {
         assert_eq!(response["symbols"].as_array().unwrap().len(), 2);
     }
 
+    #[test]
+    fn profile_direction_horizons_use_only_exact_canonical_gap_scopes() {
+        let profile = StrategyProfile {
+            profile_id: "profile-v2".into(),
+            version: 2,
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            parameters: BTreeMap::new(),
+            learning_samples: 0,
+            positive_samples: 0,
+            realized_pnl: 0.0,
+        };
+        let key = |symbol: &str, profile_id: &str, regime: &str, horizon: &str, direction: &str| {
+            format!(
+                "{symbol}|live-momentum|profile:{profile_id}|regime:{regime}|horizon:{horizon}|direction:{direction}"
+            )
+        };
+        let priority_snapshot = BTreeMap::from([
+            (
+                key("BTC-USDT", "profile-v2", "trend", "60", "long"),
+                serde_json::json!({"freshnessStatus":"missing"}),
+            ),
+            (
+                key("BTC-USDT", "profile-v2", "trend", "300", "long"),
+                serde_json::json!({"freshnessStatus":"stale"}),
+            ),
+            (
+                key("BTC-USDT", "profile-v2", "trend", "900", "long"),
+                serde_json::json!({"freshnessStatus":"fresh"}),
+            ),
+            (
+                key("BTC-USDT", "profile-v2", "trend", "default", "long"),
+                serde_json::json!({"freshnessStatus":"missing"}),
+            ),
+            (
+                key("BTC-USDT", "another-profile", "trend", "120", "long"),
+                serde_json::json!({"freshnessStatus":"missing"}),
+            ),
+            (
+                key("BTC-USDT", "profile-v2", "range", "120", "long"),
+                serde_json::json!({"freshnessStatus":"missing"}),
+            ),
+            (
+                key("BTC-USDT", "profile-v2", "trend", "120", "short"),
+                serde_json::json!({"freshnessStatus":"missing"}),
+            ),
+            (
+                key("ETH-USDT", "profile-v2", "trend", "120", "long"),
+                serde_json::json!({"freshnessStatus":"missing"}),
+            ),
+        ]);
+
+        assert_eq!(
+            profile_direction_horizon_scopes(&priority_snapshot, &profile, "trend", "long"),
+            vec![
+                ProfileDirectionHorizonScope {
+                    horizon_seconds: 60,
+                    freshness: "missing".into(),
+                },
+                ProfileDirectionHorizonScope {
+                    horizon_seconds: 300,
+                    freshness: "stale".into(),
+                },
+                ProfileDirectionHorizonScope {
+                    horizon_seconds: 900,
+                    freshness: "fresh".into(),
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn evaluate_skips_without_an_existing_exact_horizon_gap() {
+        let mut state = LearningState::default();
+        state.active_profiles.insert(
+            "BTC-USDT:live-momentum".into(),
+            StrategyProfile {
+                profile_id: "profile-v2".into(),
+                version: 2,
+                symbol: "BTC-USDT".into(),
+                strategy: "live-momentum".into(),
+                parameters: BTreeMap::from([("minimum_momentum".into(), 0.45)]),
+                learning_samples: 0,
+                positive_samples: 0,
+                realized_pnl: 0.0,
+            },
+        );
+        let service = ServiceState {
+            state: Arc::new(Mutex::new(state)),
+            path: PathBuf::new(),
+            state_updates: Arc::new(tokio::sync::Notify::new()),
+        };
+        let coordinator = ScoutCoordinator::new(
+            service.clone(),
+            "live-momentum=ws://127.0.0.1:1",
+            Router::new(),
+        )
+        .unwrap();
+
+        let response = coordinator
+            .coordinate(ScoutCandidateBatch {
+                request_id: "no-exact-gap".into(),
+                mode: ScoutWorkMode::Evaluate,
+                signals: vec![serde_json::json!({
+                    "symbol":"BTC-USDT",
+                    "strategy":"live-momentum",
+                    "direction":"bullish",
+                    "market_regime":"trend",
+                    "components":{"momentum_10s_percent":0.8}
+                })],
+            })
+            .await
+            .unwrap();
+
+        assert!(response.assignments.is_empty());
+        assert!(service.state.lock().await.evidence_requests.is_empty());
+    }
+
     #[tokio::test]
     async fn evidence_only_uses_the_requested_profile_without_worker_or_full_signal_copy() {
         let baseline = StrategyProfile {
@@ -4596,6 +5508,37 @@ mod tests {
                 realized_pnl: 2.3,
             },
         );
+        for horizon in ["60", "300"] {
+            let request_key = crate::evidence_request_key_with_direction(
+                "BTC-USDT",
+                "live-momentum",
+                "profile-v2",
+                "trend",
+                horizon,
+                Some("long"),
+            );
+            state.evidence_requests.insert(
+                request_key,
+                crate::EvidenceRequest {
+                    symbol: "BTC-USDT".into(),
+                    strategy: "live-momentum".into(),
+                    profile_id: "profile-v2".into(),
+                    regime: "trend".into(),
+                    horizon: horizon.into(),
+                    direction_scope: Some("long".into()),
+                    status: crate::EvidenceRequestStatus::Pending,
+                    attempts: 0,
+                    created_at_ms: 1,
+                    updated_at_ms: 1,
+                    next_attempt_at_ms: 0,
+                    reason: None,
+                    coverage_before_status: Some("missing".into()),
+                    completion_source_event_id: None,
+                    completion_trade_id: None,
+                    completion_episode_id: None,
+                },
+            );
+        }
         let service = ServiceState {
             state: Arc::new(Mutex::new(state)),
             path: PathBuf::new(),
@@ -4606,21 +5549,23 @@ mod tests {
         let hub = Arc::clone(&coordinator.scout_updates);
         let mut receiver = hub.sender.subscribe();
         let result_task = tokio::spawn(async move {
-            let envelope = receiver.recv().await.unwrap();
-            let ScoutDataUpdate::Assignment(assignment) = envelope.update else {
-                panic!("expected assignment")
-            };
-            worker_assignments.lock().unwrap().push(assignment.clone());
-            let result = ScoutWorkResult {
-                assignment_id: assignment.assignment_id.clone(),
-                strategy: assignment.strategy,
-                symbol: assignment.symbol,
-                decision: ScoutWorkDecision::Enter,
-                candidate: assignment.candidate,
-                walk_forward_evidence: None,
-            };
-            if let Some(waiter) = hub.assignments.lock().await.remove(&result.assignment_id) {
-                let _ = waiter.send(Ok(result));
+            for _ in 0..2 {
+                let envelope = receiver.recv().await.unwrap();
+                let ScoutDataUpdate::Assignment(assignment) = envelope.update else {
+                    panic!("expected assignment")
+                };
+                worker_assignments.lock().unwrap().push(assignment.clone());
+                let result = ScoutWorkResult {
+                    assignment_id: assignment.assignment_id.clone(),
+                    strategy: assignment.strategy,
+                    symbol: assignment.symbol,
+                    decision: ScoutWorkDecision::Enter,
+                    candidate: assignment.candidate,
+                    walk_forward_evidence: None,
+                };
+                if let Some(waiter) = hub.assignments.lock().await.remove(&result.assignment_id) {
+                    let _ = waiter.send(Ok(result));
+                }
             }
         });
         let response = coordinator
@@ -4629,22 +5574,30 @@ mod tests {
                 mode: strategy::ScoutWorkMode::Evaluate,
                 signals: vec![serde_json::json!({
                     "symbol":"BTC-USDT", "strategy":"live-momentum", "direction":"bullish",
+                    "market_regime":"trend",
                     "components":{"momentum_10s_percent":0.8}
                 })],
             })
             .await
             .unwrap();
         assert_eq!(response.request_id, "signal-batch-1");
-        assert_eq!(response.assignments.len(), 1);
+        assert_eq!(response.assignments.len(), 2);
         assert_eq!(
             response.assignments[0].decision,
             strategy::ScoutWorkDecision::Enter
         );
         let received = assignments.lock().unwrap();
-        assert_eq!(received.len(), 1);
-        assert_eq!(received[0].strategy, Strategy::LiveMomentum);
-        assert_eq!(received[0].parameters["minimum_momentum"], 0.45);
-        assert_eq!(received[0].symbol, "BTC-USDT");
+        assert_eq!(received.len(), 2);
+        assert!(received.iter().all(|assignment| {
+            assignment.strategy == Strategy::LiveMomentum
+                && assignment.parameters["minimum_momentum"] == 0.45
+                && assignment.symbol == "BTC-USDT"
+        }));
+        assert_eq!(received[0].candidate["horizon_seconds"], 60);
+        assert_eq!(received[1].candidate["horizon_seconds"], 300);
+        assert!(received[0].assignment_id.ends_with(":bullish:60"));
+        assert!(received[1].assignment_id.ends_with(":bullish:300"));
+        assert_ne!(received[0].assignment_id, received[1].assignment_id);
 
         result_task.await.unwrap();
     }

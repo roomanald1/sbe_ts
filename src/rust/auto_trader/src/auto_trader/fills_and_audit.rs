@@ -130,6 +130,34 @@ fn append_entry_fill_evidence(
             .get("paper_exchange_fee_schedule_evidence")
             .filter(|value| value.is_object())
             .cloned();
+        let position_manager_row_id = fill["id"]
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned);
+        let paper_exchange_schema_version = fill["paper_exchange_schema_version"]
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned);
+        let paper_exchange_source_epoch = fill["paper_exchange_source_epoch"]
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned);
+        let paper_exchange_source_cursor = fill["paper_exchange_source_cursor"].as_u64();
+        let paper_exchange_request_fingerprint = fill["paper_exchange_request_fingerprint"]
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned);
+        let paper_exchange_execution_id = fill["paper_exchange_execution_id"]
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .map(str::to_owned);
+        let paper_exchange_source_quantity = fill["paper_exchange_source_quantity"]
+            .as_f64()
+            .filter(|value| value.is_finite());
+        let paper_exchange_source_price = fill["paper_exchange_source_price"]
+            .as_f64()
+            .filter(|value| value.is_finite());
+        let paper_exchange_source_complete = fill["paper_exchange_source_complete"].as_bool();
         if let Some(currency) = fee_currency.as_ref() {
             page_fee_currencies.insert(currency.clone());
             if !position
@@ -160,6 +188,15 @@ fn append_entry_fill_evidence(
             fee_known,
             fee_amount,
             fee_currency,
+            position_manager_row_id,
+            paper_exchange_schema_version,
+            paper_exchange_source_epoch,
+            paper_exchange_source_cursor,
+            paper_exchange_request_fingerprint,
+            paper_exchange_execution_id,
+            paper_exchange_source_quantity,
+            paper_exchange_source_price,
+            paper_exchange_source_complete,
             paper_exchange_fee_amount,
             paper_exchange_fee_currency,
             paper_exchange_fee_schedule_id,
@@ -178,8 +215,18 @@ fn append_entry_fill_evidence(
                 || (existing.quantity - link.quantity).abs() > 1e-12
                 || (existing.execution_price - link.execution_price).abs() > 1e-9
                 || existing.timestamp_ms != link.timestamp_ms
+                || existing.position_manager_row_id != link.position_manager_row_id
                 || existing.fee_amount != link.fee_amount
                 || existing.fee_currency != link.fee_currency
+                || existing.paper_exchange_schema_version != link.paper_exchange_schema_version
+                || existing.paper_exchange_source_epoch != link.paper_exchange_source_epoch
+                || existing.paper_exchange_source_cursor != link.paper_exchange_source_cursor
+                || existing.paper_exchange_request_fingerprint
+                    != link.paper_exchange_request_fingerprint
+                || existing.paper_exchange_execution_id != link.paper_exchange_execution_id
+                || existing.paper_exchange_source_quantity != link.paper_exchange_source_quantity
+                || existing.paper_exchange_source_price != link.paper_exchange_source_price
+                || existing.paper_exchange_source_complete != link.paper_exchange_source_complete
                 || existing.paper_exchange_fee_amount != link.paper_exchange_fee_amount
                 || existing.paper_exchange_fee_currency != link.paper_exchange_fee_currency
                 || existing.paper_exchange_fee_schedule_id != link.paper_exchange_fee_schedule_id
@@ -406,6 +453,10 @@ fn attach_authoritative_outcome_lineage(
     }
     let fee_currency = (currencies.len() == 1).then(|| currencies.into_iter().next().unwrap());
     fees_complete &= fee_currency.is_some();
+    // The replay context already contains the measured entry/exit prices and
+    // quantities. Its cost flag becomes complete only when the exact fee
+    // lineage for both sides passes the checks above.
+    context.execution_costs_complete = fees_complete;
     let source_event_id = position
         .strategy_decision
         .as_ref()
@@ -1157,6 +1208,109 @@ mod strategy_lot_pnl_tests {
                 "fee_currency": "USDT"
             }]
         })
+    }
+
+    #[test]
+    fn trade_replay_costs_require_complete_exact_fee_lineage_on_both_sides() {
+        let identity = CanonicalLifecycleIdentity {
+            schema_version: 1,
+            opportunity_id: "opportunity-cost-lineage".into(),
+            episode_id: "episode-cost-lineage".into(),
+            trade_id: "trade-cost-lineage".into(),
+            profile_id: Some("profile-cost-lineage".into()),
+            profile_hash: Some("sha256:v1:cost-lineage".into()),
+            profile_version: Some(0),
+            execution_mode: "paper".into(),
+            entry_policy: "exploratory".into(),
+            source: "auto_trader_entry_reservation".into(),
+        };
+        let position = TraderPosition {
+            entry_fill_ids: vec!["entry-fill-1".into()],
+            entry_fee_currencies: vec!["USDT".into()],
+            entry_fill_costs_complete: true,
+            strategy_decision: Some(serde_json::json!({
+                "live_worker_event_id":"worker-event-1"
+            })),
+            ..TraderPosition::default()
+        };
+        let context = || strategy::TradeReplayContext {
+            market_symbol: "AVAX-USDT".into(),
+            entry_timestamp_ms: 1_000,
+            exit_timestamp_ms: 2_000,
+            side: "long".into(),
+            entry_price: 6.45,
+            exit_price: 6.428,
+            quantity: 1.0,
+            entry_fees: 0.01,
+            exit_fees: 0.02,
+            entry_walk_forward_evidence: None,
+            execution_costs_complete: false,
+            lineage: None,
+        };
+        let response = serde_json::json!({
+            "fee_complete":true,
+            "fill_evidence":[{
+                "fill_id":"exit-fill-1",
+                "fee_known":true,
+                "fee_currency":"USDT"
+            }]
+        });
+
+        let complete = attach_authoritative_outcome_lineage(
+            context(),
+            &position,
+            &response,
+            Some(&identity),
+            "trade-cost-lineage",
+        );
+        assert!(complete.execution_costs_complete);
+        let complete_lineage = complete.lineage.unwrap();
+        assert!(complete_lineage.fees_complete);
+        assert_eq!(
+            complete_lineage.entry_fill_ids,
+            vec!["entry-fill-1".to_owned()]
+        );
+        assert_eq!(
+            complete_lineage.exit_fill_ids,
+            vec!["exit-fill-1".to_owned()]
+        );
+        assert_eq!(complete_lineage.fee_currency.as_deref(), Some("USDT"));
+
+        let incomplete_response = serde_json::json!({
+            "fee_complete":true,
+            "fill_evidence":[{
+                "fill_id":"exit-fill-1",
+                "fee_known":false,
+                "fee_currency":"USDT"
+            }]
+        });
+        let incomplete = attach_authoritative_outcome_lineage(
+            context(),
+            &position,
+            &incomplete_response,
+            Some(&identity),
+            "trade-cost-lineage-incomplete",
+        );
+        assert!(!incomplete.execution_costs_complete);
+        assert!(!incomplete.lineage.unwrap().fees_complete);
+
+        let mismatched_currency_response = serde_json::json!({
+            "fee_complete":true,
+            "fill_evidence":[{
+                "fill_id":"exit-fill-2",
+                "fee_known":true,
+                "fee_currency":"USD"
+            }]
+        });
+        let mismatched_currency = attach_authoritative_outcome_lineage(
+            context(),
+            &position,
+            &mismatched_currency_response,
+            Some(&identity),
+            "trade-cost-lineage-currency-mismatch",
+        );
+        assert!(!mismatched_currency.execution_costs_complete);
+        assert!(!mismatched_currency.lineage.unwrap().fees_complete);
     }
 
     #[test]

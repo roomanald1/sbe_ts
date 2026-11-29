@@ -19,6 +19,34 @@ export type PositionUiSnapshot = {
   vwap_runs?: { runs: Array<Record<string, unknown>> };
 };
 
+export type PositionStreamPayload = { data?: unknown };
+export type PositionStreamObserver = (payload: PositionStreamPayload) => void;
+
+/**
+ * Keep one request outstanding for each payload, including malformed payloads,
+ * and prevent a stale stream callback from replenishing a replacement stream.
+ */
+export function createDemandManagedPositionStreamObserver(
+  isCurrent: () => boolean,
+  requestNext: () => void,
+  consume: (payload: PositionStreamPayload) => void,
+  cancelStale?: () => void,
+): PositionStreamObserver {
+  return (payload) => {
+    if (!isCurrent()) {
+      cancelStale?.();
+      return;
+    }
+    try {
+      consume(payload);
+    } catch {
+      /* Ignore malformed snapshots and keep the last good state. */
+    } finally {
+      if (isCurrent()) requestNext();
+    }
+  };
+}
+
 const snapshot$ = new BehaviorSubject<PositionUiSnapshot | undefined>(
   undefined,
 );
@@ -43,12 +71,23 @@ function connect() {
       }
       socket = next;
       retryDelay = 1000;
+      let connectionSubscription:
+        | { cancel: () => void; request: (n: number) => void }
+        | undefined;
+      const isCurrentStream = () =>
+        socket === next &&
+        subscribers > 0 &&
+        connectionSubscription !== undefined &&
+        streamSubscription === connectionSubscription;
+      const requestNext = () => {
+        if (isCurrentStream()) connectionSubscription?.request(1);
+      };
       const armIdleWatchdog = () => {
         if (idleTimer) clearTimeout(idleTimer);
         idleTimer = setTimeout(() => {
           idleTimer = undefined;
-          if (socket !== next || subscribers === 0) return;
-          streamSubscription?.cancel();
+          if (!isCurrentStream()) return;
+          connectionSubscription?.cancel();
           streamSubscription = undefined;
           resetPositionRSocket(next);
           socket = undefined;
@@ -62,17 +101,17 @@ function connect() {
             next.close();
             return;
           }
+          connectionSubscription = subscription;
           streamSubscription = subscription;
           subscription.request(32);
           armIdleWatchdog();
         },
-        onNext: (payload) => {
-          try {
+        onNext: createDemandManagedPositionStreamObserver(
+          isCurrentStream,
+          requestNext,
+          (payload) => {
             const data = payload.data;
-            if (!(data instanceof Uint8Array)) {
-              streamSubscription?.request(1);
-              return;
-            }
+            if (!(data instanceof Uint8Array)) return;
             const message = JSON.parse(Buffer.from(data).toString()) as
               | { type: 'snapshot'; state: PositionUiSnapshot }
               | {
@@ -108,23 +147,31 @@ function connect() {
               resolveFirstSnapshot?.(value);
               resolveFirstSnapshot = undefined;
             }
-          } catch {
-            /* Ignore malformed snapshots and keep the last good state. */
-          }
-          streamSubscription?.request(1);
-        },
+          },
+          () => connectionSubscription?.cancel(),
+        ),
         onError: () => {
+          if (!isCurrentStream()) {
+            connectionSubscription?.cancel();
+            if (socket !== next) resetPositionRSocket(next);
+            return;
+          }
           if (idleTimer) clearTimeout(idleTimer);
           idleTimer = undefined;
-          if (socket === next) socket = undefined;
+          socket = undefined;
           streamSubscription = undefined;
           resetPositionRSocket(next);
           scheduleReconnect();
         },
         onComplete: () => {
+          if (!isCurrentStream()) {
+            connectionSubscription?.cancel();
+            if (socket !== next) resetPositionRSocket(next);
+            return;
+          }
           if (idleTimer) clearTimeout(idleTimer);
           idleTimer = undefined;
-          if (socket === next) socket = undefined;
+          socket = undefined;
           streamSubscription = undefined;
           resetPositionRSocket(next);
           scheduleReconnect();

@@ -129,7 +129,6 @@ async function performLearningRpc(
     // A failed request can come from a socket that closed between calls.
     // Invalidate only this generation so a newer connection isn't discarded.
     if (sharedSocket === socket) sharedSocket = undefined;
-    client.close();
     throw error;
   }
   const envelope = JSON.parse(Buffer.from(reply).toString()) as {
@@ -183,7 +182,6 @@ async function performScoutWorkerRpc(
     });
   } catch (error) {
     if (sharedSocket === socket) sharedSocket = undefined;
-    client.close();
     throw error;
   }
   const envelope = JSON.parse(Buffer.from(reply).toString()) as {

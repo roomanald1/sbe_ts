@@ -38,6 +38,7 @@ export function OperatorKeyValueList({
 type OperatorPanelProps = {
   title: string;
   hideTitle?: boolean;
+  bodyScrollable?: boolean;
   context?: ReactNode;
   status?: ReactNode;
   children: ReactNode;
@@ -48,13 +49,17 @@ type OperatorPanelProps = {
 export function OperatorPanel({
   title,
   hideTitle = false,
+  bodyScrollable = true,
   context,
   status,
   children,
   footer,
 }: OperatorPanelProps) {
   return (
-    <section className="operator-panel" aria-label={title}>
+    <section
+      className={`operator-panel${bodyScrollable ? '' : ' operator-panel--flow-body'}`}
+      aria-label={title}
+    >
       <header className="operator-panel__header">
         {!hideTitle && <h2 className="operator-panel__title">{title}</h2>}
         <div className="operator-panel__context">
@@ -62,7 +67,11 @@ export function OperatorPanel({
           {status}
         </div>
       </header>
-      <div className="operator-panel__body">{children}</div>
+      <div
+        className={`operator-panel__body${bodyScrollable ? '' : ' operator-panel__body--flow'}`}
+      >
+        {children}
+      </div>
       {footer !== undefined && (
         <footer className="operator-panel__footer">{footer}</footer>
       )}

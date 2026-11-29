@@ -190,6 +190,7 @@ impl RSocket for PaperExchangeRSocketResponder {
                 "/positions/close-profitable",
                 "/internal/financial/evidence",
                 "/internal/financial/fee-schedules",
+                "/internal/financial/settled-executions",
                 "/internal/orders/match",
                 "/internal/market-book",
                 "/internal/market-mark",
@@ -371,6 +372,15 @@ mod tests {
                 "/internal/financial/fee-schedules",
                 get(|| async { axum::Json(serde_json::json!({"schedules": []})) }),
             );
+        let router = router.route(
+            "/internal/financial/settled-executions",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "evidence_kind":"paper_exchange_settled_execution_exact_id_lookup",
+                    "executions":[]
+                }))
+            }),
+        );
         let responder = PaperExchangeRSocketResponder { router };
         let request = Payload::builder()
             .set_data(
@@ -407,5 +417,30 @@ mod tests {
             serde_json::from_slice(schedule_response.data().unwrap()).unwrap();
         assert_eq!(schedule_body["status"], 200);
         assert_eq!(schedule_body["body"]["schedules"], serde_json::json!([]));
+
+        let execution_request = Payload::builder()
+            .set_data(
+                serde_json::to_vec(&PositionManagementRequest {
+                    method: "GET".into(),
+                    path: "/internal/financial/settled-executions?execution_ids=paper-match-1204-0"
+                        .into(),
+                    body: None,
+                })
+                .unwrap(),
+            )
+            .build();
+        let execution_response = responder
+            .request_response(execution_request)
+            .await
+            .unwrap()
+            .unwrap();
+        let execution_body: serde_json::Value =
+            serde_json::from_slice(execution_response.data().unwrap()).unwrap();
+        assert_eq!(execution_body["status"], 200);
+        assert_eq!(
+            execution_body["body"]["evidence_kind"],
+            "paper_exchange_settled_execution_exact_id_lookup"
+        );
+        assert_eq!(execution_body["body"]["executions"], serde_json::json!([]));
     }
 }

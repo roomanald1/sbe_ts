@@ -3,21 +3,320 @@ fn is_maker_execution_order_type(order_type: &str) -> bool {
 }
 
 fn is_maker_order_reconcilable(order_type: &str, status: &str) -> bool {
-    is_maker_execution_order_type(order_type) && matches!(status,
-        "resting" | "partially_filled" | "accepted"
-        | "expired_or_cancelled" | "partially_filled_closed")
+    is_maker_execution_order_type(order_type)
+        && matches!(
+            status,
+            "resting"
+                | "partially_filled"
+                | "accepted"
+                | "expired_or_cancelled"
+                | "partially_filled_closed"
+        )
 }
 
-#[derive(Clone, Deserialize)]
-
+#[derive(Clone, Deserialize, Serialize)]
 struct MakerFillRecord {
     id: String,
+    #[serde(default)]
+    fill_id: Option<String>,
     symbol: String,
     side: String,
     quantity: f64,
     execution_price: f64,
     fee: f64,
+    #[serde(default)]
+    fee_known: Option<bool>,
+    #[serde(default)]
+    fee_currency: Option<String>,
+    #[serde(default)]
+    client_order_id: Option<String>,
+    #[serde(default)]
+    parent_order_id: Option<String>,
+    #[serde(default)]
+    source: Option<String>,
+    #[serde(default)]
+    timestamp: Option<u64>,
     resting_order_id: Option<String>,
+    #[serde(default)]
+    lifecycle: Option<serde_json::Value>,
+    #[serde(default)]
+    paper_exchange_source_complete: Option<bool>,
+    #[serde(default)]
+    paper_exchange_schema_version: Option<String>,
+    #[serde(default)]
+    paper_exchange_source_epoch: Option<String>,
+    #[serde(default)]
+    paper_exchange_source_cursor: Option<u64>,
+    #[serde(default)]
+    paper_exchange_request_fingerprint: Option<String>,
+    #[serde(default)]
+    paper_exchange_execution_id: Option<String>,
+    #[serde(default)]
+    paper_exchange_source_quantity: Option<f64>,
+    #[serde(default)]
+    paper_exchange_source_price: Option<f64>,
+    #[serde(default)]
+    paper_exchange_fee_amount: Option<f64>,
+    #[serde(default)]
+    paper_exchange_fee_currency: Option<String>,
+    #[serde(default)]
+    paper_exchange_fee_schedule_id: Option<String>,
+    #[serde(default)]
+    paper_exchange_fee_schedule_version: Option<String>,
+    #[serde(default)]
+    paper_exchange_fee_order_class: Option<String>,
+    #[serde(default)]
+    paper_exchange_fee_schedule_evidence: Option<serde_json::Value>,
+}
+
+fn maker_fill_lifecycle_matches(
+    fill: &MakerFillRecord,
+    identity: &CanonicalLifecycleIdentity,
+) -> bool {
+    let Some(lifecycle) = fill.lifecycle.as_ref() else {
+        return false;
+    };
+    let optional_string_matches = |field: &str, expected: Option<&str>| {
+        lifecycle.get(field).and_then(serde_json::Value::as_str) == expected
+    };
+    lifecycle["schema_version"].as_u64() == Some(u64::from(identity.schema_version))
+        && lifecycle["opportunity_id"].as_str() == Some(identity.opportunity_id.as_str())
+        && lifecycle["episode_id"].as_str() == Some(identity.episode_id.as_str())
+        && lifecycle["trade_id"].as_str() == Some(identity.trade_id.as_str())
+        && optional_string_matches("profile_id", identity.profile_id.as_deref())
+        && optional_string_matches("profile_hash", identity.profile_hash.as_deref())
+        && lifecycle["profile_version"].as_u64() == identity.profile_version
+        && lifecycle["execution_mode"].as_str() == Some(identity.execution_mode.as_str())
+        && lifecycle["entry_policy"].as_str() == Some(identity.entry_policy.as_str())
+        && lifecycle["source"].as_str() == Some(identity.source.as_str())
+}
+
+fn authoritative_maker_entry_fill_response(
+    order: &TraderOrder,
+    fill: &MakerFillRecord,
+    lifecycle_identity: Option<&CanonicalLifecycleIdentity>,
+) -> Option<(serde_json::Value, serde_json::Value)> {
+    if !matches!(order.purpose.as_str(), "signal" | "scout") {
+        return None;
+    }
+    let identity = lifecycle_identity?;
+    let execution_order_id = order.execution_order_id.as_deref()?;
+    order.decision_id.as_deref()?;
+    let quote_currency = order.symbol.split_once('-').map(|(_, quote)| quote)?;
+    let fill_id = fill.fill_id.as_deref().filter(|value| {
+        value
+            .strip_prefix("pm-fill:v1:")
+            .and_then(|identity| identity.split_once(':'))
+            .is_some_and(|(epoch, sequence)| {
+                !epoch.trim().is_empty() && sequence.parse::<u64>().is_ok()
+            })
+    })?;
+    let amount_matches = |actual: Option<f64>, expected: f64| {
+        actual.is_some_and(|actual| {
+            actual.is_finite()
+                && (actual - expected).abs() <= 1e-9 * actual.abs().max(expected.abs()).max(1.0)
+        })
+    };
+    let order_remaining = (order.quantity - order.filled_quantity).max(0.0);
+    let fee_schedule = fill.paper_exchange_fee_schedule_evidence.as_ref()?;
+    let order_class = fill.paper_exchange_fee_order_class.as_deref()?;
+    let applied_rate = match order_class {
+        "maker" => fee_schedule["maker_rate"].as_f64(),
+        "taker" => fee_schedule["taker_rate"].as_f64(),
+        _ => None,
+    }?;
+    let expected_fee = -(fill.quantity * fill.execution_price * applied_rate);
+    let recorded_at_ms = fill.timestamp.unwrap_or_default();
+    let schedule_has_source = fee_schedule["event_type"].as_str() == Some("fee_schedule")
+        && fee_schedule["source_system"]
+            .as_str()
+            .is_some_and(|value| !value.trim().is_empty())
+        && fee_schedule["source_epoch"]
+            .as_str()
+            .is_some_and(|value| !value.trim().is_empty())
+        && fee_schedule["source_cursor"]
+            .as_u64()
+            .is_some_and(|cursor| cursor > 0)
+        && fee_schedule["source_record_id"]
+            .as_str()
+            .is_some_and(|value| !value.trim().is_empty())
+        && fee_schedule["source_timestamp_utc_ms"]
+            .as_u64()
+            .is_some_and(|timestamp| timestamp > 0)
+        && fee_schedule["symbol"].as_str() == Some(order.symbol.as_str())
+        && fee_schedule["fee_schedule_id"].as_str()
+            == fill.paper_exchange_fee_schedule_id.as_deref()
+        && fee_schedule["fee_schedule_version"].as_str()
+            == fill.paper_exchange_fee_schedule_version.as_deref()
+        && fee_schedule["effective_from_utc_ms"]
+            .as_u64()
+            .is_some_and(|start| start <= recorded_at_ms)
+        && fee_schedule["effective_to_utc_ms"]
+            .as_u64()
+            .is_none_or(|end| recorded_at_ms < end)
+        && fee_schedule["maker_rate"]
+            .as_f64()
+            .is_some_and(|rate| rate.is_finite() && (0.0..=0.1).contains(&rate))
+        && fee_schedule["taker_rate"]
+            .as_f64()
+            .is_some_and(|rate| rate.is_finite() && (0.0..=0.1).contains(&rate))
+        && expected_fee.is_finite()
+        && amount_matches(Some(fill.fee), expected_fee);
+    let expected_notional = fill.quantity * fill.execution_price;
+    let exact_fill = fill.id.trim() != ""
+        && fill.source.as_deref() == Some("auto")
+        && fill.resting_order_id.as_deref() == Some(execution_order_id)
+        && fill.parent_order_id.as_deref() == Some(identity.opportunity_id.as_str())
+        && fill.client_order_id.as_deref() == Some(identity.opportunity_id.as_str())
+        && fill.symbol == order.symbol
+        && fill.side == order.side
+        && maker_fill_lifecycle_matches(fill, identity)
+        && fill.quantity.is_finite()
+        && fill.quantity > 0.0
+        && fill.quantity <= order_remaining + 1e-12
+        && fill.execution_price.is_finite()
+        && fill.execution_price > 0.0
+        && fill.fee.is_finite()
+        && fill.fee_known == Some(true)
+        && fill.fee_currency.as_deref() == Some(quote_currency)
+        && fill.paper_exchange_source_complete == Some(true)
+        && fill.paper_exchange_schema_version.as_deref() == Some("paper_exchange_match:v1")
+        && fill
+            .paper_exchange_source_epoch
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        && fill.paper_exchange_source_cursor.is_some()
+        && fill
+            .paper_exchange_request_fingerprint
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        && fill
+            .paper_exchange_execution_id
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        && amount_matches(fill.paper_exchange_source_quantity, fill.quantity)
+        && amount_matches(fill.paper_exchange_source_price, fill.execution_price)
+        && fill.paper_exchange_fee_currency.as_deref() == Some(quote_currency)
+        && amount_matches(fill.paper_exchange_fee_amount, fill.fee)
+        && fill
+            .paper_exchange_fee_schedule_id
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        && fill
+            .paper_exchange_fee_schedule_version
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        && matches!(
+            fill.paper_exchange_fee_order_class.as_deref(),
+            Some("maker" | "taker")
+        )
+        && schedule_has_source
+        && fill.timestamp.is_some()
+        && expected_notional.is_finite()
+        && expected_notional > 0.0;
+    if !exact_fill {
+        return None;
+    }
+
+    let fill_evidence = serde_json::json!({
+        "id": fill.id,
+        "fill_id": fill_id,
+        "symbol": fill.symbol,
+        "side": fill.side,
+        "quantity": fill.quantity,
+        "execution_price": fill.execution_price,
+        "fee": fill.fee,
+        "fee_known": fill.fee_known,
+        "fee_currency": fill.fee_currency,
+        "client_order_id": fill.client_order_id,
+        "parent_order_id": fill.parent_order_id,
+        "source": fill.source,
+        "timestamp": fill.timestamp,
+        "lifecycle": fill.lifecycle,
+        "paper_exchange_source_complete": fill.paper_exchange_source_complete,
+        "paper_exchange_schema_version": fill.paper_exchange_schema_version,
+        "paper_exchange_source_epoch": fill.paper_exchange_source_epoch,
+        "paper_exchange_source_cursor": fill.paper_exchange_source_cursor,
+        "paper_exchange_request_fingerprint": fill.paper_exchange_request_fingerprint,
+        "paper_exchange_execution_id": fill.paper_exchange_execution_id,
+        "paper_exchange_source_quantity": fill.paper_exchange_source_quantity,
+        "paper_exchange_source_price": fill.paper_exchange_source_price,
+        "paper_exchange_fee_amount": fill.paper_exchange_fee_amount,
+        "paper_exchange_fee_currency": fill.paper_exchange_fee_currency,
+        "paper_exchange_fee_schedule_id": fill.paper_exchange_fee_schedule_id,
+        "paper_exchange_fee_schedule_version": fill.paper_exchange_fee_schedule_version,
+        "paper_exchange_fee_order_class": fill.paper_exchange_fee_order_class,
+        "paper_exchange_fee_schedule_evidence": fee_schedule,
+    });
+    let response = serde_json::json!({
+        "fee_complete": true,
+        "filled_quantity": fill.quantity,
+        "estimated_fee": fill.fee.abs(),
+        "fill_evidence": [fill_evidence],
+    });
+    let request = serde_json::json!({
+        "client_order_id": identity.opportunity_id,
+        "symbol": order.symbol,
+        "side": order.side,
+    });
+    Some((response, request))
+}
+
+fn attach_maker_fill_lifecycle_identity(
+    position: &mut TraderPosition,
+    decision_id: &str,
+    identity: &CanonicalLifecycleIdentity,
+) {
+    if position.entry_decision_id.as_deref() != Some(decision_id) {
+        return;
+    }
+    if position
+        .lifecycle_identity
+        .as_ref()
+        .is_some_and(|existing| existing != identity)
+    {
+        return;
+    }
+    position.lifecycle_identity = Some(identity.clone());
+    align_unstarted_price_path_with_lifecycle_identity(position, &identity.trade_id);
+}
+
+fn maker_fill_strategy_decision(order: &TraderOrder) -> Option<serde_json::Value> {
+    let snapshot = order.revalidation_snapshot.as_ref()?;
+    if snapshot.event_identity_version != Some(1) {
+        return None;
+    }
+    let decision = snapshot
+        .submission_recovery_context
+        .as_ref()?
+        .get("signal")?
+        .get("strategy_decision")?;
+    let event_id = snapshot
+        .event_id
+        .as_deref()
+        .filter(|value| !value.is_empty())?;
+    let episode_id = snapshot
+        .episode_id
+        .as_deref()
+        .filter(|value| !value.is_empty())?;
+    if decision["live_worker_event_identity_version"].as_u64() != Some(1)
+        || decision["live_worker_event_id"].as_str() != Some(event_id)
+        || decision["live_worker_episode_id"].as_str() != Some(episode_id)
+    {
+        return None;
+    }
+    Some(decision.clone())
+}
+
+fn apply_maker_entry_fill_evidence(
+    position: &mut TraderPosition,
+    evidence: Option<&(serde_json::Value, serde_json::Value)>,
+) {
+    if let Some((response, request_body)) = evidence {
+        append_entry_fill_evidence(position, response, request_body);
+    } else {
+        position.entry_fill_costs_complete = false;
+    }
 }
 
 async fn reconcile_maker_fills(
@@ -63,18 +362,26 @@ async fn reconcile_maker_fills(
         .collect::<std::collections::HashSet<_>>();
     let mut settings = state.settings.lock().await;
     let mut changed = false;
+    let canonical_lifecycle_links = settings.canonical_lifecycle_links.clone();
     let Settings {
-        orders, positions, strategy_positions,
-        execution_feedback_outbox, execution_learning_order_ids, ..
+        orders,
+        positions,
+        strategy_positions,
+        execution_feedback_outbox,
+        execution_learning_order_ids,
+        ..
     } = &mut *settings;
-    for order in orders.iter_mut().filter(|order| {
-        is_maker_order_reconcilable(&order.order_type, &order.status)
-    }) {
+    for order in orders
+        .iter_mut()
+        .filter(|order| is_maker_order_reconcilable(&order.order_type, &order.status))
+    {
         // An inactive order may already have been mirrored into aggregate
         // inventory by sync_auto_positions. Recover its lot attribution without
         // applying that inventory a second time.
-        let recovering_inactive = matches!(order.status.as_str(),
-            "expired_or_cancelled" | "partially_filled_closed");
+        let recovering_inactive = matches!(
+            order.status.as_str(),
+            "expired_or_cancelled" | "partially_filled_closed"
+        );
         let Some(id) = order.execution_order_id.clone() else {
             continue;
         };
@@ -101,6 +408,13 @@ async fn reconcile_maker_fills(
                 continue;
             }
             let count_entry = order.purpose == "signal" && order.filled_quantity <= 1e-12;
+            let lifecycle_identity = order
+                .decision_id
+                .as_deref()
+                .and_then(|decision_id| canonical_lifecycle_links.get(decision_id));
+            let strategy_decision = maker_fill_strategy_decision(&order);
+            let maker_entry_evidence =
+                authoritative_maker_entry_fill_response(&order, &fill, lifecycle_identity);
             let execution_kind = order
                 .order_type
                 .split(" · ")
@@ -110,19 +424,21 @@ async fn reconcile_maker_fills(
                 0.0
             } else {
                 apply_auto_fill(
-                positions,
-                &order.symbol,
-                &order.side,
-                fill.quantity,
-                fill.execution_price,
-                fill.fee.abs(),
-                execution_kind,
-                order.learning_context.as_deref().unwrap_or(&order.symbol),
-                count_entry,
-                order.horizon_take_profit_percent,
-                ).0
+                    positions,
+                    &order.symbol,
+                    &order.side,
+                    fill.quantity,
+                    fill.execution_price,
+                    fill.fee.abs(),
+                    execution_kind,
+                    order.learning_context.as_deref().unwrap_or(&order.symbol),
+                    count_entry,
+                    order.horizon_take_profit_percent,
+                )
+                .0
             };
-            let attribution_changed = positions.get(&order.symbol)
+            let attribution_changed = positions
+                .get(&order.symbol)
                 .is_some_and(|position| position.strategy != order.strategy);
             tag_position_strategy(positions, &order.symbol, order.strategy.as_deref());
             let (strategy_realized, _) = apply_strategy_position_fill(
@@ -139,15 +455,14 @@ async fn reconcile_maker_fills(
                 count_entry,
                 order.horizon_take_profit_percent,
                 order.decision_id.as_deref(),
-                None,
+                strategy_decision.as_ref(),
                 None,
                 None,
             );
             if order.exploratory && order.purpose == "signal" {
-                if let Some(position) = strategy_positions
-                    .get_mut(&order.symbol)
-                    .and_then(|lots| lots.get_mut(order.strategy.as_deref().unwrap_or("unattributed")))
-                {
+                if let Some(position) = strategy_positions.get_mut(&order.symbol).and_then(|lots| {
+                    lots.get_mut(order.strategy.as_deref().unwrap_or("unattributed"))
+                }) {
                     position.exploratory = true;
                 }
                 if let Some(position) = positions.get_mut(&order.symbol) {
@@ -161,6 +476,45 @@ async fn reconcile_maker_fills(
                     position.entry_context = order.learning_context.clone().unwrap_or_default();
                     position.entry_order_type = execution_kind.to_owned();
                     position.entry_order_types = vec![execution_kind.to_owned()];
+                }
+            }
+            if matches!(order.purpose.as_str(), "signal" | "scout") {
+                let decision_id = order.decision_id.as_deref();
+                if let (Some(decision_id), Some(identity)) = (decision_id, lifecycle_identity) {
+                    if let Some(position) = positions.get_mut(&order.symbol) {
+                        attach_maker_fill_lifecycle_identity(position, decision_id, identity);
+                    }
+                    if let Some(position) =
+                        strategy_positions.get_mut(&order.symbol).and_then(|lots| {
+                            lots.get_mut(order.strategy.as_deref().unwrap_or("unattributed"))
+                        })
+                    {
+                        attach_maker_fill_lifecycle_identity(position, decision_id, identity);
+                    }
+                }
+                if let Some((response, request_body)) = maker_entry_evidence {
+                    let evidence = Some((response, request_body));
+                    if let Some(position) = positions.get_mut(&order.symbol) {
+                        apply_maker_entry_fill_evidence(position, evidence.as_ref());
+                    }
+                    if let Some(position) =
+                        strategy_positions.get_mut(&order.symbol).and_then(|lots| {
+                            lots.get_mut(order.strategy.as_deref().unwrap_or("unattributed"))
+                        })
+                    {
+                        apply_maker_entry_fill_evidence(position, evidence.as_ref());
+                    }
+                } else {
+                    if let Some(position) = positions.get_mut(&order.symbol) {
+                        apply_maker_entry_fill_evidence(position, None);
+                    }
+                    if let Some(position) =
+                        strategy_positions.get_mut(&order.symbol).and_then(|lots| {
+                            lots.get_mut(order.strategy.as_deref().unwrap_or("unattributed"))
+                        })
+                    {
+                        apply_maker_entry_fill_evidence(position, None);
+                    }
                 }
             }
             order.filled_quantity += fill.quantity;
@@ -209,51 +563,61 @@ async fn reconcile_maker_fills(
             );
         }
         if fill_updated && order.decision_id.is_some() {
-            queue_auto_trader_audit(state, serde_json::json!({
-                "decision_id": order.decision_id,
-                "trade_id": order.decision_id,
-                "stage": if order.purpose == "signal" { "entry_fill" } else { "exit_fill" },
-                "timestamp": current_time_ms(),
-                "symbol": order.symbol,
-                "strategy": order.strategy,
-                "purpose": order.purpose,
-                "exploratory": order.exploratory,
-                "side": order.side,
-                "status": order.status,
-                "order_type": order.order_type,
-                "order_quantity": order.quantity,
-                "filled_quantity": order.filled_quantity,
-                "average_price": order.average_price,
-                "fees": order.fees_paid,
-                "realized_pnl": order.realized_pnl,
-                "fill_rate": order.fill_rate,
-                "learning_context": order.learning_context,
-            }));
-        }
-        changed |= order.status != prior_status;
-        if order.status != prior_status && order.purpose == "signal" {
-            if let Some(decision_id) = order.decision_id.as_ref() {
-                queue_auto_trader_audit(state, serde_json::json!({
-                    "decision_id": decision_id,
-                    "trade_id": decision_id,
-                    "stage": "entry_status",
+            queue_auto_trader_audit(
+                state,
+                serde_json::json!({
+                    "decision_id": order.decision_id,
+                    "trade_id": order.decision_id,
+                    "stage": if order.purpose == "signal" { "entry_fill" } else { "exit_fill" },
                     "timestamp": current_time_ms(),
                     "symbol": order.symbol,
                     "strategy": order.strategy,
                     "purpose": order.purpose,
+                    "exploratory": order.exploratory,
+                    "side": order.side,
                     "status": order.status,
-                    "reason": order.failure_reason,
-                    "execution_order_id": order.execution_order_id,
                     "order_type": order.order_type,
                     "order_quantity": order.quantity,
                     "filled_quantity": order.filled_quantity,
                     "average_price": order.average_price,
                     "fees": order.fees_paid,
+                    "realized_pnl": order.realized_pnl,
                     "fill_rate": order.fill_rate,
-                }));
+                    "learning_context": order.learning_context,
+                }),
+            );
+        }
+        changed |= order.status != prior_status;
+        if order.status != prior_status && order.purpose == "signal" {
+            if let Some(decision_id) = order.decision_id.as_ref() {
+                queue_auto_trader_audit(
+                    state,
+                    serde_json::json!({
+                        "decision_id": decision_id,
+                        "trade_id": decision_id,
+                        "stage": "entry_status",
+                        "timestamp": current_time_ms(),
+                        "symbol": order.symbol,
+                        "strategy": order.strategy,
+                        "purpose": order.purpose,
+                        "status": order.status,
+                        "reason": order.failure_reason,
+                        "execution_order_id": order.execution_order_id,
+                        "order_type": order.order_type,
+                        "order_quantity": order.quantity,
+                        "filled_quantity": order.filled_quantity,
+                        "average_price": order.average_price,
+                        "fees": order.fees_paid,
+                        "fill_rate": order.fill_rate,
+                    }),
+                );
             }
         }
-        record_execution_order_quality(execution_feedback_outbox, execution_learning_order_ids, order);
+        record_execution_order_quality(
+            execution_feedback_outbox,
+            execution_learning_order_ids,
+            order,
+        );
     }
     if changed {
         request_settings_persist(state)?;
@@ -261,10 +625,171 @@ async fn reconcile_maker_fills(
     Ok(())
 }
 
-
 #[cfg(test)]
 mod maker_reconciliation_tests {
     use super::*;
+
+    fn test_lifecycle_identity() -> CanonicalLifecycleIdentity {
+        CanonicalLifecycleIdentity {
+            schema_version: 1,
+            opportunity_id: "opportunity-1".into(),
+            episode_id: "episode-1".into(),
+            trade_id: "canonical-trade-1".into(),
+            profile_id: Some("profile-1".into()),
+            profile_hash: Some("sha256:v1:profile-1".into()),
+            profile_version: Some(2),
+            execution_mode: "paper".into(),
+            entry_policy: "strict".into(),
+            source: "auto_trader_entry_reservation".into(),
+        }
+    }
+
+    fn test_maker_fill(quantity: f64, fee_currency: &str) -> MakerFillRecord {
+        let identity = test_lifecycle_identity();
+        MakerFillRecord {
+            id: "maker-fill-row-1".into(),
+            fill_id: Some("pm-fill:v1:epoch-1:1".into()),
+            symbol: "BTC-USDT".into(),
+            side: "buy".into(),
+            quantity,
+            execution_price: 100.0,
+            fee: -0.08,
+            fee_known: Some(true),
+            fee_currency: Some(fee_currency.into()),
+            client_order_id: Some(identity.opportunity_id.clone()),
+            parent_order_id: Some(identity.opportunity_id.clone()),
+            source: Some("auto".into()),
+            timestamp: Some(1_000),
+            resting_order_id: Some("resting-1".into()),
+            lifecycle: Some(serde_json::to_value(identity).unwrap()),
+            paper_exchange_source_complete: Some(true),
+            paper_exchange_schema_version: Some("paper_exchange_match:v1".into()),
+            paper_exchange_source_epoch: Some("paper-epoch-1".into()),
+            paper_exchange_source_cursor: Some(1),
+            paper_exchange_request_fingerprint: Some("fingerprint-1".into()),
+            paper_exchange_execution_id: Some("paper-match-1".into()),
+            paper_exchange_source_quantity: Some(quantity),
+            paper_exchange_source_price: Some(100.0),
+            paper_exchange_fee_amount: Some(-0.08),
+            paper_exchange_fee_currency: Some(fee_currency.into()),
+            paper_exchange_fee_schedule_id: Some("fee-schedule-1".into()),
+            paper_exchange_fee_schedule_version: Some("v1".into()),
+            paper_exchange_fee_order_class: Some("maker".into()),
+            paper_exchange_fee_schedule_evidence: Some(serde_json::json!({
+                "event_type":"fee_schedule",
+                "source_system":"paper_exchange_simulator_configuration",
+                "source_epoch":"fee-epoch-1",
+                "source_cursor":10,
+                "source_record_id":"fee-schedule-record-1",
+                "source_timestamp_utc_ms":500,
+                "symbol":"BTC-USDT",
+                "fee_schedule_id":"fee-schedule-1",
+                "fee_schedule_version":"v1",
+                "effective_from_utc_ms":1,
+                "effective_to_utc_ms":null,
+                "maker_rate":0.0008,
+                "taker_rate":0.001
+            })),
+        }
+    }
+
+    fn test_maker_order() -> TraderOrder {
+        let mut order = strategy_cleanup_integration_tests::order("live-vwap-dislocation", 42);
+        order.side = "buy".into();
+        order.order_type = "PostOnlyLimit · P0".into();
+        order.purpose = "signal".into();
+        order.status = "expired_or_cancelled".into();
+        order.quantity = 1.0;
+        order.filled_quantity = 0.0;
+        order.execution_order_id = Some("resting-1".into());
+        order.decision_id = Some("decision-1".into());
+        order
+    }
+
+    #[test]
+    fn asynchronous_maker_entry_requires_exact_paper_lifecycle_and_quote_fee_evidence() {
+        let order = test_maker_order();
+        let identity = test_lifecycle_identity();
+        let fill = test_maker_fill(1.0, "USDT");
+        let (response, request) =
+            authoritative_maker_entry_fill_response(&order, &fill, Some(&identity))
+                .expect("exact maker fill should produce fee evidence");
+        assert_eq!(response["fee_complete"], true);
+        assert_eq!(response["filled_quantity"], 1.0);
+        assert_eq!(response["estimated_fee"], 0.08);
+        assert_eq!(
+            response["fill_evidence"][0]["fill_id"],
+            "pm-fill:v1:epoch-1:1"
+        );
+        assert_eq!(request["client_order_id"], "opportunity-1");
+
+        let partial_order = TraderOrder {
+            quantity: 2.0,
+            ..order.clone()
+        };
+        let partial_fill = test_maker_fill(1.0, "USDT");
+        let (response, request) =
+            authoritative_maker_entry_fill_response(&partial_order, &partial_fill, Some(&identity))
+                .expect(
+                    "partial fill remains valid while it stays within remaining order quantity",
+                );
+        assert_eq!(response["fee_complete"], true);
+        assert_eq!(request["side"], "buy");
+
+        let overfill = test_maker_fill(1.01, "USDT");
+        assert!(
+            authoritative_maker_entry_fill_response(&order, &overfill, Some(&identity)).is_none()
+        );
+        let wrong_currency = test_maker_fill(1.0, "BTC");
+        assert!(
+            authoritative_maker_entry_fill_response(&order, &wrong_currency, Some(&identity))
+                .is_none()
+        );
+        let mut position = TraderPosition::default();
+        let mismatch_response =
+            authoritative_maker_entry_fill_response(&order, &wrong_currency, Some(&identity));
+        apply_maker_entry_fill_evidence(&mut position, mismatch_response.as_ref());
+        assert!(!position.entry_fill_costs_complete);
+    }
+
+    #[test]
+    fn maker_fill_strategy_decision_requires_exact_saved_worker_identity() {
+        let mut order = test_maker_order();
+        order.revalidation_snapshot = Some(
+            serde_json::from_value(serde_json::json!({
+                "symbol": "BTC-USDT",
+                "strategy": "live-vwap-dislocation",
+                "direction": "bullish",
+                "signal_timestamp_ms": 1_000,
+                "profile_id": "profile-1",
+                "profile_version": 2,
+                "parameter_hash": "profile-1",
+                "event_identity_version": 1,
+                "event_id": "worker-event-1",
+                "episode_id": "episode-1",
+                "submission_recovery_context": {
+                    "signal": {
+                        "strategy_decision": {
+                            "live_worker_event_identity_version": 1,
+                            "live_worker_event_id": "worker-event-1",
+                            "live_worker_episode_id": "episode-1"
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+
+        assert_eq!(
+            maker_fill_strategy_decision(&order)
+                .as_ref()
+                .and_then(|decision| decision["live_worker_event_id"].as_str()),
+            Some("worker-event-1")
+        );
+
+        order.revalidation_snapshot.as_mut().unwrap().event_id = Some("different-event".into());
+        assert!(maker_fill_strategy_decision(&order).is_none());
+    }
 
     #[test]
     fn maker_fills_are_recovered_after_order_disappears() {
@@ -288,24 +813,42 @@ mod maker_reconciliation_tests {
         struct Fixture;
         #[rsocket_rust::async_trait]
         impl RSocket for Fixture {
-            async fn metadata_push(&self, _: Payload) -> anyhow::Result<()> { anyhow::bail!("unsupported") }
-            async fn fire_and_forget(&self, _: Payload) -> anyhow::Result<()> { anyhow::bail!("unsupported") }
+            async fn metadata_push(&self, _: Payload) -> anyhow::Result<()> {
+                anyhow::bail!("unsupported")
+            }
+            async fn fire_and_forget(&self, _: Payload) -> anyhow::Result<()> {
+                anyhow::bail!("unsupported")
+            }
             async fn request_response(&self, req: Payload) -> anyhow::Result<Option<Payload>> {
-                let request: crate::service_rpc::RpcRequest = serde_json::from_slice(req.data().unwrap().as_ref())?;
+                let request: crate::service_rpc::RpcRequest =
+                    serde_json::from_slice(req.data().unwrap().as_ref())?;
                 let body = match request.path.as_str() {
-                    "/positions/trades" => serde_json::json!({"trades": [{
-                        "id": "maker-fill-1", "symbol": "BTC-USDT", "side": "buy",
-                        "quantity": 1.0, "execution_price": 100.0, "fee": -0.08,
-                        "resting_order_id": "resting-1"
-                    }]}),
+                    "/positions/trades" => serde_json::json!({
+                        "trades": [serde_json::to_value(test_maker_fill(1.0, "USDT"))?]
+                    }),
                     "/positions/orders" => serde_json::json!({"orders": []}),
                     path => anyhow::bail!("unexpected route: {path}"),
                 };
                 let response = serde_json::json!({"status": 200, "body": body});
-                Ok(Some(Payload::builder().set_data(serde_json::to_vec(&response)?).build()))
+                Ok(Some(
+                    Payload::builder()
+                        .set_data(serde_json::to_vec(&response)?)
+                        .build(),
+                ))
             }
-            fn request_stream(&self, _: Payload) -> Pin<Box<dyn futures_util::Stream<Item = anyhow::Result<Payload>> + Send + 'static>> { Box::pin(futures_util::stream::empty()) }
-            fn request_channel(&self, _: Flux<anyhow::Result<Payload>>) -> Flux<anyhow::Result<Payload>> { Box::pin(futures_util::stream::empty()) }
+            fn request_stream(
+                &self,
+                _: Payload,
+            ) -> Pin<Box<dyn futures_util::Stream<Item = anyhow::Result<Payload>> + Send + 'static>>
+            {
+                Box::pin(futures_util::stream::empty())
+            }
+            fn request_channel(
+                &self,
+                _: Flux<anyhow::Result<Payload>>,
+            ) -> Flux<anyhow::Result<Payload>> {
+                Box::pin(futures_util::stream::empty())
+            }
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
@@ -315,25 +858,58 @@ mod maker_reconciliation_tests {
             RSocketFactory::receive()
                 .transport(WebsocketServerTransport::from(address.to_string()))
                 .acceptor(Box::new(|_, _| Ok(Box::new(Fixture))))
-                .serve().await.unwrap();
+                .serve()
+                .await
+                .unwrap();
         });
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
         let strategy = "risk-adjusted-trend-portfolio";
         let mut settings = Settings::default();
-        let mut order = strategy_cleanup_integration_tests::order(strategy, 42);
-        order.side = "buy".into();
-        order.order_type = "PostOnlyLimit ? P0".into();
-        order.purpose = "signal".into();
-        order.status = "expired_or_cancelled".into();
-        order.execution_order_id = Some("resting-1".into());
+        let mut order = test_maker_order();
+        order.strategy = Some(strategy.to_owned());
         order.decision_id = Some("current-entry".into());
+        order.revalidation_snapshot = Some(
+            serde_json::from_value(serde_json::json!({
+                "symbol": "BTC-USDT",
+                "strategy": strategy,
+                "direction": "bullish",
+                "signal_timestamp_ms": 1_000,
+                "profile_id": "profile-1",
+                "profile_version": 2,
+                "parameter_hash": "profile-1",
+                "event_identity_version": 1,
+                "event_id": "worker-event-1",
+                "episode_id": "episode-1",
+                "submission_recovery_context": {
+                    "signal": {
+                        "strategy_decision": {
+                            "live_worker_event_identity_version": 1,
+                            "live_worker_event_id": "worker-event-1",
+                            "live_worker_episode_id": "episode-1"
+                        }
+                    }
+                }
+            }))
+            .unwrap(),
+        );
         settings.orders.push(order);
-        settings.positions.insert("BTC-USDT".into(), TraderPosition {
-            quantity: 1.0, average_entry_price: 100.0,
-            strategy: Some("live-vwap-dislocation".into()),
-            entry_decision_id: Some("stale-vwap-entry".into()),
-            ..TraderPosition::default()
-        });
+        settings.canonical_lifecycle_links.insert(
+            "current-entry".into(),
+            CanonicalLifecycleIdentity {
+                opportunity_id: "opportunity-1".into(),
+                ..test_lifecycle_identity()
+            },
+        );
+        settings.positions.insert(
+            "BTC-USDT".into(),
+            TraderPosition {
+                quantity: 1.0,
+                average_entry_price: 100.0,
+                strategy: Some("live-vwap-dislocation".into()),
+                entry_decision_id: Some("stale-vwap-entry".into()),
+                ..TraderPosition::default()
+            },
+        );
         let state = strategy_cleanup_integration_tests::test_state(settings);
         reconcile_maker_fills(&endpoint, &state).await.unwrap();
         // A second pass must not replay the same fill or duplicate its lot.
@@ -342,11 +918,64 @@ mod maker_reconciliation_tests {
         let aggregate = &settings.positions["BTC-USDT"];
         assert_eq!(aggregate.quantity, 1.0);
         assert_eq!(aggregate.strategy.as_deref(), Some(strategy));
-        assert_eq!(aggregate.entry_decision_id.as_deref(), Some("current-entry"));
-        assert_eq!(settings.strategy_positions["BTC-USDT"][strategy].quantity, 1.0);
+        assert_eq!(
+            aggregate.entry_decision_id.as_deref(),
+            Some("current-entry")
+        );
+        assert_eq!(
+            settings.strategy_positions["BTC-USDT"][strategy].quantity,
+            1.0
+        );
         assert_eq!(settings.orders[0].status, "filled");
-        assert_eq!(settings.orders[0].processed_fill_trade_ids, vec!["maker-fill-1"]);
+        assert_eq!(
+            settings.orders[0].processed_fill_trade_ids,
+            vec!["maker-fill-row-1"]
+        );
+        let entry = &settings.strategy_positions["BTC-USDT"][strategy];
+        assert_eq!(entry.entry_fill_ids, vec!["pm-fill:v1:epoch-1:1"]);
+        assert_eq!(entry.entry_fee_currencies, vec!["USDT"]);
+        assert!(entry.entry_fill_costs_complete);
+        let fill_link = &entry.entry_fill_links[0];
+        assert_eq!(
+            fill_link.position_manager_row_id.as_deref(),
+            Some("maker-fill-row-1")
+        );
+        assert_eq!(
+            fill_link.paper_exchange_source_epoch.as_deref(),
+            Some("paper-epoch-1")
+        );
+        assert_eq!(fill_link.paper_exchange_source_cursor, Some(1));
+        assert_eq!(
+            fill_link.paper_exchange_execution_id.as_deref(),
+            Some("paper-match-1")
+        );
+        assert_eq!(
+            fill_link.paper_exchange_request_fingerprint.as_deref(),
+            Some("fingerprint-1")
+        );
+        assert_eq!(
+            fill_link.paper_exchange_fee_schedule_id.as_deref(),
+            Some("fee-schedule-1")
+        );
+        assert_eq!(
+            fill_link.paper_exchange_fee_schedule_version.as_deref(),
+            Some("v1")
+        );
+        assert_eq!(entry.trade_id.as_deref(), Some("canonical-trade-1"));
+        assert_eq!(
+            entry
+                .strategy_decision
+                .as_ref()
+                .and_then(|decision| decision["live_worker_event_id"].as_str()),
+            Some("worker-event-1")
+        );
+        assert_eq!(
+            entry
+                .lifecycle_identity
+                .as_ref()
+                .map(|identity| identity.trade_id.as_str()),
+            Some("canonical-trade-1")
+        );
         server.abort();
     }
-
 }

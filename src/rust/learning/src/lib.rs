@@ -27,6 +27,7 @@ use tokio::sync::Mutex;
 mod context;
 mod execution;
 mod exit_policy;
+mod exit_timing_path;
 mod feedback;
 mod profiles;
 mod retention;
@@ -64,6 +65,10 @@ struct RegisteredProfile {
 #[derive(Clone, Serialize, Deserialize)]
 struct LearningOutcome {
     observed_at_ms: u64,
+    /// Original Learning feedback event accepted at this point in the profile
+    /// history. Legacy outcomes remain readable without this lineage.
+    #[serde(default)]
+    source_event_id: Option<String>,
     net_return_percent: f64,
     #[serde(default)]
     evidence_group_id: Option<String>,
@@ -542,9 +547,12 @@ mod evidence_request_tests {
             Some("resumed after Learning restarted")
         );
         drop(recovered_state);
-        let telemetry = get_evidence_requests(axum::extract::State(recovered))
-            .await
-            .0;
+        let telemetry = get_evidence_requests(
+            axum::extract::State(recovered),
+            Query(EvidenceRequestsQuery::default()),
+        )
+        .await
+        .0;
         assert_eq!(telemetry.requests.len(), 1);
         assert_eq!(
             telemetry.requests[0].request.status,
@@ -571,6 +579,18 @@ mod evidence_request_tests {
         std::fs::remove_file(&path).unwrap();
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn evidence_request_filters_match_exact_cohort_identity() {
+        let query = EvidenceRequestsQuery {
+            symbol: Some("LINK-USDT".into()),
+            strategy: Some("live-momentum".into()),
+            profile_id: Some("613b1dd805b86ec1".into()),
+        };
+        assert!(query.matches("LINK-USDT", "live-momentum", "613b1dd805b86ec1"));
+        assert!(!query.matches("LINK-USDT", "live-trade-flow", "613b1dd805b86ec1"));
+        assert!(!query.matches("LINK-USDT", "live-momentum", "other-profile"));
     }
 }
 
@@ -1329,6 +1349,17 @@ fn durable_event_id_exists(path: &Path, table: &str, event_id: &str) -> Result<b
         .map_err(|error| format!("could not check durable Learning event ID: {error}"))
 }
 
+fn durable_exit_timing_observation_exists(path: &Path, event_id: &str) -> Result<bool, String> {
+    let connection = open_state_db(path)?;
+    connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM learning_exit_timing_observations WHERE id = ?1)",
+            [event_id],
+            |row| row.get::<_, bool>(0),
+        )
+        .map_err(|error| format!("could not check durable exit-timing event ID: {error}"))
+}
+
 fn backfill_variant_recency(connection: &rusqlite::Connection) -> Result<(), String> {
     connection
         .execute(
@@ -1471,9 +1502,12 @@ fn load_one_variant_entry(
 
 async fn accept_exit_timing_observation(
     State(service): State<ServiceState>,
-    Json(observation): Json<serde_json::Value>,
+    Json(mut observation): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
-    let event_id = observation["event_id"].as_str().unwrap_or_default();
+    let event_id = observation["event_id"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
     let valid_number = |key: &str| observation[key].as_f64().is_some_and(f64::is_finite);
     if event_id.is_empty()
         || event_id.len() > 256 //TODO remove hardcoding
@@ -1494,18 +1528,32 @@ async fn accept_exit_timing_observation(
             "symbol is outside the AutoTrader allowlist".into(),
         ));
     }
+    let duplicate = durable_exit_timing_observation_exists(&service.path, &event_id)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    if duplicate {
+        return Ok(Json(
+            serde_json::json!({"accepted": true, "duplicate": true}),
+        ));
+    }
     if serde_json::to_vec(&observation).map_or(true, |encoded| encoded.len() > 16 * 1024) {
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
-            "exit-timing observation exceeds the 16 KiB limit".into(),
+            "exit-timing source observation exceeds the 16 KiB limit".into(),
         ));
     }
-    let duplicate = persist_exit_timing_observation(&service.path, event_id, &observation)?;
+    exit_timing_path::capture_reference(&mut observation).await?;
+    if serde_json::to_vec(&observation).map_or(true, |encoded| encoded.len() > 16 * 1024 * 1024) {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "hydrated exit-timing observation exceeds the 16 MiB limit".into(),
+        ));
+    }
+    let duplicate = persist_exit_timing_observation(&service.path, &event_id, &observation)?;
     let mut state = service.state.lock().await;
     if !duplicate {
         state
             .exit_timing_observations
-            .insert(event_id.to_owned(), observation);
+            .insert(event_id.clone(), observation);
         while state.exit_timing_observations.len() > 10_000 {
             if let Some(oldest) = state
                 .exit_timing_observations
@@ -1584,6 +1632,7 @@ struct EvidenceRequestCoverageView {
     sample_count: Option<usize>,
     effective_sample_size: Option<f64>,
     last_sample_timestamp_ms: Option<u64>,
+    last_sample_source_event_id: Option<String>,
     last_sample_age_ms: Option<u64>,
     regime_horizon_coverage: &'static str,
 }
@@ -1597,6 +1646,29 @@ struct EvidenceRequestsResponse {
     total_coverage_cohorts: usize,
     omitted_coverage_cohorts: usize,
     coverage_cohorts: Vec<EvidenceCoverageCohortView>,
+}
+
+/// Optional exact identity filters let operators inspect a bounded cohort
+/// without losing it behind the global first-page limit.
+#[derive(Default, Deserialize)]
+struct EvidenceRequestsQuery {
+    symbol: Option<String>,
+    strategy: Option<String>,
+    profile_id: Option<String>,
+}
+
+impl EvidenceRequestsQuery {
+    fn matches(&self, symbol: &str, strategy: &str, profile_id: &str) -> bool {
+        self.symbol.as_deref().is_none_or(|value| value == symbol)
+            && self
+                .strategy
+                .as_deref()
+                .is_none_or(|value| value == strategy)
+            && self
+                .profile_id
+                .as_deref()
+                .is_none_or(|value| value == profile_id)
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -1646,12 +1718,14 @@ struct EvidenceCoverageCohortView {
     sample_count: Option<usize>,
     effective_sample_size: Option<f64>,
     last_sample_timestamp_ms: Option<u64>,
+    last_sample_source_event_id: Option<String>,
     last_sample_age_ms: Option<u64>,
     regime_horizon_coverage: &'static str,
 }
 
 async fn get_evidence_requests(
     State(service): State<ServiceState>,
+    Query(query): Query<EvidenceRequestsQuery>,
 ) -> Json<EvidenceRequestsResponse> {
     const RESPONSE_LIMIT: usize = 100;
     const COVERAGE_COHORT_LIMIT: usize = 500;
@@ -1662,6 +1736,7 @@ async fn get_evidence_requests(
         .evidence_requests
         .values()
         .cloned()
+        .filter(|request| query.matches(&request.symbol, &request.strategy, &request.profile_id))
         .map(|request| {
             let key = format!(
                 "{}|{}|profile:{}|regime:{}|horizon:{}",
@@ -1686,6 +1761,9 @@ async fn get_evidence_requests(
             let last_sample_timestamp_ms = coverage
                 .and_then(|coverage| coverage["lastSampleTimestampMs"].as_u64())
                 .filter(|timestamp| *timestamp > 0);
+            let last_sample_source_event_id = coverage
+                .and_then(|coverage| coverage["lastSampleSourceEventId"].as_str())
+                .map(str::to_owned);
             let gap_reason = match coverage_status.as_deref() {
                 Some("missing") => Some("No eligible Scout outcomes are recorded.".to_owned()),
                 Some("stale") => Some("The latest eligible Scout outcome is stale.".to_owned()),
@@ -1701,6 +1779,7 @@ async fn get_evidence_requests(
                 sample_count,
                 effective_sample_size,
                 last_sample_timestamp_ms,
+                last_sample_source_event_id,
                 last_sample_age_ms: last_sample_timestamp_ms
                     .map(|timestamp| as_of_ms.saturating_sub(timestamp)),
                 regime_horizon_coverage: "measured",
@@ -1717,6 +1796,9 @@ async fn get_evidence_requests(
             let (symbol, strategy) = symbol_strategy.split_once('|')?;
             let mut segments = context.split('|');
             let profile_id = segments.next()?;
+            if !query.matches(symbol, strategy, profile_id) {
+                return None;
+            }
             let mut regime = None;
             let mut horizon = None;
             for segment in segments {
@@ -1746,6 +1828,10 @@ async fn get_evidence_requests(
                 .get("lastSampleTimestampMs")
                 .and_then(serde_json::Value::as_u64)
                 .filter(|timestamp| *timestamp > 0);
+            let last_sample_source_event_id = coverage
+                .get("lastSampleSourceEventId")
+                .and_then(serde_json::Value::as_str)
+                .map(str::to_owned);
             let gap_reason = match coverage_status.as_deref() {
                 Some("missing") => Some("No eligible Scout outcomes are recorded.".to_owned()),
                 Some("stale") => Some("The latest eligible Scout outcome is stale.".to_owned()),
@@ -1764,6 +1850,7 @@ async fn get_evidence_requests(
                 sample_count,
                 effective_sample_size,
                 last_sample_timestamp_ms,
+                last_sample_source_event_id,
                 last_sample_age_ms: last_sample_timestamp_ms
                     .map(|timestamp| as_of_ms.saturating_sub(timestamp)),
                 regime_horizon_coverage: if coverage_scope
@@ -2773,7 +2860,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn exit_timing_ack_follows_durable_insert_and_retries_after_failure_and_restart() {
+    async fn exit_timing_persistence_is_idempotent_and_restart_bounded() {
         let path = std::env::temp_dir().join(format!(
             "learning-exit-timing-durable-{}-{}.sqlite",
             std::process::id(),
@@ -2789,7 +2876,6 @@ mod tests {
             "missed_return_percent": 0.1,
             "observed_at_ms": now_ms()
         });
-        let app = router(path.clone()).unwrap();
         let connection = open_state_db(&path).unwrap();
         connection
             .execute_batch(&format!(
@@ -2799,14 +2885,8 @@ mod tests {
             .unwrap();
         drop(connection);
 
-        let failed = json_request(
-            app,
-            "POST",
-            "/exit-timing",
-            Some(serde_json::to_vec(&observation).unwrap()),
-        )
-        .await;
-        assert_eq!(failed.status(), StatusCode::INTERNAL_SERVER_ERROR);
+        let failed = persist_exit_timing_observation(&path, event_id, &observation);
+        assert_eq!(failed.unwrap_err().0, StatusCode::INTERNAL_SERVER_ERROR);
         let connection = open_state_db(&path).unwrap();
         let missing_after_failure = connection
             .query_row(
@@ -2820,20 +2900,7 @@ mod tests {
             .execute_batch("DROP TRIGGER reject_exit_timing_insert")
             .unwrap();
 
-        let app = router(path.clone()).unwrap();
-        let accepted = json_request(
-            app,
-            "POST",
-            "/exit-timing",
-            Some(serde_json::to_vec(&observation).unwrap()),
-        )
-        .await;
-        assert_eq!(accepted.status(), StatusCode::OK);
-        let accepted: serde_json::Value =
-            serde_json::from_slice(&accepted.into_body().collect().await.unwrap().to_bytes())
-                .unwrap();
-        assert_eq!(accepted["accepted"], true);
-        assert_eq!(accepted["duplicate"], false);
+        assert!(!persist_exit_timing_observation(&path, event_id, &observation).unwrap());
 
         let old_id = "older-exit-timing-event-outside-working-set";
         let connection = open_state_db(&path).unwrap();
@@ -2898,15 +2965,15 @@ mod tests {
         );
         let restarted = service_router(restarted_service);
         for duplicate_event in [
-            observation,
+            observation.clone(),
             serde_json::json!({
-                "event_id": old_id,
-                "symbol": "BTC-USDT",
-                "strategy": "live-momentum",
-                "exit_return_percent": 0.0,
-                "post_exit_return_percent": 0.0,
-                "missed_return_percent": 0.0,
-                "observed_at_ms": 1
+                "event_id":old_id,
+                "symbol":"BTC-USDT",
+                "strategy":"live-momentum",
+                "exit_return_percent":0.0,
+                "post_exit_return_percent":0.0,
+                "missed_return_percent":0.0,
+                "observed_at_ms":1
             }),
         ] {
             let response = json_request(
@@ -2923,8 +2990,54 @@ mod tests {
             assert_eq!(result["accepted"], true);
             assert_eq!(result["duplicate"], true);
         }
-
         drop(restarted);
+        assert!(persist_exit_timing_observation(&path, event_id, &observation).unwrap());
+        assert!(
+            persist_exit_timing_observation(&path, old_id, &serde_json::json!({"event_id":old_id}))
+                .unwrap()
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[tokio::test]
+    async fn exit_timing_without_canonical_path_reference_is_not_persisted() {
+        let path = std::env::temp_dir().join(format!(
+            "learning-exit-timing-missing-path-{}-{}.sqlite",
+            std::process::id(),
+            now_ms()
+        ));
+        let event_id = "exit-timing-missing-path-reference";
+        let app = router(path.clone()).unwrap();
+        let response = json_request(
+            app,
+            "POST",
+            "/exit-timing",
+            Some(
+                serde_json::to_vec(&serde_json::json!({
+                    "event_id":event_id,
+                    "symbol":"BTC-USDT",
+                    "strategy":"live-momentum",
+                    "exit_return_percent":0.2,
+                    "post_exit_return_percent":0.1,
+                    "missed_return_percent":0.1
+                }))
+                .unwrap(),
+            ),
+        )
+        .await;
+        assert_eq!(response.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let connection = open_state_db(&path).unwrap();
+        let persisted = connection
+            .query_row(
+                "SELECT COUNT(*) FROM learning_exit_timing_observations WHERE id=?1",
+                [event_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(persisted, 0);
+        drop(connection);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
@@ -3104,6 +3217,7 @@ mod tests {
             .outcomes
             .push(LearningOutcome {
                 observed_at_ms: event_observed_at(&event),
+                source_event_id: None,
                 net_return_percent: event_net_return_percent(&event),
                 evidence_group_id: None,
                 independence_block_id: None,

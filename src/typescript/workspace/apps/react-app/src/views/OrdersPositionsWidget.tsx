@@ -77,6 +77,27 @@ function stamp(value: unknown): string {
     ? new Date(value).toLocaleString()
     : unavailable;
 }
+function operationalFooter(state: OrdersPositionsState): string {
+  const summary = state.operationalSummary;
+  const valuationState =
+    summary === null
+      ? 'unavailable'
+      : summary.stale
+        ? 'stale'
+        : (summary.valuationStatus ?? 'status unavailable');
+  const valuationReasons =
+    valuationState === 'incomplete' && summary?.valuationReasons?.length
+      ? `: ${summary.valuationReasons.join(', ')}`
+      : '';
+  const signalManagedCount = state.positions.filter(
+    (position) => position.exitControlMode === 'signal_managed',
+  ).length;
+  const protectionNote = signalManagedCount
+    ? `No hard barrier for ${signalManagedCount} signal-managed position${signalManagedCount === 1 ? '' : 's'}; other protection status is shown per position.`
+    : 'Protection status is shown per position.';
+  const historyNote = state.pmError ? ' PM history is incomplete.' : '';
+  return `Paper execution · PM operational valuation ${valuationState}${valuationReasons}. ${protectionNote}${historyNote}`;
+}
 function identity(value: unknown): Record<string, unknown> | null {
   return record(value);
 }
@@ -219,17 +240,39 @@ function OpenRowDetails({
           </dd>
         </div>
         <div>
-          <dt>Effective stop / target</dt>
+          <dt>
+            {signalManagedExits
+              ? 'Active stop / target'
+              : 'Effective stop / target'}
+          </dt>
           <dd>
-            {finite(position.currentEffectiveStopLossPercent)
-              ? `${number(position.currentEffectiveStopLossPercent, 3)}%`
-              : unavailable}{' '}
-            /{' '}
-            {finite(position.currentEffectiveTakeProfitPercent)
-              ? `${number(position.currentEffectiveTakeProfitPercent, 3)}%`
-              : unavailable}
+            {signalManagedExits
+              ? 'None · signal-managed exit contract'
+              : `${
+                  finite(position.currentEffectiveStopLossPercent)
+                    ? `${number(position.currentEffectiveStopLossPercent, 3)}%`
+                    : unavailable
+                } / ${
+                  finite(position.currentEffectiveTakeProfitPercent)
+                    ? `${number(position.currentEffectiveTakeProfitPercent, 3)}%`
+                    : unavailable
+                }`}
           </dd>
         </div>
+        {signalManagedExits && (
+          <div>
+            <dt>Configured fallback stop / target · inactive</dt>
+            <dd>
+              {finite(position.fallbackStopLossPercent)
+                ? `${number(position.fallbackStopLossPercent, 3)}% · inactive fallback`
+                : 'Unavailable'}{' '}
+              /{' '}
+              {finite(position.fallbackTakeProfitPercent)
+                ? `${number(position.fallbackTakeProfitPercent, 3)}% · inactive fallback`
+                : 'Unavailable'}
+            </dd>
+          </div>
+        )}
         <div>
           <dt>Profit protection at entry</dt>
           <dd>
@@ -243,12 +286,16 @@ function OpenRowDetails({
           <dd>
             {protection?.id
               ? `${value(protection.id)} · ${value(protection.status)} · trigger ${number(protection.trigger_price, 6)}`
-              : barriers
-                  .map(
-                    (barrier) =>
-                      `${value(barrier.id)} · ${value(barrier.status)}`,
-                  )
-                  .join(', ') || 'No stable-linked barrier record'}
+              : barriers.length
+                ? barriers
+                    .map(
+                      (barrier) =>
+                        `${value(barrier.id)} · ${value(barrier.status)}`,
+                    )
+                    .join(', ')
+                : signalManagedExits
+                  ? 'Not applicable · signal-managed exit contract'
+                  : 'No stable-linked barrier record'}
           </dd>
         </div>
         <div>
@@ -347,7 +394,7 @@ function OpenRowDetails({
           <dd>
             {value(operational?.mark_source_system)} /{' '}
             {value(operational?.mark_source_epoch)} /{' '}
-            {value(operational?.mark_source_cursor)} /{' '}
+            {number(operational?.mark_source_cursor, 0)} /{' '}
             {value(operational?.mark_source_record_id)} ·{' '}
             {stamp(operational?.mark_updated_at_ms)}
           </dd>
@@ -379,9 +426,11 @@ function OpenRowDetails({
           <dt>Exit fee schedule evidence</dt>
           <dd>
             {value(operational?.exit_fee_schedule_id)} v
-            {value(operational?.exit_fee_schedule_version)} ·{' '}
-            {value(operational?.exit_fee_schedule_source_epoch)} /{' '}
-            {value(operational?.exit_fee_schedule_source_cursor)} /{' '}
+            {value(operational?.exit_fee_schedule_version)} · ledger{' '}
+            {value(operational?.exit_fee_schedule_ledger_epoch)} through{' '}
+            {number(operational?.exit_fee_schedule_ledger_high_water_cursor, 0)}{' '}
+            · {value(operational?.exit_fee_schedule_source_epoch)} /{' '}
+            {number(operational?.exit_fee_schedule_source_cursor, 0)} /{' '}
             {value(operational?.exit_fee_schedule_source_record_id)} ·{' '}
             {stamp(operational?.exit_fee_schedule_source_timestamp_ms)}
           </dd>
@@ -390,10 +439,24 @@ function OpenRowDetails({
           <dt>Protection exception</dt>
           <dd>
             {operational?.protection_exception === true
-              ? `Exception · ${value(operational.protection_status)}`
-              : operational?.protection_exception === false
-                ? value(operational.protection_status)
-                : unavailable}
+              ? `Exception · ${
+                  operational.protection_status
+                    ? value(operational.protection_status)
+                    : 'Status unavailable'
+                }`
+              : signalManagedExits
+                ? 'Signal managed · no hard barrier'
+                : operational?.protection_exception === false
+                  ? operational.protection_status
+                    ? `No exception · ${value(operational.protection_status)}`
+                    : 'No exception · protection status unavailable'
+                  : operational === undefined
+                    ? unavailable
+                    : `Unknown · ${
+                        operational.protection_status
+                          ? value(operational.protection_status)
+                          : 'protection status unavailable'
+                      }`}
           </dd>
         </div>
         <div>
@@ -406,7 +469,9 @@ function OpenRowDetails({
                       `${value(order.id)} · ${value(order.order_kind)} · ${value(order.status)}${order.error ? ` · ${order.error}` : ''}`,
                   )
                   .join('; ')
-              : value(operational?.protection_status)}
+              : signalManagedExits
+                ? 'No hard barrier configured · signal-managed exits'
+                : value(operational?.protection_status)}
           </dd>
         </div>
         <div>
@@ -462,8 +527,9 @@ function OpenRowDetails({
       </dl>
       {position.exitControlMode === 'signal_managed' && (
         <p>
-          Signal-managed strategy exits; a fixed PM stop/target is not required
-          by this strategy contract.
+          Signal-managed exits · no hard downside stop is active. Downside
+          mitigation depends on AutoTrader availability during outages, and
+          displayed fallback percentages are not active barriers.
         </p>
       )}
     </ExpandableDetails>
@@ -1082,11 +1148,20 @@ export function OrdersPositionsPanel({
             label: 'Protection exceptions',
             value: finite(state.operationalSummary?.protectionExceptionCount)
               ? state.operationalSummary.protectionExceptionCount
-              : unavailable,
+              : state.operationalSummary === null
+                ? 'Unavailable'
+                : 'Unknown',
             detail:
               state.operationalSummary === null
                 ? 'Operational protection unavailable'
-                : 'Current PM barrier status',
+                : finite(state.operationalSummary.protectionExceptionCount)
+                  ? 'Current PM protection exception count'
+                  : state.positions.some(
+                        (position) =>
+                          position.exitControlMode === 'signal_managed',
+                      )
+                    ? 'PM count unavailable; signal-managed positions have no hard barrier, and fallback percentages are not active stops.'
+                    : 'PM did not provide a protection exception count; position-level count is unknown.',
           },
         ];
   return (
@@ -1115,11 +1190,7 @@ export function OrdersPositionsPanel({
             </span>
           ) : undefined
         }
-        footer={
-          <span>
-            Paper execution · missing marks and evidence remain unavailable.
-          </span>
-        }
+        footer={<span>{operationalFooter(state)}</span>}
       >
         {state.outcomesError && (
           <p role="status" className="operator-muted">

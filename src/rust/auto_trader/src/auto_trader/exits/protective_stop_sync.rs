@@ -854,8 +854,7 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                     serde_json::json!(initial_risk_reference);
                 payload["entry_context"]["exit_parameter_provenance"] =
                     serde_json::json!(exit_parameter_provenance);
-                payload["exit_parameter_provenance"] =
-                    serde_json::json!(exit_parameter_provenance);
+                payload["exit_parameter_provenance"] = serde_json::json!(exit_parameter_provenance);
                 payload["realized_r_evidence"] = realized_r_evidence(
                     &evidence_position,
                     &symbol,
@@ -887,8 +886,12 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                     serde_json::json!(strategy_decision);
                 if fully_closed {
                     let mut settings = state.settings.lock().await;
-                    queue_post_exit_observation(&mut settings, &payload);
+                    let post_exit_event_id = queue_post_exit_observation(&mut settings, &payload);
                     request_settings_persist(state)?;
+                    drop(settings);
+                    if let Some(event_id) = post_exit_event_id {
+                        durably_checkpoint_post_exit_observation(state, &event_id).await;
+                    }
                 }
                 queue_auto_trader_audit(state, payload);
             }

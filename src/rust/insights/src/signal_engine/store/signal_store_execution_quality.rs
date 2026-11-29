@@ -1,3 +1,126 @@
+fn coalesce_execution_entry_fill_records(
+    records: Vec<serde_json::Value>,
+) -> Vec<serde_json::Value> {
+    const FILL_FIELDS: &[&str] = &[
+        "order_quantity",
+        "filled_quantity",
+        "average_price",
+        "fees",
+        "side",
+        "status",
+        "fill_rate",
+    ];
+    let mut coalesced = Vec::<serde_json::Value>::with_capacity(records.len());
+    let mut entry_by_decision = HashMap::<String, usize>::new();
+
+    for mut record in records {
+        let stage = record
+            .get("stage")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or_default();
+        if stage != "entry" && stage != "entry_fill" {
+            coalesced.push(record);
+            continue;
+        }
+
+        let decision_id = record
+            .get("decision_id")
+            .and_then(serde_json::Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_owned);
+        let Some(decision_id) = decision_id else {
+            // Keep an unkeyed fill visible as an individual event. It cannot be
+            // safely joined to a submitted order without a stable identity.
+            if stage == "entry_fill" {
+                let event_timestamp = record
+                    .get("timestamp")
+                    .cloned()
+                    .unwrap_or(serde_json::Value::Null);
+                record["stage"] = serde_json::json!("entry");
+                record["execution_quality_update_timestamp"] = event_timestamp;
+            }
+            coalesced.push(record);
+            continue;
+        };
+
+        if let Some(index) = entry_by_decision.get(&decision_id).copied() {
+            let current = &mut coalesced[index];
+            if stage == "entry_fill" {
+                let fill_timestamp = record
+                    .get("timestamp")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or_default();
+                let previous_fill_timestamp = current
+                    .get("execution_quality_fill_timestamp")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or_default();
+                if fill_timestamp >= previous_fill_timestamp {
+                    for field in FILL_FIELDS {
+                        if let Some(value) = record.get(*field) {
+                            current[*field] = value.clone();
+                        }
+                    }
+                    current["execution_quality_fill_timestamp"] = serde_json::json!(fill_timestamp);
+                }
+                let event_timestamp = record
+                    .get("timestamp")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or_default();
+                let previous_timestamp = current
+                    .get("execution_quality_update_timestamp")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or_default();
+                current["execution_quality_update_timestamp"] =
+                    serde_json::json!(previous_timestamp.max(event_timestamp));
+            } else {
+                // Fill records can be read before their submit event if their
+                // event clocks differ. Preserve fill fields while enriching
+                // the exact decision identity with submission reference data.
+                for (key, value) in record.as_object().into_iter().flatten() {
+                    if key != "stage"
+                        && key != "order_quantity"
+                        && key != "filled_quantity"
+                        && key != "average_price"
+                        && key != "fees"
+                        && key != "side"
+                        && key != "status"
+                        && key != "fill_rate"
+                    {
+                        current
+                            .as_object_mut()
+                            .expect("audit record is a JSON object")
+                            .entry(key.clone())
+                            .or_insert_with(|| value.clone());
+                    }
+                }
+            }
+            continue;
+        }
+
+        entry_by_decision.insert(decision_id, coalesced.len());
+        if stage == "entry_fill" {
+            let event_timestamp = record
+                .get("timestamp")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default();
+            record["stage"] = serde_json::json!("entry");
+            record["execution_quality_fill_timestamp"] = serde_json::json!(event_timestamp);
+            record["execution_quality_update_timestamp"] = serde_json::json!(event_timestamp);
+        } else {
+            let event_timestamp = record
+                .get("response_received_at")
+                .or_else(|| record.get("observed_at"))
+                .or_else(|| record.get("timestamp"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default();
+            record["execution_quality_update_timestamp"] = serde_json::json!(event_timestamp);
+        }
+        coalesced.push(record);
+    }
+
+    coalesced
+}
+
 impl SignalStore {
     async fn auto_trader_execution_quality(
         &self,
@@ -19,7 +142,9 @@ impl SignalStore {
         &self,
         since: Option<u64>,
     ) -> Result<AutoTraderExecutionQualitySummary> {
-        let records = self.load_auto_trader_execution_audit(since, 10_000).await?;
+        let records = coalesce_execution_entry_fill_records(
+            self.load_auto_trader_execution_audit(since, 10_000).await?,
+        );
         let mut summary = AutoTraderExecutionQualitySummary::default();
         let (mut requested_quantity, mut filled_quantity, mut measured_notional) = (0.0, 0.0, 0.0);
         let (mut shortfall_total, mut fee_total, mut all_in_total, mut fee_notional) =
@@ -73,14 +198,17 @@ impl SignalStore {
                 && record
                     .get("barrier_order_id")
                     .and_then(serde_json::Value::as_str)
-                    .is_some_and(|id| external_exit_ids.contains(&(trade_id.to_owned(), id.to_owned())))
+                    .is_some_and(|id| {
+                        external_exit_ids.contains(&(trade_id.to_owned(), id.to_owned()))
+                    })
             {
                 continue;
             }
             summary.order_samples += 1;
             summary.last_updated_at = summary.last_updated_at.max(
                 record
-                    .get("response_received_at")
+                    .get("execution_quality_update_timestamp")
+                    .or_else(|| record.get("response_received_at"))
                     .or_else(|| record.get("observed_at"))
                     .or_else(|| record.get("timestamp"))
                     .and_then(serde_json::Value::as_u64),

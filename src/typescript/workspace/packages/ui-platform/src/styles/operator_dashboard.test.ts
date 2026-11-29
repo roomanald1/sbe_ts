@@ -12,6 +12,21 @@ const widgetStyles = readFileSync(
 );
 
 describe('shared operator table sizing', () => {
+  it('keeps Decision Funnel action columns content-sized and clickable at narrow widths', () => {
+    assert.match(
+      styles,
+      /\.operator-decision-funnel \.operator-compact-table\s*\{[^}]*table-layout:\s*auto/s,
+    );
+    assert.match(
+      styles,
+      /\.operator-decision-funnel \.operator-compact-table td:has\(> button\)\s*\{[^}]*white-space:\s*nowrap/s,
+    );
+    assert.doesNotMatch(
+      styles,
+      /\.operator-decision-funnel \.operator-compact-table (?:th|td):nth-child\(4\)\s*\{[^}]*width:/s,
+    );
+  });
+
   it('uses responsive minimum widths so compact tables scroll only when content needs it', () => {
     assert.match(
       styles,
@@ -24,7 +39,28 @@ describe('shared operator table sizing', () => {
   });
 
   it('keeps one panel scrollport, sticky column headers, and no nested table scroller', () => {
+    assert.match(styles, /\.operator-panel\s*\{[^}]*overflow:\s*clip/s);
     assert.match(styles, /\.operator-panel__body\s*\{[^}]*overflow:\s*auto/s);
+    assert.match(
+      styles,
+      /\.operator-panel__body--flow\s*\{[^}]*overflow:\s*visible/s,
+    );
+    assert.match(
+      styles,
+      /\.dashboard-widget-content \.operator-panel__body\.operator-panel__body--flow\s*\{[^}]*overflow:\s*visible/s,
+    );
+    assert.match(
+      styles,
+      /\.operator-panel__body\s*:is\([\s\S]*?button[\s\S]*?\)\s*\{[^}]*scroll-margin-block-start:\s*3\.5em/s,
+    );
+    assert.match(
+      styles,
+      /\.operator-panel__body table\s*>\s*thead\s*>\s*tr\s*>\s*th:not\([\s\S]*?\)\s*\{[^}]*pointer-events:\s*none/s,
+    );
+    assert.match(
+      styles,
+      /\.operator-decision-funnel \.operator-panel\s*\{[^}]*overflow:\s*clip/s,
+    );
     assert.match(
       styles,
       /\.operator-compact-table-scroll\s*\{[^}]*overflow:\s*visible/s,
@@ -32,6 +68,14 @@ describe('shared operator table sizing', () => {
     assert.match(
       styles,
       /\.operator-compact-table\s+th\s*\{[^}]*position:\s*sticky[^}]*top:\s*0/s,
+    );
+    assert.doesNotMatch(
+      styles,
+      /\.operator-decision-funnel \.operator-compact-table-scroll\s*\{[^}]*overflow-x:\s*hidden/s,
+    );
+    assert.doesNotMatch(
+      widgetStyles,
+      /\.dashboard-widget-content \.operator-panel__body \.operator-compact-table-scroll\s*\{[^}]*overflow:/s,
     );
     assert.match(
       widgetStyles,

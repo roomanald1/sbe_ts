@@ -1,6 +1,6 @@
 //! Paired, fee-aware candidate/baseline observations for Scout replay.
 
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 #[cfg(test)]
@@ -144,7 +144,10 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
         .iter()
         .filter(|pair| pair["cost_status"] == "complete_for_both_arms")
         .count();
-    let period_rows = build_observed_period_rows(&pairs);
+    let outcomes_history_complete = source_history_complete(outcomes);
+    let searches_history_complete = source_history_complete(searches);
+    let period_rows =
+        build_observed_period_rows(&pairs, outcomes_history_complete, searches_history_complete);
     let portfolio_interval_rows = portfolio_intervals_response["intervals"]
         .as_array()
         .cloned()
@@ -158,8 +161,6 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
     } else {
         "no_pm_internal_complete_flat_intervals"
     };
-    let outcomes_history_complete = source_history_complete(outcomes);
-    let searches_history_complete = source_history_complete(searches);
     let pairs_missing_search_selection = pairs
         .iter()
         .filter(|pair| pair["candidate_search_found"] != true)
@@ -241,6 +242,7 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
             "pairsMissingArmReturns": pairs_missing_arm_returns,
             "pairsMissingAllocationMetadata": pairs_missing_allocation_metadata,
             "pairsWithCompleteExecutablePathEvidence": pairs_with_complete_executable_path,
+            "pairsMissingExecutableMarkPathEvidence": pairs.len().saturating_sub(pairs_with_complete_executable_path),
             "pairsWithUnknownExecutablePathEvidence": pairs_with_unknown_executable_path,
             "pairsWithPartialCostBreakdowns": pairs
                 .iter()
@@ -254,6 +256,8 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
             "portfolioEvidenceIntervalsInternallyComplete": portfolio_interval_rows.iter().filter(|interval| interval["complete"] == true).count(),
             "portfolioEvidenceIntervalsWithGaps": portfolio_interval_annotations.iter().filter(|row| row["stream_gap_reason"].is_string()).count(),
             "independentExecutionLedgerReconciled": false,
+            "portfolioReturnEstimatesAvailable": false,
+            "portfolioReturnEstimatesBlockedReason": "complete_candidate_baseline_portfolio_timeline_not_established",
             "quantitativeEligibility": "blocked_pending_independent_reconciliation",
             "utcPeriodsObserved": period_rows.len(),
             "utcPeriodStatus": if outcomes_history_complete && searches_history_complete && pairs_missing_utc_day == 0 { "observed_pairs_only_missing_periods_unresolved" } else { "incomplete_or_unreported_source_period_coverage" },
@@ -582,13 +586,18 @@ fn pm_explicitly_flat_symbols(interval: &Value) -> bool {
 fn paired_executable_path_comparison_eligible(baseline: &Value, candidate: &Value) -> bool {
     baseline["comparisonEligible"] == true
         && candidate["comparisonEligible"] == true
+        && baseline["evidence"]["observation_only"].as_bool().is_some()
         && baseline["evidence"]["observation_only"] == candidate["evidence"]["observation_only"]
 }
 
-/// Build observed-only UTC-period containers. Rows retain the source outcome
-/// IDs and fee metadata at opportunity-group granularity; this intentionally
-/// does not sum, weight, rank, or estimate candidate returns.
-fn build_observed_period_rows(pairs: &[Value]) -> Vec<Value> {
+/// Build observed-only UTC-period containers. Each arm stream preserves unique
+/// source legs at opportunity-group granularity. It never treats sampled
+/// outcomes as portfolio contributions or fills unobserved periods with zero.
+fn build_observed_period_rows(
+    pairs: &[Value],
+    outcomes_history_complete: bool,
+    searches_history_complete: bool,
+) -> Vec<Value> {
     let mut periods = BTreeMap::<u64, BTreeMap<String, Vec<&Value>>>::new();
     for pair in pairs {
         let Some(day) = pair["utc_day"].as_u64() else {
@@ -644,6 +653,22 @@ fn build_observed_period_rows(pairs: &[Value]) -> Vec<Value> {
                                 .then(|| leg.clone())
                         })
                         .collect::<Vec<_>>();
+                    let baseline_return_rows = build_arm_return_rows(
+                        &baseline_legs,
+                        &observations,
+                        "baseline",
+                        day,
+                        outcomes_history_complete,
+                        searches_history_complete,
+                    );
+                    let candidate_return_rows = build_arm_return_rows(
+                        &candidate_legs,
+                        &observations,
+                        "candidate",
+                        day,
+                        outcomes_history_complete,
+                        searches_history_complete,
+                    );
                     let all_costs_complete = observations
                         .iter()
                         .all(|pair| pair["cost_status"] == "complete_for_both_arms");
@@ -653,8 +678,10 @@ fn build_observed_period_rows(pairs: &[Value]) -> Vec<Value> {
                         "pairIds": pair_ids,
                         "baselineLegCount": baseline_legs.len(),
                         "baselineLegs": baseline_legs,
+                        "baselineReturnRows": baseline_return_rows,
                         "candidateLegCount": candidate_legs.len(),
                         "candidateLegs": candidate_legs,
+                        "candidateReturnRows": candidate_return_rows,
                         "sharedLegsDeduplicatedByOutcomeId": true,
                         "costStatus": if all_costs_complete { "complete_for_all_observed_legs" } else { "incomplete_for_one_or_more_observed_legs" },
                         "aggregationStatus": "grouped_and_deduplicated_shared_legs_raw_values_preserved_no_return_aggregation",
@@ -681,6 +708,97 @@ fn build_observed_period_rows(pairs: &[Value]) -> Vec<Value> {
                 "groupsWithIncompleteCosts": opportunity_groups.len().saturating_sub(groups_with_complete_costs),
                 "opportunityGroups": opportunity_groups,
             })
+        })
+        .collect()
+}
+
+fn build_arm_return_rows(
+    legs: &[Value],
+    observations: &[&Value],
+    arm: &str,
+    utc_day: u64,
+    outcomes_history_complete: bool,
+    searches_history_complete: bool,
+) -> Vec<Value> {
+    const DAY_MS: u64 = 86_400_000;
+    legs.iter()
+        .filter_map(|leg| {
+            let outcome_id = leg["outcome_id"].as_str();
+            let linked_pairs = observations
+                .iter()
+                .filter(|pair| {
+                    outcome_id.map_or(pair[arm] == *leg, |id| {
+                        pair[arm]["outcome_id"].as_str() == Some(id)
+                    })
+                })
+                .copied()
+                .collect::<Vec<_>>();
+            let representative = *linked_pairs.first()?;
+            let conflicting_duplicate = linked_pairs.iter().any(|pair| pair[arm] != *leg);
+            let observed_return = leg["net_return_percent"]
+                .as_f64()
+                .filter(|value| value.is_finite());
+            let cost_complete = leg["cost_breakdown"]["includesAllExecutionCosts"] == true;
+            let mark_complete = linked_pairs.iter().all(|pair| {
+                pair["executablePathEvidence"]["comparisonEligible"] == true
+            });
+            let search_complete_for_leg = linked_pairs
+                .iter()
+                .all(|pair| pair["candidate_search_found"] == true);
+            let mut blockers = Vec::new();
+            if outcome_id.is_none() {
+                blockers.push("outcome_identity_missing");
+            }
+            if conflicting_duplicate {
+                blockers.push("duplicate_outcome_id_with_conflicting_payload");
+            }
+            if observed_return.is_none() {
+                blockers.push("observed_net_return_missing");
+            }
+            if !mark_complete {
+                blockers.push("complete_executable_mark_path_missing");
+            }
+            if !cost_complete {
+                blockers.push("complete_execution_costs_missing");
+            }
+            if !search_complete_for_leg || !searches_history_complete {
+                blockers.push("selected_search_history_incomplete_or_missing");
+            }
+            if !outcomes_history_complete {
+                blockers.push("outcome_history_incomplete");
+            }
+            // These are opportunity outcomes, not a complete allocated
+            // candidate/baseline portfolio timeline. Keep the source value
+            // visible while refusing to emit a portfolio-return contribution.
+            blockers.push("complete_portfolio_timeline_not_established");
+            Some(json!({
+                "utcDay": utc_day,
+                "periodStartTimestampMs": utc_day.saturating_mul(DAY_MS),
+                "periodEndTimestampMs": utc_day.saturating_add(1).saturating_mul(DAY_MS),
+                "evidenceGroupId": representative["evidence_group_id"],
+                "pairIds": linked_pairs.iter().map(|pair| pair["pair_id"].clone()).collect::<Vec<_>>(),
+                "comparisonIds": linked_pairs.iter().map(|pair| pair["comparison_id"].clone()).collect::<Vec<_>>(),
+                "outcomeId": outcome_id,
+                "conflictingDuplicateOutcomePayload": conflicting_duplicate,
+                "arm": arm,
+                "symbol": representative["symbol"],
+                "strategy": representative["strategy"],
+                "profileId": leg["profile_id"],
+                "marketRegime": representative["market_regime"],
+                "exitScenario": representative["exit_scenario"],
+                "signalTimestampMs": representative["signal_timestamp_ms"],
+                "evaluatedTimestampMs": representative["evaluated_timestamp_ms"],
+                "notionalUsd": leg["notional_usd"],
+                "portfolioWeight": leg["portfolio_weight"],
+                "observedNetReturnPercent": observed_return,
+                "markCoverageStatus": if mark_complete { "complete_executable_path" } else { "missing_or_incomplete_executable_path" },
+                "costCoverageStatus": if cost_complete { "all_execution_costs_declared" } else { "incomplete_or_unreported_execution_costs" },
+                "searchCoverageStatus": if search_complete_for_leg && searches_history_complete { "selected_search_history_complete" } else { "selected_search_history_incomplete_or_missing" },
+                "outcomeHistoryStatus": if outcomes_history_complete { "complete" } else { "incomplete_or_unreported" },
+                "portfolioReturnContributionPercent": Value::Null,
+                "returnEstimateStatus": "not_estimated_without_complete_portfolio_timeline",
+                "blockingReasons": blockers,
+            }))
         })
         .collect()
 }
@@ -984,6 +1102,18 @@ mod tests {
             &complete,
             &executable
         ));
+
+        let missing_observation_mode = executable_path_comparison(&json!({
+            "scoutPathEvidence": {
+                "schema_version": 1,
+                "status": "complete",
+                "complete": true
+            }
+        }));
+        assert!(!paired_executable_path_comparison_eligible(
+            &missing_observation_mode,
+            &missing_observation_mode
+        ));
     }
 
     #[test]
@@ -1269,6 +1399,17 @@ mod tests {
         );
         assert_eq!(stream["coverage"]["pairsWithCostBreakdowns"], 0);
         assert_eq!(stream["coverage"]["pairsWithPartialCostBreakdowns"], 1);
+        let candidate_row =
+            &stream["alignedUtcPeriodRows"][0]["opportunityGroups"][0]["candidateReturnRows"][0];
+        assert_eq!(
+            candidate_row["costCoverageStatus"],
+            "incomplete_or_unreported_execution_costs"
+        );
+        assert!(candidate_row["blockingReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "complete_execution_costs_missing"));
         assert_eq!(
             stream["dependenceAwareInference"]["status"],
             "unavailable_until_complete_portfolio_timeline"
@@ -1323,6 +1464,51 @@ mod tests {
             1,
             "a baseline outcome shared by two candidate comparisons is one leg"
         );
+        assert_eq!(
+            day["opportunityGroups"][0]["baselineReturnRows"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1,
+            "shared baseline return history is emitted once per UTC opportunity group"
+        );
+        assert_eq!(
+            day["opportunityGroups"][0]["baselineReturnRows"][0]["pairIds"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            day["opportunityGroups"][0]["baselineReturnRows"][0]
+                ["portfolioReturnContributionPercent"],
+            Value::Null
+        );
+        assert!(
+            day["opportunityGroups"][0]["baselineReturnRows"][0]["blockingReasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason == "complete_executable_mark_path_missing")
+        );
+        assert_eq!(
+            day["opportunityGroups"][0]["candidateReturnRows"][0]["costCoverageStatus"],
+            "all_execution_costs_declared"
+        );
+        assert!(
+            !day["opportunityGroups"][0]["candidateReturnRows"][0]["blockingReasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason == "complete_execution_costs_missing")
+        );
+        assert!(
+            day["opportunityGroups"][0]["candidateReturnRows"][0]["blockingReasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason == "selected_search_history_incomplete_or_missing")
+        );
         assert_eq!(day["opportunityGroups"][0]["candidateLegCount"], 2);
         assert_eq!(
             day["opportunityGroups"][0]["candidateLegs"][0]["net_return_percent"],
@@ -1336,6 +1522,73 @@ mod tests {
             day["opportunityGroups"][0]["aggregationStatus"],
             "grouped_and_deduplicated_shared_legs_raw_values_preserved_no_return_aggregation"
         );
+        assert_eq!(stream["selectionAvailable"], false);
+    }
+
+    #[test]
+    fn complete_paired_legs_emit_aligned_observed_rows_but_not_portfolio_estimates() {
+        let path_evidence = json!({
+            "schema_version": 1,
+            "status": "complete",
+            "complete": true,
+            "observation_only": true,
+            "maximum_favorable_excursion_percent": 0.8,
+            "maximum_adverse_excursion_percent": -0.2
+        });
+        let cost_breakdown = |return_percent| {
+            json!({
+                "includesAllExecutionCosts": true,
+                "scoutPathEvidence": path_evidence.clone(),
+                "outcomeNetReturnPercent": return_percent
+            })
+        };
+        let outcomes = json!({
+            "coverage": {"status":"complete", "complete":true, "hasMore":false, "returnedRecords":2},
+            "outcomes": [
+                {"outcome_id":"baseline-1", "scout_comparison_role":"baseline", "scout_comparison_ids":["comparison-1"], "symbol":"BTC-USDT", "strategy":"live-momentum", "profile_id":"baseline-profile", "market_regime":"trend", "learning_context":"scout:trend", "exit_scenario":"strategy", "signal_timestamp_ms":1_000, "evaluated_timestamp_ms":2_000, "sample_group_id":"opportunity-1", "net_return_percent":0.2, "notional_usd":100.0, "portfolio_weight":1.0, "cost_breakdown":cost_breakdown(0.2)},
+                {"outcome_id":"candidate-1", "scout_comparison_role":"variant", "scout_comparison_id":"comparison-1", "symbol":"BTC-USDT", "strategy":"live-momentum", "profile_id":"candidate-profile", "market_regime":"trend", "learning_context":"scout:trend", "exit_scenario":"strategy", "signal_timestamp_ms":1_001, "evaluated_timestamp_ms":2_100, "sample_group_id":"opportunity-1", "net_return_percent":0.4, "notional_usd":100.0, "portfolio_weight":1.0, "cost_breakdown":cost_breakdown(0.4)}
+            ]
+        });
+        let searches = json!({
+            "coverage": {"status":"complete", "complete":true, "hasMore":false, "returnedRecords":1},
+            "searches": [{"candidates":[{"stage":"expanded", "selection_result":"selected", "sample_group_id":"opportunity-1"}]}]
+        });
+
+        let stream = build_paired_return_stream(&outcomes, &searches);
+        let group = &stream["alignedUtcPeriodRows"][0]["opportunityGroups"][0];
+        let baseline = &group["baselineReturnRows"][0];
+        let candidate = &group["candidateReturnRows"][0];
+
+        assert_eq!(baseline["utcDay"], candidate["utcDay"]);
+        assert_eq!(baseline["periodStartTimestampMs"], 0);
+        assert_eq!(baseline["periodEndTimestampMs"], 86_400_000);
+        assert_eq!(baseline["outcomeId"], "baseline-1");
+        assert_eq!(baseline["profileId"], "baseline-profile");
+        assert_eq!(candidate["outcomeId"], "candidate-1");
+        assert_eq!(candidate["profileId"], "candidate-profile");
+        assert_eq!(candidate["marketRegime"], "trend");
+        assert_eq!(baseline["observedNetReturnPercent"], 0.2);
+        assert_eq!(candidate["observedNetReturnPercent"], 0.4);
+        assert_eq!(baseline["markCoverageStatus"], "complete_executable_path");
+        assert_eq!(
+            candidate["costCoverageStatus"],
+            "all_execution_costs_declared"
+        );
+        assert_eq!(
+            candidate["searchCoverageStatus"],
+            "selected_search_history_complete"
+        );
+        assert_eq!(candidate["outcomeHistoryStatus"], "complete");
+        assert_eq!(candidate["portfolioReturnContributionPercent"], Value::Null);
+        assert_eq!(
+            candidate["returnEstimateStatus"],
+            "not_estimated_without_complete_portfolio_timeline"
+        );
+        assert!(candidate["blockingReasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "complete_portfolio_timeline_not_established"));
         assert_eq!(stream["selectionAvailable"], false);
     }
 

@@ -55,6 +55,116 @@ function trade(
 }
 
 describe('Excursions tables', () => {
+  it('renders signal-managed open-position exit semantics without implying active barriers', () => {
+    const open = trade('trade-btc', {
+      strategy: 'risk-adjusted-monthly-momentum',
+      status: 'Open',
+      closedAt: undefined,
+      exitControlMode: 'signal_managed',
+      fallbackStopLossPercent: 0.5,
+      fallbackTakeProfitPercent: 0.75,
+      selectedStopLossPercent: undefined,
+      selectedTakeProfitPercent: undefined,
+    });
+    const outcomesState$ = new BehaviorSubject({
+      loading: false,
+      rows: [open],
+      closedLedgerRows: [] as AutoTraderOutcome[],
+    });
+    const outcomes = {
+      state$: outcomesState$,
+      start() {},
+      stop() {},
+    } as unknown as AutoTraderOutcomesModel;
+    const model = new AutoTraderExcursionsModel(outcomes);
+    model.start();
+    model.selectTrade('trade-btc');
+    model.setView('replay');
+    const markup = renderToStaticMarkup(
+      createElement(ExcursionsPanel, {
+        model,
+        state: model.state$.value,
+      }),
+    );
+
+    assert.match(
+      markup,
+      /Active stop loss: None · signal-managed; no hard barrier/,
+    );
+    assert.match(
+      markup,
+      /active take profit: None · signal-managed; no hard barrier/,
+    );
+    assert.match(markup, /exit reason: Pending · position open/);
+    assert.match(
+      markup,
+      /Signal-managed exit · no hard barrier · position open/,
+    );
+    assert.doesNotMatch(markup, /Active stop loss: 0\.500%/);
+    assert.doesNotMatch(markup, /active take profit: 0\.750%/);
+    model.stop();
+  });
+
+  it('shows durable open-path acquisition while retaining incomplete replay status', () => {
+    const open = trade('trade-btc', {
+      status: 'Open',
+      openedAt: Date.now() - 90 * 60 * 1_000,
+      closedAt: undefined,
+      executablePricePathEvidence: {
+        complete: false,
+        totalSampleCount: 4_285,
+        missingCoverage: ['durable_path_incomplete'],
+      },
+      openPathAcquisitionProgress: {
+        coverageStatus: 'incomplete',
+        historyComplete: false,
+        totalSampleCount: 4_285,
+        acquisitionClassification: 'ongoing_live_acquisition',
+        storageIdentityStatus: 'exact_entry_decision_alias',
+        storageTradeId: 'decision-btc-open',
+        durableReadAtMs: Date.now() - 60_000,
+        lifetimeEventSampleCount: 0,
+        lifetimeEventComplete: false,
+        replayEligibilityStatus: 'incomplete',
+        replayEligibilityReason: 'durable_path_incomplete',
+      },
+    });
+    const outcomesState$ = new BehaviorSubject({
+      loading: false,
+      error: 'AutoTrader positions or closed trade audit are unavailable.',
+      rows: [open],
+      closedLedgerRows: [] as AutoTraderOutcome[],
+    });
+    const outcomes = {
+      state$: outcomesState$,
+      start() {},
+      stop() {},
+    } as unknown as AutoTraderOutcomesModel;
+    const model = new AutoTraderExcursionsModel(outcomes);
+    model.start();
+    const markup = renderToStaticMarkup(
+      createElement(ExcursionsPanel, {
+        model,
+        state: model.state$.value,
+      }),
+    );
+
+    assert.match(markup, /Ongoing acquisition · incomplete/);
+    assert.match(
+      markup,
+      /4,285 durable samples · exact_entry_decision_alias · replay incomplete/,
+    );
+    assert.match(markup, /durable_path_incomplete/);
+    assert.match(markup, /aria-label="Acquisition snapshot stale"/);
+    assert.match(
+      markup,
+      /Stale acquisition snapshot · last durable read 1m ago · refresh failed: AutoTrader positions or closed trade audit are unavailable\./,
+    );
+    assert.equal(model.state$.value.eligiblePathCount, 0);
+    assert.equal(model.state$.value.incompletePathCount, 1);
+    model.stop();
+  });
+
   it('renders populated overview and continuation rows through shared CompactTable', () => {
     const state$ = new BehaviorSubject({
       loading: false,
@@ -301,6 +411,15 @@ describe('Excursions What-if presentation', () => {
         coverageStatus: 'complete',
         historyComplete: true,
         totalSampleCount: 83,
+        segments: Array.from({ length: 7 }, (_, index) => ({
+          pathEpoch: `epoch-${index + 1}`,
+          firstTimestampMs: 1_000 + index,
+          lastTimestampMs: 2_000 + index,
+          sampleCount: index === 0 ? 83 : 0,
+          maximumGapMs: 1_000,
+          complete: index === 0,
+          missingReasons: index === 0 ? [] : ['entry_timestamp_unavailable'],
+        })),
         capturePolicy: {
           fineIntervalMs: 1_000,
           fineWindowMs: 1_800_000,
@@ -338,6 +457,7 @@ describe('Excursions What-if presentation', () => {
         },
         horizonCoverage: [
           {
+            segmentIndex: 1,
             horizon: 'fine_0_30m',
             offsetStartMs: 0,
             offsetEndMs: 1_800_000,
@@ -349,6 +469,7 @@ describe('Excursions What-if presentation', () => {
             missingReasons: [],
           },
           {
+            segmentIndex: 1,
             horizon: 'coarse_after_30m',
             offsetStartMs: 1_800_000,
             offsetEndMs: 3_600_000,
@@ -359,6 +480,29 @@ describe('Excursions What-if presentation', () => {
             horizonReached: true,
             missingReasons: [],
           },
+          ...Array.from({ length: 6 }, (_, index) => {
+            const segmentIndex = index + 2;
+            return [
+              {
+                segmentIndex,
+                horizon: 'fine_0_30m' as const,
+                targetIntervalMs: 1_000,
+                sampleCount: null,
+                complete: false,
+                horizonReached: false,
+                missingReasons: ['entry_timestamp_unavailable'],
+              },
+              {
+                segmentIndex,
+                horizon: 'coarse_after_30m' as const,
+                targetIntervalMs: 60_000,
+                sampleCount: null,
+                complete: false,
+                horizonReached: false,
+                missingReasons: ['entry_timestamp_unavailable'],
+              },
+            ];
+          }).flat(),
         ],
       },
     });
@@ -385,6 +529,16 @@ describe('Excursions What-if presentation', () => {
     assert.match(coarseLifetimeMarkup, /Observed path coverage by horizon/);
     assert.match(coarseLifetimeMarkup, /Fine · first 30m/);
     assert.match(coarseLifetimeMarkup, /Coarse · after 30m/);
+    assert.match(coarseLifetimeMarkup, /Segment 1 · Fine · first 30m/);
+    assert.match(coarseLifetimeMarkup, /Segment 7 · Coarse · after 30m/);
+    assert.match(
+      coarseLifetimeMarkup,
+      /14 records across 7 source segments\. 12 records lack entry timestamps, so their per-horizon sample counts are unavailable/,
+    );
+    assert.match(
+      coarseLifetimeMarkup,
+      /Unavailable · entry timestamp unavailable/,
+    );
     assert.match(coarseLifetimeMarkup, /1,800/);
     model.stop();
 

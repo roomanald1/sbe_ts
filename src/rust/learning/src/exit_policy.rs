@@ -69,7 +69,7 @@ pub(crate) struct ExitPolicyEvidence {
 }
 
 #[derive(Clone, Debug)]
-struct ReplayObservation {
+pub(crate) struct ReplayObservation {
     event_id: String,
     exit_timestamp_ms: u64,
     observed_at_ms: u64,
@@ -398,6 +398,7 @@ fn valid_policy_parameters(parameters: ProfitProtectionParameters) -> bool {
 /// Assess empirical policy candidates against complete executable paths.
 /// Candidate hold duration is evaluated only when every training sample has
 /// a valid entry timestamp and captured profile duration in the catalog range.
+#[cfg(test)]
 pub(crate) fn select_exit_policy<'a, I>(
     observations: I,
     symbol: &str,
@@ -408,10 +409,50 @@ where
     I: IntoIterator<Item = &'a Value>,
 {
     strategy::Strategy::from_name(strategy_name)?;
-    let mut samples = observations
+    let samples = observations
         .into_iter()
         .filter_map(|value| parse_observation(value, symbol, strategy_name, cutoff_timestamp_ms))
         .collect::<Vec<_>>();
+    select_exit_policy_from_samples(samples, strategy_name)
+}
+
+pub(crate) fn parse_exit_policy_observation_for_profile(
+    value: &Value,
+    symbol: &str,
+    strategy_name: &str,
+    profile_id: &str,
+    profile_version: u64,
+    cutoff_timestamp_ms: u64,
+) -> Option<ReplayObservation> {
+    if value["symbol"].as_str() != Some(symbol)
+        || value["strategy"].as_str() != Some(strategy_name)
+        || !observation_matches_profile_version(value, profile_id, profile_version)
+    {
+        return None;
+    }
+    parse_observation(value, symbol, strategy_name, cutoff_timestamp_ms)
+}
+
+pub(crate) fn replay_observation_path_rows(sample: &ReplayObservation) -> usize {
+    sample.path.len()
+}
+
+pub(crate) fn replay_observation_path_bytes(sample: &ReplayObservation) -> usize {
+    sample
+        .path
+        .len()
+        .saturating_mul(std::mem::size_of::<Quote>())
+}
+
+pub(crate) fn quote_path_bytes_for_rows(rows: usize) -> usize {
+    rows.saturating_mul(std::mem::size_of::<Quote>())
+}
+
+pub(crate) fn select_exit_policy_from_samples(
+    mut samples: Vec<ReplayObservation>,
+    strategy_name: &str,
+) -> Option<ExitPolicyEvidence> {
+    strategy::Strategy::from_name(strategy_name)?;
     samples.sort_by_key(|sample| (sample.exit_timestamp_ms, sample.observed_at_ms));
     let mut seen_event_ids = BTreeSet::new();
     samples.retain(|sample| seen_event_ids.insert(sample.event_id.clone()));
@@ -639,7 +680,7 @@ where
     })
 }
 
-fn observation_matches_profile_version(
+pub(crate) fn observation_matches_profile_version(
     value: &Value,
     profile_id: &str,
     profile_version: u64,
@@ -660,33 +701,6 @@ fn observation_matches_profile_version(
     }
     provenance_id.or(decision_id) == Some(profile_id)
         && provenance_version.or(decision_version) == Some(profile_version)
-}
-
-pub(crate) fn select_exit_policy_for_profile<'a, I>(
-    observations: I,
-    symbol: &str,
-    strategy_name: &str,
-    profile_id: &str,
-    profile_version: u64,
-    cutoff_timestamp_ms: u64,
-) -> Option<ExitPolicyEvidence>
-where
-    I: IntoIterator<Item = &'a Value>,
-{
-    let exact_profile_observations = observations
-        .into_iter()
-        .filter(|value| {
-            value["symbol"].as_str() == Some(symbol)
-                && value["strategy"].as_str() == Some(strategy_name)
-                && observation_matches_profile_version(value, profile_id, profile_version)
-        })
-        .collect::<Vec<_>>();
-    select_exit_policy(
-        exact_profile_observations.iter().copied(),
-        symbol,
-        strategy_name,
-        cutoff_timestamp_ms,
-    )
 }
 
 pub(crate) fn unavailable_exit_policy_assessment_for_profile<'a, I>(
@@ -1612,10 +1626,7 @@ fn parse_observation(
     {
         return None;
     }
-    let pre_exit_path = executable_quote_path(&value["pre_exit_price_path"])?
-        .iter()
-        .map(parse_quote)
-        .collect::<Option<Vec<_>>>()?;
+    let pre_exit_path = executable_quote_samples(&value["pre_exit_price_path"])?;
     if pre_exit_path.is_empty()
         || pre_exit_path
             .iter()
@@ -1623,10 +1634,7 @@ fn parse_observation(
     {
         return None;
     }
-    let post_exit_path = executable_quote_path(&value["price_path"])?
-        .iter()
-        .map(parse_quote)
-        .collect::<Option<Vec<_>>>()?;
+    let post_exit_path = executable_quote_samples(&value["price_path"])?;
     if post_exit_path
         .iter()
         .any(|quote| quote.timestamp_ms < exit_timestamp_ms)
@@ -2824,6 +2832,37 @@ fn executable_quote_path(value: &Value) -> Option<Vec<Value>> {
                 "quote_source_cursor":values[7],
                 "quote_source_record_id":values[8],
             }))
+        })
+        .collect()
+}
+
+fn executable_quote_samples(value: &Value) -> Option<Vec<Quote>> {
+    if let Some(quotes) = value.as_array() {
+        return quotes.iter().map(parse_quote).collect();
+    }
+    if value["encoding"].as_str() != Some("executable_quote_path:v1") {
+        return None;
+    }
+    let sources = value["sources"].as_array()?;
+    value["quotes"]
+        .as_array()?
+        .iter()
+        .map(|row| {
+            let values = row.as_array()?;
+            if values.len() != 9 || sources.get(values[6].as_u64()? as usize).is_none() {
+                return None;
+            }
+            let quote = Quote {
+                timestamp_ms: values[0].as_u64()?,
+                bid: values[1].as_f64()?,
+                ask: values[2].as_f64()?,
+            };
+            (quote.timestamp_ms > 0
+                && quote.bid.is_finite()
+                && quote.ask.is_finite()
+                && quote.bid > 0.0
+                && quote.ask >= quote.bid)
+                .then_some(quote)
         })
         .collect()
 }

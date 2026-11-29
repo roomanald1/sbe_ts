@@ -10,6 +10,8 @@ impl SignalStore {
         let bounded_strategy_snapshot_history_store = self.clone();
         let external_market_store = self.clone();
         let auto_trader_store = self.clone();
+        let auto_trader_funnel_snapshot_store = self.clone();
+        let auto_trader_funnel_detail_store = self.clone();
         let audit_store = self.clone();
         let execution_audit_store = self.clone();
         let ui_stream_store = self.clone();
@@ -143,6 +145,36 @@ impl SignalStore {
                                 Err(error) => {
                                     Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
                                 }
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/signals/auto-trader-funnel",
+                get(move || {
+                    let store = auto_trader_funnel_snapshot_store.clone();
+                    async move {
+                        match store.load_auto_trader_funnel_snapshot().await {
+                            Ok(snapshot) => Ok(Json(snapshot)),
+                            Err(error) => Err((
+                                StatusCode::INTERNAL_SERVER_ERROR,
+                                error.to_string(),
+                            )),
+                        }
+                    }
+                }),
+            )
+            .route(
+                "/signals/auto-trader-funnel-details",
+                get({
+                    let store = auto_trader_funnel_detail_store.clone();
+                    move |axum::extract::Query(query): axum::extract::Query<AutoTraderFunnelDetailQuery>| {
+                        let store = store.clone();
+                        async move {
+                            match store.load_auto_trader_funnel_details(query).await {
+                                Ok(page) => Ok(Json(page)),
+                                Err(error) => Err((StatusCode::BAD_REQUEST, error.to_string())),
                             }
                         }
                     }
@@ -380,4 +412,109 @@ async fn signal_ui_snapshot(store: &SignalStore) -> serde_json::Value {
         "decision_quality": decision_quality,
         "close_insights": close_insights,
     })
+}
+
+#[cfg(test)]
+mod auto_trader_funnel_route_tests {
+    use super::*;
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt;
+    use std::path::PathBuf;
+    use tower::ServiceExt;
+
+    fn test_store() -> (SignalStore, PathBuf) {
+        let path = std::env::temp_dir().join(format!(
+            "insights-funnel-route-{}-{}.sqlite",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let connection = SignalStore::open_audit_database_at(&path).unwrap();
+        drop(connection);
+        let (writer, _writer_rx) = mpsc::channel(1);
+        let (audit_writer, _audit_writer_rx) = mpsc::channel(1);
+        (
+            SignalStore {
+                path: path.clone(),
+                audit_path: path.clone(),
+                writer,
+                audit_writer,
+                recent_cache: Arc::new(Mutex::new(None)),
+                best_cache: Arc::new(Mutex::new(None)),
+                performance_cache: Arc::new(Mutex::new(None)),
+                execution_quality_cache: Arc::new(Mutex::new(None)),
+                decision_quality_cache: Arc::new(Mutex::new(None)),
+                calibration_records_cache: Arc::new(Mutex::new(None)),
+            },
+            path,
+        )
+    }
+
+    #[tokio::test]
+    async fn funnel_routes_are_allowlisted_read_only_and_validate_snake_case_queries() {
+        let (store, path) = test_store();
+        let router = store.router();
+
+        let snapshot = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/signals/auto-trader-funnel")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(snapshot.status(), StatusCode::OK);
+        let snapshot_body = snapshot.into_body().collect().await.unwrap().to_bytes();
+        let snapshot_json: serde_json::Value = serde_json::from_slice(&snapshot_body).unwrap();
+        assert_eq!(snapshot_json["windows"].as_array().unwrap().len(), 3);
+        assert_eq!(snapshot_json["upstreamCompleteness"], "unknown");
+
+        let details = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/signals/auto-trader-funnel-details?window=24h&stage_family=strategy_rejection&symbol_unavailable=true&limit=100")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(details.status(), StatusCode::OK);
+        let details_body = details.into_body().collect().await.unwrap().to_bytes();
+        let details_json: serde_json::Value = serde_json::from_slice(&details_body).unwrap();
+        assert_eq!(details_json["window"], "24h");
+        assert_eq!(details_json["returnedCount"], 0);
+        assert_eq!(details_json["truncated"], false);
+
+        let invalid = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri("/signals/auto-trader-funnel-details?window=24h&stage_family=unknown")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(invalid.status(), StatusCode::BAD_REQUEST);
+
+        let wrong_method = router
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/signals/auto-trader-funnel")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
 }

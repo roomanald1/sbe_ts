@@ -206,6 +206,7 @@ fn external_strategy_close_audits(
                 "timestamp": fill["timestamp"],
                 "quantity": allocated,
                 "price": price,
+                "execution_price": price,
                 "fee": fee,
                 "parent_order_id": fill["parent_order_id"],
                 "fill_id": fill["fill_id"],
@@ -255,6 +256,7 @@ fn external_strategy_close_audits(
             "timestamp": observed_at,
             "symbol": symbol,
             "side": close_side,
+            "entry_position_side": if position.quantity > 0.0 { "long" } else { "short" },
             "status": "filled",
             "reason": "external-or-manual-close",
             "exit_order_type": "external-ledger-fill",
@@ -418,6 +420,8 @@ mod external_close_audit_tests {
         assert_eq!(audits[0]["exit_filled_quantity"], 0.5);
         assert_eq!(audits[0]["strategy"], "test-strategy");
         assert_eq!(audits[0]["realized_pnl"], 5.0);
+        assert_eq!(audits[0]["entry_position_side"], "long");
+        assert_eq!(audits[0]["exit_fills"][0]["execution_price"], 110.0);
         let order = external_close_order(&audits[0]).expect("partial close order");
         assert_eq!(order.purpose, "external-close");
         assert_eq!(order.execution_order_id.as_deref(), Some("manual-order-1"));

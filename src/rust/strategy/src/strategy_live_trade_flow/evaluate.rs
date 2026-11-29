@@ -36,9 +36,10 @@ pub(crate) fn evaluate(insight: &StrategySignal<'_>) -> Result<StrategyDecision,
         .components
         .trade_flow_imbalance
         .is_some_and(|value| side * value >= minimum);
-    // In choppy or volatile regimes, rolling notional-flow sign can flip
-    // without a price response. Confirm direction by sign only, avoiding a
-    // comparison between the flow ratio and percent momentum units.
+    // In choppy or high-volatility states, rolling notional-flow sign can flip
+    // without a price response. High volatility is an orthogonal state overlay
+    // and can coexist with the coarse "trend" evidence regime. Confirm by sign
+    // only, avoiding a comparison between flow ratio and percent momentum units.
     let price_confirms = !requires_price_confirmation(signal)
         || signal
             .components
@@ -108,18 +109,35 @@ pub(crate) fn entry_rejection_reason(insight: &StrategySignal<'_>) -> Option<Str
             None => "unavailable".to_owned(),
         };
         return Some(format!(
-            "Directional trade flow is not price-confirmed in the {} regime: 10s momentum {observed} does not confirm the selected side",
-            signal.market_regime.as_deref().unwrap_or("unknown")
+            "Directional trade flow is not price-confirmed in the {} state: 10s momentum {observed} does not confirm the selected side",
+            price_confirmation_context(signal)
         ));
     }
     None
 }
 
 fn requires_price_confirmation(signal: &crate::Signal) -> bool {
-    matches!(
-        signal.market_regime.as_deref(),
-        Some("range" | "mixed" | "volatile")
-    )
+    signal
+        .market_state
+        .as_ref()
+        .is_some_and(|state| state.volatility_overlay == "high")
+        || matches!(
+            signal.market_regime.as_deref(),
+            Some("range" | "mixed" | "volatile")
+        )
+}
+
+fn price_confirmation_context(signal: &crate::Signal) -> String {
+    let regime = signal.market_regime.as_deref().unwrap_or("unknown");
+    if signal
+        .market_state
+        .as_ref()
+        .is_some_and(|state| state.volatility_overlay == "high")
+    {
+        format!("high-volatility {regime}")
+    } else {
+        regime.to_owned()
+    }
 }
 
 pub(super) fn should_exit_when_disabled(enabled: bool) -> bool {
@@ -261,7 +279,7 @@ mod strategy_walk_forward_tests {
 #[cfg(test)]
 mod regime_price_confirmation_tests {
     use super::*;
-    use crate::{Signal, SignalComponents, Strategy};
+    use crate::{Signal, SignalComponents, Strategy, StrategyMarketSignal};
     use std::collections::BTreeMap;
 
     fn signal(regime: &str, direction: &str, flow: f64, momentum: Option<f64>) -> Signal {
@@ -348,5 +366,44 @@ mod regime_price_confirmation_tests {
             .entry_rejection_reason(&below_threshold)
             .unwrap()
             .contains("requires at least 0.200"));
+    }
+
+    #[test]
+    fn high_volatility_overlay_requires_price_confirmation_even_in_a_trend() {
+        let classified = crate::classify_live_market_state(&StrategyMarketSignal {
+            direction: "bullish".into(),
+            market_regime: Some("trend".into()),
+            ranging_probability: Some(0.1),
+            components: SignalComponents {
+                trend_5m_volatility_units: Some(2.0),
+                volatility_1m_percent: Some(1.2),
+                ..SignalComponents::default()
+            },
+            ..StrategyMarketSignal::default()
+        })
+        .unwrap();
+        assert_eq!(classified.evidence_regime, "trend");
+        assert_eq!(classified.volatility_overlay, "high");
+        let parameters = parameters();
+
+        let mut opposing_momentum = signal("trend", "bullish", 0.5, Some(-0.01));
+        opposing_momentum.market_state = Some(classified.clone());
+        let opposing = StrategySignal::entry(&opposing_momentum, &parameters);
+        assert_eq!(
+            Strategy::LiveTradeFlow.evaluate(&opposing).unwrap(),
+            StrategyDecision::Reject
+        );
+        assert!(Strategy::LiveTradeFlow
+            .entry_rejection_reason(&opposing)
+            .unwrap()
+            .contains("high-volatility trend"));
+
+        let mut aligned_momentum = signal("trend", "bullish", 0.5, Some(0.01));
+        aligned_momentum.market_state = Some(classified);
+        let aligned = StrategySignal::entry(&aligned_momentum, &parameters);
+        assert_eq!(
+            Strategy::LiveTradeFlow.evaluate(&aligned).unwrap(),
+            StrategyDecision::Enter
+        );
     }
 }

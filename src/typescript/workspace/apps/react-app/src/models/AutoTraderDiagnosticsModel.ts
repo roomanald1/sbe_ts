@@ -1,6 +1,21 @@
 import { BehaviorSubject, type Subscription } from 'rxjs';
-import { AutoTraderModel, type AutoTraderState } from './AutoTraderModel';
+import {
+  AutoTraderModel,
+  type ActivitySnapshotState,
+  type AutoTraderDecisionQuality,
+  type AutoTraderExecutionQuality,
+  type AutoTraderOrder,
+  type AutoTraderState,
+} from './AutoTraderModel';
+import { classifyExecutionOutcome } from './AutoTraderExecutionQualityModel';
+import type { ExecutionOutcome } from './AutoTraderExecutionQualityModel';
 import type { LatestEntryDiagnostic } from './AutoTraderModel';
+import { insightsFetch } from '../insights_rsocket';
+import { scoutWorkerRpc } from '../learning_rsocket';
+import {
+  autoTraderScoutModel,
+  type AutoTraderScoutModel,
+} from './AutoTraderScoutModel';
 
 export type CandidateCoverage = {
   state: string;
@@ -39,18 +54,1007 @@ export type DecisionFunnelViewState = {
   tab: 'funnel' | 'heatmap';
   dimension: 'strategy' | 'symbol' | 'pair';
   eligibilityMode: 'strictEligibility' | 'exploratoryEligibility';
+  sourceMode: 'auto_trader' | 'scout';
+  timeRange: 'latest' | '1h' | '24h' | '7d';
   symbolFilter: string;
   strategyFilter: string;
   cycleFilter: string;
+  selectedStage: string | null;
+  scoutDetailSource?: 'planner_candidates' | 'instances' | 'outcomes';
+  scoutPage?: number;
+  scoutSelectedStrategy?: string;
 };
+
+type ScoutPlannerPopulation = {
+  requests: number;
+  candidateRecords: number;
+  inputCandidateRecords: number;
+  expandedCandidateRecords: number;
+  callerMarkedEligibleExpandedCandidateRecords: number;
+  selectedExpandedCandidateRecords: number;
+  notSelectedExpandedCandidateRecords: number;
+  selectedAuditDecisionIds: number;
+  complete: boolean;
+  truncated: boolean;
+  malformedRecords: number;
+  scannedRequests: number;
+  scannedRows: number;
+  payloadBytes: number;
+  oversizedRows: number;
+  byteBudgetExhausted: boolean;
+};
+type ScoutInstancePopulation = {
+  records: number;
+  distinctDecisionIds: number;
+  evaluatedInstanceRecords: number;
+  stillOpenInstanceRecords: number;
+  complete: boolean;
+  truncated: boolean;
+  malformedRecords: number;
+  scannedRows: number;
+  payloadBytes: number;
+  oversizedRows: number;
+  byteBudgetExhausted: boolean;
+};
+type ScoutOutcomePopulation = {
+  records: number;
+  distinctDecisionIds: number;
+  distinctSampleGroupIds: number;
+  complete: boolean;
+  truncated: boolean;
+  malformedRecords: number;
+  scannedRows: number;
+  payloadBytes: number;
+  oversizedRows: number;
+  byteBudgetExhausted: boolean;
+};
+export type ScoutDecisionFunnelGroup = {
+  key: string;
+  symbol: string | null;
+  strategy: string | null;
+  planner: {
+    submittedPlanRequests: number;
+    submittedInputCandidateRecords: number;
+    expandedCandidateRecords: number;
+    callerMarkedEligibleExpandedCandidates: number;
+    selectedExpandedCandidates: number;
+    notSelectedExpandedCandidates: number;
+    selectedAuditDecisionIds: number;
+  };
+  instances: {
+    simulatedInstanceRecords: number;
+    distinctDecisionIds: number;
+    evaluatedInstanceRecords: number;
+    stillOpenInstanceRecords: number;
+  };
+  outcomes: {
+    evaluatedOutcomeRecords: number;
+    distinctDecisionIds: number;
+    distinctSampleGroupIds: number;
+  };
+};
+export type ScoutDecisionFunnelData = {
+  datasetVersion: 1;
+  source: 'scout_records';
+  window: DecisionFunnelViewState['timeRange'];
+  requestedSinceMs: number | null;
+  generatedAtMs: number;
+  groupBy: 'symbol' | 'strategy' | 'pair';
+  populations: {
+    planner: ScoutPlannerPopulation;
+    simulatedInstances: ScoutInstancePopulation;
+    evaluatedOutcomes: ScoutOutcomePopulation;
+    marketGeneratedSignals: { available: false; reason: string };
+    physicalPositionsAndFills: { available: false; reason: string };
+    learningAcceptedExcludedAndEffectiveGain: {
+      available: false;
+      reason: string;
+    };
+  };
+  groups: ScoutDecisionFunnelGroup[];
+  detailSource: 'planner_candidates' | 'instances' | 'outcomes';
+  page: number;
+  pageSize: number;
+  totalDetailRecords: number;
+  hasMore: boolean;
+  items: Array<Record<string, unknown>>;
+};
+export type ScoutDecisionFunnelPartition = {
+  status: number;
+  data: ScoutDecisionFunnelData | null;
+  error?: string;
+};
+export type ScoutDecisionFunnelFanout = {
+  datasetVersion: 1;
+  source: 'learning.scout_decision_funnel_fanout';
+  requested: {
+    window: DecisionFunnelViewState['timeRange'];
+    groupBy: 'symbol' | 'strategy' | 'pair';
+    detailSource: NonNullable<DecisionFunnelViewState['scoutDetailSource']>;
+    page: number;
+    pageSize: number;
+  };
+  coverage: {
+    complete: boolean;
+    targetWorkers: number;
+    respondedWorkers: number;
+    failedWorkers: number;
+    incompleteWorkers: number;
+    incompleteStrategies: Array<{ strategy: string; populations: string[] }>;
+    reason?: string | null;
+  };
+  byStrategy: Record<string, ScoutDecisionFunnelPartition>;
+  workerErrors: Array<{ strategy: string; status: number; error: string }>;
+};
+export type ScoutDecisionFunnelState = {
+  status: 'loading' | 'available' | 'stale' | 'unavailable';
+  data: ScoutDecisionFunnelFanout | null;
+  fetchedAtMs: number | null;
+  error?: string;
+};
+
+export type PersistedFunnelWindowName = '1h' | '24h' | '7d';
+export type PersistedFunnelCoverageStatus =
+  | 'stored_source_records_complete'
+  | 'partial'
+  | 'unavailable';
+export type PersistedOpportunityIdentityStatus =
+  | 'complete'
+  | 'partial'
+  | 'unavailable';
+/** Known audit families remain explicit while later backend families stay representable. */
+export type PersistedAutoTraderFunnelStageFamily =
+  | 'decision'
+  | 'strategy_evaluation'
+  | 'strategy_rejection'
+  | 'entry'
+  | 'entry_fill'
+  | 'entry_status'
+  | 'exit'
+  | 'dated_carry_entry'
+  | 'dated_carry_exit'
+  | 'other'
+  | (string & {});
+export type PersistedAutoTraderFunnelGroupCount = {
+  stageFamily: PersistedAutoTraderFunnelStageFamily;
+  symbol: string | null;
+  strategy: string | null;
+  reasonCode: string | null;
+  count: number;
+  knownDistinctOpportunityCount: number | null;
+  opportunityIdentityStatus: PersistedOpportunityIdentityStatus;
+  opportunityIdentityAvailableEventCount: number;
+  opportunityIdentityUnavailableEventCount: number;
+};
+export type PersistedAutoTraderFunnelSnapshot = {
+  schemaVersion: 1;
+  source: 'insights.auto_trader_audit';
+  captureStatus: 'per_window';
+  upstreamCompleteness: 'unknown';
+  completeFromMs: number;
+  retainedFromMs: number;
+  opportunityIdentityCompleteFromMs: number;
+  opportunityIdentityRetainedFromMs: number;
+  asOfMs: number;
+  stageDefinitions: Array<{
+    stageFamily: PersistedAutoTraderFunnelStageFamily;
+    population: string;
+    sourceStagePattern: string;
+    supported: boolean;
+    definition: string;
+  }>;
+  windows: Array<{
+    window: PersistedFunnelWindowName;
+    windowStartMs: number;
+    windowEndMs: number;
+    captureStatus: PersistedFunnelCoverageStatus;
+    opportunityIdentityCaptureStatus: PersistedFunnelCoverageStatus;
+    stageCounts: PersistedAutoTraderFunnelGroupCount[];
+    symbolCounts: PersistedAutoTraderFunnelGroupCount[];
+    strategyCounts: PersistedAutoTraderFunnelGroupCount[];
+    symbolStrategyCounts: PersistedAutoTraderFunnelGroupCount[];
+    reasonCounts: PersistedAutoTraderFunnelGroupCount[];
+    truncated: boolean;
+    omittedGroupsByDimension: Record<string, number>;
+  }>;
+};
+export type PersistedAutoTraderFunnelDetailSelection = {
+  stageFamily: PersistedAutoTraderFunnelStageFamily;
+  symbol?: string | null;
+  strategy?: string | null;
+  reasonCode?: string | null;
+  label: string;
+};
+export type PersistedAutoTraderFunnelDetailPage = {
+  schemaVersion: 1;
+  source: 'insights.auto_trader_audit';
+  captureStatus: PersistedFunnelCoverageStatus;
+  upstreamCompleteness: 'unknown';
+  completeFromMs: number;
+  retainedFromMs: number;
+  opportunityIdentityCompleteFromMs: number;
+  opportunityIdentityRetainedFromMs: number;
+  opportunityIdentityCaptureStatus: PersistedFunnelCoverageStatus;
+  window: PersistedFunnelWindowName;
+  windowStartMs: number;
+  windowEndMs: number;
+  totalCount: number;
+  detailAvailableCount: number;
+  detailUnavailableCount: number;
+  detailTruncatedCount: number;
+  records: Array<{
+    decisionId: string;
+    sourceStage: string;
+    stageFamily: PersistedAutoTraderFunnelStageFamily;
+    timestampMs: number;
+    symbol: string | null;
+    strategy: string | null;
+    opportunityId: string | null;
+    opportunityIdentityVersion: number | null;
+    reasonCode: string;
+    detail: {
+      status: string | null;
+      reason: string | null;
+      gates: Array<{
+        gateId: string;
+        observed: number | null;
+        operator: string | null;
+        required: number | null;
+        unit: string | null;
+        status: string | null;
+      }>;
+    };
+    detailTruncated: boolean;
+  }>;
+  returnedCount: number;
+  nextCursor: {
+    timestampMs: number;
+    decisionId: string;
+    sourceStage: string;
+  } | null;
+  truncated: boolean;
+};
+export type PersistedAutoTraderFunnelState = {
+  status: 'loading' | 'available' | 'stale' | 'unavailable';
+  data: PersistedAutoTraderFunnelSnapshot | null;
+  fetchedAtMs: number | null;
+  error?: string;
+  selectedDetail: PersistedAutoTraderFunnelDetailSelection | null;
+  detailStatus: 'idle' | 'loading' | 'available' | 'stale' | 'unavailable';
+  detailPage: PersistedAutoTraderFunnelDetailPage | null;
+  detailError?: string;
+};
+
+function persistedFunnelWindowAdvanced(
+  previous: PersistedAutoTraderFunnelSnapshot | null,
+  next: PersistedAutoTraderFunnelSnapshot,
+  windowName: DecisionFunnelViewState['timeRange'],
+): boolean {
+  if (windowName === 'latest') return false;
+  const previousWindow = previous?.windows.find(
+    (window) => window.window === windowName,
+  );
+  const nextWindow = next.windows.find(
+    (window) => window.window === windowName,
+  );
+  return Boolean(
+    previousWindow &&
+      nextWindow &&
+      nextWindow.windowEndMs > previousWindow.windowEndMs,
+  );
+}
+
+function funnelRecord(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+    ? (value as Record<string, unknown>)
+    : null;
+}
+
+function funnelSafeNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function funnelNullableText(value: unknown): value is string | null {
+  return value === null || typeof value === 'string';
+}
+
+function persistedFunnelCoverageStatus(
+  value: unknown,
+): value is PersistedFunnelCoverageStatus {
+  return (
+    value === 'stored_source_records_complete' ||
+    value === 'partial' ||
+    value === 'unavailable'
+  );
+}
+
+function persistedOpportunityIdentityStatus(
+  value: unknown,
+): value is PersistedOpportunityIdentityStatus {
+  return value === 'complete' || value === 'partial' || value === 'unavailable';
+}
+
+function persistedStageFamily(
+  value: unknown,
+): value is PersistedAutoTraderFunnelStageFamily {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function parsePersistedFunnelCounts(
+  value: unknown,
+): PersistedAutoTraderFunnelGroupCount[] | null {
+  if (!Array.isArray(value)) return null;
+  const rows: PersistedAutoTraderFunnelGroupCount[] = [];
+  for (const raw of value) {
+    const row = funnelRecord(raw);
+    if (
+      !row ||
+      !persistedStageFamily(row.stageFamily) ||
+      !funnelNullableText(row.symbol) ||
+      !funnelNullableText(row.strategy) ||
+      !funnelNullableText(row.reasonCode) ||
+      !funnelSafeNumber(row.count) ||
+      (row.knownDistinctOpportunityCount !== null &&
+        !funnelSafeNumber(row.knownDistinctOpportunityCount)) ||
+      !persistedOpportunityIdentityStatus(row.opportunityIdentityStatus) ||
+      !funnelSafeNumber(row.opportunityIdentityAvailableEventCount) ||
+      !funnelSafeNumber(row.opportunityIdentityUnavailableEventCount) ||
+      row.opportunityIdentityAvailableEventCount +
+        row.opportunityIdentityUnavailableEventCount !==
+        row.count ||
+      (row.knownDistinctOpportunityCount !== null &&
+        row.knownDistinctOpportunityCount >
+          row.opportunityIdentityAvailableEventCount) ||
+      (row.opportunityIdentityStatus === 'unavailable' &&
+        row.knownDistinctOpportunityCount !== null) ||
+      (row.opportunityIdentityStatus !== 'unavailable' &&
+        row.knownDistinctOpportunityCount === null) ||
+      (row.opportunityIdentityStatus === 'complete' &&
+        row.opportunityIdentityUnavailableEventCount !== 0)
+    )
+      return null;
+    rows.push({
+      stageFamily: row.stageFamily,
+      symbol: row.symbol,
+      strategy: row.strategy,
+      reasonCode: row.reasonCode,
+      count: row.count,
+      knownDistinctOpportunityCount: row.knownDistinctOpportunityCount,
+      opportunityIdentityStatus: row.opportunityIdentityStatus,
+      opportunityIdentityAvailableEventCount:
+        row.opportunityIdentityAvailableEventCount,
+      opportunityIdentityUnavailableEventCount:
+        row.opportunityIdentityUnavailableEventCount,
+    });
+  }
+  return rows;
+}
+
+export function parsePersistedAutoTraderFunnelSnapshot(
+  value: unknown,
+): PersistedAutoTraderFunnelSnapshot | null {
+  const row = funnelRecord(value);
+  const validOmitted = (value: unknown): value is Record<string, number> => {
+    const omitted = funnelRecord(value);
+    return omitted !== null && Object.values(omitted).every(funnelSafeNumber);
+  };
+  if (
+    !row ||
+    row.schemaVersion !== 1 ||
+    row.source !== 'insights.auto_trader_audit' ||
+    row.captureStatus !== 'per_window' ||
+    row.upstreamCompleteness !== 'unknown' ||
+    !funnelSafeNumber(row.completeFromMs) ||
+    !funnelSafeNumber(row.retainedFromMs) ||
+    !funnelSafeNumber(row.opportunityIdentityCompleteFromMs) ||
+    !funnelSafeNumber(row.opportunityIdentityRetainedFromMs) ||
+    !funnelSafeNumber(row.asOfMs) ||
+    !Array.isArray(row.stageDefinitions) ||
+    !Array.isArray(row.windows)
+  )
+    return null;
+  const stageDefinitions = row.stageDefinitions.flatMap((raw) => {
+    const definition = funnelRecord(raw);
+    return definition &&
+      persistedStageFamily(definition.stageFamily) &&
+      typeof definition.population === 'string' &&
+      typeof definition.sourceStagePattern === 'string' &&
+      typeof definition.supported === 'boolean' &&
+      typeof definition.definition === 'string'
+      ? [
+          {
+            stageFamily: definition.stageFamily,
+            population: definition.population,
+            sourceStagePattern: definition.sourceStagePattern,
+            supported: definition.supported,
+            definition: definition.definition,
+          },
+        ]
+      : [];
+  });
+  if (stageDefinitions.length !== row.stageDefinitions.length) return null;
+  const windows: PersistedAutoTraderFunnelSnapshot['windows'] =
+    row.windows.flatMap((raw) => {
+      const window = funnelRecord(raw);
+      if (
+        !window ||
+        (window.window !== '1h' &&
+          window.window !== '24h' &&
+          window.window !== '7d') ||
+        !funnelSafeNumber(window.windowStartMs) ||
+        !funnelSafeNumber(window.windowEndMs) ||
+        !persistedFunnelCoverageStatus(window.captureStatus) ||
+        !persistedFunnelCoverageStatus(
+          window.opportunityIdentityCaptureStatus,
+        ) ||
+        typeof window.truncated !== 'boolean' ||
+        !validOmitted(window.omittedGroupsByDimension)
+      )
+        return [];
+      const stageCounts = parsePersistedFunnelCounts(window.stageCounts);
+      const symbolCounts = parsePersistedFunnelCounts(window.symbolCounts);
+      const strategyCounts = parsePersistedFunnelCounts(window.strategyCounts);
+      const symbolStrategyCounts = parsePersistedFunnelCounts(
+        window.symbolStrategyCounts,
+      );
+      const reasonCounts = parsePersistedFunnelCounts(window.reasonCounts);
+      if (
+        !stageCounts ||
+        !symbolCounts ||
+        !strategyCounts ||
+        !symbolStrategyCounts ||
+        !reasonCounts
+      )
+        return [];
+      const allCounts = [
+        ...stageCounts,
+        ...symbolCounts,
+        ...strategyCounts,
+        ...symbolStrategyCounts,
+        ...reasonCounts,
+      ];
+      if (
+        allCounts.some(
+          (count) =>
+            (count.opportunityIdentityStatus === 'complete' &&
+              window.opportunityIdentityCaptureStatus !==
+                'stored_source_records_complete') ||
+            ((count.stageFamily === 'strategy_evaluation' ||
+              count.stageFamily === 'other') &&
+              (count.opportunityIdentityStatus !== 'unavailable' ||
+                count.knownDistinctOpportunityCount !== null ||
+                count.opportunityIdentityAvailableEventCount !== 0 ||
+                count.opportunityIdentityUnavailableEventCount !==
+                  count.count)),
+        )
+      )
+        return [];
+      return [
+        {
+          window: window.window as PersistedFunnelWindowName,
+          windowStartMs: window.windowStartMs,
+          windowEndMs: window.windowEndMs,
+          captureStatus: window.captureStatus,
+          opportunityIdentityCaptureStatus:
+            window.opportunityIdentityCaptureStatus,
+          stageCounts,
+          symbolCounts,
+          strategyCounts,
+          symbolStrategyCounts,
+          reasonCounts,
+          truncated: window.truncated,
+          omittedGroupsByDimension: window.omittedGroupsByDimension,
+        },
+      ];
+    });
+  if (
+    windows.length !== 3 ||
+    new Set(windows.map(({ window }) => window)).size !== 3
+  )
+    return null;
+  return {
+    schemaVersion: 1,
+    source: 'insights.auto_trader_audit',
+    captureStatus: 'per_window',
+    upstreamCompleteness: 'unknown',
+    completeFromMs: row.completeFromMs,
+    retainedFromMs: row.retainedFromMs,
+    opportunityIdentityCompleteFromMs: row.opportunityIdentityCompleteFromMs,
+    opportunityIdentityRetainedFromMs: row.opportunityIdentityRetainedFromMs,
+    asOfMs: row.asOfMs,
+    stageDefinitions,
+    windows,
+  };
+}
+
+export function parsePersistedAutoTraderFunnelDetailPage(
+  value: unknown,
+): PersistedAutoTraderFunnelDetailPage | null {
+  const row = funnelRecord(value);
+  const captureStatus = row?.captureStatus;
+  const window = row?.window;
+  if (
+    !row ||
+    row.schemaVersion !== 1 ||
+    row.source !== 'insights.auto_trader_audit' ||
+    (captureStatus !== 'stored_source_records_complete' &&
+      captureStatus !== 'partial' &&
+      captureStatus !== 'unavailable') ||
+    row.upstreamCompleteness !== 'unknown' ||
+    !funnelSafeNumber(row.completeFromMs) ||
+    !funnelSafeNumber(row.retainedFromMs) ||
+    !funnelSafeNumber(row.opportunityIdentityCompleteFromMs) ||
+    !funnelSafeNumber(row.opportunityIdentityRetainedFromMs) ||
+    !persistedFunnelCoverageStatus(row.opportunityIdentityCaptureStatus) ||
+    (window !== '1h' && window !== '24h' && window !== '7d') ||
+    !funnelSafeNumber(row.windowStartMs) ||
+    !funnelSafeNumber(row.windowEndMs) ||
+    !funnelSafeNumber(row.totalCount) ||
+    !funnelSafeNumber(row.detailAvailableCount) ||
+    !funnelSafeNumber(row.detailUnavailableCount) ||
+    !funnelSafeNumber(row.detailTruncatedCount) ||
+    !Array.isArray(row.records) ||
+    !funnelSafeNumber(row.returnedCount) ||
+    typeof row.truncated !== 'boolean'
+  )
+    return null;
+  const records: PersistedAutoTraderFunnelDetailPage['records'] = [];
+  for (const raw of row.records) {
+    const record = funnelRecord(raw);
+    const detail = funnelRecord(record?.detail);
+    if (
+      !record ||
+      typeof record.decisionId !== 'string' ||
+      typeof record.sourceStage !== 'string' ||
+      !persistedStageFamily(record.stageFamily) ||
+      !funnelSafeNumber(record.timestampMs) ||
+      !funnelNullableText(record.symbol) ||
+      !funnelNullableText(record.strategy) ||
+      !funnelNullableText(record.opportunityId) ||
+      (record.opportunityIdentityVersion !== null &&
+        (!funnelSafeNumber(record.opportunityIdentityVersion) ||
+          record.opportunityIdentityVersion < 1 ||
+          record.opportunityIdentityVersion > 65_535)) ||
+      (record.opportunityId === null) !==
+        (record.opportunityIdentityVersion === null) ||
+      (record.opportunityId !== null &&
+        record.opportunityId.trim().length === 0) ||
+      typeof record.reasonCode !== 'string' ||
+      !detail ||
+      !funnelNullableText(detail.status) ||
+      !funnelNullableText(detail.reason) ||
+      !Array.isArray(detail.gates) ||
+      typeof record.detailTruncated !== 'boolean'
+    )
+      return null;
+    const gates = detail.gates.flatMap((rawGate) => {
+      const gate = funnelRecord(rawGate);
+      const nullableNumber = (field: unknown): field is number | null =>
+        field === null || (typeof field === 'number' && Number.isFinite(field));
+      return gate &&
+        typeof gate.gateId === 'string' &&
+        nullableNumber(gate.observed) &&
+        funnelNullableText(gate.operator) &&
+        nullableNumber(gate.required) &&
+        funnelNullableText(gate.unit) &&
+        funnelNullableText(gate.status)
+        ? [
+            {
+              gateId: gate.gateId,
+              observed: gate.observed,
+              operator: gate.operator,
+              required: gate.required,
+              unit: gate.unit,
+              status: gate.status,
+            },
+          ]
+        : [];
+    });
+    if (gates.length !== detail.gates.length) return null;
+    records.push({
+      decisionId: record.decisionId,
+      sourceStage: record.sourceStage,
+      stageFamily: record.stageFamily,
+      timestampMs: record.timestampMs,
+      symbol: record.symbol,
+      strategy: record.strategy,
+      opportunityId: record.opportunityId,
+      opportunityIdentityVersion: record.opportunityIdentityVersion,
+      reasonCode: record.reasonCode,
+      detail: {
+        status: detail.status,
+        reason: detail.reason,
+        gates,
+      },
+      detailTruncated: record.detailTruncated,
+    });
+  }
+  const cursor = row.nextCursor === null ? null : funnelRecord(row.nextCursor);
+  if (
+    row.nextCursor !== null &&
+    (!cursor ||
+      !funnelSafeNumber(cursor.timestampMs) ||
+      typeof cursor.decisionId !== 'string' ||
+      typeof cursor.sourceStage !== 'string')
+  )
+    return null;
+  return {
+    schemaVersion: 1,
+    source: 'insights.auto_trader_audit',
+    captureStatus,
+    upstreamCompleteness: 'unknown',
+    completeFromMs: row.completeFromMs,
+    retainedFromMs: row.retainedFromMs,
+    opportunityIdentityCompleteFromMs: row.opportunityIdentityCompleteFromMs,
+    opportunityIdentityRetainedFromMs: row.opportunityIdentityRetainedFromMs,
+    opportunityIdentityCaptureStatus: row.opportunityIdentityCaptureStatus,
+    window,
+    windowStartMs: row.windowStartMs,
+    windowEndMs: row.windowEndMs,
+    totalCount: row.totalCount,
+    detailAvailableCount: row.detailAvailableCount,
+    detailUnavailableCount: row.detailUnavailableCount,
+    detailTruncatedCount: row.detailTruncatedCount,
+    records,
+    returnedCount: row.returnedCount,
+    nextCursor:
+      cursor === null
+        ? null
+        : {
+            timestampMs: cursor.timestampMs as number,
+            decisionId: cursor.decisionId as string,
+            sourceStage: cursor.sourceStage as string,
+          },
+    truncated: row.truncated,
+  };
+}
+
+function parseScoutDecisionFunnelData(
+  value: unknown,
+): ScoutDecisionFunnelData | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    return null;
+  const row = value as Record<string, unknown>;
+  const asRecord = (item: unknown): Record<string, unknown> | null =>
+    typeof item === 'object' && item !== null && !Array.isArray(item)
+      ? (item as Record<string, unknown>)
+      : null;
+  const planner = asRecord(asRecord(row.populations)?.planner);
+  const instances = asRecord(asRecord(row.populations)?.simulatedInstances);
+  const outcomes = asRecord(asRecord(row.populations)?.evaluatedOutcomes);
+  const isPopulation = (
+    population: Record<string, unknown> | null,
+    numericFields: readonly string[],
+  ) =>
+    population !== null &&
+    typeof population.complete === 'boolean' &&
+    typeof population.truncated === 'boolean' &&
+    numericFields.every(
+      (field) =>
+        typeof population[field] === 'number' &&
+        Number.isFinite(population[field]),
+    );
+  const populations = asRecord(row.populations);
+  const unavailableStage = (field: string) => {
+    const stage = asRecord(populations?.[field]);
+    return (
+      stage !== null &&
+      stage.available === false &&
+      typeof stage.reason === 'string'
+    );
+  };
+  const validGroups =
+    Array.isArray(row.groups) &&
+    row.groups.every((raw) => {
+      const group = asRecord(raw);
+      const groupPlanner = asRecord(group?.planner);
+      const groupInstances = asRecord(group?.instances);
+      const groupOutcomes = asRecord(group?.outcomes);
+      return (
+        group !== null &&
+        typeof group.key === 'string' &&
+        (group.symbol === null || typeof group.symbol === 'string') &&
+        (group.strategy === null || typeof group.strategy === 'string') &&
+        [groupPlanner, groupInstances, groupOutcomes].every(
+          (part) =>
+            part !== null &&
+            Object.values(part).every(
+              (count) => typeof count === 'number' && Number.isFinite(count),
+            ),
+        )
+      );
+    });
+  if (
+    row.datasetVersion !== 1 ||
+    row.source !== 'scout_records' ||
+    typeof row.window !== 'string' ||
+    !['latest', '1h', '24h', '7d'].includes(row.window) ||
+    typeof row.groupBy !== 'string' ||
+    !['symbol', 'strategy', 'pair'].includes(row.groupBy) ||
+    !planner ||
+    !instances ||
+    !outcomes ||
+    !validGroups ||
+    !Array.isArray(row.items) ||
+    !row.items.every((item) => asRecord(item) !== null) ||
+    typeof row.detailSource !== 'string' ||
+    !['planner_candidates', 'instances', 'outcomes'].includes(
+      row.detailSource,
+    ) ||
+    !Number.isFinite(row.generatedAtMs) ||
+    !Number.isFinite(row.page) ||
+    !Number.isFinite(row.pageSize) ||
+    !Number.isFinite(row.totalDetailRecords) ||
+    typeof row.hasMore !== 'boolean' ||
+    (row.requestedSinceMs !== null &&
+      !(
+        typeof row.requestedSinceMs === 'number' &&
+        Number.isFinite(row.requestedSinceMs)
+      )) ||
+    !isPopulation(planner, [
+      'requests',
+      'candidateRecords',
+      'inputCandidateRecords',
+      'expandedCandidateRecords',
+      'callerMarkedEligibleExpandedCandidateRecords',
+      'selectedExpandedCandidateRecords',
+      'notSelectedExpandedCandidateRecords',
+      'selectedAuditDecisionIds',
+      'malformedRecords',
+      'scannedRequests',
+      'scannedRows',
+      'payloadBytes',
+      'oversizedRows',
+    ]) ||
+    !isPopulation(instances, [
+      'records',
+      'distinctDecisionIds',
+      'malformedRecords',
+      'scannedRows',
+      'payloadBytes',
+      'oversizedRows',
+    ]) ||
+    !isPopulation(outcomes, [
+      'records',
+      'distinctDecisionIds',
+      'distinctSampleGroupIds',
+      'malformedRecords',
+      'scannedRows',
+      'payloadBytes',
+      'oversizedRows',
+    ]) ||
+    !unavailableStage('marketGeneratedSignals') ||
+    !unavailableStage('physicalPositionsAndFills') ||
+    !unavailableStage('learningAcceptedExcludedAndEffectiveGain')
+  )
+    return null;
+  if (
+    typeof planner.byteBudgetExhausted !== 'boolean' ||
+    typeof instances.byteBudgetExhausted !== 'boolean' ||
+    typeof outcomes.byteBudgetExhausted !== 'boolean'
+  )
+    return null;
+  const groupRows = row.groups as ScoutDecisionFunnelGroup[];
+  const normalizedInstances = {
+    ...instances,
+    evaluatedInstanceRecords:
+      typeof instances.evaluatedInstanceRecords === 'number'
+        ? instances.evaluatedInstanceRecords
+        : groupRows.reduce(
+            (total, group) => total + group.instances.evaluatedInstanceRecords,
+            0,
+          ),
+    stillOpenInstanceRecords:
+      typeof instances.stillOpenInstanceRecords === 'number'
+        ? instances.stillOpenInstanceRecords
+        : groupRows.reduce(
+            (total, group) => total + group.instances.stillOpenInstanceRecords,
+            0,
+          ),
+  };
+  return {
+    ...row,
+    populations: {
+      ...populations,
+      simulatedInstances: normalizedInstances,
+    },
+  } as ScoutDecisionFunnelData;
+}
+
+export function parseScoutDecisionFunnel(
+  value: unknown,
+): ScoutDecisionFunnelFanout | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    return null;
+  const row = value as Record<string, unknown>;
+  const requested = row.requested as Record<string, unknown> | null;
+  const coverage = row.coverage as Record<string, unknown> | null;
+  const rawPartitions = row.byStrategy;
+  if (
+    row.datasetVersion !== 1 ||
+    row.source !== 'learning.scout_decision_funnel_fanout' ||
+    requested === null ||
+    typeof requested !== 'object' ||
+    coverage === null ||
+    typeof coverage !== 'object' ||
+    !['latest', '1h', '24h', '7d'].includes(String(requested.window)) ||
+    !['symbol', 'strategy', 'pair'].includes(String(requested.groupBy)) ||
+    !['planner_candidates', 'instances', 'outcomes'].includes(
+      String(requested.detailSource),
+    ) ||
+    !Number.isFinite(requested.page) ||
+    !Number.isFinite(requested.pageSize) ||
+    typeof coverage.complete !== 'boolean' ||
+    ![
+      'targetWorkers',
+      'respondedWorkers',
+      'failedWorkers',
+      'incompleteWorkers',
+    ].every(
+      (key) =>
+        typeof coverage[key] === 'number' && Number.isFinite(coverage[key]),
+    ) ||
+    !Array.isArray(coverage.incompleteStrategies) ||
+    !coverage.incompleteStrategies.every((item) => {
+      if (typeof item !== 'object' || item === null || Array.isArray(item))
+        return false;
+      const incomplete = item as Record<string, unknown>;
+      return (
+        typeof incomplete.strategy === 'string' &&
+        Array.isArray(incomplete.populations) &&
+        incomplete.populations.every(
+          (population) => typeof population === 'string',
+        )
+      );
+    }) ||
+    (coverage.reason !== undefined &&
+      coverage.reason !== null &&
+      typeof coverage.reason !== 'string') ||
+    typeof rawPartitions !== 'object' ||
+    rawPartitions === null ||
+    Array.isArray(rawPartitions) ||
+    !Array.isArray(row.workerErrors)
+  )
+    return null;
+  const byStrategy: Record<string, ScoutDecisionFunnelPartition> = {};
+  for (const [strategy, raw] of Object.entries(rawPartitions)) {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
+      return null;
+    const partition = raw as Record<string, unknown>;
+    if (
+      typeof partition.status !== 'number' ||
+      !Number.isFinite(partition.status) ||
+      (partition.error !== undefined && typeof partition.error !== 'string')
+    )
+      return null;
+    const data =
+      partition.data === null
+        ? null
+        : parseScoutDecisionFunnelData(partition.data);
+    if (partition.data !== null && data === null) return null;
+    byStrategy[strategy] = {
+      status: partition.status,
+      data,
+      ...(typeof partition.error === 'string'
+        ? { error: partition.error }
+        : {}),
+    };
+  }
+  const workerErrors = row.workerErrors.flatMap((raw) => {
+    if (typeof raw !== 'object' || raw === null || Array.isArray(raw))
+      return [];
+    const error = raw as Record<string, unknown>;
+    return typeof error.strategy === 'string' &&
+      typeof error.status === 'number' &&
+      Number.isFinite(error.status) &&
+      typeof error.error === 'string'
+      ? [{ strategy: error.strategy, status: error.status, error: error.error }]
+      : [];
+  });
+  if (workerErrors.length !== row.workerErrors.length) return null;
+  return {
+    datasetVersion: 1,
+    source: 'learning.scout_decision_funnel_fanout',
+    requested: requested as ScoutDecisionFunnelFanout['requested'],
+    coverage: coverage as ScoutDecisionFunnelFanout['coverage'],
+    byStrategy,
+    workerErrors,
+  };
+}
+export type ActivityOrderFilter =
+  | 'signal'
+  | 'filled'
+  | 'partial'
+  | 'terminal_unfilled';
+
+export type ActivityOrderDrilldownRow = {
+  symbol: string;
+  strategy: string | null;
+  timestamp: number;
+  status: string;
+  orderType: string;
+  purpose: string;
+  quantity: number;
+  filledQuantity: number;
+  executionPrice: number | null;
+  decisionId: string | null;
+  outcome: ExecutionOutcome;
+  outcomeLabel: string;
+};
+
+export type StrategyRejectionAuditRecord = {
+  recordKey: string;
+  decisionId: string | null;
+  timestampMs: number | null;
+  symbol: string | null;
+  strategy: string | null;
+  reason: string | null;
+  entryGate: Record<string, unknown> | null;
+};
+
+export type StrategyRejectionAuditState = {
+  status: 'loading' | 'available' | 'stale' | 'unavailable';
+  records: StrategyRejectionAuditRecord[];
+  fetchedAtMs: number | null;
+  error?: string;
+  capped: boolean;
+};
+
+export const STRATEGY_REJECTION_AUDIT_LIMIT = 1_000;
+export const STRATEGY_REJECTION_AUDIT_PAGE_SIZE = 50;
+export const STRATEGY_REJECTION_AUDIT_RETENTION_MS = 60 * 60 * 1_000;
+
+export function parseStrategyRejectionAuditRecords(
+  value: unknown,
+): { records: StrategyRejectionAuditRecord[]; capped: boolean } | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    return null;
+  const items = (value as { items?: unknown }).items;
+  if (!Array.isArray(items)) return null;
+  const records = items.flatMap(
+    (item, index): StrategyRejectionAuditRecord[] => {
+      if (typeof item !== 'object' || item === null || Array.isArray(item))
+        return [];
+      const row = item as Record<string, unknown>;
+      if (row.stage !== 'strategy_rejection') return [];
+      const entryGate =
+        typeof row.entry_gate === 'object' &&
+        row.entry_gate !== null &&
+        !Array.isArray(row.entry_gate)
+          ? (row.entry_gate as Record<string, unknown>)
+          : null;
+      return [
+        {
+          recordKey: `${index}:${typeof row.decision_id === 'string' ? row.decision_id : ''}:${typeof row.timestamp === 'number' ? row.timestamp : ''}`,
+          decisionId:
+            typeof row.decision_id === 'string' ? row.decision_id : null,
+          timestampMs:
+            typeof row.timestamp === 'number' && Number.isFinite(row.timestamp)
+              ? row.timestamp
+              : null,
+          symbol: typeof row.symbol === 'string' ? row.symbol : null,
+          strategy: typeof row.strategy === 'string' ? row.strategy : null,
+          reason: typeof row.reason === 'string' ? row.reason : null,
+          entryGate,
+        },
+      ];
+    },
+  );
+  return { records, capped: items.length >= STRATEGY_REJECTION_AUDIT_LIMIT };
+}
 
 const initialDecisionFunnelViewState: DecisionFunnelViewState = {
   tab: 'funnel',
   dimension: 'strategy',
   eligibilityMode: 'strictEligibility',
+  sourceMode: 'auto_trader',
+  timeRange: 'latest',
   symbolFilter: '',
   strategyFilter: '',
   cycleFilter: 'all',
+  selectedStage: null,
+  scoutDetailSource: 'planner_candidates',
+  scoutPage: 0,
 };
 
 export const MAX_FUNNEL_CYCLES = 35;
@@ -77,6 +1081,47 @@ export function candidateFunnelRecords(
       candidate,
     })),
   );
+}
+
+function candidateSourceMode(
+  candidate: FunnelCandidate,
+): 'auto_trader' | 'scout' {
+  const mode = candidate.selectionMode?.trim().toLowerCase();
+  if (mode === 'scout') return 'scout';
+  // These rows are sourced from AutoTrader entry-cycle reports. An unknown
+  // selection mode stays in that source population but remains unclassified.
+  return 'auto_trader';
+}
+
+export function filterFunnelCycles(
+  cycles: readonly FunnelCycle[],
+  sourceMode: DecisionFunnelViewState['sourceMode'],
+  timeRange: DecisionFunnelViewState['timeRange'],
+  nowMs: number,
+): FunnelCycle[] {
+  const latest = cycles.at(-1);
+  const cutoff =
+    timeRange === '1h'
+      ? nowMs - 60 * 60 * 1000
+      : timeRange === '24h'
+        ? nowMs - 24 * 60 * 60 * 1000
+        : timeRange === '7d'
+          ? nowMs - 7 * 24 * 60 * 60 * 1000
+          : undefined;
+  const selected =
+    timeRange === 'latest'
+      ? latest
+        ? [latest]
+        : []
+      : cycles.filter(
+          (cycle) => cycle.timestampMs >= cutoff! && cycle.timestampMs <= nowMs,
+        );
+  return selected.map((cycle) => ({
+    ...cycle,
+    candidateDetails: (cycle.candidateDetails ?? []).filter(
+      (candidate) => candidateSourceMode(candidate) === sourceMode,
+    ),
+  }));
 }
 
 export function groupCandidateFunnelRecords(
@@ -107,6 +1152,52 @@ export function groupCandidateFunnelRecords(
   );
 }
 
+export function candidateDetailsForReportedStage(
+  records: readonly CandidateFunnelRecord[],
+  stage: string,
+): { records: CandidateFunnelRecord[]; matchRule: string } {
+  if (stage === 'Strategy candidates') {
+    return {
+      records: [...records],
+      matchRule:
+        'All retained candidate details from the selected cycle. Detail rows may show a later terminal stage; the API does not label each row with the aggregate strategy-candidate stage.',
+    };
+  }
+  if (stage === 'Eligible candidates') {
+    return {
+      records: records.filter(
+        ({ candidate }) =>
+          candidate.strictEligibility === true ||
+          candidate.exploratoryEligibility === true,
+      ),
+      matchRule:
+        'Candidate details with an explicit strict or exploratory eligibility value of true. Unknown values remain excluded and are not counted as blocked.',
+    };
+  }
+  const stageValues: Record<string, string[]> = {
+    'Raw signals': ['raw_signal', 'raw_signals'],
+    'Allowed signals': ['allowed_signal', 'allowed_signals'],
+    'Fresh directional': ['fresh_directional', 'fresh_directional_candidate'],
+    Selected: ['selected'],
+    'Order attempts': ['order_attempt', 'order_attempted'],
+    Submitted: ['submitted', 'order_submitted'],
+  };
+  const accepted = new Set(stageValues[stage] ?? []);
+  return {
+    records: records.filter(({ candidate }) =>
+      accepted.has(
+        candidate.stage
+          .trim()
+          .toLowerCase()
+          .replace(/[\s-]+/g, '_'),
+      ),
+    ),
+    matchRule: accepted.size
+      ? `Candidate details whose source stage exactly matches one of: ${Array.from(accepted).join(', ')}.`
+      : 'No candidate-detail mapping is defined for this producer stage.',
+  };
+}
+
 type SymbolGateHit = AutoTraderState['symbolGateHits'][number];
 export type GateHit = {
   gate: string;
@@ -133,6 +1224,121 @@ export type GateDetailRow = {
   detail: string;
 };
 export type DiagnosticsRow = SymbolDiagnosticRow | GateDetailRow;
+export type DownstreamRuntimeSummary = {
+  autoTraderReturnedOrders: {
+    status: 'available' | 'stale' | 'unknown' | 'unavailable';
+    selectedRange: DecisionFunnelViewState['timeRange'];
+    returnedRowCount: number;
+    selectedRangeRowCount: number;
+    signalOrderRowCount: number;
+    signalFilledOrderCount: number;
+    signalPartialFillOrderCount: number;
+    signalTerminalUnfilledOrderCount: number;
+    signalPendingOrderCount: number;
+    signalUnknownOutcomeCount: number;
+    rolling24h: {
+      signalOrderRowCount: number;
+      signalFilledOrderCount: number;
+      signalPartialFillOrderCount: number;
+      signalTerminalUnfilledOrderCount: number;
+      signalPendingOrderCount: number;
+      signalUnknownOutcomeCount: number;
+    };
+    otherPurposeRowCount: number;
+    unknownPurposeRowCount: number;
+    otherPurposeCounts: Array<{ purpose: string; count: number }>;
+    missingTimestampRowCount: number;
+    oldestReturnedTimestampMs: number | null;
+    oldestSelectedTimestampMs: number | null;
+    rowCap: null;
+    coverage: 'unknown';
+    freshness: string;
+    selectedDetailFilter: ActivityOrderFilter | null;
+    matchingRows: ActivityOrderDrilldownRow[];
+    latestSuccessfulSignalOrder: ActivityOrderDrilldownRow | null;
+  };
+  scoutWorkerOutcomes: {
+    available: boolean;
+    stale: boolean;
+    updatedAt: number | null;
+    all: {
+      total: number;
+      open: number;
+      resolved: number;
+      wins: number;
+      losses: number;
+      flats: number;
+      unavailable: number;
+    } | null;
+    live: {
+      total: number;
+      open: number;
+      resolved: number;
+      wins: number;
+      losses: number;
+      flats: number;
+      unavailable: number;
+    } | null;
+    coverage: { complete: boolean; status: string } | null;
+    workerErrors: Array<{ strategy: string; status: number; error: string }>;
+    freshness: string;
+    unavailableReason?: string;
+  };
+  learningScoutStatus: {
+    available: boolean;
+    stale: boolean;
+    activeSamples: number | null;
+    learningSamples: number | null;
+    winRate: number | null;
+    realizedPnlUsd: number | null;
+    freshness: string;
+    unavailableReason?: string;
+  };
+  insightsDecisionQuality: {
+    available: boolean;
+    snapshot: AutoTraderDecisionQuality;
+    freshness: string;
+    truncation: 'truncated' | 'not reported truncated' | 'unavailable';
+    unavailableReason?: string;
+  };
+  scoutDecisionQuality: {
+    available: boolean;
+    filledEntrySamples: number | null;
+    unresolvedTradeSamples: number | null;
+    unpricedClosedTradeSamples: number | null;
+    completedTradeSamples: number | null;
+    freshness: string;
+    truncation: 'truncated' | 'not reported truncated' | 'unavailable';
+    unavailableReason?: string;
+  };
+  insightsExecutionQuality: {
+    available: boolean;
+    snapshot: AutoTraderExecutionQuality;
+    freshness: string;
+    truncation: 'truncated' | 'not reported truncated' | 'unavailable';
+    unavailableReason?: string;
+  };
+  autoTraderActivity: {
+    openSymbolCount: number | null;
+    closedOutcomeCounts: {
+      wins: number | null;
+      losses: number | null;
+      flat: number | null;
+    } | null;
+    status: 'available' | 'stale' | 'unknown' | 'unavailable';
+    freshness: string;
+    truncation: string;
+    openSymbolUnavailableReason?: string;
+    closedOutcomeUnavailableReason?: string;
+  };
+  positionManagement: {
+    openSymbolCount: number | null;
+    status: 'available' | 'stale' | 'unavailable';
+    freshness: string;
+    truncation: string;
+    unavailableReason?: string;
+  };
+};
 export type AutoTraderDiagnosticsState = AutoTraderState & {
   diagnosticRows: DiagnosticsRow[];
   symbolGroupCount: number;
@@ -140,14 +1346,492 @@ export type AutoTraderDiagnosticsState = AutoTraderState & {
   availableFromApiCount: number;
   displayedCycleCount: number;
   funnelView: DecisionFunnelViewState;
+  downstreamRuntime: DownstreamRuntimeSummary;
+  selectedActivityOrderFilter: ActivityOrderFilter | null;
+  strategyRejectionAudit: StrategyRejectionAuditState;
+  strategyRejectionAuditExpanded: boolean;
+  strategyRejectionAuditVisibleLimit: number;
+  selectedStrategyRejectionAuditRecord: StrategyRejectionAuditRecord | null;
+  scoutDecisionFunnel: ScoutDecisionFunnelState;
+  persistedAutoTraderFunnel: PersistedAutoTraderFunnelState;
   nowMs: number;
 };
+
+function sourceAge(timestampMs: number | undefined, nowMs: number): string {
+  if (typeof timestampMs !== 'number' || !Number.isFinite(timestampMs))
+    return 'As-of timestamp unavailable';
+  const ageMs = nowMs - timestampMs;
+  if (ageMs < 0) return 'Source timestamp is in the future';
+  if (ageMs < 60_000) return `As of ${Math.floor(ageMs / 1_000)}s ago`;
+  if (ageMs < 3_600_000) return `As of ${Math.floor(ageMs / 60_000)}m ago`;
+  return `As of ${Math.floor(ageMs / 3_600_000)}h ago`;
+}
+
+// Keep aligned with AutoTrader's activity snapshot worker freshness limit.
+const AUTO_TRADER_ACTIVITY_SNAPSHOT_MAX_AGE_MS = 15_000;
+
+function getActivitySnapshotStatus(
+  loading: boolean,
+  error: string | undefined,
+  snapshotState: ActivitySnapshotState,
+  ageMs: number | null,
+  returnedRows: number,
+): 'available' | 'stale' | 'unknown' | 'unavailable' {
+  if (loading) return returnedRows > 0 ? 'stale' : 'unavailable';
+  if (error) return 'stale';
+  if (
+    snapshotState === 'stale' ||
+    (ageMs !== null && ageMs > AUTO_TRADER_ACTIVITY_SNAPSHOT_MAX_AGE_MS)
+  )
+    return 'stale';
+  if (snapshotState === 'warming') return 'unavailable';
+  if (
+    snapshotState === 'fresh' &&
+    ageMs !== null &&
+    ageMs >= 0 &&
+    ageMs <= AUTO_TRADER_ACTIVITY_SNAPSHOT_MAX_AGE_MS
+  )
+    return 'available';
+  return 'unknown';
+}
+
+function getActivitySnapshotFreshness(
+  state: AutoTraderState,
+  nowMs: number,
+  ageMs: number | null,
+  status: 'available' | 'stale' | 'unknown' | 'unavailable',
+): string {
+  if (status === 'unavailable')
+    return state.activitySnapshotState === 'warming'
+      ? 'AutoTrader activity snapshot is warming; rows are unavailable'
+      : 'AutoTrader activity has not loaded; rows are unavailable';
+  if (status === 'unknown')
+    return 'AutoTrader activity snapshot freshness metadata is missing or invalid';
+  const generatedAt = state.activitySnapshotGeneratedAtMs;
+  const age = ageMs ?? state.activitySnapshotAgeMs;
+  const asOf =
+    generatedAt !== null && Number.isFinite(generatedAt) && generatedAt <= nowMs
+      ? sourceAge(generatedAt, nowMs)
+      : typeof age === 'number' && Number.isFinite(age) && age >= 0
+        ? `Snapshot age reported as ${Math.floor(age / 1_000)}s`
+        : 'Snapshot timestamp unavailable';
+  return status === 'stale'
+    ? `Stale AutoTrader activity snapshot · ${asOf}${state.error ? ` · Last refresh failed: ${state.error}` : state.activitySnapshotLastError ? ` · ${state.activitySnapshotLastError}` : ''}`
+    : `Fresh AutoTrader activity snapshot · ${asOf}`;
+}
+
+export function projectDownstreamRuntime(
+  state: AutoTraderState,
+  nowMs: number,
+  scoutState?: typeof autoTraderScoutModel.state$.value,
+  selectedRange: DecisionFunnelViewState['timeRange'] = 'latest',
+  selectedActivityOrderFilter: ActivityOrderFilter | null = null,
+): DownstreamRuntimeSummary {
+  const decisionQuality = state.decisionQuality;
+  const decisionQualityAvailable =
+    decisionQuality.history_truncated ||
+    decisionQuality.cohorts.length > 0 ||
+    [
+      decisionQuality.decision_samples,
+      decisionQuality.filled_entry_samples,
+      decisionQuality.unresolved_trade_samples,
+      decisionQuality.unpriced_closed_trade_samples,
+      decisionQuality.completed_trade_samples,
+    ].some((count) => count > 0);
+  const scoutValues = [
+    decisionQuality.scout_filled_entry_samples,
+    decisionQuality.scout_unresolved_trade_samples,
+    decisionQuality.scout_unpriced_closed_trade_samples,
+    decisionQuality.scout_completed_trade_samples,
+  ];
+  const scoutDecisionQualityAvailable = scoutValues.some(
+    (count) => typeof count === 'number' && Number.isFinite(count),
+  );
+  const executionQuality = state.executionQuality;
+  const executionQualityAvailable =
+    typeof executionQuality.last_updated_at === 'number' ||
+    executionQuality.history_truncated ||
+    [
+      executionQuality.order_samples,
+      executionQuality.filled_order_samples,
+      executionQuality.partial_fill_samples,
+      executionQuality.unfilled_order_samples,
+      executionQuality.measured_fill_samples,
+      executionQuality.response_latency_samples,
+    ].some((count) => count > 0);
+  const sourceStatus = state.loading
+    ? 'unavailable'
+    : state.error
+      ? 'stale'
+      : 'available';
+  const sourceFreshness = state.loading
+    ? 'Source snapshot has not loaded'
+    : state.error
+      ? 'Last refresh failed; retained snapshot may be stale'
+      : 'As-of timestamp not exposed; freshness unknown';
+  const activityClosedOutcomesAvailable =
+    state.closedTradeWins > 0 ||
+    state.closedTradeLosses > 0 ||
+    state.closedTradeFlat > 0;
+  const scoutOutcomesLoaded =
+    scoutState !== undefined &&
+    Number.isFinite(scoutState.updatedAt) &&
+    scoutState.updatedAt > 0;
+  const scoutOutcomeStale = Boolean(scoutOutcomesLoaded && scoutState?.error);
+  const scoutOutcomesAvailable = Boolean(scoutOutcomesLoaded && scoutState);
+  const learningScoutValuesAvailable =
+    state.scoutOpenPositions > 0 ||
+    state.scoutLearningSamples > 0 ||
+    state.scoutLearningRealizedPnl !== 0 ||
+    typeof state.scoutLearningWinRate === 'number';
+  const returnedOrders = state.orders;
+  const activitySnapshotAgeMs =
+    state.activitySnapshotGeneratedAtMs === null
+      ? null
+      : nowMs - state.activitySnapshotGeneratedAtMs;
+  const activityStatus = getActivitySnapshotStatus(
+    state.loading,
+    state.error,
+    state.activitySnapshotState,
+    activitySnapshotAgeMs,
+    returnedOrders.length,
+  );
+  const activityFreshness = getActivitySnapshotFreshness(
+    state,
+    nowMs,
+    activitySnapshotAgeMs,
+    activityStatus,
+  );
+  const timestampedOrders = returnedOrders.filter(
+    (order) => Number.isFinite(order.timestamp) && order.timestamp > 0,
+  );
+  const cutoff =
+    selectedRange === '1h'
+      ? nowMs - 60 * 60 * 1000
+      : selectedRange === '24h'
+        ? nowMs - 24 * 60 * 60 * 1000
+        : selectedRange === '7d'
+          ? nowMs - 7 * 24 * 60 * 60 * 1000
+          : null;
+  const selectedOrders =
+    cutoff === null
+      ? returnedOrders
+      : timestampedOrders.filter(
+          (order) => order.timestamp >= cutoff && order.timestamp <= nowMs,
+        );
+  const signalOrders = selectedOrders.filter(
+    (order) => order.purpose?.trim().toLowerCase() === 'signal',
+  );
+  const rolling24hOrders = timestampedOrders.filter(
+    (order) =>
+      order.timestamp >= nowMs - 24 * 60 * 60 * 1000 &&
+      order.timestamp <= nowMs,
+  );
+  const rolling24hSignalOrders = rolling24hOrders.filter(
+    (order) => order.purpose?.trim().toLowerCase() === 'signal',
+  );
+  const otherPurposeCounts = new Map<string, number>();
+  let unknownPurposeRowCount = 0;
+  const countSignalOutcomes = (orders: readonly AutoTraderOrder[]) => {
+    const counts = {
+      filled: 0,
+      partial: 0,
+      terminalUnfilled: 0,
+      pending: 0,
+      unknown: 0,
+    };
+    for (const order of orders) {
+      const outcome = classifyExecutionOutcome(order).outcome;
+      if (outcome === 'filled') counts.filled += 1;
+      else if (outcome === 'partially_filled') counts.partial += 1;
+      else if (outcome === 'pending') counts.pending += 1;
+      else if (
+        outcome === 'passive_expiry' ||
+        outcome === 'cancelled' ||
+        outcome === 'rejected' ||
+        outcome === 'terminal_no_fill' ||
+        outcome === 'post_only_cross_rejection'
+      )
+        counts.terminalUnfilled += 1;
+      else counts.unknown += 1;
+    }
+    return counts;
+  };
+  const selectedSignalOutcomes = countSignalOutcomes(signalOrders);
+  const rolling24hSignalOutcomes = countSignalOutcomes(rolling24hSignalOrders);
+  const toOrderDetail = (order: AutoTraderOrder): ActivityOrderDrilldownRow => {
+    const classification = classifyExecutionOutcome(order);
+    return {
+      symbol: order.symbol,
+      strategy: order.strategy ?? null,
+      timestamp: order.timestamp,
+      status: order.status,
+      orderType: order.order_type,
+      purpose: order.purpose ?? '',
+      quantity: order.quantity,
+      filledQuantity: order.filled_quantity,
+      executionPrice:
+        typeof order.average_price === 'number' &&
+        Number.isFinite(order.average_price)
+          ? order.average_price
+          : null,
+      decisionId: order.decision_id ?? null,
+      outcome: classification.outcome,
+      outcomeLabel: classification.label,
+    };
+  };
+  const selectedSignalOrderDetails = signalOrders
+    .map((order) => ({
+      order,
+      outcome: classifyExecutionOutcome(order).outcome,
+    }))
+    .filter(({ outcome }) => {
+      switch (selectedActivityOrderFilter) {
+        case 'filled':
+          return outcome === 'filled';
+        case 'partial':
+          return outcome === 'partially_filled';
+        case 'terminal_unfilled':
+          return (
+            outcome === 'passive_expiry' ||
+            outcome === 'cancelled' ||
+            outcome === 'rejected' ||
+            outcome === 'terminal_no_fill' ||
+            outcome === 'post_only_cross_rejection'
+          );
+        case 'signal':
+          return true;
+        case null:
+          return false;
+      }
+    })
+    .map(({ order }) => toOrderDetail(order))
+    .sort((left, right) => right.timestamp - left.timestamp);
+  const latestSuccessfulSignalOrder =
+    returnedOrders
+      .filter((order) => order.purpose?.trim().toLowerCase() === 'signal')
+      .map((order) => ({
+        order,
+        outcome: classifyExecutionOutcome(order).outcome,
+      }))
+      .filter(
+        ({ order, outcome }) =>
+          Number.isFinite(order.timestamp) &&
+          (outcome === 'filled' || outcome === 'partially_filled'),
+      )
+      .sort((left, right) => right.order.timestamp - left.order.timestamp)
+      .map(({ order }) => toOrderDetail(order))[0] ?? null;
+  for (const order of selectedOrders) {
+    const purpose = order.purpose?.trim();
+    if (!purpose) unknownPurposeRowCount += 1;
+    else if (purpose.toLowerCase() !== 'signal')
+      otherPurposeCounts.set(
+        purpose,
+        (otherPurposeCounts.get(purpose) ?? 0) + 1,
+      );
+  }
+  const oldest = (orders: readonly AutoTraderOrder[]) =>
+    orders.reduce<number | null>(
+      (oldestTimestamp, order) =>
+        Number.isFinite(order.timestamp) && order.timestamp > 0
+          ? oldestTimestamp === null
+            ? order.timestamp
+            : Math.min(oldestTimestamp, order.timestamp)
+          : oldestTimestamp,
+      null,
+    );
+  const autoTraderOrderStatus = activityStatus;
+
+  return {
+    autoTraderReturnedOrders: {
+      status: autoTraderOrderStatus,
+      selectedRange,
+      returnedRowCount: returnedOrders.length,
+      selectedRangeRowCount: selectedOrders.length,
+      signalOrderRowCount: signalOrders.length,
+      signalFilledOrderCount: selectedSignalOutcomes.filled,
+      signalPartialFillOrderCount: selectedSignalOutcomes.partial,
+      signalTerminalUnfilledOrderCount: selectedSignalOutcomes.terminalUnfilled,
+      signalPendingOrderCount: selectedSignalOutcomes.pending,
+      signalUnknownOutcomeCount: selectedSignalOutcomes.unknown,
+      rolling24h: {
+        signalOrderRowCount: rolling24hSignalOrders.length,
+        signalFilledOrderCount: rolling24hSignalOutcomes.filled,
+        signalPartialFillOrderCount: rolling24hSignalOutcomes.partial,
+        signalTerminalUnfilledOrderCount:
+          rolling24hSignalOutcomes.terminalUnfilled,
+        signalPendingOrderCount: rolling24hSignalOutcomes.pending,
+        signalUnknownOutcomeCount: rolling24hSignalOutcomes.unknown,
+      },
+      otherPurposeRowCount: Array.from(otherPurposeCounts.values()).reduce(
+        (sum, count) => sum + count,
+        0,
+      ),
+      unknownPurposeRowCount,
+      otherPurposeCounts: Array.from(
+        otherPurposeCounts,
+        ([purpose, count]) => ({ purpose, count }),
+      ).sort((left, right) => left.purpose.localeCompare(right.purpose)),
+      missingTimestampRowCount:
+        returnedOrders.length - timestampedOrders.length,
+      oldestReturnedTimestampMs: oldest(returnedOrders),
+      oldestSelectedTimestampMs: oldest(selectedOrders),
+      rowCap: null,
+      coverage: 'unknown',
+      freshness: state.error
+        ? `${activityFreshness}; last AutoTrader refresh failed`
+        : activityFreshness,
+      selectedDetailFilter: selectedActivityOrderFilter,
+      matchingRows: selectedSignalOrderDetails,
+      latestSuccessfulSignalOrder,
+    },
+    scoutWorkerOutcomes: {
+      available: scoutOutcomesAvailable,
+      stale: scoutOutcomeStale,
+      updatedAt: scoutOutcomesLoaded ? (scoutState?.updatedAt ?? null) : null,
+      all: scoutOutcomesAvailable ? scoutState!.summary.all : null,
+      live: scoutOutcomesAvailable ? scoutState!.summary.live : null,
+      coverage: scoutOutcomesAvailable ? (scoutState!.coverage ?? null) : null,
+      workerErrors: scoutOutcomesAvailable
+        ? (scoutState!.workerErrors ?? [])
+        : [],
+      freshness: !scoutOutcomesLoaded
+        ? scoutState?.loading
+          ? 'Initial Strategy Scout outcomes request has not completed'
+          : 'Strategy Scout outcomes response timestamp unavailable'
+        : scoutOutcomeStale
+          ? 'Refresh failed; showing the last successful Strategy Scout outcomes response'
+          : `Response timestamp ${sourceAge(scoutState?.updatedAt, nowMs)}`,
+      unavailableReason: scoutOutcomesAvailable
+        ? undefined
+        : 'The Strategy Scout /outcomes route has not supplied a successful typed response.',
+    },
+    learningScoutStatus: {
+      available: learningScoutValuesAvailable,
+      stale: learningScoutValuesAvailable && Boolean(state.error),
+      activeSamples: learningScoutValuesAvailable
+        ? state.scoutOpenPositions
+        : null,
+      learningSamples: learningScoutValuesAvailable
+        ? state.scoutLearningSamples
+        : null,
+      winRate: learningScoutValuesAvailable
+        ? (state.scoutLearningWinRate ?? null)
+        : null,
+      realizedPnlUsd: learningScoutValuesAvailable
+        ? state.scoutLearningRealizedPnl
+        : null,
+      freshness: state.loading
+        ? 'AutoTrader model is loading; retained Learning /status values may be stale'
+        : state.error
+          ? 'AutoTrader refresh failed; showing potentially stale Learning /status values'
+          : 'Learning /status provides no as-of timestamp in the existing typed mapping',
+      unavailableReason: learningScoutValuesAvailable
+        ? undefined
+        : 'The existing Learning /status mapping exposes zero defaults without a per-route loaded flag; zero and missing response cannot be distinguished.',
+    },
+    insightsDecisionQuality: {
+      available: decisionQualityAvailable,
+      snapshot: decisionQuality,
+      freshness:
+        'As-of timestamp not provided by Insights decision-quality data',
+      truncation: decisionQualityAvailable
+        ? decisionQuality.history_truncated
+          ? 'truncated'
+          : 'not reported truncated'
+        : 'unavailable',
+      unavailableReason: decisionQualityAvailable
+        ? undefined
+        : 'No populated decision-quality snapshot is available; zero defaults cannot be distinguished from a missing stream snapshot.',
+    },
+    scoutDecisionQuality: {
+      available: scoutDecisionQualityAvailable,
+      filledEntrySamples: decisionQuality.scout_filled_entry_samples ?? null,
+      unresolvedTradeSamples:
+        decisionQuality.scout_unresolved_trade_samples ?? null,
+      unpricedClosedTradeSamples:
+        decisionQuality.scout_unpriced_closed_trade_samples ?? null,
+      completedTradeSamples:
+        decisionQuality.scout_completed_trade_samples ?? null,
+      freshness:
+        'As-of timestamp not provided by Insights decision-quality data',
+      truncation: scoutDecisionQualityAvailable
+        ? decisionQuality.history_truncated
+          ? 'truncated'
+          : 'not reported truncated'
+        : 'unavailable',
+      unavailableReason: scoutDecisionQualityAvailable
+        ? undefined
+        : 'No Scout-specific decision-quality counters are present; AutoTrader counts are not reused.',
+    },
+    insightsExecutionQuality: {
+      available: executionQualityAvailable,
+      snapshot: executionQuality,
+      freshness: sourceAge(executionQuality.last_updated_at, nowMs),
+      truncation: executionQualityAvailable
+        ? executionQuality.history_truncated
+          ? 'truncated'
+          : 'not reported truncated'
+        : 'unavailable',
+      unavailableReason: executionQualityAvailable
+        ? undefined
+        : 'No populated Insights execution-quality snapshot or source timestamp is available.',
+    },
+    autoTraderActivity: {
+      openSymbolCount:
+        activityStatus === 'available' && state.openPositionSymbols.length > 0
+          ? new Set(state.openPositionSymbols).size
+          : null,
+      closedOutcomeCounts:
+        activityStatus === 'available' && activityClosedOutcomesAvailable
+          ? {
+              wins: state.closedTradeWins > 0 ? state.closedTradeWins : null,
+              losses:
+                state.closedTradeLosses > 0 ? state.closedTradeLosses : null,
+              flat: state.closedTradeFlat > 0 ? state.closedTradeFlat : null,
+            }
+          : null,
+      status: activityStatus,
+      freshness: activityFreshness,
+      truncation: 'Not reported by the AutoTrader activity fields in state',
+      openSymbolUnavailableReason:
+        activityStatus !== 'available'
+          ? activityFreshness
+          : state.openPositionSymbols.length === 0
+            ? 'The activity open-symbol field is optional and its presence is not preserved; zero cannot be distinguished from omitted data.'
+            : undefined,
+      closedOutcomeUnavailableReason:
+        activityStatus !== 'available'
+          ? activityFreshness
+          : activityClosedOutcomesAvailable
+            ? 'Zero outcome buckets remain unavailable because optional-field presence is not preserved by Model.ts.'
+            : 'No closed outcome counters are available; omitted fields cannot be distinguished from zero.',
+    },
+    positionManagement: {
+      openSymbolCount:
+        sourceStatus === 'available'
+          ? new Set(state.ledgerOpenPositionSymbols).size
+          : null,
+      status: sourceStatus,
+      freshness:
+        sourceStatus === 'available'
+          ? 'Active positions came from the separate Position Management route; its as-of timestamp is not exposed.'
+          : sourceFreshness,
+      truncation: 'Not applicable to the active-position snapshot',
+      unavailableReason:
+        sourceStatus === 'available'
+          ? undefined
+          : (state.error ?? 'Position Management snapshot has not loaded.'),
+    },
+  };
+}
 
 type IntervalScheduler = (
   callback: () => void,
   intervalMs: number,
 ) => ReturnType<typeof setInterval>;
 type IntervalCanceller = (timer: ReturnType<typeof setInterval>) => void;
+type ScoutSource = Pick<AutoTraderScoutModel, 'state$' | 'start' | 'stop'>;
 
 export function buildAutoTraderDiagnosticRows(
   hits: SymbolGateHit[],
@@ -227,12 +1911,59 @@ export class AutoTraderDiagnosticsModel {
   readonly state$: BehaviorSubject<AutoTraderDiagnosticsState>;
   private readonly expandedGroups = new Set<string>();
   private sourceSubscription?: Subscription;
+  private scoutSubscription?: Subscription;
   private readonly source: AutoTraderModel;
+  private readonly scoutSource: ScoutSource;
   private readonly now: () => number;
+  private readonly fetchStrategyRejectionAudit: () => Promise<Response>;
   private readonly scheduleInterval: IntervalScheduler;
   private readonly cancelInterval: IntervalCanceller;
   private clockTimer?: ReturnType<typeof setInterval>;
+  private rejectionAuditTimer?: ReturnType<typeof setInterval>;
+  private rejectionAuditInFlight = false;
+  private rejectionAuditRunning = false;
+  private strategyRejectionAudit: StrategyRejectionAuditState = {
+    status: 'unavailable',
+    records: [],
+    fetchedAtMs: null,
+    capped: false,
+  };
+  private strategyRejectionAuditExpanded = false;
+  private strategyRejectionAuditVisibleLimit =
+    STRATEGY_REJECTION_AUDIT_PAGE_SIZE;
+  private selectedStrategyRejectionAuditRecordKey: string | null = null;
   private funnelView = { ...initialDecisionFunnelViewState };
+  private scoutDecisionFunnel: ScoutDecisionFunnelState = {
+    status: 'unavailable',
+    data: null,
+    fetchedAtMs: null,
+  };
+  private scoutFunnelRequestId = 0;
+  private scoutFunnelInFlight = false;
+  private scoutFunnelRunning = false;
+  private scoutFunnelTimer?: ReturnType<typeof setInterval>;
+  private readonly fetchScoutDecisionFunnel: (
+    path: string,
+  ) => Promise<Response>;
+  private persistedAutoTraderFunnel: PersistedAutoTraderFunnelState = {
+    status: 'unavailable',
+    data: null,
+    fetchedAtMs: null,
+    selectedDetail: null,
+    detailStatus: 'idle',
+    detailPage: null,
+  };
+  private persistedFunnelRequestId = 0;
+  private persistedFunnelInFlight = false;
+  private persistedFunnelRunning = false;
+  private persistedFunnelTimer?: ReturnType<typeof setInterval>;
+  private persistedDetailRequestId = 0;
+  private persistedDetailInFlight = false;
+  private readonly fetchPersistedFunnelSummary: () => Promise<Response>;
+  private readonly fetchPersistedFunnelDetails: (
+    path: string,
+  ) => Promise<Response>;
+  private selectedActivityOrderFilter: ActivityOrderFilter | null = null;
 
   constructor(
     source: AutoTraderModel = new AutoTraderModel(),
@@ -240,32 +1971,116 @@ export class AutoTraderDiagnosticsModel {
     scheduleInterval: IntervalScheduler = (callback, intervalMs) =>
       setInterval(callback, intervalMs),
     cancelInterval: IntervalCanceller = (timer) => clearInterval(timer),
+    scoutSource: ScoutSource = autoTraderScoutModel,
+    fetchStrategyRejectionAudit: () => Promise<Response> = () =>
+      insightsFetch(
+        `/signals/auto-trader-audit?stage=strategy_rejection&limit=${STRATEGY_REJECTION_AUDIT_LIMIT}`,
+      ),
+    fetchScoutDecisionFunnel: (path: string) => Promise<Response> = (path) =>
+      scoutWorkerRpc('GET', path),
+    fetchPersistedFunnelSummary: () => Promise<Response> = () =>
+      insightsFetch('/signals/auto-trader-funnel'),
+    fetchPersistedFunnelDetails: (path: string) => Promise<Response> = (path) =>
+      insightsFetch(path),
   ) {
     this.source = source;
     this.now = now;
     this.scheduleInterval = scheduleInterval;
     this.cancelInterval = cancelInterval;
-    this.state$ = new BehaviorSubject(this.project(source.state$.value));
+    this.scoutSource = scoutSource;
+    this.fetchStrategyRejectionAudit = fetchStrategyRejectionAudit;
+    this.fetchScoutDecisionFunnel = fetchScoutDecisionFunnel;
+    this.fetchPersistedFunnelSummary = fetchPersistedFunnelSummary;
+    this.fetchPersistedFunnelDetails = fetchPersistedFunnelDetails;
+    this.state$ = new BehaviorSubject(
+      this.project(source.state$.value, scoutSource.state$.value),
+    );
   }
 
   start() {
     if (this.sourceSubscription) return;
     this.source.start();
+    this.scoutSource.start();
+    this.rejectionAuditRunning = true;
+    this.scoutFunnelRunning = true;
+    this.persistedFunnelRunning = true;
+    void this.refreshStrategyRejectionAudit();
+    if (this.funnelView.sourceMode === 'scout')
+      void this.refreshScoutDecisionFunnel();
+    if (
+      this.funnelView.sourceMode === 'auto_trader' &&
+      this.funnelView.timeRange !== 'latest'
+    )
+      void this.refreshPersistedAutoTraderFunnel();
     this.sourceSubscription = this.source.state$.subscribe((state) =>
-      this.state$.next(this.project(state)),
+      this.state$.next(this.project(state, this.scoutSource.state$.value)),
+    );
+    this.scoutSubscription = this.scoutSource.state$.subscribe((scoutState) =>
+      this.state$.next(this.project(this.source.state$.value, scoutState)),
     );
     this.clockTimer = this.scheduleInterval(() => {
-      this.state$.next(this.project(this.source.state$.value));
+      this.state$.next(
+        this.project(this.source.state$.value, this.scoutSource.state$.value),
+      );
     }, 5_000);
+    this.rejectionAuditTimer = this.scheduleInterval(
+      () => void this.refreshStrategyRejectionAudit(),
+      30_000,
+    );
+    this.scoutFunnelTimer = this.scheduleInterval(() => {
+      if (this.funnelView.sourceMode === 'scout')
+        void this.refreshScoutDecisionFunnel(true);
+    }, 60_000);
+    this.persistedFunnelTimer = this.scheduleInterval(() => {
+      if (
+        this.funnelView.sourceMode === 'auto_trader' &&
+        this.funnelView.timeRange !== 'latest'
+      )
+        void this.refreshPersistedFunnelSummary();
+    }, 30_000);
   }
 
   stop() {
     if (!this.sourceSubscription) return;
     this.sourceSubscription?.unsubscribe();
     this.sourceSubscription = undefined;
+    this.scoutSubscription?.unsubscribe();
+    this.scoutSubscription = undefined;
     if (this.clockTimer !== undefined) this.cancelInterval(this.clockTimer);
     this.clockTimer = undefined;
+    if (this.rejectionAuditTimer !== undefined)
+      this.cancelInterval(this.rejectionAuditTimer);
+    this.rejectionAuditTimer = undefined;
+    this.rejectionAuditRunning = false;
+    this.scoutFunnelRunning = false;
+    this.scoutFunnelInFlight = false;
+    this.scoutFunnelRequestId++;
+    this.persistedFunnelRunning = false;
+    this.persistedFunnelInFlight = false;
+    this.persistedFunnelRequestId++;
+    this.persistedDetailInFlight = false;
+    this.persistedDetailRequestId++;
+    if (
+      this.persistedAutoTraderFunnel.selectedDetail &&
+      this.persistedAutoTraderFunnel.detailStatus === 'loading'
+    ) {
+      this.persistedAutoTraderFunnel = {
+        ...this.persistedAutoTraderFunnel,
+        detailStatus: 'idle',
+        detailPage: null,
+      };
+    }
+    if (this.scoutFunnelTimer !== undefined)
+      this.cancelInterval(this.scoutFunnelTimer);
+    this.scoutFunnelTimer = undefined;
+    if (this.persistedFunnelTimer !== undefined)
+      this.cancelInterval(this.persistedFunnelTimer);
+    this.persistedFunnelTimer = undefined;
     this.source.stop();
+    this.scoutSource.stop();
+    this.state$.next(
+      this.project(this.source.state$.value, this.scoutSource.state$.value),
+    );
   }
 
   setFunnelTab(tab: DecisionFunnelViewState['tab']) {
@@ -273,13 +2088,96 @@ export class AutoTraderDiagnosticsModel {
   }
 
   setFunnelDimension(dimension: DecisionFunnelViewState['dimension']) {
-    this.updateFunnelView({ dimension });
+    if (
+      this.funnelView.sourceMode === 'auto_trader' &&
+      this.funnelView.timeRange !== 'latest'
+    )
+      this.clearPersistedFunnelDetail();
+    this.updateFunnelView({ dimension, scoutPage: 0 });
+    if (this.funnelView.sourceMode === 'scout')
+      void this.refreshScoutDecisionFunnel();
   }
 
   setEligibilityMode(
     eligibilityMode: DecisionFunnelViewState['eligibilityMode'],
   ) {
     this.updateFunnelView({ eligibilityMode });
+  }
+
+  setFunnelSourceMode(sourceMode: DecisionFunnelViewState['sourceMode']) {
+    this.selectedActivityOrderFilter = null;
+    this.clearPersistedFunnelDetail();
+    this.updateFunnelView({
+      sourceMode,
+      selectedStage: null,
+      ...(sourceMode === 'scout' ? { tab: 'funnel' as const } : {}),
+    });
+    if (sourceMode === 'scout') void this.refreshScoutDecisionFunnel();
+    else {
+      this.scoutFunnelRequestId++;
+      this.scoutFunnelInFlight = false;
+      if (this.funnelView.timeRange !== 'latest')
+        void this.refreshPersistedAutoTraderFunnel();
+    }
+  }
+
+  setFunnelTimeRange(timeRange: DecisionFunnelViewState['timeRange']) {
+    this.selectedActivityOrderFilter = null;
+    this.clearPersistedFunnelDetail();
+    this.updateFunnelView({
+      timeRange,
+      cycleFilter: 'all',
+      selectedStage: null,
+      scoutPage: 0,
+      ...(timeRange !== 'latest' && this.funnelView.sourceMode === 'auto_trader'
+        ? { tab: 'funnel' as const }
+        : {}),
+    });
+    if (this.funnelView.sourceMode === 'scout')
+      void this.refreshScoutDecisionFunnel();
+    else if (timeRange !== 'latest')
+      void this.refreshPersistedAutoTraderFunnel();
+  }
+
+  setScoutFunnelDetailSource(
+    detailSource: NonNullable<DecisionFunnelViewState['scoutDetailSource']>,
+  ) {
+    this.updateFunnelView({ scoutDetailSource: detailSource, scoutPage: 0 });
+    if (this.funnelView.sourceMode === 'scout')
+      void this.refreshScoutDecisionFunnel();
+  }
+
+  setScoutFunnelPage(page: number) {
+    this.updateFunnelView({ scoutPage: Math.max(0, Math.floor(page)) });
+    if (this.funnelView.sourceMode === 'scout')
+      void this.refreshScoutDecisionFunnel();
+  }
+
+  selectScoutFunnelPopulation(
+    strategy: string,
+    detailSource: NonNullable<DecisionFunnelViewState['scoutDetailSource']>,
+  ) {
+    this.updateFunnelView({
+      scoutDetailSource: detailSource,
+      scoutPage: 0,
+      scoutSelectedStrategy: strategy,
+    });
+    if (this.funnelView.sourceMode === 'scout')
+      void this.refreshScoutDecisionFunnel();
+  }
+
+  refreshScoutFunnel() {
+    void this.refreshScoutDecisionFunnel();
+  }
+
+  selectFunnelStageForCycle(cycleId: string, stage: string) {
+    const isCurrentSelection =
+      this.funnelView.cycleFilter === cycleId &&
+      this.funnelView.selectedStage === stage;
+    this.updateFunnelView({
+      cycleFilter: cycleId,
+      selectedStage: isCurrentSelection ? null : stage,
+    });
   }
 
   setSymbolFilter(symbolFilter: string) {
@@ -294,19 +2192,408 @@ export class AutoTraderDiagnosticsModel {
     this.updateFunnelView({ cycleFilter });
   }
 
+  selectActivityOrderFilter(filter: ActivityOrderFilter) {
+    this.selectedActivityOrderFilter =
+      this.selectedActivityOrderFilter === filter ? null : filter;
+    this.state$.next(
+      this.project(this.source.state$.value, this.scoutSource.state$.value),
+    );
+  }
+
+  toggleStrategyRejectionAudit() {
+    this.strategyRejectionAuditExpanded = !this.strategyRejectionAuditExpanded;
+    this.state$.next(
+      this.project(this.source.state$.value, this.scoutSource.state$.value),
+    );
+  }
+
+  closeStrategyRejectionAudit() {
+    this.strategyRejectionAuditExpanded = false;
+    this.selectedStrategyRejectionAuditRecordKey = null;
+    this.state$.next(
+      this.project(this.source.state$.value, this.scoutSource.state$.value),
+    );
+  }
+
+  loadMoreStrategyRejectionAudit() {
+    this.strategyRejectionAuditVisibleLimit = Math.min(
+      this.strategyRejectionAuditVisibleLimit +
+        STRATEGY_REJECTION_AUDIT_PAGE_SIZE,
+      this.strategyRejectionAudit.records.length,
+    );
+    this.state$.next(
+      this.project(this.source.state$.value, this.scoutSource.state$.value),
+    );
+  }
+
+  selectStrategyRejectionAuditRecord(recordKey: string) {
+    this.selectedStrategyRejectionAuditRecordKey =
+      this.selectedStrategyRejectionAuditRecordKey === recordKey
+        ? null
+        : recordKey;
+    this.state$.next(
+      this.project(this.source.state$.value, this.scoutSource.state$.value),
+    );
+  }
+
+  private async refreshStrategyRejectionAudit() {
+    if (!this.rejectionAuditRunning || this.rejectionAuditInFlight) return;
+    this.rejectionAuditInFlight = true;
+    const previous = this.strategyRejectionAudit;
+    if (previous.fetchedAtMs === null) {
+      this.strategyRejectionAudit = { ...previous, status: 'loading' };
+      this.state$.next(
+        this.project(this.source.state$.value, this.scoutSource.state$.value),
+      );
+    }
+    try {
+      const response = await this.fetchStrategyRejectionAudit();
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const parsed = parseStrategyRejectionAuditRecords(await response.json());
+      if (!parsed)
+        throw new Error('Audit response did not contain an items list');
+      if (!this.rejectionAuditRunning) return;
+      if (
+        this.selectedStrategyRejectionAuditRecordKey !== null &&
+        !parsed.records.some(
+          (record) =>
+            record.recordKey === this.selectedStrategyRejectionAuditRecordKey,
+        )
+      )
+        this.selectedStrategyRejectionAuditRecordKey = null;
+      this.strategyRejectionAudit = {
+        status: 'available',
+        records: parsed.records.sort(
+          (left, right) => (right.timestampMs ?? 0) - (left.timestampMs ?? 0),
+        ),
+        fetchedAtMs: this.now(),
+        capped: parsed.capped,
+      };
+    } catch (error) {
+      if (!this.rejectionAuditRunning) return;
+      this.strategyRejectionAudit = {
+        ...previous,
+        status: previous.fetchedAtMs === null ? 'unavailable' : 'stale',
+        error: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      this.rejectionAuditInFlight = false;
+      if (this.rejectionAuditRunning)
+        this.state$.next(
+          this.project(this.source.state$.value, this.scoutSource.state$.value),
+        );
+    }
+  }
+
   private updateFunnelView(update: Partial<DecisionFunnelViewState>) {
     this.funnelView = { ...this.funnelView, ...update };
-    this.state$.next(this.project(this.source.state$.value));
+    this.state$.next(
+      this.project(this.source.state$.value, this.scoutSource.state$.value),
+    );
+  }
+
+  private clearPersistedFunnelDetail() {
+    this.persistedDetailRequestId++;
+    this.persistedDetailInFlight = false;
+    this.persistedAutoTraderFunnel = {
+      ...this.persistedAutoTraderFunnel,
+      selectedDetail: null,
+      detailStatus: 'idle',
+      detailPage: null,
+      detailError: undefined,
+    };
+  }
+
+  selectPersistedFunnelStage(stageFamily: string) {
+    this.selectPersistedFunnelDetail({
+      stageFamily,
+      label: `${stageFamily} audit records`,
+    });
+  }
+
+  selectPersistedFunnelGroup(
+    selection: PersistedAutoTraderFunnelDetailSelection,
+  ) {
+    this.selectPersistedFunnelDetail(selection);
+  }
+
+  private selectPersistedFunnelDetail(
+    selection: PersistedAutoTraderFunnelDetailSelection,
+  ) {
+    this.persistedDetailRequestId++;
+    this.persistedDetailInFlight = false;
+    this.persistedAutoTraderFunnel = {
+      ...this.persistedAutoTraderFunnel,
+      selectedDetail: selection,
+      detailStatus: 'loading',
+      detailPage: null,
+      detailError: undefined,
+    };
+    this.state$.next(
+      this.project(this.source.state$.value, this.scoutSource.state$.value),
+    );
+    void this.refreshPersistedFunnelDetails(false);
+  }
+
+  loadMorePersistedFunnelDetails() {
+    const current = this.persistedAutoTraderFunnel;
+    if (!current.selectedDetail || !current.detailPage?.nextCursor) return;
+    void this.refreshPersistedFunnelDetails(true);
+  }
+
+  async refreshPersistedAutoTraderFunnel() {
+    await this.refreshPersistedFunnelSummary();
+  }
+
+  private async refreshPersistedFunnelSummary() {
+    if (!this.persistedFunnelRunning || this.persistedFunnelInFlight) return;
+    const requestId = ++this.persistedFunnelRequestId;
+    this.persistedFunnelInFlight = true;
+    const previous = this.persistedAutoTraderFunnel;
+    this.persistedAutoTraderFunnel = {
+      ...previous,
+      status: previous.data ? previous.status : 'loading',
+      error: undefined,
+    };
+    this.state$.next(
+      this.project(this.source.state$.value, this.scoutSource.state$.value),
+    );
+    let refreshSelectedDetails = false;
+    try {
+      const response = await this.fetchPersistedFunnelSummary();
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = parsePersistedAutoTraderFunnelSnapshot(
+        await response.json(),
+      );
+      if (!data)
+        throw new Error('Insights funnel summary did not match its contract');
+      if (
+        requestId !== this.persistedFunnelRequestId ||
+        !this.persistedFunnelRunning
+      )
+        return;
+      const current = this.persistedAutoTraderFunnel;
+      refreshSelectedDetails =
+        current.selectedDetail !== null &&
+        (current.detailStatus === 'idle' ||
+          persistedFunnelWindowAdvanced(
+            current.data,
+            data,
+            this.funnelView.timeRange,
+          ));
+      if (refreshSelectedDetails) {
+        // Invalidate any in-flight page and drop its cursor so the selected
+        // filter is queried from the first page against the advanced snapshot.
+        this.persistedDetailRequestId++;
+        this.persistedDetailInFlight = false;
+      }
+      this.persistedAutoTraderFunnel = {
+        ...current,
+        status: 'available',
+        data,
+        fetchedAtMs: this.now(),
+        error: undefined,
+        ...(refreshSelectedDetails
+          ? {
+              detailStatus: 'loading' as const,
+              detailPage: null,
+              detailError: undefined,
+            }
+          : {}),
+      };
+    } catch (error) {
+      if (
+        requestId !== this.persistedFunnelRequestId ||
+        !this.persistedFunnelRunning
+      )
+        return;
+      this.persistedAutoTraderFunnel = {
+        ...previous,
+        status: previous.data ? 'stale' : 'unavailable',
+        error: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      if (requestId === this.persistedFunnelRequestId) {
+        this.persistedFunnelInFlight = false;
+        this.state$.next(
+          this.project(this.source.state$.value, this.scoutSource.state$.value),
+        );
+        if (refreshSelectedDetails && this.persistedFunnelRunning)
+          void this.refreshPersistedFunnelDetails(false);
+      }
+    }
+  }
+
+  private async refreshPersistedFunnelDetails(append: boolean) {
+    if (this.persistedDetailInFlight) return;
+    const current = this.persistedAutoTraderFunnel;
+    const selection = current.selectedDetail;
+    const window = this.funnelView.timeRange;
+    if (
+      !selection ||
+      window === 'latest' ||
+      (window !== '1h' && window !== '24h' && window !== '7d')
+    )
+      return;
+    const prior = current.detailPage;
+    const cursor = append ? prior?.nextCursor : null;
+    if (append && !cursor) return;
+    const requestId = ++this.persistedDetailRequestId;
+    this.persistedDetailInFlight = true;
+    this.persistedAutoTraderFunnel = {
+      ...current,
+      detailStatus: prior ? 'available' : 'loading',
+      detailError: undefined,
+    };
+    this.state$.next(
+      this.project(this.source.state$.value, this.scoutSource.state$.value),
+    );
+    const query = new URLSearchParams({
+      window,
+      stage_family: selection.stageFamily,
+      limit: '64',
+    });
+    if (Object.hasOwn(selection, 'symbol')) {
+      if (selection.symbol === null) query.set('symbol_unavailable', 'true');
+      else if (selection.symbol !== undefined)
+        query.set('symbol', selection.symbol);
+    }
+    if (Object.hasOwn(selection, 'strategy')) {
+      if (selection.strategy === null)
+        query.set('strategy_unavailable', 'true');
+      else if (selection.strategy !== undefined)
+        query.set('strategy', selection.strategy);
+    }
+    if (selection.reasonCode !== undefined && selection.reasonCode !== null)
+      query.set('reason_code', selection.reasonCode);
+    if (cursor) {
+      query.set('before_timestamp_ms', String(cursor.timestampMs));
+      query.set('before_decision_id', cursor.decisionId);
+      query.set('before_stage', cursor.sourceStage);
+    }
+    try {
+      const response = await this.fetchPersistedFunnelDetails(
+        `/signals/auto-trader-funnel-details?${query.toString()}`,
+      );
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const page = parsePersistedAutoTraderFunnelDetailPage(
+        await response.json(),
+      );
+      if (!page || page.window !== window)
+        throw new Error(
+          'Insights funnel detail page did not match its contract',
+        );
+      if (
+        requestId !== this.persistedDetailRequestId ||
+        this.persistedAutoTraderFunnel.selectedDetail !== selection
+      )
+        return;
+      this.persistedAutoTraderFunnel = {
+        ...this.persistedAutoTraderFunnel,
+        detailStatus: 'available',
+        detailPage:
+          append && prior
+            ? { ...page, records: [...prior.records, ...page.records] }
+            : page,
+        detailError: undefined,
+      };
+    } catch (error) {
+      if (
+        requestId !== this.persistedDetailRequestId ||
+        this.persistedAutoTraderFunnel.selectedDetail !== selection
+      )
+        return;
+      this.persistedAutoTraderFunnel = {
+        ...this.persistedAutoTraderFunnel,
+        detailStatus: prior ? 'stale' : 'unavailable',
+        detailError: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      if (requestId === this.persistedDetailRequestId) {
+        this.persistedDetailInFlight = false;
+        this.state$.next(
+          this.project(this.source.state$.value, this.scoutSource.state$.value),
+        );
+      }
+    }
+  }
+
+  private async refreshScoutDecisionFunnel(skipWhenInFlight = false) {
+    if (
+      !this.scoutFunnelRunning ||
+      (skipWhenInFlight && this.scoutFunnelInFlight)
+    )
+      return;
+    const requestId = ++this.scoutFunnelRequestId;
+    this.scoutFunnelInFlight = true;
+    const view = this.funnelView;
+    const query = new URLSearchParams({
+      window: view.timeRange,
+      group_by:
+        view.dimension === 'pair'
+          ? 'pair'
+          : view.dimension === 'symbol'
+            ? 'symbol'
+            : 'strategy',
+      detail_source: view.scoutDetailSource ?? 'planner_candidates',
+      page: String(view.scoutPage ?? 0),
+      page_size: '25',
+    });
+    const previous = this.scoutDecisionFunnel;
+    this.scoutDecisionFunnel = {
+      ...previous,
+      status: 'loading',
+      error: undefined,
+    };
+    this.state$.next(
+      this.project(this.source.state$.value, this.scoutSource.state$.value),
+    );
+    try {
+      const response = await this.fetchScoutDecisionFunnel(
+        `/decision-funnel?${query.toString()}`,
+      );
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = parseScoutDecisionFunnel(await response.json());
+      if (!data)
+        throw new Error('Scout funnel response did not match its contract');
+      if (requestId !== this.scoutFunnelRequestId || !this.scoutFunnelRunning)
+        return;
+      this.scoutDecisionFunnel = {
+        status: 'available',
+        data,
+        fetchedAtMs: this.now(),
+      };
+    } catch (error) {
+      if (requestId !== this.scoutFunnelRequestId || !this.scoutFunnelRunning)
+        return;
+      this.scoutDecisionFunnel = {
+        ...previous,
+        status: previous.data ? 'stale' : 'unavailable',
+        error: error instanceof Error ? error.message : String(error),
+      };
+    }
+    if (requestId === this.scoutFunnelRequestId)
+      this.state$.next(
+        this.project(this.source.state$.value, this.scoutSource.state$.value),
+      );
+    if (requestId === this.scoutFunnelRequestId)
+      this.scoutFunnelInFlight = false;
   }
 
   toggleGroup(symbol: string, direction: string) {
     const key = symbol + ':' + direction;
     if (this.expandedGroups.has(key)) this.expandedGroups.delete(key);
     else this.expandedGroups.add(key);
-    this.state$.next(this.project(this.source.state$.value));
+    this.state$.next(
+      this.project(this.source.state$.value, this.scoutSource.state$.value),
+    );
   }
 
-  private project(state: AutoTraderState): AutoTraderDiagnosticsState {
+  private project(
+    state: AutoTraderState,
+    scoutState: typeof autoTraderScoutModel.state$.value,
+  ): AutoTraderDiagnosticsState {
+    const nowMs = this.now();
     const diagnosticRows = buildAutoTraderDiagnosticRows(
       state.symbolGateHits,
       this.expandedGroups,
@@ -324,7 +2611,31 @@ export class AutoTraderDiagnosticsModel {
       availableFromApiCount: state.entryDiagnosticHistory.length,
       displayedCycleCount: funnelHistory.length,
       funnelView: { ...this.funnelView },
-      nowMs: this.now(),
+      selectedActivityOrderFilter: this.selectedActivityOrderFilter,
+      strategyRejectionAudit: this.strategyRejectionAudit,
+      strategyRejectionAuditExpanded: this.strategyRejectionAuditExpanded,
+      strategyRejectionAuditVisibleLimit: Math.min(
+        this.strategyRejectionAuditVisibleLimit,
+        Math.max(
+          STRATEGY_REJECTION_AUDIT_PAGE_SIZE,
+          this.strategyRejectionAudit.records.length,
+        ),
+      ),
+      selectedStrategyRejectionAuditRecord:
+        this.strategyRejectionAudit.records.find(
+          (record) =>
+            record.recordKey === this.selectedStrategyRejectionAuditRecordKey,
+        ) ?? null,
+      scoutDecisionFunnel: this.scoutDecisionFunnel,
+      persistedAutoTraderFunnel: this.persistedAutoTraderFunnel,
+      downstreamRuntime: projectDownstreamRuntime(
+        state,
+        nowMs,
+        scoutState,
+        this.funnelView.timeRange,
+        this.selectedActivityOrderFilter,
+      ),
+      nowMs,
     };
   }
 }

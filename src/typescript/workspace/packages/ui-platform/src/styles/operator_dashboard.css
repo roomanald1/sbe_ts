@@ -18,7 +18,9 @@
   min-width: 0;
   min-height: 0;
   flex-direction: column;
-  overflow: hidden;
+  /* Clip rounded corners without creating a scroll container above the body;
+     sticky table headers must bind to .operator-panel__body instead. */
+  overflow: clip;
   box-sizing: border-box;
   color: var(--operator-text);
   background: var(--operator-surface);
@@ -67,11 +69,62 @@
   min-width: 0;
   min-height: 0;
   padding: 10px 12px;
+  /* This body is the single table scrollport: vertical rows and wide columns
+     move together, while sticky headers remain attached to the table. */
   overflow: auto;
   overscroll-behavior: contain;
   scrollbar-color: var(--operator-scrollbar-thumb)
     var(--operator-scrollbar-track);
   scrollbar-width: thin;
+}
+
+.operator-panel--flow-body {
+  height: auto;
+  flex: 0 0 auto;
+  overflow: visible;
+}
+
+.operator-panel__body--flow {
+  height: auto;
+  min-height: 0;
+  flex: 0 0 auto;
+  overflow: visible;
+}
+
+.dashboard-widget-content .operator-panel--flow-body {
+  height: auto;
+  flex: 0 0 auto;
+  min-height: 0;
+  overflow: visible;
+}
+
+.dashboard-widget-content .operator-panel__body.operator-panel__body--flow {
+  height: auto;
+  min-height: 0;
+  flex: 0 0 auto;
+  overflow: visible;
+}
+
+.operator-panel__body :is(
+    button,
+    a,
+    input,
+    select,
+    textarea,
+    summary,
+    [tabindex]:not([tabindex='-1'])
+  ) {
+  /* Programmatic focus/scroll must leave actionable content below sticky
+     compact-table headers, including in very short dashboard widgets. */
+  scroll-margin-block-start: 3.5em;
+}
+
+.operator-panel__body table > thead > tr > th:not(
+    :has(button, a, input, select, textarea, [tabindex]:not([tabindex='-1']))
+  ) {
+  /* Noninteractive sticky labels must not intercept clicks on the first
+     visible row when a short scrollport places it underneath the header. */
+  pointer-events: none;
 }
 
 .operator-panel__body .operator-panel {
@@ -272,6 +325,7 @@
 .operator-compact-table-scroll {
   min-width: 0;
   max-width: 100%;
+  /* Keep this wrapper structural; the enclosing panel body owns scrolling. */
   overflow: visible;
   border-top: 1px solid var(--operator-border);
   border-bottom: 1px solid var(--operator-border);
@@ -554,7 +608,7 @@
   --operator-green: #5bd5a1;
   --operator-amber: #e9b76c;
   --operator-red: #ff8585;
-  overflow: hidden;
+  overflow: clip;
   border-radius: 5px;
   font: inherit;
 }
@@ -671,14 +725,13 @@
 
 .operator-decision-funnel .operator-compact-table-scroll {
   min-width: 0;
-  overflow-x: hidden;
   border-color: #293747;
 }
 
 .operator-decision-funnel .operator-compact-table {
   width: 100%;
   min-width: 0;
-  table-layout: fixed;
+  table-layout: auto;
   color: #dce5ef;
   font-size: 11px;
 }
@@ -712,28 +765,8 @@
   text-align: left;
 }
 
-.operator-decision-funnel .operator-compact-table th:first-child,
-.operator-decision-funnel .operator-compact-table td:first-child {
-  width: 24%;
-  text-align: left;
-}
-
-.operator-decision-funnel .operator-compact-table th:nth-child(2),
-.operator-decision-funnel .operator-compact-table td:nth-child(2) {
-  width: 18%;
-  text-align: right;
-}
-
-.operator-decision-funnel .operator-compact-table th:nth-child(3),
-.operator-decision-funnel .operator-compact-table td:nth-child(3) {
-  width: 29%;
-  text-align: right;
-}
-
-.operator-decision-funnel .operator-compact-table th:nth-child(4),
-.operator-decision-funnel .operator-compact-table td:nth-child(4) {
-  width: 29%;
-  text-align: left;
+.operator-decision-funnel .operator-compact-table td:has(> button) {
+  white-space: nowrap;
 }
 
 .decision-funnel-lower-grid {

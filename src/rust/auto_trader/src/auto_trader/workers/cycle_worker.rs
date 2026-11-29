@@ -84,7 +84,10 @@ fn cycle_decision_message(result: &Result<CycleResult, (StatusCode, String)>) ->
                 cycle.symbol.as_deref().unwrap_or(""),
                 cycle.order_type.as_deref().unwrap_or("")
             );
-            cycle.reason.as_deref().filter(|reason| reason.starts_with("Daily strategy batch:"))
+            cycle
+                .reason
+                .as_deref()
+                .filter(|reason| reason.starts_with("Daily strategy batch:"))
                 .map_or(order.clone(), |summary| format!("{order} · {summary}"))
         }
         Ok(cycle) => cycle
@@ -162,7 +165,8 @@ fn record_cycle_gap_summary(
                     diagnostic.detail = if filled_quantity > 0.0 {
                         format!("Trade fill confirmed: {filled_quantity:.8} units")
                     } else {
-                        "Order was submitted, but the execution response confirms no fill yet".into()
+                        "Order was submitted, but the execution response confirms no fill yet"
+                            .into()
                     };
                 }
                 diagnostic
@@ -242,6 +246,7 @@ fn record_cycle_gap_summary(
             summary.latest_entry_diagnostic = Some(LatestEntryDiagnostic {
                 cycle_id: format!("autotrader-{timestamp_ms}"),
                 timestamp_ms,
+                timestamp_basis: EntryDiagnosticTimestampBasis::AutoTraderObservedAt,
                 worker_event_ids: Vec::new(),
                 candidate_decision_ids: Vec::new(),
                 gate_counts: Vec::new(),
@@ -263,7 +268,7 @@ fn record_cycle_gap_summary(
                 position_blocked_candidate_count: 0,
                 strategy_rejected_candidate_count: 0,
                 evidence_present_candidate_count: 0,
-                eligible_candidate_count: 0,
+                eligible_candidate_count: None,
                 rejected_candidate_count: 0,
                 selected_candidate_count: 0,
                 order_attempt_count: 0,
@@ -275,7 +280,6 @@ fn record_cycle_gap_summary(
             });
         }
         if let Some(diagnostic) = summary.latest_entry_diagnostic.clone() {
-            const MAX_ENTRY_DIAGNOSTIC_HISTORY: usize = 100;
             if summary
                 .entry_diagnostic_history
                 .last()
@@ -283,7 +287,8 @@ fn record_cycle_gap_summary(
             {
                 summary.entry_diagnostic_history.push(diagnostic);
                 if summary.entry_diagnostic_history.len() > MAX_ENTRY_DIAGNOSTIC_HISTORY {
-                    let excess = summary.entry_diagnostic_history.len() - MAX_ENTRY_DIAGNOSTIC_HISTORY;
+                    let excess =
+                        summary.entry_diagnostic_history.len() - MAX_ENTRY_DIAGNOSTIC_HISTORY;
                     summary.entry_diagnostic_history.drain(..excess);
                 }
             } else if let Some(previous) = summary.entry_diagnostic_history.last_mut() {
@@ -291,5 +296,4 @@ fn record_cycle_gap_summary(
             }
         }
     }
-
 }

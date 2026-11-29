@@ -272,8 +272,67 @@ describe('PriceChangeChartModel', () => {
 });
 
 describe('AutoTraderModel refresh', () => {
-  it('maps server limits, ledger positions, and order PnL into client state', async () => {
+  it('maps server limits, ledger positions, order PnL, and bounded entry-cycle diagnostics', async () => {
     setInsightsRpcRequesterForTests(async () => response({ items: [] }));
+    const diagnostic = {
+      cycleId: 'entry-cycle-1',
+      timestampMs: 1_800_000_000_000,
+      timestampBasis: 'auto_trader_observed_at',
+      outcome: 'candidates_rejected',
+      rawSignalCount: 2,
+      allowedSignalCount: 2,
+      strategyCandidateCount: 2,
+      freshDirectionalCandidateCount: 1,
+      staleCandidateCount: 0,
+      nonDirectionalCandidateCount: 1,
+      positionBlockedCandidateCount: 0,
+      strategyRejectedCandidateCount: 1,
+      evidencePresentCandidateCount: 1,
+      eligibleCandidateCount: null,
+      rejectedCandidateCount: 1,
+      selectedCandidateCount: 0,
+      orderAttemptCount: 0,
+      submittedOrderCount: 0,
+      fillConfirmed: false,
+      primaryGateId: 'btc_trend',
+      primaryBlocker: 'BTC below strategy gate',
+      candidateCoverage: {
+        state: 'complete',
+        retained: 2,
+        observed: 2,
+        truncated: false,
+      },
+      candidateDetails: [
+        {
+          decisionId: 'decision-1',
+          workerEventId: 'event-1',
+          workerEventTimestampMs: 1_800_000_000_000,
+          profileId: 'profile-1',
+          symbol: 'BTC-USDT',
+          strategy: 'trend-50-200',
+          stage: 'selection_rejected',
+          selectionMode: null,
+          strictEligibility: null,
+          exploratoryEligibility: null,
+          observed: { close: 60_000 },
+          required: { sma200: 70_000 },
+          checks: { btc_trend: false },
+          evidenceContract: null,
+          measurements: [
+            {
+              gateId: 'btc_trend',
+              observed: 60_000,
+              comparator: '>=',
+              required: 70_000,
+              unit: 'USD',
+              passed: false,
+            },
+          ],
+          reasons: ['BTC below strategy gate'],
+        },
+      ],
+      detail: 'Selection did not run.',
+    };
     const status = {
       enabled: true,
       strategies: ['trend-50-200'],
@@ -328,6 +387,16 @@ describe('AutoTraderModel refresh', () => {
       trailing_distance_percent: 0.2,
       used_notional_today: 40,
       available_notional: 460,
+      latest_entry_diagnostic: diagnostic,
+      entry_diagnostic_history: [diagnostic],
+      entry_diagnostic_history_retention: {
+        basis: 'bounded_cycle_count',
+        maximumCycles: 100,
+        observedCycles: 1,
+        timeWindowMs: null,
+        oldestTimestampMs: 1_800_000_000_000,
+        newestTimestampMs: 1_800_000_000_000,
+      },
     };
     const activity = {
       orders: [{ symbol: 'BTC-USDT', realized_pnl: 2 }],
@@ -366,6 +435,23 @@ describe('AutoTraderModel refresh', () => {
         );
         assert.equal(model.state$.value.maxDailyOpenPositions, '6');
         assert.equal(model.state$.value.availableNotional, 460);
+        assert.equal(
+          model.state$.value.latestEntryDiagnostic?.eligibleCandidateCount,
+          null,
+        );
+        assert.equal(model.state$.value.entryDiagnosticHistory.length, 1);
+        assert.equal(
+          model.state$.value.entryDiagnosticHistory[0]?.cycleId,
+          'entry-cycle-1',
+        );
+        assert.equal(
+          model.state$.value.entryDiagnosticHistoryRetention?.basis,
+          'bounded_cycle_count',
+        );
+        assert.equal(
+          model.state$.value.entryDiagnosticHistoryRetention?.maximumCycles,
+          100,
+        );
         assert.deepEqual(model.state$.value.ledgerOpenPositionSymbols, [
           'BTC-USDT',
         ]);

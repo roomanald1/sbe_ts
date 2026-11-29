@@ -5,19 +5,39 @@ use futures_util::{Stream, StreamExt, stream};
 use http_body_util::BodyExt;
 use rsocket_rust::{prelude::*, utils::EchoRSocket};
 use rsocket_rust_transport_websocket::{WebsocketClientTransport, WebsocketServerTransport};
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::{io::Read, path::PathBuf, pin::Pin, sync::Arc};
 use strategies::{
-    MAX_REPLAY_SIGNALS, ScoutCoordinatorRequest, ScoutCoordinatorResponse, ScoutDataUpdate,
-    ScoutStreamEnvelope, ScoutStreamSubscription, ScoutWorkAssignment, ScoutWorkDecision,
-    ScoutWorkMode, ScoutWorkResult, ScoutWorkerHttpMethod, ScoutWorkerRequest, ScoutWorkerResponse,
-    ScoutWorkerRouteCommand, ScoutWorkerRouteResult, Strategy, StrategyDecision, StrategyInput,
-    StrategyReplayDecisionPoint, StrategyReplayRequest, StrategyReplayResponse,
+    MAX_REPLAY_SIGNALS, ScoutCandidateBatch, ScoutCoordinatorRequest, ScoutCoordinatorResponse,
+    ScoutDataUpdate, ScoutStreamEnvelope, ScoutStreamSubscription, ScoutWorkAssignment,
+    ScoutWorkDecision, ScoutWorkMode, ScoutWorkResult, ScoutWorkerHttpMethod, ScoutWorkerRequest,
+    ScoutWorkerResponse, ScoutWorkerRouteCommand, ScoutWorkerRouteResult, Strategy,
+    StrategyDecision, StrategyInput, StrategyReplayDecisionPoint, StrategyReplayRequest,
+    StrategyReplayResponse, canonical_scout_candidate_batch_payload_hash,
+    canonical_scout_candidate_batch_payload_hash_from_serialized,
+    hex_scout_candidate_batch_payload_hash, request_scout_candidate_batch,
+    serialize_scout_candidate_batch_durable,
 };
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::{Mutex, Notify, Semaphore};
 use tower::ServiceExt;
+
+const SCOUT_LEARNING_CANDIDATE_BATCH_SIGNALS: usize = 8;
+const SCOUT_LEARNING_CANDIDATE_MAX_IN_FLIGHT: usize = 4;
+const SCOUT_LEARNING_CANDIDATE_PENDING_ROWS: usize = 4_096;
+const SCOUT_LEARNING_CANDIDATE_PENDING_BYTES: usize = 32 * 1024 * 1024;
+const SCOUT_LEARNING_CANDIDATE_MAX_BATCH_BYTES: usize = 256 * 1024;
+const SCOUT_LEARNING_CANDIDATE_REQUEST_TIMEOUT: std::time::Duration =
+    std::time::Duration::from_secs(10);
+
+fn scout_worker_now_ms() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
 
 /// Per-process bounds and storage settings for one strategy partition.
 #[derive(Clone, Debug)]
@@ -90,6 +110,8 @@ struct StrategyWorker {
     router: Router,
     metrics: Arc<WorkerMetrics>,
     latest_updates: Arc<std::sync::RwLock<BTreeMap<String, ScoutDataUpdate>>>,
+    learning_candidate_batch_wake: Arc<Notify>,
+    learning_candidate_capacity_wake: Arc<Notify>,
 }
 
 impl StrategyWorker {
@@ -117,7 +139,18 @@ impl StrategyWorker {
                  request_hash BLOB NOT NULL,
                  result_json BLOB NOT NULL,
                  completed_at_ms INTEGER NOT NULL
-             );",
+             );
+             CREATE TABLE IF NOT EXISTS scout_learning_candidate_batches (
+                 sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                 request_id TEXT NOT NULL UNIQUE,
+                 request_hash BLOB NOT NULL,
+                 payload_json BLOB NOT NULL,
+                 created_at_ms INTEGER NOT NULL,
+                 in_flight INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE INDEX IF NOT EXISTS scout_learning_candidate_batches_fifo
+                 ON scout_learning_candidate_batches(in_flight, sequence);
+             UPDATE scout_learning_candidate_batches SET in_flight = 0;",
         )?;
         Ok(Self {
             in_flight: Arc::new(Semaphore::new(config.max_in_flight)),
@@ -136,8 +169,84 @@ impl StrategyWorker {
                 Some(config.state_path.clone()),
             ),
             latest_updates: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
+            learning_candidate_batch_wake: Arc::new(Notify::new()),
+            learning_candidate_capacity_wake: Arc::new(Notify::new()),
             config,
         })
+    }
+
+    async fn enqueue_learning_candidate_batch(
+        &self,
+        batch: ScoutCandidateBatch,
+    ) -> anyhow::Result<()> {
+        let payload = serialize_scout_candidate_batch_durable(&batch)?;
+        anyhow::ensure!(
+            payload.len() <= SCOUT_LEARNING_CANDIDATE_MAX_BATCH_BYTES,
+            "Learning Scout Evaluate batch exceeds its durable queue payload bound"
+        );
+        let request_hash = canonical_scout_candidate_batch_payload_hash_from_serialized(&payload)?;
+        loop {
+            let capacity = self.learning_candidate_capacity_wake.notified();
+            let persisted = {
+                let mut connection = self.connection.lock().await;
+                persist_learning_candidate_batch(
+                    &mut connection,
+                    &batch.request_id,
+                    &request_hash,
+                    &payload,
+                    SCOUT_LEARNING_CANDIDATE_PENDING_ROWS,
+                    SCOUT_LEARNING_CANDIDATE_PENDING_BYTES,
+                )
+                .with_context(|| {
+                    format!(
+                        "could not persist Learning Scout Evaluate batch {}",
+                        batch.request_id
+                    )
+                })?
+            };
+            match persisted {
+                CandidateBatchPersistStatus::Inserted | CandidateBatchPersistStatus::Duplicate => {
+                    self.learning_candidate_batch_wake.notify_one();
+                    return Ok(());
+                }
+                CandidateBatchPersistStatus::Full => {
+                    let (rows, bytes, oldest_age_ms) = {
+                        let connection = self.connection.lock().await;
+                        learning_candidate_queue_snapshot(&connection)?
+                    };
+                    eprintln!(
+                        "WARN Learning Scout Evaluate durable queue saturated: request_id={} pending_batches={} pending_bytes={} oldest_age_ms={}",
+                        batch.request_id, rows, bytes, oldest_age_ms
+                    );
+                    capacity.await;
+                }
+            }
+        }
+    }
+
+    async fn claim_oldest_learning_candidate_batch(
+        &self,
+    ) -> anyhow::Result<Option<(ScoutCandidateBatch, Vec<u8>, u64)>> {
+        let mut connection = self.connection.lock().await;
+        claim_oldest_learning_candidate_batch(&mut connection)
+    }
+
+    async fn acknowledge_learning_candidate_batch(
+        &self,
+        request_id: &str,
+        request_hash: &[u8],
+    ) -> anyhow::Result<()> {
+        let connection = self.connection.lock().await;
+        let deleted = connection.execute(
+            "DELETE FROM scout_learning_candidate_batches WHERE request_id = ?1 AND request_hash = ?2",
+            params![request_id, request_hash],
+        )?;
+        anyhow::ensure!(
+            deleted == 1,
+            "Learning Scout Evaluate batch changed before acknowledgement"
+        );
+        self.learning_candidate_capacity_wake.notify_one();
+        Ok(())
     }
 
     async fn execute(&self, payload: &[u8]) -> anyhow::Result<ScoutWorkResult> {
@@ -210,6 +319,15 @@ impl StrategyWorker {
         if command.request_id.trim().is_empty() || !worker_route_allowed(&command.path) {
             bail!("invalid Scout worker lifecycle command");
         }
+        let route_path = command.path.split('?').next().unwrap_or(&command.path);
+        let reserve_assignment_capacity = reserve_assignment_capacity
+            && !matches!(
+                (command.method, route_path),
+                (
+                    ScoutWorkerHttpMethod::Get,
+                    "/replay/outcomes" | "/replay/searches"
+                )
+            );
         let _permit = if reserve_assignment_capacity {
             Some(
                 Arc::clone(&self.in_flight)
@@ -402,22 +520,36 @@ impl StrategyWorker {
         updates: Vec<crate::StrategyInsightUpdate>,
     ) -> anyhow::Result<()> {
         let mut signals = Vec::with_capacity(updates.len());
-        let mut last_event_id = None;
+        let mut source_event_ids = Vec::with_capacity(updates.len());
         for update in updates {
-            last_event_id = Some(update.event_id.clone());
+            let source_event_id = update.event_id.clone();
             if let Some(signal) = live_scout_signal(update)? {
                 signals.push(signal);
+                source_event_ids.push(source_event_id);
             }
         }
         if signals.is_empty() {
             return Ok(());
         }
+        let signal_count = signals.len();
+        let candidate_batches = if scout_learning_candidate_ingress_owner(self.config.strategy) {
+            learning_candidate_batches(&signals, &source_event_ids)
+        } else {
+            Vec::new()
+        };
+        let candidate_batch_signal_count = candidate_batches
+            .iter()
+            .map(|batch| batch.signals.len())
+            .sum::<usize>();
         let response = self
             .route_insight_update(ScoutWorkerRouteCommand {
                 request_id: format!(
                     "insights-live-batch:{}:{}",
                     self.config.strategy.as_str(),
-                    last_event_id.as_deref().unwrap_or("empty")
+                    source_event_ids
+                        .last()
+                        .map(String::as_str)
+                        .unwrap_or("empty")
                 ),
                 strategy: self.config.strategy,
                 method: ScoutWorkerHttpMethod::Post,
@@ -430,7 +562,438 @@ impl StrategyWorker {
             "local Scout live-input batch route returned {}",
             response.status
         );
+        if scout_learning_candidate_ingress_owner(self.config.strategy) {
+            if candidate_batch_signal_count < signal_count {
+                eprintln!(
+                    "WARN Learning Scout Evaluate ingress skipped signals without source identity or directional eligible scope: skipped={} total={}",
+                    signal_count.saturating_sub(candidate_batch_signal_count),
+                    signal_count,
+                );
+            }
+            for batch in candidate_batches {
+                self.enqueue_learning_candidate_batch(batch).await?;
+            }
+        }
         Ok(())
+    }
+}
+
+/// All per-strategy Scout workers consume the shared live Insights stream.
+/// Use one stable worker as the Evaluate ingress owner to avoid duplicate
+/// CandidateBatch fan-out for the same source updates.
+fn scout_learning_candidate_ingress_owner(strategy: Strategy) -> bool {
+    strategy == Strategy::LiveMomentum
+}
+
+fn learning_candidate_batches(
+    signals: &[serde_json::Value],
+    source_event_ids: &[String],
+) -> Vec<ScoutCandidateBatch> {
+    if signals.len() != source_event_ids.len() {
+        return Vec::new();
+    }
+    let valid = signals
+        .iter()
+        .zip(source_event_ids)
+        .filter(|(_, event_id)| {
+            let event_id = event_id.as_str();
+            !event_id.trim().is_empty()
+                && event_id.len() <= 512
+                && !event_id.chars().any(char::is_control)
+        })
+        .filter(|(signal, _)| learning_signal_can_create_directional_scope(signal))
+        .collect::<Vec<_>>();
+    valid
+        .chunks(SCOUT_LEARNING_CANDIDATE_BATCH_SIGNALS)
+        .map(|pairs| {
+            let event_ids = pairs
+                .iter()
+                .map(|(_, event_id)| (*event_id).clone())
+                .collect::<Vec<_>>();
+            ScoutCandidateBatch {
+                request_id: learning_candidate_batch_request_id(&event_ids),
+                mode: ScoutWorkMode::Evaluate,
+                signals: pairs.iter().map(|(signal, _)| (*signal).clone()).collect(),
+            }
+        })
+        .collect()
+}
+
+/// Mirrors the Learning Evaluate preconditions that can be decided from the
+/// source signal alone. This only removes inputs Learning would skip before
+/// assigning any profile; local `/live-inputs` routing still receives all
+/// fresh validated signals.
+fn learning_signal_can_create_directional_scope(signal: &serde_json::Value) -> bool {
+    if signal["strategy_candidate"].as_bool() == Some(true) {
+        return false;
+    }
+    let Some(symbol) = signal["symbol"].as_str() else {
+        return true;
+    };
+    if !crate::is_autotrader_symbol_allowed(symbol) {
+        return false;
+    }
+    let strategies = match signal["strategy"].as_str() {
+        Some(name) => match Strategy::from_name(name) {
+            Some(strategy) => vec![strategy],
+            None => return true,
+        },
+        None => Strategy::live_strategies().collect::<Vec<_>>(),
+    };
+    if matches!(signal["direction"].as_str(), Some("bullish" | "bearish")) {
+        return true;
+    }
+    let components = &signal["components"];
+    strategies.into_iter().any(|strategy| {
+        let values = match strategy {
+            Strategy::LiveMomentum => vec![
+                components["momentum_10s_percent"].as_f64(),
+                components["trend_5m_volatility_units"].as_f64(),
+            ],
+            Strategy::LiveTradeFlow => vec![components["trade_flow_imbalance"].as_f64()],
+            Strategy::LiveOrderBook => vec![components["book_imbalance"].as_f64()],
+            Strategy::LiveVwapDislocation => {
+                vec![components["mispricing_vs_vwap_bps"].as_f64()]
+            }
+            Strategy::LiveAbsorptionPressure => vec![
+                components["pressure_without_price_move"]
+                    .as_f64()
+                    .map(|value| -value),
+            ],
+            _ => Vec::new(),
+        };
+        let directions = values
+            .into_iter()
+            .flatten()
+            .filter(|value| value.is_finite() && *value != 0.0)
+            .map(|value| if value > 0.0 { "bullish" } else { "bearish" })
+            .collect::<std::collections::BTreeSet<_>>();
+        directions.len() == 1
+    })
+}
+
+fn learning_candidate_batch_request_id(source_event_ids: &[String]) -> String {
+    let mut digest = Sha256::new();
+    digest.update(b"insights-scout-evaluate-batch:v1\0");
+    for event_id in source_event_ids {
+        digest.update((event_id.len() as u64).to_be_bytes());
+        digest.update(event_id.as_bytes());
+    }
+    let digest = digest.finalize();
+    let fingerprint = digest[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("insights-scout-evaluate-v1:{fingerprint}")
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CandidateBatchPersistStatus {
+    Inserted,
+    Duplicate,
+    Full,
+}
+
+fn persist_learning_candidate_batch(
+    connection: &mut Connection,
+    request_id: &str,
+    request_hash: &[u8],
+    payload: &[u8],
+    maximum_rows: usize,
+    maximum_bytes: usize,
+) -> anyhow::Result<CandidateBatchPersistStatus> {
+    let batch = decode_persisted_candidate_batch(payload)?;
+    anyhow::ensure!(
+        batch.request_id == request_id,
+        "Learning Scout request ID does not match its serialized payload"
+    );
+    let canonical_hash = canonical_scout_candidate_batch_payload_hash_from_serialized(payload)?;
+    anyhow::ensure!(
+        canonical_hash == request_hash,
+        "Learning Scout queue hash is not the canonical typed payload hash"
+    );
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let existing = transaction
+        .query_row(
+            "SELECT request_hash, payload_json
+             FROM scout_learning_candidate_batches WHERE request_id = ?1",
+            [request_id],
+            |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        )
+        .optional()?;
+    if let Some((existing_hash, existing_payload)) = existing {
+        let existing_canonical_hash =
+            canonical_scout_candidate_batch_payload_hash_from_serialized(&existing_payload)?;
+        let existing_raw_hash = Sha256::digest(&existing_payload).to_vec();
+        anyhow::ensure!(
+            existing_hash == existing_canonical_hash || existing_hash == existing_raw_hash,
+            "existing Learning Scout queue payload hash is invalid"
+        );
+        anyhow::ensure!(
+            existing_canonical_hash == request_hash,
+            "Learning Scout request ID was reused with a different payload"
+        );
+        if existing_hash != existing_canonical_hash {
+            transaction.execute(
+                "UPDATE scout_learning_candidate_batches SET request_hash = ?2
+                 WHERE request_id = ?1",
+                params![request_id, existing_canonical_hash],
+            )?;
+        }
+        transaction.commit()?;
+        return Ok(CandidateBatchPersistStatus::Duplicate);
+    }
+    let (rows, bytes) = transaction.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(length(payload_json)), 0)
+         FROM scout_learning_candidate_batches",
+        [],
+        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
+    )?;
+    if rows as usize >= maximum_rows
+        || (bytes as usize).saturating_add(payload.len()) > maximum_bytes
+    {
+        return Ok(CandidateBatchPersistStatus::Full);
+    }
+    transaction.execute(
+        "INSERT INTO scout_learning_candidate_batches(request_id, request_hash, payload_json, created_at_ms)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![request_id, request_hash, payload, scout_worker_now_ms().min(i64::MAX as u64) as i64],
+    )?;
+    transaction.commit()?;
+    Ok(CandidateBatchPersistStatus::Inserted)
+}
+
+fn learning_candidate_queue_snapshot(
+    connection: &Connection,
+) -> anyhow::Result<(usize, usize, u64)> {
+    let (rows, bytes, oldest_created_at_ms) = connection.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(length(payload_json)), 0), MIN(created_at_ms)
+         FROM scout_learning_candidate_batches",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+            ))
+        },
+    )?;
+    let now = scout_worker_now_ms().min(i64::MAX as u64) as i64;
+    let age = oldest_created_at_ms
+        .map(|created| now.saturating_sub(created).max(0) as u64)
+        .unwrap_or_default();
+    Ok((rows.max(0) as usize, bytes.max(0) as usize, age))
+}
+
+fn claim_oldest_learning_candidate_batch(
+    connection: &mut Connection,
+) -> anyhow::Result<Option<(ScoutCandidateBatch, Vec<u8>, u64)>> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let stored = transaction
+        .query_row(
+            "SELECT sequence, request_hash, payload_json, created_at_ms
+             FROM scout_learning_candidate_batches WHERE in_flight = 0
+             ORDER BY sequence ASC LIMIT 1",
+            [],
+            |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, Vec<u8>>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            },
+        )
+        .optional()?;
+    let Some((sequence, request_hash, payload, created_at_ms)) = stored else {
+        transaction.commit()?;
+        return Ok(None);
+    };
+    transaction.execute(
+        "UPDATE scout_learning_candidate_batches SET in_flight = 1
+         WHERE sequence = ?1 AND in_flight = 0",
+        [sequence],
+    )?;
+    transaction.commit()?;
+    let batch = decode_persisted_candidate_batch(&payload)
+        .context("invalid persisted Learning Scout batch")?;
+    let canonical_hash = canonical_scout_candidate_batch_payload_hash_from_serialized(&payload)?;
+    let raw_hash = Sha256::digest(&payload).to_vec();
+    anyhow::ensure!(
+        request_hash == canonical_hash || request_hash == raw_hash,
+        "persisted Learning Scout batch payload hash does not match"
+    );
+    if request_hash != canonical_hash {
+        connection.execute(
+            "UPDATE scout_learning_candidate_batches SET request_hash = ?2
+             WHERE sequence = ?1",
+            params![sequence, canonical_hash],
+        )?;
+    }
+    Ok(Some((batch, canonical_hash, created_at_ms.max(0) as u64)))
+}
+
+fn decode_persisted_candidate_batch(payload: &[u8]) -> anyhow::Result<ScoutCandidateBatch> {
+    match serde_json::from_slice::<ScoutCoordinatorRequest>(payload)? {
+        ScoutCoordinatorRequest::CandidateBatchDurable(batch)
+        | ScoutCoordinatorRequest::CandidateBatch(batch) => Ok(batch),
+        _ => bail!("persisted Learning Scout queue row has the wrong request type"),
+    }
+}
+
+async fn run_learning_candidate_batch_queue(
+    learning_rsocket_url: String,
+    worker: Arc<StrategyWorker>,
+) -> anyhow::Result<()> {
+    let mut active = tokio::task::JoinSet::new();
+    loop {
+        let wake = worker.learning_candidate_batch_wake.notified();
+        while active.len() < SCOUT_LEARNING_CANDIDATE_MAX_IN_FLIGHT {
+            let Some((batch, request_hash, created_at_ms)) =
+                worker.claim_oldest_learning_candidate_batch().await?
+            else {
+                break;
+            };
+            let learning_rsocket_url = learning_rsocket_url.clone();
+            let worker = Arc::clone(&worker);
+            active.spawn(async move {
+                deliver_learning_candidate_batch(
+                    learning_rsocket_url,
+                    worker,
+                    batch,
+                    request_hash,
+                    created_at_ms,
+                )
+                .await
+            });
+        }
+        if active.is_empty() {
+            wake.await;
+        } else {
+            tokio::select! {
+                _ = wake => {},
+                completed = active.join_next() => {
+                    if let Some(Err(error)) = completed {
+                        eprintln!("WARN Learning Scout Evaluate delivery task stopped: {error}");
+                    }
+                }
+            }
+        }
+    }
+}
+
+async fn deliver_learning_candidate_batch(
+    learning_rsocket_url: String,
+    worker: Arc<StrategyWorker>,
+    batch: ScoutCandidateBatch,
+    request_hash: Vec<u8>,
+    created_at_ms: u64,
+) -> anyhow::Result<()> {
+    let request_id = batch.request_id.clone();
+    let signal_count = batch.signals.len();
+    let started = tokio::time::Instant::now();
+    let queue_age_ms = scout_worker_now_ms().saturating_sub(created_at_ms);
+    let mut failures = 0_u32;
+    let mut retry_delay = std::time::Duration::from_millis(500);
+    loop {
+        match tokio::time::timeout(
+            SCOUT_LEARNING_CANDIDATE_REQUEST_TIMEOUT,
+            request_scout_candidate_batch(&learning_rsocket_url, &batch),
+        )
+        .await
+        {
+            Ok(Ok(delivery)) if delivery.result.request_id == request_id => {
+                let local_payload_hash = hex_scout_candidate_batch_payload_hash(&request_hash);
+                if local_payload_hash != delivery.payload_hash {
+                    eprintln!(
+                        "WARN Learning Scout Evaluate receipt hash differs from local outbox hash: request_id={} local_hash_prefix={} learning_hash_prefix={}",
+                        request_id,
+                        &local_payload_hash[..12],
+                        &delivery.payload_hash[..12],
+                    );
+                }
+                let mut local_ack_retry_delay = std::time::Duration::from_millis(500);
+                loop {
+                    match worker
+                        .acknowledge_learning_candidate_batch(&request_id, &request_hash)
+                        .await
+                    {
+                        Ok(()) => break,
+                        Err(error) => {
+                            eprintln!(
+                                "WARN Learning Scout Evaluate local durable acknowledgement retry: request_id={} error={error:#}",
+                                request_id
+                            );
+                            tokio::time::sleep(local_ack_retry_delay).await;
+                            local_ack_retry_delay =
+                                (local_ack_retry_delay * 2).min(std::time::Duration::from_secs(30));
+                        }
+                    }
+                }
+                let mut ack_retry_delay = std::time::Duration::from_millis(500);
+                loop {
+                    let ack_result = tokio::time::timeout(
+                        SCOUT_LEARNING_CANDIDATE_REQUEST_TIMEOUT,
+                        crate::acknowledge_scout_candidate_batch(
+                            &learning_rsocket_url,
+                            &request_id,
+                            &delivery.payload_hash,
+                        ),
+                    )
+                    .await;
+                    match ack_result {
+                        Ok(Ok(())) => break,
+                        Ok(Err(error)) => {
+                            eprintln!(
+                                "WARN Learning Scout Evaluate durable-delete acknowledgement retry: request_id={} error={error:#}",
+                                request_id
+                            );
+                            tokio::time::sleep(ack_retry_delay).await;
+                            ack_retry_delay =
+                                (ack_retry_delay * 2).min(std::time::Duration::from_secs(30));
+                        }
+                        Err(_) => {
+                            eprintln!(
+                                "WARN Learning Scout Evaluate durable-delete acknowledgement timed out: request_id={}",
+                                request_id
+                            );
+                            tokio::time::sleep(ack_retry_delay).await;
+                            ack_retry_delay =
+                                (ack_retry_delay * 2).min(std::time::Duration::from_secs(30));
+                        }
+                    }
+                }
+                eprintln!(
+                    "INFO Learning Scout Evaluate batch completed: request_id={} signals={} assignments={} queue_age_ms={} elapsed_ms={} retries={}",
+                    request_id,
+                    signal_count,
+                    delivery.result.assignments.len(),
+                    queue_age_ms,
+                    started.elapsed().as_millis(),
+                    failures,
+                );
+                worker.learning_candidate_capacity_wake.notify_one();
+                return Ok(());
+            }
+            Ok(Ok(_)) => eprintln!(
+                "WARN Learning Scout Evaluate response request ID mismatch: request_id={request_id}"
+            ),
+            Ok(Err(error)) => eprintln!(
+                "WARN Learning Scout Evaluate batch retryable failure: request_id={} signals={} elapsed_ms={} error={error:#}",
+                request_id,
+                signal_count,
+                started.elapsed().as_millis(),
+            ),
+            Err(_) => eprintln!(
+                "WARN Learning Scout Evaluate batch timeout: request_id={} signals={} elapsed_ms={}",
+                request_id,
+                signal_count,
+                started.elapsed().as_millis(),
+            ),
+        }
+        failures = failures.saturating_add(1);
+        tokio::time::sleep(retry_delay).await;
+        retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(30));
     }
 }
 
@@ -479,7 +1042,11 @@ fn live_scout_signal(
     else {
         return Ok(None);
     };
+    let canonical_market_regime = crate::market_regime(&source_signal);
     let mut signal = serde_json::to_value(source_signal)?;
+    if let Some(market_regime) = canonical_market_regime {
+        signal["market_regime"] = serde_json::json!(market_regime);
+    }
     signal["best_bid"] = serde_json::json!(bid);
     signal["best_ask"] = serde_json::json!(ask);
     signal["price"] = serde_json::json!(bid + (ask - bid) / 2.0);
@@ -601,6 +1168,7 @@ fn worker_route_allowed(path: &str) -> bool {
             | "/internal/learning-snapshot"
             | "/status"
             | "/outcomes"
+            | "/decision-funnel"
             | "/replay/outcomes"
             | "/replay/searches"
             | "/samples"
@@ -775,6 +1343,7 @@ impl RSocket for WorkerResponder {
 /// assigned strategy's evaluator and its bounded idempotency result database.
 pub async fn serve_strategy_worker(config: ScoutWorkerConfig) -> anyhow::Result<()> {
     let worker = Arc::new(StrategyWorker::open(config.clone())?);
+    let learning_rsocket_url = worker.config.learning_stream_url.clone();
     let metrics_server = serve_metrics(config.metrics_listen_addr, Arc::clone(&worker.metrics));
     let insights_worker = Arc::clone(&worker);
     let insights_subscriber = run_scout_insights_subscription(insights_worker);
@@ -793,12 +1362,20 @@ pub async fn serve_strategy_worker(config: ScoutWorkerConfig) -> anyhow::Result<
             Ok(Box::new(WorkerResponder(Arc::clone(&worker))))
         }))
         .serve();
-    let learning_subscriber = run_learning_scout_subscription(learning_worker);
+    let learning_subscriber = run_learning_scout_subscription(Arc::clone(&learning_worker));
+    let learning_candidate_batches = async move {
+        if scout_learning_candidate_ingress_owner(config.strategy) {
+            run_learning_candidate_batch_queue(learning_rsocket_url, learning_worker).await
+        } else {
+            std::future::pending::<anyhow::Result<()>>().await
+        }
+    };
     tokio::try_join!(
         async { server.await.context("Scout RSocket worker stopped") },
         metrics_server,
         insights_subscriber,
-        learning_subscriber
+        learning_subscriber,
+        learning_candidate_batches
     )?;
     Ok(())
 }
@@ -1149,16 +1726,581 @@ async fn run_scout_insights_subscription(worker: Arc<StrategyWorker>) -> anyhow:
 mod tests {
     use super::*;
     use crate::{StrategyMarketSignal, StrategyReplayPoint};
-    use rsocket_rust::utils::EchoRSocket;
-    use rsocket_rust_transport_websocket::WebsocketClientTransport;
     use serde_json::json;
     use std::collections::BTreeMap;
-    use tokio::time::sleep;
+
+    #[test]
+    fn live_momentum_is_the_single_learning_evaluate_ingress_owner() {
+        assert!(scout_learning_candidate_ingress_owner(
+            Strategy::LiveMomentum
+        ));
+        assert!(!scout_learning_candidate_ingress_owner(
+            Strategy::LiveTradeFlow
+        ));
+        assert!(!scout_learning_candidate_ingress_owner(
+            Strategy::LiveVwapDislocation
+        ));
+    }
+
+    #[test]
+    fn learning_candidate_batches_are_bounded_and_source_keyed() {
+        let signals = (0..9)
+            .map(|index| {
+                serde_json::json!({
+                    "symbol":"BTC-USDT",
+                    "direction":"bullish",
+                    "timestamp":index
+                })
+            })
+            .collect::<Vec<_>>();
+        let source_event_ids = (0..9)
+            .map(|index| format!("insights-event:{index}"))
+            .collect::<Vec<_>>();
+
+        let batches = learning_candidate_batches(&signals, &source_event_ids);
+        assert_eq!(batches.len(), 2);
+        assert_eq!(
+            batches[0].signals.len(),
+            SCOUT_LEARNING_CANDIDATE_BATCH_SIGNALS
+        );
+        assert_eq!(batches[1].signals.len(), 1);
+        assert!(
+            batches
+                .iter()
+                .all(|batch| batch.mode == ScoutWorkMode::Evaluate)
+        );
+        assert!(
+            batches
+                .iter()
+                .all(|batch| batch.request_id.starts_with("insights-scout-evaluate-v1:"))
+        );
+        assert!(batches.iter().all(|batch| {
+            !source_event_ids
+                .iter()
+                .any(|id| batch.request_id.contains(id))
+        }));
+        assert_eq!(
+            batches[0].request_id,
+            learning_candidate_batches(&signals, &source_event_ids)[0].request_id
+        );
+
+        let mut changed_event_ids = source_event_ids.clone();
+        changed_event_ids[7] = "insights-event:replacement".into();
+        assert_ne!(
+            batches[0].request_id,
+            learning_candidate_batches(&signals, &changed_event_ids)[0].request_id
+        );
+        let missing_id_batches = learning_candidate_batches(&signals, &vec![String::new(); 9]);
+        assert_eq!(missing_id_batches.len(), 0);
+        let mut partial_source_event_ids = source_event_ids.clone();
+        partial_source_event_ids[0].clear();
+        let partial_batches = learning_candidate_batches(&signals, &partial_source_event_ids);
+        assert_eq!(partial_batches.len(), 1);
+        assert_eq!(partial_batches[0].signals.len(), 8);
+        assert!(learning_candidate_batches(&signals, &source_event_ids[..8]).is_empty());
+    }
+
+    #[test]
+    fn learning_candidate_filter_skips_only_signals_without_directional_eligible_scope() {
+        let signals = vec![
+            json!({"symbol":"BTC-USDT","direction":"neutral"}),
+            json!({"symbol":"USDC-PLN","direction":"bullish"}),
+            json!({"symbol":"BTC-USDT","direction":"bullish","strategy_candidate":true}),
+            json!({
+                "symbol":"BTC-USDT",
+                "strategy":"live-momentum",
+                "direction":"neutral",
+                "components":{"momentum_10s_percent":0.2,"trend_5m_volatility_units":0.1}
+            }),
+            json!({"symbol":"BTC-USDT","strategy":"live-momentum","direction":"bearish"}),
+        ];
+        let event_ids = (0..signals.len())
+            .map(|index| format!("source-event-{index}"))
+            .collect::<Vec<_>>();
+
+        let batches = learning_candidate_batches(&signals, &event_ids);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].signals.len(), 2);
+        assert_eq!(batches[0].signals[0], signals[3]);
+        assert_eq!(batches[0].signals[1], signals[4]);
+        assert_eq!(
+            batches[0].request_id,
+            learning_candidate_batch_request_id(&[
+                "source-event-3".into(),
+                "source-event-4".into()
+            ])
+        );
+        // Filtering is Learning-only: the validated neutral signal remains a
+        // valid local Scout input and is not dropped by signal normalization.
+        let timestamp_ms = 1_000;
+        let neutral_update = crate::StrategyInsightUpdate {
+            contract_version: crate::STRATEGY_INSIGHT_UPDATE_VERSION,
+            event_id: "source-event-neutral".into(),
+            event_time_ms: timestamp_ms,
+            signal: Some(StrategyMarketSignal {
+                symbol: "BTC-USDT".into(),
+                direction: "neutral".into(),
+                timestamp: timestamp_ms,
+                ..StrategyMarketSignal::default()
+            }),
+            market: Some(json!({
+                "bids":[{"price":99.0}],
+                "asks":[{"price":101.0}],
+                "updated_at_ms":timestamp_ms
+            })),
+            taker_fee_rate: None,
+            daily_snapshot: None,
+            dated_carry_scan: None,
+            dated_carry_candidate: None,
+            dated_carry_settlement: None,
+        };
+        let locally_routed_signal = live_scout_signal(neutral_update).unwrap().unwrap();
+        assert_eq!(locally_routed_signal["direction"], "neutral");
+        assert!(
+            learning_candidate_batches(&[locally_routed_signal], &["source-event-neutral".into()])
+                .is_empty()
+        );
+    }
+
+    #[tokio::test]
+    async fn durable_learning_candidate_queue_recovers_after_restart_and_rejects_payload_reuse() {
+        let path = std::env::temp_dir().join(format!(
+            "scout-learning-candidate-outbox-{}-{}.sqlite",
+            std::process::id(),
+            scout_worker_now_ms()
+        ));
+        let config = || ScoutWorkerConfig {
+            strategy: Strategy::LiveMomentum,
+            listen_addr: "127.0.0.1:0".into(),
+            state_path: path.clone(),
+            max_in_flight: 1,
+            max_payload_bytes: 1_048_576,
+            max_persisted_results: 100,
+            metrics_listen_addr: "127.0.0.1:0".into(),
+            insights_stream_url: "ws://127.0.0.1:1".into(),
+            learning_stream_url: "ws://127.0.0.1:1".into(),
+        };
+        let batch = ScoutCandidateBatch {
+            request_id: "stable-source-batch".into(),
+            mode: ScoutWorkMode::Evaluate,
+            signals: vec![json!({"symbol":"BTC-USDT","direction":"bullish"})],
+        };
+        let worker = StrategyWorker::open(config()).unwrap();
+        worker
+            .enqueue_learning_candidate_batch(batch.clone())
+            .await
+            .unwrap();
+        worker
+            .enqueue_learning_candidate_batch(batch.clone())
+            .await
+            .expect("same durable request must be idempotent");
+        drop(worker);
+
+        let restarted = StrategyWorker::open(config()).unwrap();
+        let (recovered, request_hash, _created_at_ms) = restarted
+            .claim_oldest_learning_candidate_batch()
+            .await
+            .unwrap()
+            .expect("pending source batch should survive worker restart");
+        assert_eq!(recovered, batch);
+        restarted
+            .acknowledge_learning_candidate_batch(&recovered.request_id, &request_hash)
+            .await
+            .unwrap();
+        assert!(
+            restarted
+                .claim_oldest_learning_candidate_batch()
+                .await
+                .unwrap()
+                .is_none()
+        );
+
+        let mut changed = batch;
+        changed.signals[0]["direction"] = json!("bearish");
+        // The durable row was acknowledged above, so exercise the exact
+        // same-ID/different-payload conflict while an item is pending.
+        restarted
+            .enqueue_learning_candidate_batch(ScoutCandidateBatch {
+                request_id: "changed-payload-pending".into(),
+                mode: ScoutWorkMode::Evaluate,
+                signals: vec![json!({"symbol":"BTC-USDT","direction":"bullish"})],
+            })
+            .await
+            .unwrap();
+        changed.request_id = "changed-payload-pending".into();
+        assert!(
+            restarted
+                .enqueue_learning_candidate_batch(changed)
+                .await
+                .is_err()
+        );
+        drop(restarted);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[tokio::test]
+    async fn durable_learning_candidate_enqueue_waits_at_bound_and_resumes_after_delete() {
+        let path = std::env::temp_dir().join(format!(
+            "scout-learning-candidate-full-{}-{}.sqlite",
+            std::process::id(),
+            scout_worker_now_ms()
+        ));
+        let worker = Arc::new(
+            StrategyWorker::open(ScoutWorkerConfig {
+                strategy: Strategy::LiveMomentum,
+                listen_addr: "127.0.0.1:0".into(),
+                state_path: path.clone(),
+                max_in_flight: 1,
+                max_payload_bytes: 1_048_576,
+                max_persisted_results: 100,
+                metrics_listen_addr: "127.0.0.1:0".into(),
+                insights_stream_url: "ws://127.0.0.1:1".into(),
+                learning_stream_url: "ws://127.0.0.1:1".into(),
+            })
+            .unwrap(),
+        );
+        {
+            let connection = worker.connection.lock().await;
+            let transaction = connection.unchecked_transaction().unwrap();
+            for index in 0..SCOUT_LEARNING_CANDIDATE_PENDING_ROWS {
+                transaction
+                    .execute(
+                        "INSERT INTO scout_learning_candidate_batches
+                             (request_id, request_hash, payload_json, created_at_ms)
+                         VALUES (?1, ?2, X'00', ?3)",
+                        params![format!("fill-{index}"), vec![index as u8; 32], 1_i64],
+                    )
+                    .unwrap();
+            }
+            transaction.commit().unwrap();
+        }
+        let batch = ScoutCandidateBatch {
+            request_id: "after-capacity".into(),
+            mode: ScoutWorkMode::Evaluate,
+            signals: vec![json!({"symbol":"BTC-USDT","direction":"bullish"})],
+        };
+        let mut enqueue = tokio::spawn({
+            let worker = Arc::clone(&worker);
+            async move { worker.enqueue_learning_candidate_batch(batch).await }
+        });
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(10), &mut enqueue)
+                .await
+                .is_err()
+        );
+        {
+            let connection = worker.connection.lock().await;
+            connection
+                .execute(
+                    "DELETE FROM scout_learning_candidate_batches WHERE request_id='fill-0'",
+                    [],
+                )
+                .unwrap();
+        }
+        worker.learning_candidate_capacity_wake.notify_one();
+        tokio::time::timeout(std::time::Duration::from_secs(1), enqueue)
+            .await
+            .expect("batch should resume after a durable row is acknowledged")
+            .unwrap()
+            .unwrap();
+        let connection = worker.connection.lock().await;
+        assert_eq!(
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM scout_learning_candidate_batches WHERE request_id='after-capacity'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            1
+        );
+        drop(connection);
+        drop(worker);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn durable_learning_candidate_queue_backpressures_at_row_bound_then_recovers() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE scout_learning_candidate_batches (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    request_id TEXT NOT NULL UNIQUE,
+                    request_hash BLOB NOT NULL,
+                    payload_json BLOB NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    in_flight INTEGER NOT NULL DEFAULT 0
+                );",
+            )
+            .unwrap();
+        let batch = |request_id: &str| ScoutCandidateBatch {
+            request_id: request_id.into(),
+            mode: ScoutWorkMode::Evaluate,
+            signals: vec![json!({"symbol":"BTC-USDT","direction":"bullish"})],
+        };
+        let first_batch = batch("first");
+        let first = serialize_scout_candidate_batch_durable(&first_batch).unwrap();
+        let first_hash = canonical_scout_candidate_batch_payload_hash(&first_batch).unwrap();
+        let second_batch = batch("second");
+        let second = serialize_scout_candidate_batch_durable(&second_batch).unwrap();
+        let second_hash = canonical_scout_candidate_batch_payload_hash(&second_batch).unwrap();
+        assert_eq!(
+            persist_learning_candidate_batch(
+                &mut connection,
+                "first",
+                &first_hash,
+                &first,
+                1,
+                usize::MAX,
+            )
+            .unwrap(),
+            CandidateBatchPersistStatus::Inserted
+        );
+        assert_eq!(
+            persist_learning_candidate_batch(
+                &mut connection,
+                "second",
+                &second_hash,
+                &second,
+                1,
+                usize::MAX,
+            )
+            .unwrap(),
+            CandidateBatchPersistStatus::Full
+        );
+        connection
+            .execute(
+                "DELETE FROM scout_learning_candidate_batches WHERE request_id='first'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            persist_learning_candidate_batch(
+                &mut connection,
+                "second",
+                &second_hash,
+                &second,
+                1,
+                usize::MAX,
+            )
+            .unwrap(),
+            CandidateBatchPersistStatus::Inserted
+        );
+        let (recovered, hash, _created_at_ms) =
+            claim_oldest_learning_candidate_batch(&mut connection)
+                .unwrap()
+                .unwrap();
+        assert_eq!(recovered.request_id, "second");
+        assert_eq!(hash, second_hash);
+    }
+
+    #[test]
+    fn durable_learning_candidate_queue_migrates_legacy_raw_hash_after_typed_decode() {
+        let mut connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE scout_learning_candidate_batches (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    request_id TEXT NOT NULL UNIQUE,
+                    request_hash BLOB NOT NULL,
+                    payload_json BLOB NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    in_flight INTEGER NOT NULL DEFAULT 0
+                );",
+            )
+            .unwrap();
+        let batch = ScoutCandidateBatch {
+            request_id: "legacy-raw-hash".into(),
+            mode: ScoutWorkMode::Evaluate,
+            signals: vec![
+                serde_json::from_str(r#"{"z":1,"a":{"y":2,"b":3},"symbol":"BTC-USDT"}"#).unwrap(),
+            ],
+        };
+        let legacy_payload =
+            serde_json::to_vec(&ScoutCoordinatorRequest::CandidateBatch(batch.clone())).unwrap();
+        let legacy_hash = Sha256::digest(&legacy_payload).to_vec();
+        connection
+            .execute(
+                "INSERT INTO scout_learning_candidate_batches
+                     (request_id, request_hash, payload_json, created_at_ms)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![batch.request_id, legacy_hash, legacy_payload, 1_i64],
+            )
+            .unwrap();
+
+        let (recovered, canonical_hash, _) = claim_oldest_learning_candidate_batch(&mut connection)
+            .unwrap()
+            .unwrap();
+        assert_eq!(recovered, batch);
+        assert_ne!(canonical_hash, legacy_hash);
+        let stored_hash = connection
+            .query_row(
+                "SELECT request_hash FROM scout_learning_candidate_batches WHERE request_id=?1",
+                [&batch.request_id],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .unwrap();
+        assert_eq!(stored_hash, canonical_hash);
+
+        let durable_payload = serialize_scout_candidate_batch_durable(&batch).unwrap();
+        assert_eq!(
+            persist_learning_candidate_batch(
+                &mut connection,
+                &batch.request_id,
+                &canonical_hash,
+                &durable_payload,
+                usize::MAX,
+                usize::MAX,
+            )
+            .unwrap(),
+            CandidateBatchPersistStatus::Duplicate
+        );
+    }
+
+    #[test]
+    fn durable_learning_candidate_hash_matches_serialized_typed_roundtrip() {
+        let batch = ScoutCandidateBatch {
+            request_id: "roundtrip-canonical-hash".into(),
+            mode: ScoutWorkMode::Evaluate,
+            signals: vec![serde_json::from_str(
+                r#"{"symbol":"BTC-USDT","components":{"z":-0.0,"a":{"y":0.30000000000000004,"b":18446744073709551615}},"direction":"bullish","optional":null}"#,
+            )
+            .unwrap()],
+        };
+        let payload = serialize_scout_candidate_batch_durable(&batch).unwrap();
+        let typed_hash = canonical_scout_candidate_batch_payload_hash(&batch).unwrap();
+        let decoded_hash =
+            canonical_scout_candidate_batch_payload_hash_from_serialized(&payload).unwrap();
+        assert_eq!(typed_hash, decoded_hash);
+        let decoded_batch = decode_persisted_candidate_batch(&payload).unwrap();
+        let reencoded = serialize_scout_candidate_batch_durable(&decoded_batch).unwrap();
+        assert_eq!(
+            decoded_hash,
+            canonical_scout_candidate_batch_payload_hash_from_serialized(&reencoded).unwrap()
+        );
+    }
+
+    #[test]
+    fn evaluate_ingress_uses_only_validated_live_insight_signals() {
+        let timestamp_ms = 1_000_000;
+        let update = crate::StrategyInsightUpdate {
+            contract_version: crate::STRATEGY_INSIGHT_UPDATE_VERSION,
+            event_id: "insights-event:source-1".into(),
+            event_time_ms: timestamp_ms,
+            signal: Some(StrategyMarketSignal {
+                symbol: "LINK-USDT".into(),
+                direction: "bearish".into(),
+                timestamp: timestamp_ms,
+                ranging_probability: Some(0.8),
+                ..StrategyMarketSignal::default()
+            }),
+            market: Some(json!({
+                "bids": [{"price": 14.0}],
+                "asks": [{"price": 14.01}],
+                "updated_at_ms": timestamp_ms
+            })),
+            taker_fee_rate: Some(0.001),
+            daily_snapshot: None,
+            dated_carry_scan: None,
+            dated_carry_candidate: None,
+            dated_carry_settlement: None,
+        };
+        let signal = live_scout_signal(update).unwrap().unwrap();
+        let batches =
+            learning_candidate_batches(&[signal.clone()], &["insights-event:source-1".into()]);
+
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].mode, ScoutWorkMode::Evaluate);
+        assert_eq!(batches[0].signals[0]["symbol"], "LINK-USDT");
+        assert_eq!(batches[0].signals[0]["direction"], "bearish");
+        assert_eq!(batches[0].signals[0]["market_regime"], "range");
+        assert_eq!(batches[0].signals[0]["best_bid"], 14.0);
+        assert_eq!(batches[0].signals[0]["best_ask"], 14.01);
+        assert_eq!(
+            learning_candidate_batch_request_id(&["insights-event:source-1".into()]),
+            batches[0].request_id
+        );
+
+        let stale = StrategyMarketSignal {
+            symbol: "LINK-USDT".into(),
+            direction: "bearish".into(),
+            timestamp: timestamp_ms,
+            stale: true,
+            ..StrategyMarketSignal::default()
+        };
+        let invalid_update = crate::StrategyInsightUpdate {
+            contract_version: crate::STRATEGY_INSIGHT_UPDATE_VERSION,
+            event_id: "insights-event:stale".into(),
+            event_time_ms: timestamp_ms,
+            signal: Some(stale),
+            market: Some(json!({
+                "bids": [{"price": 14.0}],
+                "asks": [{"price": 14.01}],
+                "updated_at_ms": timestamp_ms
+            })),
+            taker_fee_rate: None,
+            daily_snapshot: None,
+            dated_carry_scan: None,
+            dated_carry_candidate: None,
+            dated_carry_settlement: None,
+        };
+        assert!(live_scout_signal(invalid_update).unwrap().is_none());
+    }
 
     #[test]
     fn replay_outcomes_is_allowed_on_strategy_worker_routes() {
+        assert!(worker_route_allowed("/decision-funnel"));
         assert!(worker_route_allowed("/replay/outcomes"));
         assert!(worker_route_allowed("/replay/searches"));
+    }
+
+    #[tokio::test]
+    async fn replay_history_reads_do_not_fail_when_assignment_lane_is_saturated() {
+        let path = std::env::temp_dir().join(format!(
+            "scout-worker-replay-read-saturated-{}.sqlite",
+            std::process::id()
+        ));
+        let worker = StrategyWorker::open(ScoutWorkerConfig {
+            strategy: Strategy::LiveMomentum,
+            listen_addr: "127.0.0.1:0".into(),
+            state_path: path.clone(),
+            max_in_flight: 1,
+            max_payload_bytes: 1_048_576,
+            max_persisted_results: 100,
+            metrics_listen_addr: "127.0.0.1:0".into(),
+            insights_stream_url: "ws://127.0.0.1:1".into(),
+            learning_stream_url: "ws://127.0.0.1:1".into(),
+        })
+        .unwrap();
+        let held_assignment = Arc::clone(&worker.in_flight).acquire_owned().await.unwrap();
+
+        for (path, query) in [
+            ("/replay/outcomes", "?page=0&page_size=25"),
+            ("/replay/searches", ""),
+        ] {
+            let response = worker
+                .route(ScoutWorkerRouteCommand {
+                    request_id: format!("replay-read-saturated-{path}"),
+                    strategy: Strategy::LiveMomentum,
+                    method: ScoutWorkerHttpMethod::Get,
+                    path: format!("{path}{query}"),
+                    payload: serde_json::Value::Null,
+                })
+                .await
+                .unwrap();
+            assert_eq!(response.status, 200, "{path}: {}", response.body);
+        }
+
+        drop(held_assignment);
+        drop(worker);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
     #[test]

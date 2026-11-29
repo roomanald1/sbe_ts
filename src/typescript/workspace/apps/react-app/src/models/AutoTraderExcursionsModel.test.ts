@@ -60,7 +60,12 @@ test('each research panel reports its own evidence limits without synthetic resu
 });
 
 function fixture(rows: AutoTraderOutcome[]) {
-  const state$ = new BehaviorSubject({
+  const state$ = new BehaviorSubject<{
+    loading: boolean;
+    error?: string;
+    rows: AutoTraderOutcome[];
+    closedLedgerRows: AutoTraderOutcome[];
+  }>({
     loading: false,
     rows,
     closedLedgerRows: [] as AutoTraderOutcome[],
@@ -133,6 +138,101 @@ test('classifies incomplete path records only from source-provided coverage', ()
       'No executable path evidence was returned for this record.',
     ],
   );
+  assert.equal(
+    model.state$.value.trades.find((trade) => trade.id === 'absent')
+      ?.acquisitionSnapshotFreshness.status,
+    'unavailable',
+  );
+  model.stop();
+});
+
+test('marks retained path snapshots stale after age or refresh failure and clears on a fresh read', () => {
+  let nowMs = 20_000;
+  const open = row('open-btc', {
+    status: 'Open',
+    closedAt: undefined,
+    executablePricePathEvidence: {
+      complete: false,
+      missingCoverage: ['legacy_history_truncated'],
+    },
+    openPathAcquisitionProgress: {
+      totalSampleCount: 4_643,
+      durableReadAtMs: 10_000,
+      replayEligibilityStatus: 'ineligible_coarse_sampling',
+    },
+  });
+  const f = fixture([open]);
+  const model = new AutoTraderExcursionsModel(
+    f.source,
+    undefined,
+    undefined,
+    () => nowMs,
+  );
+  model.start();
+
+  assert.equal(
+    model.state$.value.trades[0]?.acquisitionSnapshotFreshness.status,
+    'fresh',
+  );
+  f.state$.next({
+    loading: false,
+    error: 'Could not close BTC-USDT',
+    rows: [open],
+    closedLedgerRows: [],
+  });
+  assert.equal(
+    model.state$.value.trades[0]?.acquisitionSnapshotFreshness.status,
+    'fresh',
+  );
+  nowMs = 30_001;
+  model.refreshClock();
+  const stale = model.state$.value.trades[0];
+  assert.equal(stale?.acquisitionSnapshotFreshness.status, 'stale');
+  assert.equal(stale?.acquisitionSnapshotFreshness.ageMs, 20_001);
+  assert.equal(stale?.executablePathComplete, false);
+  assert.equal(stale?.openPathAcquisitionProgress?.totalSampleCount, 4_643);
+  assert.equal(
+    stale?.openPathAcquisitionProgress?.replayEligibilityStatus,
+    'ineligible_coarse_sampling',
+  );
+  assert.equal(model.state$.value.eligiblePathCount, 0);
+  assert.equal(model.state$.value.incompletePathCount, 1);
+
+  f.state$.next({
+    loading: false,
+    error: 'AutoTrader positions or closed trade audit are unavailable.',
+    rows: [open],
+    closedLedgerRows: [],
+  });
+  assert.equal(
+    model.state$.value.trades[0]?.acquisitionSnapshotFreshness.status,
+    'stale',
+  );
+  assert.equal(
+    model.state$.value.trades[0]?.acquisitionSnapshotFreshness.error,
+    'AutoTrader positions or closed trade audit are unavailable.',
+  );
+
+  const refreshed = {
+    ...open,
+    openPathAcquisitionProgress: {
+      ...open.openPathAcquisitionProgress!,
+      durableReadAtMs: 30_001,
+      totalSampleCount: 4_648,
+    },
+  };
+  f.state$.next({
+    loading: false,
+    rows: [refreshed],
+    closedLedgerRows: [],
+  });
+  const current = model.state$.value.trades[0];
+  assert.equal(current?.acquisitionSnapshotFreshness.status, 'fresh');
+  assert.equal(current?.acquisitionSnapshotFreshness.ageMs, 0);
+  assert.equal(current?.openPathAcquisitionProgress?.totalSampleCount, 4_648);
+  assert.equal(current?.executablePathComplete, false);
+  assert.equal(model.state$.value.eligiblePathCount, 0);
+  assert.equal(model.state$.value.incompletePathCount, 1);
   model.stop();
 });
 
@@ -319,13 +419,14 @@ test('keeps lifetime excursion completeness separate from coarse-sampled replay 
   assert.equal(page.capturePolicy?.coarseIntervalMs, 60_000);
   assert.deepEqual(
     page.horizonCoverage?.map((horizon) => [
+      horizon.segmentIndex,
       horizon.horizon,
       horizon.sampleCount,
       horizon.complete,
     ]),
     [
-      ['fine_0_30m', 1_800, true],
-      ['coarse_after_30m', 21_683, true],
+      [1, 'fine_0_30m', 1_800, true],
+      [1, 'coarse_after_30m', 21_683, true],
     ],
   );
   assert.equal(page.totalSampleCount, 23_483);
@@ -395,6 +496,8 @@ test('keeps lifetime excursion completeness separate from coarse-sampled replay 
   assert.deepEqual(unknownEntry?.horizonCoverage?.[0]?.missingReasons, [
     'entry_timestamp_unavailable',
   ]);
+  assert.equal(unknownEntry?.horizonCoverage?.[0]?.sampleCount, null);
+  assert.equal(unknownEntry?.horizonCoverage?.[0]?.segmentIndex, 1);
 });
 
 test('loads and pages selected trade paths through the stable-ID endpoint', async () => {
@@ -545,6 +648,64 @@ test('filters by source, range and strategy, and clears stale selection', () => 
   );
   model.setStrategy('missing');
   assert.equal(model.state$.value.sourceCount, 0);
+  model.stop();
+});
+
+test('projects signal-managed barriers as absent and open exit reason as pending', () => {
+  const open = row('btc-open', {
+    strategy: 'risk-adjusted-monthly-momentum',
+    status: 'Open',
+    closedAt: undefined,
+    exitControlMode: 'signal_managed',
+    fallbackStopLossPercent: 0.5,
+    fallbackTakeProfitPercent: 0.75,
+  });
+  const model = new AutoTraderExcursionsModel(fixture([open]).source);
+  model.start();
+
+  const projected = model.state$.value.trades[0]!;
+  assert.equal(
+    projected.replayStopLossLabel,
+    'None · signal-managed; no hard barrier',
+  );
+  assert.equal(
+    projected.replayTakeProfitLabel,
+    'None · signal-managed; no hard barrier',
+  );
+  assert.equal(projected.replayExitReasonLabel, 'Pending · position open');
+  assert.equal(
+    projected.replayTimelineLabel,
+    'Signal-managed exit · no hard barrier · position open',
+  );
+  assert.equal(projected.trade.fallbackStopLossPercent, 0.5);
+  assert.equal(projected.trade.fallbackTakeProfitPercent, 0.75);
+  model.stop();
+});
+
+test('does not infer absent barriers or exit reasons for other contracts', () => {
+  const closed = row('closed-unknown', {
+    status: 'Closed',
+    stopLossPercent: undefined,
+    takeProfitPercent: undefined,
+    exitReason: undefined,
+  });
+  const model = new AutoTraderExcursionsModel(fixture([closed]).source);
+  model.start();
+
+  const projected = model.state$.value.trades[0]!;
+  assert.equal(
+    projected.replayStopLossLabel,
+    'Unavailable from source evidence',
+  );
+  assert.equal(
+    projected.replayTakeProfitLabel,
+    'Unavailable from source evidence',
+  );
+  assert.equal(
+    projected.replayExitReasonLabel,
+    'Unavailable from source evidence',
+  );
+  assert.match(projected.replayTimelineLabel, /^Closed /);
   model.stop();
 });
 

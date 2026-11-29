@@ -399,8 +399,12 @@ async fn submit_position_exit_order(
         }
         if payload["trade_closed"].as_bool() == Some(true) {
             let mut settings = state.settings.lock().await;
-            queue_post_exit_observation(&mut settings, &payload);
+            let post_exit_event_id = queue_post_exit_observation(&mut settings, &payload);
             request_settings_persist(state)?;
+            drop(settings);
+            if let Some(event_id) = post_exit_event_id {
+                durably_checkpoint_post_exit_observation(state, &event_id).await;
+            }
         }
         queue_auto_trader_audit(state, payload);
     }

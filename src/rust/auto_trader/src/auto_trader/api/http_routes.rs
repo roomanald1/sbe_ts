@@ -31,8 +31,44 @@ fn should_apply_learned_profile_snapshot(
     incoming: &strategy::StrategyProfile,
 ) -> bool {
     previous.is_none_or(|previous| {
-        previous.profile_id != incoming.profile_id || incoming.version > previous.version
+        if incoming.version == previous.version {
+            // Same-version snapshots are immutable, except for repairing a
+            // stored profile whose ID no longer matches its parameters. This
+            // is needed when an upstream projection bug changed values without
+            // changing the version or ID.
+            previous.profile_id == incoming.profile_id
+                && profile_identity_and_parameters_are_valid(incoming)
+                && !profile_identity_and_parameters_are_valid(previous)
+        } else {
+            previous.profile_id != incoming.profile_id || incoming.version > previous.version
+        }
     })
+}
+
+fn profile_identity_and_parameters_are_valid(profile: &strategy::StrategyProfile) -> bool {
+    let Some(kind) = Strategy::from_name(&profile.strategy) else {
+        return false;
+    };
+    let specs = kind.parameter_specs();
+    profile.parameters.len() == specs.len()
+        && specs.iter().all(|spec| {
+            profile
+                .parameters
+                .get(&spec.key.as_str().to_owned())
+                .is_some_and(|value| {
+                    value.is_finite()
+                        && spec.step > 0.0
+                        && spec.step.is_finite()
+                        && *value >= spec.min
+                        && *value <= spec.max
+                        && (((*value - spec.min) / spec.step).round()
+                            - (*value - spec.min) / spec.step)
+                            .abs()
+                            <= 1e-6
+                })
+        })
+        && strategy::profile_id(&profile.symbol, &profile.strategy, &profile.parameters)
+            == profile.profile_id
 }
 
 fn sync_registered_profile_ids(settings: &mut Settings, incoming: BTreeSet<String>) -> bool {
@@ -477,6 +513,57 @@ mod strategy_pause_snapshot_tests {
         assert!(should_apply_learned_profile_snapshot(
             None,
             &profile("new-profile", 0),
+        ));
+    }
+
+    #[test]
+    fn same_version_snapshot_repairs_only_invalid_stored_identity() {
+        let kind = Strategy::from_name("live-trade-flow").expect("known strategy");
+        let parameters = || {
+            kind.parameter_specs()
+                .into_iter()
+                .map(|spec| (spec.key.as_str().to_owned(), spec.default))
+                .collect::<BTreeMap<_, _>>()
+        };
+        let make_profile = |parameters: BTreeMap<String, f64>| strategy::StrategyProfile {
+            profile_id: strategy::profile_id("LTC-USDT", kind.as_str(), &parameters),
+            version: 1,
+            symbol: "LTC-USDT".into(),
+            strategy: kind.as_str().into(),
+            parameters,
+            learning_samples: 11,
+            positive_samples: 8,
+            realized_pnl: 0.0,
+        };
+
+        let incoming = make_profile(parameters());
+        let mut malformed_parameters = incoming.parameters.clone();
+        malformed_parameters.insert("minimum_signal_strength".into(), 0.34994512934331845);
+        let stored = strategy::StrategyProfile {
+            // Same identity/version, but the stored parameter map is off-grid
+            // and therefore cannot be the profile represented by this ID.
+            parameters: malformed_parameters,
+            ..incoming.clone()
+        };
+        assert!(profile_identity_and_parameters_are_valid(&incoming));
+        assert!(!profile_identity_and_parameters_are_valid(&stored));
+        assert!(should_apply_learned_profile_snapshot(
+            Some(&stored),
+            &incoming
+        ));
+
+        let mut conflicting_parameters = incoming.parameters.clone();
+        let signal_strength = conflicting_parameters
+            .get_mut("minimum_signal_strength")
+            .expect("parameter in strategy catalog");
+        *signal_strength = 0.35;
+        let conflicting = make_profile(conflicting_parameters);
+        assert!(profile_identity_and_parameters_are_valid(&incoming));
+        assert!(profile_identity_and_parameters_are_valid(&conflicting));
+        assert_ne!(incoming.profile_id, conflicting.profile_id);
+        assert!(!should_apply_learned_profile_snapshot(
+            Some(&incoming),
+            &conflicting
         ));
     }
 
@@ -1086,6 +1173,16 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
         enabled: Arc::new(AtomicBool::new(enabled)),
         settings: Arc::new(Mutex::new(settings)),
         activity_snapshot: Arc::new(Mutex::new(None)),
+        activity_snapshot_generated_at_ms: Arc::new(AtomicU64::new(0)),
+        activity_snapshot_last_attempt_at_ms: Arc::new(AtomicU64::new(0)),
+        activity_snapshot_last_failure_at_ms: Arc::new(AtomicU64::new(0)),
+        activity_snapshot_failure_count: Arc::new(AtomicU64::new(0)),
+        activity_snapshot_last_error: Arc::new(Mutex::new(None)),
+        price_path_sampler_last_attempt_at_ms: Arc::new(AtomicU64::new(0)),
+        price_path_sampler_last_success_at_ms: Arc::new(AtomicU64::new(0)),
+        price_path_sampler_last_failure_at_ms: Arc::new(AtomicU64::new(0)),
+        price_path_sampler_failure_count: Arc::new(AtomicU64::new(0)),
+        price_path_sampler_last_error: Arc::new(Mutex::new(None)),
         settings_persist_notify: Arc::new(Notify::new()),
         settings_persist_write_lock: Arc::new(Mutex::new(())),
         settings_persist_revision: Arc::new(AtomicU64::new(0)),
@@ -1303,6 +1400,56 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
                         error.1
                     );
                 }
+            }
+        }
+    });
+
+    let path_sampling_state = state.clone();
+    tokio::spawn(async move {
+        let mut ticker = interval(PRICE_PATH_SAMPLING_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            path_sampling_state
+                .price_path_sampler_last_attempt_at_ms
+                .store(current_time_ms(), Ordering::Release);
+            // Sampling is read-only and continues for existing positions while
+            // entries are disabled; the 5s reconciliation/order worker keeps
+            // its existing enabled gate.
+            let sampling_result = tokio::time::timeout(
+                Duration::from_secs(8),
+                run_trade_price_path_sampling(&path_sampling_state),
+            )
+            .await;
+            let sampling_error = match sampling_result {
+                Ok(Ok(())) => None,
+                Ok(Err(error)) => Some(error.1),
+                Err(_) => Some("price-path sampling timed out after 8000 ms".into()),
+            };
+            if let Some(error) = sampling_error {
+                path_sampling_state
+                    .price_path_sampler_last_failure_at_ms
+                    .store(current_time_ms(), Ordering::Release);
+                path_sampling_state
+                    .price_path_sampler_failure_count
+                    .fetch_add(1, Ordering::Relaxed);
+                *path_sampling_state
+                    .price_path_sampler_last_error
+                    .lock()
+                    .await = Some(error.clone());
+                crate::service_log!(
+                    "WARN",
+                    "Auto trader executable path sampling failed: {}",
+                    error
+                );
+            } else {
+                path_sampling_state
+                    .price_path_sampler_last_success_at_ms
+                    .store(current_time_ms(), Ordering::Release);
+                *path_sampling_state
+                    .price_path_sampler_last_error
+                    .lock()
+                    .await = None;
             }
         }
     });

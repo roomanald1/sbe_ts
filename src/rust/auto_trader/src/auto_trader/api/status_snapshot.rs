@@ -1,22 +1,21 @@
 fn diagnostic_strategy_blocker(diagnostic: &StrategyDiagnostic) -> Option<StrategyBlocker> {
-    let (symbol, reason) = if diagnostic.btc_gate_required
-        && diagnostic.btc_gate_passed == Some(false)
-    {
-        let window = diagnostic
-            .btc_window_days
-            .map(|days| format!("SMA{days}"))
-            .unwrap_or_else(|| "trend average".to_owned());
-        (
-            "BTC-USDT".to_owned(),
-            match (diagnostic.btc_close, diagnostic.btc_sma) {
-                (Some(close), Some(sma)) => format!(
-                    "BTC trend gate not passed: close {close:.2} vs {window} {sma:.2}"
-                ),
-                _ => format!("BTC trend gate not passed ({window})"),
-            },
-        )
-    } else {
-        let failed = diagnostic.symbols.iter().find_map(|item| {
+    let (symbol, reason) =
+        if diagnostic.btc_gate_required && diagnostic.btc_gate_passed == Some(false) {
+            let window = diagnostic
+                .btc_window_days
+                .map(|days| format!("SMA{days}"))
+                .unwrap_or_else(|| "trend average".to_owned());
+            (
+                "BTC-USDT".to_owned(),
+                match (diagnostic.btc_close, diagnostic.btc_sma) {
+                    (Some(close), Some(sma)) => {
+                        format!("BTC trend gate not passed: close {close:.2} vs {window} {sma:.2}")
+                    }
+                    _ => format!("BTC trend gate not passed ({window})"),
+                },
+            )
+        } else {
+            let failed = diagnostic.symbols.iter().find_map(|item| {
             if !item.evaluated || item.signal_active {
                 return None;
             }
@@ -69,10 +68,7 @@ fn diagnostic_strategy_blocker(diagnostic: &StrategyDiagnostic) -> Option<Strate
                     item.symbol.clone(),
                     format!(
                         "{} not met: observed {}, threshold {}; distance {}",
-                        item.primary_rule,
-                        observed,
-                        threshold,
-                        distance,
+                        item.primary_rule, observed, threshold, distance,
                     ),
                 ));
             }
@@ -88,8 +84,8 @@ fn diagnostic_strategy_blocker(diagnostic: &StrategyDiagnostic) -> Option<Strate
             }
             None
         })?;
-        failed
-    };
+            failed
+        };
     Some(StrategyBlocker {
         strategy: diagnostic.strategy.clone(),
         symbol,
@@ -147,6 +143,19 @@ mod strategy_blocker_tests {
         assert!(blocker.reason.contains("observed 90.00 price"));
         assert!(blocker.reason.contains("threshold 100.00 price"));
         assert_eq!(blocker.timestamp_ms, 123);
+    }
+
+    #[test]
+    fn entry_diagnostic_history_exposes_cycle_bound_without_claiming_time_window() {
+        let retention = entry_diagnostic_history_retention(&[1_000, 31_000, 61_000]);
+        let value = serde_json::to_value(retention).unwrap();
+
+        assert_eq!(value["basis"], "bounded_cycle_count");
+        assert_eq!(value["maximumCycles"], 100);
+        assert_eq!(value["observedCycles"], 3);
+        assert!(value["timeWindowMs"].is_null());
+        assert_eq!(value["oldestTimestampMs"], 1_000);
+        assert_eq!(value["newestTimestampMs"], 61_000);
     }
 }
 
@@ -323,8 +332,22 @@ mod capital_allocation_contract_tests {
         assert_eq!(value["poolLimit"], 1_000.0);
         assert_eq!(value["available"], 300.0);
         assert_eq!(value["rows"][0]["effectiveAllocation"], 600.0);
-        assert_eq!(value["rows"][0]["evidenceEligible"], serde_json::Value::Null);
+        assert_eq!(
+            value["rows"][0]["evidenceEligible"],
+            serde_json::Value::Null
+        );
         assert_eq!(value["rows"][0]["state"], "committed");
+    }
+}
+
+fn entry_diagnostic_history_retention(timestamps_ms: &[u64]) -> EntryDiagnosticHistoryRetention {
+    EntryDiagnosticHistoryRetention {
+        basis: "bounded_cycle_count",
+        maximum_cycles: MAX_ENTRY_DIAGNOSTIC_HISTORY,
+        observed_cycles: timestamps_ms.len(),
+        time_window_ms: None,
+        oldest_timestamp_ms: timestamps_ms.iter().copied().min(),
+        newest_timestamp_ms: timestamps_ms.iter().copied().max(),
     }
 }
 
@@ -344,6 +367,15 @@ fn status(state: &AutoTraderState, settings: &Settings) -> StatusResponse {
             };
         }
     }
+    let entry_diagnostic_history = state
+        .gap_summary
+        .lock()
+        .map(|summary| summary.entry_diagnostic_history.clone())
+        .unwrap_or_default();
+    let entry_diagnostic_history_timestamps = entry_diagnostic_history
+        .iter()
+        .map(|diagnostic| diagnostic.timestamp_ms)
+        .collect::<Vec<_>>();
     let mut latest_strategy_blockers = state
         .latest_strategy_blockers
         .lock()
@@ -365,7 +397,7 @@ fn status(state: &AutoTraderState, settings: &Settings) -> StatusResponse {
             latest_strategy_blockers.insert(diagnostic.strategy.clone(), blocker);
         } else {
             latest_strategy_blockers.remove(&diagnostic.strategy);
-            }
+        }
     }
     if state.enabled.load(Ordering::Relaxed) {
         for strategy in &settings.strategies {
@@ -394,8 +426,18 @@ fn status(state: &AutoTraderState, settings: &Settings) -> StatusResponse {
         audit_coalesced_decisions: state.audit_tx.coalesced.load(Ordering::Relaxed),
         audit_dropped_events: state.audit_tx.dropped.load(Ordering::Relaxed)
             + state.execution_audit_tx.dropped.load(Ordering::Relaxed),
-        strategy: settings.strategies.first().copied().unwrap_or_default().as_str().to_owned(),
-        strategies: settings.strategies.iter().map(|strategy| strategy.as_str().to_owned()).collect(),
+        strategy: settings
+            .strategies
+            .first()
+            .copied()
+            .unwrap_or_default()
+            .as_str()
+            .to_owned(),
+        strategies: settings
+            .strategies
+            .iter()
+            .map(|strategy| strategy.as_str().to_owned())
+            .collect(),
         signal_strategies_enabled: settings.signal_strategies_enabled,
         max_order_notional: settings.max_order_notional,
         daily_notional_limit: settings.daily_notional_limit,
@@ -453,12 +495,8 @@ fn status(state: &AutoTraderState, settings: &Settings) -> StatusResponse {
                     .collect()
             })
             .unwrap_or_default(),
-        stale_signal_candidates_total: state
-            .stale_signal_candidates_total
-            .load(Ordering::Relaxed),
-        stale_signal_cycles_total: state
-            .stale_signal_cycles_total
-            .load(Ordering::Relaxed),
+        stale_signal_candidates_total: state.stale_signal_candidates_total.load(Ordering::Relaxed),
+        stale_signal_cycles_total: state.stale_signal_cycles_total.load(Ordering::Relaxed),
         symbol_gate_hits: state
             .gap_summary
             .lock()
@@ -488,11 +526,10 @@ fn status(state: &AutoTraderState, settings: &Settings) -> StatusResponse {
             .lock()
             .ok()
             .and_then(|summary| summary.latest_entry_diagnostic.clone()),
-        entry_diagnostic_history: state
-            .gap_summary
-            .lock()
-            .map(|summary| summary.entry_diagnostic_history.clone())
-            .unwrap_or_default(),
+        entry_diagnostic_history_retention: entry_diagnostic_history_retention(
+            &entry_diagnostic_history_timestamps,
+        ),
+        entry_diagnostic_history,
         latest_symbol_entry_results: {
             let reports = state
                 .latest_worker_decisions
@@ -517,6 +554,16 @@ fn status(state: &AutoTraderState, settings: &Settings) -> StatusResponse {
                                     decision: Some(report.decision),
                                     reason: report.reason.clone().unwrap_or_default(),
                                     timestamp_ms: Some(report.event_time_ms),
+                                    gate_measurements: report
+                                        .reason
+                                        .as_deref()
+                                        .map(|reason| {
+                                            parse_reported_gate_measurements(
+                                                "strategy_worker",
+                                                reason,
+                                            )
+                                        })
+                                        .unwrap_or_default(),
                                 },
                             )
                         })
@@ -552,6 +599,10 @@ fn status(state: &AutoTraderState, settings: &Settings) -> StatusResponse {
                             profile_id: diagnostic.profile_id,
                             event_id: Some(diagnostic.event_id),
                             decision: None,
+                            gate_measurements: parse_reported_gate_measurements(
+                                "strategy_worker",
+                                &diagnostic.reason,
+                            ),
                             reason: diagnostic.reason,
                             timestamp_ms: Some(diagnostic.event_time_ms),
                         },
@@ -588,11 +639,13 @@ fn status(state: &AutoTraderState, settings: &Settings) -> StatusResponse {
                             event_id: None,
                             decision: None,
                             reason: if enabled {
-                                "No worker decision or skip report received for this profile".to_owned()
+                                "No worker decision or skip report received for this profile"
+                                    .to_owned()
                             } else {
                                 "Strategy disabled".to_owned()
                             },
                             timestamp_ms: None,
+                            gate_measurements: Vec::new(),
                         });
                     }
                 }

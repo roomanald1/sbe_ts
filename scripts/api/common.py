@@ -32,6 +32,10 @@ def query(service, endpoint, max_bytes=4000000, since=None, params=None):
         if (service, endpoint) not in {
             ("positions", "trades"),
             ("positions", "portfolio-evidence-intervals"),
+            ("insights", "auto-trader-audit"),
+            ("insights", "auto-trader-funnel-details"),
+            ("learning", "evidence-requests"),
+            ("autotrader", "trade-price-path"),
             ("paper_exchange", "financial-evidence"),
             ("paper_exchange", "market-mark"),
         }:
