@@ -13,6 +13,7 @@ import { projectLearningEvidenceWidget } from '../models/LearningEvidenceWidgetM
 
 let viteServer: ViteDevServer;
 let LearningEvidenceView: typeof import('./LearningEvidenceWidget').LearningEvidenceView;
+let EvidenceCoveragePanel: typeof import('./AutoTraderLearningWidget').EvidenceCoveragePanel;
 
 before(async () => {
   viteServer = await createServer({
@@ -25,6 +26,11 @@ before(async () => {
   );
   LearningEvidenceView =
     module.LearningEvidenceView as typeof LearningEvidenceView;
+  const learningModule = await viteServer.ssrLoadModule(
+    '/src/views/AutoTraderLearningWidget.tsx',
+  );
+  EvidenceCoveragePanel =
+    learningModule.EvidenceCoveragePanel as typeof EvidenceCoveragePanel;
 });
 
 after(async () => {
@@ -38,7 +44,7 @@ function emptyEvidenceView() {
   );
 }
 
-function populatedEvidenceView() {
+function populatedEvidenceView(duplicateCohort = false) {
   const source = {
     ...new AutoTraderModel().state$.value,
     decisionParameters: {
@@ -64,11 +70,26 @@ function populatedEvidenceView() {
       active_exit_policy: { stop_loss_percent: 1, take_profit_percent: 2 },
     },
   };
+  const coverageCohort = {
+    symbol: 'BTC-USDT',
+    strategy: 'live-momentum',
+    profile_id: 'profile-a',
+    regime: 'trend',
+    horizon: '5m',
+    coverage_scope: 'symbol_strategy_profile_regime_horizon',
+    coverage_status: 'stale',
+    gap_reason: 'Effective sample size remains below evaluator requirement',
+    sample_count: 12,
+    effective_sample_size: 4.5,
+    last_sample_timestamp_ms: 30_000,
+    last_sample_age_ms: 30_000,
+    regime_horizon_coverage: 'available',
+  };
   const evidence: EvidenceRequestsResponse = {
     as_of_ms: 60_000,
     total_count: 1,
     omitted_count: 0,
-    total_coverage_cohorts: 1,
+    total_coverage_cohorts: duplicateCohort ? 2 : 1,
     omitted_coverage_cohorts: 0,
     requests: [
       {
@@ -96,23 +117,9 @@ function populatedEvidenceView() {
         regime_horizon_coverage: 'available',
       },
     ],
-    coverage_cohorts: [
-      {
-        symbol: 'BTC-USDT',
-        strategy: 'live-momentum',
-        profile_id: 'profile-a',
-        regime: 'trend',
-        horizon: '5m',
-        coverage_scope: 'symbol_strategy_profile_regime_horizon',
-        coverage_status: 'stale',
-        gap_reason: 'Effective sample size remains below evaluator requirement',
-        sample_count: 12,
-        effective_sample_size: 4.5,
-        last_sample_timestamp_ms: 30_000,
-        last_sample_age_ms: 30_000,
-        regime_horizon_coverage: 'available',
-      },
-    ],
+    coverage_cohorts: duplicateCohort
+      ? [coverageCohort, { ...coverageCohort }]
+      : [coverageCohort],
   };
   const summary: LearningSummary[] = [
     {
@@ -141,6 +148,91 @@ function populatedEvidenceView() {
 }
 
 describe('LearningEvidenceView', () => {
+  it('renders duplicate identical coverage cohorts without React key collisions or dropping rows', () => {
+    const view = populatedEvidenceView(true);
+    assert.equal(view.cohorts?.length, 2);
+    assert.notEqual(view.cohorts?.[0]?.id, view.cohorts?.[1]?.id);
+    const errors: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) =>
+      errors.push(args.map(String).join(' '));
+    try {
+      const html = renderToStaticMarkup(
+        createElement(LearningEvidenceView, { view, tab: 'evidence' }),
+      );
+      assert.equal(
+        (html.match(/<strong>BTC-USDT · live-momentum<\/strong>/g) ?? [])
+          .length,
+        2,
+      );
+    } finally {
+      console.error = originalError;
+    }
+    assert.doesNotMatch(errors.join('\n'), /same key|unique "key" prop/i);
+  });
+
+  it('keeps repeated acquisition cohort rows keyed by their source creation timestamp', () => {
+    const shared = {
+      symbol: 'BTC-USDT',
+      strategy: 'live-momentum',
+      profile_id: 'profile-a',
+      regime: 'trend',
+      horizon: '5m',
+      status: 'pending',
+      attempts: 1,
+      updated_at_ms: 2_000,
+      next_attempt_at_ms: 0,
+      reason: null,
+    };
+    const response: EvidenceRequestsResponse = {
+      as_of_ms: 3_000,
+      total_count: 2,
+      omitted_count: 0,
+      total_coverage_cohorts: 0,
+      omitted_coverage_cohorts: 0,
+      coverage_cohorts: [],
+      requests: [
+        {
+          request: { ...shared, created_at_ms: 1_000 },
+          as_of_ms: 3_000,
+          coverage_scope: 'symbol_strategy_profile_regime_horizon',
+          coverage_status: 'missing',
+          gap_reason: null,
+          sample_count: 0,
+          effective_sample_size: 0,
+          last_sample_timestamp_ms: null,
+          last_sample_age_ms: null,
+          regime_horizon_coverage: 'measured',
+        },
+        {
+          request: { ...shared, created_at_ms: 1_500 },
+          as_of_ms: 3_000,
+          coverage_scope: 'symbol_strategy_profile_regime_horizon',
+          coverage_status: 'stale',
+          gap_reason: null,
+          sample_count: 0,
+          effective_sample_size: 0,
+          last_sample_timestamp_ms: null,
+          last_sample_age_ms: null,
+          regime_horizon_coverage: 'measured',
+        },
+      ],
+    };
+    const errors: string[] = [];
+    const originalError = console.error;
+    console.error = (...args: unknown[]) =>
+      errors.push(args.map(String).join(' '));
+    try {
+      const html = renderToStaticMarkup(
+        createElement(EvidenceCoveragePanel, { response }),
+      );
+      assert.equal((html.match(/BTC-USDT · live-momentum/g) ?? []).length, 2);
+    } finally {
+      console.error = originalError;
+    }
+    assert.doesNotMatch(errors.join('\n'), /same key|unique "key" prop/i);
+  });
+
   it('renders missing contracts as unavailable rather than zero', () => {
     const view = emptyEvidenceView();
     assert.equal(view.profilesMonitored, null);
@@ -193,6 +285,10 @@ describe('LearningEvidenceView', () => {
     assert.match(activityMarkup, /Completed; evidence acceptance is separate/);
     assert.match(evidenceMarkup, /Raw N/);
     assert.match(evidenceMarkup, /Effective N/);
+    assert.match(evidenceMarkup, /Profile-linked trade samples[\s\S]*?3/);
+    assert.match(evidenceMarkup, /Reported coverage gap rows[\s\S]*?1/);
+    assert.match(evidenceMarkup, /Strict ready[\s\S]*?Unavailable/);
+    assert.match(evidenceMarkup, /Effective gain \/ 24h[\s\S]*?Unavailable/);
     assert.match(historyMarkup, /Reported outcomes/);
     assert.match(historyMarkup, /12/);
     assert.match(
@@ -202,5 +298,21 @@ describe('LearningEvidenceView', () => {
     assert.match(historyMarkup, /not accepted independent gain/);
     assert.doesNotMatch(historyMarkup, /99 Scout outcomes/);
     assert.match(promotionMarkup, /Promotion status unavailable/);
+  });
+
+  it('marks returned gap-row counts as partial when coverage rows were omitted', () => {
+    const view = populatedEvidenceView();
+    view.omittedCohorts = 4;
+    const html = renderToStaticMarkup(
+      createElement(LearningEvidenceView, { view, tab: 'evidence' }),
+    );
+    assert.match(
+      html,
+      /Returned cohort rows only; some coverage rows were omitted/,
+    );
+    assert.doesNotMatch(
+      html,
+      /data-tone="positive"><dt[^>]*>Reported coverage gap rows/,
+    );
   });
 });

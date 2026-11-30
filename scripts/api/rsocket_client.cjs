@@ -35,7 +35,8 @@ const allowedRoutes = {
     "/status",
     "/decision-snapshot",
     "/evidence-requests",
-    "/evidence-gains"
+    "/evidence-gains",
+    "/scout-feedback-ingress"
   ],
   "autotrader": [
     "/internal/learning-feedback-queues",
@@ -217,6 +218,7 @@ async function main() {
                 const auditStages = new Set([
                     'decision', 'strategy_rejection', 'strategy:evaluation',
                     'entry', 'entry_fill', 'entry_status', 'exit_fill',
+                    'decision_queue_loss_watermark',
                     'dated_carry_entry', 'dated_carry_exit',
                     'dated_carry_signal_entry', 'dated_carry_signal_settlement'
                 ]);

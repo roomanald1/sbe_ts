@@ -232,6 +232,55 @@ pub struct StrategyDefinition {
     parameter_specs: fn() -> Vec<StrategyParameterSpec>,
 }
 
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct StrategyGateMeasurement {
+    pub gate_id: String,
+    pub observed: Option<f64>,
+    pub operator: String,
+    pub required: f64,
+    pub unit: Option<String>,
+    pub status: String,
+}
+
+pub(crate) fn strategy_gate_measurement(
+    gate_id: &str,
+    observed: Option<f64>,
+    operator: &str,
+    required: f64,
+) -> StrategyGateMeasurement {
+    let observed = observed.filter(|value| value.is_finite());
+    let status = observed.map_or("unavailable", |value| {
+        let passed = match operator {
+            ">=" => value >= required,
+            ">" => value > required,
+            "<=" => value <= required,
+            _ => false,
+        };
+        if passed { "passed" } else { "failed" }
+    });
+    StrategyGateMeasurement {
+        gate_id: gate_id.to_owned(),
+        observed,
+        operator: operator.to_owned(),
+        required,
+        unit: None,
+        status: status.to_owned(),
+    }
+}
+
+fn strategy_gate_measurement_with_unit(
+    gate_id: &str,
+    observed: Option<f64>,
+    operator: &str,
+    required: f64,
+    unit: &str,
+) -> StrategyGateMeasurement {
+    let mut measurement = strategy_gate_measurement(gate_id, observed, operator, required);
+    measurement.unit = Some(unit.to_owned());
+    measurement
+}
+
 fn strategy_decision_rejection_reason(
     strategy: Strategy,
     input: &StrategySignal<'_>,
@@ -716,6 +765,167 @@ impl Strategy {
         }
         walk_forward_rejection_reason(self, input)
     }
+    /// Return exact source-backed measurements for entry rejection gates that
+    /// have a structured input and requirement in this evaluator.
+    pub fn entry_rejection_gate_measurements(
+        self,
+        input: &StrategySignal<'_>,
+    ) -> Vec<StrategyGateMeasurement> {
+        let Some(signal) = input.signal else {
+            return Vec::new();
+        };
+        let strength = strategy_parameter_value(
+            input.parameters,
+            StrategyParameterKey::MinimumSignalStrength,
+        )
+        .filter(|value| value.is_finite());
+        let strength_gate = strength.map(|required| {
+            strategy_gate_measurement("strength_floor", Some(signal.strength), ">=", required)
+        });
+        if self == Self::LiveRangeMeanReversion {
+            let (minimum_probability, edge_fraction) =
+                strategy_live_range_mean_reversion::evaluate::rejection_thresholds();
+            let mut gates = vec![strategy_gate_measurement(
+                "range_probability_floor",
+                signal.ranging_probability,
+                ">=",
+                minimum_probability,
+            )];
+            let (operator, required) = match signal.direction.as_str() {
+                "bullish" => ("<=", edge_fraction),
+                "bearish" => (">=", 1.0 - edge_fraction),
+                _ => (">=", 0.0),
+            };
+            if matches!(signal.direction.as_str(), "bullish" | "bearish") {
+                gates.push(strategy_gate_measurement(
+                    "range_edge_location",
+                    signal.range_location,
+                    operator,
+                    required,
+                ));
+            }
+            if let Some(strength_gate) = strength_gate {
+                gates.push(strength_gate);
+            }
+            return gates;
+        }
+        if self == Self::Trend50200 {
+            return strategy_trend_50_200::evaluate::entry_rejection_gate_measurements(input);
+        }
+        if self == Self::RiskAdjustedMonthlyMomentum {
+            return strategy_risk_adjusted_monthly_momentum::evaluate::entry_rejection_gate_measurements(input);
+        }
+        let mut gates = strength_gate.into_iter().collect::<Vec<_>>();
+        let side = match input.direction {
+            Some(SignalDirection::Long) => Some(1.0),
+            Some(SignalDirection::Short) => Some(-1.0),
+            None => None,
+        };
+        match self {
+            Self::LiveMomentum => {
+                if let Some(required) = regime_conditioned_parameter_value(
+                    signal,
+                    input.parameters,
+                    StrategyParameterKey::MinimumMomentum,
+                )
+                .filter(|value| value.is_finite())
+                {
+                    gates.push(strategy_gate_measurement_with_unit(
+                        "momentum_floor",
+                        side.zip(signal.components.momentum_10s_percent)
+                            .map(|(side, value)| side * value),
+                        ">",
+                        required,
+                        "percent",
+                    ));
+                }
+            }
+            Self::LiveTradeFlow => {
+                if let Some(required) = regime_conditioned_parameter_value(
+                    signal,
+                    input.parameters,
+                    StrategyParameterKey::MinimumFlowImbalance,
+                )
+                .filter(|value| value.is_finite())
+                {
+                    gates.push(strategy_gate_measurement_with_unit(
+                        "trade_flow_imbalance_floor",
+                        side.zip(signal.components.trade_flow_imbalance)
+                            .map(|(side, value)| side * value),
+                        ">=",
+                        required,
+                        "ratio",
+                    ));
+                }
+                if strategy_live_trade_flow::evaluate::requires_price_confirmation(signal) {
+                    gates.push(strategy_gate_measurement_with_unit(
+                        "trade_flow_price_confirmation",
+                        side.zip(signal.components.momentum_10s_percent)
+                            .map(|(side, value)| side * value),
+                        ">",
+                        0.0,
+                        "percent",
+                    ));
+                }
+            }
+            Self::LiveOrderBook => {
+                if let Some(required) = regime_conditioned_parameter_value(
+                    signal,
+                    input.parameters,
+                    StrategyParameterKey::MinimumBookImbalance,
+                )
+                .filter(|value| value.is_finite())
+                {
+                    gates.push(strategy_gate_measurement_with_unit(
+                        "order_book_imbalance_floor",
+                        side.zip(signal.components.book_imbalance)
+                            .map(|(side, value)| side * value),
+                        ">=",
+                        required,
+                        "ratio",
+                    ));
+                }
+            }
+            Self::LiveAbsorptionPressure => {
+                if let Some(required) = regime_conditioned_parameter_value(
+                    signal,
+                    input.parameters,
+                    StrategyParameterKey::MinimumAbsorptionPressure,
+                )
+                .filter(|value| value.is_finite())
+                {
+                    gates.push(strategy_gate_measurement_with_unit(
+                        "opposing_absorption_pressure_floor",
+                        side.zip(signal.components.pressure_without_price_move)
+                            .map(|(side, value)| -side * value),
+                        ">=",
+                        required,
+                        "ratio",
+                    ));
+                }
+            }
+            Self::LiveVwapDislocation => {
+                if let Some(required) = regime_conditioned_parameter_value(
+                    signal,
+                    input.parameters,
+                    StrategyParameterKey::MinimumVwapDislocationBps,
+                )
+                .filter(|value| value.is_finite())
+                {
+                    gates.push(strategy_gate_measurement_with_unit(
+                        "vwap_dislocation_floor",
+                        side.zip(signal.components.mispricing_vs_vwap_bps)
+                            .map(|(side, value)| side * value),
+                        ">=",
+                        required,
+                        "bps",
+                    ));
+                }
+            }
+            _ => {}
+        }
+        gates
+    }
     pub fn contract(self) -> StrategyContract {
         (self.definition().contract)()
     }
@@ -1146,6 +1356,232 @@ mod strategy_signal_contract_tests {
                 strategy.as_str()
             );
         }
+    }
+
+    #[test]
+    fn strategy_rejection_measurements_preserve_strength_and_range_probability_sources() {
+        let parameters = BTreeMap::from([(
+            StrategyParameterKey::MinimumSignalStrength
+                .as_str()
+                .to_owned(),
+            0.30,
+        )]);
+        let strength_signal = Signal {
+            symbol: "XRP-USDT".to_owned(),
+            direction: "bullish".to_owned(),
+            strength: 0.119,
+            timestamp: 1,
+            stale: false,
+            score: 0.5,
+            ranging_probability: None,
+            range_location: None,
+            components: SignalComponents::default(),
+            strategy_candidate: true,
+            strategy: None,
+            strategy_decision: None,
+            market_regime: None,
+            market_state: None,
+            news_attribution: None,
+            entry_gate: None,
+        };
+        let strength_input = StrategySignal::entry(&strength_signal, &parameters);
+        let strength = Strategy::LiveMomentum
+            .entry_rejection_gate_measurements(&strength_input)
+            .into_iter()
+            .find(|gate| gate.gate_id == "strength_floor")
+            .unwrap();
+        assert_eq!(strength.observed, Some(0.119));
+        assert_eq!(strength.required, 0.30);
+        assert_eq!(strength.operator, ">=");
+        assert_eq!(strength.status, "failed");
+
+        let range_signal = Signal {
+            strength: 1.0,
+            ranging_probability: Some(0.35),
+            range_location: Some(0.05),
+            ..strength_signal
+        };
+        let range_input = StrategySignal::entry(&range_signal, &parameters);
+        let range =
+            Strategy::LiveRangeMeanReversion.entry_rejection_gate_measurements(&range_input);
+        assert_eq!(range[0].gate_id, "range_probability_floor");
+        assert_eq!(range[0].observed, Some(0.35));
+        assert_eq!(range[0].required, 0.70);
+        assert_eq!(range[0].status, "failed");
+        assert_eq!(range[1].gate_id, "range_edge_location");
+        assert_eq!(range[1].status, "passed");
+        assert_eq!(range[2].gate_id, "strength_floor");
+        assert_eq!(range[2].status, "passed");
+    }
+
+    #[test]
+    fn live_strategy_rejection_measurements_use_structured_directional_features() {
+        let parameters = BTreeMap::from([
+            (
+                StrategyParameterKey::MinimumSignalStrength
+                    .as_str()
+                    .to_owned(),
+                0.30,
+            ),
+            (
+                StrategyParameterKey::MinimumMomentum.as_str().to_owned(),
+                0.02,
+            ),
+            (
+                StrategyParameterKey::MinimumFlowImbalance
+                    .as_str()
+                    .to_owned(),
+                0.30,
+            ),
+            (
+                StrategyParameterKey::MinimumBookImbalance
+                    .as_str()
+                    .to_owned(),
+                0.25,
+            ),
+            (
+                StrategyParameterKey::MinimumAbsorptionPressure
+                    .as_str()
+                    .to_owned(),
+                0.40,
+            ),
+            (
+                StrategyParameterKey::MinimumVwapDislocationBps
+                    .as_str()
+                    .to_owned(),
+                4.0,
+            ),
+        ]);
+        let make_signal =
+            |direction: &str, components: SignalComponents, regime: Option<&str>| Signal {
+                range_location: None,
+                symbol: "BTC-USDT".into(),
+                direction: direction.into(),
+                strength: 1.0,
+                timestamp: 1,
+                stale: false,
+                score: 1.0,
+                ranging_probability: None,
+                components,
+                strategy_candidate: true,
+                strategy: None,
+                strategy_decision: None,
+                market_regime: regime.map(str::to_owned),
+                market_state: None,
+                news_attribution: None,
+                entry_gate: None,
+            };
+        let measure = |strategy: Strategy, signal: &Signal, gate_id: &str| {
+            let input = StrategySignal::entry(signal, &parameters);
+            strategy
+                .entry_rejection_gate_measurements(&input)
+                .into_iter()
+                .find(|measurement| measurement.gate_id == gate_id)
+                .unwrap_or_else(|| panic!("missing structured gate {gate_id}"))
+        };
+
+        let momentum = make_signal(
+            "bearish",
+            SignalComponents {
+                momentum_10s_percent: Some(-0.03),
+                ..Default::default()
+            },
+            None,
+        );
+        let gate = measure(Strategy::LiveMomentum, &momentum, "momentum_floor");
+        assert_eq!(gate.observed, Some(0.03));
+        assert_eq!(gate.operator, ">");
+        assert_eq!(gate.required, 0.02);
+        assert_eq!(gate.unit.as_deref(), Some("percent"));
+        assert_eq!(gate.status, "passed");
+
+        let trade_flow = make_signal(
+            "bullish",
+            SignalComponents {
+                trade_flow_imbalance: Some(0.20),
+                momentum_10s_percent: Some(-0.01),
+                ..Default::default()
+            },
+            Some("range"),
+        );
+        let flow_gate = measure(
+            Strategy::LiveTradeFlow,
+            &trade_flow,
+            "trade_flow_imbalance_floor",
+        );
+        assert_eq!(flow_gate.observed, Some(0.20));
+        assert_eq!(flow_gate.operator, ">=");
+        assert_eq!(flow_gate.required, 0.30);
+        assert_eq!(flow_gate.unit.as_deref(), Some("ratio"));
+        assert_eq!(flow_gate.status, "failed");
+        let confirmation_gate = measure(
+            Strategy::LiveTradeFlow,
+            &trade_flow,
+            "trade_flow_price_confirmation",
+        );
+        assert_eq!(confirmation_gate.observed, Some(-0.01));
+        assert_eq!(confirmation_gate.operator, ">");
+        assert_eq!(confirmation_gate.required, 0.0);
+        assert_eq!(confirmation_gate.status, "failed");
+
+        let order_book = make_signal(
+            "bearish",
+            SignalComponents {
+                book_imbalance: Some(-0.10),
+                ..Default::default()
+            },
+            None,
+        );
+        let gate = measure(
+            Strategy::LiveOrderBook,
+            &order_book,
+            "order_book_imbalance_floor",
+        );
+        assert_eq!(gate.observed, Some(0.10));
+        assert_eq!(gate.required, 0.25);
+        assert_eq!(gate.unit.as_deref(), Some("ratio"));
+        assert_eq!(gate.status, "failed");
+
+        let absorption = make_signal(
+            "bullish",
+            SignalComponents {
+                pressure_without_price_move: Some(-0.25),
+                ..Default::default()
+            },
+            None,
+        );
+        let gate = measure(
+            Strategy::LiveAbsorptionPressure,
+            &absorption,
+            "opposing_absorption_pressure_floor",
+        );
+        assert_eq!(gate.observed, Some(0.25));
+        assert_eq!(gate.required, 0.40);
+        assert_eq!(gate.unit.as_deref(), Some("ratio"));
+        assert_eq!(gate.status, "failed");
+
+        let vwap = make_signal(
+            "bearish",
+            SignalComponents {
+                mispricing_vs_vwap_bps: Some(-3.0),
+                ..Default::default()
+            },
+            None,
+        );
+        let gate = measure(
+            Strategy::LiveVwapDislocation,
+            &vwap,
+            "vwap_dislocation_floor",
+        );
+        assert_eq!(gate.observed, Some(3.0));
+        assert_eq!(gate.required, 4.0);
+        assert_eq!(gate.unit.as_deref(), Some("bps"));
+        assert_eq!(gate.status, "failed");
+
+        let missing_momentum = make_signal("bullish", SignalComponents::default(), None);
+        let gate = measure(Strategy::LiveMomentum, &missing_momentum, "momentum_floor");
+        assert_eq!(gate.observed, None);
+        assert_eq!(gate.status, "unavailable");
     }
 
     #[test]

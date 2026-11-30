@@ -1,8 +1,8 @@
-use anyhow::{bail, Context};
-use axum::{body::Body, Router};
-use futures_util::{stream, Stream, StreamExt};
+use anyhow::{Context, bail};
+use axum::{Router, body::Body};
+use futures_util::{Stream, StreamExt, stream};
 use http_body_util::BodyExt;
-use rsocket_rust::{prelude::*, utils::EchoRSocket, Client};
+use rsocket_rust::{Client, prelude::*, utils::EchoRSocket};
 use rsocket_rust_transport_websocket::{WebsocketClientTransport, WebsocketServerTransport};
 use rusqlite::OptionalExtension;
 use sha2::Digest;
@@ -14,17 +14,17 @@ use std::{
     time::Duration,
 };
 use strategy::{
+    MAX_REPLAY_SIGNALS, ScoutCandidateBatch, ScoutCandidateBatchDurableResult,
+    ScoutCandidateBatchResult, ScoutCoordinatorRequest, ScoutCoordinatorResponse,
+    ScoutCoordinatorRouteCommand, ScoutCoordinatorRouteResult, ScoutDataUpdate,
+    ScoutFeedbackAcknowledgement, ScoutStreamEnvelope, ScoutStreamSubscription,
+    ScoutWorkAssignment, ScoutWorkDecision, ScoutWorkMode, ScoutWorkResult, ScoutWorkerHttpMethod,
+    ScoutWorkerRequest, ScoutWorkerResponse, ScoutWorkerRouteCommand, ScoutWorkerRouteResult,
+    Strategy, StrategyProfile, StrategyReplayPoint, StrategyReplayRequest, StrategyReplayResponse,
     canonical_scout_candidate_batch_payload_hash, hex_scout_candidate_batch_payload_hash,
     request_scout_service_route_with_timeouts, serialize_scout_candidate_batch_durable,
-    ScoutCandidateBatch, ScoutCandidateBatchDurableResult, ScoutCandidateBatchResult,
-    ScoutCoordinatorRequest, ScoutCoordinatorResponse, ScoutCoordinatorRouteCommand,
-    ScoutCoordinatorRouteResult, ScoutDataUpdate, ScoutFeedbackAcknowledgement,
-    ScoutStreamEnvelope, ScoutStreamSubscription, ScoutWorkAssignment, ScoutWorkDecision,
-    ScoutWorkMode, ScoutWorkResult, ScoutWorkerHttpMethod, ScoutWorkerRequest, ScoutWorkerResponse,
-    ScoutWorkerRouteCommand, ScoutWorkerRouteResult, Strategy, StrategyProfile,
-    StrategyReplayPoint, StrategyReplayRequest, StrategyReplayResponse, MAX_REPLAY_SIGNALS,
 };
-use tokio::sync::{broadcast, oneshot, Mutex as AsyncMutex, Semaphore};
+use tokio::sync::{Mutex as AsyncMutex, Semaphore, broadcast, oneshot};
 use tower::ServiceExt;
 
 use crate::ServiceState;
@@ -39,8 +39,15 @@ const DEFAULT_OUTCOMES_WORKER_TIMEOUT_MS: usize = 60_000;
 // Replay reads walk durable per-worker SQLite history and can be much slower
 // than the small live coordinator routes, especially during concurrent scans.
 const DEFAULT_REPLAY_WORKER_TIMEOUT_MS: usize = 120_000;
-const DEFAULT_DECISION_FUNNEL_WORKER_TIMEOUT_MS: usize = 8_000;
-const MAX_SCOUT_WORKER_ROUTE_FANOUT: usize = 8;
+// Exact bounded SQLite aggregates on the durable Scout populations are more
+// expensive than the live worker snapshot routes, especially over 7 days.
+// Keep the fanout window long enough to return complete aggregate totals while
+// leaving detail byte/page caps as the separate response bound.
+const DEFAULT_DECISION_FUNNEL_WORKER_TIMEOUT_MS: usize = 20_000;
+// There is at most one configured endpoint per Strategy. Keep this above the
+// strategy catalog size so a slow worker cannot force /outcomes into serial
+// waves while still keeping an explicit upper bound on concurrent requests.
+const MAX_SCOUT_WORKER_ROUTE_FANOUT: usize = 32;
 const MAX_REPLAY_TOTAL_SIGNALS: usize = 10_000;
 const MAX_REPLAY_TOTAL_PAGES: usize = 128;
 const MAX_REPLAY_TOTAL_RECORDS_SCANNED: usize = 524_288;
@@ -1362,6 +1369,13 @@ impl ScoutCoordinator {
                         format!("no RSocket worker configured for {}", strategy.as_str())
                     })?;
                 let candidate = candidates_for_profile(signal, &profile)?;
+                let source_insight_event_id = signal
+                    .get("source_insight_event_id")
+                    .and_then(serde_json::Value::as_str)
+                    .filter(|event_id| {
+                        strategy::core::feedback::valid_source_insight_event_id(event_id)
+                    })
+                    .map(str::to_owned);
                 for candidate in candidate {
                     let candidate = candidate_with_learning_lineage(candidate, &profile);
                     let direction = candidate["direction"].as_str().unwrap_or("neutral");
@@ -1396,6 +1410,8 @@ impl ScoutCoordinator {
                         .or_else(|| signal["market_regime"].as_str())
                         .filter(|value| matches!(*value, "range" | "trend" | "volatile" | "mixed"))
                         .unwrap_or("unknown");
+                    let canonical_regime =
+                        matches!(regime, "range" | "trend" | "volatile" | "mixed");
                     let direction_scope = candidate
                         .get("direction")
                         .or_else(|| signal.get("direction"))
@@ -1421,10 +1437,11 @@ impl ScoutCoordinator {
                                 .is_none_or(|horizon| horizon == scope.horizon_seconds)
                     }) {
                         let horizon = scope.horizon_seconds.to_string();
-                        let evidence_key = crate::evidence_request_key_with_direction(
+                        let evidence_key = crate::evidence_request_key_for_profile_with_direction(
                             &profile.symbol,
                             &profile.strategy,
                             &profile.profile_id,
+                            profile.version,
                             regime,
                             &horizon,
                             Some(direction_scope),
@@ -1433,11 +1450,13 @@ impl ScoutCoordinator {
                             continue;
                         }
                         let previous_request = state.evidence_requests.get(&evidence_key).cloned();
-                        let _ = crate::schedule_evidence_request_with_direction(
+                        let _ = crate::schedule_evidence_request_for_profile_with_direction(
                             &mut state,
                             &profile.symbol,
                             &profile.strategy,
                             &profile.profile_id,
+                            Some(profile.version),
+                            source_insight_event_id.as_deref(),
                             regime,
                             &horizon,
                             Some(direction_scope),
@@ -1484,11 +1503,14 @@ impl ScoutCoordinator {
                                 None
                             };
                         let should_schedule_evidence = evidence_permit.is_some()
-                            && evidence_requests_scheduled < MAX_EVIDENCE_REQUESTS_PER_BATCH;
-                        let evidence_key = crate::evidence_request_key_with_direction(
+                            && evidence_requests_scheduled < MAX_EVIDENCE_REQUESTS_PER_BATCH
+                            && canonical_regime
+                            && source_insight_event_id.is_some();
+                        let evidence_key = crate::evidence_request_key_for_profile_with_direction(
                             &profile.symbol,
                             &profile.strategy,
                             &profile.profile_id,
+                            profile.version,
                             regime,
                             &horizon,
                             Some(direction_scope),
@@ -1496,11 +1518,13 @@ impl ScoutCoordinator {
                         let evidence_request_id = if should_schedule_evidence {
                             let previous_request =
                                 state.evidence_requests.get(&evidence_key).cloned();
-                            let id = crate::schedule_evidence_request_with_direction(
+                            let id = crate::schedule_evidence_request_for_profile_with_direction(
                                 &mut state,
                                 &profile.symbol,
                                 &profile.strategy,
                                 &profile.profile_id,
+                                Some(profile.version),
+                                source_insight_event_id.as_deref(),
                                 regime,
                                 &horizon,
                                 Some(direction_scope),
@@ -3008,6 +3032,7 @@ fn learning_route_allowed(path: &str, method: ScoutWorkerHttpMethod) -> bool {
             | (ScoutWorkerHttpMethod::Get, "/summary")
             | (ScoutWorkerHttpMethod::Get, "/evidence-requests")
             | (ScoutWorkerHttpMethod::Get, "/evidence-gains")
+            | (ScoutWorkerHttpMethod::Get, "/scout-feedback-ingress")
             | (ScoutWorkerHttpMethod::Get, "/scout-replay/paired-returns")
             | (ScoutWorkerHttpMethod::Get, "/scout-replay/runs")
             | (ScoutWorkerHttpMethod::Post, "/profiles")
@@ -3555,10 +3580,12 @@ fn aggregate_outcomes(
                 "flats",
                 "unavailable",
             ] {
-                summaries[group][key] = serde_json::json!(summaries[group][key]
-                    .as_u64()
-                    .unwrap_or_default()
-                    .saturating_add(body["summary"][group][key].as_u64().unwrap_or_default()));
+                summaries[group][key] = serde_json::json!(
+                    summaries[group][key]
+                        .as_u64()
+                        .unwrap_or_default()
+                        .saturating_add(body["summary"][group][key].as_u64().unwrap_or_default())
+                );
             }
         }
     }
@@ -3749,9 +3776,11 @@ fn candidates_for_profile(
             Strategy::LiveTradeFlow => vec![components["trade_flow_imbalance"].as_f64()],
             Strategy::LiveOrderBook => vec![components["book_imbalance"].as_f64()],
             Strategy::LiveVwapDislocation => vec![components["mispricing_vs_vwap_bps"].as_f64()],
-            Strategy::LiveAbsorptionPressure => vec![components["pressure_without_price_move"]
-                .as_f64()
-                .map(|value| -value)],
+            Strategy::LiveAbsorptionPressure => vec![
+                components["pressure_without_price_move"]
+                    .as_f64()
+                    .map(|value| -value),
+            ],
             _ => Vec::new(),
         };
         let directions = values
@@ -3850,6 +3879,9 @@ fn profile_direction_horizon_scopes(
     regime: &str,
     direction: &str,
 ) -> Vec<ProfileDirectionHorizonScope> {
+    if !matches!(regime, "range" | "trend" | "volatile" | "mixed") {
+        return Vec::new();
+    }
     let prefix = format!(
         "{}|{}|profile:{}|regime:{}|horizon:",
         profile.symbol, profile.strategy, profile.profile_id, regime
@@ -3869,7 +3901,9 @@ fn profile_direction_horizon_scopes(
         let Ok(horizon_seconds) = horizon.parse::<u64>() else {
             continue;
         };
-        if horizon_seconds == 0 || horizon_seconds.to_string() != horizon {
+        if !supported_scout_outcome_horizon(horizon_seconds)
+            || horizon_seconds.to_string() != horizon
+        {
             continue;
         }
         let Some(freshness) = coverage["freshnessStatus"].as_str() else {
@@ -3888,6 +3922,10 @@ fn profile_direction_horizon_scopes(
             },
         )
         .collect()
+}
+
+fn supported_scout_outcome_horizon(horizon_seconds: u64) -> bool {
+    matches!(horizon_seconds, 60 | 300 | 900 | 3_600)
 }
 
 fn context_walk_forward_coverage(
@@ -4378,7 +4416,7 @@ impl RSocket for CoordinatorResponder {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{variant_key, LearningState, RegisteredProfile};
+    use crate::{LearningState, RegisteredProfile, variant_key};
     use std::path::PathBuf;
     use std::sync::{Arc, Mutex as StdMutex};
     use strategy::StrategyProfile;
@@ -4870,10 +4908,12 @@ mod tests {
                 rusqlite::params![vec![1_u8; 32], MAX_CANDIDATE_BATCH_RECEIPT_BYTES as i64],
             )
             .unwrap();
-        assert!(coordinator
-            .begin_candidate_batch_receipt("over-cap", &[2; 32], &[3; 32], b"[]", b"[]")
-            .await
-            .is_err());
+        assert!(
+            coordinator
+                .begin_candidate_batch_receipt("over-cap", &[2; 32], &[3; 32], b"[]", b"[]")
+                .await
+                .is_err()
+        );
         drop(coordinator);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
@@ -4928,10 +4968,12 @@ mod tests {
             coverage["quantitative_eligibility"],
             "blocked_pending_directional_fold_validation"
         );
-        assert!(coverage["evidence_request_dimensions"]
-            .as_array()
-            .unwrap()
-            .contains(&serde_json::json!("direction")));
+        assert!(
+            coverage["evidence_request_dimensions"]
+                .as_array()
+                .unwrap()
+                .contains(&serde_json::json!("direction"))
+        );
         let long = contexts
             .iter()
             .find(|row| row["context_id"] == "long:trend:BTC-USDT:live-momentum")
@@ -4963,17 +5005,21 @@ mod tests {
             "profile_regime_request_present_direction_unscoped"
         );
         assert_eq!(long["matching_profile_request_count"], 2);
-        assert!(long["matching_profile_requests"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|request| request["direction_scope"] == "long"
-                && request["horizon_seconds"] == "60"));
-        assert!(long["matching_profile_requests"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|request| request["direction_scope"] == "unscoped"));
+        assert!(
+            long["matching_profile_requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|request| request["direction_scope"] == "long"
+                    && request["horizon_seconds"] == "60")
+        );
+        assert!(
+            long["matching_profile_requests"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|request| request["direction_scope"] == "unscoped")
+        );
         assert_eq!(
             range["context_acquisition_status"],
             "no_matching_profile_regime_request"
@@ -5113,6 +5159,15 @@ mod tests {
     }
 
     #[test]
+    fn worker_route_fanout_capacity_covers_the_strategy_catalog() {
+        let strategy_count = Strategy::all().count();
+        assert!(
+            strategy_count <= MAX_SCOUT_WORKER_ROUTE_FANOUT,
+            "all configured Scout workers must fit in one concurrent fanout wave"
+        );
+    }
+
+    #[test]
     fn decision_funnel_fanout_preserves_per_strategy_populations_and_partial_coverage() {
         let command = ScoutCoordinatorRouteCommand {
             request_id: "funnel-aggregate-test".into(),
@@ -5164,8 +5219,7 @@ mod tests {
             "live-momentum"
         );
         assert_eq!(
-            response.body["byStrategy"]["live-momentum"]["data"]["populations"]["planner"]
-                ["requests"],
+            response.body["byStrategy"]["live-momentum"]["data"]["populations"]["planner"]["requests"],
             2
         );
         assert_eq!(
@@ -5217,6 +5271,14 @@ mod tests {
         assert!(learning_route_allowed(
             "/evidence-gains",
             ScoutWorkerHttpMethod::Get
+        ));
+        assert!(learning_route_allowed(
+            "/scout-feedback-ingress",
+            ScoutWorkerHttpMethod::Get
+        ));
+        assert!(!learning_route_allowed(
+            "/scout-feedback-ingress",
+            ScoutWorkerHttpMethod::Post
         ));
         assert!(!learning_route_allowed(
             "/evidence-gains",
@@ -5672,6 +5734,10 @@ mod tests {
                 },
             ]
         );
+        assert!(
+            profile_direction_horizon_scopes(&priority_snapshot, &profile, "unknown", "long")
+                .is_empty()
+        );
     }
 
     #[tokio::test]
@@ -5794,14 +5860,15 @@ mod tests {
         );
         assert_eq!(response.assignments[0].candidate["timestamp"], 123);
         assert_eq!(
-            response.assignments[0].candidate["strategy_decision"]["strategy_parameters"]
-                ["minimum_momentum"],
+            response.assignments[0].candidate["strategy_decision"]["strategy_parameters"]["minimum_momentum"],
             0.6
         );
-        assert!(response.assignments[0]
-            .candidate
-            .get("components")
-            .is_none());
+        assert!(
+            response.assignments[0]
+                .candidate
+                .get("components")
+                .is_none()
+        );
     }
 
     #[tokio::test]
@@ -5824,10 +5891,11 @@ mod tests {
             },
         );
         for horizon in ["60", "300"] {
-            let request_key = crate::evidence_request_key_with_direction(
+            let request_key = crate::evidence_request_key_for_profile_with_direction(
                 "BTC-USDT",
                 "live-momentum",
                 "profile-v2",
+                2,
                 "trend",
                 horizon,
                 Some("long"),
@@ -5838,6 +5906,8 @@ mod tests {
                     symbol: "BTC-USDT".into(),
                     strategy: "live-momentum".into(),
                     profile_id: "profile-v2".into(),
+                    profile_version: Some(2),
+                    source_insight_event_id: Some("insights-event:targeted-batch".into()),
                     regime: "trend".into(),
                     horizon: horizon.into(),
                     direction_scope: Some("long".into()),
@@ -5890,6 +5960,7 @@ mod tests {
                 signals: vec![serde_json::json!({
                     "symbol":"BTC-USDT", "strategy":"live-momentum", "direction":"bullish",
                     "market_regime":"trend",
+                    "source_insight_event_id":"insights-event:targeted-batch",
                     "components":{"momentum_10s_percent":0.8}
                 })],
             })
@@ -5910,11 +5981,66 @@ mod tests {
         }));
         assert_eq!(received[0].candidate["horizon_seconds"], 60);
         assert_eq!(received[1].candidate["horizon_seconds"], 300);
-        assert!(received[0].assignment_id.ends_with(":bullish:60"));
-        assert!(received[1].assignment_id.ends_with(":bullish:300"));
+        assert!(received[0].assignment_id.ends_with(":v2:bullish:60"));
+        assert!(received[1].assignment_id.ends_with(":v2:bullish:300"));
         assert_ne!(received[0].assignment_id, received[1].assignment_id);
+        assert!(received.iter().all(|assignment| {
+            assignment.candidate["source_insight_event_id"] == "insights-event:targeted-batch"
+                && assignment.candidate["learning_profile_id"] == "profile-v2"
+                && assignment.candidate["learning_profile_version"] == 2
+                && assignment.candidate["learning_profile_parameters"]["minimum_momentum"] == 0.45
+        }));
 
+        drop(received);
         result_task.await.unwrap();
+        let mut state = coordinator.state.state.lock().await;
+        for result in &response.assignments {
+            let horizon = result.candidate["horizon_seconds"].as_u64().unwrap();
+            let request_id = crate::evidence_request_key_for_profile_with_direction(
+                "BTC-USDT",
+                "live-momentum",
+                "profile-v2",
+                2,
+                "trend",
+                &horizon.to_string(),
+                Some("long"),
+            );
+            assert_eq!(
+                state.evidence_requests[&request_id].status,
+                crate::EvidenceRequestStatus::Dispatched
+            );
+            let event = crate::FeedbackEvent::ScoutOutcome {
+                event_id: format!("scout:targeted-batch:horizon-{horizon}"),
+                observed_at_ms: 2_000 + horizon,
+                source_insight_event_id: result.candidate["source_insight_event_id"]
+                    .as_str()
+                    .map(str::to_owned),
+                learning_context: Some("scout:v1:long:trend:BTC-USDT:live-momentum:trade".into()),
+                market_regime: Some("trend".into()),
+                symbol: "BTC-USDT".into(),
+                strategy: "live-momentum".into(),
+                source_profile_id: result.candidate["learning_profile_id"]
+                    .as_str()
+                    .map(str::to_owned),
+                source_profile_version: result.candidate["learning_profile_version"].as_u64(),
+                horizon_seconds: Some(horizon),
+                profile_id: "profile-v2".into(),
+                parameters: BTreeMap::from([("minimum_momentum".into(), 0.45)]),
+                baseline_parameters: BTreeMap::new(),
+                comparison: strategy::ScoutComparisonMetadata::Independent,
+                specs: Vec::new(),
+                net_return_percent: 0.1,
+            };
+            assert!(crate::complete_scout_evidence_request(
+                &mut state,
+                &event,
+                3_000 + horizon
+            ));
+            assert_eq!(
+                state.evidence_requests[&request_id].status,
+                crate::EvidenceRequestStatus::Completed
+            );
+        }
     }
 
     #[test]

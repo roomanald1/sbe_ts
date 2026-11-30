@@ -234,6 +234,9 @@ pub(super) async fn accept_feedback(
     }
     train_threshold_parameters(&mut state, &event, symbol, strategy, &profile_key, &update);
     enqueue_strategy_replay(&mut state, &event);
+    if matches!(&event, FeedbackEvent::ScoutOutcome { .. }) {
+        state.scout_feedback_ingress.observe_acceptance(now_ms());
+    }
     finalize_feedback(&mut state, &event, event_id);
     let evidence_gain_changed = record_evidence_gain_event(
         &mut state,
@@ -1141,24 +1144,35 @@ fn evidence_gain_scope(
     };
     let request_id = match event {
         FeedbackEvent::ScoutOutcome {
+            source_insight_event_id: Some(source_event_id),
+            source_profile_id: Some(source_profile_id),
+            source_profile_version: Some(profile_version),
             market_regime: Some(regime),
-            comparison:
-                ScoutComparisonMetadata::Paired {
-                    horizon_seconds: Some(horizon),
-                    ..
-                },
+            horizon_seconds: Some(horizon),
             learning_context: Some(context),
             ..
-        } => crate::profiles::scout_context_direction(context, symbol, strategy, regime).map(
+        } => crate::profiles::scout_context_direction(context, symbol, strategy, regime).and_then(
             |direction| {
-                evidence_request_key_with_direction(
+                let id = crate::evidence_request_key_for_profile_with_direction(
                     symbol,
                     strategy,
-                    profile_id,
+                    source_profile_id,
+                    *profile_version,
                     regime,
                     &horizon.to_string(),
                     Some(direction),
-                )
+                );
+                state.evidence_requests.get(&id).and_then(|request| {
+                    (request.status == EvidenceRequestStatus::Dispatched
+                        && request.profile_id == *source_profile_id
+                        && request.profile_version == Some(*profile_version)
+                        && request.source_insight_event_id.as_deref()
+                            == Some(source_event_id.as_str())
+                        && request.regime == *regime
+                        && request.horizon == horizon.to_string()
+                        && request.direction_scope.as_deref() == Some(direction))
+                    .then_some(id)
+                })
             },
         ),
         FeedbackEvent::TradeOutcome {
@@ -1258,13 +1272,18 @@ fn record_evidence_gain_event(
                 lineage.is_some(),
             )
         }
-        FeedbackEvent::ScoutOutcome { event_id, .. } => (
+        FeedbackEvent::ScoutOutcome {
+            event_id,
+            source_insight_event_id,
+            source_profile_version,
+            ..
+        } => (
             event_id.clone(),
-            Some(event_id.clone()),
+            source_insight_event_id.clone(),
             None,
             None,
             None,
-            None,
+            *source_profile_version,
             None,
             "unknown",
             false,
@@ -2312,14 +2331,14 @@ mod tests {
         FeedbackEvent::ScoutOutcome {
             event_id: event_id.into(),
             observed_at_ms,
-            source_insight_event_id: None,
+            source_insight_event_id: Some("insights-event:gain-test".into()),
             learning_context: Some("scout:v1:long:trend:BTC-USDT:live-momentum:trade".into()),
             market_regime: Some("trend".into()),
             symbol: "BTC-USDT".into(),
             strategy: "live-momentum".into(),
-            source_profile_id: None,
-            source_profile_version: None,
-            horizon_seconds: None,
+            source_profile_id: Some("profile-1".into()),
+            source_profile_version: Some(7),
+            horizon_seconds: Some(300),
             profile_id: "profile-1".into(),
             parameters: BTreeMap::new(),
             baseline_parameters: BTreeMap::new(),
@@ -2333,10 +2352,11 @@ mod tests {
     }
 
     fn pending_evidence_request(now: u64) -> (String, EvidenceRequest) {
-        let request_id = evidence_request_key_with_direction(
+        let request_id = crate::evidence_request_key_for_profile_with_direction(
             "BTC-USDT",
             "live-momentum",
             "profile-1",
+            7,
             "trend",
             "300",
             Some("long"),
@@ -2347,10 +2367,12 @@ mod tests {
                 symbol: "BTC-USDT".into(),
                 strategy: "live-momentum".into(),
                 profile_id: "profile-1".into(),
+                profile_version: Some(7),
+                source_insight_event_id: Some("insights-event:gain-test".into()),
                 regime: "trend".into(),
                 horizon: "300".into(),
                 direction_scope: Some("long".into()),
-                status: EvidenceRequestStatus::Running,
+                status: EvidenceRequestStatus::Dispatched,
                 attempts: 1,
                 created_at_ms: now - 2_000,
                 updated_at_ms: now - 1_000,
@@ -2390,7 +2412,10 @@ mod tests {
     #[test]
     fn evidence_gain_event_is_idempotent_across_sqlite_restart_and_closes_exact_request() {
         let now = now_ms();
-        let event = scoped_scout_event("scout-event-1", now - 1_000);
+        let mut event = scoped_scout_event("scout-event-1", now - 1_000);
+        if let FeedbackEvent::ScoutOutcome { comparison, .. } = &mut event {
+            *comparison = ScoutComparisonMetadata::Independent;
+        }
         let (request_id, request) = pending_evidence_request(now);
         let mut state = LearningState::default();
         state.evidence_requests.insert(request_id.clone(), request);
@@ -2402,6 +2427,21 @@ mod tests {
             now,
         );
         assert_eq!(before.status, "missing");
+        let mut other_source = event.clone();
+        if let FeedbackEvent::ScoutOutcome {
+            source_insight_event_id,
+            ..
+        } = &mut other_source
+        {
+            *source_insight_event_id = Some("insights-event:other-source".into());
+        }
+        assert!(!record_evidence_gain_event(
+            &mut state,
+            &other_source,
+            before.clone(),
+            now
+        ));
+        assert!(state.evidence_gain_records.is_empty());
         add_scout_outcome(&mut state, &event);
         assert_eq!(
             state.variants.values().next().unwrap().outcomes[0]
@@ -2420,6 +2460,15 @@ mod tests {
         assert_eq!(record.sample_count_before, Some(0));
         assert_eq!(record.sample_count_after, Some(1));
         assert_eq!(record.schema_version, 2);
+        assert_eq!(
+            record.evidence_request_id.as_deref(),
+            Some(request_id.as_str())
+        );
+        assert_eq!(
+            record.source_event_id.as_deref(),
+            Some("insights-event:gain-test")
+        );
+        assert_eq!(record.profile_version, Some(7));
         assert!(record.effective_sample_size_before.is_some());
         assert!(record.effective_sample_size_after.is_some());
         assert!(
@@ -2464,7 +2513,7 @@ mod tests {
         let linked = &restarted.evidence_requests[&request_id];
         assert_eq!(
             linked.completion_source_event_id.as_deref(),
-            Some("scout-event-1")
+            Some("insights-event:gain-test")
         );
         assert!(!record_evidence_gain_request_completion(
             &mut restarted,
@@ -2478,7 +2527,7 @@ mod tests {
             recovered.evidence_requests[&request_id]
                 .completion_source_event_id
                 .as_deref(),
-            Some("scout-event-1")
+            Some("insights-event:gain-test")
         );
     }
 
@@ -3909,6 +3958,14 @@ mod tests {
             accepted_events: 2,
             minimum_live_scout_parameter_samples: 10,
             seen_event_ids: ["keep".to_owned(), "remove".to_owned()].into(),
+            scout_feedback_ingress: ScoutFeedbackIngressCounts {
+                accepted_unique_events: 7,
+                rejected_validation_attempts: 3,
+                rejected_bad_request_attempts: 1,
+                rejected_payload_too_large_attempts: 1,
+                rejected_unprocessable_attempts: 1,
+                coverage_started_at_ms: Some(123),
+            },
             ..LearningState::default()
         };
         persist(&path, &state).unwrap();
@@ -3919,6 +3976,17 @@ mod tests {
         assert!(decoded.variants.is_empty());
         assert_eq!(decoded.accepted_events, 1);
         assert_eq!(decoded.minimum_live_scout_parameter_samples, 10);
+        assert_eq!(
+            decoded.scout_feedback_ingress,
+            ScoutFeedbackIngressCounts {
+                accepted_unique_events: 7,
+                rejected_validation_attempts: 3,
+                rejected_bad_request_attempts: 1,
+                rejected_payload_too_large_attempts: 1,
+                rejected_unprocessable_attempts: 1,
+                coverage_started_at_ms: Some(123),
+            }
+        );
         assert_eq!(
             decoded.seen_event_ids,
             ["keep".to_owned(), "remove".to_owned()].into()

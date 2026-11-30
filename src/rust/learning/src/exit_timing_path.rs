@@ -170,39 +170,72 @@ fn verify_fetched_reference(
     reference: &Value,
     fetched: &Value,
 ) -> Result<(), (StatusCode, String)> {
-    if fetched["path_content_hash"].as_str() != reference["path_content_hash"].as_str()
-        || fetched["pre_exit_count"].as_u64() != reference["pre_exit_sample_count"].as_u64()
-        || fetched["post_exit_count"].as_u64() != reference["post_exit_sample_count"].as_u64()
-        || fetched["exit_timestamp_ms"].as_u64() != reference["exit_timestamp_ms"].as_u64()
-        || fetched["horizon_ms"].as_u64() != reference["horizon_ms"].as_u64()
-        || fetched["coverage"] != reference["coverage"]
-        || fetched["pre_exit_source_rows_incomplete"]
-            .as_u64()
-            .unwrap_or_default()
-            != reference["pre_exit_source_rows_incomplete"]
+    let comparisons = [
+        (
+            "path_content_hash",
+            fetched["path_content_hash"].as_str() == reference["path_content_hash"].as_str(),
+        ),
+        (
+            "pre_exit_sample_count",
+            fetched["pre_exit_count"].as_u64() == reference["pre_exit_sample_count"].as_u64(),
+        ),
+        (
+            "post_exit_sample_count",
+            fetched["post_exit_count"].as_u64() == reference["post_exit_sample_count"].as_u64(),
+        ),
+        (
+            "exit_timestamp_ms",
+            fetched["exit_timestamp_ms"].as_u64() == reference["exit_timestamp_ms"].as_u64(),
+        ),
+        (
+            "horizon_ms",
+            fetched["horizon_ms"].as_u64() == reference["horizon_ms"].as_u64(),
+        ),
+        ("coverage", fetched["coverage"] == reference["coverage"]),
+        (
+            "pre_exit_source_rows_incomplete",
+            fetched["pre_exit_source_rows_incomplete"]
                 .as_u64()
                 .unwrap_or_default()
-        || fetched["post_exit_source_rows_incomplete"]
-            .as_u64()
-            .unwrap_or_default()
-            != reference["post_exit_source_rows_incomplete"]
+                == reference["pre_exit_source_rows_incomplete"]
+                    .as_u64()
+                    .unwrap_or_default(),
+        ),
+        (
+            "post_exit_source_rows_incomplete",
+            fetched["post_exit_source_rows_incomplete"]
                 .as_u64()
                 .unwrap_or_default()
-        || fetched["pre_exit_storage_trade_id"] != reference["pre_exit_storage_trade_id"]
-        || fetched["pre_exit_storage_identity_status"]
-            != reference["pre_exit_storage_identity_status"]
-        || fetched["post_exit_storage_trade_id"] != reference["post_exit_storage_trade_id"]
-        || fetched["post_exit_storage_identity_status"]
-            != reference["post_exit_storage_identity_status"]
-    {
-        return Err(invalid(
-            "durable path content no longer matches its stored reference",
-        ));
+                == reference["post_exit_source_rows_incomplete"]
+                    .as_u64()
+                    .unwrap_or_default(),
+        ),
+        (
+            "pre_exit_storage_trade_id",
+            fetched["pre_exit_storage_trade_id"] == reference["pre_exit_storage_trade_id"],
+        ),
+        (
+            "pre_exit_storage_identity_status",
+            fetched["pre_exit_storage_identity_status"]
+                == reference["pre_exit_storage_identity_status"],
+        ),
+        (
+            "post_exit_storage_trade_id",
+            fetched["post_exit_storage_trade_id"] == reference["post_exit_storage_trade_id"],
+        ),
+        (
+            "post_exit_storage_identity_status",
+            fetched["post_exit_storage_identity_status"]
+                == reference["post_exit_storage_identity_status"],
+        ),
+    ];
+    if let Some((field, _)) = comparisons.iter().find(|(_, matches)| !matches) {
+        return Err(invalid(format!("durable path reference mismatch: {field}")));
     }
     Ok(())
 }
 
-fn path_reference_is_complete(reference: &Value) -> bool {
+pub(crate) fn path_reference_is_complete(reference: &Value) -> bool {
     reference["coverage"]["pre_exit"]["complete"].as_bool() == Some(true)
         && reference["coverage"]["post_exit"]["complete"].as_bool() == Some(true)
         && reference["pre_exit_source_rows_incomplete"]
@@ -307,8 +340,15 @@ fn attach_fetched_paths(
             &hydrated,
             &fetched["pre_exit_path"],
             &fetched["post_exit_path"],
-        )
-        .unwrap_or(Value::Null);
+        );
+        let fee_attribution = match fee_attribution {
+            Ok(attribution) => attribution,
+            Err(reason) => {
+                hydrated["durable_path_hydration"]["fee_attribution_hydration_failure"] =
+                    json!(reason);
+                Value::Null
+            }
+        };
         hydrated["counterfactual_exit_fee_attribution"] = fee_attribution;
     }
     normalize_signed_entry_fill_debits_for_replay(&mut hydrated);
@@ -408,36 +448,59 @@ fn hydrate_counterfactual_fee_attribution(
     observation: &Value,
     pre_exit_path: &Value,
     post_exit_path: &Value,
-) -> Option<Value> {
+) -> Result<Value, &'static str> {
+    macro_rules! required {
+        ($value:expr, $reason:literal) => {
+            $value.ok_or($reason)?
+        };
+    }
     let attribution = &observation["counterfactual_exit_fee_attribution"];
     if attribution["schema_version"].as_u64() != Some(1) {
-        return None;
+        return Err("fee_attribution_schema_invalid");
     }
-    let symbol = observation["symbol"].as_str()?;
-    let quote_currency = symbol.rsplit_once('-')?.1;
+    let symbol = required!(observation["symbol"].as_str(), "symbol_missing");
+    let quote_currency = required!(symbol.rsplit_once('-'), "quote_currency_missing").1;
     let mut schedules = BTreeMap::<(String, String), Value>::new();
-    for schedule in attribution["fee_schedules"].as_array()? {
+    for schedule in required!(
+        attribution["fee_schedules"].as_array(),
+        "fee_schedule_list_missing"
+    ) {
         let key = (
-            schedule["fee_schedule_id"].as_str()?.to_owned(),
-            schedule["fee_schedule_version"].as_str()?.to_owned(),
+            required!(
+                schedule["fee_schedule_id"].as_str(),
+                "fee_schedule_id_missing"
+            )
+            .to_owned(),
+            required!(
+                schedule["fee_schedule_version"].as_str(),
+                "fee_schedule_version_missing"
+            )
+            .to_owned(),
         );
         schedules.insert(key, schedule.clone());
     }
-    let mut quote_observations = Vec::new();
+    let mut quote_observations = BTreeMap::<u64, Value>::new();
     for path in [pre_exit_path, post_exit_path] {
-        let quotes = path["quotes"].as_array()?;
-        let references = path["fee_schedule_references"].as_array()?;
+        let quotes = required!(path["quotes"].as_array(), "hydrated_quote_rows_missing");
+        let references = required!(
+            path["fee_schedule_references"].as_array(),
+            "hydrated_fee_schedule_references_missing"
+        );
         if quotes.len() != references.len() {
-            return None;
+            return Err("hydrated_fee_reference_count_mismatch");
         }
-        let sources = path["sources"].as_array()?;
+        let sources = required!(path["sources"].as_array(), "hydrated_quote_sources_missing");
         for (quote, reference) in quotes.iter().zip(references) {
-            let values = quote.as_array()?;
+            let values = required!(quote.as_array(), "hydrated_quote_row_invalid");
             if values.len() != 9 {
-                return None;
+                return Err("hydrated_quote_row_shape_invalid");
             }
-            let timestamp = values[0].as_u64()?;
-            let source = sources.get(values[6].as_u64()? as usize)?;
+            let timestamp = required!(values[0].as_u64(), "hydrated_quote_timestamp_missing");
+            let source_index = required!(values[6].as_u64(), "hydrated_quote_source_index_missing");
+            let source = required!(
+                sources.get(source_index as usize),
+                "hydrated_quote_source_missing"
+            );
             if source["quote_source_system"]
                 .as_str()
                 .is_none_or(str::is_empty)
@@ -447,27 +510,60 @@ fn hydrate_counterfactual_fee_attribution(
                 || values[7].as_u64().is_none_or(|cursor| cursor == 0)
                 || values[8].as_str().is_none_or(str::is_empty)
             {
-                return None;
+                return Err("hydrated_quote_source_provenance_incomplete");
             }
             let event = &reference["schedule_event"];
-            let schedule_id = event["fee_schedule_id"].as_str()?;
-            let schedule_version = event["fee_schedule_version"].as_str()?;
-            let order_class = reference["exit_order_class"].as_str()?;
-            let applied_rate = reference["applied_rate"].as_f64()?;
+            let schedule_id = required!(
+                event["fee_schedule_id"].as_str(),
+                "fee_reference_schedule_id_missing"
+            );
+            let schedule_version = required!(
+                event["fee_schedule_version"].as_str(),
+                "fee_reference_schedule_version_missing"
+            );
+            let order_class = required!(
+                reference["exit_order_class"].as_str(),
+                "fee_reference_order_class_missing"
+            );
+            let applied_rate = required!(
+                reference["applied_rate"].as_f64(),
+                "fee_reference_rate_missing"
+            );
             let expected_rate = match order_class {
-                "maker" => event["maker_rate"].as_f64()?,
-                "taker" => event["taker_rate"].as_f64()?,
-                _ => return None,
+                "maker" => required!(
+                    event["maker_rate"].as_f64(),
+                    "fee_schedule_maker_rate_missing"
+                ),
+                "taker" => required!(
+                    event["taker_rate"].as_f64(),
+                    "fee_schedule_taker_rate_missing"
+                ),
+                _ => return Err("fee_reference_order_class_invalid"),
             };
-            let effective_from = event["effective_from_utc_ms"].as_u64()?;
+            let effective_from = required!(
+                event["effective_from_utc_ms"].as_u64(),
+                "fee_schedule_effective_from_missing"
+            );
             let effective_to = match event.get("effective_to_utc_ms") {
                 Some(value) if value.is_null() => None,
-                Some(value) => Some(value.as_u64()?),
-                None => return None,
+                Some(value) => Some(required!(
+                    value.as_u64(),
+                    "fee_schedule_effective_to_invalid"
+                )),
+                None => return Err("fee_schedule_effective_to_missing"),
             };
-            let source_timestamp = event["source_timestamp_utc_ms"].as_u64()?;
-            let maker_rate = event["maker_rate"].as_f64()?;
-            let taker_rate = event["taker_rate"].as_f64()?;
+            let source_timestamp = required!(
+                event["source_timestamp_utc_ms"].as_u64(),
+                "fee_schedule_source_timestamp_missing"
+            );
+            let maker_rate = required!(
+                event["maker_rate"].as_f64(),
+                "fee_schedule_maker_rate_missing"
+            );
+            let taker_rate = required!(
+                event["taker_rate"].as_f64(),
+                "fee_schedule_taker_rate_missing"
+            );
             let expected_event_id =
                 format!("paper-fee-schedule:{schedule_id}:{schedule_version}:{symbol}");
             let expected_record_id =
@@ -477,9 +573,15 @@ fn hydrate_counterfactual_fee_attribution(
                 || reference["symbol"].as_str() != Some(symbol)
                 || reference["fee_currency"].as_str() != Some(quote_currency)
                 || !reference["fee_currency_conversion"].is_null()
-                || !valid_fee_reference_identifier(schedule_id)
+            {
+                return Err("fee_quote_reference_identity_invalid");
+            }
+            if !valid_fee_reference_identifier(schedule_id)
                 || !valid_fee_reference_identifier(schedule_version)
-                || event["schema_version"].as_str() != Some("paper_exchange_financial_evidence:v1")
+            {
+                return Err("fee_schedule_reference_identity_invalid");
+            }
+            if event["schema_version"].as_str() != Some("paper_exchange_financial_evidence:v1")
                 || event["event_type"].as_str() != Some("fee_schedule")
                 || event["event_id"].as_str() != Some(expected_event_id.as_str())
                 || event["source_system"].as_str() != Some("paper_exchange_simulator_configuration")
@@ -489,18 +591,24 @@ fn hydrate_counterfactual_fee_attribution(
                     .as_u64()
                     .is_none_or(|cursor| cursor == 0)
                 || event["symbol"].as_str() != Some(symbol)
-                || effective_from == 0
+            {
+                return Err("fee_schedule_source_provenance_invalid");
+            }
+            if effective_from == 0
                 || effective_from > timestamp
                 || effective_to.is_some_and(|to| to <= timestamp || to <= effective_from)
                 || source_timestamp == 0
                 || source_timestamp > timestamp
-                || !maker_rate.is_finite()
+            {
+                return Err("fee_schedule_effective_interval_invalid");
+            }
+            if !maker_rate.is_finite()
                 || !taker_rate.is_finite()
                 || maker_rate < 0.0
                 || taker_rate < 0.0
                 || applied_rate != expected_rate
             {
-                return None;
+                return Err("fee_schedule_rate_contract_invalid");
             }
             let normalized = json!({
                 "source_schema_version":event["schema_version"],
@@ -526,7 +634,7 @@ fn hydrate_counterfactual_fee_attribution(
                     existing_without_end["effective_to_utc_ms"] = Value::Null;
                     normalized_without_end["effective_to_utc_ms"] = Value::Null;
                     if existing_without_end != normalized_without_end {
-                        return None;
+                        return Err("conflicting_fee_schedule_events");
                     }
                     match (
                         existing["effective_to_utc_ms"].as_u64(),
@@ -538,7 +646,7 @@ fn hydrate_counterfactual_fee_attribution(
                         (Some(existing_end), Some(candidate_end))
                             if existing_end != candidate_end =>
                         {
-                            return None;
+                            return Err("conflicting_fee_schedule_validity_windows");
                         }
                         _ => {}
                     }
@@ -546,23 +654,29 @@ fn hydrate_counterfactual_fee_attribution(
             } else {
                 schedules.insert(key, normalized);
             }
-            quote_observations.push(json!([
+            let quote_observation = json!([
                 timestamp,
                 schedule_id,
                 schedule_version,
                 order_class,
                 applied_rate,
                 reference["fee_currency"]
-            ]));
+            ]);
+            if quote_observations
+                .insert(timestamp, quote_observation.clone())
+                .is_some_and(|previous| previous != quote_observation)
+            {
+                return Err("conflicting_fee_schedule_refs_for_quote_timestamp");
+            }
         }
     }
     if quote_observations.is_empty() || schedules.is_empty() {
-        return None;
+        return Err("hydrated_fee_attribution_has_no_quotes_or_schedules");
     }
     let mut hydrated = attribution.clone();
     hydrated["fee_schedules"] = json!(schedules.into_values().collect::<Vec<_>>());
-    hydrated["quote_observations"] = json!(quote_observations);
-    Some(hydrated)
+    hydrated["quote_observations"] = json!(quote_observations.into_values().collect::<Vec<_>>());
+    Ok(hydrated)
 }
 
 async fn fetch_complete_paths(
@@ -1335,12 +1449,10 @@ mod tests {
             &event,
         )])
         .unwrap();
-        let post_path = encode_path(&[sample_row_with_fee_schedule(
-            1,
-            2_000,
-            "path-epoch-1",
-            &event,
-        )])
+        let post_path = encode_path(&[
+            sample_row_with_fee_schedule(0, 1_000, "path-epoch-1", &event),
+            sample_row_with_fee_schedule(1, 2_000, "path-epoch-1", &event),
+        ])
         .unwrap();
         let observation = json!({
             "symbol":"BTC-USDT",
@@ -1365,26 +1477,27 @@ mod tests {
         assert_eq!(attribution["fee_schedules"].as_array().unwrap().len(), 1);
         assert_eq!(
             attribution["quote_observations"].as_array().unwrap().len(),
-            2
+            2,
+            "the exit timestamp shared by pre- and post-exit paths is one unique observation"
         );
         assert_eq!(attribution["quote_observations"][0][0], 1_000);
         assert_eq!(attribution["quote_observations"][1][0], 2_000);
         assert_eq!(attribution["quote_observations"][1][2], "v1");
 
         let mut expired_path = post_path.clone();
-        expired_path["fee_schedule_references"][0]["schedule_event"]["effective_to_utc_ms"] =
+        expired_path["fee_schedule_references"][1]["schedule_event"]["effective_to_utc_ms"] =
             json!(2_000);
-        assert!(
-            hydrate_counterfactual_fee_attribution(&observation, &pre_path, &expired_path)
-                .is_none()
+        assert_eq!(
+            hydrate_counterfactual_fee_attribution(&observation, &pre_path, &expired_path),
+            Err("fee_schedule_effective_interval_invalid")
         );
 
         let mut mismatched_source = post_path;
         mismatched_source["fee_schedule_references"][0]["schedule_event"]["source_record_id"] =
             json!("unlinked-schedule-row");
-        assert!(
-            hydrate_counterfactual_fee_attribution(&observation, &pre_path, &mismatched_source)
-                .is_none()
+        assert_eq!(
+            hydrate_counterfactual_fee_attribution(&observation, &pre_path, &mismatched_source),
+            Err("fee_schedule_source_provenance_invalid")
         );
     }
 
@@ -1580,7 +1693,28 @@ mod tests {
         verify_fetched_reference(&source["durable_path_hydration"], &fetched).unwrap();
         let mut changed = fetched.clone();
         changed["path_content_hash"] = json!("sha256:v1:changed");
-        assert!(verify_fetched_reference(&source["durable_path_hydration"], &changed).is_err());
+        assert_eq!(
+            verify_fetched_reference(&source["durable_path_hydration"], &changed)
+                .unwrap_err()
+                .1,
+            "durable path reference mismatch: path_content_hash"
+        );
+        let mut changed_count = fetched.clone();
+        changed_count["pre_exit_count"] = json!(0);
+        assert_eq!(
+            verify_fetched_reference(&source["durable_path_hydration"], &changed_count)
+                .unwrap_err()
+                .1,
+            "durable path reference mismatch: pre_exit_sample_count"
+        );
+        let mut changed_coverage = fetched.clone();
+        changed_coverage["coverage"]["pre_exit"]["segment"]["sample_count"] = json!(1);
+        assert_eq!(
+            verify_fetched_reference(&source["durable_path_hydration"], &changed_coverage)
+                .unwrap_err()
+                .1,
+            "durable path reference mismatch: coverage"
+        );
 
         let rehydrated = attach_fetched_paths(&source, &fetched).unwrap();
         assert_eq!(

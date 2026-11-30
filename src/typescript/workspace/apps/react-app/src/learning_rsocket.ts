@@ -19,8 +19,19 @@ const BufferDataEncoder: Encoder<Buffer> = {
 type LearningSocket = Awaited<ReturnType<typeof connectLearningRSocket>>;
 let sharedSocket: Promise<LearningSocket> | undefined;
 let socketGeneration = 0;
+let connectLearningSocket = connectLearningRSocket;
 let requestLearning = performLearningRpc;
 let requestScoutWorker = performScoutWorkerRpc;
+
+export function setLearningRSocketConnectorForTests(
+  connector?: typeof connectLearningRSocket,
+) {
+  const previous = sharedSocket;
+  connectLearningSocket = connector ?? connectLearningRSocket;
+  sharedSocket = undefined;
+  socketGeneration += 1;
+  void previous?.then((client) => client.close()).catch(() => {});
+}
 
 export function setLearningRpcRequesterForTests(
   requester?: typeof performLearningRpc,
@@ -37,7 +48,7 @@ export function setScoutWorkerRpcRequesterForTests(
 function getSocket() {
   if (!sharedSocket) {
     const generation = ++socketGeneration;
-    sharedSocket = connectLearningRSocket()
+    sharedSocket = connectLearningSocket()
       .then((client) => {
         const invalidate = () => {
           if (socketGeneration === generation) sharedSocket = undefined;
@@ -102,35 +113,16 @@ async function performLearningRpc(
 ): Promise<Response> {
   const socket = getSocket();
   const client = await socket;
-  let reply: Uint8Array;
-  try {
-    reply = await new Promise<Uint8Array>((resolve, reject) => {
-      client
-        .requestResponse({
-          data: Buffer.from(
-            JSON.stringify({
-              operation: 'learning_route',
-              request: {
-                request_id: `${Date.now()}:${Math.random()}`,
-                strategy: null,
-                method: method.toLowerCase(),
-                path,
-                payload: body ?? null,
-              },
-            }),
-          ),
-        })
-        .subscribe({
-          onComplete: (payload) => resolve(payload.data as Uint8Array),
-          onError: reject,
-        });
-    });
-  } catch (error) {
-    // A failed request can come from a socket that closed between calls.
-    // Invalidate only this generation so a newer connection isn't discarded.
-    if (sharedSocket === socket) sharedSocket = undefined;
-    throw error;
-  }
+  const reply = await requestResponse(client, {
+    operation: 'learning_route',
+    request: {
+      request_id: `${Date.now()}:${Math.random()}`,
+      strategy: null,
+      method: method.toLowerCase(),
+      path,
+      payload: body ?? null,
+    },
+  });
   const envelope = JSON.parse(Buffer.from(reply).toString()) as {
     operation?: string;
     response?: { status: number; body: unknown };
@@ -157,33 +149,16 @@ async function performScoutWorkerRpc(
 ): Promise<Response> {
   const socket = getSocket();
   const client = await socket;
-  let reply: Uint8Array;
-  try {
-    reply = await new Promise<Uint8Array>((resolve, reject) => {
-      client
-        .requestResponse({
-          data: Buffer.from(
-            JSON.stringify({
-              operation: 'worker_route',
-              request: {
-                request_id: `${Date.now()}:${Math.random()}`,
-                strategy: null,
-                method: method.toLowerCase(),
-                path,
-                payload: body ?? null,
-              },
-            }),
-          ),
-        })
-        .subscribe({
-          onComplete: (payload) => resolve(payload.data as Uint8Array),
-          onError: reject,
-        });
-    });
-  } catch (error) {
-    if (sharedSocket === socket) sharedSocket = undefined;
-    throw error;
-  }
+  const reply = await requestResponse(client, {
+    operation: 'worker_route',
+    request: {
+      request_id: `${Date.now()}:${Math.random()}`,
+      strategy: null,
+      method: method.toLowerCase(),
+      path,
+      payload: body ?? null,
+    },
+  });
   const envelope = JSON.parse(Buffer.from(reply).toString()) as {
     operation?: string;
     response?: { status: number; body: unknown };
@@ -202,6 +177,23 @@ async function performScoutWorkerRpc(
   return new Response(text, {
     status,
     headers: { 'content-type': 'application/json' },
+  });
+}
+
+async function requestResponse(
+  client: LearningSocket,
+  request: Record<string, unknown>,
+): Promise<Uint8Array> {
+  // RSocket request-response errors are stream-scoped (for example, a route
+  // can return an application error while the WebSocket remains healthy).
+  // The connectionStatus subscription above owns socket invalidation.
+  return new Promise<Uint8Array>((resolve, reject) => {
+    client
+      .requestResponse({ data: Buffer.from(JSON.stringify(request)) })
+      .subscribe({
+        onComplete: (payload) => resolve(payload.data as Uint8Array),
+        onError: reject,
+      });
   });
 }
 

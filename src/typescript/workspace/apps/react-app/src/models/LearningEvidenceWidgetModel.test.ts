@@ -8,7 +8,10 @@ import {
   type EvidenceRequestsResponse,
   type AutoTraderLearningWidgetState,
 } from './AutoTraderLearningWidgetModel';
-import { LearningEvidenceWidgetModel } from './LearningEvidenceWidgetModel';
+import {
+  LearningEvidenceWidgetModel,
+  projectLearningEvidenceWidget,
+} from './LearningEvidenceWidgetModel';
 
 function baseState() {
   const source = new AutoTraderModel().state$.value;
@@ -83,6 +86,21 @@ function stateWithEvidence(): AutoTraderLearningWidgetState {
 }
 
 describe('LearningEvidenceWidgetModel', () => {
+  it('preserves duplicate source cohort rows with unique projected identities', () => {
+    const state = stateWithEvidence();
+    const cohort = state.evidenceRequests!.coverage_cohorts[0]!;
+    state.evidenceRequests!.coverage_cohorts = [cohort, { ...cohort }];
+    state.evidenceRequests!.total_coverage_cohorts = 2;
+    const view = projectLearningEvidenceWidget(state);
+    assert.equal(view.cohorts?.length, 2);
+    assert.deepEqual(
+      view.cohorts?.map(({ symbol }) => symbol),
+      ['BTC-USDT', 'BTC-USDT'],
+    );
+    assert.notEqual(view.cohorts?.[0]?.id, view.cohorts?.[1]?.id);
+    assert.equal(view.cohorts?.[0]?.rawSamples, view.cohorts?.[1]?.rawSamples);
+  });
+
   it('owns tab, filter and refresh state and follows source updates', async () => {
     const fixture = sourceModelFixture();
     const model = new LearningEvidenceWidgetModel(() => fixture.model);

@@ -113,9 +113,15 @@ fn validated_scout_lower_bound(signal: &Signal) -> f64 {
         .unwrap_or(0.0)
 }
 
+struct CycleSignalSelection<'a> {
+    signal: &'a Signal,
+    exploratory: bool,
+    eligible_candidate_count: usize,
+}
+
 fn select_cycle_signal<'a>(
     input: SignalSelectionInput<'a>,
-) -> Result<(&'a Signal, bool), CycleResult> {
+) -> Result<CycleSignalSelection<'a>, CycleResult> {
     let SignalSelectionInput {
         dashboard,
         fresh_directional,
@@ -135,8 +141,7 @@ fn select_cycle_signal<'a>(
                     .as_deref()
                     .and_then(Strategy::from_name)
                     .is_none_or(|strategy| {
-                        !strategy.is_live_insight()
-                            || validated_strategy_evidence(signal)
+                        !strategy.is_live_insight() || validated_strategy_evidence(signal)
                     }))
                 && signal
                     .strategy_decision
@@ -180,7 +185,11 @@ fn select_cycle_signal<'a>(
         (None, None) => None,
     };
     if let Some(signal) = preferred {
-        return Ok((signal, false));
+        return Ok(CycleSignalSelection {
+            signal,
+            exploratory: false,
+            eligible_candidate_count: eligible_candidates.len(),
+        });
     }
     let strength_qualified = fresh_directional
         .iter()
@@ -214,7 +223,7 @@ fn select_cycle_signal<'a>(
         })
         .copied()
         .collect::<Vec<_>>();
-    if let Some(signal) = strength_qualified
+    let validated_candidates = strength_qualified
         .iter()
         .copied()
         .filter(|signal| {
@@ -223,11 +232,19 @@ fn select_cycle_signal<'a>(
                 && signal.strength
                     >= VALIDATED_STRATEGY_STRENGTH_FLOOR * risk_floor_scale(risk_appetite)
         })
+        .collect::<Vec<_>>();
+    if let Some(signal) = validated_candidates
+        .iter()
+        .copied()
         .max_by(|a, b| a.strength.total_cmp(&b.strength))
     {
-        return Ok((signal, false));
+        return Ok(CycleSignalSelection {
+            signal,
+            exploratory: false,
+            eligible_candidate_count: validated_candidates.len(),
+        });
     }
-    let strict_candidate = strength_qualified
+    let strict_candidates = strength_qualified
         .iter()
         .copied()
         .filter(|signal| {
@@ -245,12 +262,20 @@ fn select_cycle_signal<'a>(
             (!named_strategy || validated_strategy_evidence(signal))
                 && (signal.strategy.is_some() || signal.strategy_candidate)
         })
-        .max_by(|a, b| a.strength.total_cmp(&b.strength));
-    if let Some(signal) = strict_candidate {
-        return Ok((signal, false));
+        .collect::<Vec<_>>();
+    if let Some(signal) = strict_candidates
+        .iter()
+        .copied()
+        .max_by(|a, b| a.strength.total_cmp(&b.strength))
+    {
+        return Ok(CycleSignalSelection {
+            signal,
+            exploratory: false,
+            eligible_candidate_count: strict_candidates.len(),
+        });
     }
     let exploration_strength_floor = MIN_EXPLORATION_STRENGTH * risk_floor_scale(risk_appetite);
-    if let Some(signal) = fresh_directional
+    let exploratory_candidates = fresh_directional
         .iter()
         .copied()
         .filter(|signal| {
@@ -282,12 +307,23 @@ fn select_cycle_signal<'a>(
                 && (!is_mixed_market_context(&context)
                     || validated_strategy_evidence(signal)
                     || (signal.strategy_candidate
-                        && signal.strategy.as_deref().and_then(Strategy::from_name)
+                        && signal
+                            .strategy
+                            .as_deref()
+                            .and_then(Strategy::from_name)
                             .is_some_and(|strategy| strategy.is_live_insight())))
         })
+        .collect::<Vec<_>>();
+    if let Some(signal) = exploratory_candidates
+        .iter()
+        .copied()
         .max_by(|a, b| (a.strength * a.score.abs()).total_cmp(&(b.strength * b.score.abs())))
     {
-        return Ok((signal, true));
+        return Ok(CycleSignalSelection {
+            signal,
+            exploratory: true,
+            eligible_candidate_count: exploratory_candidates.len(),
+        });
     }
     let reason = format_no_tradeable_bias(&input, &[], &strength_qualified);
     Err(skipped(&reason))
@@ -378,9 +414,10 @@ mod signal_selection_behavior_tests {
         let empty_dashboard = dashboard();
         let selected = select_cycle_signal(input(&empty_dashboard, &signals, &fresh, 50.0))
             .unwrap_or_else(|_| panic!("expected signal selection to succeed"));
-        assert_eq!(selected.0.symbol, "BTC-USDT");
-        assert!(selected.0.strategy_candidate);
-        assert!(!selected.1);
+        assert_eq!(selected.signal.symbol, "BTC-USDT");
+        assert!(selected.signal.strategy_candidate);
+        assert!(!selected.exploratory);
+        assert_eq!(selected.eligible_candidate_count, 1);
 
         let mut pullback = signal(0.9, 0.9, Some("live-order-book"), false);
         assert!(needs_pullback_confirmation(&pullback));
@@ -402,6 +439,21 @@ mod signal_selection_behavior_tests {
     }
 
     #[test]
+    fn selection_reports_the_exact_count_of_eligible_candidates() {
+        let first = signal(0.8, 0.4, Some("donchian-20-btc200"), true);
+        let second = signal(0.8, 0.6, Some("trend-50-200"), true);
+        let signals = vec![first.clone(), second.clone()];
+        let fresh = vec![&first, &second];
+        let selection_dashboard = dashboard();
+        let result = select_cycle_signal(input(&selection_dashboard, &signals, &fresh, 50.0))
+            .unwrap_or_else(|_| panic!("both source candidates are eligible"));
+
+        assert_eq!(result.signal.strategy.as_deref(), Some("trend-50-200"));
+        assert_eq!(result.eligible_candidate_count, 2);
+        assert!(!result.exploratory);
+    }
+
+    #[test]
     fn generic_signal_walk_forward_is_not_an_entry_evidence_source() {
         let strict = signal(0.9, 0.9, None, false);
         let signals = vec![strict.clone()];
@@ -409,22 +461,24 @@ mod signal_selection_behavior_tests {
         let strict_dashboard = dashboard();
         let selected = select_cycle_signal(input(&strict_dashboard, &signals, &fresh, 50.0))
             .unwrap_or_else(|_| panic!("expected signal selection to succeed"));
-        assert_eq!(selected.0.symbol, strict.symbol);
-        assert!(selected.1);
+        assert_eq!(selected.signal.symbol, strict.symbol);
+        assert!(selected.exploratory);
+        assert_eq!(selected.eligible_candidate_count, 1);
 
         let unvalidated = signal(0.9, 0.9, None, false);
         let unvalidated_signals = vec![unvalidated.clone()];
         let unvalidated_fresh = vec![&unvalidated];
         let empty_dashboard = dashboard();
-        let (selected, exploratory) = select_cycle_signal(input(
+        let selected = select_cycle_signal(input(
             &empty_dashboard,
             &unvalidated_signals,
             &unvalidated_fresh,
             50.0,
         ))
         .unwrap_or_else(|_| panic!("eligible paper exploration should be selected"));
-        assert_eq!(selected.symbol, unvalidated.symbol);
-        assert!(exploratory);
+        assert_eq!(selected.signal.symbol, unvalidated.symbol);
+        assert!(selected.exploratory);
+        assert_eq!(selected.eligible_candidate_count, 1);
 
         let weak = signal(0.9, 0.29, None, false);
         let weak_signals = vec![weak.clone()];
@@ -446,7 +500,7 @@ mod signal_selection_behavior_tests {
 
         let selected = selected
             .unwrap_or_else(|_| panic!("generic signal evidence must not veto a named strategy"));
-        assert_eq!(selected.0.strategy.as_deref(), Some("live-momentum"));
+        assert_eq!(selected.signal.strategy.as_deref(), Some("live-momentum"));
     }
 
     #[test]
@@ -472,11 +526,11 @@ mod signal_selection_behavior_tests {
         let signals = vec![mixed.clone()];
         let fresh = vec![&mixed];
 
-        let (selected, exploratory) =
-            select_cycle_signal(input(&no_evidence, &signals, &fresh, 50.0))
-                .unwrap_or_else(|_| panic!("positive mixed evidence should permit exploration"));
-        assert_eq!(selected.symbol, mixed.symbol);
-        assert!(!exploratory);
+        let selected = select_cycle_signal(input(&no_evidence, &signals, &fresh, 50.0))
+            .unwrap_or_else(|_| panic!("positive mixed evidence should permit exploration"));
+        assert_eq!(selected.signal.symbol, mixed.symbol);
+        assert!(!selected.exploratory);
+        assert_eq!(selected.eligible_candidate_count, 1);
     }
 
     #[test]
@@ -500,11 +554,10 @@ mod signal_selection_behavior_tests {
         let signals = vec![candidate.clone()];
         let fresh = vec![&candidate];
         let dashboard = dashboard();
-        let (selected, exploratory) =
-            select_cycle_signal(input(&dashboard, &signals, &fresh, 50.0)).unwrap_or_else(|_| {
-                panic!("validated strategy should pass its relaxed profile floor")
-            });
-        assert_eq!(selected.symbol, candidate.symbol);
-        assert!(!exploratory);
+        let selected = select_cycle_signal(input(&dashboard, &signals, &fresh, 50.0))
+            .unwrap_or_else(|_| panic!("validated strategy should pass its relaxed profile floor"));
+        assert_eq!(selected.signal.symbol, candidate.symbol);
+        assert!(!selected.exploratory);
+        assert_eq!(selected.eligible_candidate_count, 1);
     }
 }

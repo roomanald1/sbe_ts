@@ -16,9 +16,14 @@ from financial import (
     project_paper_exchange_financial_evidence_page,
     reconciliation,
     reconstruct_portfolio_intervals_from_paper_exchange,
+    _snapshot_manifest_for_report,
     validate_pm_durable_ledger_epoch,
 )
-from financial_snapshot import collect_paged_source, valid_financial_snapshot_body
+from financial_snapshot import (
+    collect_market_mark_history,
+    collect_paged_source,
+    valid_financial_snapshot_body,
+)
 
 
 class FinancialSnapshotContractTests(unittest.TestCase):
@@ -162,6 +167,33 @@ class FinancialSnapshotContractTests(unittest.TestCase):
             "Position Management durable ledger epoch is missing or malformed",
             result["blockers"],
         )
+        self.assertIn(
+            "Position interval rows are unavailable for mark validation",
+            result["blockers"],
+        )
+
+    def test_report_manifest_omits_loaded_reconciliation_source_bodies(self):
+        inputs = {
+            "position_trades": [{"fill_id": "pm-fill-1"}],
+            "pm_portfolio_intervals": [{"evidence_id": "interval-1"}],
+        }
+        manifest = {
+            "path": "/cache/financial-snapshot.json",
+            "sha256": "verified-manifest-digest",
+            "execution_reconciliation_inputs": inputs,
+        }
+
+        with patch("financial.SNAPSHOT_MANIFEST", manifest):
+            report_manifest = _snapshot_manifest_for_report()
+
+        self.assertEqual(
+            report_manifest,
+            {
+                "path": "/cache/financial-snapshot.json",
+                "sha256": "verified-manifest-digest",
+            },
+        )
+        self.assertIs(manifest["execution_reconciliation_inputs"], inputs)
 
     def test_financial_evidence_bundle_above_32mb_remains_reconcilable(self):
         """The multi-page collector's valid 64 MB bundle must survive loading."""
@@ -454,6 +486,98 @@ class FinancialSnapshotContractTests(unittest.TestCase):
         self.assertEqual(collected["body"]["intervals"], [])
         self.assertFalse(collected["body"]["truncated"])
         self.assertEqual(len(collected["page_evidence"]), 1)
+
+    def test_market_mark_history_collector_preserves_bounded_persisted_pages(self):
+        mark = {
+            "evidence_cursor": 8,
+            "symbol": "BTC-USDT",
+            "quote_timestamp_ms": 1_000,
+            "bid": 99.0,
+            "ask": 100.0,
+            "source_epoch": "paper-exchange-market-data:v1:1:2",
+            "source_cursor": 7,
+            "source_record_id": (
+                "paper-book:v1:paper-exchange-market-data:v1:1:2:BTC-USDT:7"
+            ),
+        }
+        page = {
+            "evidence": [mark],
+            "next_cursor": None,
+            "has_more": False,
+            "contract_version": 1,
+            "retention_ms": 1_800_000,
+            "sample_interval_ms": 10_000,
+            "freshness_max_age_ms": 5_000,
+        }
+        response = {
+            "service": "paper_exchange",
+            "route": "/internal/market-mark-evidence?symbol=BTC-USDT",
+            "application_status": 200,
+            "bytes": 100,
+            "body": page,
+        }
+        intervals = [{
+            "position_valuations": [{"symbol": "BTC-USDT"}],
+        }]
+        with patch("financial_snapshot.api", return_value=response) as api_mock, \
+                patch("financial_snapshot.save", side_effect=["/tmp/mark-page.json", "/tmp/mark-bundle.json"]), \
+                patch("financial_snapshot.Path.stat", return_value=SimpleNamespace(st_size=1)):
+            collected = collect_market_mark_history(intervals)
+
+        self.assertEqual(api_mock.call_args.kwargs["params"], {
+            "symbol": "BTC-USDT", "after_cursor": 0, "limit": 500,
+        })
+        self.assertEqual(collected["body"]["queried_symbols"], ["BTC-USDT"])
+        self.assertEqual(collected["body"]["complete_symbols"], ["BTC-USDT"])
+        self.assertEqual(collected["body"]["marks"], [mark])
+        self.assertEqual(collected["body"]["page_evidence"][0]["evidence"], "/tmp/mark-page.json")
+
+    def test_market_mark_history_collector_fails_closed_on_page_or_identity_gap(self):
+        mark = {
+            "evidence_cursor": 8,
+            "symbol": "BTC-USDT",
+            "quote_timestamp_ms": 1_000,
+            "bid": 99.0,
+            "ask": 100.0,
+            "source_epoch": "epoch",
+            "source_cursor": 7,
+            "source_record_id": "paper-book:v1:wrong-epoch:BTC-USDT:7",
+        }
+        page = {
+            "evidence": [mark], "next_cursor": 8, "has_more": True,
+            "contract_version": 1, "retention_ms": 1_800_000,
+            "sample_interval_ms": 10_000, "freshness_max_age_ms": 5_000,
+        }
+        response = {"body": page, "bytes": 10, "route": "/internal/market-mark-evidence"}
+        with patch("financial_snapshot.api", return_value=response), \
+                patch("financial_snapshot.save", return_value="/tmp/mark-page.json"):
+            with self.assertRaisesRegex(ValueError, "page contract is incomplete"):
+                collect_market_mark_history([{"position_valuations": [{"symbol": "BTC-USDT"}]}])
+
+        page["has_more"] = False
+        page["next_cursor"] = None
+        with patch("financial_snapshot.api", return_value=response), \
+                patch("financial_snapshot.save", return_value="/tmp/mark-page.json"):
+            with self.assertRaisesRegex(ValueError, "identity or quote is invalid"):
+                collect_market_mark_history([{"position_valuations": [{"symbol": "BTC-USDT"}]}])
+
+    def test_market_mark_history_collector_keeps_flat_interval_bundle_complete(self):
+        with patch("financial_snapshot.api") as api_mock, \
+                patch("financial_snapshot.save", return_value="/tmp/flat-mark-bundle.json"), \
+                patch("financial_snapshot.Path.stat", return_value=SimpleNamespace(st_size=1)):
+            collected = collect_market_mark_history([{"position_valuations": []}])
+        api_mock.assert_not_called()
+        self.assertTrue(collected["body"]["complete"])
+        self.assertEqual(collected["body"]["queried_symbols"], [])
+        self.assertEqual(collected["body"]["marks"], [])
+
+    def test_market_mark_history_collector_rejects_oversized_pretty_evidence_bundle(self):
+        with patch("financial_snapshot.api") as api_mock, \
+                patch("financial_snapshot.save", return_value="/tmp/oversized-mark-bundle.json"), \
+                patch("financial_snapshot.Path.stat", return_value=SimpleNamespace(st_size=64_000_001)):
+            with self.assertRaisesRegex(ValueError, "64 MB evidence-file cap"):
+                collect_market_mark_history([{"position_valuations": []}])
+        api_mock.assert_not_called()
 
     def test_paper_exchange_event_projection_requires_complete_monotonic_source_pages(self):
         events = []
@@ -1234,19 +1358,38 @@ class FinancialSnapshotContractTests(unittest.TestCase):
         row = {
             "evidence_id": "pm-interval-open-1",
             "interval_end_utc_ms": 10_000,
-            "positions": [{"symbol": "BTC-USDT", "quantity": 0.5}],
-            "position_valuations": [{
-                "symbol": "BTC-USDT", "quantity": 0.5,
-                "position_side": "long", "close_side": "bid", "close_price": 99.0,
-                "quote_currency": "USDT", "signed_close_value_quote": 49.5,
-                "signed_close_value_usd": 49.5,
-                "mark_source_system": "paper_exchange.market_data_cache",
-                "mark_source_epoch": "book-epoch-1", "mark_source_cursor": 7,
-                "mark_source_record_id": "paper-book:v1:book-epoch-1:BTC-USDT:7",
-                "mark_updated_at_utc_ms": 9_500, "valued_at_utc_ms": 10_000,
-                "fx_rate_usd": 1.0, "fx_updated_at_utc_ms": 9_900,
-                "fx_source_record_id": "fx-usdt:17",
-            }],
+            "positions": [
+                {"symbol": "BTC-USDT", "quantity": 0.5},
+                {"symbol": "ETH-USDT", "quantity": -2.0},
+            ],
+            "position_valuations": [
+                {
+                    "symbol": "BTC-USDT", "quantity": 0.5,
+                    "position_side": "long", "close_side": "bid", "close_price": 99.0,
+                    "mark_bid": 99.0, "mark_ask": 100.0,
+                    "quote_currency": "USDT", "signed_close_value_quote": 49.5,
+                    "signed_close_value_usd": 49.5,
+                    "mark_source_system": "paper_exchange.market_data_cache",
+                    "mark_source_epoch": "book-epoch-1", "mark_source_cursor": 7,
+                    "mark_source_record_id": "paper-book:v1:book-epoch-1:BTC-USDT:7",
+                    "mark_updated_at_utc_ms": 9_500, "valued_at_utc_ms": 10_000,
+                    "fx_rate_usd": 1.0, "fx_updated_at_utc_ms": 9_900,
+                    "fx_source_record_id": "fx-usdt:17",
+                },
+                {
+                    "symbol": "ETH-USDT", "quantity": -2.0,
+                    "position_side": "short", "close_side": "ask", "close_price": 200.0,
+                    "mark_bid": 199.0, "mark_ask": 200.0,
+                    "quote_currency": "USDT", "signed_close_value_quote": -400.0,
+                    "signed_close_value_usd": -400.0,
+                    "mark_source_system": "paper_exchange.market_data_cache",
+                    "mark_source_epoch": "book-epoch-2", "mark_source_cursor": 9,
+                    "mark_source_record_id": "paper-book:v1:book-epoch-2:ETH-USDT:9",
+                    "mark_updated_at_utc_ms": 9_500, "valued_at_utc_ms": 10_000,
+                    "fx_rate_usd": 1.0, "fx_updated_at_utc_ms": 9_900,
+                    "fx_source_record_id": "fx-usdt:17",
+                },
+            ],
             "open_position_valuation_complete": True,
             "open_position_valuation_reasons": [],
             "market_mark_at_utc_ms": 10_000,
@@ -1259,19 +1402,40 @@ class FinancialSnapshotContractTests(unittest.TestCase):
         pending = reconcile_interval_position_marks([row], None)
         self.assertEqual(pending["status"], "VALIDATED_PENDING_INDEPENDENT_MARK_HISTORY")
         self.assertTrue(pending["pm_mark_rows_valid"])
-        self.assertIn("no complete durable executable book-mark history", pending["blockers"][0])
+        self.assertIn("history is unavailable or incomplete", pending["blockers"][0])
+
+        uncovered = copy.deepcopy(row)
+        uncovered["positions"].append({"symbol": "SOL-USDT", "quantity": 1.0})
+        rejected = reconcile_interval_position_marks([uncovered], None)
+        self.assertEqual(rejected["status"], "MISMATCH")
+        self.assertIn("coverage", rejected["blockers"][0])
 
         independent = {
             "market_mark_history": {
                 "schema_version": 1,
                 "source_system": "paper_exchange.market_data_cache",
                 "complete": True,
-                "marks": [{
-                    "symbol": "BTC-USDT", "source_epoch": "book-epoch-1",
-                    "source_cursor": 7,
-                    "source_record_id": "paper-book:v1:book-epoch-1:BTC-USDT:7",
-                    "updated_at_ms": 9_500, "bid": 99.0, "ask": 100.0,
-                }],
+                "retention_ms": 1_800_000,
+                "sample_interval_ms": 10_000,
+                "freshness_max_age_ms": 5_000,
+                "queried_symbols": ["BTC-USDT", "ETH-USDT"],
+                "complete_symbols": ["BTC-USDT", "ETH-USDT"],
+                "marks": [
+                    {
+                        "evidence_cursor": 10,
+                        "symbol": "BTC-USDT", "source_epoch": "book-epoch-1",
+                        "source_cursor": 7,
+                        "source_record_id": "paper-book:v1:book-epoch-1:BTC-USDT:7",
+                        "quote_timestamp_ms": 9_500, "bid": 99.0, "ask": 100.0,
+                    },
+                    {
+                        "evidence_cursor": 11,
+                        "symbol": "ETH-USDT", "source_epoch": "book-epoch-2",
+                        "source_cursor": 9,
+                        "source_record_id": "paper-book:v1:book-epoch-2:ETH-USDT:9",
+                        "quote_timestamp_ms": 9_500, "bid": 199.0, "ask": 200.0,
+                    },
+                ],
             }
         }
         reconciled = reconcile_interval_position_marks([row], independent)
@@ -1295,11 +1459,29 @@ class FinancialSnapshotContractTests(unittest.TestCase):
         self.assertEqual(rejected["status"], "MISMATCH")
         self.assertIn("FX source identity", rejected["blockers"][0])
 
+        missing_fx = copy.deepcopy(row)
+        missing_fx["closing_fx_source_record_ids_by_currency"].pop("USDT")
+        rejected = reconcile_interval_position_marks([missing_fx], independent)
+        self.assertEqual(rejected["status"], "MISMATCH")
+        self.assertIn("FX source identity is missing", rejected["blockers"][0])
+
         stale_fx = copy.deepcopy(row)
         stale_fx["position_valuations"][0]["fx_updated_at_utc_ms"] = 1
         rejected = reconcile_interval_position_marks([stale_fx], independent)
         self.assertEqual(rejected["status"], "MISMATCH")
         self.assertIn("FX", rejected["blockers"][0])
+
+        wrong_ask = copy.deepcopy(row)
+        wrong_ask_evidence = copy.deepcopy(independent)
+        wrong_ask_evidence["market_mark_history"]["marks"][1]["ask"] = 201.0
+        rejected = reconcile_interval_position_marks([wrong_ask], wrong_ask_evidence)
+        self.assertEqual(rejected["status"], "MISMATCH")
+        self.assertIn("bid/ask", rejected["blockers"][0])
+
+        missing_side = copy.deepcopy(row)
+        missing_side["position_valuations"][0].pop("mark_ask")
+        rejected = reconcile_interval_position_marks([missing_side], independent)
+        self.assertEqual(rejected["status"], "MISMATCH")
 
     def test_portfolio_interval_missing_or_mismatched_evidence_fails_closed(self):
         """Synthetic fixture mutations prove no return escapes a failed gate."""
@@ -1523,6 +1705,23 @@ class FinancialSnapshotContractTests(unittest.TestCase):
                     "paper_exchange-match-evidence-ledger-fixture.json",
                     self.match_evidence_inputs()[1],
                 ),
+                (
+                    "paper_exchange",
+                    "/internal/market-mark-evidence",
+                    "paper_exchange-market-mark-evidence-complete-fixture.json",
+                    {
+                        "schema_version": 1,
+                        "source_system": "paper_exchange.market_data_cache",
+                        "complete": True,
+                        "retention_ms": 1_800_000,
+                        "sample_interval_ms": 10_000,
+                        "freshness_max_age_ms": 5_000,
+                        "queried_symbols": [],
+                        "complete_symbols": [],
+                        "marks": [],
+                        "page_evidence": [],
+                    },
+                ),
             ]
             sources = []
             for service, route, filename, body in bodies:
@@ -1541,6 +1740,8 @@ class FinancialSnapshotContractTests(unittest.TestCase):
                     "endpoint": (
                         "portfolio-evidence-intervals"
                         if route == "/positions/portfolio-evidence/intervals"
+                        else "market-mark-evidence"
+                        if route == "/internal/market-mark-evidence"
                         else "match-evidence-ledger"
                         if route == "/internal/orders/match/ledger"
                         else "execution-ledger"
@@ -1555,6 +1756,7 @@ class FinancialSnapshotContractTests(unittest.TestCase):
             loaded = load_execution_reconciliation_inputs(sources, cache)
             self.assertIsNotNone(loaded)
             self.assertIsNone(loaded["independent_portfolio_interval_contract"])
+            self.assertTrue(loaded["independent_market_mark_history"]["complete"])
             self.assertEqual(
                 loaded["match_evidence_ledger"]["schema_version"],
                 "paper_exchange_match_ledger:v1",

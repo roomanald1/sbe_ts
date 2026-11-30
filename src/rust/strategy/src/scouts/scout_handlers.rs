@@ -110,9 +110,18 @@ fn persisted_scout_path_evidence(value: Option<&serde_json::Value>) -> serde_jso
     };
     let status = value.get("status").and_then(serde_json::Value::as_str);
     let complete = value.get("complete").and_then(serde_json::Value::as_bool);
-    let valid_v1 = value.get("schema_version").and_then(serde_json::Value::as_u64) == Some(1)
-        && matches!((status, complete), (Some("complete"), Some(true)) | (Some("incomplete"), Some(false)))
-        || value.get("schema_version").and_then(serde_json::Value::as_u64) == Some(1)
+    let valid_v1 = value
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        == Some(1)
+        && matches!(
+            (status, complete),
+            (Some("complete"), Some(true)) | (Some("incomplete"), Some(false))
+        )
+        || value
+            .get("schema_version")
+            .and_then(serde_json::Value::as_u64)
+            == Some(1)
             && status == Some("unavailable");
     if valid_v1 {
         value.clone()
@@ -1879,9 +1888,11 @@ async fn generate_live_candidates(
             {
                 continue;
             }
-            if profile.market_regime.as_deref().is_some_and(|regime| {
-                live_scout_evidence_regime(source) != Some(regime)
-            }) {
+            if profile
+                .market_regime
+                .as_deref()
+                .is_some_and(|regime| live_scout_evidence_regime(source) != Some(regime))
+            {
                 continue;
             }
             if source
@@ -3879,8 +3890,14 @@ mod scout_markout_instance_tests {
             .unwrap()
             .unwrap();
         assert_eq!(updated["scout_markout_observations"][0]["kind"], "horizon");
-        assert_eq!(updated["scout_markout_observations"][0]["scout_path_evidence"]["schema_version"], 1);
-        assert_eq!(updated["scout_markout_observations"][0]["scout_path_evidence"]["maximum_favorable_excursion_percent"], 0.4);
+        assert_eq!(
+            updated["scout_markout_observations"][0]["scout_path_evidence"]["schema_version"],
+            1
+        );
+        assert_eq!(
+            updated["scout_markout_observations"][0]["scout_path_evidence"]["maximum_favorable_excursion_percent"],
+            0.4
+        );
         let _ = std::fs::remove_file(path);
     }
 
@@ -3975,13 +3992,32 @@ mod scout_markout_instance_tests {
     #[test]
     fn markout_uses_the_scout_instance_stored_by_this_service() {
         let instance = compact_scout_instance(&serde_json::json!({
-            "decision_id":"decision-1", "symbol":"BTC-USDT", "strategy":"live-trade-flow",
+            "decision_id":"decision-1", "symbol":"BTC-USDT", "strategy":"live-momentum",
             "direction":"bullish", "signal_timestamp":10, "scout_notional_usd":100.0, "scout_learning_context":"scout:live:test",
             "source_insight_event_id":"insights-event:lineage-1",
             "source_learning_profile_id":"active-profile-7",
             "source_learning_profile_version":7,
-            "strategy_parameters":{"stop_loss_percent":0.5}, "scout_exit_scenario":"strategy",
-            "scout_sample_group_id":"group-1", "strategy_parameter_specs":[]
+            "strategy_parameters":{
+                "minimum_momentum_trend":0.006,
+                "minimum_momentum_range":0.005,
+                "minimum_momentum_volatile":0.004,
+                "minimum_signal_strength":0.3
+            },
+            "scout_parameter_key":"minimum_momentum_trend",
+            "scout_parameter_value":0.006,
+            "scout_parameter_profile_symbol":"BTC-USDT",
+            "scout_exit_scenario":"strategy",
+            "scout_sample_group_id":"group-1",
+            "strategy_parameter_specs":[{
+                "key":"minimum_momentum_trend",
+                "label":"Momentum threshold in trending markets",
+                "default":0.005,
+                "min":0.0,
+                "max":0.02,
+                "step":0.001,
+                "unit":"percent",
+                "learning_direction":-1.0
+            }]
         }));
         let outcome = scout_outcome_from_markout(
             &instance,
@@ -3999,7 +4035,22 @@ mod scout_markout_instance_tests {
         .unwrap();
         assert_eq!(outcome.net_return_percent, 0.25);
         assert_eq!(outcome.simulated_net_pnl_usd, 0.25);
-        assert_eq!(outcome.strategy, "live-trade-flow");
+        assert_eq!(outcome.strategy, "live-momentum");
+        assert_eq!(outcome.strategy_parameters["minimum_momentum_trend"], 0.006);
+        assert_eq!(outcome.strategy_parameters["minimum_momentum_range"], 0.005);
+        assert_eq!(
+            outcome.scout_parameter_key.as_deref(),
+            Some("minimum_momentum_trend")
+        );
+        assert_eq!(outcome.scout_parameter_value, Some(0.006));
+        assert_eq!(
+            outcome.scout_parameter_profile_symbol.as_deref(),
+            Some("BTC-USDT")
+        );
+        assert_eq!(
+            outcome.strategy_parameter_specs[0].key,
+            "minimum_momentum_trend"
+        );
         assert_eq!(
             outcome.source_insight_event_id.as_deref(),
             Some("insights-event:lineage-1")
@@ -4047,7 +4098,10 @@ mod scout_markout_instance_tests {
         assert_eq!(observation["scout_path_evidence"]["maximum_gap_ms"], 8_000);
         let unknown = persisted_scout_path_evidence(None);
         assert_eq!(unknown["status"], "unknown");
-        assert_eq!(unknown["maximum_favorable_excursion_percent"], serde_json::Value::Null);
+        assert_eq!(
+            unknown["maximum_favorable_excursion_percent"],
+            serde_json::Value::Null
+        );
     }
 
     #[test]

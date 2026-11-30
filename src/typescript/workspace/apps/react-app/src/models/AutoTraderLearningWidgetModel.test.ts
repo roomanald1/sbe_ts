@@ -9,6 +9,43 @@ import {
 } from './AutoTraderLearningWidgetModel';
 
 describe('AutoTraderLearningWidgetModel', () => {
+  it('does not overlap evidence-request reads while a prior request is pending', async () => {
+    const source = new AutoTraderModel();
+    let finishRequest:
+      | ((response: EvidenceRequestsResponse) => void)
+      | undefined;
+    let requestCount = 0;
+    const model = new AutoTraderLearningWidgetModel(
+      { state$: source.state$, start() {}, stop() {} },
+      async () => [],
+      30_000,
+      async () => ({ decisions: [], errors: [] }),
+      () => {
+        requestCount += 1;
+        return new Promise<EvidenceRequestsResponse>((resolve) => {
+          finishRequest = resolve;
+        });
+      },
+    );
+    try {
+      model.start();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await model.refreshEvidenceRequests();
+      assert.equal(requestCount, 1);
+    } finally {
+      model.stop();
+      finishRequest?.({
+        as_of_ms: 1,
+        total_count: 0,
+        omitted_count: 0,
+        requests: [],
+        total_coverage_cohorts: 0,
+        omitted_coverage_cohorts: 0,
+        coverage_cohorts: [],
+      });
+    }
+  });
+
   it('projects paired variant and open-scout rows into view state', () => {
     const initial = new AutoTraderModel().state$.value;
     const source = {

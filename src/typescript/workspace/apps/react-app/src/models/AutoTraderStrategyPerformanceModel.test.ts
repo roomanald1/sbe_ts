@@ -11,6 +11,7 @@ import {
   projectStrategyOutcomeCoverage,
   projectStrategyOutcomeHistory,
   projectScoutOutcomeCounts,
+  projectStrategyPerformanceOutcomeWindow,
   type StrategyPerformanceSources,
   type StrategyPerformanceStorage,
   summarizeStrategyOutcomeEvidence,
@@ -21,6 +22,12 @@ const outcome = (
   source: AutoTraderOutcome['source'],
   status: AutoTraderOutcome['status'] = 'Closed',
 ): AutoTraderOutcome => ({ source, status }) as AutoTraderOutcome;
+
+const closedAuditOutcome = (
+  rowId: string,
+  closedAt?: number,
+  status: AutoTraderOutcome['status'] = 'Closed',
+) => ({ rowId, status, closedAt, source: 'unknown' }) as AutoTraderOutcome;
 
 test('summarizes only closed audited rows and keeps source cohorts separate', () => {
   const summary = summarizeStrategyOutcomeEvidence([
@@ -53,6 +60,28 @@ test('empty outcomes remain zero evidence and never imply reconciliation', () =>
     unknownSourceRows: 0,
     independentReconciliation: 'not-provided-by-outcomes-contract',
   });
+});
+
+test('performance time windows use close timestamps and expose omitted timestamp rows', () => {
+  const now = 1_800_000_000_000;
+  const rows = [
+    closedAuditOutcome('recent', now - 24 * 60 * 60 * 1_000),
+    closedAuditOutcome('old', now - 8 * 24 * 60 * 60 * 1_000),
+    closedAuditOutcome('unknown-time'),
+    closedAuditOutcome('open', now - 1_000, 'Open'),
+  ];
+  const week = projectStrategyPerformanceOutcomeWindow(rows, '7d', now);
+  assert.deepEqual(
+    week.rows.map(({ rowId }) => rowId),
+    ['recent'],
+  );
+  assert.equal(week.missingCloseTimestampRows, 1);
+  const all = projectStrategyPerformanceOutcomeWindow(rows, 'all', now);
+  assert.deepEqual(
+    all.rows.map(({ rowId }) => rowId),
+    ['recent', 'old', 'unknown-time'],
+  );
+  assert.equal(all.missingCloseTimestampRows, 1);
 });
 
 test('coverage projection groups only closed audit rows and preserves source classification', () => {
@@ -321,6 +350,7 @@ function memoryStorage(): StrategyPerformanceStorage & {
 function createModel(
   instance: string,
   storage: StrategyPerformanceStorage = memoryStorage(),
+  now: () => number = Date.now,
 ) {
   const sources = {
     outcomes: source({ loading: true, rows: [] as unknown[] }),
@@ -341,6 +371,7 @@ function createModel(
     performanceSources,
     instance,
     storage,
+    now,
   );
   return { model, sources, storage };
 }
@@ -419,6 +450,35 @@ test('view tab selection belongs to the model lifecycle', () => {
   model.setSourceView('scouts');
   assert.equal(model.state$.value.sourceView, 'scouts');
   model.dispose();
+});
+
+test('performance period selection and filtered rows are per widget model', () => {
+  const now = 1_800_000_000_000;
+  const first = createModel('range-first', memoryStorage(), () => now);
+  const second = createModel('range-second', memoryStorage(), () => now);
+  first.sources.outcomes.state$.next({
+    loading: false,
+    rows: [
+      closedAuditOutcome('recent', now - 24 * 60 * 60 * 1_000),
+      closedAuditOutcome('old', now - 20 * 24 * 60 * 60 * 1_000),
+      closedAuditOutcome('no-close-time'),
+    ],
+  });
+  first.model.start();
+  first.model.setPerformanceTimeRange('30d');
+  assert.equal(first.model.state$.value.performanceTimeRange, '30d');
+  assert.deepEqual(
+    first.model.state$.value.performanceRows.map(({ rowId }) => rowId),
+    ['recent', 'old'],
+  );
+  assert.equal(
+    first.model.state$.value.performanceRowsMissingCloseTimestamp,
+    1,
+  );
+  assert.equal(second.model.state$.value.performanceTimeRange, '7d');
+  assert.deepEqual(second.model.state$.value.performanceRows, []);
+  first.model.dispose();
+  second.model.dispose();
 });
 
 test('storage failures leave the view usable and expose the persistence error', () => {

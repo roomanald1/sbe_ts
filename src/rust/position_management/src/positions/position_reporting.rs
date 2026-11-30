@@ -2596,6 +2596,7 @@ mod financial_snapshot_tests {
         store.market_marks.write().unwrap().insert(
             "BTC-USD".into(),
             MarketMark {
+                symbol: Some("BTC-USD".into()),
                 bid: Some(104.0),
                 ask: Some(105.0),
                 mid: Some(104.5),
@@ -2605,6 +2606,8 @@ mod financial_snapshot_tests {
                 source_epoch: Some("pex-epoch".into()),
                 source_cursor: Some(9),
                 source_record_id: Some("pex-mark:9".into()),
+                source_evidence_checked: false,
+                source_evidence_verified: false,
             },
         );
         let response = get_operational_positions(

@@ -107,6 +107,42 @@ const DECISION_AUDIT_QUEUE_CAPACITY: usize = 16_384;
 const EXECUTION_AUDIT_QUEUE_CAPACITY: usize = 4_096;
 const DECISION_AUDIT_QUEUE_MAX_BYTES: usize = 8 * 1024 * 1024;
 const EXECUTION_AUDIT_QUEUE_MAX_BYTES: usize = 8 * 1024 * 1024;
+const AUDIT_LOSS_HISTORY_CAPACITY: usize = 65_536;
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum AuditLossKind {
+    Dropped,
+    Coalesced,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct AuditLossEvent {
+    timestamp_ms: u64,
+    kind: AuditLossKind,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+struct AuditQueueLossWindow {
+    window_ms: u64,
+    from_ms: u64,
+    dropped_events: u64,
+    coalesced_decisions: u64,
+    complete: bool,
+    coverage_start_ms: u64,
+    history_truncated_through_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+struct AuditQueueLossWatermark {
+    observed_at_ms: u64,
+    queue_started_at_ms: u64,
+    retained_loss_events: usize,
+    retained_loss_history_capacity: usize,
+    history_truncated_through_ms: Option<u64>,
+    one_hour: AuditQueueLossWindow,
+    twenty_four_hours: AuditQueueLossWindow,
+    seven_days: AuditQueueLossWindow,
+}
 
 struct QueuedAudit {
     payload: serde_json::Value,
@@ -117,6 +153,8 @@ struct QueuedAudit {
 struct AuditQueueContents {
     messages: std::collections::VecDeque<QueuedAudit>,
     estimated_bytes: usize,
+    losses: std::collections::VecDeque<AuditLossEvent>,
+    history_truncated_through_ms: Option<u64>,
 }
 
 #[derive(Clone)]
@@ -125,6 +163,7 @@ struct AuditQueue {
     notify: Arc<Notify>,
     capacity: usize,
     max_bytes: usize,
+    queue_started_at_ms: u64,
     coalesced: Arc<AtomicU64>,
     dropped: Arc<AtomicU64>,
 }
@@ -139,17 +178,34 @@ enum AuditEnqueueResult {
 
 impl AuditQueue {
     fn new(capacity: usize, max_bytes: usize) -> Self {
+        Self::new_at(capacity, max_bytes, current_epoch_ms())
+    }
+
+    fn new_at(capacity: usize, max_bytes: usize, queue_started_at_ms: u64) -> Self {
         Self {
             messages: Arc::new(std::sync::Mutex::new(AuditQueueContents::default())),
             notify: Arc::new(Notify::new()),
             capacity,
             max_bytes,
+            queue_started_at_ms,
             coalesced: Arc::new(AtomicU64::new(0)),
             dropped: Arc::new(AtomicU64::new(0)),
         }
     }
 
     fn enqueue(&self, payload: serde_json::Value) -> AuditEnqueueResult {
+        self.enqueue_with_timestamp(payload, None)
+    }
+
+    fn enqueue_at(&self, payload: serde_json::Value, timestamp_ms: u64) -> AuditEnqueueResult {
+        self.enqueue_with_timestamp(payload, Some(timestamp_ms))
+    }
+
+    fn enqueue_with_timestamp(
+        &self,
+        payload: serde_json::Value,
+        timestamp_ms: Option<u64>,
+    ) -> AuditEnqueueResult {
         let replaceable = is_replaceable_audit(&payload);
         let symbol = payload.get("symbol").and_then(serde_json::Value::as_str);
         let estimated_bytes = estimate_json_value_bytes(&payload);
@@ -160,6 +216,7 @@ impl AuditQueue {
 
         if estimated_bytes > self.max_bytes {
             self.dropped.fetch_add(1, Ordering::Relaxed);
+            record_audit_loss(&mut messages, timestamp_ms, AuditLossKind::Dropped);
             return AuditEnqueueResult::Dropped;
         }
 
@@ -186,10 +243,12 @@ impl AuditQueue {
                             messages.estimated_bytes = projected;
                         } else {
                             self.dropped.fetch_add(1, Ordering::Relaxed);
+                            record_audit_loss(&mut messages, timestamp_ms, AuditLossKind::Dropped);
                             return AuditEnqueueResult::Dropped;
                         }
                     }
                     self.coalesced.fetch_add(1, Ordering::Relaxed);
+                    record_audit_loss(&mut messages, timestamp_ms, AuditLossKind::Coalesced);
                     self.notify.notify_one();
                     return AuditEnqueueResult::Coalesced;
                 }
@@ -211,9 +270,11 @@ impl AuditQueue {
                         .saturating_sub(evicted.estimated_bytes);
                 }
                 self.dropped.fetch_add(1, Ordering::Relaxed);
+                record_audit_loss(&mut messages, timestamp_ms, AuditLossKind::Dropped);
                 result = AuditEnqueueResult::EvictedOld;
             } else {
                 self.dropped.fetch_add(1, Ordering::Relaxed);
+                record_audit_loss(&mut messages, timestamp_ms, AuditLossKind::Dropped);
                 return AuditEnqueueResult::Dropped;
             }
         }
@@ -224,6 +285,51 @@ impl AuditQueue {
         });
         self.notify.notify_one();
         result
+    }
+
+    fn loss_watermark(&self, now_ms: u64) -> AuditQueueLossWatermark {
+        let contents = self
+            .messages
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let make_window = |window_ms| {
+            let from_ms = now_ms.saturating_sub(window_ms);
+            let mut dropped_events = 0u64;
+            let mut coalesced_decisions = 0u64;
+            for event in contents
+                .losses
+                .iter()
+                .filter(|event| event.timestamp_ms >= from_ms && event.timestamp_ms <= now_ms)
+            {
+                match event.kind {
+                    AuditLossKind::Dropped => dropped_events = dropped_events.saturating_add(1),
+                    AuditLossKind::Coalesced => {
+                        coalesced_decisions = coalesced_decisions.saturating_add(1)
+                    }
+                }
+            }
+            let history_truncated_through_ms = contents.history_truncated_through_ms;
+            AuditQueueLossWindow {
+                window_ms,
+                from_ms,
+                dropped_events,
+                coalesced_decisions,
+                complete: self.queue_started_at_ms <= from_ms
+                    && history_truncated_through_ms.is_none_or(|truncated| truncated < from_ms),
+                coverage_start_ms: self.queue_started_at_ms.max(from_ms),
+                history_truncated_through_ms,
+            }
+        };
+        AuditQueueLossWatermark {
+            observed_at_ms: now_ms,
+            queue_started_at_ms: self.queue_started_at_ms,
+            retained_loss_events: contents.losses.len(),
+            retained_loss_history_capacity: AUDIT_LOSS_HISTORY_CAPACITY,
+            history_truncated_through_ms: contents.history_truncated_through_ms,
+            one_hour: make_window(60 * 60 * 1_000),
+            twenty_four_hours: make_window(24 * 60 * 60 * 1_000),
+            seven_days: make_window(7 * 24 * 60 * 60 * 1_000),
+        }
     }
 
     async fn recv(&self) -> serde_json::Value {
@@ -264,6 +370,54 @@ impl AuditQueue {
             .unwrap_or_else(|error| error.into_inner())
             .estimated_bytes
     }
+}
+
+fn current_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as u64)
+        .unwrap_or_default()
+}
+
+fn record_audit_loss(
+    contents: &mut AuditQueueContents,
+    timestamp_ms: Option<u64>,
+    kind: AuditLossKind,
+) {
+    let timestamp_ms = timestamp_ms.unwrap_or_else(current_epoch_ms);
+    contents
+        .losses
+        .push_back(AuditLossEvent { timestamp_ms, kind });
+    while contents.losses.len() > AUDIT_LOSS_HISTORY_CAPACITY {
+        if let Some(removed) = contents.losses.pop_front() {
+            contents.history_truncated_through_ms = Some(
+                contents
+                    .history_truncated_through_ms
+                    .unwrap_or_default()
+                    .max(removed.timestamp_ms),
+            );
+        }
+    }
+}
+
+fn decision_audit_queue_loss_watermark_payload(
+    watermark: AuditQueueLossWatermark,
+    observed_at_ms: u64,
+) -> serde_json::Value {
+    let decision_id = format!(
+        "decision-queue-loss-watermark:{}:{}",
+        watermark.queue_started_at_ms, observed_at_ms
+    );
+    serde_json::json!({
+        "record_schema_version": 1,
+        "decision_id": decision_id,
+        "stage": "decision_queue_loss_watermark",
+        "status": "reported",
+        "timestamp": observed_at_ms,
+        "symbol": "AUTO-TRADER",
+        "strategy": "decision-audit-queue",
+        "decision_audit_loss_watermark": watermark,
+    })
 }
 
 fn estimate_json_value_bytes(value: &serde_json::Value) -> usize {
@@ -336,6 +490,101 @@ mod audit_queue_tests {
         assert!(queue.estimated_bytes() > bytes_before);
         assert!(queue.estimated_bytes() <= 512);
         assert_eq!(queue.coalesced.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn loss_watermark_counts_exact_window_boundary_and_marks_restart_history_partial() {
+        const HOUR_MS: u64 = 60 * 60 * 1_000;
+        let now_ms = 7 * 24 * 60 * 60 * 1_000;
+        let queue = AuditQueue::new_at(1, 512, 0);
+        assert_eq!(
+            queue.enqueue_at(
+                audit("execution", "filled", "BTC", 1, "first"),
+                now_ms - HOUR_MS,
+            ),
+            AuditEnqueueResult::Queued
+        );
+        assert_eq!(
+            queue.enqueue_at(
+                audit("execution", "filled", "ETH", 2, "dropped at boundary"),
+                now_ms - HOUR_MS,
+            ),
+            AuditEnqueueResult::Dropped
+        );
+
+        let complete = queue.loss_watermark(now_ms);
+        assert_eq!(complete.one_hour.dropped_events, 1);
+        assert_eq!(
+            complete.one_hour.coverage_start_ms,
+            complete.one_hour.from_ms
+        );
+        assert!(complete.one_hour.complete);
+
+        let restarted = AuditQueue::new_at(1, 512, now_ms - 1);
+        let partial = restarted.loss_watermark(now_ms);
+        assert_eq!(partial.one_hour.dropped_events, 0);
+        assert!(!partial.one_hour.complete);
+        assert_eq!(partial.one_hour.coverage_start_ms, now_ms - 1);
+        assert!(partial.one_hour.coverage_start_ms > partial.one_hour.from_ms);
+    }
+
+    #[test]
+    fn coalesced_decisions_have_timestamped_loss_records() {
+        let now_ms = 10 * 24 * 60 * 60 * 1_000;
+        let queue = AuditQueue::new_at(8, 512, 0);
+        assert_eq!(
+            queue.enqueue_at(
+                audit("decision", "rejected", "BTC", 1, "old"),
+                now_ms - 2_000,
+            ),
+            AuditEnqueueResult::Queued
+        );
+        assert_eq!(
+            queue.enqueue_at(
+                audit("decision", "rejected", "BTC", 2, "newer"),
+                now_ms - 1_000,
+            ),
+            AuditEnqueueResult::Coalesced
+        );
+        let watermark = queue.loss_watermark(now_ms);
+        assert_eq!(watermark.one_hour.coalesced_decisions, 1);
+        assert_eq!(watermark.one_hour.dropped_events, 0);
+        assert_eq!(watermark.retained_loss_events, 1);
+    }
+
+    #[test]
+    fn loss_history_overflow_fails_window_completeness_closed() {
+        let now_ms = 7 * 24 * 60 * 60 * 1_000;
+        let queue = AuditQueue::new_at(1, 512, 0);
+        let mut contents = queue.messages.lock().unwrap();
+        for timestamp_ms in 1..=(AUDIT_LOSS_HISTORY_CAPACITY as u64 + 1) {
+            record_audit_loss(&mut contents, Some(timestamp_ms), AuditLossKind::Dropped);
+        }
+        drop(contents);
+        let watermark = queue.loss_watermark(now_ms);
+        assert_eq!(watermark.history_truncated_through_ms, Some(1));
+        assert_eq!(watermark.retained_loss_events, AUDIT_LOSS_HISTORY_CAPACITY);
+        assert!(!watermark.seven_days.complete);
+    }
+
+    #[test]
+    fn durable_watermark_payload_is_source_typed_and_not_an_opportunity() {
+        let now_ms = 10 * 24 * 60 * 60 * 1_000;
+        let queue = AuditQueue::new_at(8, 512, 1);
+        let watermark = queue.loss_watermark(now_ms);
+        let payload = decision_audit_queue_loss_watermark_payload(watermark, now_ms);
+        assert_eq!(payload["stage"], "decision_queue_loss_watermark");
+        assert_eq!(payload["timestamp"], now_ms);
+        assert_eq!(
+            payload["decision_id"],
+            format!("decision-queue-loss-watermark:1:{now_ms}")
+        );
+        assert_eq!(
+            payload["decision_audit_loss_watermark"]["one_hour"]["complete"],
+            true
+        );
+        assert!(payload.get("opportunity_id").is_none());
+        assert!(payload.get("strategy_decision").is_none());
     }
 
     #[test]

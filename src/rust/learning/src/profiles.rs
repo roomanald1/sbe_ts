@@ -12,8 +12,86 @@ fn outcome_decay_weight(observed_at_ms: u64, now_ms: u64) -> f64 {
 type ExitPolicyProfileKey = (String, String, String, u64);
 
 struct ExitPolicyProfileEvaluation {
-    result: Result<Option<crate::exit_policy::ExitPolicyEvidence>, &'static str>,
+    result: Result<Option<crate::exit_policy::ExitPolicyEvidence>, String>,
+    matching_observation_count: usize,
+    complete_path_count: usize,
     complete_sample_count: usize,
+    missing_fee_attribution_count: usize,
+    fee_attribution_failure_reason: Option<&'static str>,
+    risk_covered_sample_count: usize,
+}
+
+fn bounded_exit_path_refetch_failure(error: &str) -> String {
+    const MISMATCH_FIELDS: &[&str] = &[
+        "path_content_hash",
+        "pre_exit_sample_count",
+        "post_exit_sample_count",
+        "exit_timestamp_ms",
+        "horizon_ms",
+        "coverage",
+        "pre_exit_source_rows_incomplete",
+        "post_exit_source_rows_incomplete",
+        "pre_exit_storage_trade_id",
+        "pre_exit_storage_identity_status",
+        "post_exit_storage_trade_id",
+        "post_exit_storage_identity_status",
+    ];
+    error
+        .strip_prefix("durable path reference mismatch: ")
+        .filter(|field| MISMATCH_FIELDS.contains(field))
+        .map_or_else(
+            || "durable_exit_path_refetch_or_hash_mismatch".to_owned(),
+            |field| format!("durable_exit_path_reference_mismatch:{field}"),
+        )
+}
+
+fn preserve_insufficient_replay_metric_coverage(
+    metrics: &mut strategy::ExitPolicyMetricReport,
+    key: &str,
+    sample_count: usize,
+    reason: &str,
+) {
+    if let Some(coverage) = metrics.coverage.get_mut(key) {
+        coverage.sample_count = sample_count;
+        coverage.status = if sample_count == 0 {
+            strategy::ExitPolicyMetricCoverageStatus::Unavailable
+        } else {
+            strategy::ExitPolicyMetricCoverageStatus::Partial
+        };
+        coverage.reason = Some(reason.to_owned());
+    }
+}
+
+fn preserve_insufficient_replay_coverage_percent(
+    metrics: &mut strategy::ExitPolicyMetricReport,
+    key: &str,
+    covered: usize,
+    total: usize,
+    source_fields: &[&str],
+    reason: &str,
+) {
+    if let Some(coverage) = metrics.coverage.get_mut(key) {
+        coverage.sample_count = covered;
+        coverage.status = if total == 0 || covered == 0 {
+            strategy::ExitPolicyMetricCoverageStatus::Unavailable
+        } else if covered == total {
+            strategy::ExitPolicyMetricCoverageStatus::Complete
+        } else {
+            strategy::ExitPolicyMetricCoverageStatus::Partial
+        };
+        coverage.source_fields = source_fields
+            .iter()
+            .map(|field| (*field).to_owned())
+            .collect();
+        coverage.reason = (total == 0 || covered < total).then(|| reason.to_owned());
+    }
+    if total == 0 {
+        metrics.values.remove(key);
+    } else {
+        metrics
+            .values
+            .insert(key.to_owned(), covered as f64 / total as f64 * 100.0);
+    }
 }
 
 fn is_profile_exit_policy_baseline_reason(reason: Option<&str>) -> bool {
@@ -28,6 +106,63 @@ fn is_profile_exit_policy_baseline_reason(reason: Option<&str>) -> bool {
                 | "maximum-hold"
         )
     )
+}
+
+fn replay_input_coverage_reason(
+    missing_fee_attribution_count: usize,
+    failure_reason: Option<&str>,
+    fallback: &str,
+) -> String {
+    if missing_fee_attribution_count > 0 {
+        let reason = format!(
+            "{missing_fee_attribution_count} complete executable path observation(s) lack versioned counterfactual exit fee attribution"
+        );
+        failure_reason.map_or(reason.clone(), |code| format!("{reason}: {code}"))
+    } else {
+        fallback.to_owned()
+    }
+}
+
+fn bounded_fee_attribution_failure(reason: Option<&str>) -> Option<&'static str> {
+    const ALLOWED: &[&str] = &[
+        "fee_attribution_schema_invalid",
+        "symbol_missing",
+        "quote_currency_missing",
+        "fee_schedule_list_missing",
+        "fee_schedule_id_missing",
+        "fee_schedule_version_missing",
+        "hydrated_quote_rows_missing",
+        "hydrated_fee_schedule_references_missing",
+        "hydrated_fee_reference_count_mismatch",
+        "hydrated_quote_sources_missing",
+        "hydrated_quote_row_invalid",
+        "hydrated_quote_row_shape_invalid",
+        "hydrated_quote_timestamp_missing",
+        "hydrated_quote_source_index_missing",
+        "hydrated_quote_source_missing",
+        "hydrated_quote_source_provenance_incomplete",
+        "fee_reference_schedule_id_missing",
+        "fee_reference_schedule_version_missing",
+        "fee_reference_order_class_missing",
+        "fee_reference_rate_missing",
+        "fee_schedule_maker_rate_missing",
+        "fee_schedule_taker_rate_missing",
+        "fee_reference_order_class_invalid",
+        "fee_schedule_effective_from_missing",
+        "fee_schedule_effective_to_invalid",
+        "fee_schedule_effective_to_missing",
+        "fee_schedule_source_timestamp_missing",
+        "fee_quote_reference_identity_invalid",
+        "fee_schedule_reference_identity_invalid",
+        "fee_schedule_source_provenance_invalid",
+        "fee_schedule_effective_interval_invalid",
+        "fee_schedule_rate_contract_invalid",
+        "conflicting_fee_schedule_events",
+        "conflicting_fee_schedule_validity_windows",
+        "conflicting_fee_schedule_refs_for_quote_timestamp",
+        "hydrated_fee_attribution_has_no_quotes_or_schedules",
+    ];
+    ALLOWED.iter().copied().find(|code| Some(*code) == reason)
 }
 
 static EXIT_POLICY_EVALUATION_SLOT: std::sync::OnceLock<tokio::sync::Semaphore> =
@@ -82,12 +217,18 @@ async fn evaluate_exit_policy_profiles(
                     .to_owned(),
             )
         });
+        let matching_observation_count = matching.len();
         if matching.len() > crate::exit_timing_path::MAX_PROFILE_EVENTS {
             results.insert(
                 key,
                 ExitPolicyProfileEvaluation {
-                    result: Err("exit_policy_profile_event_limit_exceeded"),
+                    result: Err("exit_policy_profile_event_limit_exceeded".into()),
+                    matching_observation_count,
+                    complete_path_count: 0,
                     complete_sample_count: 0,
+                    missing_fee_attribution_count: 0,
+                    fee_attribution_failure_reason: None,
+                    risk_covered_sample_count: 0,
                 },
             );
             continue;
@@ -96,12 +237,18 @@ async fn evaluate_exit_policy_profiles(
         let mut samples = Vec::with_capacity(matching.len());
         let mut total_rows = 0usize;
         let mut total_typed_bytes = 0usize;
+        let mut complete_path_count = 0usize;
+        let mut missing_fee_attribution_count = 0usize;
+        let mut fee_attribution_failure_reason = None;
         let mut failure = None;
         for observation in matching {
             let hydrated = if observation["durable_path_hydration"]["schema_version"].as_u64()
                 == Some(1)
             {
                 let reference = &observation["durable_path_hydration"];
+                if !crate::exit_timing_path::path_reference_is_complete(reference) {
+                    continue;
+                }
                 let expected_rows = reference["total_sample_count"].as_u64().unwrap_or(u64::MAX);
                 let expected_rows = usize::try_from(expected_rows).unwrap_or(usize::MAX);
                 let source_page_bytes = reference["source_response_bytes"]
@@ -121,19 +268,27 @@ async fn evaluate_exit_policy_profiles(
                     || expected_working_bytes
                         > crate::exit_timing_path::MAX_PROFILE_TYPED_QUOTE_BYTES
                 {
-                    failure = Some("exit_policy_profile_path_resource_limit_exceeded");
+                    failure = Some("exit_policy_profile_path_resource_limit_exceeded".into());
                     break;
                 }
                 match crate::exit_timing_path::hydrate_paths_for_evaluation(&observation).await {
                     Ok(hydrated) => hydrated,
-                    Err(_) => {
-                        failure = Some("durable_exit_path_refetch_or_hash_mismatch");
+                    Err((_, error)) => {
+                        failure = Some(bounded_exit_path_refetch_failure(&error));
                         break;
                     }
                 }
             } else {
                 observation
             };
+            if !crate::exit_policy::observation_has_complete_executable_paths(&hydrated) {
+                if hydrated["durable_path_hydration"]["schema_version"].as_u64() == Some(1) {
+                    failure = Some("durable_exit_path_hydrated_quote_contract_invalid".into());
+                    break;
+                }
+                continue;
+            }
+            complete_path_count += 1;
             let Some(sample) = parse_exit_policy_observation_for_profile(
                 &hydrated,
                 &profile.symbol,
@@ -142,6 +297,15 @@ async fn evaluate_exit_policy_profiles(
                 profile.version,
                 cutoff_timestamp_ms,
             ) else {
+                if hydrated["counterfactual_exit_fee_attribution"].is_null() {
+                    missing_fee_attribution_count += 1;
+                    if fee_attribution_failure_reason.is_none() {
+                        fee_attribution_failure_reason = bounded_fee_attribution_failure(
+                            hydrated["durable_path_hydration"]["fee_attribution_hydration_failure"]
+                                .as_str(),
+                        );
+                    }
+                }
                 continue;
             };
             total_rows = total_rows.saturating_add(replay_observation_path_rows(&sample));
@@ -151,7 +315,7 @@ async fn evaluate_exit_policy_profiles(
             if total_rows > crate::exit_timing_path::MAX_PROFILE_TYPED_QUOTE_ROWS
                 || total_typed_bytes > crate::exit_timing_path::MAX_PROFILE_TYPED_QUOTE_BYTES
             {
-                failure = Some("exit_policy_profile_path_resource_limit_exceeded");
+                failure = Some("exit_policy_profile_path_resource_limit_exceeded".into());
                 break;
             }
             samples.push(sample);
@@ -160,6 +324,12 @@ async fn evaluate_exit_policy_profiles(
             drop(hydrated);
         }
         let complete_sample_count = crate::exit_policy::unique_replay_observation_count(&samples);
+        let risk_covered_sample_count = samples
+            .iter()
+            .filter(|sample| {
+                crate::exit_policy::replay_observation_has_quote_currency_initial_risk(sample)
+            })
+            .count();
         let result = if let Some(reason) = failure {
             Err(reason)
         } else {
@@ -169,7 +339,12 @@ async fn evaluate_exit_policy_profiles(
             key,
             ExitPolicyProfileEvaluation {
                 result,
+                matching_observation_count,
+                complete_path_count,
                 complete_sample_count,
+                missing_fee_attribution_count,
+                fee_attribution_failure_reason,
+                risk_covered_sample_count,
             },
         );
     }
@@ -648,8 +823,13 @@ pub(super) async fn get_decision_snapshot(
                         profile.version,
                     ),
                     ExitPolicyProfileEvaluation {
-                        result: Err("exit_policy_evaluation_slot_unavailable"),
+                        result: Err("exit_policy_evaluation_slot_unavailable".into()),
+                        matching_observation_count: 0,
+                        complete_path_count: 0,
                         complete_sample_count: 0,
+                        missing_fee_attribution_count: 0,
+                        fee_attribution_failure_reason: None,
+                        risk_covered_sample_count: 0,
                     },
                 )
             })
@@ -866,10 +1046,7 @@ pub(super) async fn get_decision_snapshot(
                 ..
             }) = evaluation
             {
-                assessment
-                    .metrics
-                    .promotion_blockers
-                    .push((*blocker).to_owned());
+                assessment.metrics.promotion_blockers.push(blocker.clone());
                 assessment.metrics.promotion_blockers.sort();
                 assessment.metrics.promotion_blockers.dedup();
             } else if evaluation.is_none() {
@@ -882,6 +1059,66 @@ pub(super) async fn get_decision_snapshot(
                 // samples. Preserve the exact count produced after hydration
                 // so insufficient-N assessments report their real evidence.
                 assessment.sample_count = evaluation.complete_sample_count;
+                let metric_reason = if evaluation.complete_sample_count
+                    < crate::exit_policy::MIN_OBSERVATIONS
+                {
+                    "complete executable path samples exist, but minimum profile sample count prevents aggregate candidate metrics"
+                } else {
+                    "complete executable paths exist, but candidate replay prerequisites did not produce a scored assessment"
+                };
+                let replay_coverage_reason = replay_input_coverage_reason(
+                    evaluation.missing_fee_attribution_count,
+                    evaluation.fee_attribution_failure_reason,
+                    metric_reason,
+                );
+                preserve_insufficient_replay_coverage_percent(
+                    &mut assessment.metrics,
+                    "executable_path_source_coverage_percent",
+                    evaluation.complete_path_count,
+                    evaluation.matching_observation_count,
+                    &[
+                        "durable_path_hydration.coverage.pre_exit.complete",
+                        "durable_path_hydration.coverage.post_exit.complete",
+                        "durable_path_hydration.pre_exit_source_rows_incomplete",
+                        "durable_path_hydration.post_exit_source_rows_incomplete",
+                    ],
+                    "one or more exact-profile observations have incomplete executable paths",
+                );
+                preserve_insufficient_replay_coverage_percent(
+                    &mut assessment.metrics,
+                    "complete_replay_input_coverage_percent",
+                    evaluation.complete_sample_count,
+                    evaluation.matching_observation_count,
+                    &[
+                        "entry_context",
+                        "durable_path_hydration",
+                        "counterfactual_exit_fee_attribution",
+                    ],
+                    &replay_coverage_reason,
+                );
+                for metric in [
+                    "net_executable_mfe_percent",
+                    "net_executable_mae_percent",
+                    "max_trade_sequence_drawdown_percent_points",
+                    "mean_to_sample_standard_deviation",
+                ] {
+                    preserve_insufficient_replay_metric_coverage(
+                        &mut assessment.metrics,
+                        metric,
+                        evaluation.complete_sample_count,
+                        metric_reason,
+                    );
+                }
+                preserve_insufficient_replay_metric_coverage(
+                    &mut assessment.metrics,
+                    "expectancy_r",
+                    evaluation.risk_covered_sample_count,
+                    if evaluation.risk_covered_sample_count == 0 {
+                        "no complete executable path sample has authoritative initial risk in quote currency"
+                    } else {
+                        metric_reason
+                    },
+                );
                 if let Some(coverage) = assessment
                     .metrics
                     .coverage
@@ -893,10 +1130,12 @@ pub(super) async fn get_decision_snapshot(
                     } else {
                         strategy::ExitPolicyMetricCoverageStatus::Partial
                     };
-                    coverage.reason = Some(
+                    coverage.reason = Some(if evaluation.missing_fee_attribution_count > 0 {
+                        replay_coverage_reason.clone()
+                    } else {
                         "complete replay samples were counted after durable path hydration; insufficient sample count prevents candidate selection"
-                            .to_owned(),
-                    );
+                            .to_owned()
+                    });
                 }
             }
             exit_policy_assessments.push(assessment);
@@ -1715,6 +1954,93 @@ pub(super) fn scout_parameter_variant_snapshots(
 mod tests {
     use super::*;
 
+    #[test]
+    fn exit_path_refetch_failure_exposes_only_bounded_field_names() {
+        assert_eq!(
+            bounded_exit_path_refetch_failure(
+                "durable path reference mismatch: post_exit_storage_identity_status"
+            ),
+            "durable_exit_path_reference_mismatch:post_exit_storage_identity_status"
+        );
+        assert_eq!(
+            bounded_exit_path_refetch_failure("RSocket response included private payload text"),
+            "durable_exit_path_refetch_or_hash_mismatch"
+        );
+    }
+
+    #[test]
+    fn missing_fee_attribution_is_reported_as_bounded_replay_gap() {
+        assert_eq!(
+            bounded_fee_attribution_failure(Some("fee_schedule_source_provenance_invalid")),
+            Some("fee_schedule_source_provenance_invalid")
+        );
+        assert_eq!(
+            bounded_fee_attribution_failure(Some("private-field-value")),
+            None
+        );
+        assert_eq!(
+            replay_input_coverage_reason(
+                1,
+                Some("fee_schedule_source_provenance_invalid"),
+                "generic incomplete replay inputs"
+            ),
+            "1 complete executable path observation(s) lack versioned counterfactual exit fee attribution: fee_schedule_source_provenance_invalid"
+        );
+        assert_eq!(
+            replay_input_coverage_reason(1, None, "generic incomplete replay inputs"),
+            "1 complete executable path observation(s) lack versioned counterfactual exit fee attribution"
+        );
+        assert_eq!(
+            replay_input_coverage_reason(0, None, "generic incomplete replay inputs"),
+            "generic incomplete replay inputs"
+        );
+    }
+
+    #[test]
+    fn insufficient_replay_preserves_path_risk_sample_counts_without_metric_values() {
+        let mut metrics = strategy::ExitPolicyMetricReport::default();
+        for key in ["net_executable_mfe_percent", "expectancy_r"] {
+            metrics.coverage.insert(
+                key.into(),
+                strategy::ExitPolicyMetricCoverage {
+                    status: strategy::ExitPolicyMetricCoverageStatus::Unavailable,
+                    sample_count: 0,
+                    source_fields: vec!["complete_executable_path".into()],
+                    reason: None,
+                },
+            );
+        }
+
+        preserve_insufficient_replay_metric_coverage(
+            &mut metrics,
+            "net_executable_mfe_percent",
+            1,
+            "minimum sample count is not met",
+        );
+        preserve_insufficient_replay_metric_coverage(
+            &mut metrics,
+            "expectancy_r",
+            0,
+            "initial risk is unavailable",
+        );
+
+        assert_eq!(
+            metrics.coverage["net_executable_mfe_percent"].sample_count,
+            1
+        );
+        assert_eq!(
+            metrics.coverage["net_executable_mfe_percent"].status,
+            strategy::ExitPolicyMetricCoverageStatus::Partial
+        );
+        assert_eq!(metrics.coverage["expectancy_r"].sample_count, 0);
+        assert_eq!(
+            metrics.coverage["expectancy_r"].status,
+            strategy::ExitPolicyMetricCoverageStatus::Unavailable
+        );
+        assert!(!metrics.values.contains_key("net_executable_mfe_percent"));
+        assert!(!metrics.values.contains_key("expectancy_r"));
+    }
+
     fn job_state() -> LearningState {
         let mut state = LearningState::default();
         let strategy_job = |event_id: &str, status: &str, timestamp: u64| {
@@ -2104,6 +2430,8 @@ mod tests {
                     symbol: "BTC-USDT".into(),
                     strategy: "live-momentum".into(),
                     profile_id: "momentum-v1".into(),
+                    profile_version: None,
+                    source_insight_event_id: None,
                     regime: "trend".into(),
                     horizon: "60".into(),
                     direction_scope: Some("short".into()),
@@ -2671,6 +2999,8 @@ mod tests {
             symbol: "BTC-USDT".into(),
             strategy: "live-momentum".into(),
             profile_id: "profile-1".into(),
+            profile_version: None,
+            source_insight_event_id: None,
             regime: "trend".into(),
             horizon: "300".into(),
             direction_scope: Some("long".into()),

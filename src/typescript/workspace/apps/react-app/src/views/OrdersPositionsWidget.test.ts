@@ -6,6 +6,7 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
 import type { AutoTraderOutcome } from '../models/AutoTraderOutcomesModel';
 import type { OrdersPositionsState } from '../models/OrdersPositionsWidgetModel';
+import { projectScoutOutcomes } from '../models/OrdersPositionsWidgetModel';
 
 let viteServer: ViteDevServer;
 let Panel: typeof import('./OrdersPositionsWidget').OrdersPositionsPanel;
@@ -26,12 +27,18 @@ after(async () => {
 });
 
 const emptyState: OrdersPositionsState = {
+  population: 'autotrader',
   loading: false,
   pmAvailable: false,
   outcomesLoading: false,
   operationalSummary: null,
   positions: [],
   closedPositions: [],
+  scoutRows: [],
+  scoutProjection: projectScoutOutcomes([]),
+  scoutLoading: false,
+  scoutUpdatedAtMs: null,
+  scoutCounts: { open: 0, completed: 0 },
   activityOrders: [],
   history: {
     orders: [],
@@ -112,6 +119,125 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.match(html, /Orders and positions summary/);
     assert.match(html, /No open positions reported/);
     assert.doesNotMatch(html, /Gross \/ net unrealised P&amp;L/);
+  });
+
+  it('isolates Scout lifecycle rows and summaries from PM and AutoTrader fields', () => {
+    const scoutRows = [
+      {
+        decisionId: 'scout-open',
+        symbol: 'SCOUT-OPEN',
+        strategy: 'scout-a',
+        source: 'Scout' as const,
+        exitScenario: 'tight' as const,
+        direction: 'bullish' as const,
+        strength: 1,
+        openedAt: 1_000,
+        status: 'Open' as const,
+        openNetReturnPercent: 0.4,
+        simulated: true,
+        takerFeeRate: 0,
+      },
+      {
+        decisionId: 'scout-done',
+        symbol: 'SCOUT-DONE',
+        strategy: 'scout-b',
+        source: 'Scout' as const,
+        exitScenario: 'wide' as const,
+        direction: 'bearish' as const,
+        strength: 1,
+        openedAt: 1_100,
+        closedAt: 1_900,
+        status: 'Won' as const,
+        netReturnPercent: 1.25,
+        simulated: true,
+        takerFeeRate: 0,
+        horizonMarkouts: { '1m': { netReturnPercent: 1 } },
+      },
+    ];
+    const html = render({
+      ...emptyState,
+      pmAvailable: true,
+      fetchedAtMs: 9_999,
+      operationalSummary: {
+        grossExposureUsd: 1234,
+        netUnrealizedUsd: 22,
+        protectionExceptionCount: 3,
+      } as never,
+      positions: [position({ symbol: 'LEAK-AUTO', scout: false })],
+      scoutRows,
+      scoutProjection: projectScoutOutcomes(scoutRows),
+      scoutCounts: { open: 1, completed: 1 },
+      scoutUpdatedAtMs: 2_000,
+      population: 'scouts',
+    });
+    assert.match(html, /Scout outcomes ·/);
+    assert.match(html, /Open Scout outcomes/);
+    assert.match(html, /Mean visible reported net return/);
+    assert.match(html, /Open Scout outcomes[\s\S]*?1/);
+    assert.match(html, /Resolved Scout outcomes[\s\S]*?1/);
+    assert.match(html, /SCOUT-OPEN/);
+    assert.doesNotMatch(
+      html,
+      /LEAK-AUTO|Exposure|Net unrealised|Protection exceptions|Paper ledger/,
+    );
+    assert.doesNotMatch(html, /\$1,234|\$22\.00/);
+  });
+
+  it('renders resolved Scout outcomes with source timestamps, exit scenario and reported markout horizons', () => {
+    const html = render(
+      {
+        ...emptyState,
+        scoutRows: [
+          {
+            decisionId: 'scout-1',
+            symbol: 'SCOUT-BTC',
+            strategy: 'scout-trend',
+            source: 'Scout',
+            exitScenario: 'strategy',
+            direction: 'bullish',
+            strength: 1,
+            openedAt: 1_000,
+            closedAt: 1_800,
+            status: 'Won',
+            netReturnPercent: 0.625,
+            simulated: true,
+            takerFeeRate: 0,
+            horizonMarkouts: {
+              '1m': { netReturnPercent: 0.5 },
+              '5m': { netReturnPercent: 0.625 },
+            },
+          },
+        ],
+        population: 'scouts',
+        scoutProjection: projectScoutOutcomes([
+          {
+            decisionId: 'scout-1',
+            symbol: 'SCOUT-BTC',
+            strategy: 'scout-trend',
+            source: 'Scout',
+            exitScenario: 'strategy',
+            direction: 'bullish',
+            strength: 1,
+            openedAt: 1_000,
+            closedAt: 1_800,
+            status: 'Won',
+            netReturnPercent: 0.625,
+            simulated: true,
+            takerFeeRate: 0,
+            horizonMarkouts: {
+              '1m': { netReturnPercent: 0.5 },
+              '5m': { netReturnPercent: 0.625 },
+            },
+          },
+        ]),
+      },
+      'closed',
+    );
+    assert.match(html, /SCOUT-BTC/);
+    assert.match(html, /strategy/);
+    assert.match(html, /0\.625%/);
+    assert.match(html, /1m, 5m/);
+    assert.doesNotMatch(html, /Exposure|Protection exceptions|PM unavailable/);
   });
 
   it('renders compact sortable open rows with unavailable numbers and expandable identifiers', () => {

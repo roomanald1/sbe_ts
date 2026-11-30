@@ -77,6 +77,7 @@ struct Histories {
 struct ExecutablePathHistory {
     source_epoch: String,
     samples: VecDeque<ExecutableQuoteSample>,
+    persisted_source_cursor: Option<u64>,
 }
 
 #[derive(Clone, Copy)]
@@ -279,7 +280,11 @@ impl MarketData {
                                                             "Paper Exchange market mark evidence write failed for {symbol}: {error:#}"
                                                         );
                                                     } else {
-                                                        source_evidence_persisted = true;
+                                                        source_evidence_persisted = data
+                                                            .record_persisted_executable_path_sample(
+                                                                &symbol, &book,
+                                                            )
+                                                            .await;
                                                     }
                                                 }
                                             }
@@ -400,6 +405,15 @@ impl MarketData {
         record_executable_path_sample(&mut histories, symbol, book)
     }
 
+    async fn record_persisted_executable_path_sample(
+        &self,
+        symbol: &str,
+        book: &BookSnapshot,
+    ) -> bool {
+        let mut histories = self.histories.lock().await;
+        record_persisted_executable_path_sample(&mut histories, symbol, book)
+    }
+
     pub fn book(&self, symbol: &str) -> Option<Arc<BookSnapshot>> {
         self.books
             .read()
@@ -411,7 +425,12 @@ impl MarketData {
     async fn latest_executable_book(&self, symbol: &str) -> Option<BookSnapshot> {
         let histories = self.histories.lock().await;
         let path = histories.executable_paths.get(symbol)?;
-        let sample = path.samples.back()?;
+        let persisted_cursor = path.persisted_source_cursor?;
+        let sample = path
+            .samples
+            .iter()
+            .rev()
+            .find(|sample| sample.source_cursor == persisted_cursor)?;
         Some(BookSnapshot {
             bids: vec![BookLevel {
                 price: sample.bid,
@@ -1139,6 +1158,7 @@ fn record_executable_path_sample(
     if path.source_epoch != source_epoch {
         path.source_epoch = source_epoch.to_owned();
         path.samples.clear();
+        path.persisted_source_cursor = None;
     }
     if path.samples.back().is_some_and(|last| {
         book.updated_at_ms <= last.timestamp_ms
@@ -1166,6 +1186,30 @@ fn record_executable_path_sample(
     while path.samples.len() > MAX_EXECUTABLE_PATH_SAMPLES_PER_SYMBOL {
         path.samples.pop_front();
     }
+    true
+}
+
+fn record_persisted_executable_path_sample(
+    histories: &mut Histories,
+    symbol: &str,
+    book: &BookSnapshot,
+) -> bool {
+    let (Some(source_epoch), Some(source_cursor)) =
+        (book.source_epoch.as_deref(), book.source_cursor)
+    else {
+        return false;
+    };
+    let Some(path) = histories.executable_paths.get_mut(symbol) else {
+        return false;
+    };
+    if path.source_epoch != source_epoch
+        || !path.samples.iter().any(|sample| {
+            sample.source_cursor == source_cursor && sample.timestamp_ms == book.updated_at_ms
+        })
+    {
+        return false;
+    }
+    path.persisted_source_cursor = Some(source_cursor);
     true
 }
 
@@ -1871,7 +1915,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn executable_mark_uses_latest_one_second_source_sample() {
+    async fn executable_mark_exposes_only_the_latest_durable_source_sample() {
         let data = Arc::new(empty_data());
         let start = now_ms().unwrap().saturating_sub(2_500);
         let subscription = Arc::new(BookSubscriptionState::new());
@@ -1908,19 +1952,31 @@ mod tests {
 
             let sampled = data.record_executable_path_sample("BTC-USDT", &book).await;
             assert!(sampled);
-            history_sampled.push(
-                data.record_history_sample("BTC-USDT", timestamp_ms, 100.0 + offset as f64)
-                    .await,
-            );
+            let accepted = data
+                .record_history_sample("BTC-USDT", timestamp_ms, 100.0 + offset as f64)
+                .await;
+            history_sampled.push(accepted);
+            if accepted {
+                assert!(data.latest_executable_book("BTC-USDT").await.is_none());
+                let evidence = book_history_sample(&book)
+                    .unwrap()
+                    .into_evidence("BTC-USDT", &book)
+                    .unwrap();
+                persist_mark_evidence_sync(&data.mark_evidence_path, &evidence).unwrap();
+                assert!(
+                    data.record_persisted_executable_path_sample("BTC-USDT", &book)
+                        .await
+                );
+            }
         }
 
         assert_eq!(history_sampled, vec![true, false, false]);
         let sampled_mark = data.latest_executable_book("BTC-USDT").await.unwrap();
-        assert_eq!(sampled_mark.source_cursor, Some(3));
-        assert_eq!(sampled_mark.updated_at_ms, start + 2_000);
+        assert_eq!(sampled_mark.source_cursor, Some(1));
+        assert_eq!(sampled_mark.updated_at_ms, start);
         assert_eq!(
             sampled_mark.source_record_id.as_deref(),
-            Some("paper-book:v1:paper-exchange-market-data:v1:test:BTC-USDT:3")
+            Some("paper-book:v1:paper-exchange-market-data:v1:test:BTC-USDT:1")
         );
         let response = get_market_mark(
             State(Arc::clone(&data)),
@@ -1931,9 +1987,9 @@ mod tests {
         .await
         .unwrap()
         .0;
-        assert_eq!(response.bid, Some(101.0));
-        assert_eq!(response.ask, Some(103.0));
-        assert_eq!(response.source_cursor, Some(3));
+        assert_eq!(response.bid, Some(99.0));
+        assert_eq!(response.ask, Some(101.0));
+        assert_eq!(response.source_cursor, Some(1));
         let mut newer_unpersisted = BookSnapshot {
             bids: vec![BookLevel {
                 price: 103.0,
@@ -1965,8 +2021,8 @@ mod tests {
             .unwrap()
             .insert("BTC-USDT".to_owned(), Arc::new(newer_unpersisted));
         let sampled_mark_after_update = data.latest_executable_book("BTC-USDT").await.unwrap();
-        assert_eq!(sampled_mark_after_update.source_cursor, Some(3));
-        assert_eq!(sampled_mark_after_update.updated_at_ms, start + 2_000);
+        assert_eq!(sampled_mark_after_update.source_cursor, Some(1));
+        assert_eq!(sampled_mark_after_update.updated_at_ms, start);
         let response_after_unsampled_book = get_market_mark(
             State(Arc::clone(&data)),
             Query(SymbolQuery {
@@ -1976,8 +2032,9 @@ mod tests {
         .await
         .unwrap()
         .0;
-        assert_eq!(response_after_unsampled_book.bid, Some(101.0));
-        assert_eq!(response_after_unsampled_book.source_cursor, Some(3));
+        assert_eq!(response_after_unsampled_book.bid, Some(99.0));
+        assert_eq!(response_after_unsampled_book.source_cursor, Some(1));
+        remove_test_database(&data.mark_evidence_path);
     }
 
     #[tokio::test]

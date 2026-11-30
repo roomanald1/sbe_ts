@@ -199,9 +199,58 @@ mod tests {
             assert!(values.iter().any(|value| value < &parameters[key]));
             assert!(values.iter().any(|value| value > &parameters[key]));
             let spec = specs().into_iter().find(|spec| spec.key == key).unwrap();
-            assert!(values.iter().all(|value| *value >= spec.min && *value <= spec.max));
+            assert!(
+                values
+                    .iter()
+                    .all(|value| *value >= spec.min && *value <= spec.max)
+            );
         }
-        assert!(variants.iter().all(|variant| !variant.contains_key("learning_rate")));
+        assert!(
+            variants
+                .iter()
+                .all(|variant| !variant.contains_key("learning_rate"))
+        );
+    }
+
+    #[test]
+    fn live_momentum_entry_threshold_sweep_uses_strategy_bounds_and_steps() {
+        let specs = strategies::scout_parameter_specs(strategies::Strategy::LiveMomentum);
+        let threshold_keys = [
+            "minimum_momentum_trend",
+            "minimum_momentum_range",
+            "minimum_momentum_volatile",
+        ];
+        let mut parameters = specs
+            .iter()
+            .map(|spec| (spec.key.clone(), spec.default))
+            .collect::<BTreeMap<_, _>>();
+        for key in threshold_keys {
+            parameters.insert(key.to_owned(), 0.01);
+        }
+
+        let variants = single_parameter_variants(&parameters, &specs, 0).unwrap();
+        for key in threshold_keys {
+            let baseline = parameters[key];
+            let spec = specs.iter().find(|spec| spec.key == key).unwrap();
+            let values = variants
+                .iter()
+                .filter_map(|variant| variant.get(key).copied())
+                .collect::<Vec<_>>();
+            assert_eq!(
+                values.len(),
+                2,
+                "{key} should emit both entry-threshold probes"
+            );
+            assert!(values.iter().any(|value| *value < baseline));
+            assert!(values.iter().any(|value| *value > baseline));
+            assert!(values.iter().all(|value| {
+                *value >= spec.min
+                    && *value <= spec.max
+                    && (((*value - spec.min) / spec.step).round() - (*value - spec.min) / spec.step)
+                        .abs()
+                        <= 1e-6
+            }));
+        }
     }
 
     #[test]

@@ -59,6 +59,14 @@ const strategyGridDefaultColDef: ColDef<StrategyWinRateRow> = {
 };
 const strategyGridGetRowId = ({ data }: { data: StrategyWinRateRow }) =>
   data.rowId;
+const performanceTimeRangeLabel = (
+  range: AutoTraderStrategyPerformanceModel['state$']['value']['performanceTimeRange'],
+) =>
+  range === '7d'
+    ? 'last 7 days'
+    : range === '30d'
+      ? 'last 30 days'
+      : 'all returned rows';
 const pct = (v: unknown) =>
   typeof v === 'number' && Number.isFinite(v) ? v.toFixed(3) + '%' : '—';
 const reasonAge = (timestamp: number | undefined) => {
@@ -364,10 +372,7 @@ export function AutoTraderStrategyPerformanceWidget({
     model.setHideDisabledStrategies(value);
   };
   const rows = state.rows;
-  const closedRows = useMemo(
-    () => rows.filter((row) => row.status === 'Closed'),
-    [rows],
-  );
+  const closedRows = viewState.performanceRows;
   const evidenceSummary = useMemo(
     () => summarizeStrategyOutcomeEvidence(closedRows),
     [closedRows],
@@ -1311,9 +1316,33 @@ export function AutoTraderStrategyPerformanceWidget({
             ? 'Refreshing outcomes'
             : viewState.sourceView === 'scouts'
               ? `${scoutOutcomeCount.toLocaleString()} raw Scout outcomes`
-              : `${closedRows.length} closed audit rows`}
+              : `${closedRows.length} returned closed audit rows · ${performanceTimeRangeLabel(viewState.performanceTimeRange)}`}
         </OperatorStatus>
       </div>
+      {viewState.sourceView === 'autotrader' && (
+        <div
+          className="v35-strategy-performance__controls"
+          role="group"
+          aria-label="Strategy performance filters"
+        >
+          <label>
+            Period
+            <select
+              aria-label="Strategy performance period"
+              value={viewState.performanceTimeRange}
+              onChange={(event) =>
+                model.setPerformanceTimeRange(
+                  event.target.value as typeof viewState.performanceTimeRange,
+                )
+              }
+            >
+              <option value="7d">Last 7 days</option>
+              <option value="30d">Last 30 days</option>
+              <option value="all">All returned rows</option>
+            </select>
+          </label>
+        </div>
+      )}
       <OperatorTabBar
         label="Performance evidence source"
         selectedId={viewState.sourceView}
@@ -1401,6 +1430,8 @@ export function AutoTraderStrategyPerformanceWidget({
               Scout observations are separate research evidence, not executed
               AutoTrader trades. Raw counts do not represent accepted
               independent gains, effective sample size or promotion eligibility.
+              The Learning summary has no event-time filter, so these counts
+              remain aggregate.
             </p>
           </>
         ) : (
@@ -1409,7 +1440,10 @@ export function AutoTraderStrategyPerformanceWidget({
               <thead>
                 <tr>
                   <th scope="col">Strategy</th>
-                  <th scope="col">Closed audit rows</th>
+                  <th scope="col">
+                    Closed audit rows ·{' '}
+                    {performanceTimeRangeLabel(viewState.performanceTimeRange)}
+                  </th>
                   <th scope="col">Net P&amp;L</th>
                   <th scope="col">Win %</th>
                   <th scope="col">PF</th>
@@ -1438,6 +1472,17 @@ export function AutoTraderStrategyPerformanceWidget({
                 )}
               </tbody>
             </CompactTable>
+            <p className="auto-trader-strategy-winrate-note" role="status">
+              Counts include returned closed audit rows with close timestamps in
+              the selected range ending{' '}
+              {new Date(viewState.performanceWindowEndMs).toLocaleString()}.{' '}
+              {viewState.performanceRowsMissingCloseTimestamp.toLocaleString()}{' '}
+              returned closed row(s) without a usable close timestamp{' '}
+              {viewState.performanceTimeRange === 'all'
+                ? 'are included in All returned rows.'
+                : 'are omitted from the bounded range.'}{' '}
+              Outcome snapshot completeness is not provided.
+            </p>
             <div className="v35-strategy-performance__visuals">
               <section aria-label="Winner and loser analysis">
                 <strong>Net winners / losers</strong>

@@ -3,6 +3,10 @@ use crate::{StrategyDecision, StrategyParameterKey, StrategySignal, strategy_par
 const MINIMUM_RANGE_PROBABILITY: f64 = 0.70;
 const RANGE_EDGE_FRACTION: f64 = 0.12;
 
+pub(crate) fn rejection_thresholds() -> (f64, f64) {
+    (MINIMUM_RANGE_PROBABILITY, RANGE_EDGE_FRACTION)
+}
+
 pub(crate) fn evaluate(input: &StrategySignal<'_>) -> Result<StrategyDecision, String> {
     if let Some(decision) = input.position_decision(!input.strategy_enabled, false) {
         return Ok(decision);

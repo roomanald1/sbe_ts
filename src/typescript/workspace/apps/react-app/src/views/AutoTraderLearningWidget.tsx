@@ -79,7 +79,7 @@ function relatedEvidenceRequest(
   );
 }
 
-function EvidenceCoveragePanel({
+export function EvidenceCoveragePanel({
   response,
   error,
 }: {
@@ -255,7 +255,7 @@ function EvidenceCoveragePanel({
               {response.requests.slice(0, 100).map((item) => (
                 <article
                   className="auto-trader-evidence-request auto-trader-evidence-request--compact"
-                  key={`${item.request.symbol}:${item.request.strategy}:${item.request.profile_id}:${item.request.regime}:${item.request.horizon}`}
+                  key={`${item.request.symbol}:${item.request.strategy}:${item.request.profile_id}:${item.request.regime}:${item.request.horizon}:${item.request.created_at_ms}`}
                 >
                   <header>
                     <strong>

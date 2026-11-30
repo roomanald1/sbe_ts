@@ -683,6 +683,10 @@ struct PositionValuationEvidenceV1 {
     position_side: String,
     close_side: String,
     close_price: f64,
+    #[serde(default)]
+    mark_bid: Option<f64>,
+    #[serde(default)]
+    mark_ask: Option<f64>,
     quote_currency: String,
     signed_close_value_quote: f64,
     signed_close_value_usd: f64,
@@ -858,6 +862,12 @@ fn capture_open_position_valuations(
             ));
             continue;
         }
+        if !mark.source_evidence_verified {
+            reasons.push(invalid(
+                "open_position_market_mark_source_evidence_unverified",
+            ));
+            continue;
+        }
         let (close_side, close_price) = if position.quantity > 0.0 {
             ("bid", mark.bid)
         } else {
@@ -919,6 +929,8 @@ fn capture_open_position_valuations(
             .to_owned(),
             close_side: close_side.to_owned(),
             close_price,
+            mark_bid: Some(bid),
+            mark_ask: Some(ask),
             quote_currency: quote_currency.to_owned(),
             signed_close_value_quote,
             signed_close_value_usd,
@@ -1924,7 +1936,26 @@ mod ledger_snapshot_tests {
         source_cursor: u64,
         source_record_id: &str,
     ) -> MarketMark {
-        serde_json::from_value(serde_json::json!({
+        market_mark_fixture_for_symbol(
+            "BTC-USD",
+            updated_at_ms,
+            source_system,
+            source_epoch,
+            source_cursor,
+            source_record_id,
+        )
+    }
+
+    fn market_mark_fixture_for_symbol(
+        symbol: &str,
+        updated_at_ms: u64,
+        source_system: &str,
+        source_epoch: &str,
+        source_cursor: u64,
+        source_record_id: &str,
+    ) -> MarketMark {
+        serde_json::from_value::<MarketMark>(serde_json::json!({
+            "symbol": symbol,
             "bid": 99.0,
             "ask": 100.0,
             "mid": 99.5,
@@ -1934,6 +1965,11 @@ mod ledger_snapshot_tests {
             "source_cursor": source_cursor,
             "source_record_id": source_record_id,
         }))
+        .map(|mut mark| {
+            mark.source_evidence_checked = true;
+            mark.source_evidence_verified = true;
+            mark
+        })
         .unwrap()
     }
 
@@ -1991,6 +2027,8 @@ mod ledger_snapshot_tests {
         let valuation = &captured.position_valuations[0];
         assert_eq!(valuation.close_side, "bid");
         assert_eq!(valuation.close_price, 99.0);
+        assert_eq!(valuation.mark_bid, Some(99.0));
+        assert_eq!(valuation.mark_ask, Some(100.0));
         assert_eq!(valuation.mark_source_epoch, "book-epoch-7");
         assert_eq!(valuation.mark_source_cursor, 9);
         assert_eq!(
@@ -1998,6 +2036,13 @@ mod ledger_snapshot_tests {
             "paper-book:v1:book-epoch-7:BTC-USD:9"
         );
         assert_eq!(valuation.fx_source_record_id, "fixed-usd-parity:3000");
+        let mut legacy_valuation = serde_json::to_value(valuation).unwrap();
+        legacy_valuation.as_object_mut().unwrap().remove("mark_bid");
+        legacy_valuation.as_object_mut().unwrap().remove("mark_ask");
+        let decoded_legacy: PositionValuationEvidenceV1 =
+            serde_json::from_value(legacy_valuation).unwrap();
+        assert_eq!(decoded_legacy.mark_bid, None);
+        assert_eq!(decoded_legacy.mark_ask, None);
         assert!(!captured.portfolio_return_complete);
         assert!(captured.flat_cash_period_net_pnl_usd.is_none());
 
@@ -2109,6 +2154,140 @@ mod ledger_snapshot_tests {
         assert!(rows.is_empty());
         assert!(!complete);
         assert_eq!(reasons, vec!["open_position_market_mark_missing:BTC-USD"]);
+
+        let mut unverified = market_mark_fixture(
+            9_900,
+            "paper_exchange.market_data_cache",
+            "epoch",
+            1,
+            "book",
+        );
+        unverified.source_evidence_verified = false;
+        let (_, complete, reasons) = capture_open_position_valuations(
+            &positions,
+            &HashMap::from([("BTC-USD".to_owned(), unverified)]),
+            &fx_rates,
+            &fx_times,
+            &fx_sources,
+            10_000,
+        );
+        assert!(!complete);
+        assert_eq!(
+            reasons,
+            vec!["open_position_market_mark_source_evidence_unverified:BTC-USD"]
+        );
+    }
+
+    #[test]
+    fn open_position_mark_lineage_records_both_sides_and_selects_executable_close_side() {
+        let mut ledger = open_position_ledger();
+        let mut short = fill("open-short", "sell", 2, 2_100);
+        short.symbol = "ETH-USD".to_owned();
+        short.fee_currency = "USD".to_owned();
+        ledger.trades.push(short);
+        let positions = summarize_positions(&ledger.trades).positions;
+        let marks = HashMap::from([
+            (
+                "BTC-USD".to_owned(),
+                market_mark_fixture(
+                    9_900,
+                    "paper_exchange.market_data_cache",
+                    "epoch",
+                    1,
+                    "book",
+                ),
+            ),
+            (
+                "ETH-USD".to_owned(),
+                market_mark_fixture_for_symbol(
+                    "ETH-USD",
+                    9_900,
+                    "paper_exchange.market_data_cache",
+                    "epoch",
+                    2,
+                    "book-2",
+                ),
+            ),
+        ]);
+        let (rows, complete, reasons) = capture_open_position_valuations(
+            &positions,
+            &marks,
+            &BTreeMap::from([("USD".to_owned(), 1.0)]),
+            &BTreeMap::from([("USD".to_owned(), 0)]),
+            &BTreeMap::from([("USD".to_owned(), "fixed-usd-parity:v1".to_owned())]),
+            10_000,
+        );
+
+        assert!(complete, "{reasons:?}");
+        assert_eq!(rows.len(), 2);
+        let long = rows.iter().find(|row| row.symbol == "BTC-USD").unwrap();
+        assert_eq!(long.position_side, "long");
+        assert_eq!(long.close_side, "bid");
+        assert_eq!(long.close_price, 99.0);
+        assert_eq!((long.mark_bid, long.mark_ask), (Some(99.0), Some(100.0)));
+        let short = rows.iter().find(|row| row.symbol == "ETH-USD").unwrap();
+        assert_eq!(short.position_side, "short");
+        assert_eq!(short.close_side, "ask");
+        assert_eq!(short.close_price, 100.0);
+        assert_eq!((short.mark_bid, short.mark_ask), (Some(99.0), Some(100.0)));
+    }
+
+    #[test]
+    fn open_position_mark_capture_requires_timestamp_aligned_fx_identity() {
+        let mut ledger = open_position_ledger();
+        ledger.trades[0].symbol = "BTC-USDT".to_owned();
+        ledger.trades[0].fee_currency = "USDT".to_owned();
+        let positions = summarize_positions(&ledger.trades).positions;
+        let marks = HashMap::from([(
+            "BTC-USDT".to_owned(),
+            market_mark_fixture_for_symbol(
+                "BTC-USDT",
+                199_900,
+                "paper_exchange.market_data_cache",
+                "epoch",
+                1,
+                "paper-book:v1:epoch:BTC-USDT:1",
+            ),
+        )]);
+        let rates = BTreeMap::from([("USDT".to_owned(), 1.0)]);
+        let times = BTreeMap::from([("USDT".to_owned(), 199_000)]);
+        let sources = BTreeMap::from([("USDT".to_owned(), "fx-usdt:199000".to_owned())]);
+        let (_, complete, reasons) =
+            capture_open_position_valuations(&positions, &marks, &rates, &times, &sources, 200_000);
+        assert!(complete, "{reasons:?}");
+
+        for (rates, times, sources, expected_reason) in [
+            (
+                BTreeMap::new(),
+                times.clone(),
+                sources.clone(),
+                "open_position_quote_fx_missing:BTC-USDT",
+            ),
+            (
+                rates.clone(),
+                BTreeMap::new(),
+                sources.clone(),
+                "open_position_quote_fx_timestamp_missing:BTC-USDT",
+            ),
+            (
+                rates.clone(),
+                times.clone(),
+                BTreeMap::new(),
+                "open_position_quote_fx_source_identity_missing:BTC-USDT",
+            ),
+            (
+                rates.clone(),
+                BTreeMap::from([("USDT".to_owned(), 1)]),
+                sources.clone(),
+                "open_position_quote_fx_invalid_or_stale:BTC-USDT",
+            ),
+        ] {
+            let (_, complete, reasons) = capture_open_position_valuations(
+                &positions, &marks, &rates, &times, &sources, 200_000,
+            );
+            assert!(!complete);
+            assert!(reasons.iter().any(|reason| reason == expected_reason));
+        }
     }
 
     fn opening_evidence_page(amount: f64) -> serde_json::Value {

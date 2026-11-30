@@ -204,7 +204,8 @@ export class AutoTraderScoutModel {
   private consumers = 0;
   private retryDelayMs = 2_000;
   private requestId = 0;
-  private controller?: AbortController;
+  private filterRevision = 0;
+  private refreshPending = false;
 
   start() {
     this.consumers += 1;
@@ -218,6 +219,7 @@ export class AutoTraderScoutModel {
     if (this.consumers > 0) return;
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
+    this.refreshPending = false;
   }
 
   retry() {
@@ -254,6 +256,7 @@ export class AutoTraderScoutModel {
       next.sortDirection === current.sortDirection
     )
       return;
+    this.filterRevision += 1;
     if (this.timer) clearTimeout(this.timer);
     this.timer = undefined;
     if (
@@ -271,9 +274,20 @@ export class AutoTraderScoutModel {
     void this.refreshAndSchedule();
   }
 
-  private async refreshAndSchedule() {
+  private async refreshAndSchedule(): Promise<void> {
+    if (this.refreshing) {
+      // RSocket request-response cannot be aborted by the view's AbortController.
+      // Coalesce filter changes and issue one follow-up query after the current
+      // worker fanout completes instead of leaving orphaned fanouts in flight.
+      this.refreshPending = true;
+      return;
+    }
     await this.refresh();
     if (this.consumers === 0) return;
+    if (this.refreshPending) {
+      this.refreshPending = false;
+      return this.refreshAndSchedule();
+    }
     const failed = Boolean(this.state$.value.error);
     const delay = failed ? this.retryDelayMs : 60_000;
     this.retryDelayMs = failed
@@ -285,10 +299,9 @@ export class AutoTraderScoutModel {
 
   private async refresh() {
     const requestId = ++this.requestId;
-    this.controller?.abort();
-    const controller = new AbortController();
-    this.controller = controller;
+    const filterRevision = this.filterRevision;
     this.refreshing = true;
+    this.state$.next({ ...this.state$.value, loading: true, error: undefined });
     try {
       const filters = this.state$.value;
       const localDayStart = new Date();
@@ -318,10 +331,17 @@ export class AutoTraderScoutModel {
             : 'Scout outcome data unavailable',
         );
       }
-      if (requestId !== this.requestId) return;
+      if (
+        requestId !== this.requestId ||
+        filterRevision !== this.filterRevision
+      )
+        return;
       this.state$.next({ ...data, loading: false, error: undefined });
     } catch (error) {
-      if (requestId === this.requestId) {
+      if (
+        requestId === this.requestId &&
+        filterRevision === this.filterRevision
+      ) {
         this.state$.next({
           ...this.state$.value,
           loading: false,
@@ -334,7 +354,6 @@ export class AutoTraderScoutModel {
     } finally {
       if (requestId === this.requestId) {
         this.refreshing = false;
-        this.controller = undefined;
       }
     }
   }

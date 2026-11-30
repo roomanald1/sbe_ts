@@ -10,6 +10,8 @@ const AUTOTRADER_FUNNEL_MAX_DETAIL_BYTES: usize = 2_048;
 const AUTOTRADER_FUNNEL_GROUP_LIMIT: usize = 100;
 const AUTOTRADER_FUNNEL_DETAIL_PAGE_LIMIT: usize = 64;
 const AUTOTRADER_FUNNEL_OPPORTUNITY_ROW_LIMIT: i64 = 250_000;
+const DECISION_AUDIT_LOSS_WATERMARK_STAGE: &str = "decision_queue_loss_watermark";
+const DECISION_AUDIT_LOSS_WATERMARK_STALE_AFTER_MS: u64 = 900_000;
 
 const AUTOTRADER_FUNNEL_STAGE_DEFINITIONS: [(&str, &str, &str, &str, bool); 10] = [
     (
@@ -218,6 +220,16 @@ fn autotrader_funnel_known_reason_code(value: &str) -> Option<&'static str> {
         "daily_strategy_entry_gates" => "daily_strategy_entry_gates",
         "portfolio_rebalance_threshold" => "portfolio_rebalance_threshold",
         "strength_floor" => "strength_floor",
+        "range_probability_floor" => "range_probability_floor",
+        "range_edge_location" => "range_edge_location",
+        "momentum_floor" => "momentum_floor",
+        "trade_flow_imbalance_floor" => "trade_flow_imbalance_floor",
+        "trade_flow_price_confirmation" => "trade_flow_price_confirmation",
+        "order_book_imbalance_floor" => "order_book_imbalance_floor",
+        "opposing_absorption_pressure_floor" => "opposing_absorption_pressure_floor",
+        "vwap_dislocation_floor" => "vwap_dislocation_floor",
+        "own_primary_sma" => "own_primary_sma",
+        "own_secondary_sma" => "own_secondary_sma",
         "raw_score_floor" => "raw_score_floor",
         "exploration_context" => "exploration_context",
         "multiple_gates" => "multiple_gates",
@@ -241,7 +253,34 @@ fn autotrader_funnel_gate_id(payload: &serde_json::Value) -> Option<&'static str
         if let Some(code) = autotrader_funnel_known_reason_code(candidate) {
             return Some(code);
         }
-        return Some("other");
+    }
+    let typed_failures = entry_gate["measurements"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|measurement| {
+            let gate_id = measurement["gateId"]
+                .as_str()
+                .and_then(autotrader_funnel_known_reason_code)?;
+            let (operator, unit) = autotrader_funnel_typed_gate_contract(gate_id)?;
+            let observed = measurement["observed"]
+                .as_f64()
+                .filter(|value| value.is_finite())?;
+            let required = measurement["required"]
+                .as_f64()
+                .filter(|value| value.is_finite())?;
+            (measurement["status"].as_str() == Some("failed")
+                && measurement["operator"].as_str() == Some(operator)
+                && autotrader_funnel_unit_matches(measurement.get("unit"), unit)
+                && observed.is_finite()
+                && required.is_finite())
+            .then_some(gate_id)
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    match typed_failures.len() {
+        1 => return typed_failures.iter().next().copied(),
+        n if n > 1 => return Some("multiple_gates"),
+        _ => {}
     }
     let strategy_decision = entry_gate
         .get("strategy_decision")
@@ -275,6 +314,30 @@ fn autotrader_funnel_gate_id(payload: &serde_json::Value) -> Option<&'static str
         [code] => autotrader_funnel_known_reason_code(code),
         [] => None,
         _ => Some("multiple_gates"),
+    }
+}
+
+fn autotrader_funnel_typed_gate_contract(
+    gate_id: &str,
+) -> Option<(&'static str, Option<&'static str>)> {
+    Some(match gate_id {
+        "momentum_floor" | "trade_flow_price_confirmation" => (">", Some("percent")),
+        "trade_flow_imbalance_floor"
+        | "order_book_imbalance_floor"
+        | "opposing_absorption_pressure_floor" => (">=", Some("ratio")),
+        "vwap_dislocation_floor" => (">=", Some("bps")),
+        "own_primary_sma" | "own_secondary_sma" => (">", None),
+        _ => return None,
+    })
+}
+
+fn autotrader_funnel_unit_matches(
+    unit_value: Option<&serde_json::Value>,
+    expected_unit: Option<&str>,
+) -> bool {
+    match expected_unit {
+        Some(expected) => unit_value.and_then(serde_json::Value::as_str) == Some(expected),
+        None => unit_value.is_some_and(serde_json::Value::is_null),
     }
 }
 
@@ -318,6 +381,61 @@ fn autotrader_funnel_gate_measurements(
     let thresholds = &entry_gate["thresholds"];
     let checks = &entry_gate["checks"];
     let mut measurements = Vec::new();
+    if let Some(source_measurements) = entry_gate["measurements"].as_array() {
+        for source in source_measurements {
+            let Some(gate_id) = source["gateId"]
+                .as_str()
+                .and_then(autotrader_funnel_known_reason_code)
+            else {
+                continue;
+            };
+            let typed_contract = autotrader_funnel_typed_gate_contract(gate_id);
+            if !matches!(
+                gate_id,
+                "strength_floor" | "range_probability_floor" | "range_edge_location"
+            ) && typed_contract.is_none()
+            {
+                continue;
+            }
+            let operator = source["operator"].as_str();
+            let required = source["required"]
+                .as_f64()
+                .filter(|value| value.is_finite());
+            if typed_contract.is_none() && (operator.is_none() || required.is_none()) {
+                continue;
+            }
+            let observed = source["observed"]
+                .as_f64()
+                .filter(|value| value.is_finite());
+            let status = source["status"]
+                .as_str()
+                .filter(|status| matches!(*status, "passed" | "failed" | "unavailable"));
+            let unit = source["unit"].as_str();
+            let valid_typed_contract =
+                typed_contract.is_none_or(|(expected_operator, expected_unit)| {
+                    operator == Some(expected_operator)
+                        && autotrader_funnel_unit_matches(source.get("unit"), expected_unit)
+                });
+            let status = if typed_contract.is_some()
+                && (!valid_typed_contract
+                    || observed.is_none()
+                    || required.is_none()
+                    || status.is_none())
+            {
+                Some("unavailable")
+            } else {
+                status
+            };
+            measurements.push(AutoTraderFunnelGateMeasurement {
+                gate_id: gate_id.to_owned(),
+                observed,
+                operator: operator.map(str::to_owned),
+                required,
+                unit: unit.map(str::to_owned),
+                status: status.map(str::to_owned),
+            });
+        }
+    }
     for (gate_id, observed_key, required_key, check_key) in [
         (
             "strength_floor",
@@ -489,6 +607,150 @@ fn decode_auto_trader_audit_payload(payload: &[u8]) -> Result<serde_json::Value>
     Ok(serde_json::from_slice(&decoded)?)
 }
 
+fn unavailable_decision_audit_loss_watermark(
+    status: &'static str,
+    source_timestamp_ms: Option<u64>,
+    as_of_ms: u64,
+) -> DecisionAuditLossWatermarkSummary {
+    DecisionAuditLossWatermarkSummary {
+        status,
+        source_timestamp_ms,
+        sample_age_ms: source_timestamp_ms.map(|timestamp| as_of_ms.saturating_sub(timestamp)),
+        stale_after_ms: DECISION_AUDIT_LOSS_WATERMARK_STALE_AFTER_MS,
+        observed_at_ms: None,
+        queue_started_at_ms: None,
+        source_window_duration_ms: None,
+        source_window_start_ms: None,
+        source_window_coverage_start_ms: None,
+        source_window_end_ms: None,
+        dropped_events: None,
+        coalesced_decisions: None,
+        source_window_complete: None,
+        retained_loss_events: None,
+        retained_loss_history_capacity: None,
+        retained_loss_history_truncated_through_ms: None,
+        source_window_history_truncated_through_ms: None,
+    }
+}
+
+fn decision_audit_loss_watermark_summary(
+    connection: &Connection,
+    window: &str,
+    as_of_ms: u64,
+) -> Result<DecisionAuditLossWatermarkSummary> {
+    let source = connection
+        .query_row(
+            "SELECT timestamp, payload FROM auto_trader_audit
+             WHERE stage = ?1 AND timestamp <= ?2
+             ORDER BY timestamp DESC, decision_id DESC LIMIT 1",
+            params![
+                DECISION_AUDIT_LOSS_WATERMARK_STAGE,
+                as_of_ms.min(i64::MAX as u64) as i64
+            ],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?)),
+        )
+        .optional()?;
+    let Some((timestamp_ms, payload)) = source else {
+        return Ok(unavailable_decision_audit_loss_watermark(
+            "unavailable",
+            None,
+            as_of_ms,
+        ));
+    };
+    let timestamp_ms = timestamp_ms.max(0) as u64;
+    let source_timestamp_ms = Some(timestamp_ms);
+    let Ok(payload) = decode_auto_trader_audit_payload(&payload) else {
+        return Ok(unavailable_decision_audit_loss_watermark(
+            "partial",
+            source_timestamp_ms,
+            as_of_ms,
+        ));
+    };
+    let watermark = &payload["decision_audit_loss_watermark"];
+    let observed_at_ms = watermark["observed_at_ms"].as_u64();
+    let queue_started_at_ms = watermark["queue_started_at_ms"].as_u64();
+    let window_key = match window {
+        "1h" => "one_hour",
+        "24h" => "twenty_four_hours",
+        "7d" => "seven_days",
+        _ => return Err(anyhow::anyhow!("unsupported decision audit loss window")),
+    };
+    let source_window = &watermark[window_key];
+    let source_window_duration_ms = source_window["window_ms"].as_u64();
+    let from_ms = source_window["from_ms"].as_u64();
+    let coverage_start_ms = source_window["coverage_start_ms"].as_u64();
+    let dropped_events = source_window["dropped_events"].as_u64();
+    let coalesced_decisions = source_window["coalesced_decisions"].as_u64();
+    let source_window_complete = source_window["complete"].as_bool();
+    let retained_loss_events = watermark["retained_loss_events"].as_u64();
+    let retained_loss_history_capacity = watermark["retained_loss_history_capacity"].as_u64();
+    let retained_loss_history_truncated_through_ms =
+        watermark["history_truncated_through_ms"].as_u64();
+    let source_window_history_truncated_through_ms =
+        source_window["history_truncated_through_ms"].as_u64();
+    let age_ms = as_of_ms.saturating_sub(timestamp_ms);
+    let expected_window_duration_ms = match window {
+        "1h" => Some(60 * 60 * 1_000),
+        "24h" => Some(24 * 60 * 60 * 1_000),
+        "7d" => Some(AUTOTRADER_FUNNEL_DETAIL_RETENTION_MS as u64),
+        _ => None,
+    };
+    let shape_complete = observed_at_ms == Some(timestamp_ms)
+        && queue_started_at_ms.is_some()
+        && source_window_duration_ms.is_some()
+        && from_ms.is_some()
+        && coverage_start_ms.is_some()
+        && dropped_events.is_some()
+        && coalesced_decisions.is_some()
+        && source_window_complete.is_some()
+        && retained_loss_events.is_some()
+        && retained_loss_history_capacity.is_some()
+        && watermark.get("history_truncated_through_ms").is_some()
+        && (watermark["history_truncated_through_ms"].is_null()
+            || retained_loss_history_truncated_through_ms.is_some())
+        && source_window.get("history_truncated_through_ms").is_some()
+        && (source_window["history_truncated_through_ms"].is_null()
+            || source_window_history_truncated_through_ms.is_some());
+    let boundaries_complete = expected_window_duration_ms == source_window_duration_ms
+        && from_ms
+            == observed_at_ms
+                .zip(source_window_duration_ms)
+                .map(|(end, duration)| end.saturating_sub(duration))
+        && coverage_start_ms == from_ms
+        && queue_started_at_ms
+            .zip(from_ms)
+            .is_some_and(|(queue_start, window_start)| queue_start <= window_start)
+        && source_window_history_truncated_through_ms
+            .zip(from_ms)
+            .is_none_or(|(truncated_through, window_start)| truncated_through < window_start);
+    let status = if age_ms > DECISION_AUDIT_LOSS_WATERMARK_STALE_AFTER_MS {
+        "stale"
+    } else if !shape_complete || !boundaries_complete || source_window_complete != Some(true) {
+        "partial"
+    } else {
+        "complete"
+    };
+    Ok(DecisionAuditLossWatermarkSummary {
+        status,
+        source_timestamp_ms,
+        sample_age_ms: Some(age_ms),
+        stale_after_ms: DECISION_AUDIT_LOSS_WATERMARK_STALE_AFTER_MS,
+        observed_at_ms,
+        queue_started_at_ms,
+        source_window_duration_ms,
+        source_window_start_ms: from_ms,
+        source_window_coverage_start_ms: coverage_start_ms,
+        source_window_end_ms: observed_at_ms,
+        dropped_events,
+        coalesced_decisions,
+        source_window_complete,
+        retained_loss_events,
+        retained_loss_history_capacity,
+        retained_loss_history_truncated_through_ms,
+        source_window_history_truncated_through_ms,
+    })
+}
+
 fn adjust_auto_trader_funnel_summary(
     transaction: &rusqlite::Transaction<'_>,
     event: &AutoTraderFunnelEvent,
@@ -636,6 +898,11 @@ fn persist_auto_trader_funnel_event(
     transaction: &rusqlite::Transaction<'_>,
     event: &AutoTraderFunnelEvent,
 ) -> Result<()> {
+    // This telemetry is stored in the raw audit table, but has its own projection.
+    // It must never enter opportunity, stage, reason, or `other` funnel populations.
+    if event.source_stage == DECISION_AUDIT_LOSS_WATERMARK_STAGE {
+        return Ok(());
+    }
     let current_as_of_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
@@ -930,6 +1197,30 @@ fn auto_trader_funnel_grouping_keys(
     ]
 }
 
+fn auto_trader_funnel_opportunity_membership_over_limit(
+    connection: &Connection,
+    window_start_ms: i64,
+    window_end_ms: i64,
+) -> Result<bool> {
+    // The summary only needs a cap decision. COUNT(*) forces a full scan of all
+    // retained weekly memberships after the 250k exact-identity limit is known
+    // to be exceeded; OFFSET stops after observing at most limit + 1 rows.
+    Ok(connection
+        .query_row(
+            "SELECT 1 FROM auto_trader_funnel_opportunity_minute
+             WHERE minute_start_ms >= ?1 AND minute_start_ms < ?2
+             LIMIT 1 OFFSET ?3",
+            params![
+                window_start_ms,
+                window_end_ms,
+                AUTOTRADER_FUNNEL_OPPORTUNITY_ROW_LIMIT
+            ],
+            |row| row.get::<_, i64>(0),
+        )
+        .optional()?
+        .is_some())
+}
+
 fn auto_trader_funnel_window_groups(
     connection: &Connection,
     window_start_ms: i64,
@@ -995,13 +1286,11 @@ fn auto_trader_funnel_window_groups(
     }
     drop(statement);
 
-    let membership_row_count: i64 = connection.query_row(
-        "SELECT COUNT(*) FROM auto_trader_funnel_opportunity_minute
-         WHERE minute_start_ms >= ?1 AND minute_start_ms < ?2",
-        params![window_start_ms, window_end_ms],
-        |row| row.get(0),
-    )?;
-    if membership_row_count > AUTOTRADER_FUNNEL_OPPORTUNITY_ROW_LIMIT {
+    if auto_trader_funnel_opportunity_membership_over_limit(
+        connection,
+        window_start_ms,
+        window_end_ms,
+    )? {
         return Ok((grouped, true));
     }
     for dimension_groups in grouped.values_mut() {
@@ -1286,6 +1575,11 @@ fn load_auto_trader_funnel_snapshot_sync(path: &PathBuf) -> Result<AutoTraderFun
             reason_counts,
             truncated,
             omitted_groups_by_dimension,
+            decision_audit_loss_watermark: decision_audit_loss_watermark_summary(
+                &connection,
+                name,
+                as_of_ms.max(0) as u64,
+            )?,
         });
     }
     Ok(AutoTraderFunnelSnapshot {
@@ -1611,6 +1905,163 @@ mod auto_trader_funnel_tests {
                 }
             }
         })
+    }
+
+    fn loss_watermark_payload(timestamp_ms: i64, complete: bool) -> serde_json::Value {
+        let timestamp_ms = timestamp_ms.max(0) as u64;
+        let source_window = |window_ms: u64, from_ms: u64| {
+            serde_json::json!({
+                "window_ms": window_ms,
+                "from_ms": from_ms,
+                "dropped_events": 3,
+                "coalesced_decisions": 2,
+                "complete": complete,
+                "coverage_start_ms": from_ms,
+                "history_truncated_through_ms": null
+            })
+        };
+        serde_json::json!({
+            "record_schema_version": 1,
+            "decision_id": format!("decision-queue-loss-watermark:1:{timestamp_ms}"),
+            "stage": DECISION_AUDIT_LOSS_WATERMARK_STAGE,
+            "status": "reported",
+            "timestamp": timestamp_ms,
+            "symbol": "AUTO-TRADER",
+            "strategy": "decision-audit-queue",
+            "decision_audit_loss_watermark": {
+                "observed_at_ms": timestamp_ms,
+                "queue_started_at_ms": timestamp_ms.saturating_sub(604_800_000),
+                "retained_loss_events": 4,
+                "retained_loss_history_capacity": 65536,
+                "history_truncated_through_ms": null,
+                "one_hour": source_window(3_600_000, timestamp_ms.saturating_sub(3_600_000)),
+                "twenty_four_hours": source_window(86_400_000, timestamp_ms.saturating_sub(86_400_000)),
+                "seven_days": source_window(604_800_000, timestamp_ms.saturating_sub(604_800_000))
+            }
+        })
+    }
+
+    #[test]
+    fn decision_audit_loss_watermark_is_idempotent_and_outside_funnel_populations() {
+        let path = unique_path("loss-watermark-separate");
+        let timestamp = current_window_end();
+        let decision_id = "decision-queue-loss-watermark:queue:sample";
+        write_funnel_source_row(
+            &path,
+            decision_id,
+            &loss_watermark_payload(timestamp - 1_000, true),
+        )
+        .unwrap();
+        write_funnel_source_row(&path, decision_id, &loss_watermark_payload(timestamp, true))
+            .unwrap();
+
+        let snapshot = load_auto_trader_funnel_snapshot_sync(&path).unwrap();
+        assert!(snapshot
+            .stage_definitions
+            .iter()
+            .all(|stage| { stage.source_stage_pattern != DECISION_AUDIT_LOSS_WATERMARK_STAGE }));
+        for window in &snapshot.windows {
+            assert!(window
+                .stage_counts
+                .iter()
+                .all(|row| { row.stage_family != "other" || row.count == 0 }));
+        }
+        let db = SignalStore::open_audit_database_at(&path).unwrap();
+        let (raw_count, stored_timestamp): (i64, i64) = db
+            .query_row(
+                "SELECT COUNT(*), MAX(timestamp) FROM auto_trader_audit WHERE stage = ?1",
+                [DECISION_AUDIT_LOSS_WATERMARK_STAGE],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(raw_count, 1);
+        assert_eq!(stored_timestamp, timestamp);
+        assert_eq!(
+            snapshot.windows[0].decision_audit_loss_watermark.status,
+            "complete"
+        );
+        assert_eq!(
+            snapshot.windows[0]
+                .decision_audit_loss_watermark
+                .dropped_events,
+            Some(3)
+        );
+        remove_database(&path);
+    }
+
+    #[test]
+    fn decision_audit_loss_windows_use_source_bounds_and_report_partial_stale_and_unknown() {
+        let path = unique_path("loss-watermark-coverage");
+        let timestamp = current_window_end() as u64;
+        let decision_id = "decision-queue-loss-watermark:queue:coverage";
+        write_funnel_source_row(
+            &path,
+            decision_id,
+            &loss_watermark_payload(timestamp as i64, true),
+        )
+        .unwrap();
+        write_funnel_source_row(
+            &path,
+            "decision-queue-loss-watermark:queue:future",
+            &loss_watermark_payload(
+                (timestamp + DECISION_AUDIT_LOSS_WATERMARK_STALE_AFTER_MS + 60_000) as i64,
+                true,
+            ),
+        )
+        .unwrap();
+        let db = SignalStore::open_audit_database_at(&path).unwrap();
+        let one_hour = decision_audit_loss_watermark_summary(&db, "1h", timestamp + 500).unwrap();
+        let day = decision_audit_loss_watermark_summary(&db, "24h", timestamp + 500).unwrap();
+        let week = decision_audit_loss_watermark_summary(&db, "7d", timestamp + 500).unwrap();
+        assert_eq!(one_hour.status, "complete");
+        assert_eq!(one_hour.source_window_duration_ms, Some(3_600_000));
+        assert_eq!(one_hour.source_window_start_ms, Some(timestamp - 3_600_000));
+        assert_eq!(
+            one_hour.source_window_coverage_start_ms,
+            Some(timestamp - 3_600_000)
+        );
+        assert_eq!(one_hour.source_window_end_ms, Some(timestamp));
+        assert_eq!(one_hour.source_timestamp_ms, Some(timestamp));
+        assert_eq!(day.source_window_start_ms, Some(timestamp - 86_400_000));
+        assert_eq!(week.source_window_start_ms, Some(timestamp - 604_800_000));
+        assert_eq!(one_hour.sample_age_ms, Some(500));
+        assert_eq!(
+            one_hour.stale_after_ms,
+            DECISION_AUDIT_LOSS_WATERMARK_STALE_AFTER_MS
+        );
+
+        let stale = decision_audit_loss_watermark_summary(
+            &db,
+            "1h",
+            timestamp + DECISION_AUDIT_LOSS_WATERMARK_STALE_AFTER_MS + 1,
+        )
+        .unwrap();
+        assert_eq!(stale.status, "stale");
+        assert_eq!(stale.dropped_events, Some(3));
+        drop(db);
+        remove_database(&path);
+
+        let partial_path = unique_path("loss-watermark-partial");
+        write_funnel_source_row(
+            &partial_path,
+            "decision-queue-loss-watermark:queue:partial",
+            &loss_watermark_payload(timestamp as i64, false),
+        )
+        .unwrap();
+        let db = SignalStore::open_audit_database_at(&partial_path).unwrap();
+        let partial = decision_audit_loss_watermark_summary(&db, "1h", timestamp + 1).unwrap();
+        assert_eq!(partial.status, "partial");
+        assert_eq!(partial.source_window_complete, Some(false));
+        drop(db);
+        remove_database(&partial_path);
+
+        let empty_path = unique_path("loss-watermark-unknown");
+        let db = SignalStore::open_audit_database_at(&empty_path).unwrap();
+        let unknown = decision_audit_loss_watermark_summary(&db, "1h", timestamp).unwrap();
+        assert_eq!(unknown.status, "unavailable");
+        assert_eq!(unknown.dropped_events, None);
+        drop(db);
+        remove_database(&empty_path);
     }
 
     fn write_funnel_source_row(
@@ -2058,6 +2509,234 @@ mod auto_trader_funnel_tests {
     }
 
     #[test]
+    fn structured_strategy_rejection_measurements_keep_canonical_gate_and_values() {
+        let payload = serde_json::json!({
+            "status": "rejected",
+            "reason": "Range probability 0.350 is below 0.700",
+            "entry_gate": {
+                "gate_id": "range_probability_floor",
+                "measurements": [{
+                    "gateId": "range_probability_floor",
+                    "observed": 0.35,
+                    "operator": ">=",
+                    "required": 0.70,
+                    "unit": null,
+                    "status": "failed"
+                }]
+            }
+        });
+        assert_eq!(
+            autotrader_funnel_reason_code(&payload),
+            "range_probability_floor"
+        );
+        let detail: serde_json::Value =
+            serde_json::from_str(&autotrader_funnel_detail_json(&payload).0).unwrap();
+        let measurement = detail["gates"].as_array().unwrap().first().unwrap();
+        assert_eq!(measurement["gateId"], "range_probability_floor");
+        assert_eq!(measurement["observed"], 0.35);
+        assert_eq!(measurement["operator"], ">=");
+        assert_eq!(measurement["required"], 0.70);
+        assert_eq!(measurement["status"], "failed");
+    }
+
+    #[test]
+    fn typed_strategy_gate_ids_group_and_persist_exact_measurements() {
+        let path = unique_path("typed-strategy-gates");
+        let window_end_ms = current_window_end();
+        set_complete_from(&path, window_end_ms - 60 * 60 * 1_000).unwrap();
+        let cases = [
+            ("momentum_floor", 0.03, ">", 0.05, "percent"),
+            ("trade_flow_imbalance_floor", 0.2, ">=", 0.3, "ratio"),
+            ("trade_flow_price_confirmation", -0.01, ">", 0.0, "percent"),
+            ("order_book_imbalance_floor", 0.1, ">=", 0.25, "ratio"),
+            (
+                "opposing_absorption_pressure_floor",
+                0.25,
+                ">=",
+                0.4,
+                "ratio",
+            ),
+            ("vwap_dislocation_floor", 3.0, ">=", 4.0, "bps"),
+        ];
+
+        for (gate_id, observed, operator, required, unit) in cases.iter() {
+            let decision_id = format!("typed-gate-{gate_id}");
+            let mut payload = rejection_payload(window_end_ms - 1, "BTC-USDT");
+            payload["entry_gate"] = serde_json::json!({
+                "measurements": [{
+                    "gateId": gate_id,
+                    "observed": observed,
+                    "operator": operator,
+                    "required": required,
+                    "unit": unit,
+                    "status": "failed"
+                }]
+            });
+            assert_eq!(autotrader_funnel_reason_code(&payload), *gate_id);
+            write_funnel_source_row(&path, &decision_id, &payload).unwrap();
+
+            let detail = load_auto_trader_funnel_details_sync(
+                &path,
+                AutoTraderFunnelDetailQuery {
+                    window: "1h".into(),
+                    stage_family: Some("strategy_rejection".into()),
+                    symbol: Some("BTC-USDT".into()),
+                    symbol_unavailable: Some(false),
+                    strategy: Some("live-momentum".into()),
+                    strategy_unavailable: Some(false),
+                    reason_code: Some((*gate_id).into()),
+                    before_timestamp_ms: None,
+                    before_decision_id: None,
+                    before_stage: None,
+                    limit: Some(10),
+                },
+            )
+            .unwrap();
+            assert_eq!(detail.total_count, 1, "typed reason group {gate_id}");
+            assert_eq!(detail.records.len(), 1);
+            let measurement = detail.records[0].detail["gates"].as_array().unwrap()[0].clone();
+            assert_eq!(measurement["gateId"], *gate_id);
+            assert_eq!(measurement["observed"], *observed);
+            assert_eq!(measurement["operator"], *operator);
+            assert_eq!(measurement["required"], *required);
+            assert_eq!(measurement["unit"], *unit);
+            assert_eq!(measurement["status"], "failed");
+        }
+
+        let db = SignalStore::open_audit_database_at(&path).unwrap();
+        let grouped = db
+            .prepare(
+                "SELECT reason_code, record_count FROM auto_trader_funnel_minute_summary \
+                 WHERE reason_code IN ('momentum_floor', 'trade_flow_imbalance_floor', \
+                 'trade_flow_price_confirmation', 'order_book_imbalance_floor', \
+                 'opposing_absorption_pressure_floor', 'vwap_dislocation_floor') \
+                 ORDER BY reason_code",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(grouped.len(), cases.len());
+        assert!(grouped.iter().all(|(_, count)| *count == 1));
+        drop(db);
+        remove_database(&path);
+    }
+
+    #[test]
+    fn own_sma_typed_gates_group_failed_primary_and_preserve_exact_levels() {
+        let path = unique_path("own-sma-gates");
+        let window_end_ms = current_window_end();
+        set_complete_from(&path, window_end_ms - 60 * 60 * 1_000).unwrap();
+        for (gate_id, observed, required) in [
+            ("own_primary_sma", 99.5, 100.0),
+            ("own_secondary_sma", 98.0, 101.0),
+        ] {
+            let mut payload = rejection_payload(window_end_ms - 1, "BTC-USDT");
+            payload["entry_gate"] = serde_json::json!({
+                "measurements": [{
+                    "gateId": gate_id,
+                    "observed": observed,
+                    "operator": ">",
+                    "required": required,
+                    "unit": null,
+                    "status": "failed"
+                }]
+            });
+            assert_eq!(autotrader_funnel_reason_code(&payload), gate_id);
+            assert_eq!(
+                autotrader_funnel_gate_measurements(&payload).0[0].unit,
+                None
+            );
+            let decision_id = format!("own-sma-{gate_id}");
+            write_funnel_source_row(&path, &decision_id, &payload).unwrap();
+
+            let detail = load_auto_trader_funnel_details_sync(
+                &path,
+                AutoTraderFunnelDetailQuery {
+                    window: "1h".into(),
+                    stage_family: Some("strategy_rejection".into()),
+                    symbol: Some("BTC-USDT".into()),
+                    symbol_unavailable: Some(false),
+                    strategy: Some("live-momentum".into()),
+                    strategy_unavailable: Some(false),
+                    reason_code: Some(gate_id.into()),
+                    before_timestamp_ms: None,
+                    before_decision_id: None,
+                    before_stage: None,
+                    limit: Some(10),
+                },
+            )
+            .unwrap();
+            assert_eq!(detail.total_count, 1, "typed SMA reason group {gate_id}");
+            let measurement = &detail.records[0].detail["gates"][0];
+            assert_eq!(measurement["gateId"], gate_id);
+            assert_eq!(measurement["observed"], observed);
+            assert_eq!(measurement["operator"], ">");
+            assert_eq!(measurement["required"], required);
+            assert!(measurement["unit"].is_null());
+            assert_eq!(measurement["status"], "failed");
+        }
+
+        let db = SignalStore::open_audit_database_at(&path).unwrap();
+        for gate_id in ["own_primary_sma", "own_secondary_sma"] {
+            let count: i64 = db
+                .query_row(
+                    "SELECT SUM(record_count) FROM auto_trader_funnel_minute_summary
+                     WHERE reason_code = ?1",
+                    [gate_id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(count, 1, "persisted reason group {gate_id}");
+        }
+        drop(db);
+        remove_database(&path);
+    }
+
+    #[test]
+    fn unsupported_or_unavailable_typed_gates_are_not_guessed_from_text() {
+        let unavailable = serde_json::json!({
+            "status": "rejected",
+            "reason": "momentum was 0.03 below 0.05",
+            "entry_gate": {"measurements": [{
+                "gateId": "momentum_floor",
+                "observed": null,
+                "operator": ">",
+                "required": 0.05,
+                "unit": "percent",
+                "status": "unavailable"
+            }]}
+        });
+        assert_eq!(autotrader_funnel_reason_code(&unavailable), "other");
+        let detail: serde_json::Value =
+            serde_json::from_str(&autotrader_funnel_detail_json(&unavailable).0).unwrap();
+        let gate = &detail["gates"][0];
+        assert_eq!(gate["gateId"], "momentum_floor");
+        assert!(gate["observed"].is_null());
+        assert_eq!(gate["status"], "unavailable");
+
+        let unsupported = serde_json::json!({
+            "status": "rejected",
+            "reason": "momentum was 0.03 below 0.05",
+            "entry_gate": {"measurements": [{
+                "gateId": "future_unregistered_gate",
+                "observed": 0.03,
+                "operator": "<",
+                "required": 0.05,
+                "unit": "percent",
+                "status": "failed"
+            }]}
+        });
+        assert_eq!(autotrader_funnel_reason_code(&unsupported), "other");
+        let detail: serde_json::Value =
+            serde_json::from_str(&autotrader_funnel_detail_json(&unsupported).0).unwrap();
+        assert!(detail["gates"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
     fn funnel_rollups_are_idempotent_and_survive_database_reopen() {
         let path = unique_path("idempotent");
         let window_end_ms = current_window_end();
@@ -2471,6 +3150,51 @@ mod auto_trader_funnel_tests {
             elapsed < std::time::Duration::from_secs(10),
             "over-cap 7d snapshot took {elapsed:?}"
         );
+        remove_database(&path);
+    }
+
+    #[test]
+    fn over_limit_probe_uses_the_minute_range_index_and_stops_at_cap_plus_one() {
+        let path = unique_path("membership-limit-plan");
+        let connection = SignalStore::open_audit_database_at(&path).unwrap();
+        let mut statement = connection
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT 1 FROM auto_trader_funnel_opportunity_minute
+                 WHERE minute_start_ms >= ?1 AND minute_start_ms < ?2
+                 LIMIT 1 OFFSET ?3",
+            )
+            .unwrap();
+        let details = statement
+            .query_map(
+                params![
+                    0_i64,
+                    AUTOTRADER_FUNNEL_DETAIL_RETENTION_MS,
+                    AUTOTRADER_FUNNEL_OPPORTUNITY_ROW_LIMIT
+                ],
+                |row| row.get::<_, String>(3),
+            )
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            details.iter().any(|detail| detail.contains("SEARCH")),
+            "{details:?}"
+        );
+        assert!(
+            details
+                .iter()
+                .all(|detail| !detail.contains("SCAN auto_trader_funnel_opportunity_minute")),
+            "{details:?}"
+        );
+        assert!(!auto_trader_funnel_opportunity_membership_over_limit(
+            &connection,
+            0,
+            AUTOTRADER_FUNNEL_DETAIL_RETENTION_MS,
+        )
+        .unwrap());
+        drop(statement);
+        drop(connection);
         remove_database(&path);
     }
 

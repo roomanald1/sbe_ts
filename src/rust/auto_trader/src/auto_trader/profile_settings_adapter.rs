@@ -59,6 +59,18 @@ fn inject_learned_parameters(settings: &Settings, signal: &mut Signal) {
         decision.get("scout_parameter_key").is_some()
             || decision.get("scout_parameter_value").is_some()
     });
+    if policy.is_none()
+        && let Some(decision) = signal
+            .strategy_decision
+            .as_mut()
+            .and_then(serde_json::Value::as_object_mut)
+    {
+        decision.remove("learned_exit_protection_policy");
+        decision.remove("exit_policy_profile_id");
+        decision.remove("exit_policy_profile_version");
+        decision.remove("effective_exit_protection_parameters");
+        decision.remove("exit_protection_policy_as_of_ms");
+    }
     if profile.is_none() && policy.is_none() && !has_override && !has_probe && parameters_are_valid
     {
         return;
@@ -149,6 +161,14 @@ fn inject_learned_parameters(settings: &Settings, signal: &mut Signal) {
             serde_json::to_value(policy).unwrap_or(serde_json::Value::Null),
         );
         decision.insert(
+            "exit_policy_profile_id".into(),
+            serde_json::json!(policy.profile_id.as_deref()),
+        );
+        decision.insert(
+            "exit_policy_profile_version".into(),
+            serde_json::json!(policy.profile_version),
+        );
+        decision.insert(
             "effective_exit_protection_parameters".into(),
             effective.into(),
         );
@@ -158,6 +178,8 @@ fn inject_learned_parameters(settings: &Settings, signal: &mut Signal) {
         );
     } else {
         decision.remove("learned_exit_protection_policy");
+        decision.remove("exit_policy_profile_id");
+        decision.remove("exit_policy_profile_version");
         decision.remove("effective_exit_protection_parameters");
         decision.remove("exit_protection_policy_as_of_ms");
     }

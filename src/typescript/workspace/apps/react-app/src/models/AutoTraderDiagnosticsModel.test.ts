@@ -1,6 +1,10 @@
-import { describe, it } from 'node:test';
+import { afterEach, describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { BehaviorSubject } from 'rxjs';
+import {
+  setLearningRpcRequesterForTests,
+  setScoutWorkerRpcRequesterForTests,
+} from '../learning_rsocket';
 import { AutoTraderModel, type AutoTraderOrder } from './AutoTraderModel';
 import {
   autoTraderScoutModel,
@@ -18,10 +22,49 @@ import {
   parseScoutDecisionFunnel,
   parsePersistedAutoTraderFunnelSnapshot,
   parsePersistedAutoTraderFunnelDetailPage,
+  parsePersistedDecisionAuditLossWatermarkPage,
+  parseLearningEvidenceGainWindow,
   STRATEGY_REJECTION_AUDIT_LIMIT,
   type FunnelCycle,
   buildAutoTraderDiagnosticRows,
 } from './AutoTraderDiagnosticsModel';
+
+afterEach(() => {
+  setLearningRpcRequesterForTests();
+  setScoutWorkerRpcRequesterForTests();
+});
+
+function evidenceGainsResponse(overrides: Record<string, unknown> = {}) {
+  const summary = {
+    observed_fresh_coverage_transitions: 3,
+    effective_sample_delta_known_records: 2,
+    observed_positive_effective_sample_gain_records: 1,
+    observed_positive_effective_sample_delta: 0.75,
+    independently_accepted_gain_records: 1,
+    independently_accepted_effective_sample_delta: 0.5,
+    blocked_or_unreconciled_records: 2,
+  };
+  return {
+    schema_version: 1,
+    as_of_ms: 1_800_000_000_000,
+    total_count: 1,
+    returned_count: 1,
+    omitted_count: 0,
+    summary_record_count: 1,
+    retained_window_summary_complete: true,
+    retained_window_summary_status: 'complete',
+    retained_window_summary_scope:
+      'all currently retained evidence-gain records matching since_ms, independent of page cursor; not all ScoutOutcome events',
+    retention_limit: 10_000,
+    retention_overflowed: false,
+    next_before_observed_at_ms: null,
+    next_before_record_id: null,
+    summary,
+    retained_window_summary: summary,
+    records: [{}],
+    ...overrides,
+  };
+}
 
 function diagnosticsSourceFixture() {
   const base = new AutoTraderModel().state$.value;
@@ -464,6 +507,135 @@ describe('buildAutoTraderDiagnosticRows', () => {
 });
 
 describe('AutoTraderDiagnosticsModel', () => {
+  it('parses persisted loss watermarks from the bounded audit stage without treating them as decisions', () => {
+    const observedAtMs = 1_800_000_000_000;
+    const window = (windowMs: number) => {
+      const fromMs = observedAtMs - windowMs;
+      return {
+        window_ms: windowMs,
+        from_ms: fromMs,
+        dropped_events: 2,
+        coalesced_decisions: 3,
+        complete: true,
+        coverage_start_ms: fromMs,
+        history_truncated_through_ms: null,
+      };
+    };
+    const event = {
+      stage: 'decision_queue_loss_watermark',
+      timestamp: observedAtMs,
+      decision_audit_loss_watermark: {
+        observed_at_ms: observedAtMs,
+        queue_started_at_ms: observedAtMs - 10 * 24 * 60 * 60 * 1_000,
+        retained_loss_events: 5,
+        retained_loss_history_capacity: 65_536,
+        history_truncated_through_ms: null,
+        one_hour: window(60 * 60 * 1_000),
+        twenty_four_hours: window(24 * 60 * 60 * 1_000),
+        seven_days: window(7 * 24 * 60 * 60 * 1_000),
+      },
+    };
+    const parsed = parsePersistedDecisionAuditLossWatermarkPage(
+      { items: [event] },
+      observedAtMs + 1_000,
+    );
+    assert.equal(parsed?.status, 'available');
+    assert.equal(parsed?.watermark.oneHour.droppedEvents, 2);
+    assert.equal(parsed?.watermark.oneHour.coalescedDecisions, 3);
+    assert.equal(
+      parsePersistedDecisionAuditLossWatermarkPage(
+        { items: [{ ...event, stage: 'decision' }] },
+        observedAtMs + 1_000,
+      ),
+      null,
+    );
+  });
+
+  it('loads the bounded persisted loss event independently and retains stale data on API failure', async () => {
+    const source = diagnosticsSourceFixture();
+    const scoutSource = diagnosticsScoutSourceFixture();
+    const observedAtMs = 1_800_000_000_000;
+    const fromMs = observedAtMs - 60 * 60 * 1_000;
+    const event = {
+      stage: 'decision_queue_loss_watermark',
+      timestamp: observedAtMs,
+      decision_audit_loss_watermark: {
+        observed_at_ms: observedAtMs,
+        queue_started_at_ms: fromMs - 1,
+        retained_loss_events: 5,
+        retained_loss_history_capacity: 65_536,
+        history_truncated_through_ms: null,
+        one_hour: {
+          window_ms: 60 * 60 * 1_000,
+          from_ms: fromMs,
+          dropped_events: 3,
+          coalesced_decisions: 2,
+          complete: true,
+          coverage_start_ms: fromMs,
+          history_truncated_through_ms: null,
+        },
+        twenty_four_hours: {
+          window_ms: 24 * 60 * 60 * 1_000,
+          from_ms: observedAtMs - 24 * 60 * 60 * 1_000,
+          dropped_events: 3,
+          coalesced_decisions: 2,
+          complete: false,
+          coverage_start_ms: fromMs - 1,
+          history_truncated_through_ms: null,
+        },
+        seven_days: {
+          window_ms: 7 * 24 * 60 * 60 * 1_000,
+          from_ms: observedAtMs - 7 * 24 * 60 * 60 * 1_000,
+          dropped_events: 3,
+          coalesced_decisions: 2,
+          complete: false,
+          coverage_start_ms: fromMs - 1,
+          history_truncated_through_ms: null,
+        },
+      },
+    };
+    let fail = false;
+    const model = new AutoTraderDiagnosticsModel(
+      source.source,
+      () => observedAtMs + 1_000,
+      () => 1 as unknown as ReturnType<typeof setInterval>,
+      () => {},
+      scoutSource.source,
+      async () => new Response(JSON.stringify({ items: [] })),
+      async () => new Response('{}'),
+      async () => new Response('{}'),
+      async () => new Response('{}'),
+      async () => new Response(JSON.stringify(evidenceGainsResponse())),
+      async () =>
+        fail
+          ? new Response('', { status: 503 })
+          : new Response(JSON.stringify({ items: [event] })),
+    );
+    model.start();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(
+      model.state$.value.persistedDecisionAuditLossWatermark.status,
+      'available',
+    );
+    assert.equal(
+      model.state$.value.persistedDecisionAuditLossWatermark.data?.watermark
+        .oneHour.droppedEvents,
+      3,
+    );
+    fail = true;
+    await model.refreshPersistedDecisionAuditLossWatermark();
+    assert.equal(
+      model.state$.value.persistedDecisionAuditLossWatermark.status,
+      'stale',
+    );
+    assert.equal(
+      model.state$.value.persistedDecisionAuditLossWatermark.data
+        ?.sourceTimestampMs,
+      observedAtMs,
+    );
+    model.stop();
+  });
+
   it('parses persisted audit windows without converting incomplete or unsupported populations to zero', () => {
     const payload = persistedFunnelPayload();
     payload.windows[0]!.captureStatus = 'unavailable';
@@ -513,6 +685,11 @@ describe('AutoTraderDiagnosticsModel', () => {
       parsed.windows.find((row) => row.window === '24h')
         ?.opportunityIdentityCaptureStatus,
       'partial',
+    );
+    assert.equal(
+      parsed.windows.find((row) => row.window === '24h')
+        ?.decisionAuditLossWatermark.status,
+      'unavailable',
     );
     const rejection = parsed.windows
       .find((row) => row.window === '24h')
@@ -576,6 +753,37 @@ describe('AutoTraderDiagnosticsModel', () => {
     );
   });
 
+  it('parses stored decision-queue loss watermarks separately from stage counts', () => {
+    const payload = persistedFunnelPayload();
+    (payload.windows[0] as Record<string, unknown>).decisionAuditLossWatermark =
+      {
+        status: 'complete',
+        sourceTimestampMs: 1_800_000_000_000,
+        sampleAgeMs: 0,
+        staleAfterMs: 900_000,
+        observedAtMs: 1_800_000_000_000,
+        queueStartedAtMs: 1_700_000_000_000,
+        sourceWindowDurationMs: 3_600_000,
+        sourceWindowStartMs: 1_799_996_400_000,
+        sourceWindowCoverageStartMs: 1_799_996_400_000,
+        sourceWindowEndMs: 1_800_000_000_000,
+        droppedEvents: 3,
+        coalescedDecisions: 2,
+        sourceWindowComplete: true,
+        retainedLossEvents: 5,
+        retainedLossHistoryCapacity: 65_536,
+        retainedLossHistoryTruncatedThroughMs: null,
+        sourceWindowHistoryTruncatedThroughMs: null,
+      };
+    const parsed = parsePersistedAutoTraderFunnelSnapshot(payload);
+    assert.ok(parsed);
+    const window = parsed.windows.find((row) => row.window === '1h');
+    assert.equal(window?.decisionAuditLossWatermark.status, 'complete');
+    assert.equal(window?.decisionAuditLossWatermark.droppedEvents, 3);
+    assert.equal(window?.decisionAuditLossWatermark.coalescedDecisions, 2);
+    assert.equal(window?.stageCounts.length, 3);
+  });
+
   it('parses bounded event detail with exact observed and required gate values', () => {
     const parsed = parsePersistedAutoTraderFunnelDetailPage(
       persistedFunnelDetailPayload(),
@@ -603,6 +811,35 @@ describe('AutoTraderDiagnosticsModel', () => {
         ...persistedFunnelDetailPayload(),
         records: [{ decisionId: 'missing detail contract' }],
       }),
+      null,
+    );
+  });
+
+  it('parses retained-window evidence-gain coverage separately from page summaries', () => {
+    const complete = parseLearningEvidenceGainWindow(evidenceGainsResponse());
+    assert.ok(complete);
+    assert.equal(complete.complete, true);
+    assert.equal(complete.recordCount, 1);
+    assert.equal(complete.summary.independentlyAcceptedGainRecords, 1);
+    assert.match(complete.scope, /not all ScoutOutcome events/);
+
+    const partial = parseLearningEvidenceGainWindow(
+      evidenceGainsResponse({
+        total_count: 2,
+        returned_count: 1,
+        omitted_count: 1,
+        summary_record_count: 2,
+        retained_window_summary_complete: false,
+        retained_window_summary_status: 'retention_overflowed',
+        retention_overflowed: true,
+      }),
+    );
+    assert.equal(partial?.complete, false);
+    assert.equal(partial?.coverageStatus, 'retention_overflowed');
+    assert.equal(
+      parseLearningEvidenceGainWindow(
+        evidenceGainsResponse({ retained_window_summary_complete: false }),
+      ),
       null,
     );
   });
@@ -709,6 +946,181 @@ describe('AutoTraderDiagnosticsModel', () => {
       false,
     );
     assert.equal(parseScoutDecisionFunnel({ source: 'scout_records' }), null);
+  });
+
+  it('loads the retained Learning evidence-gain window and keeps its completeness visible on failures', async () => {
+    const source = diagnosticsSourceFixture();
+    const scoutSource = diagnosticsScoutSourceFixture();
+    const requests: string[] = [];
+    let responseMode: 'complete' | 'overflow' | 'failure' = 'complete';
+    const model = new AutoTraderDiagnosticsModel(
+      source.source,
+      () => 1_800_000_000_000,
+      () => 1 as unknown as ReturnType<typeof setInterval>,
+      () => {},
+      scoutSource.source,
+      async () => new Response(JSON.stringify({ items: [] })),
+      async () => new Response('{}'),
+      async () => new Response('{}'),
+      async () => new Response('{}'),
+      async (path) => {
+        requests.push(path);
+        if (responseMode === 'failure')
+          return new Response('', { status: 503 });
+        return new Response(
+          JSON.stringify(
+            responseMode === 'overflow'
+              ? evidenceGainsResponse({
+                  total_count: 2,
+                  returned_count: 1,
+                  omitted_count: 1,
+                  summary_record_count: 2,
+                  retained_window_summary_complete: false,
+                  retained_window_summary_status: 'retention_overflowed',
+                  retention_overflowed: true,
+                })
+              : evidenceGainsResponse(),
+          ),
+        );
+      },
+    );
+
+    model.start();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(model.state$.value.learningEvidenceGains.status, 'available');
+    assert.equal(model.state$.value.learningEvidenceGains.data?.complete, true);
+    assert.deepEqual(requests, ['/evidence-gains?limit=1']);
+
+    responseMode = 'overflow';
+    await model.refreshLearningEvidenceGains();
+    assert.equal(
+      model.state$.value.learningEvidenceGains.data?.complete,
+      false,
+    );
+    assert.equal(
+      model.state$.value.learningEvidenceGains.data?.summary
+        .independentlyAcceptedGainRecords,
+      1,
+    );
+
+    responseMode = 'failure';
+    await model.refreshLearningEvidenceGains();
+    assert.equal(model.state$.value.learningEvidenceGains.status, 'stale');
+    assert.equal(
+      model.state$.value.learningEvidenceGains.data?.complete,
+      false,
+    );
+    assert.match(model.state$.value.learningEvidenceGains.error ?? '', /503/);
+    model.stop();
+  });
+
+  it('loads the bounded persisted decision-queue watermark and keeps its last sample stale on failure', async () => {
+    const source = diagnosticsSourceFixture();
+    const scoutSource = diagnosticsScoutSourceFixture();
+    const observedAtMs = 1_800_000_000_000;
+    const queueStartedAtMs = observedAtMs - 10 * 24 * 60 * 60 * 1_000;
+    const windowPayload = (windowMs: number) => {
+      const fromMs = observedAtMs - windowMs;
+      return {
+        window_ms: windowMs,
+        from_ms: fromMs,
+        dropped_events: 2,
+        coalesced_decisions: 3,
+        complete: true,
+        coverage_start_ms: fromMs,
+        history_truncated_through_ms: null,
+      };
+    };
+    let fail = false;
+    const model = new AutoTraderDiagnosticsModel(
+      source.source,
+      () => observedAtMs,
+      () => 1 as unknown as ReturnType<typeof setInterval>,
+      () => {},
+      scoutSource.source,
+      async () => new Response(JSON.stringify({ items: [] })),
+      async () => new Response('{}'),
+      async () => new Response('{}'),
+      async () => new Response('{}'),
+      async () => new Response(JSON.stringify(evidenceGainsResponse())),
+      async () => {
+        if (fail) return new Response('', { status: 503 });
+        return new Response(
+          JSON.stringify({
+            items: [
+              {
+                stage: 'decision_queue_loss_watermark',
+                timestamp: observedAtMs,
+                decision_audit_loss_watermark: {
+                  observed_at_ms: observedAtMs,
+                  queue_started_at_ms: queueStartedAtMs,
+                  retained_loss_events: 5,
+                  retained_loss_history_capacity: 65_536,
+                  history_truncated_through_ms: null,
+                  one_hour: windowPayload(60 * 60 * 1_000),
+                  twenty_four_hours: windowPayload(24 * 60 * 60 * 1_000),
+                  seven_days: windowPayload(7 * 24 * 60 * 60 * 1_000),
+                },
+              },
+            ],
+          }),
+        );
+      },
+    );
+    model.start();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    const loaded = model.state$.value.persistedDecisionAuditLossWatermark;
+    assert.equal(loaded.status, 'available');
+    assert.equal(loaded.data?.watermark.oneHour.complete, true);
+    assert.equal(loaded.data?.watermark.oneHour.droppedEvents, 2);
+    assert.equal(loaded.data?.watermark.oneHour.coalescedDecisions, 3);
+
+    fail = true;
+    await model.refreshPersistedDecisionAuditLossWatermark();
+    assert.equal(
+      model.state$.value.persistedDecisionAuditLossWatermark.status,
+      'stale',
+    );
+    assert.equal(
+      model.state$.value.persistedDecisionAuditLossWatermark.data
+        ?.sourceTimestampMs,
+      observedAtMs,
+    );
+    model.stop();
+  });
+
+  it('reads evidence-gain records through Learning RPC rather than Scout worker fanout', async () => {
+    const source = diagnosticsSourceFixture();
+    const scoutSource = diagnosticsScoutSourceFixture();
+    const learningRequests: string[] = [];
+    const scoutWorkerRequests: string[] = [];
+    setLearningRpcRequesterForTests(async (method, path) => {
+      learningRequests.push(`${method} ${path}`);
+      return new Response(JSON.stringify(evidenceGainsResponse()));
+    });
+    setScoutWorkerRpcRequesterForTests(async (method, path) => {
+      scoutWorkerRequests.push(`${method} ${path}`);
+      return new Response('{}');
+    });
+    const model = new AutoTraderDiagnosticsModel(
+      source.source,
+      () => 1_800_000_000_000,
+      () => 1 as unknown as ReturnType<typeof setInterval>,
+      () => {},
+      scoutSource.source,
+      async () => new Response(JSON.stringify({ items: [] })),
+      async () => new Response('{}'),
+      async () => new Response('{}'),
+      async () => new Response('{}'),
+      undefined,
+      async () => new Response(JSON.stringify({ items: [] })),
+    );
+    model.start();
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.deepEqual(learningRequests, ['GET /evidence-gains?limit=1']);
+    assert.deepEqual(scoutWorkerRequests, []);
+    assert.equal(model.state$.value.learningEvidenceGains.status, 'available');
+    model.stop();
   });
 
   it('loads Scout source windows, grouping, paged details and no Learning joins through its own Model state', async () => {
@@ -860,6 +1272,8 @@ describe('AutoTraderDiagnosticsModel', () => {
         }
         return new Response(JSON.stringify(base));
       },
+      async () => new Response(JSON.stringify(evidenceGainsResponse())),
+      async () => new Response(JSON.stringify({ items: [] })),
     );
     model.start();
     model.setFunnelTimeRange('24h');
@@ -1072,7 +1486,7 @@ describe('AutoTraderDiagnosticsModel', () => {
     );
     assert.doesNotMatch(detailUrls.at(-1) ?? '', /before_timestamp_ms=/);
     model.stop();
-    assert.equal(cancelledTimers.length, 8);
+    assert.equal(cancelledTimers.length, 12);
   });
 
   it('keeps unavailable persisted summary distinct from a supported zero count', async () => {
@@ -1158,6 +1572,10 @@ describe('AutoTraderDiagnosticsModel', () => {
           JSON.stringify(scoutFunnelEnvelope(scoutFunnelPayload())),
         );
       },
+      undefined,
+      undefined,
+      async () => new Response(JSON.stringify(evidenceGainsResponse())),
+      async () => new Response(JSON.stringify({ items: [] })),
     );
     model.start();
     model.setFunnelSourceMode('scout');
@@ -1206,6 +1624,10 @@ describe('AutoTraderDiagnosticsModel', () => {
           }),
         );
       },
+      undefined,
+      undefined,
+      async () => new Response(JSON.stringify(evidenceGainsResponse())),
+      async () => new Response(JSON.stringify({ items: [] })),
     );
     model.start();
     await new Promise((resolve) => setTimeout(resolve, 0));
@@ -1215,7 +1637,7 @@ describe('AutoTraderDiagnosticsModel', () => {
     assert.equal(model.state$.value.strategyRejectionAudit.capped, false);
     assert.equal(model.state$.value.funnelHistory.length, 0);
     assert.equal(model.state$.value.strategyRejectionAuditVisibleLimit, 50);
-    assert.equal(callbacks.length, 4);
+    assert.equal(callbacks.length, 6);
     model.toggleStrategyRejectionAudit();
     assert.equal(model.state$.value.strategyRejectionAuditExpanded, true);
     model.loadMoreStrategyRejectionAudit();
@@ -1550,13 +1972,18 @@ describe('AutoTraderDiagnosticsModel', () => {
       (timer) => cancelled.push(timer),
       scoutFixture.source,
       async () => new Response(JSON.stringify({ items: [] })),
+      undefined,
+      undefined,
+      undefined,
+      async () => new Response(JSON.stringify(evidenceGainsResponse())),
+      async () => new Response(JSON.stringify({ items: [] })),
     );
     assert.equal(model.state$.value.nowMs, 1_000);
     model.start();
     model.start();
     assert.equal(fixture.starts, 1);
     assert.equal(scoutFixture.starts, 1);
-    assert.equal(callbacks.length, 4);
+    assert.equal(callbacks.length, 6);
     scoutFixture.source.state$.next({
       ...scoutFixture.source.state$.value,
       updatedAt: 4_000,
@@ -1573,7 +2000,7 @@ describe('AutoTraderDiagnosticsModel', () => {
     model.stop();
     assert.equal(fixture.stops, 1);
     assert.equal(scoutFixture.stops, 1);
-    assert.deepEqual(cancelled, [1, 2, 3, 4]);
+    assert.deepEqual(cancelled, [1, 2, 3, 4, 5, 6]);
   });
 
   it('owns signal-order drilldown selection and projects matching source rows', () => {
@@ -1628,6 +2055,36 @@ describe('AutoTraderDiagnosticsModel', () => {
       model.state$.value.downstreamRuntime.autoTraderReturnedOrders
         .matchingRows,
       [],
+    );
+  });
+
+  it('renders explicit zero activity outcome buckets as measured zero', () => {
+    const base = new AutoTraderModel().state$.value;
+    const nowMs = 1_800_000_000_000;
+    const runtime = projectDownstreamRuntime(
+      {
+        ...base,
+        loading: false,
+        activitySnapshotState: 'fresh',
+        activitySnapshotGeneratedAtMs: nowMs - 1_000,
+        activitySnapshotAgeMs: 1_000,
+        closedTradeOutcomeCountsAvailable: true,
+        closedTradeWins: 0,
+        closedTradeLosses: 0,
+        closedTradeFlat: 0,
+      },
+      nowMs,
+    );
+
+    assert.equal(runtime.autoTraderActivity.status, 'available');
+    assert.deepEqual(runtime.autoTraderActivity.closedOutcomeCounts, {
+      wins: 0,
+      losses: 0,
+      flat: 0,
+    });
+    assert.equal(
+      runtime.autoTraderActivity.closedOutcomeUnavailableReason,
+      undefined,
     );
   });
 

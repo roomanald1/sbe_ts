@@ -28,17 +28,21 @@ def query(service, endpoint, max_bytes=4000000, since=None, params=None):
         "max_bytes": max_bytes,
         **({"since": since} if since is not None else {})
     }
+    if service == "learning" and endpoint == "decision-funnel":
+        request["timeout_ms"] = 30000
     if params:
         if (service, endpoint) not in {
             ("positions", "trades"),
             ("positions", "portfolio-evidence-intervals"),
             ("insights", "auto-trader-audit"),
             ("insights", "auto-trader-funnel-details"),
+            ("learning", "decision-funnel"),
             ("learning", "evidence-requests"),
             ("autotrader", "trade-price-path"),
             ("autotrader", "dated-carry-path"),
             ("paper_exchange", "financial-evidence"),
             ("paper_exchange", "market-mark"),
+            ("paper_exchange", "market-mark-evidence"),
         }:
             raise RuntimeError("Query parameters are unsupported for this read-only route")
         request["params"] = params
@@ -48,7 +52,7 @@ def query(service, endpoint, max_bytes=4000000, since=None, params=None):
         input=json.dumps(request),
         capture_output=True,
         text=True,
-        timeout=15
+        timeout=35 if request.get("timeout_ms") else 15
     )
 
     if result.returncode:

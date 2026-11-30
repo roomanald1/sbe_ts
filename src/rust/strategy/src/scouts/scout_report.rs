@@ -1,4 +1,4 @@
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 #[derive(Deserialize)]
 struct ScoutOutcomesQuery {
@@ -47,6 +47,7 @@ struct ScoutInstancePopulation {
     distinct_decision_ids: usize,
     evaluated_instance_records: usize,
     still_open_instance_records: usize,
+    aggregate_complete: bool,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -55,6 +56,7 @@ struct ScoutOutcomePopulation {
     evaluated_outcome_records: usize,
     distinct_decision_ids: usize,
     distinct_sample_group_ids: usize,
+    aggregate_complete: bool,
 }
 
 #[derive(Clone, Debug, serde::Serialize)]
@@ -86,6 +88,22 @@ struct ScoutFunnelGroupBuilder {
     outcome_records: usize,
     outcome_decisions: std::collections::BTreeSet<String>,
     outcome_sample_groups: std::collections::BTreeSet<String>,
+    exact_instances: Option<ScoutInstancePopulation>,
+    exact_outcomes: Option<ScoutOutcomePopulation>,
+}
+
+#[derive(Default)]
+struct ScoutInstanceAggregate {
+    population: ScoutInstancePopulation,
+    groups: Vec<(Option<String>, Option<String>, ScoutInstancePopulation)>,
+    group_count: usize,
+}
+
+#[derive(Default)]
+struct ScoutOutcomeAggregate {
+    population: ScoutOutcomePopulation,
+    groups: Vec<(Option<String>, Option<String>, ScoutOutcomePopulation)>,
+    group_count: usize,
 }
 
 #[derive(Default)]
@@ -118,6 +136,8 @@ const SCOUT_FUNNEL_MAX_SEARCH_REQUESTS: usize = 25;
 const SCOUT_FUNNEL_MAX_CANDIDATE_ROWS: usize = 1_000;
 const SCOUT_FUNNEL_MAX_INSTANCE_ROWS: usize = 500;
 const SCOUT_FUNNEL_MAX_OUTCOME_ROWS: usize = 500;
+const SCOUT_FUNNEL_MAX_AGGREGATE_GROUPS: usize = 500;
+const SCOUT_FUNNEL_MAX_OUTPUT_GROUPS: usize = 1_000;
 const SCOUT_FUNNEL_MAX_PLANNER_ROW_BYTES: usize = 256 * 1024;
 const SCOUT_FUNNEL_MAX_PLANNER_BYTES: usize = 2 * 1024 * 1024;
 const SCOUT_FUNNEL_MAX_INSTANCE_ROW_BYTES: usize = 64 * 1024;
@@ -279,17 +299,19 @@ fn scout_funnel_finish_groups(
                 not_selected_expanded_candidates: group.not_selected_candidates,
                 selected_audit_decision_ids: group.selected_audit_decisions.len(),
             },
-            instances: ScoutInstancePopulation {
+            instances: group.exact_instances.unwrap_or(ScoutInstancePopulation {
                 simulated_instance_records: group.instance_records,
                 distinct_decision_ids: group.instance_decisions.len(),
                 evaluated_instance_records: group.evaluated_instances,
                 still_open_instance_records: group.open_instances,
-            },
-            outcomes: ScoutOutcomePopulation {
+                aggregate_complete: false,
+            }),
+            outcomes: group.exact_outcomes.unwrap_or(ScoutOutcomePopulation {
                 evaluated_outcome_records: group.outcome_records,
                 distinct_decision_ids: group.outcome_decisions.len(),
                 distinct_sample_group_ids: group.outcome_sample_groups.len(),
-            },
+                aggregate_complete: false,
+            }),
         })
         .collect()
 }
@@ -1058,6 +1080,9 @@ fn load_scout_decision_funnel(
         SCOUT_FUNNEL_MAX_OUTCOME_BYTES,
         SCOUT_FUNNEL_MAX_OUTCOME_ROW_BYTES,
     )?;
+    let instance_aggregate =
+        load_scout_instance_aggregate(&connection, now_ms, since_ms, group_by)?;
+    let outcome_aggregate = load_scout_outcome_aggregate(&connection, now_ms, since_ms, group_by)?;
     let mut groups = std::collections::BTreeMap::<String, ScoutFunnelGroupBuilder>::new();
     let mut detail_items = Vec::<Value>::new();
     let mut planner_requests = std::collections::BTreeSet::new();
@@ -1202,8 +1227,6 @@ fn load_scout_decision_funnel(
             detail_items.push(item);
         }
     }
-    let mut outcome_decisions = std::collections::BTreeSet::new();
-    let mut outcome_groups = std::collections::BTreeSet::new();
     let mut valid_outcome_records = 0usize;
     let mut malformed_outcome_records = 0usize;
     for (record_key, payload) in &outcomes.rows {
@@ -1213,10 +1236,6 @@ fn load_scout_decision_funnel(
         };
         let detail_index = valid_outcome_records;
         valid_outcome_records += 1;
-        outcome_decisions.insert(outcome.decision_id.clone());
-        if !outcome.sample_group_id.is_empty() {
-            outcome_groups.insert(outcome.sample_group_id.clone());
-        }
         let group = scout_funnel_add_group(
             &mut groups,
             group_by,
@@ -1241,26 +1260,78 @@ fn load_scout_decision_funnel(
                 "net_return_percent":outcome.net_return_percent}));
         }
     }
-    let total_detail = match detail_source {
-        "planner_candidates" => planner_candidate_records,
-        "instances" => valid_instance_records,
-        _ => valid_outcome_records,
+    for (symbol, strategy, population) in &instance_aggregate.groups {
+        scout_funnel_add_group(
+            &mut groups,
+            group_by,
+            symbol.as_deref(),
+            strategy.as_deref(),
+        )
+        .exact_instances = Some(population.clone());
+    }
+    for (symbol, strategy, population) in &outcome_aggregate.groups {
+        scout_funnel_add_group(
+            &mut groups,
+            group_by,
+            symbol.as_deref(),
+            strategy.as_deref(),
+        )
+        .exact_outcomes = Some(population.clone());
+    }
+    if instance_aggregate.group_count == instance_aggregate.groups.len() {
+        for group in groups.values_mut() {
+            group
+                .exact_instances
+                .get_or_insert_with(|| ScoutInstancePopulation {
+                    aggregate_complete: true,
+                    ..ScoutInstancePopulation::default()
+                });
+        }
+    }
+    if outcome_aggregate.group_count == outcome_aggregate.groups.len() {
+        for group in groups.values_mut() {
+            group
+                .exact_outcomes
+                .get_or_insert_with(|| ScoutOutcomePopulation {
+                    aggregate_complete: true,
+                    ..ScoutOutcomePopulation::default()
+                });
+        }
+    }
+    let planner_truncated = planner.truncated || candidate_limit_hit;
+    let (total_detail, detail_available, detail_complete) = match detail_source {
+        "planner_candidates" => (
+            planner_candidate_records,
+            planner_candidate_records,
+            !planner_truncated && malformed_planner_records == 0,
+        ),
+        "instances" => (
+            instance_aggregate.population.simulated_instance_records,
+            valid_instance_records,
+            !instances.truncated && malformed_instance_records == 0,
+        ),
+        _ => (
+            outcome_aggregate.population.evaluated_outcome_records,
+            valid_outcome_records,
+            !outcomes.truncated && malformed_outcome_records == 0,
+        ),
     };
     let items = detail_items;
-    let planner_truncated = planner.truncated || candidate_limit_hit;
-    let groups = scout_funnel_finish_groups(groups);
+    let mut groups = scout_funnel_finish_groups(groups);
+    let total_groups = groups.len();
+    groups.truncate(SCOUT_FUNNEL_MAX_OUTPUT_GROUPS);
     Ok(json!({
         "datasetVersion":1,"source":"scout_records","window":window,
         "requestedSinceMs":since_ms,"generatedAtMs":now_ms,"groupBy":group_by,
         "populations":{
           "planner":{"source":"scout_records.scout_search_ledger","requests":planner_requests.len(),"candidateRecords":planner_candidate_records.min(SCOUT_FUNNEL_MAX_CANDIDATE_ROWS),"inputCandidateRecords":planner_input_records,"expandedCandidateRecords":planner_expanded_records,"callerMarkedEligibleExpandedCandidateRecords":planner_eligible_records,"selectedExpandedCandidateRecords":planner_selected_records,"notSelectedExpandedCandidateRecords":planner_not_selected_records,"selectedAuditDecisionIds":selected_audit_decisions.len(),"malformedRecords":malformed_planner_records,"scannedRows":planner.scanned_rows,"payloadBytes":planner.payload_bytes,"oversizedRows":planner.oversized_rows,"byteBudgetExhausted":planner.byte_budget_exhausted,"complete":!planner_truncated && !planner.truncated && malformed_planner_records==0,"truncated":planner_truncated || planner.truncated,"scannedRequests":planner.rows.len()},
-          "simulatedInstances":{"source":"scout_records.scout_instances","records":valid_instance_records,"distinctDecisionIds":groups.iter().map(|group|group.instances.distinct_decision_ids).sum::<usize>(),"malformedRecords":malformed_instance_records,"scannedRows":instances.scanned_rows,"payloadBytes":instances.payload_bytes,"oversizedRows":instances.oversized_rows,"byteBudgetExhausted":instances.byte_budget_exhausted,"complete":!instances.truncated && malformed_instance_records==0,"truncated":instances.truncated},
-          "evaluatedOutcomes":{"source":"scout_records.outcomes","records":valid_outcome_records,"distinctDecisionIds":outcome_decisions.len(),"distinctSampleGroupIds":outcome_groups.len(),"malformedRecords":malformed_outcome_records,"scannedRows":outcomes.scanned_rows,"payloadBytes":outcomes.payload_bytes,"oversizedRows":outcomes.oversized_rows,"byteBudgetExhausted":outcomes.byte_budget_exhausted,"complete":!outcomes.truncated && malformed_outcome_records==0,"truncated":outcomes.truncated},
+          "simulatedInstances":{"source":"scout_records.scout_instances","records":instance_aggregate.population.simulated_instance_records,"distinctDecisionIds":instance_aggregate.population.distinct_decision_ids,"evaluatedInstanceRecords":instance_aggregate.population.evaluated_instance_records,"stillOpenInstanceRecords":instance_aggregate.population.still_open_instance_records,"aggregateComplete":instance_aggregate.population.aggregate_complete,"aggregateGroupCount":instance_aggregate.group_count,"aggregateGroupsReturned":instance_aggregate.groups.len(),"aggregateGroupsOmitted":instance_aggregate.group_count.saturating_sub(instance_aggregate.groups.len()),"detailRecords":valid_instance_records,"malformedRecords":malformed_instance_records,"scannedRows":instances.scanned_rows,"payloadBytes":instances.payload_bytes,"oversizedRows":instances.oversized_rows,"byteBudgetExhausted":instances.byte_budget_exhausted,"complete":!instances.truncated && malformed_instance_records==0,"truncated":instances.truncated},
+          "evaluatedOutcomes":{"source":"scout_records.outcomes","records":outcome_aggregate.population.evaluated_outcome_records,"distinctDecisionIds":outcome_aggregate.population.distinct_decision_ids,"distinctSampleGroupIds":outcome_aggregate.population.distinct_sample_group_ids,"aggregateComplete":outcome_aggregate.population.aggregate_complete,"aggregateGroupCount":outcome_aggregate.group_count,"aggregateGroupsReturned":outcome_aggregate.groups.len(),"aggregateGroupsOmitted":outcome_aggregate.group_count.saturating_sub(outcome_aggregate.groups.len()),"detailRecords":valid_outcome_records,"malformedRecords":malformed_outcome_records,"scannedRows":outcomes.scanned_rows,"payloadBytes":outcomes.payload_bytes,"oversizedRows":outcomes.oversized_rows,"byteBudgetExhausted":outcomes.byte_budget_exhausted,"complete":!outcomes.truncated && malformed_outcome_records==0,"truncated":outcomes.truncated},
           "marketGeneratedSignals":{"available":false,"reason":"not_persisted_in_scout_search_ledger"},
           "physicalPositionsAndFills":{"available":false,"reason":"Scout instance and outcome records are simulated evidence, not PM or Paper Exchange lifecycle"},
           "learningAcceptedExcludedAndEffectiveGain":{"available":false,"reason":"Learning ingress acknowledgements and per-event evidence disposition are not durably exposed by Strategy"}
         },
-        "groups":groups,"detailSource":detail_source,"page":page,"pageSize":page_size,"totalDetailRecords":total_detail,"hasMore":offset.saturating_add(items.len())<total_detail,"items":items
+        "groups":groups,"groupsReturned":groups.len(),"groupsTotal":total_groups,"groupsOmitted":total_groups.saturating_sub(groups.len()),"groupsTruncated":total_groups>groups.len(),"detailSource":detail_source,"page":page,"pageSize":page_size,"totalDetailRecords":total_detail,"detailAvailableRecords":detail_available,"detailOmittedRecords":total_detail.saturating_sub(detail_available),"detailSourceComplete":detail_complete,"hasMore":offset.saturating_add(items.len())<detail_available,"items":items
     }))
 }
 
@@ -1302,15 +1373,21 @@ fn load_funnel_rows(
         _ => anyhow::bail!("unsupported Scout funnel source"),
     };
     let where_time = if since_ms.is_some() {
-        format!("AND CAST(json_extract(payload, '{timestamp_sql}') AS INTEGER) >= ?1 AND CAST(json_extract(payload, '{timestamp_sql}') AS INTEGER) <= ?2")
+        format!(
+            "AND CAST(json_extract(payload, '{timestamp_sql}') AS INTEGER) >= ?1 AND CAST(json_extract(payload, '{timestamp_sql}') AS INTEGER) <= ?2"
+        )
     } else {
         format!("AND CAST(json_extract(payload, '{timestamp_sql}') AS INTEGER) <= ?1")
     };
     let order = if since_ms.is_some() { "ASC" } else { "DESC" };
     let sql = if since_ms.is_some() {
-        format!("SELECT record_key,payload,length(payload) FROM scout_records INDEXED BY {index_name} WHERE collection='{collection_sql}' {where_time} ORDER BY CAST(json_extract(payload, '{timestamp_sql}') AS INTEGER) {order},record_key LIMIT ?3")
+        format!(
+            "SELECT record_key,payload,length(payload) FROM scout_records INDEXED BY {index_name} WHERE collection='{collection_sql}' {where_time} ORDER BY CAST(json_extract(payload, '{timestamp_sql}') AS INTEGER) {order},record_key LIMIT ?3"
+        )
     } else {
-        format!("SELECT record_key,payload,length(payload) FROM scout_records INDEXED BY {index_name} WHERE collection='{collection_sql}' {where_time} ORDER BY CAST(json_extract(payload, '{timestamp_sql}') AS INTEGER) {order},record_key LIMIT ?2")
+        format!(
+            "SELECT record_key,payload,length(payload) FROM scout_records INDEXED BY {index_name} WHERE collection='{collection_sql}' {where_time} ORDER BY CAST(json_extract(payload, '{timestamp_sql}') AS INTEGER) {order},record_key LIMIT ?2"
+        )
     };
     let mut statement = connection.prepare(&sql)?;
     let limit = max_rows.saturating_add(1) as i64;
@@ -1352,6 +1429,200 @@ fn load_funnel_rows(
         payload_bytes,
         oversized_rows,
         byte_budget_exhausted,
+    })
+}
+
+fn scout_aggregate_group_expressions(group_by: &str) -> (&'static str, &'static str) {
+    const SYMBOL: &str = "CASE WHEN json_type(payload, '$.symbol') = 'text' AND json_extract(payload, '$.symbol') <> '' THEN json_extract(payload, '$.symbol') END";
+    const STRATEGY: &str = "CASE WHEN json_type(payload, '$.strategy') = 'text' AND json_extract(payload, '$.strategy') <> '' THEN json_extract(payload, '$.strategy') END";
+    match group_by {
+        "symbol" => (SYMBOL, "NULL"),
+        "pair" => (SYMBOL, STRATEGY),
+        _ => ("NULL", STRATEGY),
+    }
+}
+
+fn scout_aggregate_window_clause(timestamp_field: &str, since_ms: Option<u64>) -> String {
+    let timestamp = match timestamp_field {
+        "timestamp" => "$.timestamp",
+        "evaluated_timestamp_ms" => "$.evaluated_timestamp_ms",
+        _ => unreachable!("Scout aggregate timestamp field is selected by the caller"),
+    };
+    match since_ms {
+        Some(_) => format!(
+            "AND CAST(json_extract(payload, '{timestamp}') AS INTEGER) >= ?1 AND CAST(json_extract(payload, '{timestamp}') AS INTEGER) <= ?2"
+        ),
+        None => format!("AND CAST(json_extract(payload, '{timestamp}') AS INTEGER) <= ?1"),
+    }
+}
+
+fn scout_aggregate_query_values<'statement, 'connection>(
+    statement: &'statement mut rusqlite::Statement<'connection>,
+    since_ms: Option<u64>,
+    now_ms: u64,
+    group_limit: Option<usize>,
+) -> anyhow::Result<rusqlite::Rows<'statement>> {
+    let rows = match (since_ms, group_limit) {
+        (Some(since), Some(limit)) => statement.query(rusqlite::params![
+            since as i64,
+            now_ms as i64,
+            limit.min(i64::MAX as usize) as i64
+        ])?,
+        (None, Some(limit)) => statement.query(rusqlite::params![
+            now_ms as i64,
+            limit.min(i64::MAX as usize) as i64
+        ])?,
+        (Some(since), None) => statement.query(rusqlite::params![since as i64, now_ms as i64])?,
+        (None, None) => statement.query(rusqlite::params![now_ms as i64])?,
+    };
+    Ok(rows)
+}
+
+fn count_from_sql(value: i64) -> usize {
+    usize::try_from(value.max(0)).unwrap_or(usize::MAX)
+}
+
+fn load_scout_instance_aggregate(
+    connection: &rusqlite::Connection,
+    now_ms: u64,
+    since_ms: Option<u64>,
+    group_by: &str,
+) -> anyhow::Result<ScoutInstanceAggregate> {
+    const COLLECTION: &str = "scout_instances";
+    const EVALUATED: &str = "(json_type(payload, '$.scout_evaluated_timestamp_ms') IN ('integer','real') OR json_type(payload, '$.scout_net_return_percent') IN ('integer','real'))";
+    const DECISION_ID: &str = "CASE WHEN json_type(payload, '$.decision_id') = 'text' THEN json_extract(payload, '$.decision_id') END";
+    let time_clause = scout_aggregate_window_clause("timestamp", since_ms);
+    let totals_sql = format!(
+        "SELECT COUNT(*), COUNT(DISTINCT {DECISION_ID}), COALESCE(SUM(CASE WHEN {EVALUATED} THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN {EVALUATED} THEN 0 ELSE 1 END),0) FROM scout_records INDEXED BY scout_instances_by_timestamp WHERE collection='{COLLECTION}' {time_clause}"
+    );
+    let mut totals_statement = connection.prepare(&totals_sql)?;
+    let mut totals_rows =
+        scout_aggregate_query_values(&mut totals_statement, since_ms, now_ms, None)?;
+    let totals = totals_rows
+        .next()?
+        .ok_or_else(|| anyhow::anyhow!("Scout instance aggregate returned no totals row"))?;
+    let population = ScoutInstancePopulation {
+        simulated_instance_records: count_from_sql(totals.get(0)?),
+        distinct_decision_ids: count_from_sql(totals.get(1)?),
+        evaluated_instance_records: count_from_sql(totals.get(2)?),
+        still_open_instance_records: count_from_sql(totals.get(3)?),
+        aggregate_complete: true,
+    };
+
+    let (symbol_expression, strategy_expression) = scout_aggregate_group_expressions(group_by);
+    let groups_from_sql = format!(
+        "SELECT {symbol_expression}, {strategy_expression}, COUNT(*), COUNT(DISTINCT {DECISION_ID}), COALESCE(SUM(CASE WHEN {EVALUATED} THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN {EVALUATED} THEN 0 ELSE 1 END),0) FROM scout_records INDEXED BY scout_instances_by_timestamp WHERE collection='{COLLECTION}' {time_clause} GROUP BY 1,2 ORDER BY 3 DESC, 1,2 LIMIT ?{}",
+        if since_ms.is_some() { 3 } else { 2 }
+    );
+    let mut group_statement = connection.prepare(&groups_from_sql)?;
+    let mut group_rows = scout_aggregate_query_values(
+        &mut group_statement,
+        since_ms,
+        now_ms,
+        Some(SCOUT_FUNNEL_MAX_AGGREGATE_GROUPS),
+    )?;
+    let mut groups = Vec::new();
+    while let Some(row) = group_rows.next()? {
+        groups.push((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            ScoutInstancePopulation {
+                simulated_instance_records: count_from_sql(row.get(2)?),
+                distinct_decision_ids: count_from_sql(row.get(3)?),
+                evaluated_instance_records: count_from_sql(row.get(4)?),
+                still_open_instance_records: count_from_sql(row.get(5)?),
+                aggregate_complete: true,
+            },
+        ));
+    }
+    let group_count_sql = format!(
+        "SELECT COUNT(*) FROM (SELECT {symbol_expression}, {strategy_expression} FROM scout_records INDEXED BY scout_instances_by_timestamp WHERE collection='{COLLECTION}' {time_clause} GROUP BY 1,2)"
+    );
+    let mut group_count_statement = connection.prepare(&group_count_sql)?;
+    let mut group_count_rows =
+        scout_aggregate_query_values(&mut group_count_statement, since_ms, now_ms, None)?;
+    let group_count = group_count_rows
+        .next()?
+        .map(|row| row.get::<_, i64>(0))
+        .transpose()?
+        .map(count_from_sql)
+        .unwrap_or_default();
+
+    Ok(ScoutInstanceAggregate {
+        population,
+        groups,
+        group_count,
+    })
+}
+
+fn load_scout_outcome_aggregate(
+    connection: &rusqlite::Connection,
+    now_ms: u64,
+    since_ms: Option<u64>,
+    group_by: &str,
+) -> anyhow::Result<ScoutOutcomeAggregate> {
+    const COLLECTION: &str = "outcomes";
+    const SAMPLE_GROUP: &str = "CASE WHEN json_type(payload, '$.sample_group_id') = 'text' THEN NULLIF(json_extract(payload, '$.sample_group_id'), '') END";
+    const DECISION_ID: &str = "CASE WHEN json_type(payload, '$.decision_id') = 'text' THEN json_extract(payload, '$.decision_id') END";
+    let time_clause = scout_aggregate_window_clause("evaluated_timestamp_ms", since_ms);
+    let totals_sql = format!(
+        "SELECT COUNT(*), COUNT(DISTINCT {DECISION_ID}), COUNT(DISTINCT {SAMPLE_GROUP}) FROM scout_records INDEXED BY scout_outcomes_by_evaluated_at WHERE collection='{COLLECTION}' {time_clause}"
+    );
+    let mut totals_statement = connection.prepare(&totals_sql)?;
+    let mut totals_rows =
+        scout_aggregate_query_values(&mut totals_statement, since_ms, now_ms, None)?;
+    let totals = totals_rows
+        .next()?
+        .ok_or_else(|| anyhow::anyhow!("Scout outcome aggregate returned no totals row"))?;
+    let population = ScoutOutcomePopulation {
+        evaluated_outcome_records: count_from_sql(totals.get(0)?),
+        distinct_decision_ids: count_from_sql(totals.get(1)?),
+        distinct_sample_group_ids: count_from_sql(totals.get(2)?),
+        aggregate_complete: true,
+    };
+
+    let (symbol_expression, strategy_expression) = scout_aggregate_group_expressions(group_by);
+    let groups_from_sql = format!(
+        "SELECT {symbol_expression}, {strategy_expression}, COUNT(*), COUNT(DISTINCT {DECISION_ID}), COUNT(DISTINCT {SAMPLE_GROUP}) FROM scout_records INDEXED BY scout_outcomes_by_evaluated_at WHERE collection='{COLLECTION}' {time_clause} GROUP BY 1,2 ORDER BY 3 DESC, 1,2 LIMIT ?{}",
+        if since_ms.is_some() { 3 } else { 2 }
+    );
+    let mut group_statement = connection.prepare(&groups_from_sql)?;
+    let mut group_rows = scout_aggregate_query_values(
+        &mut group_statement,
+        since_ms,
+        now_ms,
+        Some(SCOUT_FUNNEL_MAX_AGGREGATE_GROUPS),
+    )?;
+    let mut groups = Vec::new();
+    while let Some(row) = group_rows.next()? {
+        groups.push((
+            row.get::<_, Option<String>>(0)?,
+            row.get::<_, Option<String>>(1)?,
+            ScoutOutcomePopulation {
+                evaluated_outcome_records: count_from_sql(row.get(2)?),
+                distinct_decision_ids: count_from_sql(row.get(3)?),
+                distinct_sample_group_ids: count_from_sql(row.get(4)?),
+                aggregate_complete: true,
+            },
+        ));
+    }
+    let group_count_sql = format!(
+        "SELECT COUNT(*) FROM (SELECT {symbol_expression}, {strategy_expression} FROM scout_records INDEXED BY scout_outcomes_by_evaluated_at WHERE collection='{COLLECTION}' {time_clause} GROUP BY 1,2)"
+    );
+    let mut group_count_statement = connection.prepare(&group_count_sql)?;
+    let mut group_count_rows =
+        scout_aggregate_query_values(&mut group_count_statement, since_ms, now_ms, None)?;
+    let group_count = group_count_rows
+        .next()?
+        .map(|row| row.get::<_, i64>(0))
+        .transpose()?
+        .map(count_from_sql)
+        .unwrap_or_default();
+
+    Ok(ScoutOutcomeAggregate {
+        population,
+        groups,
+        group_count,
     })
 }
 
@@ -2128,6 +2399,201 @@ mod scout_report_tests {
     }
 
     #[test]
+    fn decision_funnel_aggregates_full_lifecycle_before_detail_caps_and_keeps_sources_separate() {
+        let path = std::env::temp_dir().join(format!(
+            "scout-decision-funnel-aggregate-{}-{}.sqlite",
+            std::process::id(),
+            scout_now_ms()
+        ));
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection.execute_batch(
+            "CREATE TABLE scout_records (collection TEXT NOT NULL, record_key TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(collection, record_key));\
+             CREATE INDEX scout_search_ledger_by_as_of ON scout_records (CAST(json_extract(payload, '$.as_of_timestamp_ms') AS INTEGER), record_key) WHERE collection='scout_search_ledger';\
+             CREATE INDEX scout_instances_by_timestamp ON scout_records (CAST(json_extract(payload, '$.timestamp') AS INTEGER), record_key) WHERE collection='scout_instances';\
+             CREATE INDEX scout_outcomes_by_evaluated_at ON scout_records (CAST(json_extract(payload, '$.evaluated_timestamp_ms') AS INTEGER), record_key) WHERE collection='outcomes';",
+        )
+        .unwrap();
+
+        for index in 0..SCOUT_FUNNEL_MAX_INSTANCE_ROWS {
+            let evaluated = index < 400;
+            let payload = json!({
+                "timestamp": 500,
+                "decision_id": format!("instance-{index}"),
+                "symbol": "BTC-USDT",
+                "strategy": "alpha",
+                "scout_evaluated_timestamp_ms": evaluated.then_some(600),
+                "scout_net_return_percent": evaluated.then_some(0.1),
+            });
+            connection
+                .execute(
+                    "INSERT INTO scout_records VALUES('scout_instances',?1,?2)",
+                    rusqlite::params![format!("instance-{index}"), payload.to_string()],
+                )
+                .unwrap();
+        }
+        connection
+            .execute(
+                "INSERT INTO scout_records VALUES('scout_instances','instance-beta',?1)",
+                [json!({"timestamp":500,"decision_id":"instance-beta","symbol":"ETH-USDT","strategy":"beta","scout_net_return_percent":0.2}).to_string()],
+            )
+            .unwrap();
+        let oversized_instance = json!({
+            "timestamp": 400,
+            "decision_id": "instance-gamma",
+            "symbol": "XRP-USDT",
+            "strategy": "gamma",
+            "scout_net_return_percent": 0.3,
+            "padding": "x".repeat(SCOUT_FUNNEL_MAX_INSTANCE_ROW_BYTES + 1),
+        });
+        connection
+            .execute(
+                "INSERT INTO scout_records VALUES('scout_instances','instance-gamma',?1)",
+                [oversized_instance.to_string()],
+            )
+            .unwrap();
+
+        for index in 0..SCOUT_FUNNEL_MAX_OUTCOME_ROWS {
+            let outcome = json!({
+                "decision_id": format!("outcome-{index}"),
+                "learning_context": "scout:alpha",
+                "simulated_net_pnl_usd": 1.0,
+                "net_return_percent": 0.5,
+                "signal_timestamp_ms": 100,
+                "evaluated_timestamp_ms": 500,
+                "taker_fee_rate": 0.001,
+                "symbol": "BTC-USDT",
+                "strategy": "alpha",
+                "strategy_parameters": {},
+                "exit_scenario": "strategy",
+                "sample_group_id": format!("group-{}", index % 50),
+            });
+            connection
+                .execute(
+                    "INSERT INTO scout_records VALUES('outcomes',?1,?2)",
+                    rusqlite::params![format!("outcome-{index}"), outcome.to_string()],
+                )
+                .unwrap();
+        }
+        let beta_outcome = json!({
+            "decision_id": "outcome-beta",
+            "learning_context": "scout:beta",
+            "simulated_net_pnl_usd": 1.0,
+            "net_return_percent": 0.5,
+            "signal_timestamp_ms": 100,
+            "evaluated_timestamp_ms": 500,
+            "taker_fee_rate": 0.001,
+            "symbol": "ETH-USDT",
+            "strategy": "beta",
+            "strategy_parameters": {},
+            "exit_scenario": "strategy",
+            "sample_group_id": "group-beta",
+        });
+        connection
+            .execute(
+                "INSERT INTO scout_records VALUES('outcomes','outcome-beta',?1)",
+                [beta_outcome.to_string()],
+            )
+            .unwrap();
+        let oversized_outcome = json!({
+            "decision_id": "outcome-gamma",
+            "learning_context": "scout:gamma",
+            "simulated_net_pnl_usd": 1.0,
+            "net_return_percent": 0.5,
+            "signal_timestamp_ms": 100,
+            "evaluated_timestamp_ms": 400,
+            "taker_fee_rate": 0.001,
+            "symbol": "XRP-USDT",
+            "strategy": "gamma",
+            "strategy_parameters": {},
+            "exit_scenario": "strategy",
+            "sample_group_id": "group-gamma",
+            "padding": "x".repeat(SCOUT_FUNNEL_MAX_OUTCOME_ROW_BYTES + 1),
+        });
+        connection
+            .execute(
+                "INSERT INTO scout_records VALUES('outcomes','outcome-gamma',?1)",
+                [oversized_outcome.to_string()],
+            )
+            .unwrap();
+        drop(connection);
+
+        let response =
+            load_scout_decision_funnel(&path, 1_000, "24h", Some(0), "strategy", "outcomes", 0, 1)
+                .unwrap();
+
+        assert_eq!(
+            response["populations"]["simulatedInstances"]["records"],
+            502
+        );
+        assert_eq!(
+            response["populations"]["simulatedInstances"]["detailRecords"],
+            499
+        );
+        assert_eq!(
+            response["populations"]["simulatedInstances"]["stillOpenInstanceRecords"],
+            100
+        );
+        assert_eq!(
+            response["populations"]["simulatedInstances"]["evaluatedInstanceRecords"],
+            402
+        );
+        assert_eq!(
+            response["populations"]["simulatedInstances"]["aggregateComplete"],
+            true
+        );
+        assert_eq!(
+            response["populations"]["simulatedInstances"]["truncated"],
+            true
+        );
+        assert_eq!(
+            response["populations"]["simulatedInstances"]["oversizedRows"],
+            1
+        );
+
+        assert_eq!(response["populations"]["evaluatedOutcomes"]["records"], 502);
+        assert_eq!(
+            response["populations"]["evaluatedOutcomes"]["detailRecords"],
+            499
+        );
+        assert_eq!(
+            response["populations"]["evaluatedOutcomes"]["distinctDecisionIds"],
+            502
+        );
+        assert_eq!(
+            response["populations"]["evaluatedOutcomes"]["distinctSampleGroupIds"],
+            52
+        );
+        assert_eq!(
+            response["populations"]["evaluatedOutcomes"]["oversizedRows"],
+            1
+        );
+        assert_eq!(response["totalDetailRecords"], 502);
+        assert_eq!(response["detailAvailableRecords"], 499);
+        assert_eq!(response["detailOmittedRecords"], 3);
+        assert_eq!(response["detailSourceComplete"], false);
+        assert_eq!(response["hasMore"], true);
+
+        let groups = response["groups"].as_array().unwrap();
+        let alpha = groups.iter().find(|group| group["key"] == "alpha").unwrap();
+        let beta = groups.iter().find(|group| group["key"] == "beta").unwrap();
+        let gamma = groups.iter().find(|group| group["key"] == "gamma").unwrap();
+        assert_eq!(alpha["instances"]["simulatedInstanceRecords"], 500);
+        assert_eq!(alpha["instances"]["stillOpenInstanceRecords"], 100);
+        assert_eq!(alpha["outcomes"]["evaluatedOutcomeRecords"], 500);
+        assert_eq!(beta["instances"]["simulatedInstanceRecords"], 1);
+        assert_eq!(beta["outcomes"]["evaluatedOutcomeRecords"], 1);
+        assert_eq!(gamma["instances"]["simulatedInstanceRecords"], 1);
+        assert_eq!(gamma["outcomes"]["evaluatedOutcomeRecords"], 1);
+        assert_eq!(alpha["instances"]["aggregateComplete"], true);
+        assert_eq!(alpha["outcomes"]["aggregateComplete"], true);
+        assert_eq!(response["groupsTruncated"], false);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
     fn decision_funnel_detail_pages_are_bounded_and_timestamp_query_uses_index() {
         let path = std::env::temp_dir().join(format!(
             "scout-decision-funnel-index-{}-{}.sqlite",
@@ -2220,17 +2686,19 @@ mod scout_report_tests {
         assert!(oversized.rows.is_empty());
         assert!(oversized.truncated);
         assert_eq!(oversized.oversized_rows, 3);
-        assert!(load_funnel_rows(
-            &connection,
-            "outcomes",
-            "timestamp",
-            Some(2),
-            3,
-            1,
-            1_000,
-            1_024
-        )
-        .is_err());
+        assert!(
+            load_funnel_rows(
+                &connection,
+                "outcomes",
+                "timestamp",
+                Some(2),
+                3,
+                1,
+                1_000,
+                1_024
+            )
+            .is_err()
+        );
         drop(connection);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));

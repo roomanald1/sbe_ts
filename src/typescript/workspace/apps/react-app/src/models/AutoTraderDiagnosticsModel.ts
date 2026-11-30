@@ -2,6 +2,8 @@ import { BehaviorSubject, type Subscription } from 'rxjs';
 import {
   AutoTraderModel,
   type ActivitySnapshotState,
+  parseAuditQueueLossWatermark,
+  type AuditQueueLossWatermark,
   type AutoTraderDecisionQuality,
   type AutoTraderExecutionQuality,
   type AutoTraderOrder,
@@ -11,7 +13,7 @@ import { classifyExecutionOutcome } from './AutoTraderExecutionQualityModel';
 import type { ExecutionOutcome } from './AutoTraderExecutionQualityModel';
 import type { LatestEntryDiagnostic } from './AutoTraderModel';
 import { insightsFetch } from '../insights_rsocket';
-import { scoutWorkerRpc } from '../learning_rsocket';
+import { learningRpc, scoutWorkerRpc } from '../learning_rsocket';
 import {
   autoTraderScoutModel,
   type AutoTraderScoutModel,
@@ -202,6 +204,38 @@ export type PersistedOpportunityIdentityStatus =
   | 'complete'
   | 'partial'
   | 'unavailable';
+export type PersistedDecisionAuditLossWatermark = {
+  status: 'complete' | 'partial' | 'stale' | 'unavailable';
+  sourceTimestampMs: number | null;
+  sampleAgeMs: number | null;
+  staleAfterMs: number | null;
+  observedAtMs: number | null;
+  queueStartedAtMs: number | null;
+  sourceWindowDurationMs: number | null;
+  sourceWindowStartMs: number | null;
+  sourceWindowCoverageStartMs: number | null;
+  sourceWindowEndMs: number | null;
+  droppedEvents: number | null;
+  coalescedDecisions: number | null;
+  sourceWindowComplete: boolean | null;
+  retainedLossEvents: number | null;
+  retainedLossHistoryCapacity: number | null;
+  retainedLossHistoryTruncatedThroughMs: number | null;
+  sourceWindowHistoryTruncatedThroughMs: number | null;
+};
+export type PersistedDecisionAuditLossWatermarkSnapshot = {
+  status: 'available' | 'stale';
+  sourceTimestampMs: number;
+  sampleAgeMs: number;
+  staleAfterMs: number;
+  watermark: AuditQueueLossWatermark;
+};
+export type PersistedDecisionAuditLossWatermarkState = {
+  status: 'loading' | 'available' | 'stale' | 'unavailable';
+  data: PersistedDecisionAuditLossWatermarkSnapshot | null;
+  fetchedAtMs: number | null;
+  error?: string;
+};
 /** Known audit families remain explicit while later backend families stay representable. */
 export type PersistedAutoTraderFunnelStageFamily =
   | 'decision'
@@ -256,6 +290,7 @@ export type PersistedAutoTraderFunnelSnapshot = {
     reasonCounts: PersistedAutoTraderFunnelGroupCount[];
     truncated: boolean;
     omittedGroupsByDimension: Record<string, number>;
+    decisionAuditLossWatermark: PersistedDecisionAuditLossWatermark;
   }>;
 };
 export type PersistedAutoTraderFunnelDetailSelection = {
@@ -325,6 +360,117 @@ export type PersistedAutoTraderFunnelState = {
   detailError?: string;
 };
 
+export type LearningEvidenceGainSummary = {
+  observedFreshCoverageTransitions: number;
+  effectiveSampleDeltaKnownRecords: number;
+  observedPositiveEffectiveSampleGainRecords: number;
+  observedPositiveEffectiveSampleDelta: number | null;
+  independentlyAcceptedGainRecords: number;
+  independentlyAcceptedEffectiveSampleDelta: number | null;
+  blockedOrUnreconciledRecords: number;
+};
+
+export type LearningEvidenceGainWindow = {
+  asOfMs: number;
+  recordCount: number;
+  complete: boolean;
+  coverageStatus: 'complete' | 'retention_overflowed';
+  scope: string;
+  retentionLimit: number;
+  retentionOverflowed: boolean;
+  summary: LearningEvidenceGainSummary;
+};
+
+export type LearningEvidenceGainState = {
+  status: 'loading' | 'available' | 'stale' | 'unavailable';
+  data: LearningEvidenceGainWindow | null;
+  fetchedAtMs: number | null;
+  error?: string;
+};
+
+function funnelFiniteNumberOrNull(value: unknown): value is number | null {
+  return (
+    value === null || (typeof value === 'number' && Number.isFinite(value))
+  );
+}
+
+function parseLearningEvidenceGainSummary(
+  value: unknown,
+): LearningEvidenceGainSummary | null {
+  const row = funnelRecord(value);
+  if (
+    !row ||
+    !funnelSafeNumber(row.observed_fresh_coverage_transitions) ||
+    !funnelSafeNumber(row.effective_sample_delta_known_records) ||
+    !funnelSafeNumber(row.observed_positive_effective_sample_gain_records) ||
+    !funnelFiniteNumberOrNull(row.observed_positive_effective_sample_delta) ||
+    !funnelSafeNumber(row.independently_accepted_gain_records) ||
+    !funnelFiniteNumberOrNull(
+      row.independently_accepted_effective_sample_delta,
+    ) ||
+    !funnelSafeNumber(row.blocked_or_unreconciled_records)
+  )
+    return null;
+  return {
+    observedFreshCoverageTransitions: row.observed_fresh_coverage_transitions,
+    effectiveSampleDeltaKnownRecords: row.effective_sample_delta_known_records,
+    observedPositiveEffectiveSampleGainRecords:
+      row.observed_positive_effective_sample_gain_records,
+    observedPositiveEffectiveSampleDelta:
+      row.observed_positive_effective_sample_delta,
+    independentlyAcceptedGainRecords: row.independently_accepted_gain_records,
+    independentlyAcceptedEffectiveSampleDelta:
+      row.independently_accepted_effective_sample_delta,
+    blockedOrUnreconciledRecords: row.blocked_or_unreconciled_records,
+  };
+}
+
+export function parseLearningEvidenceGainWindow(
+  value: unknown,
+): LearningEvidenceGainWindow | null {
+  const row = funnelRecord(value);
+  const complete = row?.retained_window_summary_complete;
+  const overflowed = row?.retention_overflowed;
+  const status = row?.retained_window_summary_status;
+  const scope = row?.retained_window_summary_scope;
+  const summary = parseLearningEvidenceGainSummary(
+    row?.retained_window_summary,
+  );
+  if (
+    !row ||
+    row.schema_version !== 1 ||
+    !funnelSafeNumber(row.as_of_ms) ||
+    !funnelSafeNumber(row.summary_record_count) ||
+    !funnelSafeNumber(row.total_count) ||
+    !funnelSafeNumber(row.returned_count) ||
+    !funnelSafeNumber(row.omitted_count) ||
+    !funnelSafeNumber(row.retention_limit) ||
+    !Array.isArray(row.records) ||
+    row.returned_count !== row.records.length ||
+    row.total_count !== row.returned_count + row.omitted_count ||
+    row.summary_record_count !== row.total_count ||
+    typeof complete !== 'boolean' ||
+    typeof overflowed !== 'boolean' ||
+    complete === overflowed ||
+    (status !== 'complete' && status !== 'retention_overflowed') ||
+    status !== (complete ? 'complete' : 'retention_overflowed') ||
+    typeof scope !== 'string' ||
+    !scope.trim() ||
+    !summary
+  )
+    return null;
+  return {
+    asOfMs: row.as_of_ms,
+    recordCount: row.summary_record_count,
+    complete,
+    coverageStatus: status,
+    scope,
+    retentionLimit: row.retention_limit,
+    retentionOverflowed: overflowed,
+    summary,
+  };
+}
+
 function persistedFunnelWindowAdvanced(
   previous: PersistedAutoTraderFunnelSnapshot | null,
   next: PersistedAutoTraderFunnelSnapshot,
@@ -352,6 +498,10 @@ function funnelRecord(value: unknown): Record<string, unknown> | null {
 
 function funnelSafeNumber(value: unknown): value is number {
   return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+}
+
+function funnelSafeNumberOrNull(value: unknown): value is number | null {
+  return value === null || funnelSafeNumber(value);
 }
 
 function funnelNullableText(value: unknown): value is string | null {
@@ -387,47 +537,170 @@ function parsePersistedFunnelCounts(
   const rows: PersistedAutoTraderFunnelGroupCount[] = [];
   for (const raw of value) {
     const row = funnelRecord(raw);
+    const stageFamily = row?.stageFamily;
+    const symbol = row?.symbol;
+    const strategy = row?.strategy;
+    const reasonCode = row?.reasonCode;
+    const count = row?.count;
+    const knownDistinctOpportunityCount = row?.knownDistinctOpportunityCount;
+    const opportunityIdentityStatus = row?.opportunityIdentityStatus;
+    const opportunityIdentityAvailableEventCount =
+      row?.opportunityIdentityAvailableEventCount;
+    const opportunityIdentityUnavailableEventCount =
+      row?.opportunityIdentityUnavailableEventCount;
     if (
       !row ||
-      !persistedStageFamily(row.stageFamily) ||
-      !funnelNullableText(row.symbol) ||
-      !funnelNullableText(row.strategy) ||
-      !funnelNullableText(row.reasonCode) ||
-      !funnelSafeNumber(row.count) ||
-      (row.knownDistinctOpportunityCount !== null &&
-        !funnelSafeNumber(row.knownDistinctOpportunityCount)) ||
-      !persistedOpportunityIdentityStatus(row.opportunityIdentityStatus) ||
-      !funnelSafeNumber(row.opportunityIdentityAvailableEventCount) ||
-      !funnelSafeNumber(row.opportunityIdentityUnavailableEventCount) ||
-      row.opportunityIdentityAvailableEventCount +
-        row.opportunityIdentityUnavailableEventCount !==
-        row.count ||
-      (row.knownDistinctOpportunityCount !== null &&
-        row.knownDistinctOpportunityCount >
-          row.opportunityIdentityAvailableEventCount) ||
-      (row.opportunityIdentityStatus === 'unavailable' &&
-        row.knownDistinctOpportunityCount !== null) ||
-      (row.opportunityIdentityStatus !== 'unavailable' &&
-        row.knownDistinctOpportunityCount === null) ||
-      (row.opportunityIdentityStatus === 'complete' &&
-        row.opportunityIdentityUnavailableEventCount !== 0)
+      !persistedStageFamily(stageFamily) ||
+      !funnelNullableText(symbol) ||
+      !funnelNullableText(strategy) ||
+      !funnelNullableText(reasonCode) ||
+      !funnelSafeNumber(count) ||
+      !funnelSafeNumberOrNull(knownDistinctOpportunityCount) ||
+      !persistedOpportunityIdentityStatus(opportunityIdentityStatus) ||
+      !funnelSafeNumber(opportunityIdentityAvailableEventCount) ||
+      !funnelSafeNumber(opportunityIdentityUnavailableEventCount) ||
+      opportunityIdentityAvailableEventCount +
+        opportunityIdentityUnavailableEventCount !==
+        count ||
+      (knownDistinctOpportunityCount !== null &&
+        knownDistinctOpportunityCount >
+          opportunityIdentityAvailableEventCount) ||
+      (opportunityIdentityStatus === 'unavailable' &&
+        knownDistinctOpportunityCount !== null) ||
+      (opportunityIdentityStatus !== 'unavailable' &&
+        knownDistinctOpportunityCount === null) ||
+      (opportunityIdentityStatus === 'complete' &&
+        opportunityIdentityUnavailableEventCount !== 0)
     )
       return null;
     rows.push({
-      stageFamily: row.stageFamily,
-      symbol: row.symbol,
-      strategy: row.strategy,
-      reasonCode: row.reasonCode,
-      count: row.count,
-      knownDistinctOpportunityCount: row.knownDistinctOpportunityCount,
-      opportunityIdentityStatus: row.opportunityIdentityStatus,
-      opportunityIdentityAvailableEventCount:
-        row.opportunityIdentityAvailableEventCount,
-      opportunityIdentityUnavailableEventCount:
-        row.opportunityIdentityUnavailableEventCount,
+      stageFamily,
+      symbol,
+      strategy,
+      reasonCode,
+      count,
+      knownDistinctOpportunityCount,
+      opportunityIdentityStatus,
+      opportunityIdentityAvailableEventCount,
+      opportunityIdentityUnavailableEventCount,
     });
   }
   return rows;
+}
+
+function unavailablePersistedDecisionAuditLossWatermark(): PersistedDecisionAuditLossWatermark {
+  return {
+    status: 'unavailable',
+    sourceTimestampMs: null,
+    sampleAgeMs: null,
+    staleAfterMs: null,
+    observedAtMs: null,
+    queueStartedAtMs: null,
+    sourceWindowDurationMs: null,
+    sourceWindowStartMs: null,
+    sourceWindowCoverageStartMs: null,
+    sourceWindowEndMs: null,
+    droppedEvents: null,
+    coalescedDecisions: null,
+    sourceWindowComplete: null,
+    retainedLossEvents: null,
+    retainedLossHistoryCapacity: null,
+    retainedLossHistoryTruncatedThroughMs: null,
+    sourceWindowHistoryTruncatedThroughMs: null,
+  };
+}
+
+function parsePersistedDecisionAuditLossWatermark(
+  value: unknown,
+): PersistedDecisionAuditLossWatermark {
+  const row = funnelRecord(value);
+  if (
+    !row ||
+    !['complete', 'partial', 'stale', 'unavailable'].includes(
+      String(row.status),
+    )
+  )
+    return unavailablePersistedDecisionAuditLossWatermark();
+  const numberFields = [
+    'sourceTimestampMs',
+    'sampleAgeMs',
+    'staleAfterMs',
+    'observedAtMs',
+    'queueStartedAtMs',
+    'sourceWindowDurationMs',
+    'sourceWindowStartMs',
+    'sourceWindowCoverageStartMs',
+    'sourceWindowEndMs',
+    'droppedEvents',
+    'coalescedDecisions',
+    'retainedLossEvents',
+    'retainedLossHistoryCapacity',
+    'retainedLossHistoryTruncatedThroughMs',
+    'sourceWindowHistoryTruncatedThroughMs',
+  ] as const;
+  if (
+    numberFields.some(
+      (key) => row[key] !== null && !funnelSafeNumber(row[key]),
+    ) ||
+    (row.sourceWindowComplete !== null &&
+      typeof row.sourceWindowComplete !== 'boolean')
+  )
+    return unavailablePersistedDecisionAuditLossWatermark();
+  return {
+    status: row.status as PersistedDecisionAuditLossWatermark['status'],
+    sourceTimestampMs: row.sourceTimestampMs as number | null,
+    sampleAgeMs: row.sampleAgeMs as number | null,
+    staleAfterMs: row.staleAfterMs as number | null,
+    observedAtMs: row.observedAtMs as number | null,
+    queueStartedAtMs: row.queueStartedAtMs as number | null,
+    sourceWindowDurationMs: row.sourceWindowDurationMs as number | null,
+    sourceWindowStartMs: row.sourceWindowStartMs as number | null,
+    sourceWindowCoverageStartMs: row.sourceWindowCoverageStartMs as
+      | number
+      | null,
+    sourceWindowEndMs: row.sourceWindowEndMs as number | null,
+    droppedEvents: row.droppedEvents as number | null,
+    coalescedDecisions: row.coalescedDecisions as number | null,
+    sourceWindowComplete: row.sourceWindowComplete as boolean | null,
+    retainedLossEvents: row.retainedLossEvents as number | null,
+    retainedLossHistoryCapacity: row.retainedLossHistoryCapacity as
+      | number
+      | null,
+    retainedLossHistoryTruncatedThroughMs:
+      row.retainedLossHistoryTruncatedThroughMs as number | null,
+    sourceWindowHistoryTruncatedThroughMs:
+      row.sourceWindowHistoryTruncatedThroughMs as number | null,
+  };
+}
+
+export function parsePersistedDecisionAuditLossWatermarkPage(
+  value: unknown,
+  nowMs: number,
+): PersistedDecisionAuditLossWatermarkSnapshot | null {
+  const page = funnelRecord(value);
+  const items = page?.items;
+  if (!Array.isArray(items)) return null;
+  const row = funnelRecord(items[0]);
+  if (
+    !row ||
+    row.stage !== 'decision_queue_loss_watermark' ||
+    !funnelSafeNumber(row.timestamp)
+  )
+    return null;
+  const watermark = parseAuditQueueLossWatermark(
+    row.decision_audit_loss_watermark,
+  );
+  if (!watermark || watermark.observedAtMs !== row.timestamp) return null;
+  const sampleAgeMs = nowMs - row.timestamp;
+  if (sampleAgeMs < 0) return null;
+  const staleAfterMs = 15 * 60 * 1_000;
+  return {
+    status: sampleAgeMs > staleAfterMs ? 'stale' : 'available',
+    sourceTimestampMs: row.timestamp,
+    sampleAgeMs,
+    staleAfterMs,
+    watermark,
+  };
 }
 
 export function parsePersistedAutoTraderFunnelSnapshot(
@@ -544,6 +817,9 @@ export function parsePersistedAutoTraderFunnelSnapshot(
           reasonCounts,
           truncated: window.truncated,
           omittedGroupsByDimension: window.omittedGroupsByDimension,
+          decisionAuditLossWatermark: parsePersistedDecisionAuditLossWatermark(
+            window.decisionAuditLossWatermark,
+          ),
         },
       ];
     });
@@ -602,71 +878,75 @@ export function parsePersistedAutoTraderFunnelDetailPage(
   for (const raw of row.records) {
     const record = funnelRecord(raw);
     const detail = funnelRecord(record?.detail);
+    const stageFamily = record?.stageFamily;
+    const timestampMs = record?.timestampMs;
+    const symbol = record?.symbol;
+    const strategy = record?.strategy;
+    const opportunityId = record?.opportunityId;
+    const opportunityIdentityVersion = record?.opportunityIdentityVersion;
+    const reasonCode = record?.reasonCode;
+    const detailTruncated = record?.detailTruncated;
     if (
       !record ||
       typeof record.decisionId !== 'string' ||
       typeof record.sourceStage !== 'string' ||
-      !persistedStageFamily(record.stageFamily) ||
-      !funnelSafeNumber(record.timestampMs) ||
-      !funnelNullableText(record.symbol) ||
-      !funnelNullableText(record.strategy) ||
-      !funnelNullableText(record.opportunityId) ||
-      (record.opportunityIdentityVersion !== null &&
-        (!funnelSafeNumber(record.opportunityIdentityVersion) ||
-          record.opportunityIdentityVersion < 1 ||
-          record.opportunityIdentityVersion > 65_535)) ||
-      (record.opportunityId === null) !==
-        (record.opportunityIdentityVersion === null) ||
-      (record.opportunityId !== null &&
-        record.opportunityId.trim().length === 0) ||
-      typeof record.reasonCode !== 'string' ||
+      !persistedStageFamily(stageFamily) ||
+      !funnelSafeNumber(timestampMs) ||
+      !funnelNullableText(symbol) ||
+      !funnelNullableText(strategy) ||
+      !funnelNullableText(opportunityId) ||
+      !funnelSafeNumberOrNull(opportunityIdentityVersion) ||
+      (opportunityIdentityVersion !== null &&
+        (opportunityIdentityVersion < 1 ||
+          opportunityIdentityVersion > 65_535)) ||
+      (opportunityId === null) !== (opportunityIdentityVersion === null) ||
+      (opportunityId !== null && opportunityId.trim().length === 0) ||
+      typeof reasonCode !== 'string' ||
       !detail ||
       !funnelNullableText(detail.status) ||
       !funnelNullableText(detail.reason) ||
       !Array.isArray(detail.gates) ||
-      typeof record.detailTruncated !== 'boolean'
+      typeof detailTruncated !== 'boolean'
     )
       return null;
     const gates = detail.gates.flatMap((rawGate) => {
       const gate = funnelRecord(rawGate);
       const nullableNumber = (field: unknown): field is number | null =>
         field === null || (typeof field === 'number' && Number.isFinite(field));
-      return gate &&
-        typeof gate.gateId === 'string' &&
-        nullableNumber(gate.observed) &&
-        funnelNullableText(gate.operator) &&
-        nullableNumber(gate.required) &&
-        funnelNullableText(gate.unit) &&
-        funnelNullableText(gate.status)
-        ? [
-            {
-              gateId: gate.gateId,
-              observed: gate.observed,
-              operator: gate.operator,
-              required: gate.required,
-              unit: gate.unit,
-              status: gate.status,
-            },
-          ]
-        : [];
+      const gateId = gate?.gateId;
+      const observed = gate?.observed;
+      const operator = gate?.operator;
+      const required = gate?.required;
+      const unit = gate?.unit;
+      const status = gate?.status;
+      if (
+        typeof gateId !== 'string' ||
+        !nullableNumber(observed) ||
+        !funnelNullableText(operator) ||
+        !nullableNumber(required) ||
+        !funnelNullableText(unit) ||
+        !funnelNullableText(status)
+      )
+        return [];
+      return [{ gateId, observed, operator, required, unit, status }];
     });
     if (gates.length !== detail.gates.length) return null;
     records.push({
       decisionId: record.decisionId,
       sourceStage: record.sourceStage,
-      stageFamily: record.stageFamily,
-      timestampMs: record.timestampMs,
-      symbol: record.symbol,
-      strategy: record.strategy,
-      opportunityId: record.opportunityId,
-      opportunityIdentityVersion: record.opportunityIdentityVersion,
-      reasonCode: record.reasonCode,
+      stageFamily,
+      timestampMs,
+      symbol,
+      strategy,
+      opportunityId,
+      opportunityIdentityVersion,
+      reasonCode,
       detail: {
         status: detail.status,
         reason: detail.reason,
         gates,
       },
-      detailTruncated: record.detailTruncated,
+      detailTruncated,
     });
   }
   const cursor = row.nextCursor === null ? null : funnelRecord(row.nextCursor);
@@ -1058,6 +1338,7 @@ const initialDecisionFunnelViewState: DecisionFunnelViewState = {
 };
 
 export const MAX_FUNNEL_CYCLES = 35;
+const LEARNING_EVIDENCE_GAINS_REFRESH_MS = 60_000;
 
 export function boundedFunnelHistory(
   history: readonly LatestEntryDiagnostic[],
@@ -1225,6 +1506,7 @@ export type GateDetailRow = {
 };
 export type DiagnosticsRow = SymbolDiagnosticRow | GateDetailRow;
 export type DownstreamRuntimeSummary = {
+  decisionAuditLossWatermark: AuditQueueLossWatermark | null;
   autoTraderReturnedOrders: {
     status: 'available' | 'stale' | 'unknown' | 'unavailable';
     selectedRange: DecisionFunnelViewState['timeRange'];
@@ -1354,6 +1636,8 @@ export type AutoTraderDiagnosticsState = AutoTraderState & {
   selectedStrategyRejectionAuditRecord: StrategyRejectionAuditRecord | null;
   scoutDecisionFunnel: ScoutDecisionFunnelState;
   persistedAutoTraderFunnel: PersistedAutoTraderFunnelState;
+  learningEvidenceGains: LearningEvidenceGainState;
+  persistedDecisionAuditLossWatermark: PersistedDecisionAuditLossWatermarkState;
   nowMs: number;
 };
 
@@ -1470,9 +1754,7 @@ export function projectDownstreamRuntime(
       ? 'Last refresh failed; retained snapshot may be stale'
       : 'As-of timestamp not exposed; freshness unknown';
   const activityClosedOutcomesAvailable =
-    state.closedTradeWins > 0 ||
-    state.closedTradeLosses > 0 ||
-    state.closedTradeFlat > 0;
+    state.closedTradeOutcomeCountsAvailable;
   const scoutOutcomesLoaded =
     scoutState !== undefined &&
     Number.isFinite(scoutState.updatedAt) &&
@@ -1643,6 +1925,7 @@ export function projectDownstreamRuntime(
   const autoTraderOrderStatus = activityStatus;
 
   return {
+    decisionAuditLossWatermark: state.decisionAuditLossWatermark,
     autoTraderReturnedOrders: {
       status: autoTraderOrderStatus,
       selectedRange,
@@ -1785,10 +2068,9 @@ export function projectDownstreamRuntime(
       closedOutcomeCounts:
         activityStatus === 'available' && activityClosedOutcomesAvailable
           ? {
-              wins: state.closedTradeWins > 0 ? state.closedTradeWins : null,
-              losses:
-                state.closedTradeLosses > 0 ? state.closedTradeLosses : null,
-              flat: state.closedTradeFlat > 0 ? state.closedTradeFlat : null,
+              wins: state.closedTradeWins,
+              losses: state.closedTradeLosses,
+              flat: state.closedTradeFlat,
             }
           : null,
       status: activityStatus,
@@ -1804,7 +2086,7 @@ export function projectDownstreamRuntime(
         activityStatus !== 'available'
           ? activityFreshness
           : activityClosedOutcomesAvailable
-            ? 'Zero outcome buckets remain unavailable because optional-field presence is not preserved by Model.ts.'
+            ? undefined
             : 'No closed outcome counters are available; omitted fields cannot be distinguished from zero.',
     },
     positionManagement: {
@@ -1957,12 +2239,37 @@ export class AutoTraderDiagnosticsModel {
   private persistedFunnelInFlight = false;
   private persistedFunnelRunning = false;
   private persistedFunnelTimer?: ReturnType<typeof setInterval>;
+  private persistedDecisionAuditLossWatermark: PersistedDecisionAuditLossWatermarkState =
+    {
+      status: 'loading',
+      data: null,
+      fetchedAtMs: null,
+    };
+  private persistedDecisionAuditLossWatermarkTimer?: ReturnType<
+    typeof setInterval
+  >;
+  private persistedDecisionAuditLossWatermarkRequestId = 0;
+  private persistedDecisionAuditLossWatermarkInFlight = false;
+  private persistedDecisionAuditLossWatermarkRunning = false;
+  private learningEvidenceGains: LearningEvidenceGainState = {
+    status: 'unavailable',
+    data: null,
+    fetchedAtMs: null,
+  };
+  private learningEvidenceGainsTimer?: ReturnType<typeof setInterval>;
+  private learningEvidenceGainsRequestId = 0;
+  private learningEvidenceGainsInFlight = false;
+  private learningEvidenceGainsRunning = false;
   private persistedDetailRequestId = 0;
   private persistedDetailInFlight = false;
   private readonly fetchPersistedFunnelSummary: () => Promise<Response>;
   private readonly fetchPersistedFunnelDetails: (
     path: string,
   ) => Promise<Response>;
+  private readonly fetchLearningEvidenceGains: (
+    path: string,
+  ) => Promise<Response>;
+  private readonly fetchPersistedDecisionAuditLossWatermark: () => Promise<Response>;
   private selectedActivityOrderFilter: ActivityOrderFilter | null = null;
 
   constructor(
@@ -1982,6 +2289,12 @@ export class AutoTraderDiagnosticsModel {
       insightsFetch('/signals/auto-trader-funnel'),
     fetchPersistedFunnelDetails: (path: string) => Promise<Response> = (path) =>
       insightsFetch(path),
+    fetchLearningEvidenceGains: (path: string) => Promise<Response> = (path) =>
+      learningRpc('GET', path),
+    fetchPersistedDecisionAuditLossWatermark: () => Promise<Response> = () =>
+      insightsFetch(
+        '/signals/auto-trader-audit?stage=decision_queue_loss_watermark&limit=1',
+      ),
   ) {
     this.source = source;
     this.now = now;
@@ -1992,6 +2305,9 @@ export class AutoTraderDiagnosticsModel {
     this.fetchScoutDecisionFunnel = fetchScoutDecisionFunnel;
     this.fetchPersistedFunnelSummary = fetchPersistedFunnelSummary;
     this.fetchPersistedFunnelDetails = fetchPersistedFunnelDetails;
+    this.fetchLearningEvidenceGains = fetchLearningEvidenceGains;
+    this.fetchPersistedDecisionAuditLossWatermark =
+      fetchPersistedDecisionAuditLossWatermark;
     this.state$ = new BehaviorSubject(
       this.project(source.state$.value, scoutSource.state$.value),
     );
@@ -2004,7 +2320,11 @@ export class AutoTraderDiagnosticsModel {
     this.rejectionAuditRunning = true;
     this.scoutFunnelRunning = true;
     this.persistedFunnelRunning = true;
+    this.persistedDecisionAuditLossWatermarkRunning = true;
+    this.learningEvidenceGainsRunning = true;
     void this.refreshStrategyRejectionAudit();
+    void this.refreshLearningEvidenceGains();
+    void this.refreshPersistedDecisionAuditLossWatermark();
     if (this.funnelView.sourceMode === 'scout')
       void this.refreshScoutDecisionFunnel();
     if (
@@ -2038,6 +2358,14 @@ export class AutoTraderDiagnosticsModel {
       )
         void this.refreshPersistedFunnelSummary();
     }, 30_000);
+    this.persistedDecisionAuditLossWatermarkTimer = this.scheduleInterval(
+      () => void this.refreshPersistedDecisionAuditLossWatermark(),
+      60_000,
+    );
+    this.learningEvidenceGainsTimer = this.scheduleInterval(
+      () => void this.refreshLearningEvidenceGains(),
+      LEARNING_EVIDENCE_GAINS_REFRESH_MS,
+    );
   }
 
   stop() {
@@ -2058,6 +2386,12 @@ export class AutoTraderDiagnosticsModel {
     this.persistedFunnelRunning = false;
     this.persistedFunnelInFlight = false;
     this.persistedFunnelRequestId++;
+    this.persistedDecisionAuditLossWatermarkRunning = false;
+    this.persistedDecisionAuditLossWatermarkInFlight = false;
+    this.persistedDecisionAuditLossWatermarkRequestId++;
+    this.learningEvidenceGainsRunning = false;
+    this.learningEvidenceGainsInFlight = false;
+    this.learningEvidenceGainsRequestId++;
     this.persistedDetailInFlight = false;
     this.persistedDetailRequestId++;
     if (
@@ -2076,6 +2410,12 @@ export class AutoTraderDiagnosticsModel {
     if (this.persistedFunnelTimer !== undefined)
       this.cancelInterval(this.persistedFunnelTimer);
     this.persistedFunnelTimer = undefined;
+    if (this.persistedDecisionAuditLossWatermarkTimer !== undefined)
+      this.cancelInterval(this.persistedDecisionAuditLossWatermarkTimer);
+    this.persistedDecisionAuditLossWatermarkTimer = undefined;
+    if (this.learningEvidenceGainsTimer !== undefined)
+      this.cancelInterval(this.learningEvidenceGainsTimer);
+    this.learningEvidenceGainsTimer = undefined;
     this.source.stop();
     this.scoutSource.stop();
     this.state$.next(
@@ -2343,6 +2683,125 @@ export class AutoTraderDiagnosticsModel {
 
   async refreshPersistedAutoTraderFunnel() {
     await this.refreshPersistedFunnelSummary();
+  }
+
+  async refreshPersistedDecisionAuditLossWatermark() {
+    if (
+      !this.persistedDecisionAuditLossWatermarkRunning ||
+      this.persistedDecisionAuditLossWatermarkInFlight
+    )
+      return;
+    const requestId = ++this.persistedDecisionAuditLossWatermarkRequestId;
+    this.persistedDecisionAuditLossWatermarkInFlight = true;
+    const previous = this.persistedDecisionAuditLossWatermark;
+    this.persistedDecisionAuditLossWatermark = {
+      ...previous,
+      status: previous.data ? previous.status : 'loading',
+      error: undefined,
+    };
+    this.state$.next(
+      this.project(this.source.state$.value, this.scoutSource.state$.value),
+    );
+    try {
+      const response = await this.fetchPersistedDecisionAuditLossWatermark();
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = parsePersistedDecisionAuditLossWatermarkPage(
+        await response.json(),
+        this.now(),
+      );
+      if (!data)
+        throw new Error(
+          'No valid persisted queue-loss watermark record is available',
+        );
+      if (
+        requestId !== this.persistedDecisionAuditLossWatermarkRequestId ||
+        !this.persistedDecisionAuditLossWatermarkRunning
+      )
+        return;
+      this.persistedDecisionAuditLossWatermark = {
+        status: data.status,
+        data,
+        fetchedAtMs: this.now(),
+      };
+    } catch (error) {
+      if (
+        requestId !== this.persistedDecisionAuditLossWatermarkRequestId ||
+        !this.persistedDecisionAuditLossWatermarkRunning
+      )
+        return;
+      this.persistedDecisionAuditLossWatermark = {
+        ...previous,
+        status: previous.data ? 'stale' : 'unavailable',
+        error: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      if (requestId === this.persistedDecisionAuditLossWatermarkRequestId) {
+        this.persistedDecisionAuditLossWatermarkInFlight = false;
+        this.state$.next(
+          this.project(this.source.state$.value, this.scoutSource.state$.value),
+        );
+      }
+    }
+  }
+
+  async refreshLearningEvidenceGains() {
+    if (
+      !this.learningEvidenceGainsRunning ||
+      this.learningEvidenceGainsInFlight
+    )
+      return;
+    const requestId = ++this.learningEvidenceGainsRequestId;
+    this.learningEvidenceGainsInFlight = true;
+    const previous = this.learningEvidenceGains;
+    this.learningEvidenceGains = {
+      ...previous,
+      status: previous.data ? previous.status : 'loading',
+      error: undefined,
+    };
+    this.state$.next(
+      this.project(this.source.state$.value, this.scoutSource.state$.value),
+    );
+    try {
+      // The retained-window summary is cursor independent. A one-row page
+      // keeps the transport bounded; the response's page summary is ignored.
+      const response = await this.fetchLearningEvidenceGains(
+        '/evidence-gains?limit=1',
+      );
+      if (!response.ok) throw new Error(`HTTP ${response.status}`);
+      const data = parseLearningEvidenceGainWindow(await response.json());
+      if (!data)
+        throw new Error(
+          'Learning evidence-gains response did not match its contract',
+        );
+      if (
+        requestId !== this.learningEvidenceGainsRequestId ||
+        !this.learningEvidenceGainsRunning
+      )
+        return;
+      this.learningEvidenceGains = {
+        status: 'available',
+        data,
+        fetchedAtMs: this.now(),
+      };
+    } catch (error) {
+      if (
+        requestId !== this.learningEvidenceGainsRequestId ||
+        !this.learningEvidenceGainsRunning
+      )
+        return;
+      this.learningEvidenceGains = {
+        ...previous,
+        status: previous.data ? 'stale' : 'unavailable',
+        error: error instanceof Error ? error.message : String(error),
+      };
+    } finally {
+      if (requestId === this.learningEvidenceGainsRequestId) {
+        this.learningEvidenceGainsInFlight = false;
+        this.state$.next(
+          this.project(this.source.state$.value, this.scoutSource.state$.value),
+        );
+      }
+    }
   }
 
   private async refreshPersistedFunnelSummary() {
@@ -2628,6 +3087,9 @@ export class AutoTraderDiagnosticsModel {
         ) ?? null,
       scoutDecisionFunnel: this.scoutDecisionFunnel,
       persistedAutoTraderFunnel: this.persistedAutoTraderFunnel,
+      learningEvidenceGains: this.learningEvidenceGains,
+      persistedDecisionAuditLossWatermark:
+        this.persistedDecisionAuditLossWatermark,
       downstreamRuntime: projectDownstreamRuntime(
         state,
         nowMs,

@@ -109,6 +109,21 @@ fn record_event_driven_gross_excursion(
     {
         return false;
     }
+    let source_identity_continuity_complete = match (
+        position
+            .price_path_last_event_quote_source_system
+            .as_deref(),
+        position.price_path_last_event_quote_source_epoch.as_deref(),
+        position.price_path_last_event_quote_source_cursor,
+    ) {
+        (None, None, None) => true,
+        (Some(previous_system), Some(previous_epoch), Some(previous_cursor))
+            if previous_system == system && previous_epoch == epoch =>
+        {
+            cursor > previous_cursor
+        }
+        _ => false,
+    };
     let first_event = position.price_path_event_sample_count == 0;
     let cadence_complete =
         if let Some(previous_timestamp) = position.price_path_last_event_timestamp_ms {
@@ -127,7 +142,12 @@ fn record_event_driven_gross_excursion(
         position.price_path_event_sample_count =
             position.price_path_event_sample_count.saturating_add(1);
     }
-    if !quote_identity_complete || !freshness_complete || !event_has_return || !cadence_complete {
+    if !quote_identity_complete
+        || !source_identity_continuity_complete
+        || !freshness_complete
+        || !event_has_return
+        || !cadence_complete
+    {
         position.price_path_event_metrics_complete = false;
     } else if first_event && !position.price_path_restart_interrupted {
         position.price_path_event_metrics_complete = true;
@@ -1904,6 +1924,39 @@ mod tests {
     }
 
     #[test]
+    fn event_driven_excursion_fails_closed_on_cursor_regression_within_source_epoch() {
+        let mut position = TraderPosition {
+            entry_timestamp_ms: 1_000,
+            ..TraderPosition::default()
+        };
+        let identity = |cursor| {
+            quote_source_event_identity(
+                Some("paper_exchange.market_data_cache"),
+                Some("market-epoch-1"),
+                Some(cursor),
+                Some(if cursor == 12 { "quote-12" } else { "quote-11" }),
+            )
+        };
+        assert!(record_event_driven_gross_excursion(
+            &mut position,
+            2_000,
+            Some(0.5),
+            identity(12),
+            true,
+        ));
+        assert!(position.price_path_event_metrics_complete);
+        assert!(record_event_driven_gross_excursion(
+            &mut position,
+            3_000,
+            Some(-1.0),
+            identity(11),
+            true,
+        ));
+        assert_eq!(position.price_path_last_event_quote_source_cursor, Some(11));
+        assert!(!position.price_path_event_metrics_complete);
+    }
+
+    #[test]
     fn exit_path_evidence_exposes_the_exact_active_epoch_for_post_exit_capture() {
         let active_epoch = "auto-trader-position-path:v1:restart:2000:trade-1";
         let position = TraderPosition {
@@ -1945,7 +1998,19 @@ mod tests {
         assert_eq!(position.price_path.len(), 1);
         assert_eq!(position.price_path[0].timestamp, 1_000);
         assert_eq!(position.price_path[0].source_updated_at_ms, Some(1_000));
+        assert_eq!(
+            position.price_path[0].quote_source_system.as_deref(),
+            Some("paper_exchange.market_data_cache")
+        );
+        assert_eq!(
+            position.price_path[0].quote_source_epoch.as_deref(),
+            Some("epoch-1")
+        );
         assert_eq!(position.price_path[0].quote_source_cursor, Some(1));
+        assert_eq!(
+            position.price_path[0].quote_source_record_id.as_deref(),
+            Some(record(1).as_str())
+        );
         assert!((position.price_path_gross_mfe_percent.unwrap() - 2.0).abs() < 1e-12);
         assert_eq!(position.price_path_event_metrics_complete, true);
 
@@ -2094,6 +2159,55 @@ mod tests {
         ));
         assert_eq!(position.price_path_gross_mfe_percent, Some(1.25));
         assert_eq!(position.price_path_event_sample_count, 1);
+    }
+
+    #[test]
+    fn executable_path_lifecycle_keeps_quote_identity_across_fine_to_coarse_boundary() {
+        let entry_ms = 1_000_u64;
+        let fine_end_ms = entry_ms + TRADE_PRICE_PATH_FINE_WINDOW_MS;
+        let mut position = TraderPosition {
+            trade_id: Some("cadence-trade-1".into()),
+            entry_timestamp_ms: entry_ms,
+            quantity: 1.0,
+            average_entry_price: 100.0,
+            ..TraderPosition::default()
+        };
+        let mut cursor = 0_u64;
+        for timestamp in ((entry_ms + 1_000)..=fine_end_ms + 55_000).step_by(1_000) {
+            cursor += 1;
+            let record_id = format!("paper-book:market-epoch-1:BTC-USDT:{cursor}");
+            record_executable_price_path_observation(
+                &mut position,
+                timestamp,
+                100.1,
+                100.2,
+                Some(timestamp),
+                Some(1),
+                Some(5_000),
+                Some(true),
+                Some("paper_exchange.market_data_cache"),
+                Some("market-epoch-1"),
+                Some(cursor),
+                Some(&record_id),
+                None,
+            );
+        }
+
+        assert_eq!(position.price_path.len(), 1_801);
+        assert_eq!(position.price_path[1_799].timestamp, fine_end_ms);
+        assert_eq!(
+            position.price_path[1_800].timestamp,
+            fine_end_ms + TRADE_PRICE_PATH_COARSE_INTERVAL_MS
+                - TRADE_PRICE_PATH_COARSE_SAMPLE_LEAD_MS
+        );
+        assert_eq!(position.price_path[1_800].sequence, 1_801);
+        assert_eq!(position.price_path[1_800].quote_source_cursor, Some(cursor));
+        let expected_record_id = format!("paper-book:market-epoch-1:BTC-USDT:{cursor}");
+        assert_eq!(
+            position.price_path[1_800].quote_source_record_id.as_deref(),
+            Some(expected_record_id.as_str())
+        );
+        assert!(position.price_path_event_metrics_complete);
     }
 
     #[test]

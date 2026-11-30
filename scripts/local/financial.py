@@ -1167,15 +1167,12 @@ def reconstruct_portfolio_intervals_from_paper_exchange(page, pm_intervals, pm_t
     }
 
 
-def reconcile_interval_position_marks(position_intervals, independent_contract=None):
-    """Validate PM executable close marks without overstating independence.
-
-    PM's durable rows can prove that each interval captured an exact, fresh
-    Paper Exchange mark and timestamped FX conversion. Independent validation
-    additionally requires the source book event in the Paper Exchange financial
-    evidence bundle. The current bundle does not publish those events, so this
-    result deliberately remains unreconciled even when PM-side checks pass.
-    """
+def reconcile_interval_position_marks(
+    position_intervals,
+    independent_contract=None,
+    independent_market_mark_history=None,
+):
+    """Validate PM executable close marks against durable PEx sampled evidence."""
     result = {
         "status": "BLOCKED",
         "pm_mark_rows_valid": False,
@@ -1183,8 +1180,15 @@ def reconcile_interval_position_marks(position_intervals, independent_contract=N
         "interval_count": 0,
         "position_mark_count": 0,
         "blockers": [],
-        "note": "PM-side source integrity does not independently reconcile executable marks or establish returns.",
+        "note": "Executable marks reconcile to durable PEx quote samples; this does not establish investment returns.",
     }
+
+    def valid_market_symbol(symbol):
+        if not isinstance(symbol, str) or len(symbol) > 32 or not symbol.isascii():
+            return False
+        parts = symbol.split("-")
+        return len(parts) == 2 and all(part.isalnum() for part in parts)
+
     if not isinstance(position_intervals, list) or not position_intervals:
         result["blockers"].append("Position interval rows are unavailable for mark validation")
         return result
@@ -1235,22 +1239,34 @@ def reconcile_interval_position_marks(position_intervals, independent_contract=N
                 if row.get("close_side") != close_side:
                     raise ValueError(f"PM position close side is not executable for {symbol}")
                 price = dec(row.get("close_price"))
+                mark_bid = dec(row.get("mark_bid"))
+                mark_ask = dec(row.get("mark_ask"))
                 fx_rate = dec(row.get("fx_rate_usd"))
                 quote = symbol.rsplit("-", 1)[-1]
-                if row.get("quote_currency") != quote or price <= 0 or fx_rate <= 0:
+                if (
+                    row.get("quote_currency") != quote
+                    or price <= 0
+                    or fx_rate <= 0
+                    or mark_bid <= 0
+                    or mark_ask < mark_bid
+                    or price != (mark_bid if close_side == "bid" else mark_ask)
+                ):
                     raise ValueError(f"PM position close price or FX currency is invalid for {symbol}")
                 pm_fx_rates = interval.get("closing_fx_rates_usd_by_currency")
                 pm_fx_times = interval.get("closing_fx_rates_updated_at_by_currency")
                 pm_fx_ids = interval.get("closing_fx_source_record_ids_by_currency")
-                if isinstance(pm_fx_rates, dict) and quote in pm_fx_rates:
-                    if dec(pm_fx_rates[quote]) != fx_rate:
-                        raise ValueError(f"PM position FX rate differs from closing currency valuation for {symbol}")
-                if isinstance(pm_fx_times, dict) and quote in pm_fx_times:
-                    if pm_fx_times[quote] != row.get("fx_updated_at_utc_ms"):
-                        raise ValueError(f"PM position FX timestamp differs from closing currency valuation for {symbol}")
-                if isinstance(pm_fx_ids, dict) and quote in pm_fx_ids:
-                    if pm_fx_ids[quote] != row.get("fx_source_record_id"):
-                        raise ValueError(f"PM position FX source identity differs from closing currency valuation for {symbol}")
+                if not isinstance(pm_fx_rates, dict) or quote not in pm_fx_rates:
+                    raise ValueError(f"PM closing FX rate is missing for {symbol}")
+                if dec(pm_fx_rates[quote]) != fx_rate:
+                    raise ValueError(f"PM position FX rate differs from closing currency valuation for {symbol}")
+                if not isinstance(pm_fx_times, dict) or quote not in pm_fx_times:
+                    raise ValueError(f"PM closing FX timestamp is missing for {symbol}")
+                if pm_fx_times[quote] != row.get("fx_updated_at_utc_ms"):
+                    raise ValueError(f"PM position FX timestamp differs from closing currency valuation for {symbol}")
+                if not isinstance(pm_fx_ids, dict) or quote not in pm_fx_ids:
+                    raise ValueError(f"PM closing FX source identity is missing for {symbol}")
+                if pm_fx_ids[quote] != row.get("fx_source_record_id"):
+                    raise ValueError(f"PM position FX source identity differs from closing currency valuation for {symbol}")
                 value_quote = dec(row.get("signed_close_value_quote"))
                 value_usd = dec(row.get("signed_close_value_usd"))
                 if abs(value_quote - quantity * price) > PORTFOLIO_INTERVAL_RECONCILIATION_TOLERANCE:
@@ -1268,10 +1284,15 @@ def reconcile_interval_position_marks(position_intervals, independent_contract=N
                     raise ValueError(f"PM position FX mark is future-dated or stale for {symbol}")
                 if (row.get("mark_source_system") != "paper_exchange.market_data_cache"
                         or not isinstance(row.get("mark_source_epoch"), str) or not row.get("mark_source_epoch")
-                        or not isinstance(row.get("mark_source_cursor"), int) or row.get("mark_source_cursor") <= 0
+                        or type(row.get("mark_source_cursor")) is not int or row.get("mark_source_cursor") <= 0
                         or not isinstance(row.get("mark_source_record_id"), str) or not row.get("mark_source_record_id")
                         or not isinstance(row.get("fx_source_record_id"), str) or not row.get("fx_source_record_id")):
                     raise ValueError(f"PM position mark or FX source identity is incomplete for {symbol}")
+                expected_record_id = (
+                    f"paper-book:v1:{row['mark_source_epoch']}:{symbol}:{row['mark_source_cursor']}"
+                )
+                if row["mark_source_record_id"] != expected_record_id:
+                    raise ValueError(f"PM executable mark source identity is inconsistent for {symbol}")
                 rows[symbol] = row
                 normalized_marks[(row["mark_source_epoch"], row["mark_source_cursor"], row["mark_source_record_id"])] = row
             if interval.get("open_position_valuation_complete") is not (len(open_positions) == len(rows)):
@@ -1299,46 +1320,132 @@ def reconcile_interval_position_marks(position_intervals, independent_contract=N
         result["status"] = "NOT_APPLICABLE_FLAT_INTERVALS"
         return result
 
-    market_history = independent_contract.get("market_mark_history") if isinstance(independent_contract, dict) else None
+    market_history = independent_market_mark_history
+    if market_history is None and isinstance(independent_contract, dict):
+        market_history = independent_contract.get("market_mark_history")
     if (not isinstance(market_history, dict)
+            or type(market_history.get("schema_version")) is not int
             or market_history.get("schema_version") != 1
             or market_history.get("source_system") != "paper_exchange.market_data_cache"
             or market_history.get("complete") is not True
+            or type(market_history.get("retention_ms")) is not int
+            or market_history.get("retention_ms") != 1_800_000
+            or type(market_history.get("sample_interval_ms")) is not int
+            or market_history.get("sample_interval_ms") != 10_000
+            or type(market_history.get("freshness_max_age_ms")) is not int
+            or market_history.get("freshness_max_age_ms") != 5_000
             or not isinstance(market_history.get("marks"), list)):
         result["status"] = "VALIDATED_PENDING_INDEPENDENT_MARK_HISTORY"
         result["blockers"].append(
-            "Paper Exchange financial evidence provides no complete durable executable book-mark history contract"
+            "Paper Exchange durable executable book-mark history is unavailable or incomplete"
         )
         return result
+    queried_symbols = market_history.get("queried_symbols")
+    complete_symbols = market_history.get("complete_symbols")
+    if (
+        not isinstance(queried_symbols, list)
+        or len(queried_symbols) > 256
+        or not isinstance(complete_symbols, list)
+        or len(market_history["marks"]) > 23_040
+    ):
+        result["status"] = "MISMATCH"
+        result["blockers"].append("Independent market mark history symbol or resource coverage is invalid")
+        return result
+    if (
+        not all(valid_market_symbol(symbol) for symbol in queried_symbols)
+        or not all(valid_market_symbol(symbol) for symbol in complete_symbols)
+        or len(set(queried_symbols)) != len(queried_symbols)
+        or len(set(complete_symbols)) != len(complete_symbols)
+        or set(complete_symbols) != set(queried_symbols)
+        or {row["symbol"] for row in normalized_marks.values()}.difference(queried_symbols)
+    ):
+        result["status"] = "MISMATCH"
+        result["blockers"].append("Independent market mark history symbol or resource coverage is invalid")
+        return result
     external_marks = {}
+    evidence_cursors_by_symbol = defaultdict(set)
+    last_evidence_cursor_by_symbol = {}
+    rows_per_symbol = defaultdict(int)
     for row in market_history["marks"]:
         if not isinstance(row, dict):
             result["blockers"].append("Independent Paper Exchange market mark row is invalid")
             return result
         key = (row.get("source_epoch"), row.get("source_cursor"), row.get("source_record_id"))
-        if key in external_marks or key not in normalized_marks:
+        symbol = row.get("symbol")
+        timestamp = row.get("quote_timestamp_ms", row.get("updated_at_ms"))
+        if (
+            not valid_market_symbol(symbol)
+            or symbol not in queried_symbols
+            or not isinstance(row.get("source_epoch"), str)
+            or not row.get("source_epoch")
+            or len(row["source_epoch"]) > 256
+            or type(row.get("source_cursor")) is not int
+            or row["source_cursor"] <= 0
+            or row["source_cursor"] > 2**63 - 1
+            or row.get("source_record_id") != f"paper-book:v1:{row['source_epoch']}:{symbol}:{row['source_cursor']}"
+            or type(row.get("evidence_cursor")) is not int
+            or row["evidence_cursor"] <= 0
+            or row["evidence_cursor"] > 2**63 - 1
+            or row.get("evidence_cursor") in evidence_cursors_by_symbol[symbol]
+            or row["evidence_cursor"] <= last_evidence_cursor_by_symbol.get(symbol, 0)
+            or type(timestamp) is not int
+            or timestamp <= 0
+            or timestamp > 2**63 - 1
+        ):
             result["status"] = "MISMATCH"
-            result["blockers"].append("Independent market mark identity is duplicated or not present in PM evidence")
+            result["blockers"].append("Independent market mark history contains malformed source identity or timestamp")
+            return result
+        try:
+            external_bid = dec(row.get("bid"))
+            external_ask = dec(row.get("ask"))
+        except (TypeError, ValueError, ArithmeticError):
+            result["status"] = "MISMATCH"
+            result["blockers"].append("Independent executable book mark sides are invalid")
+            return result
+        if external_bid <= 0 or external_ask < external_bid:
+            result["status"] = "MISMATCH"
+            result["blockers"].append("Independent executable book mark sides are invalid")
+            return result
+        if key in external_marks:
+            result["status"] = "MISMATCH"
+            result["blockers"].append("Independent market mark identity is duplicated")
             return result
         external_marks[key] = row
-        pm_row = normalized_marks[key]
+        evidence_cursors_by_symbol[symbol].add(row["evidence_cursor"])
+        last_evidence_cursor_by_symbol[symbol] = row["evidence_cursor"]
+        rows_per_symbol[symbol] += 1
+        if rows_per_symbol[symbol] > 180:
+            result["status"] = "MISMATCH"
+            result["blockers"].append("Independent market mark history exceeded its per-symbol retention bound")
+            return result
+    for key, pm_row in normalized_marks.items():
+        row = external_marks.get(key)
+        if row is None:
+            result["status"] = "MISMATCH"
+            result["blockers"].append("Independent market mark history does not cover every PM executable mark")
+            return result
+        timestamp = row.get("quote_timestamp_ms", row.get("updated_at_ms"))
         try:
-            independently_selected_price = dec(row.get(pm_row["close_side"]))
+            external_bid = dec(row.get("bid"))
+            external_ask = dec(row.get("ask"))
+            pm_bid = dec(pm_row.get("mark_bid"))
+            pm_ask = dec(pm_row.get("mark_ask"))
+            independently_selected_price = external_bid if pm_row["close_side"] == "bid" else external_ask
             pm_selected_price = dec(pm_row["close_price"])
-        except (KeyError, TypeError, ValueError) as error:
+        except (KeyError, TypeError, ValueError, ArithmeticError) as error:
             result["status"] = "MISMATCH"
             result["blockers"].append(f"Independent executable book mark is incomplete: {error}")
             return result
-        if (row.get("symbol") != pm_row["symbol"]
-                or row.get("updated_at_ms") != pm_row["mark_updated_at_utc_ms"]
-                or independently_selected_price != pm_selected_price):
+        if (
+            row["symbol"] != pm_row["symbol"]
+            or timestamp != pm_row["mark_updated_at_utc_ms"]
+            or external_bid != pm_bid
+            or external_ask != pm_ask
+            or independently_selected_price != pm_selected_price
+        ):
             result["status"] = "MISMATCH"
-            result["blockers"].append("Independent executable book mark does not match PM valuation evidence")
+            result["blockers"].append("Independent executable bid/ask mark does not match PM valuation evidence")
             return result
-    if not set(normalized_marks).issubset(external_marks):
-        result["status"] = "MISMATCH"
-        result["blockers"].append("Independent market mark history does not cover every PM executable mark")
-        return result
     result.update({
         "status": "RECONCILED",
         "independent_market_mark_history_reconciled": True,
@@ -1353,6 +1460,7 @@ def reconcile_independent_portfolio_intervals(
     interval_source_coverage=None,
     position_trades=None,
     position_source_coverage=None,
+    independent_market_mark_history=None,
 ):
     """Reconcile PM flat-cash intervals to a separately versioned source.
 
@@ -1374,7 +1482,7 @@ def reconcile_independent_portfolio_intervals(
         "source_is_synthetic_test_fixture": False,
         "blockers": [],
         "position_mark_reconciliation": reconcile_interval_position_marks(
-            position_intervals, independent_contract
+            position_intervals, independent_contract, independent_market_mark_history
         ),
         "note": (
             "Return fields require complete independent interval, fill, contribution, "
@@ -2184,7 +2292,7 @@ def load_snapshot_manifest(filename):
 
 def load_execution_reconciliation_inputs(sources, cache):
     """Load optional PM fills and separate Paper Exchange evidence sources."""
-    if not isinstance(sources, list) or len(sources) not in (2, 3, 4):
+    if not isinstance(sources, list) or len(sources) not in (2, 3, 4, 5, 6):
         return None
     contracts = {
         ("positions", "trades"): ("positions-trades-", "/positions/trades"),
@@ -2196,6 +2304,8 @@ def load_execution_reconciliation_inputs(sources, cache):
             ("paper_exchange-match-evidence-ledger-", "/internal/orders/match/ledger"),
         ("paper_exchange", "financial-evidence"):
             ("paper_exchange-financial-evidence-complete-", "/internal/financial/evidence"),
+        ("paper_exchange", "market-mark-evidence"):
+            ("paper_exchange-market-mark-evidence-complete-", "/internal/market-mark-evidence"),
     }
     bodies = {}
     for item in sources:
@@ -2227,6 +2337,7 @@ def load_execution_reconciliation_inputs(sources, cache):
     exchange_body = bodies.get(("paper_exchange", "execution-ledger"))
     match_evidence_body = bodies.get(("paper_exchange", "match-evidence-ledger"))
     financial_evidence_body = bodies.get(("paper_exchange", "financial-evidence"))
+    market_mark_evidence_body = bodies.get(("paper_exchange", "market-mark-evidence"))
     interval_body = bodies.get(("positions", "portfolio-evidence-intervals"))
     if (
         not isinstance(pm_body, dict)
@@ -2351,6 +2462,9 @@ def load_execution_reconciliation_inputs(sources, cache):
         or independent_interval_contract.get("fixture_only") is True
     ):
         independent_interval_contract = None
+    independent_market_mark_history = market_mark_evidence_body
+    if independent_market_mark_history is None and isinstance(independent_interval_contract, dict):
+        independent_market_mark_history = independent_interval_contract.get("market_mark_history")
     return {
         "position_trades": pm_body["trades"],
         "position_source_coverage": {
@@ -2364,6 +2478,7 @@ def load_execution_reconciliation_inputs(sources, cache):
         "pm_portfolio_intervals": pm_portfolio_intervals,
         "portfolio_interval_source_coverage": interval_coverage,
         "independent_portfolio_interval_contract": independent_interval_contract,
+        "independent_market_mark_history": independent_market_mark_history,
     }
 
 
@@ -2691,6 +2806,7 @@ def reconciliation():
             reconciliation_inputs.get("portfolio_interval_source_coverage"),
             reconciliation_inputs.get("position_trades"),
             reconciliation_inputs.get("position_source_coverage"),
+            reconciliation_inputs.get("independent_market_mark_history"),
         )
     blockers = []
     if snapshot.get("ledger_snapshot_consistent") is not True:
@@ -2712,8 +2828,15 @@ def reconciliation():
         blockers.extend(execution_reconciliation["blockers"])
     if not portfolio_interval_reconciliation["independent_portfolio_interval_reconciled"]:
         blockers.extend(portfolio_interval_reconciliation["blockers"])
+    mark_reconciliation = portfolio_interval_reconciliation.get("position_mark_reconciliation")
+    if isinstance(mark_reconciliation, dict) and mark_reconciliation.get("status") not in (
+        "RECONCILED",
+        "NOT_APPLICABLE_FLAT_INTERVALS",
+    ):
+        blockers.extend(mark_reconciliation.get("blockers", []))
     if coverage.get("timestamp_order_inversion_rows", 0) > 0:
         blockers.append("Ledger append order includes fill timestamp inversions")
+    blockers = list(dict.fromkeys(blockers))
 
     return {
         "status": "PROVISIONAL",
@@ -2740,6 +2863,16 @@ def reconciliation():
         "evidence": evidence,
         "acceptance": "NOT_EVALUATED",
         "blockers": blockers
+    }
+
+def _snapshot_manifest_for_report():
+    """Return manifest metadata without copying loaded source bodies into reports."""
+    if not isinstance(SNAPSHOT_MANIFEST, dict):
+        return SNAPSHOT_MANIFEST
+    return {
+        key: value
+        for key, value in SNAPSHOT_MANIFEST.items()
+        if key != "execution_reconciliation_inputs"
     }
 
 def main(name):
@@ -2776,7 +2909,7 @@ def main(name):
             data = functions[name]()
 
         data["generated_at"] = now()
-        data["snapshot_manifest"] = SNAPSHOT_MANIFEST
+        data["snapshot_manifest"] = _snapshot_manifest_for_report()
         data["source_selection"] = (
             "MANIFEST_BOUND" if SNAPSHOT_MANIFEST
             else "INDEPENDENT_LATEST"

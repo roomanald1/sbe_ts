@@ -9,6 +9,8 @@ struct StatusResponse {
     execution_audit_queue_estimated_bytes: usize,
     audit_coalesced_decisions: u64,
     audit_dropped_events: u64,
+    decision_audit_loss_watermark: AuditQueueLossWatermark,
+    execution_audit_loss_watermark: AuditQueueLossWatermark,
     paper_learning_exploration_until_ms: u64,
     strategy: String,
     strategies: Vec<String>,

@@ -34,6 +34,7 @@ def calculate_risk_metrics(
     annual_risk_free_rate=0.0,
     rolling_days=(7, 30, 90),
     confidence_level=0.95,
+    group_by=None,
 ):
     """Calculate metrics only for one complete, regular, attributable series.
 
@@ -47,6 +48,44 @@ def calculate_risk_metrics(
     rows = list(rows)
     if not rows:
         return _withheld("no valuation intervals")
+    if group_by is None:
+        group_by = GROUP_DIMENSIONS
+    elif not isinstance(group_by, (list, tuple)):
+        return _withheld("group_by must be a sequence of supported dimensions", count=len(rows))
+    else:
+        group_by = tuple(group_by)
+    if not group_by or "population" not in group_by:
+        return _withheld("group_by must include population", count=len(rows))
+    if any(not isinstance(dimension, str) for dimension in group_by):
+        return _withheld("group_by dimensions must be strings", count=len(rows))
+    unsupported = set(group_by) - set(GROUP_DIMENSIONS)
+    if unsupported:
+        return _withheld(
+            f"unsupported grouping dimensions: {', '.join(sorted(unsupported))}",
+            count=len(rows),
+        )
+    if len(set(group_by)) != len(group_by):
+        return _withheld("group_by contains duplicate dimensions", count=len(rows))
+    try:
+        confidence_level = float(confidence_level)
+    except (TypeError, ValueError, OverflowError):
+        return _withheld("invalid confidence level", count=len(rows))
+    confidence_quantile = 0.5 + confidence_level / 2
+    if (
+        not math.isfinite(confidence_level)
+        or not 0 < confidence_level < 1
+        or not 0.5 < confidence_quantile < 1
+    ):
+        return _withheld("invalid confidence level", count=len(rows))
+    try:
+        rolling_days = tuple(rolling_days)
+    except TypeError:
+        return _withheld("invalid rolling window set", count=len(rows))
+    if (
+        any(isinstance(days, bool) or not isinstance(days, int) or days <= 0 for days in rolling_days)
+        or len(set(rolling_days)) != len(rolling_days)
+    ):
+        return _withheld("invalid rolling window set", count=len(rows))
     for i, row in enumerate(rows):
         missing = [key for key in REQUIRED if key not in row or row[key] is None]
         if missing:
@@ -62,6 +101,27 @@ def calculate_risk_metrics(
         return _withheld("AutoTrader and Scout populations cannot be combined", count=len(rows))
     if populations - {"autotrader", "scout"}:
         return _withheld("unsupported or unspecified population", count=len(rows))
+    for dimension in group_by:
+        values = [row.get(dimension) for row in rows]
+
+        def valid_group_value(value):
+            if (
+                dimension == "profile_version"
+                and isinstance(value, int)
+                and not isinstance(value, bool)
+            ):
+                return value >= 0
+            return isinstance(value, str) and bool(value.strip())
+
+        if any(not valid_group_value(value) for value in values):
+            return _withheld(
+                f"grouping dimension {dimension} is missing or invalid", count=len(rows)
+            )
+        if any(value != values[0] for value in values[1:]):
+            return _withheld(
+                f"grouping dimension {dimension} varies within one sampled series",
+                count=len(rows),
+            )
 
     ordered = sorted(rows, key=lambda row: row["interval_start_ms"])
     try:
@@ -127,7 +187,7 @@ def calculate_risk_metrics(
     confidence = None
     if n >= 30 and hac_var >= 0:
         from statistics import NormalDist
-        z = NormalDist().inv_cdf(0.5 + confidence_level / 2)
+        z = NormalDist().inv_cdf(confidence_quantile)
         annual_mean = mean_excess * periods_per_year
         standard_error = math.sqrt(hac_var / n) * periods_per_year
         confidence = {
@@ -163,10 +223,20 @@ def calculate_risk_metrics(
             name for name, value in (("sharpe", sharpe), ("sortino", sortino), ("calmar", calmar))
             if value is None
         ],
-        "grouping": {key: ordered[0].get(key) for key in GROUP_DIMENSIONS},
+        "grouping": {
+            key: ordered[0].get(key)
+            if all(row.get(key) == ordered[0].get(key) for row in ordered)
+            else None
+            for key in GROUP_DIMENSIONS
+        },
+        "mixed_group_dimensions": [
+            key
+            for key in GROUP_DIMENSIONS
+            if any(row.get(key) != ordered[0].get(key) for row in ordered)
+        ],
     }
     result["rolling"] = {
-        days: _rolling_metrics(ordered, days, annual_risk_free_rate)
+        days: _rolling_metrics(ordered, days, annual_risk_free_rate, group_by)
         for days in rolling_days
     }
     if n < 2:
@@ -193,7 +263,7 @@ def aggregate_series(rows, group_by):
     return [
         {
             "group": dict(zip(group_by, key)),
-            **calculate_risk_metrics(group_rows),
+            **calculate_risk_metrics(group_rows, group_by=group_by),
         }
         for key, group_rows in sorted(groups.items(), key=lambda item: tuple(map(str, item[0])))
     ]
@@ -214,13 +284,16 @@ def _newey_west_variance(values, center=None):
     return max(variance, 0.0)
 
 
-def _rolling_metrics(rows, days, annual_risk_free_rate):
+def _rolling_metrics(rows, days, annual_risk_free_rate, group_by):
     end = rows[-1]["interval_end_ms"]
     start = end - days * 86_400_000
     selected = [row for row in rows if row["interval_start_ms"] >= start]
     if not selected or selected[0]["interval_start_ms"] != start or selected[-1]["interval_end_ms"] != end:
         return _withheld("window lacks complete boundary-aligned valuation coverage")
     metrics = calculate_risk_metrics(
-        selected, annual_risk_free_rate=annual_risk_free_rate, rolling_days=()
+        selected,
+        annual_risk_free_rate=annual_risk_free_rate,
+        rolling_days=(),
+        group_by=group_by,
     )
     return metrics

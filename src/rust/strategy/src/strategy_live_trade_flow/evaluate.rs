@@ -1,6 +1,6 @@
 use crate::{
-    regime_conditioned_parameter_value, strategy_parameter_value, SignalDirection,
-    StrategyDecision, StrategyParameterKey, StrategySignal,
+    SignalDirection, StrategyDecision, StrategyParameterKey, StrategySignal,
+    regime_conditioned_parameter_value, strategy_parameter_value,
 };
 pub(crate) fn evaluate(insight: &StrategySignal<'_>) -> Result<StrategyDecision, String> {
     if let Some(decision) =
@@ -116,7 +116,7 @@ pub(crate) fn entry_rejection_reason(insight: &StrategySignal<'_>) -> Option<Str
     None
 }
 
-fn requires_price_confirmation(signal: &crate::Signal) -> bool {
+pub(crate) fn requires_price_confirmation(signal: &crate::Signal) -> bool {
     signal
         .market_state
         .as_ref()
@@ -150,8 +150,8 @@ pub(super) fn description() -> &'static str {
 #[cfg(test)]
 mod parameter_bounds_live_trade_flow {
     use crate::{
-        all_strategy_parameter_specs, validate_strategy_parameter_overrides, Strategy,
-        StrategyParameterSpec,
+        Strategy, StrategyParameterSpec, all_strategy_parameter_specs,
+        validate_strategy_parameter_overrides,
     };
     use std::collections::BTreeMap;
 
@@ -326,10 +326,12 @@ mod regime_price_confirmation_tests {
                 .unwrap(),
             StrategyDecision::Reject
         );
-        assert!(Strategy::LiveTradeFlow
-            .entry_rejection_reason(&range_flow_without_confirmation)
-            .unwrap()
-            .contains("not price-confirmed"));
+        assert!(
+            Strategy::LiveTradeFlow
+                .entry_rejection_reason(&range_flow_without_confirmation)
+                .unwrap()
+                .contains("not price-confirmed")
+        );
 
         let range_confirmed_signal = signal("range", "bullish", 0.5, Some(0.01));
         let range_confirmed = StrategySignal::entry(&range_confirmed_signal, &parameters);
@@ -362,10 +364,12 @@ mod regime_price_confirmation_tests {
             Strategy::LiveTradeFlow.evaluate(&below_threshold).unwrap(),
             StrategyDecision::Reject
         );
-        assert!(Strategy::LiveTradeFlow
-            .entry_rejection_reason(&below_threshold)
-            .unwrap()
-            .contains("requires at least 0.200"));
+        assert!(
+            Strategy::LiveTradeFlow
+                .entry_rejection_reason(&below_threshold)
+                .unwrap()
+                .contains("requires at least 0.200")
+        );
     }
 
     #[test]
@@ -393,10 +397,12 @@ mod regime_price_confirmation_tests {
             Strategy::LiveTradeFlow.evaluate(&opposing).unwrap(),
             StrategyDecision::Reject
         );
-        assert!(Strategy::LiveTradeFlow
-            .entry_rejection_reason(&opposing)
-            .unwrap()
-            .contains("high-volatility trend"));
+        assert!(
+            Strategy::LiveTradeFlow
+                .entry_rejection_reason(&opposing)
+                .unwrap()
+                .contains("high-volatility trend")
+        );
 
         let mut aligned_momentum = signal("trend", "bullish", 0.5, Some(0.01));
         aligned_momentum.market_state = Some(classified);

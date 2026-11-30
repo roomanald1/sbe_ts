@@ -457,6 +457,7 @@ export class AutoTraderLearningWidgetModel {
   private decisionLookbackMs = LEARNING_DECISION_WINDOW_MS;
   private decisionRequestId = 0;
   private evidenceRequestId = 0;
+  private evidenceRequestInFlight = false;
   private readonly source: SourceModel;
   private readonly getSummary: GetSummary;
   private readonly getDecisions: GetDecisions;
@@ -555,7 +556,9 @@ export class AutoTraderLearningWidgetModel {
   }
 
   async refreshEvidenceRequests() {
+    if (this.evidenceRequestInFlight) return;
     const requestId = ++this.evidenceRequestId;
+    this.evidenceRequestInFlight = true;
     try {
       this.evidenceRequests = await this.getEvidenceRequests();
       if (requestId !== this.evidenceRequestId) return;
@@ -566,8 +569,11 @@ export class AutoTraderLearningWidgetModel {
         error instanceof Error
           ? error.message
           : 'Could not load evidence coverage.';
+    } finally {
+      this.evidenceRequestInFlight = false;
     }
-    this.publish(this.source.state$.value);
+    if (requestId === this.evidenceRequestId)
+      this.publish(this.source.state$.value);
   }
 
   setDecisionLookback(lookbackMs: number) {

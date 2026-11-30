@@ -2289,8 +2289,12 @@ async fn run_cycle_inner(
         open_positions: &open_positions,
         max_entries_per_auto_position,
     });
-    let (mut signal, mut exploratory) = match selection_result {
-        Ok((signal, exploratory)) => (signal.clone(), exploratory),
+    let (mut signal, mut exploratory, eligible_candidate_count) = match selection_result {
+        Ok(selection) => (
+            selection.signal.clone(),
+            selection.exploratory,
+            selection.eligible_candidate_count,
+        ),
         Err(result) => {
             entry_diagnostic.eligible_candidate_count = Some(0);
             let audit_timestamp = now.saturating_mul(1000);
@@ -2534,6 +2538,7 @@ async fn run_cycle_inner(
             skipped_for_signal(&audited_signal, &reason)
         }
     };
+    entry_diagnostic.eligible_candidate_count = Some(eligible_candidate_count);
     let mut attempted_ids = BTreeSet::from([signal_decision_id(&signal)]);
     // A deterministic rejection before reservation should not consume the
     // opportunity when another eligible candidate is already available.
@@ -2543,7 +2548,7 @@ async fn run_cycle_inner(
             .copied()
             .filter(|candidate| !attempted_ids.contains(&signal_decision_id(candidate)))
             .collect::<Vec<_>>();
-        let Ok((next, next_exploratory)) = select_cycle_signal(SignalSelectionInput {
+        let Ok(next_selection) = select_cycle_signal(SignalSelectionInput {
             dashboard: &dashboard,
             signals: selection_signals,
             fresh_directional: &remaining_fresh,
@@ -2563,7 +2568,7 @@ async fn run_cycle_inner(
         }) else {
             break;
         };
-        let next_signal = next.clone();
+        let next_signal = next_selection.signal.clone();
         update_entry_candidate_diagnostic(
             &mut entry_diagnostic,
             &signal,
@@ -2601,7 +2606,7 @@ async fn run_cycle_inner(
             );
         }
         signal = next_signal;
-        exploratory = next_exploratory;
+        exploratory = next_selection.exploratory;
         attempted_ids.insert(signal_decision_id(&signal));
         update_entry_candidate_diagnostic(&mut entry_diagnostic, &signal, "selected", None);
         set_candidate_selection_classification(
@@ -3162,6 +3167,7 @@ mod parallel_daily_cycle_tests {
     fn rejected_and_unannotated_candidates_keep_selection_eligibility_unavailable() {
         let signal = test_signal(10);
         let mut diagnostic = test_diagnostic(1);
+        diagnostic.eligible_candidate_count = None;
         update_entry_candidate_diagnostic(
             &mut diagnostic,
             &signal,

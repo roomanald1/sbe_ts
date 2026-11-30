@@ -12,6 +12,7 @@ import type {
   EntryDiagnosticHistoryRetention,
   LatestEntryDiagnostic,
   StrategyDiagnostic,
+  AuditQueueLossWatermark,
 } from '../models/AutoTraderModel';
 import {
   CompactTable,
@@ -45,6 +46,8 @@ import {
   type PersistedAutoTraderFunnelGroupCount,
   type PersistedAutoTraderFunnelState,
   type PersistedAutoTraderFunnelDetailSelection,
+  type LearningEvidenceGainState,
+  type PersistedDecisionAuditLossWatermarkState,
   filterFunnelCycles,
 } from '../models/AutoTraderDiagnosticsModel';
 
@@ -790,6 +793,230 @@ function persistedCoverageLabel(status: PersistedFunnelCoverageStatus): string {
   return 'Unavailable outside stored-source coverage';
 }
 
+function LearningEvidenceGainPanel({
+  state,
+}: {
+  state: LearningEvidenceGainState;
+}) {
+  const data = state.data;
+  const count = (value: number) => value.toLocaleString();
+  const delta = (value: number | null) =>
+    value !== null
+      ? value.toFixed(3)
+      : data?.summary.independentlyAcceptedGainRecords === 0
+        ? 'No accepted delta yet'
+        : 'Unavailable';
+  return (
+    <section aria-label="Learning retained evidence-gain summary">
+      <h3>Learning evidence gains · retained records</h3>
+      <p className="decision-funnel-caveat">
+        This is a separate Learning evidence-gain record population, not Scout
+        outcome totals or a Decision Funnel stage. The summary is computed over
+        the retained window, independent of the returned page.
+      </p>
+      {!data ? (
+        <p role="status">
+          Learning evidence-gain summary {state.status}
+          {state.error ? ` · ${state.error}` : ''}. Counts are unavailable, not
+          zero.
+        </p>
+      ) : (
+        <>
+          <p role={state.status === 'stale' ? 'alert' : 'status'}>
+            {state.status === 'stale' ? 'Stale retained summary · ' : ''}
+            {data.complete
+              ? 'Complete for currently retained records'
+              : `Partial · retention overflowed the ${count(data.retentionLimit)}-record cap`}
+            {' · '}
+            {count(data.recordCount)} matching retained records · as of{' '}
+            {new Date(data.asOfMs).toLocaleString()}
+            {state.error ? ` · refresh failed: ${state.error}` : ''}
+          </p>
+          <OperatorMetricStrip
+            label="Learning retained evidence-gain records"
+            metrics={[
+              {
+                label: 'Observed fresh-coverage transitions',
+                value: count(data.summary.observedFreshCoverageTransitions),
+              },
+              {
+                label: 'Known effective-sample deltas',
+                value: count(data.summary.effectiveSampleDeltaKnownRecords),
+              },
+              {
+                label: 'Observed positive gain records',
+                value: count(
+                  data.summary.observedPositiveEffectiveSampleGainRecords,
+                ),
+              },
+              {
+                label: 'Independently accepted gain records',
+                value: count(data.summary.independentlyAcceptedGainRecords),
+              },
+              {
+                label: 'Accepted effective-sample delta',
+                value: delta(
+                  data.summary.independentlyAcceptedEffectiveSampleDelta,
+                ),
+              },
+            ]}
+          />
+          <p className="decision-funnel-caveat">
+            Scope: {data.scope}. Accepted gain counts are Learning evidence-gain
+            records that passed the source cost, reconciliation, eligibility,
+            and positive-delta checks; they are not accepted ScoutOutcome event
+            totals.
+          </p>
+        </>
+      )}
+    </section>
+  );
+}
+
+function DecisionAuditLossWatermarkPanel({
+  watermark,
+  timeRange,
+  refreshError,
+}: {
+  watermark: AuditQueueLossWatermark | null;
+  timeRange: DecisionFunnelViewState['timeRange'];
+  refreshError: string | null;
+}) {
+  if (!watermark)
+    return (
+      <section aria-label="Decision audit producer-loss watermark">
+        <h3>Decision audit producer loss</h3>
+        <p role="status">
+          Watermark unavailable; this does not establish zero omitted audit
+          events or complete upstream coverage.
+          {refreshError ? ` Status refresh failed: ${refreshError}` : ''}
+        </p>
+      </section>
+    );
+  const window =
+    timeRange === '24h'
+      ? watermark.twentyFourHours
+      : timeRange === '7d'
+        ? watermark.sevenDays
+        : watermark.oneHour;
+  const total = window.droppedEvents + window.coalescedDecisions;
+  const period = timeRange === '24h' ? '24h' : timeRange === '7d' ? '7d' : '1h';
+  return (
+    <section aria-label="Decision audit producer-loss watermark">
+      <h3>Decision audit producer loss · {period}</h3>
+      <p role={refreshError || !window.complete ? 'status' : undefined}>
+        {window.complete
+          ? 'Exact for the timestamped decision-queue window'
+          : 'Partial process-local coverage; counts are a known lower bound'}
+        {' · '}observed {new Date(watermark.observedAtMs).toLocaleString()}
+        {' · '}decision queue coverage from{' '}
+        {new Date(window.coverageStartMs).toLocaleString()}
+        {watermark.historyTruncatedThroughMs !== null
+          ? ` · loss history truncated through ${new Date(watermark.historyTruncatedThroughMs).toLocaleString()}`
+          : ''}
+        {refreshError ? ` · latest status refresh failed: ${refreshError}` : ''}
+      </p>
+      <OperatorMetricStrip
+        label={`Decision audit queue loss in ${period}`}
+        metrics={[
+          { label: 'Omitted / dropped', value: window.droppedEvents },
+          { label: 'Coalesced decisions', value: window.coalescedDecisions },
+          { label: 'Total omitted audit events', value: total },
+        ]}
+      />
+      <p className="decision-funnel-caveat">
+        These are timestamped source queue omissions for the current decision
+        queue lifetime, not missing opportunities or market events.
+        Execution-queue losses are reported separately and are excluded from
+        this decision funnel measure. A process restart or bounded-history gap
+        keeps coverage partial.
+      </p>
+    </section>
+  );
+}
+
+function PersistedDecisionAuditLossWatermarkPanel({
+  state,
+  period,
+}: {
+  state: PersistedDecisionAuditLossWatermarkState;
+  period: PersistedFunnelWindowName;
+}) {
+  const data = state.data;
+  const window =
+    period === '24h'
+      ? data?.watermark.twentyFourHours
+      : period === '7d'
+        ? data?.watermark.sevenDays
+        : data?.watermark.oneHour;
+  const status =
+    state.status === 'stale' || data?.status === 'stale'
+      ? 'stale'
+      : window?.complete
+        ? 'complete'
+        : window
+          ? 'partial'
+          : 'unavailable';
+  const statusLabel =
+    status === 'complete'
+      ? 'Exact for the reported source window'
+      : status === 'partial'
+        ? 'Partial source coverage; reported counts are a known lower bound'
+        : status === 'stale'
+          ? 'Stale persisted watermark'
+          : state.status === 'loading'
+            ? 'Loading persisted source watermark'
+            : 'No persisted watermark is available for this source window';
+  const reportAge =
+    data === null
+      ? 'source age unavailable'
+      : `${Math.floor(data.sampleAgeMs / 60_000)}m old`;
+  const metrics = window
+    ? [
+        { label: 'Dropped decision events', value: window.droppedEvents },
+        {
+          label: 'Coalesced decision events',
+          value: window.coalescedDecisions,
+        },
+        {
+          label: 'Total source omissions',
+          value: window.droppedEvents + window.coalescedDecisions,
+        },
+      ]
+    : null;
+  return (
+    <section aria-label="Insights stored decision audit loss watermark">
+      <h4>Insights stored watermark · {period}</h4>
+      <p role={status === 'stale' ? 'alert' : 'status'}>
+        {statusLabel} · {reportAge}
+        {data === null
+          ? ''
+          : ` · stored at ${new Date(data.sourceTimestampMs).toLocaleString()}`}
+        {!window
+          ? ''
+          : ` · source window ${new Date(window.fromMs).toLocaleString()}–${new Date(data?.watermark.observedAtMs ?? 0).toLocaleString()}`}
+        {state.error ? ` · refresh failed: ${state.error}` : ''}
+      </p>
+      {metrics ? (
+        <OperatorMetricStrip
+          label={`Persisted decision-queue omissions in ${period}`}
+          metrics={metrics}
+        />
+      ) : (
+        <p role="status">
+          Persisted omission counts are unavailable, not zero.
+        </p>
+      )}
+      <p className="decision-funnel-caveat">
+        This Insights record covers AutoTrader decision-queue omissions only; it
+        is separate from audit stage and opportunity counts and does not
+        establish complete market-event, opportunity, or downstream persistence
+        coverage.
+      </p>
+    </section>
+  );
+}
+
 function persistedOpportunityIdentityLabel(
   row: PersistedAutoTraderFunnelGroupCount | undefined,
   windowStatus: PersistedFunnelCoverageStatus,
@@ -1314,6 +1541,16 @@ export function DecisionFunnelPanel({
     detailStatus: 'idle',
     detailPage: null,
   },
+  learningEvidenceGains = {
+    status: 'unavailable',
+    data: null,
+    fetchedAtMs: null,
+  },
+  persistedDecisionAuditLossWatermark = {
+    status: 'unavailable',
+    data: null,
+    fetchedAtMs: null,
+  },
   onSelectPersistedFunnelStage,
   onSelectPersistedFunnelGroup,
   onLoadMorePersistedFunnelDetails,
@@ -1360,6 +1597,8 @@ export function DecisionFunnelPanel({
   onRefreshScoutFunnel?: () => void;
   autoTraderStatusRefreshError?: string | null;
   persistedAutoTraderFunnel?: PersistedAutoTraderFunnelState;
+  learningEvidenceGains?: LearningEvidenceGainState;
+  persistedDecisionAuditLossWatermark?: PersistedDecisionAuditLossWatermarkState;
   onSelectPersistedFunnelStage?: (stageFamily: string) => void;
   onSelectPersistedFunnelGroup?: (
     selection: PersistedAutoTraderFunnelDetailSelection,
@@ -1712,21 +1951,16 @@ export function DecisionFunnelPanel({
             'AutoTrader activity signal-purpose rows classified by the shared execution outcome helper.',
           ],
           [
-            'Closed outcome counters · activity source',
+            'Closed outcome counters · today',
             downstreamRuntime?.autoTraderActivity.closedOutcomeCounts
               ? `${metricValue(downstreamRuntime.autoTraderActivity.closedOutcomeCounts.wins)} wins / ${metricValue(downstreamRuntime.autoTraderActivity.closedOutcomeCounts.losses)} losses / ${metricValue(downstreamRuntime.autoTraderActivity.closedOutcomeCounts.flat)} flat`
               : 'Unavailable',
-            'Separate AutoTrader activity outcome counters; not a cycle-stage denominator or reconciliation result.',
+            "Today's audit-eligible AutoTrader activity outcome counters; not a cycle-stage denominator or reconciliation result.",
           ],
           [
             'Reconciled trade outcomes',
             'Unavailable',
             'No authoritative reconciled outcome population is joined to this funnel source.',
-          ],
-          [
-            'Learning accepted outcomes / effective gain',
-            'Unavailable',
-            'Learning /summary and /evidence-gains lack a typed route mapping in this UI.',
           ],
           [
             'Fill confirmation',
@@ -2052,7 +2286,8 @@ export function DecisionFunnelPanel({
                 <p className="decision-funnel-caveat">
                   {rangeScopeNote} As of {asOf}. Counts are reported by stage;
                   the source contract does not establish shared conversion
-                  denominators.
+                  denominators. Conversion is unavailable across these
+                  independently reported stage populations.
                 </p>
                 {funnelCycle ? (
                   <>
@@ -2065,7 +2300,7 @@ export function DecisionFunnelPanel({
                           <th scope="col">Stage</th>
                           <th scope="col">Count / status</th>
                           <th scope="col">Conversion</th>
-                          <th scope="col">Blocker attribution</th>
+                          <th scope="col">Source definition / limitation</th>
                         </tr>
                       </thead>
                       <tbody>
@@ -2125,13 +2360,17 @@ export function DecisionFunnelPanel({
                                 <small>Unmeasured · {retentionNote}</small>
                               ) : null}
                             </td>
-                            <td>Unavailable · populations not reconciled</td>
-                            <td
-                              title={
-                                stageRows.find((row) => row[0] === stage)?.[2]
-                              }
-                            >
-                              Producer stage definition
+                            <td>
+                              <span
+                                className="decision-funnel-no-conversion"
+                                aria-label="Unavailable: source populations are not reconciled"
+                              >
+                                —
+                              </span>
+                            </td>
+                            <td>
+                              {stageRows.find((row) => row[0] === stage)?.[2] ??
+                                'No source definition is available for this stage.'}
                             </td>
                           </tr>
                         ))}
@@ -2649,6 +2888,23 @@ export function DecisionFunnelPanel({
               </>
             )}
           </div>
+        )}
+
+        {tab === 'funnel' && sourceMode === 'auto_trader' && (
+          <>
+            <DecisionAuditLossWatermarkPanel
+              watermark={downstreamRuntime?.decisionAuditLossWatermark ?? null}
+              timeRange={timeRange}
+              refreshError={autoTraderStatusRefreshError}
+            />
+            <PersistedDecisionAuditLossWatermarkPanel
+              period={
+                timeRange === '24h' ? '24h' : timeRange === '7d' ? '7d' : '1h'
+              }
+              state={persistedDecisionAuditLossWatermark}
+            />
+            <LearningEvidenceGainPanel state={learningEvidenceGains} />
+          </>
         )}
 
         {tab === 'heatmap' && sourceMode === 'auto_trader' && (
@@ -3232,9 +3488,9 @@ function DownstreamRuntimeSection({
           <p role="status">
             No typed React response mapping is currently available here for
             Strategy /status or /scout-lifecycle/state, AutoTrader
-            /internal/learning-feedback-queues, Learning /summary, or
-            /evidence-gains. Those lifecycle populations remain unavailable; no
-            counts are inferred from outcomes or decision-quality samples.
+            /internal/learning-feedback-queues, or Learning /summary. Those
+            lifecycle populations remain unavailable; no counts are inferred
+            from outcomes or decision-quality samples.
           </p>
         </section>
       ) : (
@@ -3735,6 +3991,10 @@ export function AutoTraderDiagnostics() {
           downstreamRuntime={state.downstreamRuntime}
           autoTraderStatusRefreshError={state.autoTraderStatusRefreshError}
           persistedAutoTraderFunnel={state.persistedAutoTraderFunnel}
+          learningEvidenceGains={state.learningEvidenceGains}
+          persistedDecisionAuditLossWatermark={
+            state.persistedDecisionAuditLossWatermark
+          }
           onSelectPersistedFunnelStage={(stageFamily) =>
             model.selectPersistedFunnelStage(stageFamily)
           }

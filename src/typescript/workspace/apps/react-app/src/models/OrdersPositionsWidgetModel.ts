@@ -5,6 +5,10 @@ import {
   type OperationalPositionsSummary,
 } from './AutoTraderOutcomesModel';
 import { positionFetch } from '../position_api';
+import {
+  AutoTraderScoutModel,
+  type AutoTraderScoutPosition,
+} from './AutoTraderScoutModel';
 
 export const ORDERS_POSITIONS_HISTORY_LIMIT = 200;
 export const MAX_ACTIVITY_ONLY_TERMINAL_ORDERS = 100;
@@ -107,7 +111,43 @@ export type LifecycleHistory = {
   executionPathsTruncated: boolean | null;
 };
 
+export type OrdersPositionsPopulation = 'autotrader' | 'scouts';
+export type ScoutOutcomeProjection = {
+  openRows: AutoTraderScoutPosition[];
+  resolvedRows: AutoTraderScoutPosition[];
+  resolvedMeanNetReturnPercent: number | null;
+  openRowsWithMarkouts: number;
+  resolvedRowsWithMarkouts: number;
+};
+
+export function projectScoutOutcomes(
+  rows: readonly AutoTraderScoutPosition[],
+): ScoutOutcomeProjection {
+  const openRows = rows.filter((row) => row.status === 'Open');
+  const resolvedRows = rows.filter((row) => row.status !== 'Open');
+  const returns = resolvedRows.flatMap((row) =>
+    typeof row.netReturnPercent === 'number' &&
+    Number.isFinite(row.netReturnPercent)
+      ? [row.netReturnPercent]
+      : [],
+  );
+  return {
+    openRows,
+    resolvedRows,
+    resolvedMeanNetReturnPercent: returns.length
+      ? returns.reduce((sum, value) => sum + value, 0) / returns.length
+      : null,
+    openRowsWithMarkouts: openRows.filter(
+      (row) => Object.keys(row.horizonMarkouts ?? {}).length > 0,
+    ).length,
+    resolvedRowsWithMarkouts: resolvedRows.filter(
+      (row) => Object.keys(row.horizonMarkouts ?? {}).length > 0,
+    ).length,
+  };
+}
+
 export type OrdersPositionsState = {
+  population: OrdersPositionsPopulation;
   loading: boolean;
   pmAvailable: boolean;
   pmError?: string;
@@ -116,6 +156,12 @@ export type OrdersPositionsState = {
   operationalSummary: OperationalPositionsSummary | null;
   positions: AutoTraderOutcome[];
   closedPositions: ClosedPositionRecord[];
+  scoutRows: AutoTraderScoutPosition[];
+  scoutProjection: ScoutOutcomeProjection;
+  scoutLoading: boolean;
+  scoutError?: string;
+  scoutUpdatedAtMs: number | null;
+  scoutCounts: { open: number; completed: number };
   activityOrders: ActivityOrderIdentity[];
   history: LifecycleHistory;
   fetchedAtMs: number | null;
@@ -303,12 +349,18 @@ const emptyHistory: LifecycleHistory = {
 };
 
 const emptyState: OrdersPositionsState = {
+  population: 'autotrader',
   loading: true,
   pmAvailable: false,
   outcomesLoading: true,
   operationalSummary: null,
   positions: [],
   closedPositions: [],
+  scoutRows: [],
+  scoutProjection: projectScoutOutcomes([]),
+  scoutLoading: true,
+  scoutUpdatedAtMs: null,
+  scoutCounts: { open: 0, completed: 0 },
   activityOrders: [],
   history: emptyHistory,
   fetchedAtMs: null,
@@ -564,9 +616,11 @@ type OutcomeModelState = {
 export class OrdersPositionsWidgetModel {
   readonly state$ = new BehaviorSubject<OrdersPositionsState>(emptyState);
   private readonly outcomes: AutoTraderOutcomesModel;
+  private readonly scouts: AutoTraderScoutModel;
   private readonly fetcher: (path: string) => Promise<Response>;
   private readonly now: () => number;
   private outcomesSubscription?: Subscription;
+  private scoutsSubscription?: Subscription;
   private refreshTimer?: ReturnType<typeof setInterval>;
   private requestInFlight = false;
 
@@ -575,15 +629,33 @@ export class OrdersPositionsWidgetModel {
     fetcher: (path: string) => Promise<Response> = (path) =>
       positionFetch(path),
     now: () => number = Date.now,
+    scouts = new AutoTraderScoutModel(),
   ) {
     this.outcomes = outcomes;
     this.fetcher = fetcher;
     this.now = now;
+    this.scouts = scouts;
   }
 
   start() {
     if (this.outcomesSubscription) return;
     this.outcomes.start();
+    this.scouts.setFilters({ source: 'all', status: 'all', page: 0 });
+    this.scouts.start();
+    this.scoutsSubscription = this.scouts.state$.subscribe((state) => {
+      this.state$.next({
+        ...this.state$.value,
+        scoutRows: state.rows,
+        scoutProjection: projectScoutOutcomes(state.rows),
+        scoutLoading: state.loading,
+        scoutError: state.error,
+        scoutUpdatedAtMs: state.updatedAt || null,
+        scoutCounts: {
+          open: state.summary.all.open,
+          completed: state.summary.all.resolved + state.summary.all.unavailable,
+        },
+      });
+    });
     this.outcomesSubscription = this.outcomes.state$.subscribe((raw) => {
       const state = raw as OutcomeModelState;
       this.state$.next({
@@ -610,7 +682,10 @@ export class OrdersPositionsWidgetModel {
     this.refreshTimer = undefined;
     this.outcomesSubscription?.unsubscribe();
     this.outcomesSubscription = undefined;
+    this.scoutsSubscription?.unsubscribe();
+    this.scoutsSubscription = undefined;
     this.outcomes.stop();
+    this.scouts.stop();
   }
 
   sortOpenBy(key: PositionSort['key']) {
@@ -622,6 +697,11 @@ export class OrdersPositionsWidgetModel {
       ...this.state$.value,
       openSort: nextSort(current, key),
     });
+  }
+
+  setPopulation(population: OrdersPositionsPopulation) {
+    if (population === this.state$.value.population) return;
+    this.state$.next({ ...this.state$.value, population });
   }
 
   sortClosedBy(key: ClosedSort['key']) {

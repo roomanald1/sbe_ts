@@ -91,4 +91,30 @@ describe('LearningScoutActivityModel', () => {
     );
     assert.equal(model.state$.value.activeAssignments[1].profile, null);
   });
+
+  it('keeps only one activity request in flight across duplicate starts and polls', async () => {
+    let finishLearning: ((response: Response) => void) | undefined;
+    let learningRequests = 0;
+    setLearningRpcRequesterForTests(async () => {
+      learningRequests += 1;
+      return new Promise<Response>((resolve) => {
+        finishLearning = resolve;
+      });
+    });
+    setAutoTraderRpcRequesterForTests(async () =>
+      Response.json({ strategy_profiles: [] }),
+    );
+
+    const model = new LearningScoutActivityModel();
+    try {
+      model.start();
+      model.start();
+      await new Promise((resolve) => setTimeout(resolve, 0));
+      await model.refresh();
+      assert.equal(learningRequests, 1);
+    } finally {
+      model.stop();
+      finishLearning?.(Response.json({ items: [], active_assignments: [] }));
+    }
+  });
 });

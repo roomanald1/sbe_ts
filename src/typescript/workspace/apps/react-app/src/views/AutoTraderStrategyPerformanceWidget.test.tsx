@@ -33,6 +33,8 @@ describe('Strategy Performance dashboard title', () => {
     );
 
     assert.match(html, /aria-label="Strategy performance"/);
+    assert.match(html, /aria-label="Strategy performance period"/);
+    assert.match(html, /<option value="7d" selected="">Last 7 days<\/option>/);
     assert.match(html, /Refreshing outcomes|closed audit rows|Scout outcomes/);
     assert.doesNotMatch(html, /<strong>Strategy Performance<\/strong>/);
   });

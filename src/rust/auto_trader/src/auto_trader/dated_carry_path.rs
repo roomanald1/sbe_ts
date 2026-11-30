@@ -505,12 +505,12 @@ fn carry_path_sample(
         {
             missing_reasons.push("future_source_timestamp_regressed".to_owned());
         }
-        if previous
-            .future_source
-            .as_ref()
-            .is_some_and(|source| current.cursor < source.cursor)
-        {
-            missing_reasons.push("future_source_cursor_regressed".to_owned());
+        if previous.future_source.as_ref().is_some_and(|source| {
+            source.source_system == current.source_system
+                && source.epoch == current.epoch
+                && current.cursor <= source.cursor
+        }) {
+            missing_reasons.push("future_source_cursor_not_increasing".to_owned());
         }
     }
     if let (Some(previous), Some(current)) = (last_sample, spot_source.as_ref()) {
@@ -528,12 +528,12 @@ fn carry_path_sample(
         {
             missing_reasons.push("spot_source_timestamp_regressed".to_owned());
         }
-        if previous
-            .spot_source
-            .as_ref()
-            .is_some_and(|source| current.cursor < source.cursor)
-        {
-            missing_reasons.push("spot_source_cursor_regressed".to_owned());
+        if previous.spot_source.as_ref().is_some_and(|source| {
+            source.source_system == current.source_system
+                && source.epoch == current.epoch
+                && current.cursor <= source.cursor
+        }) {
+            missing_reasons.push("spot_source_cursor_not_increasing".to_owned());
         }
     }
     let spot_return_percent = spot_bid
@@ -1253,6 +1253,75 @@ mod dated_carry_path_tests {
     }
 
     #[test]
+    fn closed_path_page_excludes_samples_appended_after_close_boundary() {
+        let db_path = test_path_db("closed-boundary-race");
+        let position = test_position();
+        let closed_at_ms = position.entry_ms + DATED_CARRY_FAST_CADENCE_MS;
+
+        let mut entry = test_sample(&position, position.entry_ms, true, None);
+        entry.spot_return_percent = Some(1.0);
+        entry.future_return_percent = Some(-1.0);
+        let mut close = test_sample(&position, closed_at_ms, true, None);
+        close.spot_return_percent = Some(2.0);
+        close.future_return_percent = Some(-2.0);
+        let mut raced_post_close = test_sample(
+            &position,
+            closed_at_ms + DATED_CARRY_FAST_CADENCE_MS,
+            true,
+            None,
+        );
+        raced_post_close.spot_return_percent = Some(99.0);
+        raced_post_close.future_return_percent = Some(-99.0);
+        append_dated_carry_path_sample(&db_path, &entry).unwrap();
+        append_dated_carry_path_sample(&db_path, &close).unwrap();
+        append_dated_carry_path_sample(&db_path, &raced_post_close).unwrap();
+
+        let connection = rusqlite::Connection::open(&db_path).unwrap();
+        ensure_dated_carry_schema(&connection).unwrap();
+        connection
+            .execute(
+                "INSERT INTO dated_carry_positions(
+                    future_symbol,spot_symbol,expiry_ms,entry_ms,quantity,
+                    spot_entry_price,future_entry_price,entry_fees,status,closed_at_ms
+                 ) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+                rusqlite::params![
+                    position.future_symbol,
+                    position.spot_symbol,
+                    position.expiry_ms as i64,
+                    position.entry_ms as i64,
+                    position.quantity,
+                    position.spot_entry_price,
+                    position.future_entry_price,
+                    position.entry_fees,
+                    "closed",
+                    closed_at_ms as i64
+                ],
+            )
+            .unwrap();
+        drop(connection);
+
+        let page = read_dated_carry_path_page(
+            &db_path,
+            &position.future_symbol,
+            position.entry_ms,
+            None,
+            10,
+            closed_at_ms + DATED_CARRY_FAST_CADENCE_MS,
+        )
+        .unwrap();
+        assert_eq!(page.observation_end_ms, closed_at_ms);
+        assert_eq!(page.total_sample_count, 2);
+        assert_eq!(page.complete_sample_count, 2);
+        assert_eq!(page.samples.len(), 2);
+        assert_eq!(page.spot_mfe_percent, Some(2.0));
+        assert_eq!(page.spot_mae_percent, Some(1.0));
+        assert_eq!(page.future_mfe_percent, Some(-1.0));
+        assert_eq!(page.future_mae_percent, Some(-2.0));
+        assert!(page.coverage_complete);
+        remove_test_path_db(&db_path);
+    }
+
+    #[test]
     fn restart_gap_is_durable_and_keeps_lifetime_ineligible() {
         let db_path = test_path_db("restart");
         let position = test_position();
@@ -1372,6 +1441,45 @@ mod dated_carry_path_tests {
             &source(1_000),
             &source(2_001)
         ));
+    }
+
+    #[test]
+    fn same_epoch_leg_cursors_must_strictly_advance_between_path_samples() {
+        let position = test_position();
+        let mut previous = test_sample(&position, position.entry_ms, true, None);
+        let mut prior_spot = test_source("PAPER", "BTC-USDT", position.entry_ms);
+        prior_spot.cursor = 5;
+        prior_spot.record_id = "spot-record-5".into();
+        let mut prior_future =
+            test_source("BINANCE_USDM", &position.future_symbol, position.entry_ms);
+        prior_future.cursor = 9;
+        prior_future.record_id = "future-record-9".into();
+        previous.spot_source = Some(prior_spot.clone());
+        previous.future_source = Some(prior_future.clone());
+
+        let mut repeated_spot = prior_spot;
+        repeated_spot.source_timestamp_ms += DATED_CARRY_FAST_CADENCE_MS;
+        let mut repeated_future = prior_future;
+        repeated_future.source_timestamp_ms += DATED_CARRY_FAST_CADENCE_MS;
+        let repeated = carry_path_sample(
+            &position,
+            position.entry_ms + DATED_CARRY_FAST_CADENCE_MS,
+            Some(&previous),
+            Some((101.0, repeated_spot)),
+            Some((103.0, repeated_future)),
+            None,
+        );
+        assert!(!repeated.complete);
+        assert!(
+            repeated
+                .missing_reasons
+                .contains(&"spot_source_cursor_not_increasing".into())
+        );
+        assert!(
+            repeated
+                .missing_reasons
+                .contains(&"future_source_cursor_not_increasing".into())
+        );
     }
 
     #[test]

@@ -10,6 +10,8 @@ import type {
   PersistedAutoTraderFunnelState,
   PersistedOpportunityIdentityStatus,
   ScoutDecisionFunnelState,
+  LearningEvidenceGainState,
+  PersistedDecisionAuditLossWatermarkState,
 } from '../models/AutoTraderDiagnosticsModel';
 import { projectDownstreamRuntime } from '../models/AutoTraderDiagnosticsModel';
 
@@ -59,6 +61,75 @@ function cycle(candidateDetails: FunnelCycle['candidateDetails']): FunnelCycle {
       truncated: true,
     },
     candidateDetails,
+  };
+}
+
+function learningEvidenceGainState(
+  complete: boolean,
+): LearningEvidenceGainState {
+  return {
+    status: 'available',
+    fetchedAtMs: 1_800_000_000_000,
+    data: {
+      asOfMs: 1_800_000_000_000,
+      recordCount: 12,
+      complete,
+      coverageStatus: complete ? 'complete' : 'retention_overflowed',
+      scope:
+        'all currently retained evidence-gain records matching since_ms, independent of page cursor; not all ScoutOutcome events',
+      retentionLimit: 10_000,
+      retentionOverflowed: !complete,
+      summary: {
+        observedFreshCoverageTransitions: 8,
+        effectiveSampleDeltaKnownRecords: 7,
+        observedPositiveEffectiveSampleGainRecords: 5,
+        observedPositiveEffectiveSampleDelta: 3.25,
+        independentlyAcceptedGainRecords: 2,
+        independentlyAcceptedEffectiveSampleDelta: 1.5,
+        blockedOrUnreconciledRecords: 10,
+      },
+    },
+  };
+}
+
+function persistedDecisionLossWatermarkState(
+  complete: boolean,
+  status: PersistedDecisionAuditLossWatermarkState['status'] = 'available',
+): PersistedDecisionAuditLossWatermarkState {
+  const observedAtMs = 1_800_000_000_000;
+  const window = (windowMs: number) => {
+    const fromMs = observedAtMs - windowMs;
+    return {
+      windowMs,
+      fromMs,
+      droppedEvents: 3,
+      coalescedDecisions: 2,
+      complete,
+      coverageStartMs: complete ? fromMs : fromMs + 1_000,
+      historyTruncatedThroughMs: null,
+    };
+  };
+  return {
+    status,
+    fetchedAtMs: observedAtMs,
+    data: {
+      status: status === 'stale' ? 'stale' : 'available',
+      sourceTimestampMs: observedAtMs,
+      sampleAgeMs: 1_000,
+      staleAfterMs: 900_000,
+      watermark: {
+        observedAtMs,
+        queueStartedAtMs: complete
+          ? observedAtMs - 10 * 24 * 60 * 60 * 1_000
+          : observedAtMs - 60 * 60 * 1_000 + 1_000,
+        retainedLossEvents: 5,
+        retainedLossHistoryCapacity: 65_536,
+        historyTruncatedThroughMs: null,
+        oneHour: window(60 * 60 * 1_000),
+        twentyFourHours: window(24 * 60 * 60 * 1_000),
+        sevenDays: window(7 * 24 * 60 * 60 * 1_000),
+      },
+    },
   };
 }
 
@@ -320,6 +391,42 @@ function persistedFunnelState(
     ],
     truncated: true,
     omittedGroupsByDimension: { symbol: 2 },
+    decisionAuditLossWatermark: {
+      status: 'complete' as const,
+      sourceTimestampMs: 1_800_000_000_000,
+      sampleAgeMs: 0,
+      staleAfterMs: 900_000,
+      observedAtMs: 1_800_000_000_000,
+      queueStartedAtMs: 1_700_000_000_000,
+      sourceWindowDurationMs:
+        name === '24h'
+          ? 24 * 60 * 60 * 1_000
+          : name === '7d'
+            ? 7 * 24 * 60 * 60 * 1_000
+            : 60 * 60 * 1_000,
+      sourceWindowStartMs:
+        1_800_000_000_000 -
+        (name === '24h'
+          ? 24 * 60 * 60 * 1_000
+          : name === '7d'
+            ? 7 * 24 * 60 * 60 * 1_000
+            : 60 * 60 * 1_000),
+      sourceWindowCoverageStartMs:
+        1_800_000_000_000 -
+        (name === '24h'
+          ? 24 * 60 * 60 * 1_000
+          : name === '7d'
+            ? 7 * 24 * 60 * 60 * 1_000
+            : 60 * 60 * 1_000),
+      sourceWindowEndMs: 1_800_000_000_000,
+      droppedEvents: 3,
+      coalescedDecisions: 2,
+      sourceWindowComplete: true,
+      retainedLossEvents: 5,
+      retainedLossHistoryCapacity: 65_536,
+      retainedLossHistoryTruncatedThroughMs: null,
+      sourceWindowHistoryTruncatedThroughMs: null,
+    },
   });
   const data = {
     schemaVersion: 1 as const,
@@ -404,6 +511,54 @@ function persistedFunnelState(
 }
 
 describe('DecisionFunnelPanel', () => {
+  it('labels retained Learning evidence-gain summaries complete or retention-overflowed and keeps them outside the Scout funnel', () => {
+    const completeHtml = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [cycle([])],
+        learningEvidenceGains: learningEvidenceGainState(true),
+      }),
+    );
+    assert.match(completeHtml, /Learning evidence gains · retained records/);
+    assert.match(completeHtml, /Complete for currently retained records/);
+    assert.match(completeHtml, /Independently accepted gain records[\s\S]*?2/);
+    assert.match(completeHtml, /Accepted effective-sample delta[\s\S]*?1\.500/);
+    assert.match(completeHtml, /not all ScoutOutcome events/);
+    assert.doesNotMatch(
+      completeHtml,
+      /Learning accepted outcomes \/ effective gain/,
+    );
+
+    const partialHtml = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [cycle([])],
+        learningEvidenceGains: learningEvidenceGainState(false),
+      }),
+    );
+    assert.match(
+      partialHtml,
+      /Partial · retention overflowed the 10,000-record cap/,
+    );
+    assert.doesNotMatch(partialHtml, /Complete for currently retained records/);
+
+    const noAccepted = learningEvidenceGainState(true);
+    noAccepted.data!.summary.independentlyAcceptedGainRecords = 0;
+    noAccepted.data!.summary.independentlyAcceptedEffectiveSampleDelta = null;
+    const noAcceptedHtml = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [cycle([])],
+        learningEvidenceGains: noAccepted,
+      }),
+    );
+    assert.match(
+      noAcceptedHtml,
+      /Accepted effective-sample delta[\s\S]*?No accepted delta yet/,
+    );
+    assert.doesNotMatch(
+      noAcceptedHtml,
+      /Accepted effective-sample delta[\s\S]*?Unavailable/,
+    );
+  });
+
   it('renders persisted audit windows and exact detail separately from the latest cycle', () => {
     const markup = renderToStaticMarkup(
       createElement(DecisionFunnelPanel, {
@@ -420,11 +575,16 @@ describe('DecisionFunnelPanel', () => {
           selectedStage: null,
         },
         persistedAutoTraderFunnel: persistedFunnelState(),
+        persistedDecisionAuditLossWatermark:
+          persistedDecisionLossWatermarkState(true),
       }),
     );
     assert.match(markup, /Insights audit event populations by stage family/);
     assert.match(markup, /Upstream completeness is Unknown/);
     assert.match(markup, /Complete for stored Insights source rows/);
+    assert.match(markup, /Insights stored watermark · 24h/);
+    assert.match(markup, /Exact for the reported source window/);
+    assert.match(markup, /Total source omissions[\s\S]*?5/);
     assert.match(markup, /strategy_rejection persisted audit rows/);
     assert.match(markup, /Known distinct opportunities/);
     assert.match(markup, /At least 1 known · lower bound/);
@@ -575,7 +735,161 @@ describe('DecisionFunnelPanel', () => {
       /aria-label="AutoTrader status request unavailable"[\s\S]*Status request unavailable · WebSocket opening handshake timed out · retained report is not evidence of zero activity/,
     );
     assert.match(markup, /Raw signals[\s\S]*?2/);
+    assert.match(markup, /Strategy candidates[\s\S]*?2/);
+    assert.match(markup, /Strategy candidates[\s\S]*?2/);
     assert.doesNotMatch(markup, /No entry-cycle report is available/);
+  });
+
+  it('renders source queue-loss counts with exact or partial process coverage', () => {
+    const nowMs = 1_800_000_000_000;
+    const completeWindow = {
+      windowMs: 60 * 60 * 1_000,
+      fromMs: nowMs - 60 * 60 * 1_000,
+      droppedEvents: 2,
+      coalescedDecisions: 3,
+      complete: true,
+      coverageStartMs: 0,
+      historyTruncatedThroughMs: null,
+    };
+    const watermark = {
+      observedAtMs: nowMs,
+      queueStartedAtMs: 0,
+      retainedLossEvents: 5,
+      retainedLossHistoryCapacity: 65_536,
+      historyTruncatedThroughMs: null,
+      oneHour: completeWindow,
+      twentyFourHours: {
+        ...completeWindow,
+        windowMs: 24 * 60 * 60 * 1_000,
+        fromMs: nowMs - 24 * 60 * 60 * 1_000,
+      },
+      sevenDays: {
+        ...completeWindow,
+        windowMs: 7 * 24 * 60 * 60 * 1_000,
+        fromMs: nowMs - 7 * 24 * 60 * 60 * 1_000,
+      },
+    };
+    const base = new AutoTraderModel().state$.value;
+    const completeRuntime = projectDownstreamRuntime(
+      { ...base, decisionAuditLossWatermark: watermark },
+      nowMs,
+    );
+    const completeMarkup = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [cycle([])],
+        nowMs,
+        downstreamRuntime: completeRuntime,
+      }),
+    );
+    assert.match(completeMarkup, /Decision audit producer loss · 1h/);
+    assert.match(
+      completeMarkup,
+      /Exact for the timestamped decision-queue window/,
+    );
+    assert.match(completeMarkup, /Total omitted audit events[\s\S]*?5/);
+    assert.match(
+      completeMarkup,
+      /Execution-queue losses are reported separately/,
+    );
+
+    const partialRuntime = projectDownstreamRuntime(
+      {
+        ...base,
+        decisionAuditLossWatermark: {
+          ...watermark,
+          queueStartedAtMs: nowMs - 1,
+          oneHour: {
+            ...completeWindow,
+            droppedEvents: 1,
+            coalescedDecisions: 0,
+            complete: false,
+            coverageStartMs: nowMs - 1,
+          },
+        },
+      },
+      nowMs,
+    );
+    const partialMarkup = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [cycle([])],
+        nowMs,
+        downstreamRuntime: partialRuntime,
+      }),
+    );
+    assert.match(
+      partialMarkup,
+      /Partial process-local coverage; counts are a known lower bound/,
+    );
+    assert.match(partialMarkup, /decision queue coverage from/);
+  });
+
+  it('renders supported all-zero daily activity outcomes without marking them unavailable', () => {
+    const nowMs = 1_800_000_000_000;
+    const base = new AutoTraderModel().state$.value;
+    const downstreamRuntime = projectDownstreamRuntime(
+      {
+        ...base,
+        loading: false,
+        activitySnapshotState: 'fresh',
+        activitySnapshotGeneratedAtMs: nowMs - 1_000,
+        activitySnapshotAgeMs: 1_000,
+        closedTradeOutcomeCountsAvailable: true,
+        closedTradeWins: 0,
+        closedTradeLosses: 0,
+        closedTradeFlat: 0,
+      },
+      nowMs,
+    );
+    const markup = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [cycle([])],
+        downstreamRuntime,
+        nowMs,
+      }),
+    );
+
+    assert.match(
+      markup,
+      /Closed outcome counters · today[\s\S]*0 wins \/ 0 losses \/ 0 flat/,
+    );
+  });
+
+  it('renders the persisted producer watermark with stale and partial source states', () => {
+    const completeMarkup = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [cycle([])],
+        nowMs: 1_800_000_000_000,
+        persistedDecisionAuditLossWatermark:
+          persistedDecisionLossWatermarkState(true),
+      }),
+    );
+    assert.match(completeMarkup, /Insights stored watermark · 1h/);
+    assert.match(completeMarkup, /Exact for the reported source window/);
+    assert.match(completeMarkup, /Total source omissions[\s\S]*?5/);
+    assert.match(completeMarkup, /does not establish complete market-event/);
+
+    const partialMarkup = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [cycle([])],
+        nowMs: 1_800_000_000_000,
+        persistedDecisionAuditLossWatermark:
+          persistedDecisionLossWatermarkState(false),
+      }),
+    );
+    assert.match(
+      partialMarkup,
+      /Partial source coverage; reported counts are a known lower bound/,
+    );
+
+    const staleMarkup = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [cycle([])],
+        nowMs: 1_800_000_000_000,
+        persistedDecisionAuditLossWatermark:
+          persistedDecisionLossWatermarkState(true, 'stale'),
+      }),
+    );
+    assert.match(staleMarkup, /Stale persisted watermark/);
   });
 
   it('renders a compact per-cycle funnel with explicit denominator and attribution limits', () => {
@@ -652,12 +966,29 @@ describe('DecisionFunnelPanel', () => {
     assert.match(markup, /Exploratory-eligible candidates[\s\S]*?Unavailable/);
     assert.match(markup, /Risk\/capital eligibility[\s\S]*?Unavailable/);
     assert.match(markup, /Reconciled trade outcomes[\s\S]*?Unavailable/);
+    assert.match(markup, /Eligible[\s\S]*?2/);
+    assert.match(markup, /<th scope="col">Conversion<\/th>/);
     assert.match(
       markup,
-      /Learning accepted outcomes \/ effective gain[\s\S]*?Unavailable/,
+      /Conversion is unavailable across these independently reported stage populations/,
     );
-    assert.match(markup, /Eligible[\s\S]*?2/);
-    assert.match(markup, /Conversion[\s\S]*?populations not reconciled/);
+    assert.equal(
+      (
+        markup.match(
+          /aria-label="Unavailable: source populations are not reconciled"/g,
+        ) ?? []
+      ).length,
+      20,
+    );
+    assert.doesNotMatch(markup, /No common opportunity denominator/);
+    assert.match(
+      markup,
+      /Not measured by this AutoTrader source; raw signals are not market-event totals/,
+    );
+    assert.match(
+      markup,
+      /Not measured by this AutoTrader source; emitted candidate counts are not total evaluations/,
+    );
     assert.match(markup, /Cycle-level blocker[\s\S]*?capital unavailable/);
     assert.doesNotMatch(markup, /<th[^>]*>cycle-42<\/th>/);
     assert.match(markup, /Cycle identity<\/dt><dd>cycle-42/);

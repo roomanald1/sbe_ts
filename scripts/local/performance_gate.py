@@ -42,6 +42,7 @@ METADATA = [
     "hardware",
     "git_head",
     "build_mode",
+    "source_tree_dirty",
     "workload_id",
     "measurement_definition",
     "benchmark_config_sha256",
@@ -66,6 +67,9 @@ def evaluate(data):
 
     if data.get("build_mode") != "release":
         blockers.append("Release build required")
+
+    if data.get("source_tree_dirty") is not False:
+        blockers.append("Clean source tree required")
 
     rate = data.get("signals_per_second")
 

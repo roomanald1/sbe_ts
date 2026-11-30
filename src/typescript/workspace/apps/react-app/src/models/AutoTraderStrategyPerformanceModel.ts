@@ -115,6 +115,36 @@ export type StrategyPerformanceView =
   | 'history'
   | 'exit-policies';
 export type StrategyPerformanceSource = 'autotrader' | 'scouts';
+export type StrategyPerformanceTimeRange = '7d' | '30d' | 'all';
+
+export type StrategyPerformanceOutcomeWindow = {
+  rows: AutoTraderOutcome[];
+  missingCloseTimestampRows: number;
+};
+
+export function projectStrategyPerformanceOutcomeWindow(
+  rows: readonly AutoTraderOutcome[],
+  timeRange: StrategyPerformanceTimeRange,
+  windowEndMs: number,
+): StrategyPerformanceOutcomeWindow {
+  const closedRows = rows.filter((row) => row.status === 'Closed');
+  let missingCloseTimestampRows = 0;
+  const boundedRows = closedRows.filter((row) => {
+    const closedAt = row.closedAt;
+    if (
+      typeof closedAt !== 'number' ||
+      !Number.isFinite(closedAt) ||
+      closedAt <= 0
+    ) {
+      missingCloseTimestampRows += 1;
+      return timeRange === 'all';
+    }
+    if (timeRange === 'all') return true;
+    const durationMs = timeRange === '7d' ? 7 * 86_400_000 : 30 * 86_400_000;
+    return closedAt >= windowEndMs - durationMs && closedAt <= windowEndMs;
+  });
+  return { rows: boundedRows, missingCloseTimestampRows };
+}
 
 export type ScoutOutcomeCountRow = {
   strategy: string;
@@ -426,6 +456,10 @@ export type AutoTraderStrategyPerformanceState = {
   gridColumnStateJson: string | null;
   view: StrategyPerformanceView;
   sourceView: StrategyPerformanceSource;
+  performanceTimeRange: StrategyPerformanceTimeRange;
+  performanceWindowEndMs: number;
+  performanceRows: AutoTraderOutcome[];
+  performanceRowsMissingCloseTimestamp: number;
   error?: string;
 };
 
@@ -459,11 +493,13 @@ export class AutoTraderStrategyPerformanceModel {
   private readonly columnsKey: string;
   private readonly gridStateKey: string;
   private readonly sources: StrategyPerformanceSources;
+  private readonly now: () => number;
 
   constructor(
     sources: StrategyPerformanceSources,
     instanceId: string,
     storage: StrategyPerformanceStorage | undefined = browserStorage(),
+    now: () => number = Date.now,
   ) {
     this.sources = sources;
     const scope = encodeURIComponent(instanceId || 'default');
@@ -471,6 +507,13 @@ export class AutoTraderStrategyPerformanceModel {
     this.columnsKey = `autotrader-strategy-performance:${scope}:columns-v1`;
     this.gridStateKey = `autotrader-strategy-performance:${scope}:grid-state-v1`;
     this.storage = storage;
+    this.now = now;
+    const performanceWindowEndMs = now();
+    const performanceWindow = projectStrategyPerformanceOutcomeWindow(
+      sources.outcomes.state$.value.rows,
+      '7d',
+      performanceWindowEndMs,
+    );
     this.sourceConsumers = [
       sources.outcomes as LifecycleSource<unknown>,
       sources.settings as LifecycleSource<unknown>,
@@ -487,6 +530,11 @@ export class AutoTraderStrategyPerformanceModel {
       gridColumnStateJson: this.readGridState(),
       view: 'performance',
       sourceView: 'autotrader',
+      performanceTimeRange: '7d',
+      performanceWindowEndMs,
+      performanceRows: performanceWindow.rows,
+      performanceRowsMissingCloseTimestamp:
+        performanceWindow.missingCloseTimestampRows,
     });
   }
 
@@ -494,9 +542,19 @@ export class AutoTraderStrategyPerformanceModel {
     if (this.disposed || this.started) return;
     this.started = true;
     this.subscriptions.add(
-      this.sources.outcomes.state$.subscribe((outcomes) =>
-        this.patch({ outcomes }),
-      ),
+      this.sources.outcomes.state$.subscribe((outcomes) => {
+        const window = projectStrategyPerformanceOutcomeWindow(
+          outcomes.rows,
+          this.state$.value.performanceTimeRange,
+          this.state$.value.performanceWindowEndMs,
+        );
+        this.patch({
+          outcomes,
+          performanceRows: window.rows,
+          performanceRowsMissingCloseTimestamp:
+            window.missingCloseTimestampRows,
+        });
+      }),
     );
     this.subscriptions.add(
       this.sources.settings.state$.subscribe((settings) =>
@@ -564,6 +622,23 @@ export class AutoTraderStrategyPerformanceModel {
   setSourceView(sourceView: StrategyPerformanceSource): void {
     if (this.disposed || this.state$.value.sourceView === sourceView) return;
     this.patch({ sourceView });
+  }
+
+  setPerformanceTimeRange(timeRange: StrategyPerformanceTimeRange): void {
+    if (this.disposed || this.state$.value.performanceTimeRange === timeRange)
+      return;
+    const performanceWindowEndMs = this.now();
+    const window = projectStrategyPerformanceOutcomeWindow(
+      this.state$.value.outcomes.rows,
+      timeRange,
+      performanceWindowEndMs,
+    );
+    this.patch({
+      performanceTimeRange: timeRange,
+      performanceWindowEndMs,
+      performanceRows: window.rows,
+      performanceRowsMissingCloseTimestamp: window.missingCloseTimestampRows,
+    });
   }
 
   setColumnGroupVisible(

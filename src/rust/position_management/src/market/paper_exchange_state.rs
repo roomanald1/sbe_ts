@@ -1,5 +1,7 @@
 #[derive(Clone, Deserialize)]
 struct MarketMark {
+    #[serde(default)]
+    symbol: Option<String>,
     bid: Option<f64>,
     ask: Option<f64>,
     mid: Option<f64>,
@@ -13,6 +15,30 @@ struct MarketMark {
     source_cursor: Option<u64>,
     #[serde(default)]
     source_record_id: Option<String>,
+    #[serde(skip)]
+    source_evidence_checked: bool,
+    #[serde(skip)]
+    source_evidence_verified: bool,
+}
+
+#[derive(Clone, Deserialize)]
+struct MarketMarkEvidence {
+    symbol: String,
+    quote_timestamp_ms: u64,
+    bid: f64,
+    ask: f64,
+    source_epoch: String,
+    source_cursor: u64,
+    source_record_id: String,
+}
+
+#[derive(Deserialize)]
+struct MarketMarkEvidencePage {
+    evidence: Vec<MarketMarkEvidence>,
+    contract_version: u16,
+    retention_ms: u64,
+    sample_interval_ms: u64,
+    freshness_max_age_ms: u64,
 }
 
 #[derive(Clone, Default, Deserialize)]

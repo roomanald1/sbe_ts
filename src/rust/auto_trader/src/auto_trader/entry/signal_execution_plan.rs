@@ -1007,6 +1007,43 @@ fn captured_maximum_hold_days_specification(strategy: Option<Strategy>) -> serde
     })
 }
 
+fn selected_exit_policy_profile_identity<'a>(
+    strategy_profile: Option<&'a StrategyParameterProfile>,
+    decision: Option<&'a serde_json::Value>,
+) -> (Option<&'a str>, Option<u64>) {
+    let profile_id = decision
+        .and_then(|decision| decision.get("exit_policy_profile_id"))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| strategy_profile.and_then(|profile| profile.profile_id.as_deref()))
+        .or_else(|| {
+            decision
+                .and_then(|decision| decision.get("learning_profile_id"))
+                .and_then(serde_json::Value::as_str)
+        });
+    let profile_version = decision
+        .and_then(|decision| decision.get("exit_policy_profile_version"))
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| strategy_profile.and_then(|profile| profile.profile_version))
+        .or_else(|| {
+            decision
+                .and_then(|decision| decision.get("learning_profile_version"))
+                .and_then(serde_json::Value::as_u64)
+        });
+    (profile_id, profile_version)
+}
+
+fn selected_exit_percent(
+    configured_value: f64,
+    policy_value: Option<f64>,
+    configured_override: bool,
+) -> f64 {
+    if configured_override {
+        configured_value
+    } else {
+        policy_value.unwrap_or(configured_value)
+    }
+}
+
 fn execution_learning_decision(
     context: &str,
     baseline: AutoOrderType,
@@ -1143,6 +1180,15 @@ async fn prepare_signal_execution_plan(
                 "stop_loss_percent",
             ))
     });
+    let explicit_target = strategy.is_some_and(|kind| {
+        settings
+            .strategy_parameter_overrides
+            .contains_key(&strategy_parameter_key(
+                &signal.symbol,
+                kind,
+                "take_profit_percent",
+            ))
+    });
     let baseline_stop = stop_parameter.unwrap_or(counterfactual_stop_loss_percent);
     let baseline_target = target_parameter.unwrap_or(counterfactual_take_profit_percent);
     // Generic signal walk-forward is no longer an exit-policy source. Stop and
@@ -1151,26 +1197,10 @@ async fn prepare_signal_execution_plan(
     let configured_stop = baseline_stop;
     let configured_target = baseline_target;
     let active_policy = strategy.and_then(|kind| {
-        let selected_profile_id = strategy_profile
-            .as_ref()
-            .and_then(|profile| profile.profile_id.as_deref())
-            .or_else(|| {
-                signal
-                    .strategy_decision
-                    .as_ref()
-                    .and_then(|decision| decision.get("learning_profile_id"))
-                    .and_then(serde_json::Value::as_str)
-            });
-        let selected_profile_version = strategy_profile
-            .as_ref()
-            .and_then(|profile| profile.profile_version)
-            .or_else(|| {
-                signal
-                    .strategy_decision
-                    .as_ref()
-                    .and_then(|decision| decision.get("learning_profile_version"))
-                    .and_then(serde_json::Value::as_u64)
-            });
+        let (selected_profile_id, selected_profile_version) = selected_exit_policy_profile_identity(
+            strategy_profile.as_ref(),
+            signal.strategy_decision.as_ref(),
+        );
         active_exit_protection_policy(
             &settings,
             &signal.symbol,
@@ -1198,7 +1228,13 @@ async fn prepare_signal_execution_plan(
                 })
         })
         .flatten();
-    let selected_stop_loss_percent = contextual_stop.unwrap_or(configured_stop);
+    let selected_stop_loss_percent = contextual_stop.unwrap_or_else(|| {
+        selected_exit_percent(
+            configured_stop,
+            active_policy.and_then(|policy| policy.stop_loss_percent),
+            explicit_stop,
+        )
+    });
     let effective_stop_loss_percent = effective_entry_stop(
         strategy,
         selected_stop_loss_percent,
@@ -1375,7 +1411,11 @@ async fn prepare_signal_execution_plan(
     let deep_book_ms = deep_book_started.elapsed().as_secs_f64() * 1000.0;
     let horizon_take_profit_percent = None;
     let effective_take_profit_percent = if learned_exit_policy {
-        configured_target
+        selected_exit_percent(
+            configured_target,
+            active_policy.and_then(|policy| policy.take_profit_percent),
+            explicit_target,
+        )
     } else {
         confidence_adjusted_take_profit_percent(
             &closed_trade_learning_returns(&settings),

@@ -426,6 +426,8 @@ fn status(state: &AutoTraderState, settings: &Settings) -> StatusResponse {
         audit_coalesced_decisions: state.audit_tx.coalesced.load(Ordering::Relaxed),
         audit_dropped_events: state.audit_tx.dropped.load(Ordering::Relaxed)
             + state.execution_audit_tx.dropped.load(Ordering::Relaxed),
+        decision_audit_loss_watermark: state.audit_tx.loss_watermark(now_ms),
+        execution_audit_loss_watermark: state.execution_audit_tx.loss_watermark(now_ms),
         strategy: settings
             .strategies
             .first()

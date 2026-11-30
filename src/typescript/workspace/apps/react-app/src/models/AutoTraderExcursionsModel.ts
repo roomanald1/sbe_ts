@@ -1137,7 +1137,7 @@ export class AutoTraderExcursionsModel {
       selected,
       state.pathPage,
     );
-    return readiness.ready ? undefined : readiness.reason;
+    return readiness.ready === true ? undefined : readiness.reason;
   }
 
   cancelWhatIf() {
@@ -1164,15 +1164,16 @@ export class AutoTraderExcursionsModel {
       selected,
       state.pathPage,
     );
-    if (!readiness.ready || !selected) {
+    if (readiness.ready === false || !selected) {
       this.state$.next({
         ...state,
         whatIfReplay: {
           status: 'unavailable',
           tradeId: selected?.stableTradeId,
-          reason: readiness.ready
-            ? 'Select a trade before running replay.'
-            : readiness.reason,
+          reason:
+            readiness.ready === true
+              ? 'Select a trade before running replay.'
+              : readiness.reason,
         },
       });
       return;

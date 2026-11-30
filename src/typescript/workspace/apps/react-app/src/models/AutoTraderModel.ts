@@ -425,6 +425,122 @@ export type EntryDiagnosticHistoryRetention = {
   oldestTimestampMs?: number | null;
   newestTimestampMs?: number | null;
 };
+export type AuditQueueLossWindow = {
+  windowMs: number;
+  fromMs: number;
+  droppedEvents: number;
+  coalescedDecisions: number;
+  complete: boolean;
+  coverageStartMs: number;
+  historyTruncatedThroughMs: number | null;
+};
+export type AuditQueueLossWatermark = {
+  observedAtMs: number;
+  queueStartedAtMs: number;
+  retainedLossEvents: number;
+  retainedLossHistoryCapacity: number;
+  historyTruncatedThroughMs: number | null;
+  oneHour: AuditQueueLossWindow;
+  twentyFourHours: AuditQueueLossWindow;
+  sevenDays: AuditQueueLossWindow;
+};
+
+const safeAuditInteger = (value: unknown): value is number =>
+  typeof value === 'number' && Number.isSafeInteger(value) && value >= 0;
+
+function parseAuditQueueLossWindow(
+  value: unknown,
+  expectedWindowMs: number,
+  observedAtMs: number,
+  queueStartedAtMs: number,
+  historyTruncatedThroughMs: number | null,
+): AuditQueueLossWindow | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    return null;
+  const row = value as Record<string, unknown>;
+  if (
+    row.window_ms !== expectedWindowMs ||
+    !safeAuditInteger(row.from_ms) ||
+    row.from_ms !== Math.max(0, observedAtMs - expectedWindowMs) ||
+    !safeAuditInteger(row.dropped_events) ||
+    !safeAuditInteger(row.coalesced_decisions) ||
+    typeof row.complete !== 'boolean' ||
+    !safeAuditInteger(row.coverage_start_ms) ||
+    row.coverage_start_ms !== Math.max(queueStartedAtMs, row.from_ms) ||
+    (row.history_truncated_through_ms !== null &&
+      !safeAuditInteger(row.history_truncated_through_ms)) ||
+    row.history_truncated_through_ms !== historyTruncatedThroughMs
+  )
+    return null;
+  const expectedComplete =
+    queueStartedAtMs <= row.from_ms &&
+    (historyTruncatedThroughMs === null ||
+      historyTruncatedThroughMs < row.from_ms);
+  if (row.complete !== expectedComplete) return null;
+  return {
+    windowMs: expectedWindowMs,
+    fromMs: row.from_ms,
+    droppedEvents: row.dropped_events,
+    coalescedDecisions: row.coalesced_decisions,
+    complete: row.complete,
+    coverageStartMs: row.coverage_start_ms,
+    historyTruncatedThroughMs: row.history_truncated_through_ms,
+  };
+}
+
+export function parseAuditQueueLossWatermark(
+  value: unknown,
+): AuditQueueLossWatermark | null {
+  if (typeof value !== 'object' || value === null || Array.isArray(value))
+    return null;
+  const row = value as Record<string, unknown>;
+  if (
+    !safeAuditInteger(row.observed_at_ms) ||
+    !safeAuditInteger(row.queue_started_at_ms) ||
+    row.queue_started_at_ms > row.observed_at_ms ||
+    !safeAuditInteger(row.retained_loss_events) ||
+    !safeAuditInteger(row.retained_loss_history_capacity) ||
+    row.retained_loss_history_capacity === 0 ||
+    row.retained_loss_events > row.retained_loss_history_capacity ||
+    (row.history_truncated_through_ms !== null &&
+      !safeAuditInteger(row.history_truncated_through_ms))
+  )
+    return null;
+  const truncated = row.history_truncated_through_ms as number | null;
+  const oneHour = parseAuditQueueLossWindow(
+    row.one_hour,
+    60 * 60 * 1_000,
+    row.observed_at_ms,
+    row.queue_started_at_ms,
+    truncated,
+  );
+  const twentyFourHours = parseAuditQueueLossWindow(
+    row.twenty_four_hours,
+    24 * 60 * 60 * 1_000,
+    row.observed_at_ms,
+    row.queue_started_at_ms,
+    truncated,
+  );
+  const sevenDays = parseAuditQueueLossWindow(
+    row.seven_days,
+    7 * 24 * 60 * 60 * 1_000,
+    row.observed_at_ms,
+    row.queue_started_at_ms,
+    truncated,
+  );
+  if (!oneHour || !twentyFourHours || !sevenDays) return null;
+  return {
+    observedAtMs: row.observed_at_ms,
+    queueStartedAtMs: row.queue_started_at_ms,
+    retainedLossEvents: row.retained_loss_events,
+    retainedLossHistoryCapacity: row.retained_loss_history_capacity,
+    historyTruncatedThroughMs: truncated,
+    oneHour,
+    twentyFourHours,
+    sevenDays,
+  };
+}
+
 export type AutoTraderState = {
   enabled: boolean;
   auditHealthy: boolean;
@@ -433,6 +549,7 @@ export type AutoTraderState = {
   executionAuditQueueDepth: number;
   auditCoalescedDecisions: number;
   auditDroppedEvents: number;
+  decisionAuditLossWatermark: AuditQueueLossWatermark | null;
   paperLearningExplorationUntilMs: number;
   filledPaperOrdersSinceRecoveryReset: number;
   strategies: Strategy[];
@@ -509,6 +626,7 @@ export type AutoTraderState = {
   unrealizedPnl?: number | null;
   exitLearningSamples: number;
   closedTradeAverageReturnPercent?: number;
+  closedTradeOutcomeCountsAvailable: boolean;
   closedTradeWins: number;
   closedTradeLosses: number;
   closedTradeFlat: number;
@@ -588,6 +706,7 @@ type TraderStatus = {
   execution_audit_queue_depth?: number;
   audit_coalesced_decisions?: number;
   audit_dropped_events?: number;
+  decision_audit_loss_watermark?: unknown;
   paper_learning_exploration_until_ms?: number;
   strategy?: Strategy;
   strategies?: Strategy[];
@@ -740,6 +859,22 @@ type TraderActivity = {
   parameter_profile_samples?: number[];
 };
 
+export function hasCompleteActivityClosedOutcomeCounts(
+  activity: Pick<
+    TraderActivity,
+    'closed_trade_wins' | 'closed_trade_losses' | 'closed_trade_flat'
+  >,
+): boolean {
+  return [
+    activity.closed_trade_wins,
+    activity.closed_trade_losses,
+    activity.closed_trade_flat,
+  ].every(
+    (count) =>
+      typeof count === 'number' && Number.isSafeInteger(count) && count >= 0,
+  );
+}
+
 export class AutoTraderModel {
   readonly state$ = new BehaviorSubject<AutoTraderState>({
     enabled: false,
@@ -749,6 +884,7 @@ export class AutoTraderModel {
     executionAuditQueueDepth: 0,
     auditCoalescedDecisions: 0,
     auditDroppedEvents: 0,
+    decisionAuditLossWatermark: null,
     paperLearningExplorationUntilMs: 0,
     filledPaperOrdersSinceRecoveryReset: 0,
     strategies: [
@@ -803,6 +939,7 @@ export class AutoTraderModel {
     realizedPnl: 0,
     unrealizedPnl: 0,
     exitLearningSamples: 0,
+    closedTradeOutcomeCountsAvailable: false,
     closedTradeWins: 0,
     closedTradeLosses: 0,
     closedTradeFlat: 0,
@@ -1206,6 +1343,9 @@ export class AutoTraderModel {
         executionAuditQueueDepth: status.execution_audit_queue_depth ?? 0,
         auditCoalescedDecisions: status.audit_coalesced_decisions ?? 0,
         auditDroppedEvents: status.audit_dropped_events ?? 0,
+        decisionAuditLossWatermark: parseAuditQueueLossWatermark(
+          status.decision_audit_loss_watermark,
+        ),
         paperLearningExplorationUntilMs,
         filledPaperOrdersSinceRecoveryReset,
         strategies: this.limitsDirty
@@ -1347,6 +1487,8 @@ export class AutoTraderModel {
         exitLearningSamples: activity.exit_learning_samples,
         closedTradeAverageReturnPercent:
           activity.closed_trade_average_return_percent,
+        closedTradeOutcomeCountsAvailable:
+          hasCompleteActivityClosedOutcomeCounts(activity),
         closedTradeWins: activity.closed_trade_wins ?? 0,
         closedTradeLosses: activity.closed_trade_losses ?? 0,
         closedTradeFlat: activity.closed_trade_flat ?? 0,

@@ -129,22 +129,45 @@ export function projectLearningEvidenceWidget(
       nextAttemptAt: finiteNumber(request.next_attempt_at_ms),
     })) ?? null;
 
+  const cohortOccurrences = new Map<string, number>();
   const cohorts =
-    evidence?.coverage_cohorts.map((cohort) => ({
-      id: `${cohort.symbol}:${cohort.strategy}:${cohort.profile_id}:${cohort.regime ?? ''}:${cohort.horizon ?? ''}`,
-      symbol: cohort.symbol,
-      strategy: cohort.strategy,
-      profile: cohort.profile_id,
-      regime: cohort.regime,
-      horizon: cohort.horizon,
-      freshness: cohort.coverage_status,
-      gapReason: cohort.gap_reason,
-      rawSamples: finiteNumber(cohort.sample_count),
-      effectiveSamples: finiteNumber(cohort.effective_sample_size),
-      lastSampleAt: finiteNumber(cohort.last_sample_timestamp_ms),
-      sampleAgeMs: finiteNumber(cohort.last_sample_age_ms),
-      coverageScope: cohort.coverage_scope,
-    })) ?? null;
+    evidence?.coverage_cohorts.map((cohort) => {
+      // Coverage cohort DTOs have no primary row id. Build a source-row
+      // identity from every typed field and add an occurrence ordinal for
+      // exact duplicate rows so none are merged or dropped.
+      const sourceIdentity = JSON.stringify([
+        cohort.symbol,
+        cohort.strategy,
+        cohort.profile_id,
+        cohort.regime,
+        cohort.horizon,
+        cohort.coverage_scope,
+        cohort.coverage_status,
+        cohort.gap_reason,
+        cohort.sample_count,
+        cohort.effective_sample_size,
+        cohort.last_sample_timestamp_ms,
+        cohort.last_sample_age_ms,
+        cohort.regime_horizon_coverage,
+      ]);
+      const occurrence = cohortOccurrences.get(sourceIdentity) ?? 0;
+      cohortOccurrences.set(sourceIdentity, occurrence + 1);
+      return {
+        id: `${sourceIdentity}:${occurrence}`,
+        symbol: cohort.symbol,
+        strategy: cohort.strategy,
+        profile: cohort.profile_id,
+        regime: cohort.regime,
+        horizon: cohort.horizon,
+        freshness: cohort.coverage_status,
+        gapReason: cohort.gap_reason,
+        rawSamples: finiteNumber(cohort.sample_count),
+        effectiveSamples: finiteNumber(cohort.effective_sample_size),
+        lastSampleAt: finiteNumber(cohort.last_sample_timestamp_ms),
+        sampleAgeMs: finiteNumber(cohort.last_sample_age_ms),
+        coverageScope: cohort.coverage_scope,
+      };
+    }) ?? null;
 
   const stateCounts = new Map<string, number>();
   for (const request of evidence?.requests ?? []) {

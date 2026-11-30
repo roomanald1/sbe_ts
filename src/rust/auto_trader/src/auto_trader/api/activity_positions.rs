@@ -488,8 +488,7 @@ mod closed_ledger_rows_tests {
         assert_eq!(row["exit_profile_version"], 2);
         assert_eq!(row["lifecycle"]["opportunity_id"], "opportunity-1");
         assert_eq!(row["lifecycle"]["episode_id"], "episode-1");
-        assert_eq!(row["price_path_evidence"]["complete"], false);
-        assert_eq!(row["price_path_evidence"]["total_sample_count"], 0);
+        assert_eq!(row["price_path_evidence"], serde_json::Value::Null);
         assert_eq!(row["stop_loss_source"], "unknown");
         assert_eq!(row["selected_stop_loss_percent"], serde_json::Value::Null);
         assert_eq!(row["exit_control_mode"], "protective_stop_and_target");

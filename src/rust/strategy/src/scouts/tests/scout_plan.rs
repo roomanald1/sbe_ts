@@ -19,7 +19,9 @@ mod scout_plan_tests {
             insights_rsocket_url: "ws://127.0.0.1:10007".into(),
             strategy_outcomes_by_profile,
             portfolio_instances_by_group,
-            strategy_outcome_profile_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            strategy_outcome_profile_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(
+                false,
+            )),
             live_scout_maximum_duration_ms: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
             live_profile_snapshot_cache: Arc::new(Mutex::new(BTreeMap::new())),
             scout_outcomes_cache: Arc::new(Mutex::new(BTreeMap::new())),
@@ -69,7 +71,10 @@ mod scout_plan_tests {
         assert_eq!(returned.max_active_samples, 5_000);
         assert_eq!(returned.max_active_positions, 10_000);
         let persisted = load_scout_state(&service.scout.path).unwrap();
-        assert_eq!(persisted.scout_configuration.strategies, returned.strategies);
+        assert_eq!(
+            persisted.scout_configuration.strategies,
+            returned.strategies
+        );
         let _ = std::fs::remove_file(&service.scout.path);
     }
 
@@ -145,8 +150,7 @@ mod scout_plan_tests {
         let mut well_sampled = candidate("well-sampled", "BTC:trend");
         well_sampled.audit_plans[0]["strategy"] = serde_json::json!("live-momentum");
         well_sampled.audit_plans[0]["scout_comparison_role"] = serde_json::json!("baseline");
-        well_sampled.audit_plans[0]["strategy_parameters"] =
-            serde_json::json!({"lookback": 21.0});
+        well_sampled.audit_plans[0]["strategy_parameters"] = serde_json::json!({"lookback": 21.0});
         let mut undersampled = candidate("undersampled", "ETH:trend");
         undersampled.audit_plans[0]["symbol"] = serde_json::json!("ETH-USDT");
         undersampled.audit_plans[0]["strategy"] = serde_json::json!("live-momentum");
@@ -180,8 +184,15 @@ mod scout_plan_tests {
         assert_eq!(ledger.selection_target_effective_sample_size, Some(10.0));
         assert_eq!(ledger.baseline_status, "recorded");
         assert_eq!(ledger.baseline_candidates.len(), 1);
-        assert_eq!(ledger.baseline_candidates[0]["strategy_parameters"]["lookback"], 21.0);
-        assert_eq!(ledger.candidates.len(), 4, "inputs and expanded candidates are retained");
+        assert_eq!(
+            ledger.baseline_candidates[0]["strategy_parameters"]["lookback"],
+            21.0
+        );
+        assert_eq!(
+            ledger.candidates.len(),
+            4,
+            "inputs and expanded candidates are retained"
+        );
         let expanded = ledger
             .candidates
             .iter()
@@ -199,10 +210,15 @@ mod scout_plan_tests {
             .iter()
             .find(|candidate| candidate.selection_result == "not_selected")
             .unwrap();
-        assert!(not_selected
-            .selection_reasons
-            .contains(&"active_batch_limit_reached".to_owned()));
-        assert_eq!(ledger.evaluation_window.start_timestamp_ms, ledger.as_of_timestamp_ms);
+        assert!(
+            not_selected
+                .selection_reasons
+                .contains(&"active_batch_limit_reached".to_owned())
+        );
+        assert_eq!(
+            ledger.evaluation_window.start_timestamp_ms,
+            ledger.as_of_timestamp_ms
+        );
         assert_eq!(ledger.evaluation_window.end_timestamp_ms, None);
         let _ = std::fs::remove_file(&service.scout.path);
     }
@@ -421,7 +437,10 @@ mod scout_plan_tests {
         let selected = expand_daily_scout_candidates(&[candidate]);
         assert_eq!(selected.len(), 1);
         assert!(!selected[0].generate_group_id);
-        assert_eq!(selected[0].sample_group_id, "daily-parameter-batch:signal-42");
+        assert_eq!(
+            selected[0].sample_group_id,
+            "daily-parameter-batch:signal-42"
+        );
         assert_eq!(selected[0].cooldown_key, "daily-parameter-batch:signal-42");
     }
 
@@ -457,10 +476,7 @@ mod scout_plan_tests {
             parameter_key: None,
             parameter_value: None,
         });
-        assert_eq!(
-            expand_daily_scout_candidates(&[candidate.clone()]).len(),
-            8
-        );
+        assert_eq!(expand_daily_scout_candidates(&[candidate.clone()]).len(), 8);
         candidate
             .daily_policy
             .as_mut()
@@ -491,6 +507,14 @@ mod scout_plan_tests {
             make_template("variant", true, "minimum_momentum"),
         ];
         assert!(!scout_comparison_changes_exit(&candidate));
+        candidate.audit_templates[0].base_audit["scout_comparison_parameter_key"] =
+            serde_json::json!("minimum_hold_days");
+        candidate.audit_templates[1].base_audit["scout_comparison_parameter_key"] =
+            serde_json::json!("minimum_hold_days");
+        assert!(
+            !scout_comparison_changes_exit(&candidate),
+            "unsupported minimum-hold replay must not be labeled an exit optimizer axis"
+        );
         candidate.audit_templates[0].base_audit["scout_comparison_parameter_key"] =
             serde_json::json!("take_profit_percent");
         candidate.audit_templates[1].base_audit["scout_comparison_parameter_key"] =
@@ -557,4 +581,3 @@ mod scout_plan_tests {
         assert!(!expand_daily_scout_candidates(&[candidate])[0].eligible);
     }
 }
-

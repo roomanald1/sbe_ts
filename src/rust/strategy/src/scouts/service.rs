@@ -1607,16 +1607,18 @@ async fn receive_daily_scout_inputs(
                 baseline_template.base_audit["strategy_decision"] = baseline_decision;
                 baseline_template.base_audit["strategy_parameters"] =
                     serde_json::to_value(&baseline_parameters).unwrap_or_default();
-                baseline_template.base_audit["stop_loss_percent"] =
-                    serde_json::json!(baseline_parameters
+                baseline_template.base_audit["stop_loss_percent"] = serde_json::json!(
+                    baseline_parameters
                         .get("stop_loss_percent")
                         .copied()
-                        .unwrap_or(configuration.stop_loss_percent));
-                baseline_template.base_audit["take_profit_percent"] =
-                    serde_json::json!(baseline_parameters
+                        .unwrap_or(configuration.stop_loss_percent)
+                );
+                baseline_template.base_audit["take_profit_percent"] = serde_json::json!(
+                    baseline_parameters
                         .get("take_profit_percent")
                         .copied()
-                        .unwrap_or(configuration.take_profit_percent));
+                        .unwrap_or(configuration.take_profit_percent)
+                );
                 baseline_template.base_audit["scout_comparison_role"] =
                     serde_json::json!("baseline");
                 baseline_template.base_audit["scout_comparison_ids"] =
@@ -1662,16 +1664,18 @@ async fn receive_daily_scout_inputs(
                 variant_template.base_audit["strategy_decision"] = variant_decision;
                 variant_template.base_audit["strategy_parameters"] =
                     serde_json::to_value(&variant_parameters).unwrap_or_default();
-                variant_template.base_audit["stop_loss_percent"] =
-                    serde_json::json!(variant_parameters
+                variant_template.base_audit["stop_loss_percent"] = serde_json::json!(
+                    variant_parameters
                         .get("stop_loss_percent")
                         .copied()
-                        .unwrap_or(configuration.stop_loss_percent));
-                variant_template.base_audit["take_profit_percent"] =
-                    serde_json::json!(variant_parameters
+                        .unwrap_or(configuration.stop_loss_percent)
+                );
+                variant_template.base_audit["take_profit_percent"] = serde_json::json!(
+                    variant_parameters
                         .get("take_profit_percent")
                         .copied()
-                        .unwrap_or(configuration.take_profit_percent));
+                        .unwrap_or(configuration.take_profit_percent)
+                );
                 variant_template.base_audit["scout_parameter_key"] = serde_json::json!(variant_key);
                 variant_template.base_audit["scout_parameter_value"] =
                     serde_json::json!(variant_value);
@@ -1795,9 +1799,9 @@ fn live_profile_arm_key(profile: &LiveScoutProfile) -> String {
 #[cfg(test)]
 mod paired_probe_tests {
     use super::{
+        BTreeMap, BTreeSet, MAX_PARAMETER_VARIANTS_PER_BATCH, ParameterSpec,
         daily_parameter_batch_key, group_daily_parameter_variants, paired_probe_has_entering_side,
-        ranked_parameter_variants, BTreeMap, BTreeSet, ParameterSpec,
-        MAX_PARAMETER_VARIANTS_PER_BATCH,
+        ranked_parameter_variants,
     };
     use crate::scouts::probe_id;
 
@@ -1842,15 +1846,61 @@ mod paired_probe_tests {
             .iter()
             .map(|variant| {
                 let value = variant.changes.values().next().unwrap();
-                if value < &5.0 {
-                    -1_i8
-                } else {
-                    1_i8
-                }
+                if value < &5.0 { -1_i8 } else { 1_i8 }
             })
             .collect::<BTreeSet<_>>();
         assert_eq!(directions, BTreeSet::from([-1, 1]));
         assert!(selected.iter().any(|variant| variant.key == "a"));
+    }
+
+    #[test]
+    fn live_entry_thresholds_reach_the_bounded_ranked_variant_batch() {
+        let specs = strategies::scout_parameter_specs(strategies::Strategy::LiveMomentum);
+        let mut baseline = specs
+            .iter()
+            .map(|spec| (spec.key.clone(), spec.default))
+            .collect::<BTreeMap<_, _>>();
+        for key in [
+            "minimum_momentum_trend",
+            "minimum_momentum_range",
+            "minimum_momentum_volatile",
+        ] {
+            baseline.insert(key.to_owned(), 0.01);
+        }
+        let selected = ranked_parameter_variants(
+            &serde_json::json!({}),
+            "BTC-USDT",
+            "live-momentum",
+            &baseline,
+            &specs,
+            0,
+        );
+        assert!(!selected.is_empty());
+        assert!(
+            selected.iter().any(|variant| {
+                matches!(
+                    variant.key.as_str(),
+                    "minimum_momentum_trend"
+                        | "minimum_momentum_range"
+                        | "minimum_momentum_volatile"
+                )
+            }),
+            "the bounded batch should include an entry-threshold probe"
+        );
+        assert!(selected.iter().all(|variant| {
+            variant.changes.len() == 1
+                && specs
+                    .iter()
+                    .find(|spec| spec.key == variant.key)
+                    .is_some_and(|spec| {
+                        variant.value >= spec.min
+                            && variant.value <= spec.max
+                            && (((variant.value - spec.min) / spec.step).round()
+                                - (variant.value - spec.min) / spec.step)
+                                .abs()
+                                <= 1e-6
+                    })
+        }));
     }
 
     #[test]
@@ -1905,9 +1955,11 @@ mod paired_probe_tests {
             &specs,
             0,
         );
-        assert!(selected
-            .iter()
-            .all(|variant| variant.value <= 0.55 || variant.key != "stop_loss_percent"));
+        assert!(
+            selected
+                .iter()
+                .all(|variant| variant.value <= 0.55 || variant.key != "stop_loss_percent")
+        );
 
         let thin_losing_snapshot = serde_json::json!({"profiles": [profile(19, 5, -2.0)]});
         let selected = ranked_parameter_variants(
@@ -1918,9 +1970,11 @@ mod paired_probe_tests {
             &specs,
             0,
         );
-        assert!(selected
-            .iter()
-            .all(|variant| variant.value <= 0.55 || variant.key != "stop_loss_percent"));
+        assert!(
+            selected
+                .iter()
+                .all(|variant| variant.value <= 0.55 || variant.key != "stop_loss_percent")
+        );
     }
 
     #[test]
@@ -3860,9 +3914,17 @@ fn outcome_event(outcome: &ScoutOutcomeRequest, tested: &BTreeMap<String, f64>) 
         event_id: format!("scout:{}:{}", outcome.decision_id, outcome.exit_scenario),
         observed_at_ms: outcome.evaluated_timestamp_ms,
         source_insight_event_id: outcome.source_insight_event_id.clone(),
-        learning_context: (outcome.exit_scenario == "strategy")
-            .then(|| scout_context_learning_key(&outcome.learning_context))
-            .flatten(),
+        learning_context: canonical_paired_learning_context(
+            &outcome.learning_context,
+            outcome.market_regime.as_deref(),
+            profile_symbol,
+            &outcome.strategy,
+        )
+        .or_else(|| {
+            (outcome.exit_scenario == "strategy")
+                .then(|| scout_context_learning_key(&outcome.learning_context))
+                .flatten()
+        }),
         market_regime: outcome.market_regime.clone(),
         symbol: profile_symbol.to_owned(),
         strategy: outcome.strategy.clone(),
@@ -4473,10 +4535,11 @@ fn build_scout_audits(template: &ScoutAuditTemplate, group_id: &str) -> Vec<serd
         .unwrap_or_else(|| serde_json::json!({}));
     let parameter_map =
         serde_json::from_value::<BTreeMap<String, f64>>(parameters.clone()).unwrap_or_default();
-    base["signal_timestamp"] = serde_json::json!(base
-        .get("timestamp")
-        .and_then(serde_json::Value::as_u64)
-        .unwrap_or_default());
+    base["signal_timestamp"] = serde_json::json!(
+        base.get("timestamp")
+            .and_then(serde_json::Value::as_u64)
+            .unwrap_or_default()
+    );
     base["scout"] = serde_json::json!(true);
     base["scout_notional_usd"] = serde_json::json!(template.notional_usd);
     base["strategy_parameters"] = serde_json::json!(parameter_map);

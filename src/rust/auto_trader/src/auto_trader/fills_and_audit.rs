@@ -1024,6 +1024,154 @@ fn strategy_rejection_audit_payload(
     payload
 }
 
+fn strategy_rejection_audit_payload_with_gate_measurements(
+    signal: &Signal,
+    strategy: &str,
+    reason: &str,
+    timestamp_ms: u64,
+    stop_loss_percent: f64,
+    take_profit_percent: f64,
+    phase: &str,
+    measurements: &[strategy::StrategyGateMeasurement],
+) -> serde_json::Value {
+    let mut payload = strategy_rejection_audit_payload(
+        signal,
+        strategy,
+        reason,
+        timestamp_ms,
+        stop_loss_percent,
+        take_profit_percent,
+        phase,
+    );
+    attach_strategy_rejection_gate_measurements(&mut payload, measurements);
+    payload
+}
+
+fn attach_strategy_rejection_gate_measurements(
+    payload: &mut serde_json::Value,
+    measurements: &[strategy::StrategyGateMeasurement],
+) {
+    if measurements.is_empty() {
+        return;
+    }
+    let entry_gate = payload
+        .get_mut("entry_gate")
+        .and_then(serde_json::Value::as_object_mut);
+    let Some(entry_gate) = entry_gate else {
+        return;
+    };
+    if let Some(primary) = measurements.iter().find(|measurement| {
+        measurement.status == "failed"
+            && matches!(
+                measurement.gate_id.as_str(),
+                "strength_floor" | "range_probability_floor" | "range_edge_location"
+            )
+    }) {
+        entry_gate.insert(
+            "gate_id".to_owned(),
+            serde_json::Value::String(primary.gate_id.clone()),
+        );
+    }
+    if let Ok(value) = serde_json::to_value(measurements) {
+        entry_gate.insert("measurements".to_owned(), value);
+    }
+}
+
+#[cfg(test)]
+mod strategy_rejection_gate_payload_tests {
+    use super::*;
+
+    #[test]
+    fn structured_gate_evidence_sets_canonical_id_and_preserves_exact_values() {
+        let mut payload = serde_json::json!({
+            "entry_gate": { "selection_mode": "strategy_rejection" }
+        });
+        let measurements = [strategy::StrategyGateMeasurement {
+            gate_id: "range_probability_floor".to_owned(),
+            observed: Some(0.35),
+            operator: ">=".to_owned(),
+            required: 0.70,
+            unit: None,
+            status: "failed".to_owned(),
+        }];
+        attach_strategy_rejection_gate_measurements(&mut payload, &measurements);
+        assert_eq!(payload["entry_gate"]["gate_id"], "range_probability_floor");
+        assert_eq!(payload["entry_gate"]["measurements"][0]["observed"], 0.35);
+        assert_eq!(payload["entry_gate"]["measurements"][0]["required"], 0.70);
+        assert_eq!(payload["entry_gate"]["measurements"][0]["status"], "failed");
+    }
+
+    #[test]
+    fn directional_strategy_measurements_serialize_without_legacy_primary_id() {
+        let mut payload = serde_json::json!({
+            "entry_gate": { "selection_mode": "strategy_rejection" }
+        });
+        let measurements = [
+            ("momentum_floor", 0.03, ">", 0.05, Some("percent")),
+            (
+                "trade_flow_imbalance_floor",
+                0.20,
+                ">=",
+                0.30,
+                Some("ratio"),
+            ),
+            (
+                "trade_flow_price_confirmation",
+                -0.01,
+                ">",
+                0.0,
+                Some("percent"),
+            ),
+            (
+                "order_book_imbalance_floor",
+                0.10,
+                ">=",
+                0.25,
+                Some("ratio"),
+            ),
+            (
+                "opposing_absorption_pressure_floor",
+                0.25,
+                ">=",
+                0.40,
+                Some("ratio"),
+            ),
+            ("vwap_dislocation_floor", 3.0, ">=", 4.0, Some("bps")),
+            ("own_primary_sma", 99.5, ">", 100.0, None),
+            ("own_secondary_sma", 98.0, ">", 101.0, None),
+        ]
+        .into_iter()
+        .map(
+            |(gate_id, observed, operator, required, unit)| strategy::StrategyGateMeasurement {
+                gate_id: gate_id.to_owned(),
+                observed: Some(observed),
+                operator: operator.to_owned(),
+                required,
+                unit: unit.map(str::to_owned),
+                status: "failed".to_owned(),
+            },
+        )
+        .collect::<Vec<_>>();
+
+        attach_strategy_rejection_gate_measurements(&mut payload, &measurements);
+
+        assert!(payload["entry_gate"].get("gate_id").is_none());
+        let serialized = payload["entry_gate"]["measurements"].as_array().unwrap();
+        assert_eq!(serialized.len(), measurements.len());
+        for (actual, expected) in serialized.iter().zip(measurements) {
+            assert_eq!(actual["gateId"], expected.gate_id);
+            assert_eq!(actual["observed"], expected.observed.unwrap());
+            assert_eq!(actual["operator"], expected.operator);
+            assert_eq!(actual["required"], expected.required);
+            match expected.unit {
+                Some(unit) => assert_eq!(actual["unit"], unit),
+                None => assert!(actual["unit"].is_null()),
+            }
+            assert_eq!(actual["status"], expected.status);
+        }
+    }
+}
+
 fn daily_execution_blocker_audit_payload(
     signal: &Signal,
     strategy: &str,
@@ -1078,6 +1226,30 @@ fn queue_strategy_rejection_audit(
         take_profit_percent,
         phase,
     );
+}
+
+fn queue_strategy_rejection_audit_with_gate_measurements(
+    state: &AutoTraderState,
+    signal: &Signal,
+    strategy: &str,
+    reason: &str,
+    timestamp_ms: u64,
+    stop_loss_percent: f64,
+    take_profit_percent: f64,
+    phase: &str,
+    measurements: &[strategy::StrategyGateMeasurement],
+) {
+    let payload = strategy_rejection_audit_payload_with_gate_measurements(
+        signal,
+        strategy,
+        reason,
+        timestamp_ms,
+        stop_loss_percent,
+        take_profit_percent,
+        phase,
+        measurements,
+    );
+    queue_auto_trader_audit(state, payload);
 }
 
 fn enqueue_strategy_rejection_audit(

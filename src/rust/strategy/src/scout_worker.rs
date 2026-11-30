@@ -102,6 +102,15 @@ fn env_usize(name: &str, default: usize) -> anyhow::Result<usize> {
     }
 }
 
+fn reset_stale_in_flight_learning_candidate_batches(
+    connection: &Connection,
+) -> rusqlite::Result<usize> {
+    connection.execute(
+        "UPDATE scout_learning_candidate_batches SET in_flight = 0 WHERE in_flight = 1",
+        [],
+    )
+}
+
 struct StrategyWorker {
     config: ScoutWorkerConfig,
     connection: Arc<Mutex<Connection>>,
@@ -149,9 +158,14 @@ impl StrategyWorker {
                  in_flight INTEGER NOT NULL DEFAULT 0
              );
              CREATE INDEX IF NOT EXISTS scout_learning_candidate_batches_fifo
-                 ON scout_learning_candidate_batches(in_flight, sequence);
-             UPDATE scout_learning_candidate_batches SET in_flight = 0;",
+                 ON scout_learning_candidate_batches(in_flight, sequence);",
         )?;
+        reset_stale_in_flight_learning_candidate_batches(&connection).with_context(|| {
+            format!(
+                "could not recover in-flight Learning Scout candidate batches in {}",
+                config.state_path.display()
+            )
+        })?;
         Ok(Self {
             in_flight: Arc::new(Semaphore::new(config.max_in_flight)),
             replay_in_flight: Arc::new(Semaphore::new(1)),
@@ -1954,6 +1968,78 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn startup_recovery_updates_only_claimed_rows_through_the_fifo_index() {
+        let connection = Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE scout_learning_candidate_batches (
+                    sequence INTEGER PRIMARY KEY AUTOINCREMENT,
+                    request_id TEXT NOT NULL UNIQUE,
+                    request_hash BLOB NOT NULL,
+                    payload_json BLOB NOT NULL,
+                    created_at_ms INTEGER NOT NULL,
+                    in_flight INTEGER NOT NULL DEFAULT 0
+                );
+                CREATE INDEX scout_learning_candidate_batches_fifo
+                    ON scout_learning_candidate_batches(in_flight, sequence);",
+            )
+            .unwrap();
+        for index in 0..64 {
+            connection
+                .execute(
+                    "INSERT INTO scout_learning_candidate_batches
+                         (request_id, request_hash, payload_json, created_at_ms, in_flight)
+                     VALUES (?1, X'00', X'00', 1, ?2)",
+                    params![
+                        format!("idle-{index}"),
+                        if index == 31 { 1_i64 } else { 0_i64 }
+                    ],
+                )
+                .unwrap();
+        }
+
+        let mut plan = connection
+            .prepare(
+                "EXPLAIN QUERY PLAN UPDATE scout_learning_candidate_batches
+                 SET in_flight = 0 WHERE in_flight = 1",
+            )
+            .unwrap();
+        let details = plan
+            .query_map([], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            details
+                .iter()
+                .any(|detail| detail.contains("scout_learning_candidate_batches_fifo")),
+            "startup reset should seek the existing in-flight queue index: {details:?}"
+        );
+        drop(plan);
+
+        assert_eq!(
+            reset_stale_in_flight_learning_candidate_batches(&connection).unwrap(),
+            1
+        );
+        let active_rows: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM scout_learning_candidate_batches WHERE in_flight = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let idle_rows: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM scout_learning_candidate_batches WHERE in_flight = 0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(active_rows, 0);
+        assert_eq!(idle_rows, 64);
     }
 
     #[tokio::test]

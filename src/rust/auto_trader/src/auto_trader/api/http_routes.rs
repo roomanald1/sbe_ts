@@ -1117,11 +1117,35 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
     let decision_queue = audit_tx.clone();
     let decision_health = Arc::clone(&audit_health);
     tokio::spawn(async move {
+        const WATERMARK_INTERVAL: Duration = Duration::from_secs(5 * 60);
+        let mut watermark_interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + WATERMARK_INTERVAL,
+            WATERMARK_INTERVAL,
+        );
+        let watermark_in_flight = Arc::new(AtomicBool::new(false));
         loop {
-            let payload = decision_queue.recv().await;
-            store_execution_audit_until_saved(&payload, &decision_health, 1).await;
-            if decision_queue.depth() == 0 {
-                decision_health.fetch_or(1, Ordering::Relaxed);
+            tokio::select! {
+                payload = decision_queue.recv() => {
+                    store_execution_audit_until_saved(&payload, &decision_health, 1).await;
+                    if decision_queue.depth() == 0 {
+                        decision_health.fetch_or(1, Ordering::Relaxed);
+                    }
+                }
+                _ = watermark_interval.tick() => {
+                    if !watermark_in_flight.swap(true, Ordering::AcqRel) {
+                        let observed_at_ms = current_epoch_ms();
+                        let watermark = decision_queue.loss_watermark(observed_at_ms);
+                        let payload = decision_audit_queue_loss_watermark_payload(
+                            watermark,
+                            observed_at_ms,
+                        );
+                        let in_flight = Arc::clone(&watermark_in_flight);
+                        tokio::spawn(async move {
+                            let _ = store_auto_trader_audit(&payload).await;
+                            in_flight.store(false, Ordering::Release);
+                        });
+                    }
+                }
             }
         }
     });
@@ -2376,7 +2400,13 @@ async fn receive_strategy_decision(
             let (stop_loss_percent, take_profit_percent) =
                 (settings.stop_loss_percent, settings.take_profit_percent);
             drop(settings);
-            queue_strategy_rejection_audit(
+            let rejection_parameters = signal_strategy_parameters(&report.signal);
+            let rejection_input =
+                strategy::StrategySignal::entry(&report.signal, &rejection_parameters);
+            let gate_measurements = report
+                .strategy
+                .entry_rejection_gate_measurements(&rejection_input);
+            queue_strategy_rejection_audit_with_gate_measurements(
                 &state,
                 &report.signal,
                 report.strategy.as_str(),
@@ -2385,6 +2415,7 @@ async fn receive_strategy_decision(
                 stop_loss_percent,
                 take_profit_percent,
                 "live_worker",
+                &gate_measurements,
             );
         }
         if report.decision == strategy::LiveStrategyDecision::Reject

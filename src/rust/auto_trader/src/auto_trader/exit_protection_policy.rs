@@ -224,7 +224,12 @@ fn active_exit_protection_policy<'a>(
             profile_id,
             profile_version,
         ))?;
-    valid_exit_protection_policy(policy, current_time_ms()).then_some(policy)
+    (policy.symbol == symbol
+        && policy.strategy == strategy
+        && policy.profile_id.as_deref() == Some(profile_id)
+        && policy.profile_version == Some(profile_version)
+        && valid_exit_protection_policy(policy, current_time_ms()))
+    .then_some(policy)
 }
 
 fn apply_exit_protection_policies(
@@ -353,6 +358,68 @@ mod exit_protection_policy_tests {
         let mut invalid = valid;
         invalid.validation_gain_percent = -0.1;
         assert!(apply_exit_protection_policies(vec![invalid], now).is_empty());
+    }
+
+    #[test]
+    fn active_policy_value_must_match_its_exact_profile_map_identity() {
+        let now = current_time_ms();
+        let mut settings = Settings::default();
+        settings.learned_exit_protection_policies.insert(
+            exit_protection_policy_key("BTC-USDT", "live-momentum", "base-profile", 1),
+            policy(now),
+        );
+        assert!(
+            active_exit_protection_policy(
+                &settings,
+                "BTC-USDT",
+                "live-momentum",
+                Some("base-profile"),
+                Some(1),
+            )
+            .is_some()
+        );
+
+        settings
+            .learned_exit_protection_policies
+            .get_mut(&exit_protection_policy_key(
+                "BTC-USDT",
+                "live-momentum",
+                "base-profile",
+                1,
+            ))
+            .unwrap()
+            .profile_version = Some(2);
+        assert!(
+            active_exit_protection_policy(
+                &settings,
+                "BTC-USDT",
+                "live-momentum",
+                Some("base-profile"),
+                Some(1),
+            )
+            .is_none()
+        );
+        let policy = settings
+            .learned_exit_protection_policies
+            .get_mut(&exit_protection_policy_key(
+                "BTC-USDT",
+                "live-momentum",
+                "base-profile",
+                1,
+            ))
+            .unwrap();
+        policy.profile_version = Some(1);
+        policy.profile_id = Some("different-profile".into());
+        assert!(
+            active_exit_protection_policy(
+                &settings,
+                "BTC-USDT",
+                "live-momentum",
+                Some("base-profile"),
+                Some(1),
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -689,16 +756,124 @@ mod exit_protection_policy_tests {
         inject_learned_parameters(&settings, &mut signal);
         assert_eq!(signal.strategy_decision, original);
 
+        let mut stale_policy_signal = signal.clone();
+        stale_policy_signal.strategy_decision.as_mut().unwrap()["exit_policy_profile_id"] =
+            serde_json::json!("other-profile");
+        stale_policy_signal.strategy_decision.as_mut().unwrap()["exit_policy_profile_version"] =
+            serde_json::json!(3);
+        stale_policy_signal.strategy_decision.as_mut().unwrap()["learned_exit_protection_policy"] =
+            serde_json::json!({"profile_id":"other-profile","profile_version":3});
+        inject_learned_parameters(&settings, &mut stale_policy_signal);
+        let stale_decision = stale_policy_signal.strategy_decision.as_ref().unwrap();
+        assert_eq!(
+            stale_decision["strategy_parameters"]["minimum_momentum"],
+            0.011
+        );
+        assert!(stale_decision.get("exit_policy_profile_id").is_none());
+        assert!(stale_decision.get("exit_policy_profile_version").is_none());
+        assert!(
+            stale_decision
+                .get("learned_exit_protection_policy")
+                .is_none()
+        );
+        assert!(
+            stale_decision
+                .get("effective_exit_protection_parameters")
+                .is_none()
+        );
+        assert!(
+            stale_decision
+                .get("exit_protection_policy_as_of_ms")
+                .is_none()
+        );
+
         let mut learned_policy = policy(now);
         learned_policy.profile_id = Some("worker-profile".into());
         learned_policy.profile_version = Some(7);
+        learned_policy.stop_loss_percent = Some(0.35);
+        learned_policy.take_profit_percent = Some(0.65);
         settings.learned_exit_protection_policies.insert(
             exit_protection_policy_key("BTC-USDT", "live-momentum", "worker-profile", 7),
-            learned_policy,
+            learned_policy.clone(),
         );
         inject_learned_parameters(&settings, &mut signal);
         let parameters = signal_strategy_parameters(&signal);
         assert_eq!(parameters["minimum_momentum"], 0.011);
+        assert_eq!(parameters["stop_loss_percent"], 0.35);
+        assert_eq!(parameters["take_profit_percent"], 0.65);
         assert_eq!(parameters["profit_protection_activation_percent"], 0.20);
+        let decision = signal.strategy_decision.as_ref().unwrap();
+        assert_ne!(decision["learning_profile_id"], "worker-profile");
+        assert_eq!(decision["learning_profile_version"], 7);
+        assert_eq!(decision["exit_policy_profile_id"], "worker-profile");
+        assert_eq!(decision["exit_policy_profile_version"], 7);
+
+        let strategy_profile =
+            learned_strategy_parameter_profile(&settings, "BTC-USDT", Strategy::LiveMomentum);
+        let (profile_id, profile_version) =
+            selected_exit_policy_profile_identity(Some(&strategy_profile), Some(decision));
+        assert_eq!(profile_id, Some("worker-profile"));
+        assert_eq!(profile_version, Some(7));
+        let active_policy = active_exit_protection_policy(
+            &settings,
+            "BTC-USDT",
+            "live-momentum",
+            profile_id,
+            profile_version,
+        )
+        .expect("decision-captured exact policy identity still resolves without profile cache");
+        let configured_stop = strategy_profile
+            .parameters
+            .iter()
+            .find(|parameter| parameter.key == "stop_loss_percent")
+            .unwrap()
+            .value;
+        let configured_target = strategy_profile
+            .parameters
+            .iter()
+            .find(|parameter| parameter.key == "take_profit_percent")
+            .unwrap()
+            .value;
+        assert_eq!(
+            selected_exit_percent(configured_stop, active_policy.stop_loss_percent, false),
+            0.35
+        );
+        assert_eq!(
+            selected_exit_percent(configured_target, active_policy.take_profit_percent, false),
+            0.65
+        );
+        assert_eq!(
+            exit_parameter_source(
+                &settings,
+                &signal,
+                Some(&strategy_profile),
+                Some(Strategy::LiveMomentum),
+                "stop_loss_percent",
+                active_policy.stop_loss_percent.is_some(),
+            ),
+            "validated_exit_policy"
+        );
+        let provenance = exit_parameter_provenance(
+            &settings,
+            &signal,
+            Some(&strategy_profile),
+            Some(Strategy::LiveMomentum),
+            Some(active_policy),
+            None,
+            0.35,
+            0.35,
+            0.65,
+            0.65,
+        );
+        assert_eq!(provenance["exit_policy_profile_id"], "worker-profile");
+        assert_eq!(provenance["exit_policy_profile_version"], 7);
+        assert_eq!(provenance["stop_loss"]["source"], "validated_exit_policy");
+        assert_eq!(provenance["stop_loss"]["selected_percent"], 0.35);
+        assert_eq!(provenance["take_profit"]["selected_percent"], 0.65);
+        assert_eq!(
+            selected_exit_percent(configured_stop, active_policy.stop_loss_percent, true),
+            configured_stop,
+            "operator configured values remain authoritative"
+        );
     }
 }

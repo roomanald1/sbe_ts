@@ -1,6 +1,8 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import type { AutoTraderOutcome } from './AutoTraderOutcomesModel';
+import { AutoTraderScoutModel } from './AutoTraderScoutModel';
+import type { AutoTraderScoutPosition } from './AutoTraderScoutModel';
 import {
   barriersForPosition,
   buildActivityOnlyTerminalOrders,
@@ -8,11 +10,31 @@ import {
   linkActivityOrder,
   OrdersPositionsWidgetModel,
   parseLifecycleHistory,
+  projectScoutOutcomes,
   sortClosedPositions,
   sortOpenPositions,
   terminalPathForOrder,
   type LifecycleOrder,
 } from './OrdersPositionsWidgetModel';
+import { BehaviorSubject } from 'rxjs';
+
+function scoutOutcome(
+  overrides: Partial<AutoTraderScoutPosition> = {},
+): AutoTraderScoutPosition {
+  return {
+    decisionId: 'scout-decision',
+    symbol: 'BTC-USDT',
+    strategy: 'scout-trend',
+    source: 'Scout',
+    exitScenario: 'strategy',
+    direction: 'bullish',
+    strength: 1,
+    openedAt: 1_000,
+    status: 'Open',
+    takerFeeRate: 0,
+    ...overrides,
+  };
+}
 
 function outcome(
   overrides: Partial<AutoTraderOutcome> = {},
@@ -381,5 +403,95 @@ describe('OrdersPositionsWidgetModel', () => {
       direction: 'asc',
     });
     model.stop();
+  });
+
+  it('keeps population selection independent per widget model', () => {
+    const first = new OrdersPositionsWidgetModel();
+    const second = new OrdersPositionsWidgetModel();
+    first.setPopulation('scouts');
+    assert.equal(first.state$.value.population, 'scouts');
+    assert.equal(second.state$.value.population, 'autotrader');
+    first.stop();
+    second.stop();
+  });
+
+  it('projects an outcome transition into exactly one open or resolved population', () => {
+    const open = scoutOutcome();
+    const openProjection = projectScoutOutcomes([open]);
+    assert.deepEqual(
+      openProjection.openRows.map((row) => row.decisionId),
+      [open.decisionId],
+    );
+    assert.equal(openProjection.resolvedRows.length, 0);
+    const resolved = scoutOutcome({
+      status: 'Won',
+      closedAt: 2_000,
+      netReturnPercent: 0.75,
+    });
+    const resolvedProjection = projectScoutOutcomes([resolved]);
+    assert.equal(resolvedProjection.openRows.length, 0);
+    assert.deepEqual(
+      resolvedProjection.resolvedRows.map((row) => row.decisionId),
+      [open.decisionId],
+    );
+    assert.equal(resolvedProjection.resolvedMeanNetReturnPercent, 0.75);
+  });
+
+  it('unsubscribes from Scout updates on stop', async () => {
+    const baseScoutState = new AutoTraderScoutModel().state$.value;
+    const scoutState$ = new BehaviorSubject(baseScoutState);
+    let scoutsStopped = 0;
+    let outcomesStopped = 0;
+    const scouts = {
+      state$: scoutState$,
+      setFilters() {},
+      start() {},
+      stop() {
+        scoutsStopped += 1;
+      },
+    } as unknown as AutoTraderScoutModel;
+    const outcomes = {
+      state$: new BehaviorSubject({
+        rows: [],
+        closedLedgerRows: [],
+        strategyOrders: [],
+        loading: false,
+      }),
+      start() {},
+      stop() {
+        outcomesStopped += 1;
+      },
+    } as unknown as import('./AutoTraderOutcomesModel').AutoTraderOutcomesModel;
+    const model = new OrdersPositionsWidgetModel(
+      outcomes,
+      async () =>
+        new Response(
+          JSON.stringify({
+            orders: [],
+            barrier_orders: [],
+            active_orders: [],
+            active_barrier_orders: [],
+          }),
+          { status: 200 },
+        ),
+      Date.now,
+      scouts,
+    );
+    model.start();
+    scoutState$.next({
+      ...baseScoutState,
+      rows: [scoutOutcome()],
+      loading: false,
+    });
+    assert.equal(model.state$.value.scoutRows.length, 1);
+    model.stop();
+    scoutState$.next({
+      ...baseScoutState,
+      rows: [scoutOutcome({ decisionId: 'after-stop' })],
+      loading: false,
+    });
+    assert.equal(model.state$.value.scoutRows[0].decisionId, 'scout-decision');
+    assert.equal(scoutsStopped, 1);
+    assert.equal(outcomesStopped, 1);
   });
 });

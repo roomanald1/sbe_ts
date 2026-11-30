@@ -2,12 +2,74 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AutoTraderModel,
+  hasCompleteActivityClosedOutcomeCounts,
+  parseAuditQueueLossWatermark,
   projectStrategyDiagnostics,
   projectWorkerDecisionStatus,
 } from './AutoTraderModel';
 import { setAutoTraderRpcRequesterForTests } from '../auto_trader_rsocket';
 
 describe('AutoTraderModel', () => {
+  it('preserves exact zero activity outcome buckets only when all fields exist', () => {
+    assert.equal(
+      hasCompleteActivityClosedOutcomeCounts({
+        closed_trade_wins: 0,
+        closed_trade_losses: 0,
+        closed_trade_flat: 0,
+      }),
+      true,
+    );
+    assert.equal(
+      hasCompleteActivityClosedOutcomeCounts({
+        closed_trade_wins: 0,
+        closed_trade_losses: 0,
+      }),
+      false,
+    );
+    assert.equal(
+      hasCompleteActivityClosedOutcomeCounts({
+        closed_trade_wins: -1,
+        closed_trade_losses: 0,
+        closed_trade_flat: 0,
+      }),
+      false,
+    );
+  });
+
+  it('parses exact timestamped audit-loss windows and rejects false completeness', () => {
+    const observedAtMs = 10 * 24 * 60 * 60 * 1_000;
+    const window = (windowMs: number) => ({
+      window_ms: windowMs,
+      from_ms: observedAtMs - windowMs,
+      dropped_events: 2,
+      coalesced_decisions: 3,
+      complete: true,
+      coverage_start_ms: observedAtMs - windowMs,
+      history_truncated_through_ms: null,
+    });
+    const source = {
+      observed_at_ms: observedAtMs,
+      queue_started_at_ms: 0,
+      retained_loss_events: 5,
+      retained_loss_history_capacity: 65_536,
+      history_truncated_through_ms: null,
+      one_hour: window(60 * 60 * 1_000),
+      twenty_four_hours: window(24 * 60 * 60 * 1_000),
+      seven_days: window(7 * 24 * 60 * 60 * 1_000),
+    };
+    const parsed = parseAuditQueueLossWatermark(source);
+    assert.equal(parsed?.oneHour.droppedEvents, 2);
+    assert.equal(parsed?.oneHour.coalescedDecisions, 3);
+    assert.equal(parsed?.sevenDays.complete, true);
+    assert.equal(
+      parseAuditQueueLossWatermark({
+        ...source,
+        one_hour: { ...source.one_hour, complete: false },
+      }),
+      null,
+    );
+  });
+
   it('preserves distinct authoritative BTC diagnostic source anchors', () => {
     const diagnostics = projectStrategyDiagnostics([
       {

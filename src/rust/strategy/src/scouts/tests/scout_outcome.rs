@@ -101,12 +101,16 @@ mod scout_outcome_tests {
         let mut sample = outcome("horizon", 0.2);
         sample.exit_scenario = "horizon-300".into();
         sample.horizon_seconds = Some(300);
+        sample.learning_context =
+            "scout:live:live-momentum:BTC-USDT:bullish:legacy:trend:profile:active-profile-btc-v4:trade"
+                .into();
         let tested = validate_scout_outcome(&sample).unwrap();
         let FeedbackEvent::ScoutOutcome {
             source_insight_event_id,
             source_profile_id,
             source_profile_version,
             horizon_seconds,
+            learning_context,
             comparison,
             ..
         } = outcome_event(&sample, &tested)
@@ -120,6 +124,10 @@ mod scout_outcome_tests {
         assert_eq!(source_profile_id.as_deref(), Some("active-profile-btc-v4"));
         assert_eq!(source_profile_version, Some(4));
         assert_eq!(horizon_seconds, Some(300));
+        assert_eq!(
+            learning_context.as_deref(),
+            Some("scout:v1:long:trend:BTC-USDT:live-momentum:trade")
+        );
         assert_eq!(comparison, strategies::ScoutComparisonMetadata::Independent);
 
         sample.horizon_seconds = Some(900);
@@ -236,6 +244,74 @@ mod scout_outcome_tests {
         assert!(learning_context.is_none());
         assert!((net_return_percent - 0.7).abs() < 1e-9);
         assert_eq!(market_regime.as_deref(), Some("trend"));
+    }
+
+    #[test]
+    fn paired_entry_threshold_outcome_keeps_exact_profile_version_and_full_parameter_map() {
+        let parameter_key = "minimum_momentum_trend";
+        let parameter_spec = ParameterSpec {
+            key: parameter_key.into(),
+            label: "Momentum threshold in trending markets".into(),
+            default: 0.005,
+            min: 0.0,
+            max: 0.02,
+            step: 0.001,
+            unit: "percent".into(),
+            learning_direction: -1.0,
+        };
+        let baseline_parameters = BTreeMap::from([
+            ("minimum_momentum_trend".into(), 0.005),
+            ("minimum_momentum_range".into(), 0.004),
+            ("minimum_momentum_volatile".into(), 0.006),
+            ("minimum_signal_strength".into(), 0.3),
+        ]);
+        let mut baseline = outcome("entry-threshold-baseline", 0.4);
+        baseline.strategy_parameters = baseline_parameters.clone();
+        baseline.scout_comparison_id = Some("entry-threshold-cmp".into());
+        baseline.scout_comparison_role = Some("baseline".into());
+
+        let mut variant = outcome("entry-threshold-variant", 0.9);
+        variant.strategy_parameters = baseline_parameters.clone();
+        variant
+            .strategy_parameters
+            .insert(parameter_key.into(), 0.006);
+        variant.strategy_parameter_specs = vec![parameter_spec.clone()];
+        variant.scout_comparison_id = Some("entry-threshold-cmp".into());
+        variant.scout_comparison_role = Some("variant".into());
+        variant.scout_parameter_key = Some(parameter_key.into());
+        variant.scout_parameter_value = Some(0.006);
+        variant.scout_parameter_profile_symbol = Some("BTC-USDT".into());
+
+        let event = paired_event("entry-threshold-cmp", &baseline, &variant).unwrap();
+        let FeedbackEvent::ScoutOutcome {
+            source_profile_id,
+            source_profile_version,
+            profile_id,
+            parameters,
+            baseline_parameters: tested_baseline,
+            specs,
+            comparison,
+            ..
+        } = event
+        else {
+            panic!()
+        };
+        assert_eq!(source_profile_id.as_deref(), Some("active-profile-btc-v4"));
+        assert_eq!(source_profile_version, Some(4));
+        assert_eq!(parameters[parameter_key], 0.006);
+        assert_eq!(parameters["minimum_momentum_range"], 0.004);
+        assert_eq!(parameters["minimum_momentum_volatile"], 0.006);
+        assert_eq!(parameters["minimum_signal_strength"], 0.3);
+        assert_eq!(tested_baseline[parameter_key], 0.005);
+        assert_eq!(specs, vec![parameter_spec]);
+        assert_eq!(
+            profile_id,
+            strategies::profile_id("BTC-USDT", "live-momentum", &parameters)
+        );
+        assert!(matches!(
+            comparison,
+            strategies::ScoutComparisonMetadata::Paired { .. }
+        ));
     }
 
     #[test]

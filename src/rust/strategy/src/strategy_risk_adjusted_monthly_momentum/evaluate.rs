@@ -34,6 +34,23 @@ pub(crate) fn evaluate(input: &StrategySignal<'_>) -> Result<StrategyDecision, S
     }
 }
 
+pub(crate) fn entry_rejection_gate_measurements(
+    input: &StrategySignal<'_>,
+) -> Vec<crate::StrategyGateMeasurement> {
+    let Some(features) = input.daily_features else {
+        return Vec::new();
+    };
+    let Some(required) = features.primary_level.filter(|value| value.is_finite()) else {
+        return Vec::new();
+    };
+    vec![crate::strategy_gate_measurement(
+        "own_primary_sma",
+        features.observed_close,
+        ">",
+        required,
+    )]
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -105,6 +122,36 @@ mod tests {
         assert_eq!(evaluate(&invalidated).unwrap(), StrategyDecision::Exit);
         assert_eq!(evaluate(&still_active).unwrap(), StrategyDecision::Hold);
         assert_eq!(evaluate(&disabled).unwrap(), StrategyDecision::Exit);
+    }
+
+    #[test]
+    fn primary_sma_rejection_measurement_uses_structured_daily_features() {
+        let parameters = BTreeMap::new();
+        let mut candidate = signal("risk-adjusted-monthly-momentum", true);
+        candidate.strategy_decision = Some(serde_json::json!({
+            "observed_close":0.94,
+            "primary_level":1.15,
+            "secondary_level":null,
+            "btc_gate_required":false,
+            "strategy_order_size_multiplier":0.5,
+            "monthly_anchor_close_time_ms":1,
+            "cross_sectional_metric_value":10.0,
+            "cross_sectional_threshold":5.0
+        }));
+        let input = StrategySignal::entry(&candidate, &parameters);
+        assert_eq!(evaluate(&input).unwrap(), StrategyDecision::Reject);
+        let measurement = entry_rejection_gate_measurements(&input)
+            .into_iter()
+            .find(|gate| gate.gate_id == "own_primary_sma")
+            .unwrap();
+        assert_eq!(measurement.observed, Some(0.94));
+        assert_eq!(measurement.operator, ">");
+        assert_eq!(measurement.required, 1.15);
+        assert_eq!(measurement.status, "failed");
+
+        candidate.strategy_decision.as_mut().unwrap()["primary_level"] = serde_json::Value::Null;
+        let missing_primary = StrategySignal::entry(&candidate, &parameters);
+        assert!(entry_rejection_gate_measurements(&missing_primary).is_empty());
     }
 }
 

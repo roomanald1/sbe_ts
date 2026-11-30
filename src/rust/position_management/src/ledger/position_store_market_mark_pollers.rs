@@ -1,4 +1,131 @@
 const MAX_MARKET_MARKS: usize = 256;
+const MARKET_MARK_EVIDENCE_RETENTION_MS: u64 = 30 * 60 * 1_000;
+const MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL_MS: u64 = 10_000;
+const MARKET_MARK_EVIDENCE_FRESHNESS_MS: u64 = 5_000;
+const MAX_MARK_EVIDENCE_QUERY_BYTES: usize = 2_048;
+
+fn market_mark_has_complete_source_identity(symbol: &str, mark: &MarketMark) -> bool {
+    let (Some(source_epoch), Some(source_cursor), Some(source_record_id)) = (
+        mark.source_epoch.as_deref(),
+        mark.source_cursor,
+        mark.source_record_id.as_deref(),
+    ) else {
+        return false;
+    };
+    if mark.symbol.as_deref() != Some(symbol)
+        || mark.source_system.as_deref() != Some("paper_exchange.market_data_cache")
+        || source_epoch.is_empty()
+        || source_epoch.len() > 256
+        || !source_epoch
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
+        || source_cursor == 0
+        || source_cursor > i64::MAX as u64
+        || source_record_id != format!("paper-book:v1:{source_epoch}:{symbol}:{source_cursor}")
+    {
+        return false;
+    }
+    let expected_record_id = format!("paper-book:v1:{source_epoch}:{symbol}:{source_cursor}");
+    if source_record_id != expected_record_id.as_str() {
+        return false;
+    }
+    market_mark_evidence_query_path(symbol, mark).is_some()
+}
+
+fn market_mark_evidence_query_path(symbol: &str, mark: &MarketMark) -> Option<String> {
+    if symbol.len() > 32
+        || !symbol.is_ascii()
+        || !symbol.split_once('-').is_some_and(|(base, quote)| {
+            !base.is_empty()
+                && !quote.is_empty()
+                && base.bytes().all(|byte| byte.is_ascii_alphanumeric())
+                && quote.bytes().all(|byte| byte.is_ascii_alphanumeric())
+        })
+    {
+        return None;
+    }
+    let path = format!(
+        "/internal/market-mark-evidence?symbol={symbol}&source_epoch={}&source_cursor={}&source_record_id={}",
+        mark.source_epoch.as_deref()?,
+        mark.source_cursor?,
+        mark.source_record_id.as_deref()?,
+    );
+    (path.len() <= MAX_MARK_EVIDENCE_QUERY_BYTES).then_some(path)
+}
+
+fn same_market_mark_source_identity(left: &MarketMark, right: &MarketMark) -> bool {
+    left.symbol == right.symbol
+        && left.source_system == right.source_system
+        && left.source_epoch == right.source_epoch
+        && left.source_cursor == right.source_cursor
+        && left.source_record_id == right.source_record_id
+}
+
+fn same_market_mark_quote(left: &MarketMark, right: &MarketMark) -> bool {
+    left.updated_at_ms == right.updated_at_ms && left.bid == right.bid && left.ask == right.ask
+}
+
+fn same_market_mark_observation(left: &MarketMark, right: &MarketMark) -> bool {
+    same_market_mark_source_identity(left, right) && same_market_mark_quote(left, right)
+}
+
+fn reuse_market_mark_source_verification(previous: &MarketMark, mark: &mut MarketMark) {
+    if same_market_mark_source_identity(previous, mark) {
+        mark.source_evidence_checked = previous.source_evidence_checked;
+        mark.source_evidence_verified =
+            previous.source_evidence_verified && same_market_mark_quote(previous, mark);
+    }
+}
+
+fn market_mark_source_evidence_matches(
+    symbol: &str,
+    mark: &MarketMark,
+    page: &MarketMarkEvidencePage,
+) -> bool {
+    if page.contract_version != 1
+        || page.retention_ms != MARKET_MARK_EVIDENCE_RETENTION_MS
+        || page.sample_interval_ms != MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL_MS
+        || page.freshness_max_age_ms != MARKET_MARK_EVIDENCE_FRESHNESS_MS
+    {
+        return false;
+    }
+    let [evidence] = page.evidence.as_slice() else {
+        return false;
+    };
+    let (Some(source_epoch), Some(source_cursor), Some(source_record_id), Some(bid), Some(ask)) = (
+        mark.source_epoch.as_deref(),
+        mark.source_cursor,
+        mark.source_record_id.as_deref(),
+        mark.bid,
+        mark.ask,
+    ) else {
+        return false;
+    };
+    evidence.symbol == symbol
+        && evidence.source_epoch == source_epoch
+        && evidence.source_cursor == source_cursor
+        && evidence.source_record_id == source_record_id
+        && evidence.quote_timestamp_ms == mark.updated_at_ms
+        && evidence.bid == bid
+        && evidence.ask == ask
+        && evidence.bid.is_finite()
+        && evidence.bid > 0.0
+        && evidence.ask.is_finite()
+        && evidence.ask >= evidence.bid
+}
+
+async fn verify_market_mark_source_evidence(symbol: &str, mark: &MarketMark) -> bool {
+    let Some(path) = market_mark_evidence_query_path(symbol, mark) else {
+        return false;
+    };
+    let Ok(value) = paper_exchange_client::paper_exchange_get(&path).await else {
+        return false;
+    };
+    let Ok(page) = serde_json::from_value::<MarketMarkEvidencePage>(value) else {
+        return false;
+    };
+    market_mark_source_evidence_matches(symbol, mark, &page)
+}
 
 impl PositionStore {
     fn ensure_market_mark_polling(self: &Arc<Self>, symbol: &str) {
@@ -29,12 +156,20 @@ impl PositionStore {
                 let path = format!("/internal/market-mark?symbol={symbol}");
                 match paper_exchange_client::paper_exchange_get(&path).await {
                     Ok(value) => {
-                        if let Ok(mark) = serde_json::from_value::<MarketMark>(value) {
-                            let is_new = store.market_mark(&symbol).is_none_or(|previous| {
-                                previous.updated_at_ms != mark.updated_at_ms
-                                    || previous.source_epoch != mark.source_epoch
-                                    || previous.source_cursor != mark.source_cursor
-                                    || previous.source_record_id != mark.source_record_id
+                        if let Ok(mut mark) = serde_json::from_value::<MarketMark>(value) {
+                            let previous = store.market_mark(&symbol);
+                            if let Some(previous) = previous.as_ref() {
+                                reuse_market_mark_source_verification(previous, &mut mark);
+                            }
+                            if !mark.source_evidence_checked
+                                && market_mark_has_complete_source_identity(&symbol, &mark)
+                            {
+                                mark.source_evidence_checked = true;
+                                mark.source_evidence_verified =
+                                    verify_market_mark_source_evidence(&symbol, &mark).await;
+                            }
+                            let is_new = previous.as_ref().is_none_or(|previous| {
+                                !same_market_mark_observation(previous, &mark)
                             });
                             store
                                 .market_marks
@@ -338,5 +473,131 @@ impl PositionStore {
             self.persist(&ledger).await?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod market_mark_source_evidence_tests {
+    use super::*;
+
+    fn mark() -> MarketMark {
+        MarketMark {
+            symbol: Some("BTC-USD".to_owned()),
+            bid: Some(99.0),
+            ask: Some(100.0),
+            mid: Some(99.5),
+            worst_ask: Some(100.0),
+            updated_at_ms: 1_700_000_000_000,
+            source_system: Some("paper_exchange.market_data_cache".to_owned()),
+            source_epoch: Some("paper-exchange-market-data:v1:123:456".to_owned()),
+            source_cursor: Some(7),
+            source_record_id: Some(
+                "paper-book:v1:paper-exchange-market-data:v1:123:456:BTC-USD:7".to_owned(),
+            ),
+            source_evidence_checked: false,
+            source_evidence_verified: false,
+        }
+    }
+
+    fn evidence_page() -> MarketMarkEvidencePage {
+        let mark = mark();
+        MarketMarkEvidencePage {
+            evidence: vec![MarketMarkEvidence {
+                symbol: "BTC-USD".to_owned(),
+                quote_timestamp_ms: mark.updated_at_ms,
+                bid: 99.0,
+                ask: 100.0,
+                source_epoch: mark.source_epoch.unwrap(),
+                source_cursor: 7,
+                source_record_id: mark.source_record_id.unwrap(),
+            }],
+            contract_version: 1,
+            retention_ms: MARKET_MARK_EVIDENCE_RETENTION_MS,
+            sample_interval_ms: MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL_MS,
+            freshness_max_age_ms: MARKET_MARK_EVIDENCE_FRESHNESS_MS,
+        }
+    }
+
+    #[test]
+    fn source_evidence_requires_exact_identity_timestamp_and_both_book_sides() {
+        let mark = mark();
+        let mut page = evidence_page();
+        assert!(market_mark_has_complete_source_identity("BTC-USD", &mark));
+        assert!(market_mark_source_evidence_matches("BTC-USD", &mark, &page));
+
+        page.evidence[0].source_cursor += 1;
+        assert!(!market_mark_source_evidence_matches(
+            "BTC-USD", &mark, &page
+        ));
+        page = evidence_page();
+        page.evidence[0].quote_timestamp_ms += 1;
+        assert!(!market_mark_source_evidence_matches(
+            "BTC-USD", &mark, &page
+        ));
+        page = evidence_page();
+        page.evidence[0].bid += 1.0;
+        assert!(!market_mark_source_evidence_matches(
+            "BTC-USD", &mark, &page
+        ));
+        page = evidence_page();
+        page.evidence[0].ask += 1.0;
+        assert!(!market_mark_source_evidence_matches(
+            "BTC-USD", &mark, &page
+        ));
+        page = evidence_page();
+        page.contract_version += 1;
+        assert!(!market_mark_source_evidence_matches(
+            "BTC-USD", &mark, &page
+        ));
+        page = evidence_page();
+        page.evidence.clear();
+        assert!(!market_mark_source_evidence_matches(
+            "BTC-USD", &mark, &page
+        ));
+    }
+
+    #[test]
+    fn source_evidence_query_is_bounded_and_requires_canonical_safe_identity() {
+        let mark = mark();
+        assert_eq!(
+            market_mark_evidence_query_path("BTC-USD", &mark).as_deref(),
+            Some(
+                "/internal/market-mark-evidence?symbol=BTC-USD&source_epoch=paper-exchange-market-data:v1:123:456&source_cursor=7&source_record_id=paper-book:v1:paper-exchange-market-data:v1:123:456:BTC-USD:7"
+            )
+        );
+        let mut malformed = mark.clone();
+        malformed.source_epoch = Some("epoch&source_cursor=999".to_owned());
+        assert!(!market_mark_has_complete_source_identity(
+            "BTC-USD", &malformed
+        ));
+        malformed = mark;
+        malformed.source_record_id = Some("different-record".to_owned());
+        assert!(!market_mark_has_complete_source_identity(
+            "BTC-USD", &malformed
+        ));
+    }
+
+    #[test]
+    fn source_verification_is_reused_only_for_the_same_exact_sample() {
+        let mut previous = mark();
+        previous.source_evidence_checked = true;
+        previous.source_evidence_verified = true;
+
+        let mut same_sample = mark();
+        reuse_market_mark_source_verification(&previous, &mut same_sample);
+        assert!(same_sample.source_evidence_checked);
+        assert!(same_sample.source_evidence_verified);
+
+        let mut changed_quote = mark();
+        changed_quote.ask = Some(101.0);
+        reuse_market_mark_source_verification(&previous, &mut changed_quote);
+        assert!(changed_quote.source_evidence_checked);
+        assert!(!changed_quote.source_evidence_verified);
+
+        let mut changed_identity = mark();
+        changed_identity.source_cursor = Some(8);
+        reuse_market_mark_source_verification(&previous, &mut changed_identity);
+        assert!(!changed_identity.source_evidence_checked);
+        assert!(!changed_identity.source_evidence_verified);
     }
 }

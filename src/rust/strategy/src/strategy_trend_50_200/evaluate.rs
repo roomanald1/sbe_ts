@@ -24,6 +24,32 @@ pub(crate) fn evaluate(input: &StrategySignal<'_>) -> Result<StrategyDecision, S
     }
 }
 
+pub(crate) fn entry_rejection_gate_measurements(
+    input: &StrategySignal<'_>,
+) -> Vec<crate::StrategyGateMeasurement> {
+    let Some(features) = input.daily_features else {
+        return Vec::new();
+    };
+    let mut measurements = Vec::with_capacity(2);
+    if let Some(required) = features.primary_level.filter(|value| value.is_finite()) {
+        measurements.push(crate::strategy_gate_measurement(
+            "own_primary_sma",
+            features.observed_close,
+            ">",
+            required,
+        ));
+    }
+    if let Some(required) = features.secondary_level.filter(|value| value.is_finite()) {
+        measurements.push(crate::strategy_gate_measurement(
+            "own_secondary_sma",
+            features.observed_close,
+            ">",
+            required,
+        ));
+    }
+    measurements
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -96,6 +122,47 @@ mod tests {
         assert_eq!(evaluate(&still_active).unwrap(), StrategyDecision::Hold);
         assert_eq!(evaluate(&disabled).unwrap(), StrategyDecision::Exit);
     }
+
+    #[test]
+    fn daily_sma_gate_measurements_use_only_structured_close_and_levels() {
+        let mut candidate = signal("trend-50-200", true);
+        candidate.strategy_decision = Some(serde_json::json!({
+            "observed_close":0.94,
+            "primary_level":1.15,
+            "secondary_level":0.80
+        }));
+        let parameters = BTreeMap::new();
+        let input = StrategySignal::entry(&candidate, &parameters);
+        assert_eq!(evaluate(&input).unwrap(), StrategyDecision::Reject);
+
+        let measurements = entry_rejection_gate_measurements(&input);
+        assert_eq!(measurements.len(), 2);
+        assert_eq!(measurements[0].gate_id, "own_primary_sma");
+        assert_eq!(measurements[0].observed, Some(0.94));
+        assert_eq!(measurements[0].operator, ">");
+        assert_eq!(measurements[0].required, 1.15);
+        assert_eq!(measurements[0].status, "failed");
+        assert_eq!(measurements[1].gate_id, "own_secondary_sma");
+        assert_eq!(measurements[1].observed, Some(0.94));
+        assert_eq!(measurements[1].operator, ">");
+        assert_eq!(measurements[1].required, 0.80);
+        assert_eq!(measurements[1].status, "passed");
+
+        candidate.strategy_decision = Some(serde_json::json!({
+            "observed_close":0.94,
+            "primary_level":null,
+            "secondary_level":0.80
+        }));
+        let missing_primary = StrategySignal::entry(&candidate, &parameters);
+        let measurements = entry_rejection_gate_measurements(&missing_primary);
+        assert_eq!(measurements.len(), 1);
+        assert_eq!(measurements[0].gate_id, "own_secondary_sma");
+        assert!(
+            measurements
+                .iter()
+                .all(|gate| gate.gate_id != "own_primary_sma")
+        );
+    }
 }
 
 pub(super) fn should_exit_when_insight_inactive(entry_insight_active: bool) -> bool {
@@ -111,8 +178,8 @@ pub(super) fn description() -> &'static str {
 #[cfg(test)]
 mod parameter_bounds_trend_50_200 {
     use crate::{
-        all_strategy_parameter_specs, validate_strategy_parameter_overrides, Strategy,
-        StrategyParameterSpec,
+        Strategy, StrategyParameterSpec, all_strategy_parameter_specs,
+        validate_strategy_parameter_overrides,
     };
     use std::collections::BTreeMap;
 

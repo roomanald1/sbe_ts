@@ -254,7 +254,6 @@ fn scout_comparison_changes_exit(candidate: &ScoutPlanCandidate) -> bool {
                 | "trailing_activation_percent"
                 | "trailing_distance_percent"
                 | "breakeven_activation_percent"
-                | "minimum_hold_days"
                 | "maximum_hold_days"
         )
     })

@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 
-const MIN_OBSERVATIONS: usize = 40;
+pub(crate) const MIN_OBSERVATIONS: usize = 40;
 const MIN_TRAIN_OBSERVATIONS: usize = 30;
 const MIN_VALIDATION_OBSERVATIONS: usize = 10;
 const MIN_VALIDATION_GAIN_PERCENT: f64 = 0.02;
@@ -139,6 +139,13 @@ struct CandidateScore {
     parameters: ProfitProtectionParameters,
     maximum_holding_duration_days: Option<f64>,
     training_mean: f64,
+    training_risk_adjusted: Option<f64>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct CandidateTrainingScore {
+    mean: f64,
+    risk_adjusted: Option<f64>,
 }
 
 #[derive(Clone, Copy)]
@@ -669,6 +676,14 @@ pub(crate) fn replay_observation_path_bytes(sample: &ReplayObservation) -> usize
         .saturating_mul(std::mem::size_of::<Quote>())
 }
 
+pub(crate) fn replay_observation_has_quote_currency_initial_risk(
+    sample: &ReplayObservation,
+) -> bool {
+    sample.initial_risk_quote.is_some()
+        && sample.initial_risk_currency == sample.quote_currency
+        && sample.quote_currency.is_some()
+}
+
 pub(crate) fn quote_path_bytes_for_rows(rows: usize) -> usize {
     rows.saturating_mul(std::mem::size_of::<Quote>())
 }
@@ -699,14 +714,13 @@ pub(crate) fn select_exit_policy_from_samples(
         return None;
     }
     let baseline_hold_duration_days = baseline_maximum_hold_duration(training);
+    let baseline_training_score =
+        score_with_hold_duration(training, baseline_parameters, baseline_hold_duration_days)?;
     let mut best = CandidateScore {
         parameters: baseline_parameters,
         maximum_holding_duration_days: baseline_hold_duration_days,
-        training_mean: score_with_hold_duration(
-            training,
-            baseline_parameters,
-            baseline_hold_duration_days,
-        )?,
+        training_mean: baseline_training_score.mean,
+        training_risk_adjusted: baseline_training_score.risk_adjusted,
     };
     let candidates = empirical_policy_candidates(training, &parameter_grids);
     let hold_duration_candidates = maximum_hold_duration_candidates(training, strategy_name);
@@ -730,18 +744,19 @@ pub(crate) fn select_exit_policy_from_samples(
                 ) {
                     continue;
                 }
-                let Some(candidate_mean) = score_with_hold_duration(
+                let Some(candidate_score) = score_with_hold_duration(
                     training,
                     parameters,
                     best.maximum_holding_duration_days,
                 ) else {
                     continue;
                 };
-                if candidate_mean > best.training_mean + f64::EPSILON {
+                if candidate_training_score_improves(candidate_score, &best) {
                     best = CandidateScore {
                         parameters,
                         maximum_holding_duration_days: best.maximum_holding_duration_days,
-                        training_mean: candidate_mean,
+                        training_mean: candidate_score.mean,
+                        training_risk_adjusted: candidate_score.risk_adjusted,
                     };
                     improved = true;
                 }
@@ -759,34 +774,36 @@ pub(crate) fn select_exit_policy_from_samples(
                 ) {
                     continue;
                 }
-                let Some(candidate_mean) = score_with_hold_duration(
+                let Some(candidate_score) = score_with_hold_duration(
                     training,
                     parameters,
                     best.maximum_holding_duration_days,
                 ) else {
                     continue;
                 };
-                if candidate_mean > best.training_mean + f64::EPSILON {
+                if candidate_training_score_improves(candidate_score, &best) {
                     best = CandidateScore {
                         parameters,
                         maximum_holding_duration_days: best.maximum_holding_duration_days,
-                        training_mean: candidate_mean,
+                        training_mean: candidate_score.mean,
+                        training_risk_adjusted: candidate_score.risk_adjusted,
                     };
                     improved = true;
                 }
             }
         }
         for days in &hold_duration_candidates {
-            let Some(candidate_mean) =
+            let Some(candidate_score) =
                 score_with_hold_duration(training, best.parameters, Some(*days))
             else {
                 continue;
             };
-            if candidate_mean > best.training_mean + f64::EPSILON {
+            if candidate_training_score_improves(candidate_score, &best) {
                 best = CandidateScore {
                     parameters: best.parameters,
                     maximum_holding_duration_days: Some(*days),
-                    training_mean: candidate_mean,
+                    training_mean: candidate_score.mean,
+                    training_risk_adjusted: candidate_score.risk_adjusted,
                 };
                 improved = true;
             }
@@ -1413,9 +1430,9 @@ fn counterfactual_exit_fee_attribution(
             _ => None,
         };
         fee.is_some_and(|value| value.is_finite())
-            && paper_fee.is_some_and(|value| value.is_finite() && value >= 0.0)
+            && paper_fee.is_some_and(|value| value.is_finite() && value < 0.0)
             && fee.zip(paper_fee).is_some_and(|(pm, paper)| {
-                (pm.abs() - paper).abs() <= 1e-9 * pm.abs().max(paper).max(1.0)
+                (pm.abs() - paper.abs()).abs() <= 1e-9 * pm.abs().max(paper.abs()).max(1.0)
             })
             && currency == Some(quote_currency)
             && paper_currency == currency
@@ -1619,17 +1636,258 @@ fn counterfactual_exit_fee_contract_complete(value: &Value) -> bool {
     let Some(quote_currency) = symbol.rsplit_once('-').map(|(_, quote)| quote) else {
         return false;
     };
-    let quotes = ["pre_exit_price_path", "price_path"]
+    let raw_paths = ["pre_exit_price_path", "price_path"]
         .into_iter()
-        .flat_map(|key| executable_quote_path(&value[key]).unwrap_or_default())
+        .map(|key| executable_quote_path(&value[key]))
+        .collect::<Option<Vec<_>>>();
+    let Some(raw_paths) = raw_paths else {
+        return value["durable_path_hydration"]["schema_version"].as_u64() == Some(1)
+            && compact_counterfactual_exit_fee_source_complete(value, symbol, quote_currency);
+    };
+    let quotes = raw_paths
+        .into_iter()
+        .flatten()
         .map(|quote| parse_quote(&quote))
         .collect::<Option<Vec<_>>>();
     let Some(mut quotes) = quotes else {
         return false;
     };
+    if quotes.is_empty() {
+        return value["durable_path_hydration"]["schema_version"].as_u64() == Some(1)
+            && compact_counterfactual_exit_fee_source_complete(value, symbol, quote_currency);
+    }
     quotes.sort_by_key(|quote| quote.timestamp_ms);
     quotes.dedup_by_key(|quote| quote.timestamp_ms);
     counterfactual_exit_fee_attribution(value, symbol, quote_currency, &quotes).is_some()
+}
+
+/// Coverage for a compacted event can verify its persisted fee source contract
+/// without pretending the durable quote pages have been replayed. Executable
+/// eligibility still requires hydration and the full raw-quote validator above.
+fn compact_counterfactual_exit_fee_source_complete(
+    value: &Value,
+    symbol: &str,
+    quote_currency: &str,
+) -> bool {
+    let attribution = &value["counterfactual_exit_fee_attribution"];
+    let Some(schedules) = attribution["fee_schedules"].as_array() else {
+        return false;
+    };
+    let Some(quote_observations) = attribution["quote_observations"].as_array() else {
+        return false;
+    };
+    if attribution["schema_version"].as_u64() != Some(1)
+        || schedules.is_empty()
+        || quote_observations.is_empty()
+    {
+        return false;
+    }
+    let mut schedule_map = BTreeMap::<(String, String), &Value>::new();
+    for schedule in schedules {
+        let (Some(id), Some(version)) = (
+            schedule["fee_schedule_id"].as_str(),
+            schedule["fee_schedule_version"].as_str(),
+        ) else {
+            return false;
+        };
+        let (Some(maker_rate), Some(taker_rate), Some(effective_from), Some(source_timestamp)) = (
+            schedule["maker_rate"].as_f64(),
+            schedule["taker_rate"].as_f64(),
+            schedule["effective_from_utc_ms"].as_u64(),
+            schedule["source_timestamp_utc_ms"].as_u64(),
+        ) else {
+            return false;
+        };
+        if schedule["source_schema_version"].as_str()
+            != Some("paper_exchange_financial_evidence:v1")
+            || schedule["source_system"].as_str() != Some("paper_exchange_simulator_configuration")
+            || schedule["symbol"].as_str() != Some(symbol)
+            || !valid_evidence_identifier(Some(id))
+            || !valid_evidence_identifier(Some(version))
+            || !valid_evidence_identifier(schedule["source_event_id"].as_str())
+            || !valid_evidence_identifier(schedule["source_epoch"].as_str())
+            || !valid_evidence_identifier(schedule["source_record_id"].as_str())
+            || schedule["source_cursor"]
+                .as_u64()
+                .is_none_or(|cursor| cursor == 0)
+            || source_timestamp == 0
+            || effective_from == 0
+            || !valid_counterfactual_exit_fee_rate(maker_rate)
+            || !valid_counterfactual_exit_fee_rate(taker_rate)
+            || (!schedule["effective_to_utc_ms"].is_null()
+                && schedule["effective_to_utc_ms"].as_u64().is_none())
+            || schedule["effective_to_utc_ms"]
+                .as_u64()
+                .is_some_and(|end| end <= effective_from)
+            || schedule_map
+                .insert((id.to_owned(), version.to_owned()), schedule)
+                .is_some()
+        {
+            return false;
+        }
+    }
+    let mut seen_timestamps = BTreeSet::new();
+    for source in quote_observations {
+        let (timestamp, id, version, order_class, rate, currency) = if source.is_array() {
+            let (
+                Some(timestamp),
+                Some(id),
+                Some(version),
+                Some(order_class),
+                Some(rate),
+                Some(currency),
+            ) = (
+                source[0].as_u64(),
+                source[1].as_str(),
+                source[2].as_str(),
+                source[3].as_str(),
+                source[4].as_f64(),
+                source[5].as_str(),
+            )
+            else {
+                return false;
+            };
+            (timestamp, id, version, order_class, rate, currency)
+        } else {
+            let (
+                Some(timestamp),
+                Some(id),
+                Some(version),
+                Some(order_class),
+                Some(rate),
+                Some(currency),
+            ) = (
+                source["timestamp_ms"].as_u64(),
+                source["fee_schedule_id"].as_str(),
+                source["fee_schedule_version"].as_str(),
+                source["exit_order_class"].as_str(),
+                source["applied_rate"].as_f64(),
+                source["fee_currency"].as_str(),
+            )
+            else {
+                return false;
+            };
+            (timestamp, id, version, order_class, rate, currency)
+        };
+        let Some(schedule) = schedule_map.get(&(id.to_owned(), version.to_owned())) else {
+            return false;
+        };
+        let expected_rate = match order_class {
+            "maker" => schedule["maker_rate"].as_f64(),
+            "taker" => schedule["taker_rate"].as_f64(),
+            _ => None,
+        };
+        if timestamp == 0
+            || !seen_timestamps.insert(timestamp)
+            || currency != quote_currency
+            || !valid_counterfactual_exit_fee_rate(rate)
+            || expected_rate != Some(rate)
+            || !fee_schedule_covers(schedule, timestamp)
+        {
+            return false;
+        }
+    }
+    let exit_ref = &attribution["exit_fee_schedule_ref"];
+    let Some(exit_timestamp) = value["exit_timestamp_ms"].as_u64() else {
+        return false;
+    };
+    let (Some(exit_id), Some(exit_version), Some(exit_class), Some(exit_rate)) = (
+        exit_ref["fee_schedule_id"].as_str(),
+        exit_ref["fee_schedule_version"].as_str(),
+        exit_ref["exit_order_class"].as_str(),
+        exit_ref["applied_rate"].as_f64(),
+    ) else {
+        return false;
+    };
+    let Some(exit_schedule) = schedule_map.get(&(exit_id.to_owned(), exit_version.to_owned()))
+    else {
+        return false;
+    };
+    let exit_expected_rate = match exit_class {
+        "maker" => exit_schedule["maker_rate"].as_f64(),
+        "taker" => exit_schedule["taker_rate"].as_f64(),
+        _ => None,
+    };
+    if exit_ref["timestamp_ms"].as_u64() != Some(exit_timestamp)
+        || exit_ref["fee_currency"].as_str() != Some(quote_currency)
+        || !exit_ref["fee_currency_conversion"].is_null()
+        || exit_expected_rate != Some(exit_rate)
+        || !fee_schedule_covers(exit_schedule, exit_timestamp)
+    {
+        return false;
+    }
+    counterfactual_fee_fills_match_schedules(value, quote_currency, &schedule_map)
+}
+
+fn counterfactual_fee_fills_match_schedules(
+    value: &Value,
+    quote_currency: &str,
+    schedules: &BTreeMap<(String, String), &Value>,
+) -> bool {
+    let (Some(entry_fills), Some(exit_fills)) = (
+        value["entry_context"]["entry_fill_links"].as_array(),
+        value["exit_fill_evidence"]["fills"].as_array(),
+    ) else {
+        return false;
+    };
+    if entry_fills.is_empty() || exit_fills.is_empty() {
+        return false;
+    }
+    entry_fills
+        .iter()
+        .all(|fill| counterfactual_fee_fill_matches_schedule(fill, quote_currency, schedules, true))
+        && exit_fills.iter().all(|fill| {
+            counterfactual_fee_fill_matches_schedule(fill, quote_currency, schedules, false)
+        })
+}
+
+fn counterfactual_fee_fill_matches_schedule(
+    fill: &Value,
+    quote_currency: &str,
+    schedules: &BTreeMap<(String, String), &Value>,
+    require_timestamp_coverage: bool,
+) -> bool {
+    let (Some(id), Some(version)) = (
+        fill["paper_exchange_fee_schedule_id"].as_str(),
+        fill["paper_exchange_fee_schedule_version"].as_str(),
+    ) else {
+        return false;
+    };
+    let Some(schedule) = schedules.get(&(id.to_owned(), version.to_owned())) else {
+        return false;
+    };
+    let (Some(pm_fee), Some(paper_fee), Some(currency), Some(paper_currency), Some(class)) = (
+        fill["fee_amount"].as_f64(),
+        fill["paper_exchange_fee_amount"].as_f64(),
+        fill["fee_currency"].as_str(),
+        fill["paper_exchange_fee_currency"].as_str(),
+        fill["paper_exchange_fee_order_class"].as_str(),
+    ) else {
+        return false;
+    };
+    let expected_rate = match class {
+        "maker" => schedule["maker_rate"].as_f64(),
+        "taker" => schedule["taker_rate"].as_f64(),
+        _ => None,
+    };
+    let Some(rate) = expected_rate else {
+        return false;
+    };
+    let timestamp = if require_timestamp_coverage {
+        fill["timestamp_ms"].as_u64()
+    } else {
+        None
+    };
+    pm_fee.is_finite()
+        && paper_fee.is_finite()
+        && paper_fee < 0.0
+        && (pm_fee.abs() - paper_fee.abs()).abs()
+            <= 1e-9 * pm_fee.abs().max(paper_fee.abs()).max(1.0)
+        && currency == quote_currency
+        && paper_currency == quote_currency
+        && valid_counterfactual_exit_fee_rate(rate)
+        && (!require_timestamp_coverage
+            || timestamp.is_some_and(|timestamp| fee_schedule_covers(schedule, timestamp)))
 }
 
 fn gross_executable_excursion_extrema(
@@ -2351,8 +2609,30 @@ impl DurableTradeWhatIfReplay {
         let mut prior_crossing = None;
         for crossing in &threshold_crossings {
             let timestamp = crossing["timestamp_ms"].as_u64()?;
-            if prior_crossing.is_some_and(|prior| timestamp < prior)
+            let threshold = crossing["threshold_percent"].as_f64()?;
+            let observed = crossing["observed_net_return_percent"].as_f64()?;
+            let expected_quote_side = if direction > 0.0 { "bid" } else { "ask" };
+            let threshold_contract_valid = match crossing["threshold_type"].as_str()? {
+                "stop_loss" => {
+                    threshold < 0.0
+                        && crossing["threshold_comparator"].as_str() == Some("less_than_or_equal")
+                        && observed <= threshold
+                }
+                "take_profit" => {
+                    threshold > 0.0
+                        && crossing["threshold_comparator"].as_str()
+                            == Some("greater_than_or_equal")
+                        && observed >= threshold
+                }
+                _ => false,
+            };
+            if crossing["schema_version"].as_u64() != Some(1)
+                || timestamp < entry_timestamp_ms
+                || timestamp > exit_timestamp_ms
+                || prior_crossing.is_some_and(|prior| timestamp < prior)
                 || crossing["position_path_epoch"].as_str() != Some(path_epoch)
+                || crossing["quote_side"].as_str() != Some(expected_quote_side)
+                || !threshold_contract_valid
                 || !valid_evidence_identifier(crossing["quote_source_system"].as_str())
                 || !valid_evidence_identifier(crossing["quote_source_epoch"].as_str())
                 || crossing["quote_source_cursor"]
@@ -2479,6 +2759,7 @@ impl DurableTradeWhatIfReplay {
         if !net_return_percent.is_finite() {
             return false;
         }
+        let expected_quote_side = if self.direction > 0.0 { "bid" } else { "ask" };
         while let Some(crossing) = self
             .threshold_crossings
             .get(self.matched_threshold_crossings)
@@ -2491,8 +2772,15 @@ impl DurableTradeWhatIfReplay {
                 break;
             }
             if crossing["quote_source_epoch"] != sample["quote_source_epoch"]
+                || crossing["quote_source_system"] != sample["quote_source_system"]
                 || crossing["quote_source_cursor"] != sample["quote_source_cursor"]
                 || crossing["quote_source_record_id"] != sample["quote_source_record_id"]
+                || crossing["quote_side"].as_str() != Some(expected_quote_side)
+                || crossing["close_mark"].as_f64().is_none_or(|mark| {
+                    !mark.is_finite()
+                        || (mark - executable).abs()
+                            > 1e-12 * mark.abs().max(executable.abs()).max(1.0)
+                })
             {
                 return false;
             }
@@ -2766,9 +3054,10 @@ fn validate_durable_replay_fills(
                 || event["source_record_id"].as_str() != Some(schedule.source_record_id.as_str())
                 || fill["paper_exchange_fee_currency"].as_str() != Some(quote_currency)
                 || currency != quote_currency
-                || !fee.is_finite() || fee < 0.0
-                || !paper_fee.is_finite() || paper_fee < 0.0
-                || (fee.abs()-paper_fee).abs() > 1e-9 * fee.abs().max(paper_fee).max(1.0)
+                || !fee.is_finite()
+                || !paper_fee.is_finite() || paper_fee >= 0.0
+                || (fee.abs() - paper_fee.abs()).abs()
+                    > 1e-9 * fee.abs().max(paper_fee.abs()).max(1.0)
                 || !valid_counterfactual_exit_fee_rate(rate)
                 || rate != expected_rate
                 || schedule.source_timestamp_ms > timestamp
@@ -2870,7 +3159,14 @@ fn entry_fee_quote(entry: &Value, quote_currency: Option<&str>) -> Option<f64> {
         .collect::<Vec<_>>();
     let linked_fee_total = fill_links
         .iter()
-        .filter_map(|fill| fill["fee_amount"].as_f64())
+        .map(|fill| {
+            fill["fee_amount"]
+                .as_f64()
+                .filter(|fee| fee.is_finite())
+                .map(f64::abs)
+        })
+        .collect::<Option<Vec<_>>>()?
+        .into_iter()
         .sum::<f64>();
     let reported_fees = entry["fees"].as_f64()?;
     if fee_currencies.is_empty()
@@ -2905,7 +3201,7 @@ fn entry_fee_quote(entry: &Value, quote_currency: Option<&str>) -> Option<f64> {
                 || fill["fee_currency"].as_str() != Some(quote_currency)
                 || fill["fee_amount"]
                     .as_f64()
-                    .is_none_or(|amount| !amount.is_finite() || amount < 0.0)
+                    .is_none_or(|amount| !amount.is_finite())
         })
     {
         return None;
@@ -2949,7 +3245,7 @@ fn entry_fill_timing(
             || link["fee_known"].as_bool() != Some(true)
             || link["fee_amount"]
                 .as_f64()
-                .is_none_or(|fee| !fee.is_finite() || fee < 0.0)
+                .is_none_or(|fee| !fee.is_finite())
         {
             return None;
         }
@@ -3066,6 +3362,16 @@ fn parse_quote(value: &Value) -> Option<Quote> {
 
 fn is_supported_quote_path(value: &Value) -> bool {
     value.as_array().is_some() || value["encoding"].as_str() == Some("executable_quote_path:v1")
+}
+
+pub(crate) fn observation_has_complete_executable_paths(value: &Value) -> bool {
+    value["pre_exit_price_path_evidence"]["complete"].as_bool() == Some(true)
+        && value["price_path_evidence"]["complete"].as_bool() == Some(true)
+        && ["pre_exit_price_path", "price_path"].iter().all(|key| {
+            executable_quote_path(&value[*key]).is_some_and(|quotes| {
+                !quotes.is_empty() && quotes.iter().all(|quote| parse_quote(quote).is_some())
+            })
+        })
 }
 
 fn executable_quote_path(value: &Value) -> Option<Vec<Value>> {
@@ -4067,14 +4373,48 @@ fn score_with_hold_duration(
     samples: &[ReplayObservation],
     parameters: ProfitProtectionParameters,
     maximum_holding_duration_days: Option<f64>,
-) -> Option<f64> {
+) -> Option<CandidateTrainingScore> {
     let returns = samples
         .iter()
         .map(|sample| {
             replay_net_return_with_hold_duration(sample, parameters, maximum_holding_duration_days)
         })
         .collect::<Option<Vec<_>>>()?;
-    (!returns.is_empty()).then(|| returns.iter().sum::<f64>() / returns.len() as f64)
+    if returns.is_empty() {
+        return None;
+    }
+    let mean = returns.iter().sum::<f64>() / returns.len() as f64;
+    let risk_adjusted = if returns.len() > 1 {
+        let variance = returns
+            .iter()
+            .map(|value| (value - mean).powi(2))
+            .sum::<f64>()
+            / (returns.len() - 1) as f64;
+        (variance.is_finite() && variance > 0.0)
+            .then(|| mean / variance.sqrt())
+            .filter(|score| score.is_finite())
+    } else {
+        None
+    };
+    mean.is_finite().then_some(CandidateTrainingScore {
+        mean,
+        risk_adjusted,
+    })
+}
+
+fn candidate_training_score_improves(
+    candidate: CandidateTrainingScore,
+    current: &CandidateScore,
+) -> bool {
+    let Some(candidate_risk_adjusted) = candidate.risk_adjusted else {
+        return false;
+    };
+    let Some(current_risk_adjusted) = current.training_risk_adjusted else {
+        return false;
+    };
+    candidate_risk_adjusted > current_risk_adjusted + f64::EPSILON
+        || ((candidate_risk_adjusted - current_risk_adjusted).abs() <= f64::EPSILON
+            && candidate.mean > current.training_mean + f64::EPSILON)
 }
 
 fn baseline_score(samples: &[ReplayObservation]) -> Option<f64> {
@@ -4642,7 +4982,7 @@ mod tests {
             "taker_rate":0.001
         });
         observation["entry_context"]["entry_fill_links"][0]["paper_exchange_fee_amount"] =
-            serde_json::json!(0.01);
+            serde_json::json!(-0.01);
         observation["entry_context"]["entry_fill_links"][0]["paper_exchange_fee_currency"] =
             serde_json::json!("USDT");
         observation["entry_context"]["entry_fill_links"][0]["paper_exchange_fee_schedule_id"] =
@@ -4658,7 +4998,7 @@ mod tests {
             "fee_known":true,
             "timestamp_ms":exit_timestamp,
             "fee_currency":"USDT",
-            "paper_exchange_fee_amount":0.01,
+            "paper_exchange_fee_amount":-0.01,
             "paper_exchange_fee_currency":"USDT",
             "paper_exchange_fee_schedule_id":schedule_id,
             "paper_exchange_fee_schedule_version":schedule_version,
@@ -4711,6 +5051,8 @@ mod tests {
             serde_json::json!(5.0);
         observation["horizon_ms"] = serde_json::json!(30_000);
         observation["observed_at_ms"] = serde_json::json!(exit_timestamp + 30_000);
+        observation["pre_exit_price_path"][0]["bid"] = serde_json::json!(99.0);
+        observation["pre_exit_price_path"][0]["ask"] = serde_json::json!(99.02);
         for (index, quote) in observation["price_path"]
             .as_array_mut()
             .unwrap()
@@ -4742,9 +5084,27 @@ mod tests {
             serde_json::Value::Array(Vec::new());
         add_synthetic_fee_schedule_attribution(&mut observation);
         let pre = observation["pre_exit_price_path"].as_array().unwrap()[0].clone();
+        let pre_bid = pre["bid"].as_f64().unwrap();
+        let entry_price = observation["entry_context"]["average_price"]
+            .as_f64()
+            .unwrap();
+        let quantity = observation["entry_context"]["quantity"].as_f64().unwrap();
+        let entry_fees = observation["entry_context"]["fees"].as_f64().unwrap();
+        let observed_net_return =
+            ((pre_bid - entry_price) * quantity - entry_fees - pre_bid * quantity * 0.001)
+                / (entry_price * quantity)
+                * 100.0;
         observation["pre_exit_price_path_evidence"]["threshold_crossings"] = serde_json::json!([{
-            "threshold_type":"stop_loss","timestamp_ms":pre["timestamp"],
+            "schema_version":1,
+            "threshold_type":"stop_loss",
+            "threshold_source":"entry_profile",
+            "threshold_percent":-0.5,
+            "observed_net_return_percent":observed_net_return,
+            "threshold_comparator":"less_than_or_equal",
+            "timestamp_ms":pre["timestamp"],
             "position_path_epoch":pre["epoch"],
+            "quote_side":"bid",
+            "close_mark":pre["bid"],
             "quote_source_system":pre["quote_source_system"],
             "quote_source_epoch":pre["quote_source_epoch"],
             "quote_source_cursor":pre["quote_source_cursor"],
@@ -4820,6 +5180,18 @@ mod tests {
             1
         );
         assert!(first["candidate_exit"]["quote_source_record_id"].is_string());
+        assert!(
+            run_durable_what_if(
+                &context,
+                &metadata,
+                &samples[..samples.len() - 1],
+                candidate,
+            )
+            .is_none()
+        );
+        let mut missing_interval = samples.clone();
+        missing_interval.remove(1);
+        assert!(run_durable_what_if(&context, &metadata, &missing_interval, candidate).is_none());
 
         let mut incomplete = metadata.clone();
         incomplete["history_complete"] = Value::Bool(false);
@@ -4837,6 +5209,16 @@ mod tests {
         missing_fee["counterfactual_exit_fee_attribution"]["fee_schedules"] =
             Value::Array(Vec::new());
         assert!(run_durable_what_if(&missing_fee, &metadata, &samples, candidate).is_none());
+        let mut positive_paper_fee = context.clone();
+        positive_paper_fee["entry_context"]["entry_fill_links"][0]["paper_exchange_fee_amount"] =
+            serde_json::json!(0.01);
+        assert!(run_durable_what_if(&positive_paper_fee, &metadata, &samples, candidate).is_none());
+        let mut mismatched_paper_fee = context.clone();
+        mismatched_paper_fee["entry_context"]["entry_fill_links"][0]["paper_exchange_fee_amount"] =
+            serde_json::json!(-0.02);
+        assert!(
+            run_durable_what_if(&mismatched_paper_fee, &metadata, &samples, candidate).is_none()
+        );
         let mut missing_fx = context.clone();
         missing_fx["counterfactual_exit_fee_attribution"]["exit_fee_schedule_ref"]["fee_currency"] =
             serde_json::json!("BTC");
@@ -4851,6 +5233,34 @@ mod tests {
         bad_threshold["pre_exit_price_path_evidence"]["threshold_crossings"][0]["quote_source_record_id"] =
             serde_json::json!("wrong-source-row");
         assert!(run_durable_what_if(&bad_threshold, &metadata, &samples, candidate).is_none());
+        let mut wrong_crossing_side = context.clone();
+        wrong_crossing_side["pre_exit_price_path_evidence"]["threshold_crossings"][0]["quote_side"] =
+            serde_json::json!("ask");
+        assert!(
+            run_durable_what_if(&wrong_crossing_side, &metadata, &samples, candidate).is_none()
+        );
+        let mut false_crossing = context.clone();
+        false_crossing["pre_exit_price_path_evidence"]["threshold_crossings"][0]["observed_net_return_percent"] =
+            serde_json::json!(-0.1);
+        assert!(run_durable_what_if(&false_crossing, &metadata, &samples, candidate).is_none());
+        let mut crossing_after_close = context.clone();
+        crossing_after_close["pre_exit_price_path_evidence"]["threshold_crossings"][0]["timestamp_ms"] =
+            serde_json::json!(context["exit_timestamp_ms"].as_u64().unwrap() + 1);
+        assert!(
+            run_durable_what_if(&crossing_after_close, &metadata, &samples, candidate).is_none()
+        );
+        let mut crossing_source_system_mismatch = context.clone();
+        crossing_source_system_mismatch["pre_exit_price_path_evidence"]["threshold_crossings"][0]
+            ["quote_source_system"] = serde_json::json!("different-source");
+        assert!(
+            run_durable_what_if(
+                &crossing_source_system_mismatch,
+                &metadata,
+                &samples,
+                candidate,
+            )
+            .is_none()
+        );
     }
 
     #[test]
@@ -4860,6 +5270,17 @@ mod tests {
         for side in ["buy", "sell"] {
             let mut side_context = context.clone();
             side_context["side"] = serde_json::json!(side);
+            if side == "buy" {
+                let pre_exit_quote = &samples[0];
+                let crossing =
+                    &mut side_context["pre_exit_price_path_evidence"]["threshold_crossings"][0];
+                crossing["threshold_type"] = serde_json::json!("take_profit");
+                crossing["threshold_percent"] = serde_json::json!(0.5);
+                crossing["observed_net_return_percent"] = serde_json::json!(0.87098);
+                crossing["threshold_comparator"] = serde_json::json!("greater_than_or_equal");
+                crossing["quote_side"] = serde_json::json!("ask");
+                crossing["close_mark"] = pre_exit_quote["ask"].clone();
+            }
             let mut replay = DurableTradeWhatIfReplay::new_with_maximum_holding_duration(
                 &side_context,
                 &metadata,
@@ -4874,6 +5295,27 @@ mod tests {
             }
             let result = replay.finish().unwrap();
             assert_eq!(result["learning_eligible"], false);
+            let expected_price = if side == "sell" { 99.0 } else { 100.12 };
+            let expected_reason = if side == "sell" {
+                "stop_loss"
+            } else {
+                "profit_protection"
+            };
+            let actual_price = result["candidate_exit"]["price"].as_f64().unwrap();
+            assert!((actual_price - expected_price).abs() <= 1e-12);
+            assert_eq!(result["candidate_exit"]["reason"], expected_reason);
+            let direction = if side == "sell" { 1.0 } else { -1.0 };
+            let expected_net =
+                ((actual_price - 100.0) * direction - 0.01 - actual_price * 0.001) / 100.0 * 100.0;
+            assert!(
+                (result["candidate_replay_net_return_percent"]
+                    .as_f64()
+                    .unwrap()
+                    - expected_net)
+                    .abs()
+                    < 1e-12,
+                "replay includes linked entry fee and sourced counterfactual exit fee"
+            );
             assert_eq!(
                 result["baseline_policy"]["maximum_holding_duration_days"],
                 5.0
@@ -5068,6 +5510,215 @@ mod tests {
             .find(|quote| quote.bid == 100.60)
             .unwrap();
         assert!((replay_quote_return(&sample, excursion_quote).unwrap() - 0.4894).abs() < 1e-8);
+    }
+
+    #[test]
+    fn paper_exchange_fee_amount_requires_signed_negative_magnitude_match() {
+        let mut observation = synthetic_observations(PathCase::TrainingAndHoldoutImprove).remove(0);
+        add_synthetic_fee_schedule_attribution(&mut observation);
+        assert!(parse_observation(&observation, "BTC-USDT", "live-momentum", u64::MAX).is_some());
+
+        let mut positive_entry_fee = observation.clone();
+        positive_entry_fee["entry_context"]["entry_fill_links"][0]["paper_exchange_fee_amount"] =
+            serde_json::json!(0.01);
+        assert!(
+            parse_observation(&positive_entry_fee, "BTC-USDT", "live-momentum", u64::MAX).is_none()
+        );
+
+        let mut mismatched_entry_fee = observation.clone();
+        mismatched_entry_fee["entry_context"]["entry_fill_links"][0]["paper_exchange_fee_amount"] =
+            serde_json::json!(-0.02);
+        assert!(
+            parse_observation(&mismatched_entry_fee, "BTC-USDT", "live-momentum", u64::MAX)
+                .is_none()
+        );
+
+        let mut positive_exit_fee = observation.clone();
+        positive_exit_fee["exit_fill_evidence"]["fills"][0]["paper_exchange_fee_amount"] =
+            serde_json::json!(0.01);
+        assert!(
+            parse_observation(&positive_exit_fee, "BTC-USDT", "live-momentum", u64::MAX).is_none()
+        );
+
+        let mut mismatched_exit_fee = observation;
+        mismatched_exit_fee["exit_fill_evidence"]["fills"][0]["paper_exchange_fee_amount"] =
+            serde_json::json!(-0.02);
+        assert!(
+            parse_observation(&mismatched_exit_fee, "BTC-USDT", "live-momentum", u64::MAX)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn raw_fee_source_coverage_accepts_signed_fees_and_compacted_paths() {
+        let mut observation = synthetic_observations(PathCase::TrainingAndHoldoutImprove).remove(0);
+        add_synthetic_fee_schedule_attribution(&mut observation);
+        observation["entry_context"]["entry_fill_links"][0]["fee_amount"] =
+            serde_json::json!(-0.01);
+
+        let assess = |row: &Value| {
+            unavailable_exit_policy_assessment(
+                std::iter::once(row),
+                "BTC-USDT",
+                "live-momentum",
+                u64::MAX,
+            )
+        };
+        let raw = assess(&observation);
+        assert_eq!(
+            raw.metrics.coverage["counterfactual_exit_fee_schedule_source_coverage_percent"]
+                .sample_count,
+            1
+        );
+        assert_eq!(
+            raw.metrics.coverage["entry_fee_source_coverage_percent"].sample_count,
+            1
+        );
+        let mut positive_paper_fee = observation.clone();
+        positive_paper_fee["entry_context"]["entry_fill_links"][0]["paper_exchange_fee_amount"] =
+            serde_json::json!(0.01);
+        assert_eq!(
+            assess(&positive_paper_fee).metrics.coverage
+                ["counterfactual_exit_fee_schedule_source_coverage_percent"]
+                .sample_count,
+            0
+        );
+        let mut mismatched_paper_fee = observation.clone();
+        mismatched_paper_fee["entry_context"]["entry_fill_links"][0]["paper_exchange_fee_amount"] =
+            serde_json::json!(-0.02);
+        assert_eq!(
+            assess(&mismatched_paper_fee).metrics.coverage
+                ["counterfactual_exit_fee_schedule_source_coverage_percent"]
+                .sample_count,
+            0
+        );
+
+        let mut compacted = observation;
+        compacted
+            .as_object_mut()
+            .unwrap()
+            .remove("pre_exit_price_path");
+        compacted.as_object_mut().unwrap().remove("price_path");
+        compacted["durable_path_hydration"] = serde_json::json!({"schema_version":1});
+        let compact = assess(&compacted);
+        assert_eq!(
+            compact.metrics.coverage["counterfactual_exit_fee_schedule_source_coverage_percent"]
+                .sample_count,
+            1
+        );
+        assert_eq!(
+            compact.metrics.coverage["entry_fee_source_coverage_percent"].sample_count,
+            1
+        );
+    }
+
+    #[test]
+    fn producer_fee_attribution_shape_counts_compacted_raw_source_coverage() {
+        let schedule = serde_json::json!({
+            "source_schema_version":"paper_exchange_financial_evidence:v1",
+            "source_event_id":"paper-fee-schedule:fixture-fee-schedule:v1:BTC-USDT",
+            "source_system":"paper_exchange_simulator_configuration",
+            "source_epoch":"fixture-paper-epoch",
+            "source_cursor":500,
+            "source_record_id":"configured-fee-schedule:fixture-fee-schedule:v1:BTC-USDT",
+            "source_timestamp_utc_ms":1_000,
+            "fee_schedule_id":"fixture-fee-schedule",
+            "fee_schedule_version":"v1",
+            "symbol":"BTC-USDT",
+            "effective_from_utc_ms":1_000,
+            "effective_to_utc_ms":null,
+            "maker_rate":0.0008,
+            "taker_rate":0.0001
+        });
+        let make_quote_observation = |timestamp| {
+            serde_json::json!([
+                timestamp,
+                "fixture-fee-schedule",
+                "v1",
+                "taker",
+                0.0001,
+                "USDT"
+            ])
+        };
+        let entry_fill = serde_json::json!({
+            "fill_id":"pm-fill:v1:fixture-entry:1",
+            "timestamp_ms":1_000,
+            "fee_known":true,
+            "fee_amount":-0.01,
+            "fee_currency":"USDT",
+            "paper_exchange_fee_amount":-0.01,
+            "paper_exchange_source_complete":true,
+            "paper_exchange_fee_currency":"USDT",
+            "paper_exchange_fee_schedule_id":"fixture-fee-schedule",
+            "paper_exchange_fee_schedule_version":"v1",
+            "paper_exchange_fee_order_class":"taker"
+        });
+        let exit_fill = serde_json::json!({
+            "fill_id":"pm-fill:v1:fixture-exit:1",
+            "timestamp_ms":2_000,
+            "fee_known":true,
+            "fee_amount":-0.01002,
+            "fee_currency":"USDT",
+            "paper_exchange_fee_amount":-0.01002,
+            "paper_exchange_source_complete":true,
+            "paper_exchange_fee_currency":"USDT",
+            "paper_exchange_fee_schedule_id":"fixture-fee-schedule",
+            "paper_exchange_fee_schedule_version":"v1",
+            "paper_exchange_fee_order_class":"taker"
+        });
+        let mut observation = serde_json::json!({
+            "event_id":"exit-timing:fixture-trade-1",
+            "symbol":"BTC-USDT",
+            "strategy":"live-momentum",
+            "reason":"take-profit",
+            "exit_timestamp_ms":2_000,
+            "observed_at_ms":3_000,
+            "durable_path_hydration":{"schema_version":1},
+            "entry_context":{
+                "fees":0.01,
+                "timestamp_ms":1_000,
+                "entry_fill_costs_complete":true,
+                "entry_fill_ids":["pm-fill:v1:fixture-entry:1"],
+                "entry_fee_currencies":["USDT"],
+                "entry_fill_links":[entry_fill]
+            },
+            "exit_fill_evidence":{"fees_complete":true,"fills":[exit_fill]},
+            "counterfactual_exit_fee_attribution":{
+                "schema_version":1,
+                "fee_schedules":[schedule],
+                "exit_fee_schedule_ref":{
+                    "timestamp_ms":2_000,
+                    "fee_schedule_id":"fixture-fee-schedule",
+                    "fee_schedule_version":"v1",
+                    "exit_order_class":"taker",
+                    "applied_rate":0.0001,
+                    "fee_currency":"USDT",
+                    "fee_currency_conversion":null
+                },
+                "quote_observations":[
+                    make_quote_observation(1_000),
+                    make_quote_observation(1_500),
+                    make_quote_observation(2_000)
+                ]
+            }
+        });
+
+        assert!(counterfactual_exit_fee_contract_complete(&observation));
+        let assessment = unavailable_exit_policy_assessment(
+            std::iter::once(&observation),
+            "BTC-USDT",
+            "live-momentum",
+            u64::MAX,
+        );
+        assert_eq!(
+            assessment.metrics.coverage["counterfactual_exit_fee_schedule_source_coverage_percent"]
+                .sample_count,
+            1
+        );
+        assert_eq!(
+            assessment.metrics.coverage["entry_fee_source_coverage_percent"].sample_count,
+            1
+        );
     }
 
     #[test]
@@ -5567,6 +6218,210 @@ mod tests {
     }
 
     #[test]
+    fn scout_exit_axes_have_learning_grid_and_replay_support() {
+        let strategy = strategy::Strategy::from_name("live-momentum").unwrap();
+        let grids = policy_parameter_grids(strategy);
+        let scout_axes = [
+            "stop_loss_percent",
+            "take_profit_percent",
+            ACTIVATION_KEY,
+            GIVEBACK_KEY,
+            MINIMUM_LOCK_KEY,
+            TRAILING_ACTIVATION_KEY,
+            TRAILING_DISTANCE_KEY,
+            BREAKEVEN_ACTIVATION_KEY,
+        ];
+        let learning_axes = ExitPolicyDimension::ALL
+            .iter()
+            .map(|dimension| dimension.parameter_key())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(learning_axes, scout_axes.into_iter().collect());
+        for key in scout_axes {
+            assert!(
+                grids.contains_key(key),
+                "missing Learning grid for Scout axis {key}"
+            );
+        }
+        assert!(
+            !grids.contains_key("maximum_hold_days"),
+            "maximum hold uses its dedicated duration candidate axis"
+        );
+        assert!(
+            !grids.contains_key("minimum_hold_days"),
+            "minimum hold remains outside the requested maximum-hold exit replay axis"
+        );
+
+        let mut sample = parsed_synthetic(PathCase::TrainingAndHoldoutImprove).remove(0);
+        sample.direction = 1.0;
+        sample.entry_price = 100.0;
+        sample.entry_fees = 0.0;
+        sample.stop_loss_percent = 0.5;
+        sample.take_profit_percent = 0.8;
+        sample.baseline = ProfitProtectionParameters {
+            stop_loss_percent: 0.5,
+            take_profit_percent: 0.8,
+            activation_percent: 0.5,
+            giveback_percent: 0.4,
+            minimum_lock_percent: 0.05,
+            trailing_activation_percent: Some(0.5),
+            trailing_distance_percent: Some(0.3),
+            breakeven_activation_percent: Some(0.5),
+        };
+        sample.path = vec![
+            Quote {
+                timestamp_ms: 10,
+                bid: 100.0,
+                ask: 100.0,
+            },
+            Quote {
+                timestamp_ms: 20,
+                bid: 102.0,
+                ask: 102.0,
+            },
+            Quote {
+                timestamp_ms: 30,
+                bid: 101.5,
+                ask: 101.5,
+            },
+            Quote {
+                timestamp_ms: 40,
+                bid: 99.8,
+                ask: 99.8,
+            },
+        ];
+        sample.counterfactual_exit_fee_attribution =
+            quote_currency_fee_attribution(0.0, &[10, 20, 30, 40]);
+        let candidates = empirical_policy_candidates(std::slice::from_ref(&sample), &grids);
+        for dimension in ExitPolicyDimension::ALL {
+            assert!(
+                !candidates.values(dimension).is_empty(),
+                "Scout axis {} has no empirical Learning candidates",
+                dimension.parameter_key()
+            );
+        }
+
+        let replay_reason = |prices: &[f64], parameters: ProfitProtectionParameters| {
+            let mut replay = sample.clone();
+            replay.path = prices
+                .iter()
+                .enumerate()
+                .map(|(index, price)| Quote {
+                    timestamp_ms: 10 + index as u64 * 10,
+                    bid: *price,
+                    ask: *price,
+                })
+                .collect();
+            replay.counterfactual_exit_fee_attribution = quote_currency_fee_attribution(
+                0.0,
+                &replay
+                    .path
+                    .iter()
+                    .map(|quote| quote.timestamp_ms)
+                    .collect::<Vec<_>>(),
+            );
+            replay_outcome(&replay, parameters).unwrap().exit_reason
+        };
+        let quiet = ProfitProtectionParameters {
+            stop_loss_percent: 50.0,
+            take_profit_percent: 50.0,
+            activation_percent: 50.0,
+            giveback_percent: 50.0,
+            minimum_lock_percent: 0.0,
+            trailing_activation_percent: None,
+            trailing_distance_percent: None,
+            breakeven_activation_percent: None,
+        };
+        assert_eq!(
+            replay_reason(
+                &[100.0, 99.0],
+                ProfitProtectionParameters {
+                    stop_loss_percent: 0.5,
+                    ..quiet
+                }
+            ),
+            ReplayExitReason::StopLoss
+        );
+        assert_eq!(
+            replay_reason(
+                &[100.0, 101.0],
+                ProfitProtectionParameters {
+                    take_profit_percent: 0.8,
+                    ..quiet
+                }
+            ),
+            ReplayExitReason::TakeProfit
+        );
+        assert_eq!(
+            replay_reason(
+                &[100.0, 101.0, 100.5],
+                ProfitProtectionParameters {
+                    activation_percent: 0.5,
+                    giveback_percent: 0.4,
+                    ..quiet
+                }
+            ),
+            ReplayExitReason::ProfitProtection
+        );
+        assert_eq!(
+            replay_reason(
+                &[100.0, 102.0, 101.5],
+                ProfitProtectionParameters {
+                    trailing_activation_percent: Some(0.5),
+                    trailing_distance_percent: Some(0.3),
+                    ..quiet
+                }
+            ),
+            ReplayExitReason::TrailingStop
+        );
+        assert_eq!(
+            replay_reason(
+                &[100.0, 102.0, 99.8],
+                ProfitProtectionParameters {
+                    breakeven_activation_percent: Some(0.5),
+                    ..quiet
+                }
+            ),
+            ReplayExitReason::BreakevenProtection
+        );
+
+        let hold_strategy = "rsi2-oversold-rebound";
+        let (default_hold, min_hold, max_hold, _) = maximum_hold_days_spec(hold_strategy)
+            .expect("Scout maximum-hold axis is in the strategy catalog");
+        sample.entry_timestamp_ms = Some(10);
+        sample.maximum_holding_duration_days = Some(default_hold);
+        let hold_candidates =
+            maximum_hold_duration_candidates(std::slice::from_ref(&sample), hold_strategy);
+        assert!(!hold_candidates.is_empty());
+        assert!(hold_candidates.iter().all(|days| {
+            valid_maximum_hold_days(hold_strategy, *days) && *days >= min_hold && *days <= max_hold
+        }));
+        let hold_days = hold_candidates[0];
+        let hold_ms = hold_duration_days_to_ms(hold_days).unwrap();
+        let entry_timestamp = 10;
+        sample.entry_timestamp_ms = Some(entry_timestamp);
+        sample.path = vec![
+            Quote {
+                timestamp_ms: entry_timestamp,
+                bid: 100.0,
+                ask: 100.0,
+            },
+            Quote {
+                timestamp_ms: entry_timestamp + hold_ms,
+                bid: 100.1,
+                ask: 100.1,
+            },
+        ];
+        sample.counterfactual_exit_fee_attribution =
+            quote_currency_fee_attribution(0.0, &[entry_timestamp, entry_timestamp + hold_ms]);
+        assert_eq!(
+            replay_outcome_with_hold_duration(&sample, quiet, Some(hold_days))
+                .unwrap()
+                .exit_reason,
+            ReplayExitReason::MaximumHold
+        );
+    }
+
+    #[test]
     fn strategies_without_stop_or_target_specs_keep_baselines_but_do_not_search_them() {
         let strategy = strategy::Strategy::from_name("dated-futures-carry").unwrap();
         let grids = policy_parameter_grids(strategy);
@@ -6047,6 +6902,62 @@ mod tests {
             assert_eq!(direction.hold_improvement_positive_rate, 0.6);
             assert_eq!(direction.actual_exit_reason_counts, [4, 0, 1]);
         }
+    }
+
+    #[test]
+    fn candidate_training_score_uses_net_quote_path_risk_adjustment() {
+        let samples = parsed_synthetic(PathCase::TrainingAndHoldoutImprove);
+        let training = &samples[..30];
+        let parameters = training[0].baseline;
+        let hold_duration = baseline_maximum_hold_duration(training);
+        let score = score_with_hold_duration(training, parameters, hold_duration)
+            .expect("complete training paths produce a mean score");
+        let returns = training
+            .iter()
+            .map(|sample| {
+                replay_net_return_with_hold_duration(sample, parameters, hold_duration).unwrap()
+            })
+            .collect::<Vec<_>>();
+        let mean = returns.iter().sum::<f64>() / returns.len() as f64;
+        let variance = returns
+            .iter()
+            .map(|value| (value - mean).powi(2))
+            .sum::<f64>()
+            / (returns.len() - 1) as f64;
+        let expected = mean / variance.sqrt();
+        assert!((score.mean - mean).abs() < 1e-12);
+        assert!((score.risk_adjusted.unwrap() - expected).abs() < 1e-12);
+        let constant_training = [training[0].clone(), training[0].clone()];
+        let unavailable = score_with_hold_duration(&constant_training, parameters, hold_duration)
+            .expect("constant executable paths still have a mean return");
+        assert!(unavailable.risk_adjusted.is_none());
+
+        let current = CandidateScore {
+            parameters,
+            maximum_holding_duration_days: hold_duration,
+            training_mean: 0.20,
+            training_risk_adjusted: Some(0.8),
+        };
+        assert!(
+            candidate_training_score_improves(
+                CandidateTrainingScore {
+                    mean: 0.10,
+                    risk_adjusted: Some(0.9),
+                },
+                &current,
+            ),
+            "candidate ranking uses path-derived risk adjustment before mean-return tie-break"
+        );
+        assert!(
+            !candidate_training_score_improves(
+                CandidateTrainingScore {
+                    mean: 0.30,
+                    risk_adjusted: None,
+                },
+                &current,
+            ),
+            "unavailable risk adjustment is not imputed as zero or accepted as an improvement"
+        );
     }
 
     #[test]

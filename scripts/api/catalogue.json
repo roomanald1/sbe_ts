@@ -3,8 +3,10 @@
     "summary": "/summary",
     "profiles": "/profiles",
     "decision-snapshot": "/decision-snapshot",
+    "decision-funnel": "/decision-funnel",
     "evidence-requests": "/evidence-requests",
-    "evidence-gains": "/evidence-gains"
+    "evidence-gains": "/evidence-gains",
+    "scout-feedback-ingress": "/scout-feedback-ingress"
   },
   "autotrader": {
     "status": "/positions/auto-trader",
@@ -42,6 +44,7 @@
   },
   "paper_exchange": {
     "financial-evidence": "/internal/financial/evidence",
-    "market-mark": "/internal/market-mark"
+    "market-mark": "/internal/market-mark",
+    "market-mark-evidence": "/internal/market-mark-evidence"
   }
 }

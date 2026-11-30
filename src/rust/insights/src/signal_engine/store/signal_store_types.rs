@@ -98,6 +98,32 @@ pub struct AutoTraderFunnelWindow {
     pub reason_counts: Vec<AutoTraderFunnelGroupCount>,
     pub truncated: bool,
     pub omitted_groups_by_dimension: BTreeMap<String, u64>,
+    pub decision_audit_loss_watermark: DecisionAuditLossWatermarkSummary,
+}
+
+/// Queue-loss telemetry is a separate source population from funnel audit events.
+#[derive(Clone, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DecisionAuditLossWatermarkSummary {
+    /// `complete`, `partial`, `stale`, or `unavailable`.
+    pub status: &'static str,
+    pub source_timestamp_ms: Option<u64>,
+    pub sample_age_ms: Option<u64>,
+    pub stale_after_ms: u64,
+    pub observed_at_ms: Option<u64>,
+    pub queue_started_at_ms: Option<u64>,
+    /// Bounds carried by the watermark itself; these need not match the funnel window.
+    pub source_window_duration_ms: Option<u64>,
+    pub source_window_start_ms: Option<u64>,
+    pub source_window_coverage_start_ms: Option<u64>,
+    pub source_window_end_ms: Option<u64>,
+    pub dropped_events: Option<u64>,
+    pub coalesced_decisions: Option<u64>,
+    pub source_window_complete: Option<bool>,
+    pub retained_loss_events: Option<u64>,
+    pub retained_loss_history_capacity: Option<u64>,
+    pub retained_loss_history_truncated_through_ms: Option<u64>,
+    pub source_window_history_truncated_through_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize)]

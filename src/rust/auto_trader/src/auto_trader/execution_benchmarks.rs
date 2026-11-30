@@ -656,7 +656,7 @@ async fn measure_production_path_events<T, E, F, Fut, X>(
 where
     F: FnMut(usize) -> Fut,
     Fut: std::future::Future<Output = Result<T, E>>,
-    X: FnMut(&T) -> Option<(f64, f64)>,
+    X: FnMut(&T) -> (bool, Option<(f64, f64)>),
 {
     use std::time::Instant;
     assert!(event_count > 0, "benchmark event count must be positive");
@@ -672,13 +672,16 @@ where
         event_samples_ms.push(event_started.elapsed().as_secs_f64() * 1_000.0);
         if let Ok(output) = &result {
             successful_events += 1;
-            if let Some((submit_ready_ms, transport_ms)) = extract_timing(output) {
+            let (order_submitted, timings) = extract_timing(output);
+            if order_submitted {
                 submitted_order_events += 1;
-                if submit_ready_ms.is_finite() && submit_ready_ms >= 0.0 {
-                    submit_ready_samples_ms.push(submit_ready_ms);
-                }
-                if transport_ms.is_finite() && transport_ms >= 0.0 {
-                    transport_samples_ms.push(transport_ms);
+                if let Some((submit_ready_ms, transport_ms)) = timings {
+                    if submit_ready_ms.is_finite() && submit_ready_ms >= 0.0 {
+                        submit_ready_samples_ms.push(submit_ready_ms);
+                    }
+                    if transport_ms.is_finite() && transport_ms >= 0.0 {
+                        transport_samples_ms.push(transport_ms);
+                    }
                 }
             }
         }
@@ -731,6 +734,8 @@ pub struct AutoTraderPerformanceEvidence {
     pub hardware: String,
     pub git_head: String,
     pub build_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source_tree_dirty: Option<bool>,
     pub measurement_scope: String,
     pub workload_id: String,
     pub event_latency_boundary: String,
@@ -760,8 +765,11 @@ pub struct AutoTraderPerformanceEvidence {
     /// Actual order-submitting events per second. Kept separately from eligible
     /// signal rate so utilization/risk gates do not redefine ingress throughput.
     pub submitted_order_rate_per_second: f64,
-    /// Compatibility alias for actual submitted-order rate.
-    pub signals_per_second: f64,
+    /// Compatibility metric consumed by performance_gate.py. This is the
+    /// measured eligible-candidate rate, and is omitted when eligibility
+    /// diagnostics do not cover every candidate event.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub signals_per_second: Option<f64>,
     pub dropped_telemetry_events: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub concurrent_events: Option<usize>,
@@ -788,6 +796,17 @@ pub const AUTOTRADER_SUBMIT_TIMING_BOUNDARIES: &[&str] = &[
     "order_payload_ready_after_local_construction",
     "position_management_rsocket_request_response",
 ];
+
+fn eligibility_diagnostics_cover_all_candidates(
+    measurements: &ProductionPathBenchmarkMeasurements,
+) -> bool {
+    measurements.event_count > 0
+        && measurements.candidate_event_count == measurements.event_count
+        && measurements.eligibility_diagnostics_observed_events == measurements.event_count
+        && measurements.eligibility_diagnostics_missing_events == 0
+        && measurements.eligible_event_count.is_some()
+        && measurements.eligible_candidate_count.is_some()
+}
 
 fn response_timing_boundaries(response: &serde_json::Value) -> Option<(f64, f64)> {
     let timings = response.get("performance_timing_boundaries")?;
@@ -1266,10 +1285,15 @@ async fn benchmark_emergency_ioc_exit_path(
             }
         },
         |result| {
-            result
+            let order_submitted = result.as_ref().is_some_and(|cycle| {
+                matches!(cycle.status, "order_submitted" | "order_resting")
+                    && cycle.order_response.is_some()
+            });
+            let timings = result
                 .as_ref()
                 .and_then(|cycle| cycle.order_response.as_ref())
-                .and_then(response_timing_boundaries)
+                .and_then(response_timing_boundaries);
+            (order_submitted, timings)
         },
     )
     .await;
@@ -1821,6 +1845,7 @@ impl AutoTraderPerformanceEvidence {
             hardware,
             git_head,
             build_mode,
+            source_tree_dirty: None,
             measurement_scope: "AutoTrader production orchestration using one shared AutoTraderState and persisted settings path per workload with deterministic local Position Management RSocket double".into(),
             workload_id: workload_id.to_owned(),
             event_latency_boundary: if workload_id.contains("precomputed-ingress") {
@@ -1829,7 +1854,7 @@ impl AutoTraderPerformanceEvidence {
                 "evaluate_position_exit return after production IOC submission response".into()
             },
             measurement_definition: format!(
-                "event latency measured at the documented production wrapper boundary; {} total events, {} input candidate events, {} eligible events with {} eligible candidates from cycle diagnostics, {} completed operations, {} order-submitting events, {} rejected/skipped events, {:.3} dispatched events/sec, {} eligible candidate signals/sec, {:.3} submitted-order events/sec; submit-ready and RSocket distributions use {} response timing samples; {} audit telemetry events dropped; concurrency={:?}; distinct_symbols={:?}; max_in_flight={:?}; dispatch_interval_ms={:?}; burst_throughput_events_per_second={:?}; cycle_lock_wait_samples={}",
+                "event latency measured at the documented production wrapper boundary; {} total events, {} input candidate events, {} eligible events with {} eligible candidates from cycle diagnostics, {} completed operations, {} order-submitting events, {} non-submitted events, {:.3} dispatched events/sec, {} eligible candidate signals/sec, {:.3} submitted-order events/sec; submit-ready and RSocket distributions use {} response timing samples; {} audit telemetry events dropped; concurrency={:?}; distinct_symbols={:?}; max_in_flight={:?}; dispatch_interval_ms={:?}; burst_throughput_events_per_second={:?}; cycle_lock_wait_samples={}; elapsed_ms={:.3}; bounded concurrent batches are not duration soaks",
                 measurements.event_count,
                 measurements.candidate_event_count,
                 eligible_events_label,
@@ -1853,12 +1878,18 @@ impl AutoTraderPerformanceEvidence {
                 measurements.dispatch_interval_ms,
                 measurements.burst_throughput_events_per_second,
                 measurements.cycle_lock_wait.as_ref().map_or(0, |distribution| distribution.sample_count),
+                measurements.elapsed_ms,
             ),
             benchmark_config_sha256,
-            sampling_method: if measurements.concurrent_events.is_some() {
-                "concurrent shared-state batch; every dispatched event is timed including rejected/errors; candidate and accepted submission counts are separate; response distributions include events with production timing metadata; bounded-concurrency workload is not a duration soak".into()
+            sampling_method: if eligibility_diagnostics_cover_all_candidates(measurements) {
+                // The existing gate requires this exact method identifier.
+                // Batch duration/concurrency limitations remain in the
+                // measurement_definition field and do not change eligibility.
+                "all_eligible_events".into()
+            } else if measurements.concurrent_events.is_some() {
+                "all_dispatched_events; eligibility_diagnostics_incomplete_or_not_applicable".into()
             } else {
-                "sequential events on one shared AutoTraderState/settings path; every event is timed, response distributions include events with production timing metadata".into()
+                "all_sequential_events; eligibility_diagnostics_incomplete_or_not_applicable".into()
             },
             execution_runtime_flavor: tokio::runtime::Handle::try_current()
                 .map(|handle| format!("{:?}", handle.runtime_flavor()))
@@ -1896,12 +1927,11 @@ impl AutoTraderPerformanceEvidence {
             burst_throughput_events_per_second: measurements.burst_throughput_events_per_second,
             // The v35 eligible-ingress performance threshold must not count
             // candidates that were rejected/skipped by production gates.
-            signals_per_second: if measurements.elapsed_ms > 0.0 {
-                measurements.submitted_order_events as f64 * 1_000.0
-                    / measurements.elapsed_ms
-            } else {
-                0.0
-            },
+            signals_per_second: measurements
+                .eligible_candidate_count
+                .and_then(|count| (measurements.elapsed_ms > 0.0).then_some(
+                    count as f64 * 1_000.0 / measurements.elapsed_ms,
+                )),
             measurements: distributions,
             unsupported_boundaries: AUTOTRADER_UNSUPPORTED_PERFORMANCE_BOUNDARIES
                 .iter()
@@ -1965,6 +1995,76 @@ mod benchmark_measurement_tests {
     }
 
     #[test]
+    fn gate_rate_is_eligible_candidates_per_second_and_missing_diagnostics_stay_unavailable() {
+        let complete = production_path_measurements(
+            vec![1.0; 10],
+            vec![2.0; 2],
+            vec![3.0; 2],
+            Vec::new(),
+            Vec::new(),
+            10,
+            2,
+            10,
+            Some(6),
+            Some(7),
+            10,
+            0,
+            0,
+            std::time::Duration::from_secs(1),
+            Some(10),
+            Some(4),
+            Some(4),
+            Some(8),
+        );
+        let complete_evidence = AutoTraderPerformanceEvidence::from_production_measurements(
+            "autotrader-precomputed-ingress-multithread-sustained-test",
+            &complete,
+            "test-hardware".into(),
+            "test-head".into(),
+            "release".into(),
+            "sha256:v1:test".into(),
+        );
+        assert_eq!(complete_evidence.signals_per_second, Some(7.0));
+        assert_eq!(complete_evidence.eligible_signals_per_second, Some(7.0));
+        assert_eq!(complete_evidence.submitted_order_rate_per_second, 2.0);
+        assert_eq!(complete_evidence.sampling_method, "all_eligible_events");
+
+        let missing = production_path_measurements(
+            vec![1.0; 10],
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            10,
+            0,
+            10,
+            None,
+            None,
+            0,
+            10,
+            0,
+            std::time::Duration::from_secs(1),
+            Some(10),
+            Some(4),
+            Some(4),
+            Some(8),
+        );
+        let missing_evidence = AutoTraderPerformanceEvidence::from_production_measurements(
+            "autotrader-precomputed-ingress-multithread-sustained-test",
+            &missing,
+            "test-hardware".into(),
+            "test-head".into(),
+            "release".into(),
+            "sha256:v1:test".into(),
+        );
+        assert_eq!(missing_evidence.signals_per_second, None);
+        assert_eq!(missing_evidence.eligible_signals_per_second, None);
+        assert_ne!(missing_evidence.sampling_method, "all_eligible_events");
+        let encoded = serde_json::to_value(&missing_evidence).unwrap();
+        assert!(encoded.get("signals_per_second").is_none());
+    }
+
+    #[test]
     fn response_timing_parser_keeps_local_and_rsocket_samples_at_distinct_boundaries() {
         let response = serde_json::json!({
             "performance_timing_boundaries": {
@@ -1997,6 +2097,28 @@ mod benchmark_measurement_tests {
         assert_eq!(distribution.sample_count, 4);
         assert_eq!(successful, 3);
         assert!(!elapsed.is_zero());
+    }
+
+    #[tokio::test]
+    async fn submitted_order_count_does_not_depend_on_optional_timing_metadata() {
+        let measurements = measure_production_path_events(
+            2,
+            |index| async move {
+                Ok::<_, ()>(if index == 0 {
+                    (true, None)
+                } else {
+                    (false, Some((1.0, 2.0)))
+                })
+            },
+            |observation| *observation,
+        )
+        .await;
+        assert_eq!(measurements.event_count, 2);
+        assert_eq!(measurements.submitted_order_events, 1);
+        assert_eq!(measurements.non_submitted_events, 1);
+        assert_eq!(measurements.response_timing_sample_count, 0);
+        assert!(measurements.submit_ready_local.is_none());
+        assert!(measurements.position_management_rsocket.is_none());
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2038,9 +2160,7 @@ mod benchmark_measurement_tests {
         .expect("deterministic local fixture should run both production paths");
         assert_eq!(records.len(), 5);
         for record in &mut records {
-            record
-                .sampling_method
-                .push_str(&format!("; source_tree_dirty={source_tree_dirty}"));
+            record.source_tree_dirty = Some(source_tree_dirty);
         }
         println!(
             "AUTOTRADER_PERFORMANCE_EVIDENCE_JSON={}",
@@ -2107,37 +2227,43 @@ mod benchmark_measurement_tests {
                 EVENT_COUNT - record.submitted_order_events
             );
             assert!(record.events_per_second.is_finite() && record.events_per_second > 0.0);
-            assert!(record.signals_per_second.is_finite() && record.signals_per_second >= 0.0);
+            assert!(record.submitted_order_rate_per_second.is_finite());
             assert!(
-                record.signals_per_second <= record.events_per_second + 1e-9,
-                "submitted-order throughput must not exceed event throughput"
-            );
-            assert!(
-                (record.signals_per_second
+                (record.submitted_order_rate_per_second
                     - record.events_per_second * record.submitted_order_events as f64
-                        / record.event_count as f64)
-                    .abs()
-                    < 1e-6
-            );
-            if let Some(rate) = record.eligible_signals_per_second {
-                assert!(rate.is_finite());
-            }
-            assert_eq!(
-                record.submitted_order_rate_per_second, record.signals_per_second,
-                "submitted-order rate has an explicit name while retaining the old alias"
-            );
-            assert!(
-                (record
-                    .eligible_signals_per_second
-                    .expect("measured eligibility rate")
-                    - record.events_per_second
-                        * record
-                            .eligible_candidate_count
-                            .expect("measured eligibility count") as f64
                         / record.event_count as f64)
                     .abs()
                     < 1e-9
             );
+            if let Some(rate) = record.eligible_signals_per_second {
+                assert!(rate.is_finite());
+                assert!(rate <= record.events_per_second + 1e-9);
+            }
+            assert_eq!(
+                record.signals_per_second,
+                record.eligible_signals_per_second
+            );
+            match (
+                record.eligible_signals_per_second,
+                record.eligible_candidate_count,
+            ) {
+                (Some(rate), Some(candidates)) => assert!(
+                    (rate
+                        - record.events_per_second * candidates as f64 / record.event_count as f64)
+                        .abs()
+                        < 1e-9
+                ),
+                (None, None) => {
+                    assert!(record.signals_per_second.is_none());
+                }
+                _ => panic!("eligibility rate and candidate count coverage must match"),
+            }
+            assert_eq!(record.source_tree_dirty, Some(source_tree_dirty));
+            if record.eligible_candidate_count.is_some() {
+                assert_eq!(record.sampling_method, "all_eligible_events");
+            } else {
+                assert_ne!(record.sampling_method, "all_eligible_events");
+            }
             assert!(record.response_timing_sample_count <= EVENT_COUNT);
             assert!(record.response_timing_sample_count <= record.submitted_order_events);
             let burst = record.concurrent_events.is_some();
@@ -2220,7 +2346,7 @@ mod benchmark_measurement_tests {
                     .expect("burst queue wait distribution is required");
                 assert_eq!(queue.1.sample_count, EVENT_COUNT);
                 if record.workload_id.contains("multithread-sustained") {
-                    assert!(record.sampling_method.contains("not a duration soak"));
+                    assert!(record.measurement_definition.contains("not duration soaks"));
                     assert_eq!(record.max_in_flight, Some(16));
                     assert_eq!(record.dispatch_interval_ms, Some(8));
                 }

@@ -82,6 +82,11 @@ export function LearningEvidenceView({
   const scoutEvidence = state?.visibleScoutEvidence ?? view.scoutEvidence;
   const actualTradeEvidence =
     state?.visibleActualTradeEvidence ?? view.actualTradeEvidence;
+  const profileLinkedTradeSamples =
+    actualTradeEvidence?.reduce(
+      (total, row) => total + row.activeSamples + row.otherSamples,
+      0,
+    ) ?? null;
   const gapReasons = state?.visibleGapReasons ?? null;
   const tabs: Array<{ id: LearningEvidenceTab; label: string }> = [
     { id: 'evidence', label: 'Evidence' },
@@ -96,20 +101,24 @@ export function LearningEvidenceView({
     },
     { label: 'Strict ready', value: 'Unavailable' },
     {
-      label: 'Coverage cohorts',
-      value: numberOrUnavailable(view.cohortTotal),
+      label: 'Profile-linked trade samples',
+      value: numberOrUnavailable(profileLinkedTradeSamples),
     },
     {
-      label: 'Coverage gaps',
+      label: 'Reported coverage gap rows',
       value: numberOrUnavailable(view.evidenceGaps),
       tone:
-        view.evidenceGaps == null
+        view.evidenceGaps == null || (view.omittedCohorts ?? 0) > 0
           ? ('neutral' as const)
           : view.evidenceGaps > 0
             ? ('warning' as const)
             : ('positive' as const),
+      detail:
+        (view.omittedCohorts ?? 0) > 0
+          ? 'Returned cohort rows only; some coverage rows were omitted.'
+          : 'Count of returned coverage cohort rows with a reported gap.',
     },
-    { label: 'Accepted gain / 24h', value: 'Unavailable' },
+    { label: 'Effective gain / 24h', value: 'Unavailable' },
   ];
   const sourceDescription =
     'Strict-ready profiles and accepted effective gains are not exposed by the current Learning contracts.';
@@ -136,6 +145,44 @@ export function LearningEvidenceView({
           {numberOrUnavailable(view.profilesMonitored)} profiles ·{' '}
           {numberOrUnavailable(view.strategiesMonitored)} strategies
         </span>
+        {state && (
+          <div className="learning-evidence-filters">
+            <label>
+              Symbol
+              <select
+                aria-label="Filter Learning evidence by symbol"
+                value={state.filters.symbol}
+                onChange={(event) =>
+                  onSetFilters?.({ symbol: event.target.value })
+                }
+              >
+                <option value="">All symbols</option>
+                {state.symbols.map((symbol) => (
+                  <option key={symbol} value={symbol}>
+                    {symbol}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              Strategy
+              <select
+                aria-label="Filter Learning evidence by strategy"
+                value={state.filters.strategy}
+                onChange={(event) =>
+                  onSetFilters?.({ strategy: event.target.value })
+                }
+              >
+                <option value="">All strategies</option>
+                {state.strategies.map((strategy) => (
+                  <option key={strategy} value={strategy}>
+                    {strategy}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+        )}
         {state && (
           <>
             <button
@@ -185,45 +232,6 @@ export function LearningEvidenceView({
           {state?.refreshError && (
             <span>Refresh failed · {state.refreshError}</span>
           )}
-        </div>
-      )}
-
-      {state && (
-        <div className="learning-evidence-filters">
-          <label>
-            Symbol
-            <select
-              aria-label="Filter Learning evidence by symbol"
-              value={state.filters.symbol}
-              onChange={(event) =>
-                onSetFilters?.({ symbol: event.target.value })
-              }
-            >
-              <option value="">All symbols</option>
-              {state.symbols.map((symbol) => (
-                <option key={symbol} value={symbol}>
-                  {symbol}
-                </option>
-              ))}
-            </select>
-          </label>
-          <label>
-            Strategy
-            <select
-              aria-label="Filter Learning evidence by strategy"
-              value={state.filters.strategy}
-              onChange={(event) =>
-                onSetFilters?.({ strategy: event.target.value })
-              }
-            >
-              <option value="">All strategies</option>
-              {state.strategies.map((strategy) => (
-                <option key={strategy} value={strategy}>
-                  {strategy}
-                </option>
-              ))}
-            </select>
-          </label>
         </div>
       )}
 

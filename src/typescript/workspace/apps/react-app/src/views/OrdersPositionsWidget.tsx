@@ -25,6 +25,7 @@ import {
   type PositionSort,
 } from '../models/OrdersPositionsWidgetModel';
 import type { AutoTraderOutcome } from '../models/AutoTraderOutcomesModel';
+import type { AutoTraderScoutPosition } from '../models/AutoTraderScoutModel';
 
 type Tab = 'positions' | 'active' | 'protection' | 'history' | 'closed';
 const viewTabs: Array<{ id: Tab; label: string }> = [
@@ -1077,23 +1078,81 @@ function BarrierTable({ rows }: { rows: LifecycleBarrier[] }) {
   );
 }
 
+function ScoutOutcomeTable({ rows }: { rows: AutoTraderScoutPosition[] }) {
+  return (
+    <CompactTable label="Scout outcomes">
+      <thead>
+        <tr>
+          <th>Symbol / strategy</th>
+          <th>Status</th>
+          <th>Observed</th>
+          <th>Net return</th>
+          <th>Exit scenario</th>
+          <th>Markout horizons</th>
+        </tr>
+      </thead>
+      <tbody>
+        {rows.map((row, index) => {
+          const horizons = Object.keys(row.horizonMarkouts ?? {});
+          return (
+            <tr
+              key={`${row.decisionId}:${row.exitScenario}:${row.openedAt}:${index}`}
+            >
+              <td>
+                {row.symbol}
+                <small>{row.strategy}</small>
+              </td>
+              <td>{row.status}</td>
+              <td>{stamp(row.closedAt ?? row.openedAt)}</td>
+              <td>
+                {finite(
+                  row.displayNetReturnPercent ??
+                    row.netReturnPercent ??
+                    row.openNetReturnPercent,
+                ) ? (
+                  <>
+                    {number(
+                      row.displayNetReturnPercent ??
+                        row.netReturnPercent ??
+                        row.openNetReturnPercent,
+                      3,
+                    )}
+                    %{row.simulated === true && <small>simulated</small>}
+                  </>
+                ) : (
+                  unavailable
+                )}
+              </td>
+              <td>{row.exitScenario}</td>
+              <td>{horizons.length ? horizons.join(', ') : unavailable}</td>
+            </tr>
+          );
+        })}
+      </tbody>
+    </CompactTable>
+  );
+}
+
 export function OrdersPositionsPanel({
   state,
   nowMs = Date.now(),
   initialTab = 'positions',
   onOpenSort,
   onClosedSort,
+  onPopulationChange,
 }: {
   state: OrdersPositionsState;
   nowMs?: number;
   initialTab?: Tab;
   onOpenSort?: (key: PositionSort['key']) => void;
   onClosedSort?: (key: ClosedSort['key']) => void;
+  onPopulationChange?: (population: 'autotrader' | 'scouts') => void;
 }) {
   const [tab, setTab] = useState<Tab>(initialTab);
-  const [population, setPopulation] = useState<'autotrader' | 'scouts'>(
-    'autotrader',
-  );
+  const population = state.population;
+  const scoutProjection = state.scoutProjection;
+  const shownScoutRows =
+    tab === 'closed' ? scoutProjection.resolvedRows : scoutProjection.openRows;
   const openRows = sortOpenPositions(
     state.positions.filter((row) =>
       population === 'scouts' ? row.scout : !row.scout,
@@ -1111,88 +1170,122 @@ export function OrdersPositionsPanel({
     ...state.history.activeOrders,
   ]);
   const metrics =
-    tab === 'closed'
+    population === 'scouts'
       ? [
-          { label: 'Closed', value: closedRows.length },
-          { label: 'Net realised', value: unavailable },
-          { label: 'Fees', value: unavailable },
-          { label: 'Reconciled', value: unavailable },
+          { label: 'Open Scout outcomes', value: state.scoutCounts.open },
+          {
+            label: 'Resolved Scout outcomes',
+            value: state.scoutCounts.completed,
+          },
+          {
+            label: 'Mean visible reported net return',
+            value:
+              scoutProjection.resolvedMeanNetReturnPercent === null
+                ? unavailable
+                : `${number(scoutProjection.resolvedMeanNetReturnPercent, 3)}%`,
+          },
+          {
+            label: 'Rows with markouts',
+            value: `${tab === 'closed' ? scoutProjection.resolvedRowsWithMarkouts : scoutProjection.openRowsWithMarkouts}/${shownScoutRows.length}`,
+          },
         ]
-      : [
-          {
-            label: population === 'scouts' ? 'Scout observations' : 'Open',
-            value: openRows.length,
-          },
-          { label: 'Pending', value: state.history.activeOrders.length },
-          {
-            label: 'Exposure',
-            value: finite(state.operationalSummary?.grossExposureUsd)
-              ? money(state.operationalSummary.grossExposureUsd)
-              : unavailable,
-            detail:
-              state.operationalSummary?.error ??
-              state.operationalSummary?.valuationStatus ??
-              'Operational valuation unavailable',
-          },
-          {
-            label: 'Net unrealised',
-            value: finite(state.operationalSummary?.netUnrealizedUsd)
-              ? money(state.operationalSummary.netUnrealizedUsd)
-              : unavailable,
-            detail:
-              state.operationalSummary?.error ??
-              state.operationalSummary?.valuationReasons?.join(', ') ??
-              'Operational valuation unavailable',
-          },
-          {
-            label: 'Protection exceptions',
-            value: finite(state.operationalSummary?.protectionExceptionCount)
-              ? state.operationalSummary.protectionExceptionCount
-              : state.operationalSummary === null
-                ? 'Unavailable'
-                : 'Unknown',
-            detail:
-              state.operationalSummary === null
-                ? 'Operational protection unavailable'
-                : finite(state.operationalSummary.protectionExceptionCount)
-                  ? 'Current PM protection exception count'
-                  : state.positions.some(
-                        (position) =>
-                          position.exitControlMode === 'signal_managed',
-                      )
-                    ? 'PM count unavailable; signal-managed positions have no hard barrier, and fallback percentages are not active stops.'
-                    : 'PM did not provide a protection exception count; position-level count is unknown.',
-          },
-        ];
+      : tab === 'closed'
+        ? [
+            { label: 'Closed', value: closedRows.length },
+            { label: 'Net realised', value: unavailable },
+            { label: 'Fees', value: unavailable },
+            { label: 'Reconciled', value: unavailable },
+          ]
+        : [
+            {
+              label: 'Open',
+              value: openRows.length,
+            },
+            { label: 'Pending', value: state.history.activeOrders.length },
+            {
+              label: 'Exposure',
+              value: finite(state.operationalSummary?.grossExposureUsd)
+                ? money(state.operationalSummary.grossExposureUsd)
+                : unavailable,
+              detail:
+                state.operationalSummary?.error ??
+                state.operationalSummary?.valuationStatus ??
+                'Operational valuation unavailable',
+            },
+            {
+              label: 'Net unrealised',
+              value: finite(state.operationalSummary?.netUnrealizedUsd)
+                ? money(state.operationalSummary.netUnrealizedUsd)
+                : unavailable,
+              detail:
+                state.operationalSummary?.error ??
+                state.operationalSummary?.valuationReasons?.join(', ') ??
+                'Operational valuation unavailable',
+            },
+            {
+              label: 'Protection exceptions',
+              value: finite(state.operationalSummary?.protectionExceptionCount)
+                ? state.operationalSummary.protectionExceptionCount
+                : state.operationalSummary === null
+                  ? 'Unavailable'
+                  : 'Unknown',
+              detail:
+                state.operationalSummary === null
+                  ? 'Operational protection unavailable'
+                  : finite(state.operationalSummary.protectionExceptionCount)
+                    ? 'Current PM protection exception count'
+                    : state.positions.some(
+                          (position) =>
+                            position.exitControlMode === 'signal_managed',
+                        )
+                      ? 'PM count unavailable; signal-managed positions have no hard barrier, and fallback percentages are not active stops.'
+                      : 'PM did not provide a protection exception count; position-level count is unknown.',
+            },
+          ];
   return (
     <div className="orders-positions-redesign" data-view={tab}>
       <OperatorPanel
         hideTitle
         title={
-          tab === 'closed'
-            ? 'Orders & positions · closed'
-            : 'Orders & positions'
+          population === 'scouts'
+            ? 'Scout outcomes'
+            : tab === 'closed'
+              ? 'Orders & positions · closed'
+              : 'Orders & positions'
         }
         context={
           <span>
-            {state.pmAvailable
-              ? 'Paper ledger'
-              : state.loading
-                ? 'Loading'
-                : 'PM unavailable'}{' '}
-            · {stamp(state.fetchedAtMs)}
+            {population === 'scouts'
+              ? 'Scout outcomes'
+              : state.pmAvailable
+                ? 'Paper ledger'
+                : state.loading
+                  ? 'Loading'
+                  : 'PM unavailable'}{' '}
+            ·{' '}
+            {stamp(
+              population === 'scouts'
+                ? state.scoutUpdatedAtMs
+                : state.fetchedAtMs,
+            )}
           </span>
         }
         status={
-          state.pmError ? (
+          population === 'autotrader' && state.pmError ? (
             <span className="operator-status" data-tone="warning">
               History incomplete
             </span>
           ) : undefined
         }
-        footer={<span>{operationalFooter(state)}</span>}
+        footer={
+          <span>
+            {population === 'scouts'
+              ? `Scout outcome events · ${state.scoutError ? 'outcomes unavailable' : state.scoutLoading ? 'loading' : 'Learning source'}`
+              : operationalFooter(state)}
+          </span>
+        }
       >
-        {state.outcomesError && (
+        {population === 'autotrader' && state.outcomesError && (
           <p role="status" className="operator-muted">
             Positions unavailable · {state.outcomesError}
           </p>
@@ -1209,36 +1302,79 @@ export function OrdersPositionsPanel({
           <button
             type="button"
             aria-pressed={population === 'autotrader'}
-            onClick={() => setPopulation('autotrader')}
+            onClick={() => {
+              onPopulationChange?.('autotrader');
+              if (tab === 'positions' || tab === 'closed') setTab('positions');
+            }}
           >
             AutoTrader
           </button>
           <button
             type="button"
             aria-pressed={population === 'scouts'}
-            onClick={() => setPopulation('scouts')}
+            onClick={() => {
+              onPopulationChange?.('scouts');
+              if (tab === 'active' || tab === 'history' || tab === 'protection')
+                setTab('positions');
+            }}
           >
             Scouts
           </button>
         </div>
         <OperatorTabBar
-          tabs={viewTabs}
-          selectedId={tab === 'history' ? 'active' : tab}
+          tabs={
+            population === 'scouts'
+              ? [
+                  { id: 'positions', label: 'Open outcomes' },
+                  { id: 'closed', label: 'Resolved outcomes' },
+                ]
+              : viewTabs
+          }
+          selectedId={
+            population === 'scouts'
+              ? tab === 'closed'
+                ? 'closed'
+                : 'positions'
+              : tab === 'history'
+                ? 'active'
+                : tab
+          }
           label="Orders and positions views"
           onSelect={(id) => setTab(id as Tab)}
         />
-        {(tab === 'active' || tab === 'history') && (
-          <OperatorTabBar
-            tabs={[
-              { id: 'active', label: 'Active' },
-              { id: 'history', label: 'History' },
-            ]}
-            selectedId={tab}
-            label="Order views"
-            onSelect={(id) => setTab(id as Tab)}
-          />
-        )}
-        {tab === 'positions' &&
+        {population === 'autotrader' &&
+          (tab === 'active' || tab === 'history') && (
+            <OperatorTabBar
+              tabs={[
+                { id: 'active', label: 'Active' },
+                { id: 'history', label: 'History' },
+              ]}
+              selectedId={tab}
+              label="Order views"
+              onSelect={(id) => setTab(id as Tab)}
+            />
+          )}
+        {population === 'scouts' &&
+          (tab === 'positions' || tab === 'closed') &&
+          (state.scoutError ? (
+            <p role="status" className="operator-muted">
+              Scout outcomes unavailable · {state.scoutError}
+            </p>
+          ) : state.scoutLoading && state.scoutRows.length === 0 ? (
+            <p role="status" className="operator-muted">
+              Loading Scout outcome records…
+            </p>
+          ) : shownScoutRows.length ? (
+            <ScoutOutcomeTable rows={shownScoutRows} />
+          ) : (
+            <p role="status" className="operator-muted">
+              {tab === 'closed'
+                ? 'No resolved Scout outcomes in this view.'
+                : 'No open Scout outcomes in this view.'}
+            </p>
+          ))}
+        {population === 'autotrader' &&
+          tab === 'positions' &&
           (openRows.length ? (
             <>
               <OpenPositionsTable
@@ -1252,12 +1388,11 @@ export function OrdersPositionsPanel({
             <p role="status" className="operator-muted">
               {state.outcomesLoading
                 ? 'Loading positions…'
-                : population === 'scouts'
-                  ? 'No Scout observations in this view.'
-                  : 'No open positions reported.'}
+                : 'No open positions reported.'}
             </p>
           ))}
-        {tab === 'closed' &&
+        {population === 'autotrader' &&
+          tab === 'closed' &&
           (closedRows.length ? (
             <ClosedPositionsTable
               rows={closedRows}
@@ -1271,7 +1406,8 @@ export function OrdersPositionsPanel({
                 : 'No closed positions reported.'}
             </p>
           ))}
-        {tab === 'active' &&
+        {population === 'autotrader' &&
+          tab === 'active' &&
           (state.pmAvailable ? (
             <OrderTable
               rows={state.history.activeOrders}
@@ -1284,7 +1420,8 @@ export function OrdersPositionsPanel({
               Active-order state unavailable.
             </p>
           ))}
-        {tab === 'protection' &&
+        {population === 'autotrader' &&
+          tab === 'protection' &&
           (state.history.activeBarrierOrders.length ||
           state.history.barrierOrders.length ? (
             <BarrierTable
@@ -1305,7 +1442,7 @@ export function OrdersPositionsPanel({
               No active protective barriers are reported in this snapshot.
             </p>
           ))}
-        {tab === 'history' && (
+        {population === 'autotrader' && tab === 'history' && (
           <>
             {state.history.orders.length ? (
               <OrderTable
@@ -1398,6 +1535,7 @@ export function OrdersPositionsWidget() {
       nowMs={nowMs}
       onOpenSort={(key) => model.sortOpenBy(key)}
       onClosedSort={(key) => model.sortClosedBy(key)}
+      onPopulationChange={(population) => model.setPopulation(population)}
     />
   );
 }

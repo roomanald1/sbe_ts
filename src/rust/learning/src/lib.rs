@@ -233,6 +233,8 @@ struct LearningState {
     evidence_gain_records_overflowed: bool,
     seen_event_ids: BTreeSet<String>,
     accepted_events: u64,
+    #[serde(default)]
+    scout_feedback_ingress: ScoutFeedbackIngressCounts,
     #[serde(skip)]
     outcome_history_truncated: bool,
     #[serde(skip)]
@@ -241,6 +243,52 @@ struct LearningState {
     seen_execution_event_ids_overflowed: bool,
     #[serde(skip)]
     state_updates: Option<Arc<tokio::sync::Notify>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(default)]
+struct ScoutFeedbackIngressCounts {
+    accepted_unique_events: u64,
+    rejected_validation_attempts: u64,
+    rejected_bad_request_attempts: u64,
+    rejected_payload_too_large_attempts: u64,
+    rejected_unprocessable_attempts: u64,
+    coverage_started_at_ms: Option<u64>,
+}
+
+#[derive(Serialize)]
+struct ScoutFeedbackIngressResponse {
+    schema_version: u16,
+    coverage_status: &'static str,
+    coverage_started_at_ms: Option<u64>,
+    accepted_unique_events: u64,
+    rejected_validation_attempts: u64,
+    rejected_bad_request_attempts: u64,
+    rejected_payload_too_large_attempts: u64,
+    rejected_unprocessable_attempts: u64,
+    accepted_unique_events_definition: &'static str,
+    rejected_validation_attempts_definition: &'static str,
+    excludes_pre_handler_rejections: bool,
+}
+
+impl ScoutFeedbackIngressCounts {
+    fn observe_acceptance(&mut self, now_ms: u64) {
+        self.accepted_unique_events = self.accepted_unique_events.saturating_add(1);
+        self.coverage_started_at_ms.get_or_insert(now_ms);
+    }
+
+    fn observe_validation_rejection(&mut self, status: u16, now_ms: u64) -> bool {
+        let specific = match status {
+            400 => &mut self.rejected_bad_request_attempts,
+            413 => &mut self.rejected_payload_too_large_attempts,
+            422 => &mut self.rejected_unprocessable_attempts,
+            _ => return false,
+        };
+        *specific = specific.saturating_add(1);
+        self.rejected_validation_attempts = self.rejected_validation_attempts.saturating_add(1);
+        self.coverage_started_at_ms.get_or_insert(now_ms);
+        true
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -317,6 +365,7 @@ mod evidence_request_tests {
                 .as_deref(),
             Some("short")
         );
+        assert!(start_evidence_request(&mut state, &long_id, 1_000));
         assert!(
             schedule_evidence_request_with_direction(
                 &mut state,
@@ -410,7 +459,7 @@ mod evidence_request_tests {
             1_000,
         )
         .unwrap();
-        assert!(
+        assert_eq!(
             schedule_evidence_request(
                 &mut state,
                 "BTC-USDT",
@@ -420,6 +469,20 @@ mod evidence_request_tests {
                 "5m",
                 "stale",
                 1_001,
+            ),
+            Some(first.clone())
+        );
+        assert!(start_evidence_request(&mut state, &first, 1_001));
+        assert!(
+            schedule_evidence_request(
+                &mut state,
+                "BTC-USDT",
+                "live-momentum",
+                "profile-1",
+                "trend",
+                "5m",
+                "stale",
+                1_002,
             )
             .is_none()
         );
@@ -436,7 +499,6 @@ mod evidence_request_tests {
             )
             .is_some()
         );
-        assert!(start_evidence_request(&mut state, &first, 1_003));
         finish_evidence_request(&mut state, &first, 1_004, Ok(()));
         assert!(
             schedule_evidence_request(
@@ -528,13 +590,16 @@ mod evidence_request_tests {
                 realized_pnl: 0.0,
             },
         );
-        let id = schedule_evidence_request(
+        let id = schedule_evidence_request_for_profile_with_direction(
             &mut state,
             "BTC-USDT",
             "live-momentum",
             "profile-1",
+            Some(1),
+            Some("insights-event:restart-source"),
             "trend",
-            "30m",
+            "300",
+            Some("long"),
             "missing",
             123,
         )
@@ -555,7 +620,37 @@ mod evidence_request_tests {
             recovered_state.evidence_requests[&id].reason.as_deref(),
             Some("resumed after Learning restarted")
         );
+        assert_eq!(
+            recovered_state.evidence_requests[&id]
+                .source_insight_event_id
+                .as_deref(),
+            Some("insights-event:restart-source")
+        );
         drop(recovered_state);
+        {
+            let mut recovered_state = recovered.state.lock().await;
+            let retry_at_ms = now_ms();
+            let retry_id = schedule_evidence_request_for_profile_with_direction(
+                &mut recovered_state,
+                "BTC-USDT",
+                "live-momentum",
+                "profile-1",
+                Some(1),
+                Some("insights-event:restart-source"),
+                "trend",
+                "300",
+                Some("long"),
+                "missing",
+                retry_at_ms,
+            );
+            assert_eq!(retry_id.as_deref(), Some(id.as_str()));
+            assert!(start_evidence_request(&mut recovered_state, &id, retry_at_ms));
+            assert_eq!(
+                recovered_state.evidence_requests[&id].status,
+                EvidenceRequestStatus::Running
+            );
+            assert_eq!(recovered_state.evidence_requests[&id].attempts, 2);
+        }
         let telemetry = get_evidence_requests(
             axum::extract::State(recovered),
             Query(EvidenceRequestsQuery::default()),
@@ -563,9 +658,13 @@ mod evidence_request_tests {
         .await
         .0;
         assert_eq!(telemetry.requests.len(), 1);
+        assert_eq!(telemetry.total_count, 1);
+        assert_eq!(telemetry.omitted_count, 0);
+        assert_eq!(telemetry.status_counts.pending, 0);
+        assert_eq!(telemetry.status_counts.running, 1);
         assert_eq!(
             telemetry.requests[0].request.status,
-            EvidenceRequestStatus::Pending
+            EvidenceRequestStatus::Running
         );
         assert_eq!(
             telemetry.requests[0].coverage_status.as_deref(),
@@ -575,7 +674,7 @@ mod evidence_request_tests {
         assert_eq!(telemetry.requests[0].effective_sample_size, Some(0.0));
         assert_eq!(telemetry.requests[0].last_sample_timestamp_ms, None);
         assert_eq!(telemetry.requests[0].regime_horizon_coverage, "measured");
-        assert_eq!(telemetry.total_coverage_cohorts, 1);
+        assert_eq!(telemetry.total_coverage_cohorts, 2);
         assert_eq!(telemetry.omitted_coverage_cohorts, 0);
         assert_eq!(telemetry.coverage_cohorts[0].symbol, "BTC-USDT");
         assert_eq!(telemetry.coverage_cohorts[0].profile_id, "profile-1");
@@ -591,6 +690,106 @@ mod evidence_request_tests {
     }
 
     #[test]
+    fn scout_outcome_completes_only_its_dispatched_profile_version_request() {
+        let mut state = LearningState::default();
+        let source_event = "insights-event:request-300";
+        let request_id = schedule_evidence_request_for_profile_with_direction(
+            &mut state,
+            "BTC-USDT",
+            "live-momentum",
+            "active-profile-v4",
+            Some(4),
+            Some(source_event),
+            "trend",
+            "300",
+            Some("long"),
+            "missing",
+            1_000,
+        )
+        .unwrap();
+        assert!(start_evidence_request(&mut state, &request_id, 1_001));
+        finish_evidence_request(&mut state, &request_id, 1_002, Ok(()));
+        assert_eq!(
+            state.evidence_requests[&request_id].status,
+            EvidenceRequestStatus::Dispatched
+        );
+
+        let event = FeedbackEvent::ScoutOutcome {
+            event_id: "scout:decision-300:horizon-300".into(),
+            observed_at_ms: 1_300,
+            source_insight_event_id: Some(source_event.into()),
+            learning_context: Some("scout:v1:long:trend:BTC-USDT:live-momentum:trade".into()),
+            market_regime: Some("trend".into()),
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            source_profile_id: Some("active-profile-v4".into()),
+            source_profile_version: Some(4),
+            horizon_seconds: Some(300),
+            profile_id: "variant-profile".into(),
+            parameters: BTreeMap::from([("minimum_momentum".into(), 0.6)]),
+            baseline_parameters: BTreeMap::from([("minimum_momentum".into(), 0.5)]),
+            comparison: ScoutComparisonMetadata::Paired {
+                group_id: "comparison-300".into(),
+                horizon_seconds: Some(300),
+            },
+            specs: Vec::new(),
+            net_return_percent: 0.2,
+        };
+        let mut wrong_source = event.clone();
+        if let FeedbackEvent::ScoutOutcome {
+            source_insight_event_id,
+            ..
+        } = &mut wrong_source
+        {
+            *source_insight_event_id = Some("insights-event:other".into());
+        }
+        assert!(!complete_scout_evidence_request(
+            &mut state,
+            &wrong_source,
+            1_301
+        ));
+        let mut wrong_version = event.clone();
+        if let FeedbackEvent::ScoutOutcome {
+            source_profile_version,
+            ..
+        } = &mut wrong_version
+        {
+            *source_profile_version = Some(5);
+        }
+        assert!(!complete_scout_evidence_request(
+            &mut state,
+            &wrong_version,
+            1_302
+        ));
+        let mut wrong_horizon = event.clone();
+        if let FeedbackEvent::ScoutOutcome {
+            horizon_seconds, ..
+        } = &mut wrong_horizon
+        {
+            *horizon_seconds = Some(900);
+        }
+        assert!(!complete_scout_evidence_request(
+            &mut state,
+            &wrong_horizon,
+            1_303
+        ));
+        assert_eq!(
+            state.evidence_requests[&request_id].status,
+            EvidenceRequestStatus::Dispatched
+        );
+
+        assert!(complete_scout_evidence_request(&mut state, &event, 1_304));
+        assert_eq!(
+            state.evidence_requests[&request_id].status,
+            EvidenceRequestStatus::Completed
+        );
+        assert_eq!(
+            state.evidence_requests[&request_id].reason.as_deref(),
+            Some("exact Scout outcome received")
+        );
+    }
+
+    #[test]
     fn evidence_request_filters_match_exact_cohort_identity() {
         let query = EvidenceRequestsQuery {
             symbol: Some("LINK-USDT".into()),
@@ -600,6 +799,95 @@ mod evidence_request_tests {
         assert!(query.matches("LINK-USDT", "live-momentum", "613b1dd805b86ec1"));
         assert!(!query.matches("LINK-USDT", "live-trade-flow", "613b1dd805b86ec1"));
         assert!(!query.matches("LINK-USDT", "live-momentum", "other-profile"));
+    }
+
+    #[tokio::test]
+    async fn evidence_request_status_totals_include_rows_omitted_from_first_page() {
+        let statuses = std::iter::repeat(EvidenceRequestStatus::Pending)
+            .take(102)
+            .chain(std::iter::repeat(EvidenceRequestStatus::Running).take(3))
+            .chain(std::iter::repeat(EvidenceRequestStatus::Dispatched).take(2))
+            .chain(std::iter::repeat(EvidenceRequestStatus::Completed).take(4))
+            .chain(std::iter::once(EvidenceRequestStatus::Failed))
+            .collect::<Vec<_>>();
+        let mut state = LearningState::default();
+        for (index, status) in statuses.into_iter().enumerate() {
+            state.evidence_requests.insert(
+                format!("request-{index}"),
+                EvidenceRequest {
+                    symbol: "BTC-USDT".into(),
+                    strategy: "live-momentum".into(),
+                    profile_id: "profile-1".into(),
+                    profile_version: None,
+                    source_insight_event_id: None,
+                    regime: "trend".into(),
+                    horizon: "300".into(),
+                    direction_scope: None,
+                    status,
+                    attempts: 0,
+                    created_at_ms: index as u64,
+                    updated_at_ms: index as u64,
+                    next_attempt_at_ms: 0,
+                    reason: None,
+                    coverage_before_status: None,
+                    completion_source_event_id: None,
+                    completion_trade_id: None,
+                    completion_episode_id: None,
+                },
+            );
+        }
+        let service = ServiceState {
+            state: Arc::new(Mutex::new(state)),
+            path: std::env::temp_dir().join("evidence-request-status-counts-no-write.sqlite"),
+            state_updates: Arc::new(tokio::sync::Notify::new()),
+        };
+        let telemetry =
+            get_evidence_requests(State(service), Query(EvidenceRequestsQuery::default()))
+                .await
+                .0;
+
+        assert_eq!(telemetry.total_count, 112);
+        assert_eq!(telemetry.omitted_count, 12);
+        assert_eq!(telemetry.requests.len(), 100);
+        assert_eq!(
+            telemetry.status_counts,
+            EvidenceRequestStatusCounts {
+                pending: 102,
+                running: 3,
+                dispatched: 2,
+                completed: 4,
+                failed: 1,
+            }
+        );
+    }
+
+    #[test]
+    fn scout_feedback_ingress_counts_only_forward_observed_permanent_rejections() {
+        let mut counts = ScoutFeedbackIngressCounts::default();
+        assert!(!counts.observe_validation_rejection(503, 100));
+        assert!(counts.observe_validation_rejection(400, 101));
+        assert!(counts.observe_validation_rejection(413, 102));
+        assert!(counts.observe_validation_rejection(422, 103));
+        assert_eq!(counts.rejected_validation_attempts, 3);
+        assert_eq!(counts.rejected_bad_request_attempts, 1);
+        assert_eq!(counts.rejected_payload_too_large_attempts, 1);
+        assert_eq!(counts.rejected_unprocessable_attempts, 1);
+        assert_eq!(counts.coverage_started_at_ms, Some(101));
+
+        let path = std::env::temp_dir().join(format!(
+            "learning-scout-feedback-ingress-{}-{}.sqlite",
+            std::process::id(),
+            now_ms()
+        ));
+        let connection = open_state_db(&path).unwrap();
+        persist_normalized(&connection, &LearningState::default()).unwrap();
+        drop(connection);
+        persist_scout_feedback_ingress_counts(&path, &counts).unwrap();
+        let recovered = load_state(&path).unwrap();
+        assert_eq!(recovered.scout_feedback_ingress, counts);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 }
 
@@ -625,6 +913,7 @@ impl Default for LearningState {
             evidence_gain_records_overflowed: false,
             seen_event_ids: BTreeSet::new(),
             accepted_events: 0,
+            scout_feedback_ingress: ScoutFeedbackIngressCounts::default(),
             outcome_history_truncated: false,
             seen_event_ids_overflowed: false,
             seen_execution_event_ids_overflowed: false,
@@ -645,6 +934,10 @@ struct EvidenceRequest {
     symbol: String,
     strategy: String,
     profile_id: String,
+    #[serde(default)]
+    profile_version: Option<u64>,
+    #[serde(default)]
+    source_insight_event_id: Option<String>,
     regime: String,
     horizon: String,
     /// Optional trading-side scope. Missing on legacy durable requests, which
@@ -717,6 +1010,37 @@ enum EvidenceRequestStatus {
     Failed,
 }
 
+#[derive(Debug, Default, Serialize, PartialEq, Eq)]
+struct EvidenceRequestStatusCounts {
+    pending: usize,
+    running: usize,
+    dispatched: usize,
+    completed: usize,
+    failed: usize,
+}
+
+impl EvidenceRequestStatusCounts {
+    fn include(&mut self, status: EvidenceRequestStatus) {
+        match status {
+            EvidenceRequestStatus::Pending => self.pending += 1,
+            EvidenceRequestStatus::Running => self.running += 1,
+            EvidenceRequestStatus::Dispatched => self.dispatched += 1,
+            EvidenceRequestStatus::Completed => self.completed += 1,
+            EvidenceRequestStatus::Failed => self.failed += 1,
+        }
+    }
+}
+
+fn evidence_request_status_counts(
+    statuses: impl IntoIterator<Item = EvidenceRequestStatus>,
+) -> EvidenceRequestStatusCounts {
+    let mut counts = EvidenceRequestStatusCounts::default();
+    for status in statuses {
+        counts.include(status);
+    }
+    counts
+}
+
 #[cfg(test)]
 fn evidence_request_key(
     symbol: &str,
@@ -745,6 +1069,28 @@ fn evidence_request_key_with_direction(
         Some(direction) => format!("{base}|direction:{}:{direction}", direction.len()),
         None => base,
     }
+}
+
+fn evidence_request_key_for_profile_with_direction(
+    symbol: &str,
+    strategy: &str,
+    profile_id: &str,
+    profile_version: u64,
+    regime: &str,
+    horizon: &str,
+    direction_scope: Option<&str>,
+) -> String {
+    format!(
+        "{}|profile-version:{profile_version}",
+        evidence_request_key_with_direction(
+            symbol,
+            strategy,
+            profile_id,
+            regime,
+            horizon,
+            direction_scope,
+        )
+    )
 }
 
 fn evidence_request_retry_delay_ms(attempts: u32) -> u64 {
@@ -780,13 +1126,56 @@ fn schedule_evidence_request_with_direction(
     freshness: &str,
     now_ms: u64,
 ) -> Option<String> {
-    let id = evidence_request_key_with_direction(
+    schedule_evidence_request_for_profile_with_direction(
+        state,
         symbol,
         strategy,
         profile_id,
+        None,
+        None,
         regime,
         horizon,
         direction_scope,
+        freshness,
+        now_ms,
+    )
+}
+
+fn schedule_evidence_request_for_profile_with_direction(
+    state: &mut LearningState,
+    symbol: &str,
+    strategy: &str,
+    profile_id: &str,
+    profile_version: Option<u64>,
+    source_insight_event_id: Option<&str>,
+    regime: &str,
+    horizon: &str,
+    direction_scope: Option<&str>,
+    freshness: &str,
+    now_ms: u64,
+) -> Option<String> {
+    let id = profile_version.map_or_else(
+        || {
+            evidence_request_key_with_direction(
+                symbol,
+                strategy,
+                profile_id,
+                regime,
+                horizon,
+                direction_scope,
+            )
+        },
+        |version| {
+            evidence_request_key_for_profile_with_direction(
+                symbol,
+                strategy,
+                profile_id,
+                version,
+                regime,
+                horizon,
+                direction_scope,
+            )
+        },
     );
     let gap = matches!(freshness, "missing" | "stale");
     if !gap {
@@ -800,11 +1189,19 @@ fn schedule_evidence_request_with_direction(
         return None;
     }
     if let Some(request) = state.evidence_requests.get_mut(&id) {
-        if matches!(
-            request.status,
-            EvidenceRequestStatus::Pending | EvidenceRequestStatus::Running
-        ) {
+        if request.status == EvidenceRequestStatus::Running {
             return None;
+        }
+        if request.status == EvidenceRequestStatus::Pending {
+            if now_ms < request.next_attempt_at_ms {
+                return None;
+            }
+            request.profile_version = profile_version;
+            request.source_insight_event_id = source_insight_event_id.map(str::to_owned);
+            request.coverage_before_status = Some(freshness.to_owned());
+            request.updated_at_ms = now_ms;
+            request.reason = None;
+            return Some(id);
         }
         if request.status == EvidenceRequestStatus::Dispatched {
             if now_ms < request.next_attempt_at_ms {
@@ -831,6 +1228,8 @@ fn schedule_evidence_request_with_direction(
         } else {
             request.coverage_before_status = Some(freshness.to_owned());
         }
+        request.profile_version = profile_version;
+        request.source_insight_event_id = source_insight_event_id.map(str::to_owned);
         request.status = EvidenceRequestStatus::Pending;
         request.updated_at_ms = now_ms;
         request.reason = None;
@@ -856,6 +1255,8 @@ fn schedule_evidence_request_with_direction(
             symbol: symbol.into(),
             strategy: strategy.into(),
             profile_id: profile_id.into(),
+            profile_version,
+            source_insight_event_id: source_insight_event_id.map(str::to_owned),
             regime: regime.into(),
             horizon: horizon.into(),
             direction_scope: direction_scope.map(str::to_owned),
@@ -1093,48 +1494,142 @@ struct FeedbackResult {
     profile: Option<StrategyProfile>,
 }
 
+async fn get_scout_feedback_ingress(
+    State(service): State<ServiceState>,
+) -> Json<ScoutFeedbackIngressResponse> {
+    let state = service.state.lock().await;
+    let counts = &state.scout_feedback_ingress;
+    Json(ScoutFeedbackIngressResponse {
+        schema_version: 1,
+        coverage_status: if counts.coverage_started_at_ms.is_some() {
+            "forward_only"
+        } else {
+            "not_started"
+        },
+        coverage_started_at_ms: counts.coverage_started_at_ms,
+        accepted_unique_events: counts.accepted_unique_events,
+        rejected_validation_attempts: counts.rejected_validation_attempts,
+        rejected_bad_request_attempts: counts.rejected_bad_request_attempts,
+        rejected_payload_too_large_attempts: counts.rejected_payload_too_large_attempts,
+        rejected_unprocessable_attempts: counts.rejected_unprocessable_attempts,
+        accepted_unique_events_definition: "ScoutOutcome feedback events durably accepted by Learning after deduplication; forward-only",
+        rejected_validation_attempts_definition: "Typed ScoutOutcome feedback attempts rejected by Learning with HTTP 400, 413, or 422; attempts may repeat",
+        excludes_pre_handler_rejections: true,
+    })
+}
+
+async fn record_scout_feedback_validation_rejection(
+    service: &ServiceState,
+    status: StatusCode,
+) -> Result<(), (StatusCode, String)> {
+    let mut state = service.state.lock().await;
+    let before = state.scout_feedback_ingress.clone();
+    if !state
+        .scout_feedback_ingress
+        .observe_validation_rejection(status.as_u16(), now_ms())
+    {
+        return Ok(());
+    }
+    if let Err(error) =
+        persist_scout_feedback_ingress_counts(&service.path, &state.scout_feedback_ingress)
+    {
+        state.scout_feedback_ingress = before;
+        return Err((
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not durably record Scout feedback rejection: {error}"),
+        ));
+    }
+    Ok(())
+}
+
 async fn accept_learning_feedback(
     State(service): State<ServiceState>,
     Json(event): Json<FeedbackEvent>,
 ) -> Result<Json<FeedbackResult>, (StatusCode, String)> {
-    let scout_identity = match &event {
-        FeedbackEvent::ScoutOutcome {
-            symbol,
-            strategy,
-            profile_id,
-            market_regime,
-            ..
-        } => Some((
-            symbol.clone(),
-            strategy.clone(),
-            profile_id.clone(),
-            market_regime.clone().unwrap_or_else(|| "unknown".into()),
-        )),
-        _ => None,
-    };
-    let result = feedback::accept_feedback(State(service.clone()), Json(event)).await?;
-    if let Some((symbol, strategy, profile_id, regime)) = scout_identity {
-        let mut state = service.state.lock().await;
-        let now = now_ms();
-        let mut changed = false;
-        for request in state.evidence_requests.values_mut().filter(|request| {
-            request.symbol == symbol
-                && request.strategy == strategy
-                && request.profile_id == profile_id
-                && (request.regime == regime || request.regime == "unknown")
-        }) {
-            if request.status != EvidenceRequestStatus::Completed {
-                request.status = EvidenceRequestStatus::Completed;
-                request.updated_at_ms = now;
-                request.reason = Some("Scout outcome recorded".into());
-                changed = true;
-            }
+    let scout_outcome = matches!(&event, FeedbackEvent::ScoutOutcome { .. });
+    let scout_event = scout_outcome.then(|| event.clone());
+    let accepted = feedback::accept_feedback(State(service.clone()), Json(event)).await;
+    if let Err((status, _)) = &accepted {
+        if scout_outcome && matches!(status.as_u16(), 400 | 413 | 422) {
+            record_scout_feedback_validation_rejection(&service, *status).await?;
         }
-        if changed {
+    }
+    let result = accepted?;
+    if let Some(event) = scout_event {
+        let mut state = service.state.lock().await;
+        if complete_scout_evidence_request(&mut state, &event, now_ms()) {
             persist(&service.path, &state)?;
         }
     }
     Ok(result)
+}
+
+fn complete_scout_evidence_request(
+    state: &mut LearningState,
+    event: &FeedbackEvent,
+    now_ms: u64,
+) -> bool {
+    let FeedbackEvent::ScoutOutcome {
+        source_insight_event_id: Some(source_event_id),
+        source_profile_id: Some(profile_id),
+        source_profile_version: Some(profile_version),
+        market_regime: Some(regime),
+        horizon_seconds: Some(horizon_seconds),
+        learning_context: Some(context),
+        symbol,
+        strategy,
+        ..
+    } = event
+    else {
+        return false;
+    };
+    if !strategy::core::feedback::valid_source_insight_event_id(source_event_id)
+        || !matches!(regime.as_str(), "range" | "trend" | "volatile" | "mixed")
+        || !matches!(*horizon_seconds, 60 | 300 | 900 | 3_600)
+    {
+        return false;
+    }
+    let Some(direction) = profiles::scout_context_direction(context, symbol, strategy, regime)
+    else {
+        return false;
+    };
+    let horizon = horizon_seconds.to_string();
+    let request_id = evidence_request_key_for_profile_with_direction(
+        symbol,
+        strategy,
+        profile_id,
+        *profile_version,
+        regime,
+        &horizon,
+        Some(direction),
+    );
+    let status_changed = {
+        let Some(request) = state.evidence_requests.get_mut(&request_id) else {
+            return false;
+        };
+        if request.profile_id != *profile_id
+            || request.profile_version != Some(*profile_version)
+            || request.source_insight_event_id.as_deref() != Some(source_event_id.as_str())
+            || request.regime != *regime
+            || request.horizon != horizon
+            || request.direction_scope.as_deref() != Some(direction)
+            || !matches!(
+                request.status,
+                EvidenceRequestStatus::Dispatched | EvidenceRequestStatus::Completed
+            )
+        {
+            return false;
+        }
+        if request.status == EvidenceRequestStatus::Completed {
+            false
+        } else {
+            request.status = EvidenceRequestStatus::Completed;
+            request.updated_at_ms = now_ms;
+            request.reason = Some("exact Scout outcome received".into());
+            true
+        }
+    };
+    profiles::record_evidence_gain_request_completion(state, &request_id, now_ms) || status_changed
 }
 
 fn key(symbol: &str, strategy: &str) -> String {
@@ -1238,6 +1733,7 @@ fn service_router(service: ServiceState) -> Router {
         .route("/decision-snapshot", get(get_decision_snapshot))
         .route("/summary", get(get_summary))
         .route("/feedback", post(accept_learning_feedback))
+        .route("/scout-feedback-ingress", get(get_scout_feedback_ingress))
         .route("/exit-timing", post(accept_exit_timing_observation))
         .route("/strategy-replays", get(get_strategy_replays))
         .route("/evidence-requests", get(get_evidence_requests))
@@ -1651,6 +2147,7 @@ struct EvidenceRequestsResponse {
     as_of_ms: u64,
     total_count: usize,
     omitted_count: usize,
+    status_counts: EvidenceRequestStatusCounts,
     requests: Vec<EvidenceRequestCoverageView>,
     total_coverage_cohorts: usize,
     omitted_coverage_cohorts: usize,
@@ -1706,11 +2203,16 @@ struct EvidenceGainsResponse {
     total_count: usize,
     returned_count: usize,
     omitted_count: usize,
+    summary_record_count: usize,
+    retained_window_summary_complete: bool,
+    retained_window_summary_status: &'static str,
+    retained_window_summary_scope: &'static str,
     retention_limit: usize,
     retention_overflowed: bool,
     next_before_observed_at_ms: Option<u64>,
     next_before_record_id: Option<String>,
     summary: EvidenceGainSummary,
+    retained_window_summary: EvidenceGainSummary,
     records: Vec<EvidenceGainRecord>,
 }
 
@@ -1795,6 +2297,8 @@ async fn get_evidence_requests(
             }
         })
         .collect::<Vec<_>>();
+    let status_counts =
+        evidence_request_status_counts(requests.iter().map(|view| view.request.status));
     requests.sort_by_key(|view| std::cmp::Reverse(view.request.updated_at_ms));
     let total_count = requests.len();
     requests.truncate(RESPONSE_LIMIT);
@@ -1898,6 +2402,7 @@ async fn get_evidence_requests(
         as_of_ms,
         total_count,
         omitted_count: total_count.saturating_sub(requests.len()),
+        status_counts,
         requests,
         total_coverage_cohorts,
         omitted_coverage_cohorts: total_coverage_cohorts.saturating_sub(coverage_cohorts.len()),
@@ -1910,7 +2415,9 @@ fn evidence_gain_effective_delta(record: &EvidenceGainRecord) -> Option<f64> {
     delta.is_finite().then_some(delta)
 }
 
-fn evidence_gain_summary(records: &[EvidenceGainRecord]) -> EvidenceGainSummary {
+fn evidence_gain_summary<'a>(
+    records: impl IntoIterator<Item = &'a EvidenceGainRecord>,
+) -> EvidenceGainSummary {
     let mut observed_positive_effective_sample_delta = 0.0;
     let mut observed_positive_effective_sample_gain_records = 0;
     let mut independently_accepted_effective_sample_delta = 0.0;
@@ -1968,6 +2475,13 @@ async fn get_evidence_gains(
     let limit = query.limit.unwrap_or(DEFAULT_LIMIT).clamp(1, MAX_LIMIT);
     let as_of_ms = now_ms();
     let state = service.state.lock().await;
+    let retained_window_records = state.evidence_gain_records.values().filter(|record| {
+        query
+            .since_ms
+            .is_none_or(|since| record.observed_at_ms >= since)
+    });
+    let summary_record_count = retained_window_records.clone().count();
+    let retained_window_summary = evidence_gain_summary(retained_window_records);
     let mut matching = state
         .evidence_gain_records
         .values()
@@ -2012,11 +2526,20 @@ async fn get_evidence_gains(
         total_count,
         returned_count: records.len(),
         omitted_count,
+        summary_record_count,
+        retained_window_summary_complete: !state.evidence_gain_records_overflowed,
+        retained_window_summary_status: if state.evidence_gain_records_overflowed {
+            "retention_overflowed"
+        } else {
+            "complete"
+        },
+        retained_window_summary_scope: "all currently retained evidence-gain records matching since_ms, independent of page cursor; not all ScoutOutcome events",
         retention_limit: MAX_EVIDENCE_GAIN_RECORDS,
         retention_overflowed: state.evidence_gain_records_overflowed,
         next_before_observed_at_ms: next.map(|record| record.observed_at_ms),
         next_before_record_id: next.map(|record| record.record_id.clone()),
         summary,
+        retained_window_summary,
         records,
     }))
 }
@@ -2071,9 +2594,9 @@ mod evidence_gain_api_tests {
         }
     }
 
-    fn service(records: Vec<EvidenceGainRecord>) -> ServiceState {
+    fn service(records: Vec<EvidenceGainRecord>, retention_overflowed: bool) -> ServiceState {
         let mut state = LearningState::default();
-        state.evidence_gain_records_overflowed = true;
+        state.evidence_gain_records_overflowed = retention_overflowed;
         for record in records {
             state
                 .evidence_gain_records
@@ -2088,32 +2611,46 @@ mod evidence_gain_api_tests {
 
     #[tokio::test]
     async fn read_api_paginates_stably_and_separates_observed_from_accepted_effective_gain() {
-        let service = service(vec![
-            record(
-                "a",
-                100,
-                Some(0.4),
-                Some(1.1),
-                true,
-                "complete",
-                "unknown",
-                "blocked",
-            ),
-            record(
-                "b",
-                100,
-                Some(0.8),
-                Some(1.2),
-                true,
-                "complete",
-                "reconciled",
-                "accepted",
-            ),
-            record("c", 90, None, None, false, "unknown", "unknown", "blocked"),
-        ]);
+        let service = service(
+            vec![
+                record(
+                    "a",
+                    100,
+                    Some(0.4),
+                    Some(1.1),
+                    true,
+                    "complete",
+                    "unknown",
+                    "blocked",
+                ),
+                record(
+                    "b",
+                    100,
+                    Some(0.8),
+                    Some(1.2),
+                    true,
+                    "complete",
+                    "reconciled",
+                    "accepted",
+                ),
+                record("c", 90, None, None, false, "unknown", "unknown", "blocked"),
+                record(
+                    "older",
+                    80,
+                    Some(1.0),
+                    Some(5.0),
+                    true,
+                    "complete",
+                    "reconciled",
+                    "accepted",
+                ),
+            ],
+            true,
+        );
         let first = get_evidence_gains(
             State(service.clone()),
             Query(EvidenceGainPageQuery {
+                since_ms: Some(90),
                 limit: Some(2),
                 ..Default::default()
             }),
@@ -2126,6 +2663,14 @@ mod evidence_gain_api_tests {
         assert_eq!(first.returned_count, 2);
         assert_eq!(first.omitted_count, 1);
         assert!(first.retention_overflowed);
+        assert_eq!(first.summary_record_count, 3);
+        assert!(!first.retained_window_summary_complete);
+        assert_eq!(first.retained_window_summary_status, "retention_overflowed");
+        assert!(
+            first
+                .retained_window_summary_scope
+                .contains("independent of page cursor")
+        );
         assert_eq!(first.retention_limit, MAX_EVIDENCE_GAIN_RECORDS);
         assert_eq!(first.records[0].record_id, "b");
         assert_eq!(first.records[1].record_id, "a");
@@ -2159,10 +2704,29 @@ mod evidence_gain_api_tests {
                 < 1e-9
         );
         assert_eq!(first.summary.blocked_or_unreconciled_records, 1);
+        assert_eq!(
+            first
+                .retained_window_summary
+                .observed_fresh_coverage_transitions,
+            2
+        );
+        assert_eq!(
+            first
+                .retained_window_summary
+                .blocked_or_unreconciled_records,
+            2
+        );
+        assert_eq!(
+            first
+                .retained_window_summary
+                .independently_accepted_gain_records,
+            1
+        );
 
         let second = get_evidence_gains(
             State(service.clone()),
             Query(EvidenceGainPageQuery {
+                since_ms: Some(90),
                 before_observed_at_ms: Some(100),
                 before_record_id: Some("a".to_owned()),
                 ..Default::default()
@@ -2173,6 +2737,20 @@ mod evidence_gain_api_tests {
         .0;
         assert_eq!(second.total_count, 1);
         assert_eq!(second.records[0].record_id, "c");
+        assert_eq!(second.summary_record_count, 3);
+        assert_eq!(
+            second
+                .retained_window_summary
+                .observed_fresh_coverage_transitions,
+            2
+        );
+        assert_eq!(
+            second
+                .retained_window_summary
+                .blocked_or_unreconciled_records,
+            2
+        );
+        assert!(!second.retained_window_summary_complete);
         assert_eq!(second.summary.effective_sample_delta_known_records, 0);
         assert_eq!(
             second.summary.observed_positive_effective_sample_delta,
@@ -2190,6 +2768,43 @@ mod evidence_gain_api_tests {
         )
         .await;
         assert!(matches!(invalid_cursor, Err(StatusCode::BAD_REQUEST)));
+    }
+
+    #[tokio::test]
+    async fn retained_window_evidence_gain_summary_is_complete_without_retention_overflow() {
+        let service = service(
+            vec![record(
+                "accepted",
+                100,
+                Some(0.8),
+                Some(1.2),
+                true,
+                "complete",
+                "reconciled",
+                "accepted",
+            )],
+            false,
+        );
+        let response = get_evidence_gains(State(service), Query(EvidenceGainPageQuery::default()))
+            .await
+            .unwrap()
+            .0;
+
+        assert_eq!(response.summary_record_count, 1);
+        assert!(response.retained_window_summary_complete);
+        assert_eq!(response.retained_window_summary_status, "complete");
+        assert!(
+            response
+                .retained_window_summary_scope
+                .contains("not all ScoutOutcome events")
+        );
+        assert_eq!(
+            response
+                .retained_window_summary
+                .independently_accepted_gain_records,
+            1
+        );
+        assert!(!response.retention_overflowed);
     }
 }
 
@@ -2301,6 +2916,35 @@ fn load_state(path: &Path) -> Result<LearningState, String> {
             })?
             .unwrap_or_default()
             != 0;
+        let read_ingress_counter = |key: &str| -> Result<u64, String> {
+            connection
+                .query_row(
+                    "SELECT value FROM learning_config WHERE key = ?1",
+                    [key],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()
+                .map_err(|error| format!("could not read Scout feedback ingress counter: {error}"))
+                .map(|value| value.unwrap_or_default().max(0) as u64)
+        };
+        let coverage_started_at_ms =
+            read_ingress_counter("scout_feedback_ingress_coverage_started_at_ms")?;
+        state.scout_feedback_ingress = ScoutFeedbackIngressCounts {
+            accepted_unique_events: read_ingress_counter("scout_feedback_accepted_unique_events")?,
+            rejected_validation_attempts: read_ingress_counter(
+                "scout_feedback_rejected_validation_attempts",
+            )?,
+            rejected_bad_request_attempts: read_ingress_counter(
+                "scout_feedback_rejected_bad_request_attempts",
+            )?,
+            rejected_payload_too_large_attempts: read_ingress_counter(
+                "scout_feedback_rejected_payload_too_large_attempts",
+            )?,
+            rejected_unprocessable_attempts: read_ingress_counter(
+                "scout_feedback_rejected_unprocessable_attempts",
+            )?,
+            coverage_started_at_ms: (coverage_started_at_ms > 0).then_some(coverage_started_at_ms),
+        };
         let active_profile_rows: i64 = connection
             .query_row("SELECT COUNT(*) FROM learning_active_profiles", [], |row| {
                 row.get(0)
@@ -2451,6 +3095,61 @@ fn load_ids(connection: &rusqlite::Connection, table: &str) -> Result<BTreeSet<S
         .collect()
 }
 
+fn persist_scout_feedback_ingress_config(
+    connection: &rusqlite::Connection,
+    counts: &ScoutFeedbackIngressCounts,
+) -> rusqlite::Result<()> {
+    const VALUES: [(&str, fn(&ScoutFeedbackIngressCounts) -> u64); 5] = [
+        ("scout_feedback_accepted_unique_events", |counts| {
+            counts.accepted_unique_events
+        }),
+        ("scout_feedback_rejected_validation_attempts", |counts| {
+            counts.rejected_validation_attempts
+        }),
+        ("scout_feedback_rejected_bad_request_attempts", |counts| {
+            counts.rejected_bad_request_attempts
+        }),
+        (
+            "scout_feedback_rejected_payload_too_large_attempts",
+            |counts| counts.rejected_payload_too_large_attempts,
+        ),
+        ("scout_feedback_rejected_unprocessable_attempts", |counts| {
+            counts.rejected_unprocessable_attempts
+        }),
+    ];
+    for (key, value) in VALUES {
+        connection.execute(
+            "INSERT INTO learning_config (key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value
+             WHERE value != excluded.value",
+            rusqlite::params![key, value(counts).min(i64::MAX as u64) as i64],
+        )?;
+    }
+    connection.execute(
+        "INSERT INTO learning_config (key, value) VALUES ('scout_feedback_ingress_coverage_started_at_ms', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value
+         WHERE value != excluded.value",
+        [counts
+            .coverage_started_at_ms
+            .unwrap_or_default()
+            .min(i64::MAX as u64) as i64],
+    )?;
+    Ok(())
+}
+
+fn persist_scout_feedback_ingress_counts(
+    path: &Path,
+    counts: &ScoutFeedbackIngressCounts,
+) -> Result<(), String> {
+    let connection = open_state_db(path)?;
+    let transaction = connection
+        .unchecked_transaction()
+        .map_err(|error| error.to_string())?;
+    persist_scout_feedback_ingress_config(&transaction, counts)
+        .map_err(|error| error.to_string())?;
+    transaction.commit().map_err(|error| error.to_string())
+}
+
 pub(crate) fn persist_normalized(
     connection: &rusqlite::Connection,
     state: &LearningState,
@@ -2499,6 +3198,7 @@ pub(crate) fn persist_normalized(
             0_i64
         }],
     )?;
+    persist_scout_feedback_ingress_config(&transaction, &state.scout_feedback_ingress)?;
     write_map_preserving_history(&transaction, "learning_variants", &state.variants)?;
     {
         let last_seen_ms = now_ms() as i64;
@@ -2692,6 +3392,8 @@ fn persist_scout_outcome_delta(
             [event_id],
         )
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    persist_scout_feedback_ingress_config(&transaction, &state.scout_feedback_ingress)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     transaction
         .commit()
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
@@ -2866,6 +3568,98 @@ mod tests {
         app.oneshot(builder.body(Body::from(body.unwrap_or_default())).unwrap())
             .await
             .unwrap()
+    }
+
+    #[tokio::test]
+    async fn scout_feedback_ingress_endpoint_counts_durable_unique_accepts_and_validation_rejections()
+     {
+        let path = std::env::temp_dir().join(format!(
+            "learning-scout-ingress-route-{}-{}.sqlite",
+            std::process::id(),
+            now_ms()
+        ));
+        let app = router(path.clone()).unwrap();
+        let event = FeedbackEvent::ScoutOutcome {
+            event_id: "scout-ingress-accepted".into(),
+            observed_at_ms: now_ms(),
+            source_insight_event_id: None,
+            learning_context: Some("scout:v1:long:trend:BTC-USDT:live-momentum:trade".into()),
+            market_regime: Some("trend".into()),
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            source_profile_id: None,
+            source_profile_version: None,
+            horizon_seconds: None,
+            profile_id: "ingress-profile".into(),
+            parameters: BTreeMap::new(),
+            baseline_parameters: BTreeMap::new(),
+            comparison: ScoutComparisonMetadata::Independent,
+            specs: Vec::new(),
+            net_return_percent: 0.1,
+        };
+        let accepted = json_request(
+            app.clone(),
+            "POST",
+            "/feedback",
+            Some(serde_json::to_vec(&event).unwrap()),
+        )
+        .await;
+        assert_eq!(accepted.status(), StatusCode::OK);
+
+        let duplicate = json_request(
+            app.clone(),
+            "POST",
+            "/feedback",
+            Some(serde_json::to_vec(&event).unwrap()),
+        )
+        .await;
+        assert_eq!(duplicate.status(), StatusCode::OK);
+        let duplicate_result: FeedbackResult =
+            serde_json::from_slice(&duplicate.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert!(duplicate_result.duplicate);
+
+        let rejected_event = FeedbackEvent::ScoutOutcome {
+            event_id: "scout-ingress-rejected".into(),
+            observed_at_ms: now_ms(),
+            source_insight_event_id: None,
+            learning_context: Some("scout:v1:long:trend:BTC-USDT:live-momentum:trade".into()),
+            market_regime: Some("trend".into()),
+            symbol: "NOT-ALLOWED".into(),
+            strategy: "live-momentum".into(),
+            source_profile_id: None,
+            source_profile_version: None,
+            horizon_seconds: None,
+            profile_id: "ingress-profile".into(),
+            parameters: BTreeMap::new(),
+            baseline_parameters: BTreeMap::new(),
+            comparison: ScoutComparisonMetadata::Independent,
+            specs: Vec::new(),
+            net_return_percent: 0.1,
+        };
+        let rejected = json_request(
+            app.clone(),
+            "POST",
+            "/feedback",
+            Some(serde_json::to_vec(&rejected_event).unwrap()),
+        )
+        .await;
+        assert_eq!(rejected.status(), StatusCode::UNPROCESSABLE_ENTITY);
+
+        let ingress = json_request(app, "GET", "/scout-feedback-ingress", None).await;
+        assert_eq!(ingress.status(), StatusCode::OK);
+        let counts: serde_json::Value =
+            serde_json::from_slice(&ingress.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(counts["coverage_status"], "forward_only");
+        assert_eq!(counts["accepted_unique_events"], 1);
+        assert_eq!(counts["rejected_validation_attempts"], 1);
+        assert_eq!(counts["rejected_unprocessable_attempts"], 1);
+        assert_eq!(counts["excludes_pre_handler_rejections"], true);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
     #[tokio::test]
@@ -3215,6 +4009,7 @@ mod tests {
         };
         let mut updated = baseline.clone();
         updated.accepted_events += 1;
+        updated.scout_feedback_ingress.observe_acceptance(now_ms());
         updated
             .seen_event_ids
             .insert("scout-delta-large-state-event".into());
@@ -3301,6 +4096,14 @@ mod tests {
             })
             .unwrap();
         assert_eq!(event_count, 100_001);
+        let accepted_scout_events: i64 = delta_connection
+            .query_row(
+                "SELECT value FROM learning_config WHERE key='scout_feedback_accepted_unique_events'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(accepted_scout_events, 1);
         let historical_profile = StrategyProfile {
             profile_id: "historical-profile-0".into(),
             version: 0,

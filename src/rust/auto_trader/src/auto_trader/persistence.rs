@@ -447,8 +447,9 @@ fn read_dated_carry_path_page(
             "SELECT COUNT(*),COALESCE(SUM(complete),0),MAX(spot_return_percent),
                     MIN(spot_return_percent),MAX(future_return_percent),
                     MIN(future_return_percent)
-             FROM dated_carry_price_path_samples WHERE future_symbol=?1 AND entry_ms=?2",
-            rusqlite::params![future_symbol, entry_ms as i64],
+             FROM dated_carry_price_path_samples
+             WHERE future_symbol=?1 AND entry_ms=?2 AND sampled_at_ms<=?3",
+            rusqlite::params![future_symbol, entry_ms as i64, observation_end_ms as i64],
             |row| {
                 Ok((
                     row.get(0)?,
@@ -502,7 +503,8 @@ fn read_dated_carry_path_page(
     let mut statement = connection
         .prepare(
             "SELECT id,sample_json FROM dated_carry_price_path_samples
-             WHERE future_symbol=?1 AND entry_ms=?2 AND id>?3 ORDER BY id LIMIT ?4",
+             WHERE future_symbol=?1 AND entry_ms=?2 AND sampled_at_ms<=?3 AND id>?4
+             ORDER BY id LIMIT ?5",
         )
         .map_err(|error| error.to_string())?;
     let records = statement
@@ -510,6 +512,7 @@ fn read_dated_carry_path_page(
             rusqlite::params![
                 future_symbol,
                 entry_ms as i64,
+                observation_end_ms as i64,
                 after.unwrap_or_default(),
                 fetch_limit as i64
             ],
@@ -2807,7 +2810,7 @@ fn persist_trade_price_path_samples(
                 .collect::<Vec<_>>();
             samples.sort_by_key(|sample| sample.sequence);
             let persisted_last_sequence = progress.last_sequence;
-            let mut previous_quote_identity = if progress.sample_count > 0 {
+            let mut previous_quote_source = if progress.sample_count > 0 {
                 transaction
                     .query_row(
                         "SELECT sample_json FROM trade_price_path_samples
@@ -2823,7 +2826,11 @@ fn persist_trade_price_path_samples(
                     .optional()
                     .map_err(settings_persistence_error)?
                     .map(|sample: TradePriceSample| {
-                        (sample.quote_source_system, sample.quote_source_epoch)
+                        (
+                            sample.quote_source_system,
+                            sample.quote_source_epoch,
+                            sample.quote_source_cursor,
+                        )
                     })
             } else {
                 None
@@ -2902,17 +2909,28 @@ fn persist_trade_price_path_samples(
                         .missing_reasons
                         .insert("quote_source_identity_missing".to_owned());
                 }
-                let current_quote_identity = (
+                let current_quote_source = (
                     sample.quote_source_system.clone(),
                     sample.quote_source_epoch.clone(),
+                    sample.quote_source_cursor,
                 );
-                if previous_quote_identity
-                    .as_ref()
-                    .is_some_and(|previous| previous != &current_quote_identity)
-                {
+                if previous_quote_source.as_ref().is_some_and(|previous| {
+                    previous.0 != current_quote_source.0 || previous.1 != current_quote_source.1
+                }) {
                     progress
                         .missing_reasons
                         .insert("quote_source_epoch_changed".to_owned());
+                }
+                if previous_quote_source.as_ref().is_some_and(|previous| {
+                    previous.0 == current_quote_source.0
+                        && previous.1 == current_quote_source.1
+                        && previous.2.zip(current_quote_source.2).is_none_or(
+                            |(previous_cursor, current_cursor)| current_cursor <= previous_cursor,
+                        )
+                }) {
+                    progress
+                        .missing_reasons
+                        .insert("quote_source_cursor_not_increasing".to_owned());
                 }
                 if position.price_path_restart_interrupted {
                     progress
@@ -2934,7 +2952,7 @@ fn persist_trade_price_path_samples(
                 progress.last_sequence = sample.sequence;
                 progress.last_timestamp_ms = sample.timestamp;
                 progress.sample_count = progress.sample_count.saturating_add(1);
-                previous_quote_identity = Some(current_quote_identity);
+                previous_quote_source = Some(current_quote_source);
             }
             if position.price_path_restart_interrupted {
                 progress
@@ -5571,6 +5589,46 @@ mod trade_price_path_persistence_tests {
         );
         assert!(progress.get("samples").is_none());
 
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn durable_segment_fails_closed_when_quote_cursor_regresses_in_same_epoch() {
+        let path = temporary_database_path();
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let mut first = sample(1, 1_000, "source-path-epoch");
+        first.quote_source_cursor = Some(12);
+        first.quote_source_record_id = Some("quote-12".into());
+        let mut regressed = sample(2, 2_000, "source-path-epoch");
+        regressed.quote_source_cursor = Some(11);
+        regressed.quote_source_record_id = Some("quote-11".into());
+        let mut settings = position_with_samples(vec![first, regressed], true);
+        settings
+            .strategy_positions
+            .get_mut("BTC-USDT")
+            .unwrap()
+            .get_mut("live-momentum")
+            .unwrap()
+            .price_path_epoch = Some("source-path-epoch".into());
+        append_snapshot(&connection, &settings);
+
+        let page = read_trade_price_path_page(&path, "trade-path-test", None, None, 10).unwrap();
+        assert_eq!(page["total_sample_count"], 2);
+        assert_eq!(page["history_complete"], false);
+        assert_eq!(page["segments"][0]["complete"], false);
+        assert!(
+            page["segments"][0]["missing_reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason == "quote_source_cursor_not_increasing")
+        );
+        assert_eq!(page["samples"][0]["sample"]["quote_source_cursor"], 12);
+        assert_eq!(page["samples"][1]["sample"]["quote_source_cursor"], 11);
+
+        drop(connection);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));

@@ -1,3 +1,4 @@
+import math
 import unittest
 
 from risk_adjusted_performance import aggregate_series, calculate_risk_metrics
@@ -128,6 +129,47 @@ class RiskAdjustedPerformanceTests(unittest.TestCase):
         long = calculate_risk_metrics(series([0.001 if i % 2 else -0.0005 for i in range(40)]))
         self.assertEqual(long["confidence"]["level"], 0.95)
         self.assertIn("HAC", long["confidence"]["method"])
+
+    def test_unsupported_confidence_and_rolling_windows_are_withheld(self):
+        for confidence in (
+            0.0,
+            1.0,
+            -0.1,
+            float("nan"),
+            float("inf"),
+            math.nextafter(1.0, 0.0),
+            1e-20,
+            "unknown",
+        ):
+            result = calculate_risk_metrics(
+                series([0.01, -0.01]), confidence_level=confidence
+            )
+            self.assertEqual(result["status"], "withheld")
+            self.assertIn("confidence", result["reason"])
+        for windows in ((0,), (-7,), (7, 7), (7.5,), "7"):
+            result = calculate_risk_metrics(series([0.01, -0.01]), rolling_days=windows)
+            self.assertEqual(result["status"], "withheld")
+            self.assertIn("rolling", result["reason"])
+
+    def test_mixed_group_identity_requires_explicit_aggregation_and_is_not_misattributed(self):
+        rows = series([0.01, -0.005])
+        rows[1]["strategy"] = "strategy-b"
+        direct = calculate_risk_metrics(rows)
+        self.assertEqual(direct["status"], "withheld")
+        self.assertIn("strategy varies", direct["reason"])
+
+        grouped = aggregate_series(rows, ["population"])
+        self.assertEqual(len(grouped), 1)
+        result = grouped[0]
+        self.assertEqual(result["status"], "available")
+        self.assertEqual(result["group"], {"population": "autotrader"})
+        self.assertIsNone(result["grouping"]["strategy"])
+        self.assertIn("strategy", result["mixed_group_dimensions"])
+
+        numeric_profile = calculate_risk_metrics(
+            series([0.01, -0.005], profile_version=7)
+        )
+        self.assertEqual(numeric_profile["status"], "available")
 
     def test_rolling_windows_withhold_when_window_coverage_is_missing(self):
         result = calculate_risk_metrics(series([0.001] * 10))
