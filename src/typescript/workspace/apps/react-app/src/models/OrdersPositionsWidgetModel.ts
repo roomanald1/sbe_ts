@@ -8,6 +8,11 @@ import { positionFetch } from '../position_api';
 import {
   AutoTraderScoutModel,
   type AutoTraderScoutPosition,
+  type ScoutSourceFilter,
+  type ScoutStatusFilter,
+  type ScoutWorkerCoverage,
+  type ScoutWorkerError,
+  type ScoutWorkerTiming,
 } from './AutoTraderScoutModel';
 
 export const ORDERS_POSITIONS_HISTORY_LIMIT = 200;
@@ -158,6 +163,17 @@ export type OrdersPositionsState = {
   closedPositions: ClosedPositionRecord[];
   scoutRows: AutoTraderScoutPosition[];
   scoutProjection: ScoutOutcomeProjection;
+  scoutSource: ScoutSourceFilter;
+  scoutStatus: ScoutStatusFilter;
+  scoutPage: number;
+  scoutPageSize: number;
+  scoutPageCount: number;
+  scoutTotalRows: number;
+  scoutHasPrevious: boolean;
+  scoutHasNext: boolean;
+  scoutCoverage?: ScoutWorkerCoverage;
+  scoutWorkerErrors: ScoutWorkerError[];
+  scoutWorkerTimings: ScoutWorkerTiming[];
   scoutLoading: boolean;
   scoutError?: string;
   scoutUpdatedAtMs: number | null;
@@ -358,6 +374,16 @@ const emptyState: OrdersPositionsState = {
   closedPositions: [],
   scoutRows: [],
   scoutProjection: projectScoutOutcomes([]),
+  scoutSource: 'all',
+  scoutStatus: 'open',
+  scoutPage: 0,
+  scoutPageSize: 50,
+  scoutPageCount: 0,
+  scoutTotalRows: 0,
+  scoutHasPrevious: false,
+  scoutHasNext: false,
+  scoutWorkerErrors: [],
+  scoutWorkerTimings: [],
   scoutLoading: true,
   scoutUpdatedAtMs: null,
   scoutCounts: { open: 0, completed: 0 },
@@ -640,13 +666,24 @@ export class OrdersPositionsWidgetModel {
   start() {
     if (this.outcomesSubscription) return;
     this.outcomes.start();
-    this.scouts.setFilters({ source: 'all', status: 'all', page: 0 });
+    this.scouts.setFilters({ source: 'all', status: 'open', page: 0 });
     this.scouts.start();
     this.scoutsSubscription = this.scouts.state$.subscribe((state) => {
       this.state$.next({
         ...this.state$.value,
         scoutRows: state.rows,
         scoutProjection: projectScoutOutcomes(state.rows),
+        scoutSource: state.source,
+        scoutStatus: state.status,
+        scoutPage: state.page,
+        scoutPageSize: state.pageSize,
+        scoutPageCount: state.pageCount,
+        scoutTotalRows: state.totalRows,
+        scoutHasPrevious: state.hasPrevious,
+        scoutHasNext: state.hasNext,
+        scoutCoverage: state.coverage,
+        scoutWorkerErrors: state.workerErrors ?? [],
+        scoutWorkerTimings: state.workerTimings ?? [],
         scoutLoading: state.loading,
         scoutError: state.error,
         scoutUpdatedAtMs: state.updatedAt || null,
@@ -702,6 +739,14 @@ export class OrdersPositionsWidgetModel {
   setPopulation(population: OrdersPositionsPopulation) {
     if (population === this.state$.value.population) return;
     this.state$.next({ ...this.state$.value, population });
+  }
+
+  setScoutStatus(status: 'open' | 'closed') {
+    this.scouts.setFilters({ status, page: 0 });
+  }
+
+  setScoutPage(page: number) {
+    this.scouts.setFilters({ page: Math.max(0, page) });
   }
 
   sortClosedBy(key: ClosedSort['key']) {

@@ -147,6 +147,42 @@ async fn submit_and_record_selected_order(
     record_execution_stage_timings(&response, submit_response_ms, &mut stage_timings_ms);
     let response_apply_started = Instant::now();
     let cycle_guard = acquire_cycle_lock(state, "signal").await;
+    let completed_trade_reconciliation = {
+        let settings = state.settings.lock().await;
+        let strategy_key = signal.strategy.as_deref().unwrap_or("unattributed");
+        settings
+            .strategy_positions
+            .get(&signal.symbol)
+            .and_then(|lots| lots.get(strategy_key))
+            .filter(|position| {
+                let incoming_sign = if side == "buy" { 1.0_f64 } else { -1.0_f64 };
+                let filled = response
+                    .get("filled_quantity")
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or_default();
+                position.quantity.abs() > 1e-12
+                    && position.quantity.signum() != incoming_sign
+                    && filled.is_finite()
+                    && filled + 1e-12 >= position.quantity.abs()
+            })
+            .and_then(|position| {
+                position.lifecycle_identity.clone().or_else(|| {
+                    position.trade_id.as_deref().and_then(|id| {
+                        settings
+                            .canonical_lifecycle_links
+                            .values()
+                            .find(|identity| identity.trade_id == id)
+                            .cloned()
+                    })
+                })
+            })
+    };
+    let independent_reconciliation = if let Some(identity) = completed_trade_reconciliation.as_ref()
+    {
+        fetch_independent_closed_trade_reconciliation(identity).await
+    } else {
+        None
+    };
     let mut settings = state.settings.lock().await;
     if !settings
         .orders
@@ -341,6 +377,7 @@ async fn submit_and_record_selected_order(
                     &response,
                     lifecycle_identity.as_ref(),
                     trade_key,
+                    independent_reconciliation.clone(),
                 ))
             });
             let total_trade_pnl = prior.realized_pnl + strategy_realized_delta;

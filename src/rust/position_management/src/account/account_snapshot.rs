@@ -39,7 +39,10 @@ fn account_snapshot_with_rates(
             equity_available = false;
         }
         AccountLedgerSnapshot {
-            cash_delta, fees_paid, unknown_fee_fills, equity_available,
+            cash_delta,
+            fees_paid,
+            unknown_fee_fills,
+            equity_available,
             positions: index.positions.get(&None).cloned().unwrap_or_default(),
         }
     });
@@ -123,11 +126,17 @@ fn account_snapshot_with_rates(
             equity_available = false;
             continue;
         };
-        let Some(spot_mark) = position.spot_mark_bid.filter(|price| price.is_finite() && *price > 0.0) else {
+        let Some(spot_mark) = position
+            .spot_mark_bid
+            .filter(|price| price.is_finite() && *price > 0.0)
+        else {
             equity_available = false;
             continue;
         };
-        let Some(future_mark) = position.future_mark_ask.filter(|price| price.is_finite() && *price > 0.0) else {
+        let Some(future_mark) = position
+            .future_mark_ask
+            .filter(|price| price.is_finite() && *price > 0.0)
+        else {
             equity_available = false;
             continue;
         };
@@ -137,7 +146,8 @@ fn account_snapshot_with_rates(
         });
         if rate > 0.0 {
             let gross_mark = position.quantity
-                * (spot_mark - position.spot_entry_price + position.future_entry_price - future_mark);
+                * (spot_mark - position.spot_entry_price + position.future_entry_price
+                    - future_mark);
             equity += gross_mark * rate;
             unrealized_pnl += marked_pnl * rate;
         }
@@ -178,6 +188,8 @@ mod account_snapshot_tests {
             market_marks: StdRwLock::new(HashMap::new()),
             market_mark_pollers: StdMutex::new(HashSet::new()),
             vwap_runs: Mutex::new(HashMap::new()),
+            #[cfg(feature = "test-support")]
+            test_clock: None,
         }
     }
 

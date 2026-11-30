@@ -233,6 +233,7 @@ fn walk_forward_evidence_by_regime_for_profile(
                 .learned_walk_forward_evidence
                 .get(&format!("{profile_id}|regime:{regime}"))
                 .cloned();
+            let has_exact = exact.is_some();
             let evidence = exact.or_else(|| {
                 settings
                     .learned_walk_forward_evidence
@@ -243,7 +244,7 @@ fn walk_forward_evidence_by_regime_for_profile(
                         evidence
                     })
             })?;
-            if exact.is_some() {
+            if has_exact {
                 let mut evidence = evidence;
                 evidence.evidence_scope = strategy::StrategyWalkForwardEvidenceScope::ExactProfileRegime;
                 Some((regime.to_owned(), evidence))
@@ -312,6 +313,15 @@ fn profile_evidence_readiness(
         if required_samples.is_some_and(|required| value.sample_count < required) {
             blockers.push("insufficient_samples".to_owned());
         }
+        if value.estimator != strategy::StrategyWalkForwardEstimator::RollingOriginPortfolio {
+            blockers.push("oos_estimator_not_approved".to_owned());
+        }
+        if value.oos_fold_count == 0 {
+            blockers.push("oos_folds_unavailable".to_owned());
+        }
+        if validate_walk_forward_validation_lineage(value, now_ms).is_err() {
+            blockers.push("oos_validation_lineage_incomplete_or_invalid".to_owned());
+        }
         let effective = value
             .effective_sample_size
             .unwrap_or(value.sample_count as f64);
@@ -335,6 +345,12 @@ fn profile_evidence_readiness(
         if value.final_holdout_status != strategy::StrategyWalkForwardValidationStatus::Validated {
             blockers.push("final_holdout_not_validated".to_owned());
         }
+        if value.independence_status != strategy::StrategyWalkForwardValidationStatus::Validated {
+            blockers.push("independence_not_validated".to_owned());
+        }
+        if value.evidence_contract_version < 3 {
+            blockers.push("independence_contract_unsupported".to_owned());
+        }
         if !value
             .expectancy_ci_low_percent
             .is_some_and(|lower| lower.is_finite() && lower > 0.0)
@@ -344,6 +360,7 @@ fn profile_evidence_readiness(
         if !matches!(
             value.evidence_scope,
             strategy::StrategyWalkForwardEvidenceScope::ExactProfileUnconditioned
+                | strategy::StrategyWalkForwardEvidenceScope::ExactProfileRegime
         ) {
             blockers.push("evidence_not_exact_profile".to_owned());
         }
@@ -1438,10 +1455,23 @@ mod decision_profile_tests {
             now,
         );
         assert!(
-            ready_view.promotion_blockers.is_empty(),
-            "blockers: {:?}",
-            ready_view.promotion_blockers
+            ready_view
+                .promotion_blockers
+                .iter()
+                .any(|blocker| blocker == "independence_not_validated")
         );
+        for blocker in [
+            "oos_estimator_not_approved",
+            "oos_folds_unavailable",
+            "oos_validation_lineage_incomplete_or_invalid",
+        ] {
+            assert!(
+                ready_view
+                    .promotion_blockers
+                    .iter()
+                    .any(|value| value == blocker)
+            );
+        }
         assert_eq!(ready_view.effective_samples, Some(100.0));
     }
 

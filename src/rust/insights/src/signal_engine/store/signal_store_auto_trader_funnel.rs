@@ -1197,67 +1197,51 @@ fn auto_trader_funnel_grouping_keys(
     ]
 }
 
-fn auto_trader_funnel_opportunity_membership_over_limit(
-    connection: &Connection,
-    window_start_ms: i64,
-    window_end_ms: i64,
-) -> Result<bool> {
-    // The summary only needs a cap decision. COUNT(*) forces a full scan of all
-    // retained weekly memberships after the 250k exact-identity limit is known
-    // to be exceeded; OFFSET stops after observing at most limit + 1 rows.
-    Ok(connection
-        .query_row(
-            "SELECT 1 FROM auto_trader_funnel_opportunity_minute
-             WHERE minute_start_ms >= ?1 AND minute_start_ms < ?2
-             LIMIT 1 OFFSET ?3",
-            params![
-                window_start_ms,
-                window_end_ms,
-                AUTOTRADER_FUNNEL_OPPORTUNITY_ROW_LIMIT
-            ],
-            |row| row.get::<_, i64>(0),
-        )
-        .optional()?
-        .is_some())
-}
+type AutoTraderFunnelGrouped =
+    BTreeMap<&'static str, BTreeMap<AutoTraderFunnelGroupKey, AutoTraderFunnelGroupAggregate>>;
 
-fn auto_trader_funnel_window_groups(
-    connection: &Connection,
-    window_start_ms: i64,
-    window_end_ms: i64,
-) -> Result<(
-    BTreeMap<&'static str, BTreeMap<AutoTraderFunnelGroupKey, AutoTraderFunnelGroupAggregate>>,
-    bool,
-)> {
-    let mut grouped: BTreeMap<
-        &'static str,
-        BTreeMap<AutoTraderFunnelGroupKey, AutoTraderFunnelGroupAggregate>,
-    > = ["stage", "symbol", "strategy", "symbol_strategy", "reason"]
+fn auto_trader_funnel_empty_grouped() -> AutoTraderFunnelGrouped {
+    ["stage", "symbol", "strategy", "symbol_strategy", "reason"]
         .into_iter()
         .map(|dimension| (dimension, BTreeMap::new()))
-        .collect::<BTreeMap<_, _>>();
+        .collect()
+}
+
+fn auto_trader_funnel_window_summary_groups(
+    connection: &Connection,
+    window_starts_ms: &[i64],
+    window_end_ms: i64,
+) -> Result<Vec<AutoTraderFunnelGrouped>> {
+    let mut grouped = window_starts_ms
+        .iter()
+        .map(|_| auto_trader_funnel_empty_grouped())
+        .collect::<Vec<_>>();
+    let Some(earliest_window_start_ms) = window_starts_ms.iter().copied().min() else {
+        return Ok(grouped);
+    };
     let mut statement = connection.prepare(
-        "SELECT stage_family, symbol, symbol_available, strategy, strategy_available,
-                reason_code, SUM(record_count), SUM(opportunity_identity_available_count)
+        "SELECT minute_start_ms, stage_family, symbol, symbol_available, strategy,
+                strategy_available, reason_code, record_count,
+                opportunity_identity_available_count
          FROM auto_trader_funnel_minute_summary
-         WHERE minute_start_ms >= ?1 AND minute_start_ms < ?2
-         GROUP BY stage_family, symbol, symbol_available, strategy, strategy_available,
-                  reason_code",
+         WHERE minute_start_ms >= ?1 AND minute_start_ms < ?2",
     )?;
-    let rows = statement.query_map(params![window_start_ms, window_end_ms], |row| {
+    let rows = statement.query_map(params![earliest_window_start_ms, window_end_ms], |row| {
         Ok((
-            row.get::<_, String>(0)?,
+            row.get::<_, i64>(0)?,
             row.get::<_, String>(1)?,
-            row.get::<_, bool>(2)?,
-            row.get::<_, String>(3)?,
-            row.get::<_, bool>(4)?,
-            row.get::<_, String>(5)?,
-            row.get::<_, i64>(6)?.max(0) as u64,
+            row.get::<_, String>(2)?,
+            row.get::<_, bool>(3)?,
+            row.get::<_, String>(4)?,
+            row.get::<_, bool>(5)?,
+            row.get::<_, String>(6)?,
             row.get::<_, i64>(7)?.max(0) as u64,
+            row.get::<_, i64>(8)?.max(0) as u64,
         ))
     })?;
     for row in rows {
         let (
+            minute_start_ms,
             stage,
             symbol,
             symbol_available,
@@ -1267,31 +1251,101 @@ fn auto_trader_funnel_window_groups(
             count,
             identified,
         ) = row?;
-        for (dimension, key) in auto_trader_funnel_grouping_keys(
-            &stage,
-            &symbol,
-            symbol_available,
-            &strategy,
-            strategy_available,
-            &reason,
-        ) {
-            let aggregate = grouped
-                .get_mut(dimension)
-                .expect("known funnel grouping")
-                .entry(key)
-                .or_default();
-            aggregate.count += count;
-            aggregate.identified_event_count += identified;
+        for (index, window_start_ms) in window_starts_ms.iter().enumerate() {
+            if minute_start_ms < *window_start_ms {
+                continue;
+            }
+            for (dimension, key) in auto_trader_funnel_grouping_keys(
+                &stage,
+                &symbol,
+                symbol_available,
+                &strategy,
+                strategy_available,
+                &reason,
+            ) {
+                let aggregate = grouped[index]
+                    .get_mut(dimension)
+                    .expect("known funnel grouping")
+                    .entry(key)
+                    .or_default();
+                aggregate.count += count;
+                aggregate.identified_event_count += identified;
+            }
         }
     }
-    drop(statement);
+    Ok(grouped)
+}
 
-    if auto_trader_funnel_opportunity_membership_over_limit(
-        connection,
-        window_start_ms,
-        window_end_ms,
-    )? {
-        return Ok((grouped, true));
+fn auto_trader_funnel_materialize_recent_opportunities(
+    connection: &Connection,
+    window_start_ms: i64,
+    window_end_ms: i64,
+) -> Result<()> {
+    // All requested windows share an end time and are nested. Keeping the newest
+    // cap + 1 weekly rows is enough to decide each window's cap and to count
+    // every identity exactly whenever that window has at most the cap rows.
+    // Older rows can only belong to a larger window; any window that exceeds
+    // the cap remains fail-closed and does not publish a partial distinct count.
+    connection.execute_batch(
+        "DROP TABLE IF EXISTS temp.auto_trader_funnel_recent_opportunity;
+         CREATE TEMP TABLE auto_trader_funnel_recent_opportunity (
+             minute_start_ms INTEGER NOT NULL,
+             stage_family TEXT NOT NULL,
+             symbol TEXT NOT NULL,
+             symbol_available INTEGER NOT NULL,
+             strategy TEXT NOT NULL,
+             strategy_available INTEGER NOT NULL,
+             reason_code TEXT NOT NULL,
+             opportunity_id TEXT NOT NULL
+         );",
+    )?;
+    connection.execute(
+        "INSERT INTO temp.auto_trader_funnel_recent_opportunity
+         SELECT minute_start_ms, stage_family, symbol, symbol_available, strategy,
+                strategy_available, reason_code, opportunity_id
+         FROM auto_trader_funnel_opportunity_minute
+         WHERE minute_start_ms >= ?1 AND minute_start_ms < ?2
+         ORDER BY minute_start_ms DESC
+         LIMIT ?3",
+        params![
+            window_start_ms,
+            window_end_ms,
+            AUTOTRADER_FUNNEL_OPPORTUNITY_ROW_LIMIT + 1
+        ],
+    )?;
+    Ok(())
+}
+
+fn auto_trader_funnel_recent_window_cap_statuses(
+    connection: &Connection,
+    window_starts_ms: [i64; 3],
+) -> Result<[bool; 3]> {
+    let (one_hour_rows, one_day_rows, seven_day_rows): (Option<i64>, Option<i64>, Option<i64>) =
+        connection.query_row(
+            "SELECT
+               SUM(CASE WHEN minute_start_ms >= ?1 THEN 1 ELSE 0 END),
+               SUM(CASE WHEN minute_start_ms >= ?2 THEN 1 ELSE 0 END),
+               COUNT(*)
+             FROM temp.auto_trader_funnel_recent_opportunity",
+            params![window_starts_ms[0], window_starts_ms[1]],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+    Ok([
+        one_hour_rows.unwrap_or_default() > AUTOTRADER_FUNNEL_OPPORTUNITY_ROW_LIMIT,
+        one_day_rows.unwrap_or_default() > AUTOTRADER_FUNNEL_OPPORTUNITY_ROW_LIMIT,
+        seven_day_rows.unwrap_or_default() > AUTOTRADER_FUNNEL_OPPORTUNITY_ROW_LIMIT,
+    ])
+}
+
+fn auto_trader_funnel_window_opportunity_counts(
+    connection: &Connection,
+    window_start_ms: i64,
+    window_end_ms: i64,
+    grouped: &mut AutoTraderFunnelGrouped,
+    row_cap_exceeded: bool,
+) -> Result<bool> {
+    if row_cap_exceeded {
+        return Ok(true);
     }
     for dimension_groups in grouped.values_mut() {
         for aggregate in dimension_groups.values_mut() {
@@ -1303,7 +1357,7 @@ fn auto_trader_funnel_window_groups(
         "WITH unique_opportunities AS MATERIALIZED (
            SELECT DISTINCT stage_family, symbol, symbol_available, strategy,
                            strategy_available, reason_code, opportunity_id
-           FROM auto_trader_funnel_opportunity_minute
+           FROM temp.auto_trader_funnel_recent_opportunity
            WHERE minute_start_ms >= ?1 AND minute_start_ms < ?2
          ), opportunity_counts AS (
            SELECT 'stage' AS dimension, stage_family, NULL AS symbol_available,
@@ -1369,7 +1423,7 @@ fn auto_trader_funnel_window_groups(
             aggregate.known_distinct_opportunity_count = Some(count);
         }
     }
-    Ok((grouped, false))
+    Ok(false)
 }
 
 fn auto_trader_funnel_groups_for_dimension(
@@ -1488,9 +1542,21 @@ fn load_auto_trader_funnel_snapshot_sync(path: &PathBuf) -> Result<AutoTraderFun
         ("24h", 24 * 60 * 60 * 1_000_i64),
         ("7d", AUTOTRADER_FUNNEL_DETAIL_RETENTION_MS),
     ];
+    let window_starts_ms = std::array::from_fn(|index| {
+        as_of_ms.saturating_sub(window_specs[index].1)
+    });
+    let mut grouped_windows =
+        auto_trader_funnel_window_summary_groups(&connection, &window_starts_ms, as_of_ms)?;
+    auto_trader_funnel_materialize_recent_opportunities(
+        &connection,
+        window_starts_ms[2],
+        as_of_ms,
+    )?;
+    let window_row_cap_exceeded =
+        auto_trader_funnel_recent_window_cap_statuses(&connection, window_starts_ms)?;
     let mut windows = Vec::with_capacity(window_specs.len());
-    for (name, duration_ms) in window_specs {
-        let window_start_ms = as_of_ms.saturating_sub(duration_ms);
+    for (index, (name, _duration_ms)) in window_specs.into_iter().enumerate() {
+        let window_start_ms = window_starts_ms[index];
         let capture_status = auto_trader_funnel_capture_status(
             window_start_ms,
             as_of_ms,
@@ -1503,15 +1569,22 @@ fn load_auto_trader_funnel_snapshot_sync(path: &PathBuf) -> Result<AutoTraderFun
             opportunity_identity_complete_from_ms,
             opportunity_identity_retained_from_ms,
         );
-        let (grouped, opportunity_identity_row_cap_exceeded) =
-            auto_trader_funnel_window_groups(&connection, window_start_ms, as_of_ms)?;
+        let opportunity_identity_row_cap_exceeded = auto_trader_funnel_window_opportunity_counts(
+            &connection,
+            window_start_ms,
+            as_of_ms,
+            &mut grouped_windows[index],
+            window_row_cap_exceeded[index],
+        )?;
         if opportunity_identity_row_cap_exceeded
             && opportunity_identity_capture_status != "unavailable"
         {
             opportunity_identity_capture_status = "partial";
         }
         let (stage_rows, _) = auto_trader_funnel_groups_for_dimension(
-            grouped.get("stage").expect("stage grouping is initialized"),
+            grouped_windows[index]
+                .get("stage")
+                .expect("stage grouping is initialized"),
             opportunity_identity_capture_status,
             usize::MAX,
         );
@@ -1545,7 +1618,7 @@ fn load_auto_trader_funnel_snapshot_sync(path: &PathBuf) -> Result<AutoTraderFun
         let mut truncated = false;
         let mut load_grouping = |dimension: &str| -> Result<Vec<AutoTraderFunnelGroupCount>> {
             let (groups, total) = auto_trader_funnel_groups_for_dimension(
-                grouped
+                grouped_windows[index]
                     .get(dimension)
                     .ok_or_else(|| anyhow::anyhow!("unsupported AutoTrader funnel grouping"))?,
                 opportunity_identity_capture_status,
@@ -3073,6 +3146,170 @@ mod auto_trader_funnel_tests {
     }
 
     #[test]
+    fn funnel_shared_window_materialization_preserves_repeated_identity_counts() {
+        let path = unique_path("shared-window-identities");
+        let window_end_ms = current_window_end();
+        set_complete_from(&path, window_end_ms - AUTOTRADER_FUNNEL_DETAIL_RETENTION_MS).unwrap();
+        let connection = SignalStore::open_audit_database_at(&path).unwrap();
+        let transaction = connection.unchecked_transaction().unwrap();
+        let memberships = [
+            (1, "BTC-USDT", "momentum", "strength_floor", "shared"),
+            (1, "BTC-USDT", "momentum", "strength_floor", "recent-only"),
+            (2, "BTC-USDT", "momentum", "strength_floor", "shared"),
+            (2, "ETH-USDT", "breakout", "volatility_gate", "shared"),
+            (120, "BTC-USDT", "momentum", "strength_floor", "shared"),
+            (120, "ETH-USDT", "breakout", "volatility_gate", "day-only"),
+            (2_880, "BTC-USDT", "momentum", "strength_floor", "shared"),
+            (
+                2_880,
+                "BTC-USDT",
+                "momentum",
+                "daily_trend_gate",
+                "week-only",
+            ),
+        ];
+        {
+            let mut insert = transaction
+                .prepare(
+                    "INSERT INTO auto_trader_funnel_opportunity_minute (
+                       minute_start_ms, stage_family, symbol, symbol_available,
+                       strategy, strategy_available, reason_code, opportunity_id,
+                       opportunity_identity_version, source_event_count
+                     ) VALUES (?1, 'strategy_rejection', ?2, 1, ?3, 1, ?4, ?5, 1, 1)",
+                )
+                .unwrap();
+            for (minutes_ago, symbol, strategy, reason, opportunity_id) in memberships {
+                let minute_start = window_end_ms - minutes_ago * 60_000;
+                insert
+                    .execute(params![
+                        minute_start,
+                        symbol,
+                        strategy,
+                        reason,
+                        format!("id:{opportunity_id}")
+                    ])
+                    .unwrap();
+            }
+        }
+        {
+            let mut insert = transaction
+                .prepare(
+                    "INSERT INTO auto_trader_funnel_minute_summary (
+                       minute_start_ms, stage_family, symbol, symbol_available,
+                       strategy, strategy_available, reason_code, record_count,
+                       detail_available_count, detail_unavailable_count,
+                       detail_truncated_count, opportunity_identity_available_count
+                     ) VALUES (?1, 'strategy_rejection', ?2, 1, ?3, 1, ?4, ?5, ?5, 0, 0, ?5)",
+                )
+                .unwrap();
+            let mut counts = BTreeMap::new();
+            for (minutes_ago, symbol, strategy, reason, _) in memberships {
+                *counts
+                    .entry((minutes_ago, symbol, strategy, reason))
+                    .or_insert(0_i64) += 1;
+            }
+            for ((minutes_ago, symbol, strategy, reason), count) in counts {
+                insert
+                    .execute(params![
+                        window_end_ms - minutes_ago * 60_000,
+                        symbol,
+                        strategy,
+                        reason,
+                        count
+                    ])
+                    .unwrap();
+            }
+        }
+        transaction.commit().unwrap();
+        drop(connection);
+
+        let snapshot = load_auto_trader_funnel_snapshot_sync(&path).unwrap();
+        let identity_count = |groups: &[AutoTraderFunnelGroupCount], symbol: Option<&str>| {
+            groups
+                .iter()
+                .find(|group| {
+                    group.stage_family == "strategy_rejection" && group.symbol.as_deref() == symbol
+                })
+                .and_then(|group| group.known_distinct_opportunity_count)
+                .unwrap()
+        };
+        let stage_count = |window_index: usize| {
+            snapshot.windows[window_index]
+                .stage_counts
+                .iter()
+                .find(|group| group.stage_family == "strategy_rejection")
+                .unwrap()
+                .known_distinct_opportunity_count
+                .unwrap()
+        };
+        let stage_event_count = |window_index: usize| {
+            snapshot.windows[window_index]
+                .stage_counts
+                .iter()
+                .find(|group| group.stage_family == "strategy_rejection")
+                .unwrap()
+                .count
+        };
+        assert_eq!(stage_count(0), 2);
+        assert_eq!(stage_count(1), 3);
+        assert_eq!(stage_count(2), 4);
+        assert_eq!(stage_event_count(0), 4);
+        assert_eq!(stage_event_count(1), 6);
+        assert_eq!(stage_event_count(2), 8);
+        assert_eq!(
+            identity_count(&snapshot.windows[0].symbol_counts, Some("BTC-USDT")),
+            2
+        );
+        assert_eq!(
+            identity_count(&snapshot.windows[0].symbol_counts, Some("ETH-USDT")),
+            1
+        );
+        assert_eq!(
+            identity_count(&snapshot.windows[1].symbol_counts, Some("BTC-USDT")),
+            2
+        );
+        assert_eq!(
+            identity_count(&snapshot.windows[1].symbol_counts, Some("ETH-USDT")),
+            2
+        );
+        assert_eq!(
+            identity_count(&snapshot.windows[2].symbol_counts, Some("BTC-USDT")),
+            3
+        );
+        assert_eq!(
+            identity_count(&snapshot.windows[2].symbol_counts, Some("ETH-USDT")),
+            2
+        );
+        assert_eq!(
+            snapshot.windows[0]
+                .symbol_strategy_counts
+                .iter()
+                .find(|group| {
+                    group.stage_family == "strategy_rejection"
+                        && group.symbol.as_deref() == Some("BTC-USDT")
+                        && group.strategy.as_deref() == Some("momentum")
+                })
+                .unwrap()
+                .known_distinct_opportunity_count,
+            Some(2)
+        );
+        assert_eq!(
+            snapshot.windows[0]
+                .reason_counts
+                .iter()
+                .find(|group| group.reason_code.as_deref() == Some("strength_floor"))
+                .unwrap()
+                .known_distinct_opportunity_count,
+            Some(2)
+        );
+        assert_eq!(
+            snapshot.windows[2].opportunity_identity_capture_status,
+            "stored_source_records_complete"
+        );
+        remove_database(&path);
+    }
+
+    #[test]
     fn funnel_seven_day_identity_limit_fails_closed_without_heap_identity_sets() {
         let path = unique_path("seven-day-cap");
         let window_end_ms = current_window_end();
@@ -3154,15 +3391,18 @@ mod auto_trader_funnel_tests {
     }
 
     #[test]
-    fn over_limit_probe_uses_the_minute_range_index_and_stops_at_cap_plus_one() {
+    fn shared_membership_materialization_uses_the_minute_range_index_and_cap() {
         let path = unique_path("membership-limit-plan");
         let connection = SignalStore::open_audit_database_at(&path).unwrap();
         let mut statement = connection
             .prepare(
                 "EXPLAIN QUERY PLAN
-                 SELECT 1 FROM auto_trader_funnel_opportunity_minute
+                 SELECT minute_start_ms, stage_family, symbol, symbol_available,
+                        strategy, strategy_available, reason_code, opportunity_id
+                 FROM auto_trader_funnel_opportunity_minute
                  WHERE minute_start_ms >= ?1 AND minute_start_ms < ?2
-                 LIMIT 1 OFFSET ?3",
+                 ORDER BY minute_start_ms DESC
+                 LIMIT ?3",
             )
             .unwrap();
         let details = statement
@@ -3187,12 +3427,6 @@ mod auto_trader_funnel_tests {
                 .all(|detail| !detail.contains("SCAN auto_trader_funnel_opportunity_minute")),
             "{details:?}"
         );
-        assert!(!auto_trader_funnel_opportunity_membership_over_limit(
-            &connection,
-            0,
-            AUTOTRADER_FUNNEL_DETAIL_RETENTION_MS,
-        )
-        .unwrap());
         drop(statement);
         drop(connection);
         remove_database(&path);

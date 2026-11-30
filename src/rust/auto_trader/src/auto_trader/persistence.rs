@@ -6639,4 +6639,285 @@ mod trade_price_path_persistence_tests {
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
+
+    #[test]
+    fn durable_what_if_replays_complete_pre_and_post_exit_samples_chronologically() {
+        // This fixture exercises persisted AutoTrader path rows and the real
+        // streaming replay. Its paper provenance is deterministic test data,
+        // not empirical trading evidence.
+        let path = temporary_database_path();
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let trade_id = "trade-path-what-if";
+        let event_id = "exit-timing:trade-path-what-if";
+        let symbol = "BTC-USDT";
+        let epoch = "auto-trader-position-path:v1:1000:trade-path-what-if";
+        let entry_timestamp_ms = 1_000_u64;
+        let exit_timestamp_ms = 4_000_u64;
+        let horizon_ms = 30 * 60_000_u64;
+        let observed_at_ms = exit_timestamp_ms + horizon_ms;
+        let schedule_event = serde_json::json!({
+            "schema_version":"paper_exchange_financial_evidence:v1",
+            "event_type":"fee_schedule",
+            "event_id":"paper-fee-schedule:fixture:v1:BTC-USDT",
+            "source_system":"paper_exchange_simulator_configuration",
+            "source_epoch":"fixture-paper-fee-epoch",
+            "source_cursor":77,
+            "source_record_id":"configured-fee-schedule:fixture:v1:BTC-USDT",
+            "source_timestamp_utc_ms":entry_timestamp_ms,
+            "fee_schedule_id":"fixture-fees",
+            "fee_schedule_version":"v1",
+            "symbol":symbol,
+            "effective_from_utc_ms":entry_timestamp_ms,
+            "effective_to_utc_ms":null,
+            "maker_rate":0.0008,
+            "taker_rate":0.001
+        });
+        let normalized_schedule = serde_json::json!({
+            "source_schema_version":schedule_event["schema_version"],
+            "source_event_id":schedule_event["event_id"],
+            "source_system":schedule_event["source_system"],
+            "source_epoch":schedule_event["source_epoch"],
+            "source_cursor":schedule_event["source_cursor"],
+            "source_record_id":schedule_event["source_record_id"],
+            "source_timestamp_utc_ms":schedule_event["source_timestamp_utc_ms"],
+            "fee_schedule_id":schedule_event["fee_schedule_id"],
+            "fee_schedule_version":schedule_event["fee_schedule_version"],
+            "symbol":schedule_event["symbol"],
+            "effective_from_utc_ms":schedule_event["effective_from_utc_ms"],
+            "effective_to_utc_ms":schedule_event["effective_to_utc_ms"],
+            "maker_rate":schedule_event["maker_rate"],
+            "taker_rate":schedule_event["taker_rate"]
+        });
+        let make_sample = |sequence: u64, timestamp: u64, bid: f64| {
+            let mut sample = sample(sequence, timestamp, epoch);
+            sample.bid = bid;
+            sample.ask = bid + 0.02;
+            sample.fee_schedule_reference = Some(serde_json::json!({
+                "status":"matched",
+                "quote_timestamp_ms":timestamp,
+                "symbol":symbol,
+                "fee_schedule_id":"fixture-fees",
+                "fee_schedule_version":"v1",
+                "exit_order_class":"taker",
+                "applied_rate":0.001,
+                "fee_currency":"USDT",
+                "fee_currency_conversion":null,
+                "schedule_event":schedule_event
+            }));
+            sample
+        };
+        let pre_exit_samples = vec![
+            make_sample(1, entry_timestamp_ms, 100.0),
+            make_sample(2, entry_timestamp_ms + 1_000, 100.3),
+            make_sample(3, entry_timestamp_ms + 2_000, 100.5),
+            make_sample(4, exit_timestamp_ms, 100.2),
+        ];
+        let post_exit_samples = (1..=30)
+            .map(|minute| make_sample(4 + minute, exit_timestamp_ms + minute * 60_000, 100.15))
+            .collect::<Vec<_>>();
+        let initial_risk = serde_json::json!({
+            "schema_version":1,
+            "status":"complete",
+            "quote_amount":0.50,
+            "quote_currency":"USDT",
+            "fill_ids":["entry-fill-1"]
+        });
+        let strategy_parameters = serde_json::json!({
+            "profit_protection_activation_percent":0.30,
+            "profit_protection_giveback_percent":0.15,
+            "profit_protection_minimum_lock_percent":0.05
+        });
+        let context = serde_json::json!({
+            "event_id":event_id,
+            "trade_id":trade_id,
+            "symbol":symbol,
+            "strategy":"live-momentum",
+            "reason":"profit-protection",
+            "side":"sell",
+            "exit_timestamp_ms":exit_timestamp_ms,
+            "observed_at_ms":observed_at_ms,
+            "horizon_ms":horizon_ms,
+            "exit_return_percent":0.0898,
+            "effective_stop_loss_percent":0.50,
+            "effective_take_profit_percent":0.80,
+            "exit_parameter_provenance":{
+                "schema_version":1,
+                "profile_id":"fixture-profile-v1",
+                "profile_version":1,
+                "exit_policy_profile_id":"fixture-exit-policy-v1",
+                "exit_policy_profile_version":1,
+                "exit_policy_as_of_ms":entry_timestamp_ms
+            },
+            "entry_context":{
+                "average_price":100.0,
+                "quantity":1.0,
+                "fees":0.01,
+                "timestamp_ms":entry_timestamp_ms,
+                "entry_fill_costs_complete":true,
+                "entry_fill_ids":["entry-fill-1"],
+                "entry_fee_currencies":["USDT"],
+                "entry_fill_links":[{
+                    "fill_id":"entry-fill-1",
+                    "fee_known":true,
+                    "fee_amount":0.01,
+                    "fee_currency":"USDT",
+                    "timestamp_ms":entry_timestamp_ms,
+                    "quantity":1.0,
+                    "execution_price":100.0,
+                    "paper_exchange_fee_amount":-0.01,
+                    "paper_exchange_fee_currency":"USDT",
+                    "paper_exchange_fee_schedule_id":"fixture-fees",
+                    "paper_exchange_fee_schedule_version":"v1",
+                    "paper_exchange_fee_order_class":"taker",
+                    "paper_exchange_fee_schedule_evidence":schedule_event
+                }],
+                "initial_entry_notional":100.0,
+                "initial_risk_reference":initial_risk,
+                "strategy_decision":{
+                    "learning_profile_id":"fixture-profile-v1",
+                    "learning_profile_version":1,
+                    "strategy_parameters":strategy_parameters
+                }
+            },
+            "exit_fill_evidence":{
+                "fees_complete":true,
+                "fills":[{
+                    "fee_known":true,
+                    "fee_amount":0.1002,
+                    "timestamp_ms":exit_timestamp_ms,
+                    "fee_currency":"USDT",
+                    "paper_exchange_fee_amount":-0.1002,
+                    "paper_exchange_fee_currency":"USDT",
+                    "paper_exchange_fee_schedule_id":"fixture-fees",
+                    "paper_exchange_fee_schedule_version":"v1",
+                    "paper_exchange_fee_order_class":"taker",
+                    "paper_exchange_fee_schedule_evidence":schedule_event
+                }]
+            },
+            "independent_reconciliation":{
+                "status":"reconciled",
+                "source":"paper_exchange_execution_ledger",
+                "evidence_epoch_id":"fixture-paper-ledger-epoch"
+            },
+            "pre_exit_price_path_evidence":{
+                "active_path_epoch":epoch,
+                "threshold_crossings":[]
+            },
+            "price_path_evidence":{
+                "complete":true,
+                "sample_count":post_exit_samples.len(),
+                "maximum_observed_gap_ms":60_000,
+                "sampling_interval_ms":60_000
+            },
+            "counterfactual_exit_fee_attribution":{
+                "schema_version":1,
+                "fee_schedules":[normalized_schedule],
+                "exit_fee_schedule_ref":{
+                    "timestamp_ms":exit_timestamp_ms,
+                    "fee_schedule_id":"fixture-fees",
+                    "fee_schedule_version":"v1",
+                    "exit_order_class":"taker",
+                    "applied_rate":0.001,
+                    "fee_currency":"USDT",
+                    "fee_currency_conversion":null
+                },
+                "quote_observations":[]
+            }
+        });
+
+        let mut settings = position_with_samples(pre_exit_samples.clone(), true);
+        let position = settings
+            .strategy_positions
+            .get_mut(symbol)
+            .unwrap()
+            .get_mut("live-momentum")
+            .unwrap();
+        position.trade_id = Some(trade_id.into());
+        position.price_path_epoch = Some(epoch.into());
+        position.entry_timestamp_ms = entry_timestamp_ms;
+        position.average_entry_price = 100.0;
+        position.quantity = 1.0;
+        position.price_path_event_metrics_complete = true;
+        position.price_path_event_sample_count = pre_exit_samples.len() as u64;
+        let mut observation = context.clone();
+        observation["pre_exit_price_path"] = serde_json::json!(pre_exit_samples);
+        observation["pre_exit_price_path_evidence"]["complete"] = serde_json::json!(true);
+        observation["pre_exit_price_path_evidence"]["total_sample_count"] =
+            serde_json::json!(pre_exit_samples.len());
+        observation["price_path"] = serde_json::json!(post_exit_samples);
+        observation["completion_pending_durable"] = serde_json::json!(true);
+        observation["path_restart_interrupted"] = serde_json::json!(false);
+        observation["observe_at_ms"] = serde_json::json!(observed_at_ms);
+        settings.post_exit_observations.push(observation);
+        settings
+            .post_exit_adaptation_history
+            .push(serde_json::json!({
+                "event_id":event_id,
+                "observed_at_ms":observed_at_ms,
+                "price_path_evidence":{
+                    "complete":true,
+                    "sample_count":post_exit_samples.len(),
+                    "maximum_observed_gap_ms":60_000,
+                    "sampling_interval_ms":60_000
+                },
+                "independent_reconciliation":context["independent_reconciliation"]
+            }));
+        append_snapshot(&connection, &settings);
+
+        let pre_exit = read_trade_price_path_page(&path, trade_id, None, None, 10).unwrap();
+        assert_eq!(pre_exit["history_complete"], true);
+        assert_eq!(pre_exit["total_sample_count"], pre_exit_samples.len());
+        assert_eq!(pre_exit["replay_eligibility"]["status"], "eligible");
+        let post_exit =
+            read_trade_price_path_post_exit_page(&path, trade_id, event_id, None, None, 100)
+                .unwrap();
+        assert_eq!(post_exit["coverage"]["complete"], true);
+        assert_eq!(post_exit["total_sample_count"], post_exit_samples.len());
+
+        let candidate = learning::ProfitProtectionParameters {
+            stop_loss_percent: 0.50,
+            take_profit_percent: 0.80,
+            activation_percent: 0.15,
+            giveback_percent: 0.10,
+            minimum_lock_percent: 0.05,
+            trailing_activation_percent: None,
+            trailing_distance_percent: None,
+            breakeven_activation_percent: None,
+        };
+        let replay = replay_trade_price_path_what_if(
+            &path,
+            trade_id,
+            "fixture-policy-candidate",
+            "v1",
+            candidate,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            replay["status"], "complete",
+            "durable What-if replay must expose its fail-closed reason: {replay:#}"
+        );
+        assert_eq!(replay["learning_eligible"], false);
+        assert_eq!(
+            replay["durable_path_sample_count"],
+            pre_exit_samples.len() + post_exit_samples.len()
+        );
+        assert_eq!(replay["pre_exit_sample_count"], pre_exit_samples.len());
+        assert_eq!(replay["post_exit_sample_count"], post_exit_samples.len());
+        assert_eq!(replay["candidate_exit"]["timestamp_ms"], exit_timestamp_ms);
+        assert_eq!(replay["candidate_exit"]["reason"], "profit_protection");
+        assert_eq!(
+            replay["candidate_exit"]["quote_source_record_id"],
+            "quote-4"
+        );
+        assert_eq!(
+            replay["path_resolution"]["post_exit_maximum_observed_gap_ms"],
+            60_000
+        );
+
+        drop(connection);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
 }

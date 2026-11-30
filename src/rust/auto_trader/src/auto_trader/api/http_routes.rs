@@ -1188,6 +1188,8 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
     let (state_updates, _) = tokio::sync::broadcast::channel(64);
     let (live_profile_updates, _) = tokio::sync::broadcast::channel(16);
     let state = AutoTraderState {
+        #[cfg(any(feature = "benchmark-support", test))]
+        benchmark_clock: None,
         latest_live_strategy_signals: Arc::new(Mutex::new(BTreeMap::new())),
         strategy_diagnostic: Arc::new(std::sync::Mutex::new(Vec::new())),
         latest_strategy_blockers: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
@@ -2223,7 +2225,7 @@ async fn receive_strategy_decision(
             "Invalid strategy decision report".into(),
         ));
     }
-    let now_ms = current_time_ms();
+    let now_ms = state.now_ms();
     if now_ms.saturating_sub(report.event_time_ms) > 10_000 || report.event_time_ms > now_ms + 5_000
     {
         return Err((StatusCode::CONFLICT, "Strategy decision is stale".into()));
@@ -2466,7 +2468,7 @@ async fn receive_strategy_decision(
             match enqueue_scheduled_missed_opportunity_feedback(
                 &mut settings,
                 feedback,
-                current_time_ms(),
+                state.now_ms(),
             ) {
                 MissedFeedbackEnqueueResult::Queued => {
                     drop(settings);
@@ -2582,7 +2584,7 @@ async fn receive_strategy_worker_diagnostic(
             "Invalid live worker diagnostic".into(),
         ));
     }
-    let now_ms = current_time_ms();
+    let now_ms = state.now_ms();
     if now_ms.saturating_sub(diagnostic.event_time_ms) > 10_000
         || diagnostic.event_time_ms > now_ms + 5_000
     {

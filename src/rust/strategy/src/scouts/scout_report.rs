@@ -1511,7 +1511,7 @@ fn load_scout_instance_aggregate(
 
     let (symbol_expression, strategy_expression) = scout_aggregate_group_expressions(group_by);
     let groups_from_sql = format!(
-        "SELECT {symbol_expression}, {strategy_expression}, COUNT(*), COUNT(DISTINCT {DECISION_ID}), COALESCE(SUM(CASE WHEN {EVALUATED} THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN {EVALUATED} THEN 0 ELSE 1 END),0) FROM scout_records INDEXED BY scout_instances_by_timestamp WHERE collection='{COLLECTION}' {time_clause} GROUP BY 1,2 ORDER BY 3 DESC, 1,2 LIMIT ?{}",
+        "SELECT {symbol_expression}, {strategy_expression}, COUNT(*), COUNT(DISTINCT {DECISION_ID}), COALESCE(SUM(CASE WHEN {EVALUATED} THEN 1 ELSE 0 END),0), COALESCE(SUM(CASE WHEN {EVALUATED} THEN 0 ELSE 1 END),0), COUNT(*) OVER() FROM scout_records INDEXED BY scout_instances_by_timestamp WHERE collection='{COLLECTION}' {time_clause} GROUP BY 1,2 ORDER BY 3 DESC, 1,2 LIMIT ?{}",
         if since_ms.is_some() { 3 } else { 2 }
     );
     let mut group_statement = connection.prepare(&groups_from_sql)?;
@@ -1522,7 +1522,9 @@ fn load_scout_instance_aggregate(
         Some(SCOUT_FUNNEL_MAX_AGGREGATE_GROUPS),
     )?;
     let mut groups = Vec::new();
+    let mut group_count = 0;
     while let Some(row) = group_rows.next()? {
+        group_count = count_from_sql(row.get(6)?);
         groups.push((
             row.get::<_, Option<String>>(0)?,
             row.get::<_, Option<String>>(1)?,
@@ -1535,18 +1537,6 @@ fn load_scout_instance_aggregate(
             },
         ));
     }
-    let group_count_sql = format!(
-        "SELECT COUNT(*) FROM (SELECT {symbol_expression}, {strategy_expression} FROM scout_records INDEXED BY scout_instances_by_timestamp WHERE collection='{COLLECTION}' {time_clause} GROUP BY 1,2)"
-    );
-    let mut group_count_statement = connection.prepare(&group_count_sql)?;
-    let mut group_count_rows =
-        scout_aggregate_query_values(&mut group_count_statement, since_ms, now_ms, None)?;
-    let group_count = group_count_rows
-        .next()?
-        .map(|row| row.get::<_, i64>(0))
-        .transpose()?
-        .map(count_from_sql)
-        .unwrap_or_default();
 
     Ok(ScoutInstanceAggregate {
         population,
@@ -1583,7 +1573,7 @@ fn load_scout_outcome_aggregate(
 
     let (symbol_expression, strategy_expression) = scout_aggregate_group_expressions(group_by);
     let groups_from_sql = format!(
-        "SELECT {symbol_expression}, {strategy_expression}, COUNT(*), COUNT(DISTINCT {DECISION_ID}), COUNT(DISTINCT {SAMPLE_GROUP}) FROM scout_records INDEXED BY scout_outcomes_by_evaluated_at WHERE collection='{COLLECTION}' {time_clause} GROUP BY 1,2 ORDER BY 3 DESC, 1,2 LIMIT ?{}",
+        "SELECT {symbol_expression}, {strategy_expression}, COUNT(*), COUNT(DISTINCT {DECISION_ID}), COUNT(DISTINCT {SAMPLE_GROUP}), COUNT(*) OVER() FROM scout_records INDEXED BY scout_outcomes_by_evaluated_at WHERE collection='{COLLECTION}' {time_clause} GROUP BY 1,2 ORDER BY 3 DESC, 1,2 LIMIT ?{}",
         if since_ms.is_some() { 3 } else { 2 }
     );
     let mut group_statement = connection.prepare(&groups_from_sql)?;
@@ -1594,7 +1584,9 @@ fn load_scout_outcome_aggregate(
         Some(SCOUT_FUNNEL_MAX_AGGREGATE_GROUPS),
     )?;
     let mut groups = Vec::new();
+    let mut group_count = 0;
     while let Some(row) = group_rows.next()? {
+        group_count = count_from_sql(row.get(5)?);
         groups.push((
             row.get::<_, Option<String>>(0)?,
             row.get::<_, Option<String>>(1)?,
@@ -1606,18 +1598,6 @@ fn load_scout_outcome_aggregate(
             },
         ));
     }
-    let group_count_sql = format!(
-        "SELECT COUNT(*) FROM (SELECT {symbol_expression}, {strategy_expression} FROM scout_records INDEXED BY scout_outcomes_by_evaluated_at WHERE collection='{COLLECTION}' {time_clause} GROUP BY 1,2)"
-    );
-    let mut group_count_statement = connection.prepare(&group_count_sql)?;
-    let mut group_count_rows =
-        scout_aggregate_query_values(&mut group_count_statement, since_ms, now_ms, None)?;
-    let group_count = group_count_rows
-        .next()?
-        .map(|row| row.get::<_, i64>(0))
-        .transpose()?
-        .map(count_from_sql)
-        .unwrap_or_default();
 
     Ok(ScoutOutcomeAggregate {
         population,
@@ -2586,8 +2566,84 @@ mod scout_report_tests {
         assert_eq!(gamma["outcomes"]["evaluatedOutcomeRecords"], 1);
         assert_eq!(alpha["instances"]["aggregateComplete"], true);
         assert_eq!(alpha["outcomes"]["aggregateComplete"], true);
+        assert_eq!(
+            response["populations"]["simulatedInstances"]["aggregateGroupCount"],
+            3
+        );
+        assert_eq!(
+            response["populations"]["evaluatedOutcomes"]["aggregateGroupCount"],
+            3
+        );
         assert_eq!(response["groupsTruncated"], false);
 
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn decision_funnel_aggregate_group_counts_survive_group_row_cap() {
+        let path = std::env::temp_dir().join(format!(
+            "scout-decision-funnel-group-cap-{}-{}.sqlite",
+            std::process::id(),
+            scout_now_ms()
+        ));
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE scout_records (collection TEXT NOT NULL, record_key TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(collection, record_key));\
+                 CREATE INDEX scout_instances_by_timestamp ON scout_records (CAST(json_extract(payload, '$.timestamp') AS INTEGER), record_key) WHERE collection='scout_instances';\
+                 CREATE INDEX scout_outcomes_by_evaluated_at ON scout_records (CAST(json_extract(payload, '$.evaluated_timestamp_ms') AS INTEGER), record_key) WHERE collection='outcomes';",
+            )
+            .unwrap();
+
+        for index in 0..=SCOUT_FUNNEL_MAX_AGGREGATE_GROUPS {
+            let symbol = format!("SCOUT-{index:04}");
+            let instance = json!({
+                "timestamp": 500,
+                "decision_id": format!("instance-{index}"),
+                "symbol": symbol,
+                "strategy": "live-momentum",
+            });
+            connection
+                .execute(
+                    "INSERT INTO scout_records VALUES('scout_instances',?1,?2)",
+                    rusqlite::params![format!("instance-{index}"), instance.to_string()],
+                )
+                .unwrap();
+            let outcome = json!({
+                "evaluated_timestamp_ms": 500,
+                "decision_id": format!("outcome-{index}"),
+                "sample_group_id": format!("sample-{index}"),
+                "symbol": symbol,
+                "strategy": "live-momentum",
+            });
+            connection
+                .execute(
+                    "INSERT INTO scout_records VALUES('outcomes',?1,?2)",
+                    rusqlite::params![format!("outcome-{index}"), outcome.to_string()],
+                )
+                .unwrap();
+        }
+
+        let instances =
+            load_scout_instance_aggregate(&connection, 1_000, Some(0), "symbol").unwrap();
+        assert_eq!(
+            instances.population.simulated_instance_records,
+            SCOUT_FUNNEL_MAX_AGGREGATE_GROUPS + 1
+        );
+        assert_eq!(instances.group_count, SCOUT_FUNNEL_MAX_AGGREGATE_GROUPS + 1);
+        assert_eq!(instances.groups.len(), SCOUT_FUNNEL_MAX_AGGREGATE_GROUPS);
+
+        let outcomes = load_scout_outcome_aggregate(&connection, 1_000, Some(0), "symbol").unwrap();
+        assert_eq!(
+            outcomes.population.evaluated_outcome_records,
+            SCOUT_FUNNEL_MAX_AGGREGATE_GROUPS + 1
+        );
+        assert_eq!(outcomes.group_count, SCOUT_FUNNEL_MAX_AGGREGATE_GROUPS + 1);
+        assert_eq!(outcomes.groups.len(), SCOUT_FUNNEL_MAX_AGGREGATE_GROUPS);
+
+        drop(connection);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));

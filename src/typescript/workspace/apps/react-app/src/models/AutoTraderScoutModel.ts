@@ -83,6 +83,22 @@ type ScoutCounts = {
 };
 export type ScoutSourceFilter = 'live' | 'all';
 export type ScoutStatusFilter = 'all' | 'open' | 'closed';
+export type ScoutWorkerCoverage = {
+  complete: boolean;
+  status: string;
+  targetWorkers?: number;
+  respondedWorkers?: number;
+  failedWorkers?: number;
+};
+export type ScoutWorkerError = {
+  strategy: string;
+  status: number;
+  error: string;
+};
+export type ScoutWorkerTiming = {
+  strategy: string;
+  elapsedMs: number;
+};
 type ScoutOutcomesResponse = {
   rows: AutoTraderScoutPosition[];
   summary: { all: ScoutCounts; live: ScoutCounts };
@@ -107,8 +123,9 @@ type ScoutOutcomesResponse = {
   hasNext: boolean;
   sortBy: string;
   sortDirection: 'asc' | 'desc';
-  coverage?: { complete: boolean; status: string };
-  workerErrors?: Array<{ strategy: string; status: number; error: string }>;
+  coverage?: ScoutWorkerCoverage;
+  workerErrors?: ScoutWorkerError[];
+  workerTimings?: ScoutWorkerTiming[];
 };
 
 type ScoutComparisonOutcome = {
@@ -195,6 +212,7 @@ export class AutoTraderScoutModel {
     totalRows: 0,
     hasPrevious: false,
     hasNext: false,
+    workerTimings: [],
     sortBy: 'openedAt',
     sortDirection: 'desc',
     loading: true,
@@ -268,6 +286,13 @@ export class AutoTraderScoutModel {
       ...current,
       ...next,
       rows: [],
+      pageCount: 0,
+      totalRows: 0,
+      hasPrevious: false,
+      hasNext: false,
+      coverage: undefined,
+      workerErrors: [],
+      workerTimings: [],
       loading: true,
       error: undefined,
     });
@@ -322,6 +347,12 @@ export class AutoTraderScoutModel {
       );
       const data = (await response.json()) as ScoutOutcomesResponse;
       if (!response.ok) {
+        this.state$.next({
+          ...this.state$.value,
+          coverage: data.coverage,
+          workerErrors: data.workerErrors ?? [],
+          workerTimings: data.workerTimings ?? [],
+        });
         const failedWorkers = data.workerErrors
           ?.map((worker) => worker.strategy)
           .join(', ');
@@ -336,7 +367,12 @@ export class AutoTraderScoutModel {
         filterRevision !== this.filterRevision
       )
         return;
-      this.state$.next({ ...data, loading: false, error: undefined });
+      this.state$.next({
+        ...data,
+        workerTimings: data.workerTimings ?? [],
+        loading: false,
+        error: undefined,
+      });
     } catch (error) {
       if (
         requestId === this.requestId &&

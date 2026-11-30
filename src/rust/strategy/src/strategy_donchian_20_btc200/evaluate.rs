@@ -163,6 +163,30 @@ mod tests {
     }
 
     #[test]
+    fn learned_breakout_pullback_uses_percent_and_inclusive_limit() {
+        let parameters = BTreeMap::from([
+            ("breakout_entry_distance_percent".to_owned(), 6.25),
+            ("scout_breakout_buffer_percent".to_owned(), 0.0),
+        ]);
+        for (observed_close, expected) in [
+            (120.01, StrategyDecision::Enter),
+            (120.0, StrategyDecision::Enter),
+            (119.99, StrategyDecision::Reject),
+        ] {
+            let mut candidate = signal("donchian-20-btc200", true);
+            candidate.strategy_decision.as_mut().unwrap()["primary_level"] =
+                serde_json::json!(128.0);
+            candidate.strategy_decision.as_mut().unwrap()["observed_close"] =
+                serde_json::json!(observed_close);
+            assert_eq!(
+                evaluate(&StrategySignal::entry(&candidate, &parameters)).unwrap(),
+                expected,
+                "close {observed_close} against 128.0 breakout at a 6.25% pullback limit"
+            );
+        }
+    }
+
+    #[test]
     fn mature_profile_specific_forward_losses_reject_a_daily_entry() {
         let parameters = BTreeMap::from([
             ("breakout_entry_distance_percent".to_owned(), 0.0),

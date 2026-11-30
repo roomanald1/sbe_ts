@@ -157,7 +157,7 @@ async fn submit_order_inner(
         }
         return Ok(Json(response));
     }
-    let timestamp = now_ms().map_err(internal_error)?;
+    let timestamp = store.now_ms().map_err(internal_error)?;
     if request.reduce_only {
         let current_quantity = indexed_position_summary(&store, &ledger, Some(&request.source))
             .positions
@@ -621,6 +621,8 @@ mod order_ledger_contention_tests {
             market_marks: StdRwLock::new(HashMap::new()),
             market_mark_pollers: StdMutex::new(HashSet::new()),
             vwap_runs: Mutex::new(HashMap::new()),
+            #[cfg(feature = "test-support")]
+            test_clock: None,
         }
     }
 
@@ -974,12 +976,8 @@ mod order_ledger_contention_tests {
             Some(barrier_id),
             0.5
         ));
-        let mismatched_evidence = paper_exchange_fill_evidence(
-            &mismatched_parent,
-            "BTC-USDT",
-            Some(barrier_id),
-            0.5,
-        );
+        let mismatched_evidence =
+            paper_exchange_fill_evidence(&mismatched_parent, "BTC-USDT", Some(barrier_id), 0.5);
         assert_eq!(mismatched_evidence[0].complete, Some(false));
         assert_eq!(mismatched_evidence[0].execution_id, None);
 
@@ -1028,8 +1026,10 @@ mod order_ledger_contention_tests {
         assert!(evidence[0].fee_schedule_evidence.is_some());
 
         let mut wrong_symbol = response.clone();
-        wrong_symbol.fills[0].fee_schedule_evidence.as_mut().unwrap()["symbol"] =
-            serde_json::json!("ETH-USDT");
+        wrong_symbol.fills[0]
+            .fee_schedule_evidence
+            .as_mut()
+            .unwrap()["symbol"] = serde_json::json!("ETH-USDT");
         let evidence =
             paper_exchange_fill_evidence(&wrong_symbol, "BTC-USDT", Some("order-1"), 0.5);
         assert!(evidence[0].fee_schedule_evidence.is_none());

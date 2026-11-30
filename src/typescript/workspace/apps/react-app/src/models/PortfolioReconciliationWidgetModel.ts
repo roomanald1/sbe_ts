@@ -4,6 +4,7 @@ import { positionFetch } from '../position_api';
 
 const REFRESH_MS = 30_000;
 const INTERVAL_LIMIT = 250;
+const MAX_INTERVAL_PAGES = 20;
 
 type JsonObject = Record<string, unknown>;
 export type EvidenceStatus =
@@ -161,6 +162,52 @@ export function projectPortfolioIntervals(payload: unknown): {
   };
 }
 
+async function fetchPortfolioIntervals(
+  fetcher: PortfolioFetcher,
+  signal: AbortSignal,
+): Promise<{ payload: unknown; error?: string }> {
+  const intervals: unknown[] = [];
+  let cursor: number | null = null;
+  let coverage: string | null = null;
+  for (let pageIndex = 0; pageIndex < MAX_INTERVAL_PAGES; pageIndex += 1) {
+    const cursorQuery = cursor === null ? '' : `&after_cursor=${cursor}`;
+    const response = await fetcher(
+      `/positions/portfolio-evidence/intervals?limit=${INTERVAL_LIMIT}${cursorQuery}`,
+      signal,
+    );
+    if (!response.ok)
+      return {
+        payload: {
+          coverage: coverage ?? 'unavailable',
+          truncated: true,
+          intervals,
+        },
+        error: `Portfolio intervals unavailable (${response.status})`,
+      };
+    const page = object(await response.json());
+    if (!page || !Array.isArray(page.intervals))
+      return {
+        payload: { coverage: coverage ?? null, truncated: null, intervals },
+        error: 'Portfolio interval evidence contract unavailable',
+      };
+    intervals.push(...page.intervals);
+    coverage = text(page.coverage) ?? coverage;
+    if (page.truncated !== true)
+      return {
+        payload: { ...page, coverage, truncated: false, intervals },
+      };
+    const nextCursor = finite(page.next_cursor);
+    if (nextCursor === null || nextCursor <= (cursor ?? 0))
+      return {
+        payload: { ...page, coverage: 'truncated', truncated: true, intervals },
+      };
+    cursor = nextCursor;
+  }
+  return {
+    payload: { coverage: 'truncated', truncated: true, intervals },
+  };
+}
+
 export function financialSnapshotValue(
   snapshot: unknown,
   ...path: string[]
@@ -270,10 +317,7 @@ export class PortfolioReconciliationWidgetModel {
     try {
       const [snapshotResult, intervalsResult] = await Promise.allSettled([
         this.fetcher('/positions/financial-snapshot', controller.signal),
-        this.fetcher(
-          `/positions/portfolio-evidence/intervals?limit=${INTERVAL_LIMIT}`,
-          controller.signal,
-        ),
+        fetchPortfolioIntervals(this.fetcher, controller.signal),
       ]);
       if (generation !== this.generation || controller.signal.aborted) return;
       if (snapshotResult.status === 'rejected') throw snapshotResult.reason;
@@ -286,16 +330,14 @@ export class PortfolioReconciliationWidgetModel {
       if (!snapshot) throw new Error('Financial snapshot contract unavailable');
       const intervalsResponse =
         intervalsResult.status === 'fulfilled' ? intervalsResult.value : null;
-      const intervalPayload = intervalsResponse?.ok
-        ? await intervalsResponse.json()
-        : null;
+      const intervalPayload = intervalsResponse?.payload ?? null;
       if (generation !== this.generation || controller.signal.aborted) return;
       const projected = projectPortfolioIntervals(intervalPayload);
       const intervalError =
         intervalsResult.status === 'rejected'
           ? `Portfolio intervals unavailable: ${intervalsResult.reason instanceof Error ? intervalsResult.reason.message : 'request failed'}`
-          : !intervalsResponse?.ok
-            ? `Portfolio intervals unavailable (${intervalsResponse?.status ?? 'unknown status'})`
+          : intervalsResult.status === 'fulfilled' && intervalsResponse?.error
+            ? intervalsResponse.error
             : projected.coverage === null && projected.truncated === null
               ? 'Portfolio interval evidence contract unavailable'
               : undefined;

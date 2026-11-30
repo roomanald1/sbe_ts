@@ -1,0 +1,948 @@
+# v35 Functional Feature Checklist
+
+Audit baseline: started 2026-11-30 10:14 UTC; repository HEAD `665878e1259ecb366e1dba3480b5ca1876f3894e`. Source tree was already dirty at start, including `plan.md`, `research/V35_HANDOVER.md`, Rust trading/learning/strategy/Insights/PM/Paper files, financial scripts and React models/views. Development may continue during this read-only audit; every implementation observation below is a time-bounded snapshot, not a claim about concurrent edits. No application code, plans, Beads records, runtime state, layouts or services were changed by this audit.
+
+Refined baseline: **713 unique checklist rows**: 705 approved completion requirements, 2 proposed, 4 deferred, 1 unresolved scope question and 1 audit rule (outside the delivery denominator). The prior 286 rows are retained; 426 additional approved items were made independently verifiable.
+
+## Coordinator verification checkpoint — 2026-11-30 14:50 UTC
+
+This is an additive checkpoint, not completion of the 713-row audit. The approved denominator and original requirements remain unchanged.
+
+- Offline Paper Exchange/AutoTrader/Position Management lifecycle test `production_entry_exit_persist_in_real_position_management_ledger_across_restart` passes with a deterministic clock, isolated stores, production protective-barrier exit, receipt reconciliation and restart recovery.
+- The strict walk-forward negative test `strict_entry_fails_closed_without_validated_walk_forward_certificate` passes and now asserts the ordered fail-closed requirements. A positive strict certificate remains unproven because history/cost/search/holdout/independence lineage and its durable resolver are not complete. No gate or threshold was weakened.
+- The bounded Learning source-census tests and replay-run persistence/readback tests pass for history/search coverage. Fee/currency/execution cost coverage remains Partial; source event coverage is not promoted to complete where durable counts or exact joins are absent.
+- The focused Orders & Positions model/view tests pass 32/32. They cover resolved Scout rendering, accurate summary/page separation, pagination, worker errors and closed-position timestamps. The Scout UI tests separately pass 38/38 with TypeScript compilation. These are offline implementation checks, not deployed UI or natural Scout evidence.
+- The deterministic Decision Funnel 67,299-row query passes its existing under-10-second bound (5.53 seconds); the 250,001-identity case fails closed to partial in 3.13 seconds. This does not prove the deployed API response time or resolve per-worker Scout latency attribution.
+- Raw controlled SBE market inputs now pass through the actual Insights ingestion handler and Strategy live worker into the AutoTrader decision cycle in `controlled_raw_market_events_reach_live_worker_and_autotrader_classifier` (1/1); threshold boundary and stale/invalid negatives remain fail closed. The lifecycle order test separately proves deterministic PM/Paper entry, protective exit and reconciliation. Neither synthetic test establishes natural strict trades or accepted Learning promotion.
+- Scout outcomes now include per-worker elapsed durations. The complete/partial/all-failed aggregation test and backward-compatible legacy Strategy result test pass, alongside Scout UI rendering tests. This enables future diagnosis of slow workers without repeated polling; no production duration observation was made.
+- Newly split Learned Exit Policies (UI7-55..60) and Excursions (UI9-33..37) component suites pass 14/14 and 4/4 respectively. Their checklist rows now carry PARTIAL implementation/wiring/test evidence and linked Beads work; missing sensitivity, promotion-history, parameter-source and replay evidence remains explicitly unavailable. The existing NodeNext test resolver was corrected so UI7 tests can load the UI-platform TypeScript source from `.js` specifiers.
+- Every matrix row now has an area-level Beads work-package association. These associations are coordination pointers, not proof of an exact implementation leaf or assignee; requirement-specific leaf ownership is still being reconciled under `sbe_ts-7eeb.13`.
+- Strict reachability review found a cross-contract direction defect: daily long-only trend/breakout strategies did not reject bearish labels even though AutoTrader executes the signal direction. All 11 daily evaluators now reject that mismatched bearish candidate; 15 focused Strategy contract tests pass, including positive bullish cases, exploratory threshold behavior and live both-direction/range boundaries. Below/at/above signal-strength tests pass across all six live evaluators. Learned-profile normalization/default and override precedence tests also pass. AutoTrader strict eligibility remains blocked by incomplete walk-forward certification and retained current profile provenance remains unavailable.
+- A persisted chronological What-if positive-path test found that the replay engine enforced its 1s pre-exit sampling rule on the 60s post-exit segment too. The phase-aware correction now passes persisted AutoTrader replay and Learning cadence boundary tests (1/1 each): pre-exit remains bounded to 1s, post-exit allows up to 120s, and larger gaps stay unavailable. The boundary fixture’s initial 120s rejection was due to its 30s observed horizon; setting the existing 30m horizon fixed the test without changing production guards.
+- The Learning `feedback::tests` module passes 38/38. The deterministic exact-request Scout coverage plus reconciled-trade join accepts a gain in either event order only with positive effective-N change, complete costs, exact profile/opportunity/attempt and restart-safe persistence; negative cases stay blocked. This does not put synthetic evidence into production or prove natural profile promotion.
+- Latest preparation report `/home/ronnie/.cache/sbe-diagnostics/preparation_report-3_zrisux.json` reports stale Learning/feedback/performance evidence and blocked financial health. Keep Strategy Performance values unavailable and financial intervals incomplete until independent evidence satisfies their contracts.
+- Cached financial evidence remains unresolved: the 08:14 UTC snapshot is BLOCKED/non-atomic, while the 02:33 UTC reconciliation report is PROVISIONAL with execution rows reconciled but no matched portfolio intervals and null net-return fields. Strategy Performance and financial interval values must remain unavailable until authoritative independent evidence is complete.
+- The existing offline financial snapshot contract suite passes 39/39; this is a contract test result, not portfolio interval reconciliation or a source-backed return series.
+- No deployment, live API polling, runtime database/settings changes, dashboard-layout changes, or production Learning writes were performed for this checkpoint. Natural market and Scout outcomes remain separate acceptance gates.
+
+## Classification and source keys
+
+- **EXPLICIT**: stated in approved [`TRADING_IMPROVEMENTS.MD`](../src/rust/auto_trader/TRADING_IMPROVEMENTS.MD), current [`V35_UI_VIEW_PLAN.md`](./V35_UI_VIEW_PLAN.md), or approved mockup package/instructions.
+- **DERIVED**: necessary for correctness, safety, provenance, recoverability, or truthful presentation of an explicit requirement.
+- **PROPOSED**: useful extension without clear approved v35 authorization; excluded from approved completion denominators.
+- **DEFERRED**: explicitly deferred; excluded from approved completion denominators.
+
+Source references: **M** = full v35 master plan in `TRADING_IMPROVEMENTS.MD`, including its numbered §§1–16, Phase 0, integration/performance rules, canonical audits, waves and embedded UI chapter; **I** = mandatory cross-system integration and shared hot-path performance sections; **U** = approved UI view plan plus its incorporated master-plan widget sections and lifecycle/acceptance requirements; **Q** = `research/v35-ui-mocks/REFERENCE_QUALITY_REQUIREMENTS.md`; **H** = `research/v35-ui-mocks/START_HERE.md`; **B** = `research/V35_HANDOVER.md` plus `plan.md` for implementation evidence/context only; **D** = Beads records cited in the acceptance matrix. The mockup PNG/HTML contents are illustrative: requirements and static numbers defer to M/U/Q/H. Grafana deployment/per-symbol reliability is required separately from the nine React surfaces. Master §16 passive stop-loss optimization is deferred.
+
+### Audit scope and denominator
+
+This revision refines the existing baseline; it does not amend the master plan, approve new behavior, or waive any gate. Source mappings below distinguish requirements that are approved from review questions. Proposed/deferred rows remain outside the approved denominator. The original plan's express Step 0 setup is historical and complete; it is not an unfinished v35 feature.
+
+**OKX spot leverage scope decision (open):** the approved plan calls for leverage constraints, collateral checks, and venue-supported leverage validation (I3, Phase 0, PS-03). I found no explicit approved requirement to add margin borrowing, leverage products, or leveraged execution for OKX spot. Constraint enforcement alone is not evidence of actual spot leverage capability. Actual OKX spot leverage support is therefore **SCOPE-QUESTION SQ-01**, outside the approved denominator pending operator decision; do not infer approval from PS-03 or claim the capability is accepted.
+
+**Atomicity rule:** an ID is one independently answerable verification assertion. Shared infrastructure may satisfy several IDs, but each cross-reference remains separately evidenced; repeated concepts do not create extra denominator items. Existing IDs are retained where possible. New split requirements use suffixes or a new source-specific family. The matrix must have exactly one row per checklist ID, including out-of-denominator proposals/deferred rows.
+
+### Reverse source-to-requirement map
+
+| Approved source section / instruction | Checklist coverage |
+|---|---|
+| Master objective, invariants, ownership and Phase 0 canonical contracts | PH0-01–PH0-18; MD-01–MD-08; EL-04; CI-01–CI-10; PS-03; FA-01–FA-09; PR-01–PR-07 |
+| Master §§1–5 (eligibility, profitability, learning, multi-timeframe allocation) | EL-01–EL-08; SE-01–SE-09; SC-01–SC-10; LE-01–LE-16; EN-01–EN-10; CA-01–CA-09; PS-01–PS-08; PA-01–PA-11 |
+| Master §9 (correlation-aware portfolio decisions) | CR-01–CR-06; PS-04–PS-07; CA-01/05/08 |
+| Master §§6–8, 10–14 (instrumentation, execution, exploration, forecasts, filtering, exits, learning, information value) | MM-01–MM-18; EO-01–EO-20; HD-01–HD-05; WF-01–WF-08; EX-01–EX-08; EG-01–EG-08; EN-11–EN-15; plus linked LE/CI IDs |
+| Master §15 and §15.1–15.2 (profile-owned exit parameters, volatility-adjusted protection) | XP-01–XP-20; PH0-06/07/08/09/10/12/18; CI-08; MM-01–MM-18 |
+| Master §16 (passive stop optimization, deferred) | XP-10; AD-05 (excluded; mandatory protective execution remains EO-13/HD-04/XP-08) |
+| Master mandatory integration, performance, Waves 0–4 and cumulative gates | CI-01–CI-10; LT-01–LT-09; AC-01–AC-10; WG-00–WG-24 |
+| Master canonical Wave 2 reconciliation gate and Section 4 audit checklist | FA-01–FA-22; LE-01–LE-16; EG-01–EG-08; AC-04; WG-10–WG-17 |
+| Master UI mission/architecture/shared interaction/model contract and widgets 1–9 | UI1-01–UI1-18; UI2-01–UI2-62; UI3-01–UI3-53; UI4-01–UI4-40; UI5-01–UI5-48; UI6-01–UI6-26; UI7-01–UI7-60; UI8-01–UI8-40; UI9-01–UI9-37; UIX-01–UIX-30 |
+| Current V35_UI_VIEW_PLAN and its authority/saved-view clarification | Same UI IDs; U outside-v35 screens and legacy preservation: AD-03/04 |
+| Mockup package PNG/HTML/reference instructions | Visual target is informative only; behavior covered by U/Q/H IDs. Exact screenshot acceptance, widgets, expanded records, and dense/responsive states: UIX-05–UIX-12, AC-05/06; functional details: UI1–UI9 IDs |
+| REFERENCE_QUALITY_REQUIREMENTS.md: platform boundary, density, each widget, data states, model lifecycle, responsive and visual acceptance | UIX-01–UIX-30; UI1–UI9 IDs; AC-05/06 |
+| START_HERE.md: 03-positions first, nine views, excursions, actual browser review and operator approval | UI3-01–UI3-53; UI9-01–UI9-37; UIX-04–UIX-30; AC-05/06 |
+| Subsequent operator-approved amendments in master plan (risk-adjusted analytics, Phase 0, reconciliation, cumulative gates) | PA-01–PA-11; PH0-01–PH0-18; FA-01–FA-22; WG-00–WG-24; see source map above |
+| Subsequent operator-approved requirement requested in this audit: autonomous post-only/IOC entry selection objective | EO-08–EO-18 and EO-03–EO-07; SQ-01 explicitly records the separate unresolved OKX spot scope question |
+| plan.md and V35_HANDOVER.md | Evidence/context only; no new requirements originate here. Status evidence is transcribed to the matrix without changing the denominator. |
+
+Coverage note: this reverse map enumerates every top-level master section, the embedded UI subsection family, every approved widget, the mockup instructions, and later approved amendments. The master plan's embedded UI supersedes the earlier standalone UI plan where wording differs; no static mockup values become requirements. No requirement has been removed or weakened by this refinement.
+
+#### Original master-plan section index
+
+| Master section | Source topic | Checklist destinations |
+|---|---|---|
+| 1 | Strict entry starvation and exploratory fallback | EL-01–EL-08; EX-01/05/06; EN-01–EN-03; UI2-01–UI2-62 |
+| 2 | Profit protection and fee accounting | XP-01–XP-02; XP-08–XP-09; FA-03/13/17/22 |
+| 3 | Winning versus losing trades and risk-adjusted performance | SE-01–SE-03/06/09; PA-01–PA-11; UI7-10/13–16/41–54; UI5-23/47–48 |
+| 4 | Scouting, learning and shared data integrity | SC-01–SC-10; LE-01–LE-16; EG-01–EG-08; CI-03/05/06/08 |
+| 5 | Multi-timeframe strategies and dynamic allocation | SE-04/05/08; CA-01–CA-09; PS-01–PS-03/07; CR-01/03/04; UI6-01–UI6-26 |
+| 6 | Instrumentation and UI consolidation | MD-01–MD-08; MM-01–MM-18; LT-01–LT-09; UI1–UI9; UIX-01–UIX-30; AD-01/02 |
+| 7 | Post-only entry revalidation | EO-01–EO-02/11/20; EO-17–EO-18 |
+| 8 | Repeated exploration and cooldown | EX-02–EX-04/07; PH0-03/04; UI2-22 |
+| 9 | Correlation-aware portfolio decisions | CR-01–CR-06; PS-04–PS-07; CA-01/05/08 |
+| 10 | Expected net edge and predictive profitability | EN-01–EN-04/09/10/13; SE-07/08; EO-09/19 |
+| 11 | Entry filtering and automated parameter optimization | EN-05–EN-08/11/12/14/15; EO-03–EO-08/15–EO-20; WF-02/03/06 |
+| 12 | Early exits and holding duration | HD-01–HD-05; XP-08/20; MM-01–MM-18; WF-01–WF-08 |
+| 13 | Learning, promotion and active evidence acquisition | LE-01–LE-16; EG-01–EG-08; EN-07–EN-15; EO-10/12/15–EO-19; XP-11–XP-20; CI-08 |
+| 14 | Exploration efficiency | EX-01/05/06; SC-02/03/06; CA-03 |
+| 15 and 15.1 | Autonomous profile-owned exit parameters | XP-01–XP-09/11–XP-20; HD-03/05; MM-01–MM-18; WF-01–WF-08; PH0-06/09/18 |
+| 15.2 | Volatility-adjusted protection | XP-07/19; PS-02/03; MM-01–MM-18; WF-02/06 |
+| 16 | Passive stop-loss execution (deferred) | XP-10; AD-05; mandatory hard protection remains EO-13/20, HD-04, XP-08 |
+
+The ranges intentionally cross-reference shared evidence once; they do not duplicate denominator items. Additions requested by the operator are identified on their own rows and connected to the originating master section or marked as a scope question.
+
+## 1. Market data freshness, continuity and provenance
+
+- [ ] **MD-01 [EXPLICIT, M6/I]** Preserve market event source, exchange, instrument, event identity, event time and receipt time through downstream signal/decision records.
+- [ ] **MD-02 [EXPLICIT, M6/U2]** Attach or link decision-time price, bid/ask, source and book freshness to candidate explanations.
+- [ ] **MD-03 [DERIVED, I]** Distinguish stale, missing, delayed, invalid, gapped, reconnecting and fresh data; do not collapse unknown into zero/current.
+- [ ] **MD-04 [EXPLICIT, M6]** Measure feed subscription, latest book/trade age, invalid events, gaps, reconnects and per-symbol worker heartbeat/last decision/error in Grafana.
+- [ ] **MD-05 [DERIVED, I]** Preserve source identity and cursor/epoch across reconnects and restart; reject duplicate or regressing source events where monotonicity is required.
+- [ ] **MD-06 [EXPLICIT, M10/M13]** Keep forecast freshness, horizon, uncertainty, calibration and outcome provenance with market-derived predictions.
+- [ ] **MD-07 [DERIVED, U]** Show stale/missing market context and acquisition/valuation timestamp in UI drill-downs without fabricating a mark.
+- [ ] **MD-08 [EXPLICIT, M6]** Measure telemetry gaps/drop counts/backpressure and avoid silently discarding authoritative execution/evidence events.
+
+## 0. Phase 0 canonical identity, contracts and ownership
+
+- [ ] **PH0-01 [EXPLICIT, M/I]** Freeze canonical event identity, event kind, UTC occurred/observed timestamps, source/service ownership and `schema_version` for new canonical records.
+- [ ] **PH0-02 [EXPLICIT, M/I]** Keep existing StrategyMarketSignal, StrategySignal, diagnostic JSON and FeedbackEvent wire contracts unchanged until separately reviewed, migrated and tested.
+- [ ] **PH0-03 [EXPLICIT, M/I]** Define stable, distinct `opportunity_id`, `episode_id`, decision correlation identity and reservation-scoped trade identity.
+- [ ] **PH0-04 [EXPLICIT, M/I]** Define reset-generation and retry semantics for opportunity/episode identity, including supported completed-stop reset and explicitly unsupported reset cases.
+- [ ] **PH0-05 [EXPLICIT, M/I]** Define canonical decision identity and preserve source, eligibility/reason, mode, execution policy, decision timestamp and provenance links.
+- [ ] **PH0-06 [EXPLICIT, M/I]** Define immutable profile identity/version/hash separately from the Learning profile key and preserve complete parameter-map hashing rules.
+- [ ] **PH0-07 [EXPLICIT, M/I]** Define authoritative order, fill, trade identities, parent/partial-fill links, signed quantity, positive price, absolute notional and explicit quote currency.
+- [ ] **PH0-08 [EXPLICIT, M/I]** Define lifecycle metadata propagation from reservation through resting-maker, VWAP/TWAP, protective and ordinary exit fills.
+- [ ] **PH0-09 [EXPLICIT, M/I]** Define fee/cost sign, currency, producer/version semantics, rebate ambiguity, conversion-once rule and net P&L/return denominators.
+- [ ] **PH0-10 [EXPLICIT, M/I]** Define eligibility, excluded/quarantined/unknown and terminal lifecycle states; missing identity/provenance is not inferred.
+- [ ] **PH0-11 [EXPLICIT, M/I]** Define backward-compatible readers/migrations for legacy rows and absent optional lifecycle fields without fabricating identities.
+- [ ] **PH0-12 [EXPLICIT, M/I]** Assign one authoritative writer and owner to each event/entity/service contract, including read-projection-only UI ownership.
+- [ ] **PH0-13 [EXPLICIT, M/I]** Record single-writer assumptions and explicitly identify where cross-process serialization/CAS or durable-before-response is not established.
+- [ ] **PH0-14 [EXPLICIT, M/I]** Freeze deterministic integration harness boundaries, fixtures, controlled clocks/seeds, expected outcomes and known baseline failures.
+- [ ] **PH0-15 [EXPLICIT, M/I]** Maintain a requirement-to-test matrix with named owners, fixtures, expected outcomes, CI result and independent review for critical assertions.
+- [ ] **PH0-16 [EXPLICIT, M/I]** Freeze dependency-specific contracts without making Phase 0 a blanket blocker for independent work.
+- [ ] **PH0-17 [EXPLICIT, M/I]** Define reservation identity and atomic create/retry/release authority across fills, cancellation, closure and restart.
+- [ ] **PH0-18 [EXPLICIT, M/I]** Define canonical profile, fee, source cursor/epoch and lifecycle identity joins needed for reconciliation and feedback; unresolved joins remain unknown/quarantined.
+
+## 2. Strategy evaluation across symbols, directions, regimes and horizons
+
+- [ ] **SE-01 [EXPLICIT, M1/M3]** Attribute evaluations and outcomes by strategy, symbol, direction, regime, strength and evidence source.
+- [ ] **SE-02 [EXPLICIT, M3/M10]** Evaluate features including flow/book imbalance, VWAP, momentum, trend, volatility, spread, liquidity, aggressor cost, fill delay, holding duration and exit reason.
+- [ ] **SE-03 [EXPLICIT, M3/M10]** Measure forward outcomes at applicable 10s, 30s, 1m, 5m, 15m, 30m, 1h and justified daily horizons.
+- [ ] **SE-04 [EXPLICIT, M5]** Evaluate 15m/1h/4h and daily strategy variants, higher-timeframe alignment, regimes, frequency, holding, drawdown and capital/time efficiency.
+- [ ] **SE-05 [EXPLICIT, M5]** Apply BTC regime gates only to the explicitly enumerated strategy family; preserve ungated strategies and fail closed when a required regime is absent.
+- [ ] **SE-06 [DERIVED, M3]** Keep direction, timeframe, strategy/profile version and strict/exploratory cohort definitions stable through replay and reporting.
+- [ ] **SE-07 [EXPLICIT, M10]** Validate prospective profitability forecasts against realized subsequent outcomes and simple baselines; separate endpoint, threshold crossing and current-position P&L.
+- [ ] **SE-08 [DERIVED, I]** Avoid look-ahead: only evidence available at the decision timestamp may influence that decision or its replay.
+- [ ] **SE-09 [EXPLICIT, M3]** Distinguish predictive entry defects from execution, fill-delay, exit and cost effects.
+
+## 3. Strict trading eligibility and positive-path reachability
+
+- [ ] **EL-01 [EXPLICIT, M1]** Trace strict eligibility gates and quantify pass/fail, shortfall and reason by strategy, symbol and regime.
+- [ ] **EL-02 [EXPLICIT, M1/M13]** Diagnose whether sparse strict entries result from true edge, restrictive configuration, missing/stale evidence, broken ingestion or failed profile promotion.
+- [ ] **EL-03 [DERIVED, I]** Demonstrate deterministic positive-path reachability from valid signal through evidence, eligibility, risk, reservation, submit, fill, protection and reconciled outcome.
+- [ ] **EL-04 [DERIVED, I]** Preserve hard risk, capital, exposure, loss, leverage, position-count and operational vetoes on strict and exploratory paths.
+- [ ] **EL-05 [EXPLICIT, M1/M11]** Include strength bands (including 0.300) and missed eligible/near-threshold candidates without equating gate pass counts to executed trades.
+- [ ] **EL-06 [EXPLICIT, U2]** Funnel stages use actual producer populations and disclose denominators, stage reconciliation, unavailable/truncated groups and non-monotonic populations.
+- [ ] **EL-07 [DERIVED, I]** Test both positive and negative decisions; do not let mocks bypass production eligibility or risk logic.
+- [ ] **EL-08 [EXPLICIT, M5]** Preserve distinct eligibility contracts for required BTC-regime-gated and non-gated strategies; do not treat unsupported Donchian probes as validated variants.
+
+## 4. Exploratory trading, cooldown and information value
+
+- [ ] **EX-01 [EXPLICIT, M1/M14]** Permit only bounded, evidence-led exploratory exceptions; preserve hard safety limits and separate exploratory from production capital/outcomes.
+- [ ] **EX-02 [EXPLICIT, M8]** Reuse opportunity episode identity and distinguish emergence, continuation, invalidation and reset.
+- [ ] **EX-03 [EXPLICIT, M8]** Prevent repeated exploration of unchanged opportunities and quantify duplicated evidence and avoided costs.
+- [ ] **EX-04 [EXPLICIT, M8]** Evaluate the existing 2-minute post-stop cooldown and meaningful reset criteria empirically; do not increase it arbitrarily.
+- [ ] **EX-05 [EXPLICIT, M14]** Allocate exploration by incremental information value; scout first when suitable and justify live execution information cost.
+- [ ] **EX-06 [EXPLICIT, M14]** Cap exploratory fees, losses and exposure; record rejected context and subsequent movement.
+- [ ] **EX-07 [DERIVED, I]** Test repeated, reset, invalidated and post-stop sequences deterministically, including restart and deduplication.
+- [ ] **EX-08 [DERIVED, U]** Label exploratory decisions and results consistently in funnel, orders, execution, learning and performance views.
+
+## 5. Scout assignment, simulation, execution and outcomes
+
+- [ ] **SC-01 [EXPLICIT, M4/M13]** Assign Scout research to explicit strategy/symbol/timeframe/direction/regime/strength evidence gaps, with priority and resource bounds.
+- [ ] **SC-02 [EXPLICIT, M4/M14]** Reuse existing Scout/replay/paper infrastructure; do not create a duplicate execution engine.
+- [ ] **SC-03 [EXPLICIT, M4]** Simulate realistic executable prices, fills, fees, slippage and partial/missed fills; label simulation assumptions and coverage.
+- [ ] **SC-04 [DERIVED, I]** Keep Scout lifecycle identity, source event, assignment, profile/version, attempt, outcome and exclusion reason durable and joinable.
+- [ ] **SC-05 [EXPLICIT, M13]** Track assigned/opened/completed/evaluated/accepted/excluded Scout outcomes and effective gain separately from raw activity.
+- [ ] **SC-06 [EXPLICIT, M4/M13]** Compare Scout outcomes with comparable AutoTrader observations without merging financial or statistical populations.
+- [ ] **SC-07 [EXPLICIT, U3/U7/U8]** Scout positions/outcomes appear only in explicit simulated Scout modes; exclude their balances and simulated profits from financial portfolio totals.
+- [ ] **SC-08 [DERIVED, I]** Verify every configured worker/strategy population and expose incomplete fanout, timeout, filtering or failure rather than dropping responders.
+- [ ] **SC-09 [EXPLICIT, M13]** Scout scheduling survives restart, deduplicates work, bounds retries, respects market availability and resolves or reports blockers.
+- [ ] **SC-10 [DERIVED, I]** Confirm completed Scout evidence changes effective coverage or closes a gap only after accepted provenance/validation; activity alone is not evidence gain.
+
+## 6. Learning ingestion, optimisation, validation, promotion and demotion
+
+- [ ] **LE-01 [EXPLICIT, M4/M13]** Ingest actual attributable outcomes with source, mode, profile/version, opportunity and lifecycle lineage.
+- [ ] **LE-02 [EXPLICIT, M13]** Reconcile signal total/directional/neutral/costed counts, legacy missing fields and execution assumptions without double counting overlapping markouts.
+- [ ] **LE-03 [EXPLICIT, M13]** Evaluate 45% positive-rate gate, 0.05 learning rate, rewards, bounds, decay and update frequency; preserve profitable low-hit-rate cases.
+- [ ] **LE-04 [EXPLICIT, M13]** Validate candidates by net expectancy, payoff, profit factor, independent effective samples, confidence, freshness, out-of-sample performance and execution quality.
+- [ ] **LE-05 [EXPLICIT, M13]** Use hierarchical fallback/shrinkage only with sufficient independent evidence; bound model degrees of freedom and parameter/allocation update magnitude.
+- [ ] **LE-06 [EXPLICIT, M13]** Version profiles and decision snapshots; record candidate, validation, promotion/rejection/demotion reason and parameter history.
+- [ ] **LE-07 [EXPLICIT, M13]** Demote deteriorating production profiles using rolling/out-of-sample stability evidence and bounded hysteresis.
+- [ ] **LE-08 [EXPLICIT, M13]** Detect gaps by decision context, including no-sample strategies, missing history/warmup, stale walk-forward, forecast calibration, signal performance and rejected outcomes.
+- [ ] **LE-09 [EXPLICIT, M13]** Prioritize acquisition by information value, blocked decision, uncertainty, freshness and capacity; avoid redundant correlated samples.
+- [ ] **LE-10 [EXPLICIT, M13]** Request supported backfills, recover workers, schedule scouts/walk-forward, deduplicate jobs, bound retries and respect market/resource availability.
+- [ ] **LE-11 [EXPLICIT, M13]** Validate and ingest returned evidence with provenance; reassess decisions and gaps, and stop/reduce collection when evidence is sufficient, including negative evidence.
+- [ ] **LE-12 [DERIVED, I]** Persist/recover gap and job state idempotently; detect stalled collection, failed ingestion, expiry and incomplete worker populations.
+- [ ] **LE-13 [EXPLICIT, M13]** Require every enabled strategy to have sufficient qualified evidence or an explicit gap/acquisition plan/blocker.
+- [ ] **LE-14 [DERIVED, M4]** Prove accepted outcomes affect subsequent Learning state and eligible decisions; prove promoted profile reaches consuming AutoTrader/Strategy behavior.
+- [ ] **LE-15 [EXPLICIT, U8]** UI distinguishes raw/effective samples, work activity, accepted gains, promotion and subsequent reconciled performance.
+- [ ] **LE-16 [EXPLICIT, M13]** Preserve chronological isolation, holdout, walk-forward refresh, confidence and independent-sample safeguards; no UI research auto-promotes.
+
+## 7. Entry threshold, strength, timing and predictive edge optimisation
+
+- [ ] **EN-01 [EXPLICIT, M10]** Estimate expected net edge after fees, spread, slippage and execution uncertainty without double counting.
+- [ ] **EN-02 [EXPLICIT, M10]** Do not treat strength/VWAP as expected return; show edge, costs, confidence and gates.
+- [ ] **EN-03 [EXPLICIT, M10]** Require sufficient validated net edge for production; allow only bounded evidence-led exploratory exceptions.
+- [ ] **EN-04 [EXPLICIT, M10/M11]** Validate forecast horizons, downside, calibration and discrimination against actual outcomes and simple baselines.
+- [ ] **EN-05 [EXPLICIT, M11]** Compare entry threshold candidates on paired/versioned baselines using scouting and walk-forward; quantify opportunities gained/missed, losses avoided, fees, frequency, downside and coverage.
+- [ ] **EN-06 [DERIVED, I]** Distinguish full signal recomputation from fixed-direction gate replay; gate pass counts are not trade outcomes.
+- [ ] **EN-07 [EXPLICIT, M13]** Generate and rank threshold/strength candidates only inside configured bounds with effective evidence and holdout validation.
+- [ ] **EN-08 [DERIVED, M13]** Complete parameter chain: acquire and persist input evidence → ingest → candidate generation → chronological evaluation → validation → promotion → versioned publication → AutoTrader consumption → actual gate decision → attributed outcome feedback.
+- [ ] **EN-09 [EXPLICIT, M10]** Unreliable or stale forecasts cannot silently influence production decisions; trigger evidence acquisition where appropriate.
+- [ ] **EN-10 [DERIVED, I]** Revalidate remaining net edge at the actual decision/submission point and fail safely when evidence is missing or stale.
+- [ ] **EN-11 [EXPLICIT, M11/M13]** Learn, validate and consume entry strength threshold as an individually identified parameter with its own evidence-to-decision-feedback chain.
+- [ ] **EN-12 [EXPLICIT, M11/M13]** Learn, validate and consume entry timing/window as an individually identified parameter with its own evidence-to-decision-feedback chain.
+- [ ] **EN-13 [EXPLICIT, M10/M13]** Learn, validate and consume forecast horizon selection as an individually identified parameter with its own evidence-to-decision-feedback chain where a forecast consumer is enabled.
+- [ ] **EN-14 [EXPLICIT, M11/M13]** Learn, validate and consume supported entry-filter thresholds individually; each filter's evidence, candidate, holdout, publication, actual decision and outcome feedback must be traceable.
+- [ ] **EN-15 [DERIVED, M11/M13]** Preserve separate parameter IDs, bounds, version/provenance and feedback for distinct entry parameters; a shared profile promotion does not substitute for verifying each parameter chain.
+
+## 8. Execution optimisation, including post-only versus IOC
+
+- [ ] **EO-01 [EXPLICIT, M7]** Revalidate resting post-only orders within existing 5-minute timeout against strength, aligned flow, VWAP, regime, net edge and original opportunity.
+- [ ] **EO-02 [EXPLICIT, M7]** Cancel invalidated orders with reason and handle partial fill, races, transient fluctuations, stale data and rate limits.
+- [ ] **EO-03 [EXPLICIT, M11]** Learn fill probability, queue uncertainty and conditional post-fill return/adverse selection using observed fills and misses.
+- [ ] **EO-04 [EXPLICIT, M11]** Include unfilled opportunities and sensitivity bounds; market touch alone is not a fill.
+- [ ] **EO-05 [EXPLICIT, DERIVED]** Learning consumes successful-fill, unsuccessful-order and partial-fill outcomes with stable order/fill lineage.
+- [ ] **EO-06 [EXPLICIT, DERIVED]** Measure fill probability, time to first/completed fill, maker/taker fees, spread, slippage and adverse selection.
+- [ ] **EO-07 [EXPLICIT, DERIVED]** Evaluate missed profitable opportunities and losses/fees avoided through non-fills on a defined eligible cohort and counterfactual window.
+- [ ] **EO-08 [EXPLICIT, DERIVED]** Compare post-only versus IOC, passive price offsets, order wait durations and post-only-to-IOC fallback.
+- [ ] **EO-09 [DERIVED, M10/M11]** Include signal decay, capital reservation/opportunity cost, partial execution and uncertainty in net expectancy per opportunity.
+- [ ] **EO-10 [EXPLICIT, M13]** Publish only validated execution parameters and exact profile/version/provenance.
+- [ ] **EO-11 [DERIVED, I]** AutoTrader consumes learned execution parameters, revalidates remaining net edge, applies mandatory risk/venue constraints and emits the actual selected policy.
+- [ ] **EO-12 [DERIVED, I]** Feed terminal execution outcomes back to Learning and verify next candidate/decision deterministically offline.
+- [ ] **EO-13 [EXPLICIT, I]** Emergency protective exits retain priority over entry and background work; no learned entry policy can weaken them.
+- [ ] **EO-14 [EXPLICIT, U4]** UI separates terminal lifecycle outcomes, overlapping lifecycle counts, cost coverage, order price-distance and observed versus simulated opportunity cost.
+- [ ] **EO-15 [EXPLICIT, M7/M11; OPERATOR-APPROVED REQUIREMENT]** Autonomous entry policy selects post-only versus IOC per eligible opportunity using validated expected net outcomes; compare both policies on the same eligible cohort.
+- [ ] **EO-16 [EXPLICIT, M7/M11; OPERATOR-APPROVED REQUIREMENT]** Passive entry price offset is a distinct bounded policy parameter, versioned with its evidence, validation, publication, consumer decision and outcome feedback.
+- [ ] **EO-17 [EXPLICIT, M7/M11; OPERATOR-APPROVED REQUIREMENT]** Entry order lifetime/wait duration is an independently bounded, learned/validated parameter with evidence-to-decision feedback and venue/risk constraints.
+- [ ] **EO-18 [EXPLICIT, M7/M11; OPERATOR-APPROVED REQUIREMENT]** Post-only expiry/fallback to IOC is an independently validated policy decision with explicit conditions, cost/edge revalidation and terminal outcome feedback.
+- [ ] **EO-19 [DERIVED, M7/M11; OPERATOR-APPROVED REQUIREMENT]** Optimize net expectancy per eligible opportunity, including non-fills, partials, costs, adverse selection, signal decay and reservation opportunity cost; fill rate alone is not the objective.
+- [ ] **EO-20 [DERIVED, I/M11]** Preserve hard risk, venue support, capital/exposure/loss/leverage constraints and mandatory protective execution regardless of learned entry policy; learned entry policy cannot delay or weaken protective exits.
+
+## 9. Exit optimisation (SL, TP, trailing, breakeven, profit protection)
+
+- [ ] **XP-01 [EXPLICIT, M2/M15]** Account entry costs and estimated/actual exit costs, maker/taker classification, partial fills and conversions exactly once in net protective decisions.
+- [ ] **XP-02 [EXPLICIT, M2]** Validate that profit protection activation truly locks positive net profit; explicitly investigate the 0.18% estimated round-trip versus 0.15% activation discrepancy.
+- [ ] **XP-03 [EXPLICIT, M15]** Global settings define hard risk limits; they are not universal per-trade learned protective distances.
+- [ ] **XP-04 [EXPLICIT, M15]** Trace learned/profile-owned SL, TP, trailing activation/distance, breakeven, profit-protection activation/giveback, fallback and active barrier through versioned consumption.
+- [ ] **XP-05 [DERIVED, M15]** For each exit parameter, distinguish hardcoded bootstrap, operator-configured, learned-but-not-consumed, learned-and-consumed, validated fallback and mandatory safety override.
+- [ ] **XP-06 [EXPLICIT, M15]** Apply profile parameter precedence correctly and disclose fixed bootstrap defaults versus learned values; strategy may explicitly disable fixed SL/TP.
+- [ ] **XP-07 [DERIVED, I]** Validate units, bounds, sign, rounding, profile version and precedence at producer, persistence, publication and consumer boundaries.
+- [ ] **XP-08 [EXPLICIT, M12/M15]** Test protection trigger versus executable net result and prevent concurrent exits from over-closing positions.
+- [ ] **XP-09 [EXPLICIT, U3/H]** Show effective protection and provenance; never display inactive fixed thresholds as effective on signal-managed positions.
+- [ ] **XP-10 [DEFERRED, M16]** Passive stop-loss execution optimization is deferred; preserve required hard protective execution and do not count deferred optimization toward v35 completion.
+- [ ] **XP-11 [EXPLICIT, M15]** Learn, validate and consume stop-loss distance as a distinct profile parameter with its own evidence-to-decision-feedback chain.
+- [ ] **XP-12 [EXPLICIT, M15]** Learn, validate and consume take-profit distance as a distinct profile parameter with its own evidence-to-decision-feedback chain.
+- [ ] **XP-13 [EXPLICIT, M15]** Learn, validate and consume trailing activation threshold as a distinct profile parameter with its own evidence-to-decision-feedback chain.
+- [ ] **XP-14 [EXPLICIT, M15]** Learn, validate and consume trailing distance as a distinct profile parameter with its own evidence-to-decision-feedback chain.
+- [ ] **XP-15 [EXPLICIT, M15]** Learn, validate and consume breakeven activation as a distinct profile parameter with its own evidence-to-decision-feedback chain.
+- [ ] **XP-16 [EXPLICIT, M15]** Learn, validate and consume breakeven offset as a distinct profile parameter with its own evidence-to-decision-feedback chain.
+- [ ] **XP-17 [EXPLICIT, M15]** Learn, validate and consume profit-protection activation as a distinct profile parameter with its own evidence-to-decision-feedback chain.
+- [ ] **XP-18 [EXPLICIT, M15]** Learn, validate and consume profit-protection giveback as a distinct profile parameter with its own evidence-to-decision-feedback chain.
+- [ ] **XP-19 [EXPLICIT, M15]** Learn, validate and consume volatility-adjusted protective distance as a distinct profile parameter with its own evidence-to-decision-feedback chain where supported by §15.2.
+- [ ] **XP-20 [EXPLICIT, M15]** Learn, validate and consume maximum holding duration as a distinct profile parameter with its own evidence-to-decision-feedback chain; cross-reference HD-03/HD-08.
+
+## 10. Holding duration, signal decay and early exits
+
+- [ ] **HD-01 [EXPLICIT, M12]** Evaluate early exits for flow reversal, weakening strength, invalidated VWAP, regime change and lost remaining edge.
+- [ ] **HD-02 [EXPLICIT, M12]** Analyze time to profit, MFE, signal decay, recovery and holding duration.
+- [ ] **HD-03 [EXPLICIT, M12/M15]** Evaluate validated forecasts and maximum hold/early-exit parameters against net outcomes and risk.
+- [ ] **HD-04 [EXPLICIT, M12]** Evaluate bounded post-only non-emergency exits with IOC fallback; retain hard IOC stops.
+- [ ] **HD-05 [DERIVED, I]** Persist actual exit decision, trigger, policy/profile, execution result, fees and outcome for subsequent Learning feedback.
+
+## 11. Lifetime MFE/MAE and extended post-exit excursions
+
+- [ ] **MM-01 [EXPLICIT, M6]** Capture gross/net MFE/MAE, immutable initial risk and R, profit capture versus positive executable net MFE, giveback/loss, time-to-extremes/first-profit and signal at decision/submission/fill/holding.
+- [ ] **MM-02 [EXPLICIT, M6]** Capture expected/actual fees and slippage, trigger versus execution return, configuration/opportunity IDs and adverse post-stop movement at 100ms/500ms/1s/5s.
+- [ ] **MM-03 [EXPLICIT, H]** Retain chronological executable post-exit paths at 100ms through 60 minutes and remaining strategy horizon.
+- [ ] **MM-04 [DERIVED, H]** Preserve complete-window denominators and distinguish touched barriers from terminal outcomes, winner-to-loser and loser-to-winner by original cohort; retain breakeven/uncertain state.
+- [ ] **MM-05 [DERIVED, I]** Enforce source cursor advancement, stable epoch, identity, fee lineage and entry/close bounds; incomplete/restarted paths remain incomplete rather than backfilled.
+- [ ] **MM-06 [EXPLICIT, U9]** Drill from excursion aggregates/heatmaps to trade path, entry/exit details and post-exit curves with source and coverage.
+- [ ] **MM-07 [EXPLICIT, M6]** Use bounded ring buffers, async batched persistence, configurable TTL/downsampling/storage budgets and visible loss/backpressure monitoring.
+- [ ] **MM-08 [EXPLICIT, M6/H]** Capture each position's path from actual entry/fill through its full position lifetime, including multi-day open positions.
+- [ ] **MM-09 [EXPLICIT, M6/H]** Sample at one-second cadence for the first 30 minutes of the position lifetime.
+- [ ] **MM-10 [EXPLICIT, M6/H]** Sample at sixty-second cadence after the first 30 minutes, continuing through close for multi-day positions.
+- [ ] **MM-11 [EXPLICIT, M6/H]** Record extrema and protective/exit barrier observations event-driven throughout the full position lifetime, including between periodic samples where source events establish them.
+- [ ] **MM-12 [EXPLICIT, H]** Continue extended post-exit observations at required 100ms, 500ms, 1s and 5s intervals, then through 60 minutes and remaining strategy horizon where source cadence supports them.
+- [ ] **MM-13 [DERIVED, H]** Deduplicate and share overlapping market paths across concurrent positions without merging their distinct entry, risk, fee or outcome attribution.
+- [ ] **MM-14 [EXPLICIT, H]** State replay resolution limits, source cadence gaps, interpolation limits and whether observed extrema/barrier touches are exact or bounded; never imply unavailable tick-level chronology.
+- [ ] **MM-15 [DERIVED, M6/I]** Mark lifetime paths incomplete when sampling cadence, event coverage, restart continuity, fee lineage or terminal bounds are missing; no synthetic backfill.
+- [ ] **MM-16 [EXPLICIT, M6]** Capture signal and decision context at decision, submission and fill as separate timestamped observations.
+- [ ] **MM-17 [EXPLICIT, M6]** Capture realized gross/net return and executable-side basis as distinct lifetime-path measures.
+- [ ] **MM-18 [EXPLICIT, M6/H]** Retain attributable path coverage and completeness denominators by original cohort and position lifetime.
+
+## 12. Chronological What-if and counterfactual analysis
+
+- [ ] **WF-01 [EXPLICIT, H]** Provide research-only What-if for SL, TP, holding, trailing, breakeven and profit protection; never control live decisions from UI research.
+- [ ] **WF-02 [EXPLICIT, H]** Replay first valid exit chronologically using costs, liquidity, partial fills and uncertainty; a price touch does not imply passive fill.
+- [ ] **WF-03 [EXPLICIT, H]** Compare the same eligible cohort and show original versus alternative P&L, PF, payoff, expectancy/R, holding and capital efficiency.
+- [ ] **WF-04 [EXPLICIT, H]** Separate independent trade replay from chronological portfolio replay and capital/risk interaction.
+- [ ] **WF-05 [EXPLICIT, H]** Drill parameter heatmaps, individual trade replays and post-exit curves.
+- [ ] **WF-06 [DERIVED, I]** Bind each replay to exact source rows, executable side/mark, fee evidence, profile and coverage; report invalid/excluded rows.
+- [ ] **WF-07 [EXPLICIT, H]** Reuse Learning validation, effective sample, holdout and promotion safeguards; no automatic promotion from research.
+- [ ] **WF-08 [DERIVED, I]** Keep replay asynchronous/bounded and reuse existing simulator/ledger; no duplicate hot-path work or shadow ledger.
+
+## 13. Autonomous capital allocation
+
+- [ ] **CA-01 [EXPLICIT, M5]** Rank opportunities by net edge, confidence, incremental risk, capital/time efficiency and information value.
+- [ ] **CA-02 [EXPLICIT, M5]** Allocate the shared eligible pool across strategies/symbols/horizons, not independent permanent strategy budgets; strict opportunities receive priority where validated.
+- [ ] **CA-03 [EXPLICIT, M5]** Separate production and exploratory budgets, retain justified idle cash, and reduce/suspend negative-edge allocation while preserving useful scouting.
+- [ ] **CA-04 [EXPLICIT, M5]** Reconcile deployable funds, balances, reservations, liquidity and hard risk headroom; atomically reserve and release on fills/cancel/close/restart.
+- [ ] **CA-05 [EXPLICIT, M5]** Recycle released capital and rank competing opportunities by marginal expected net portfolio benefit per capital/time with uncertainty, covariance, costs and drawdown.
+- [ ] **CA-06 [EXPLICIT, M5]** Avoid switching existing positions unless expected benefit exceeds cost/risk.
+- [ ] **CA-07 [EXPLICIT, M5]** Show base/effective budgets, multipliers, utilisation, reservations, deployable idle funds, idle reasons, marginal opportunity value, ranking, eligibility and rejection rationale.
+- [ ] **CA-08 [EXPLICIT, M5]** Compare against fixed allocation on total-capital net/risk-adjusted return, drawdown, turnover, time-weighted use and avoidable idle funds; prove utilization did not merely raise exposure.
+- [ ] **CA-09 [EXPLICIT, U6]** Allocation UI is read-only, opportunity-specific and does not reintroduce manual strategy/horizon budgets or double-count shared pools.
+
+## 14. Position sizing, volatility, liquidity and supported leverage constraints
+
+- [ ] **PS-01 [EXPLICIT, M5]** Trace sizing defaults, exploratory notional, minimum order/dust, rounding, balances, cap precedence and atomic reservations/releases.
+- [ ] **PS-02 [EXPLICIT, M5]** Size/rank by edge, uncertainty, evidence independence/freshness, execution, drawdown, utilization and correlation with bounded smooth changes.
+- [ ] **PS-03 [DERIVED, I]** Enforce venue collateral, instrument precision, liquidity, supported leverage and portfolio hard limits before reservation and again before execution.
+- [ ] **PS-04 [EXPLICIT, M9]** Calculate covariance risk from signed exposure and volatility; monitor gross/net/long/short exposure and concentration.
+- [ ] **PS-05 [EXPLICIT, M9]** Use robust correlation estimates and conservative stale/sparse fallbacks; stress correlation/hedge breakdown and account for hedge costs/funding/borrowing.
+- [ ] **PS-06 [EXPLICIT, M9]** Distinguish return/exposure correlations from independent evidence; overlapping windows/common events affect effective samples.
+- [ ] **PS-07 [EXPLICIT, M9]** Integrate validated cluster risk in ranking/sizing/allocation without blanket correlation rejection; defer continuous covariance optimization unless supported.
+- [ ] **PS-08 [EXPLICIT, U6]** Display binding constraints and unknowns by venue/account without presenting proposed amount as committed capital.
+
+## 15. Portfolio correlation, concentration and exposure risk
+
+- [ ] **CR-01 [EXPLICIT, M9]** Publish consistent versioned correlation/exposure snapshots with freshness and conservative fallback.
+- [ ] **CR-02 [EXPLICIT, M9]** Audit rho/hedge calculations, aligned returns, lookbacks, quality and distinct instrument/signal/strategy correlation.
+- [ ] **CR-03 [EXPLICIT, M9]** Track signed cluster exposures, concentration, incremental risk and stress behavior.
+- [ ] **CR-04 [EXPLICIT, M9]** Evaluate BTC momentum, breadth, relative performance and strategy agreement with matched-horizon benchmarks/ablation.
+- [ ] **CR-05 [EXPLICIT, M9]** Evaluate net hedge benefit after costs and venue/account constraints.
+- [ ] **CR-06 [EXPLICIT, U5/U6]** Show correlation/risk evidence only from authoritative source, including freshness, grouping, effective samples and decision rationale.
+
+## 16. Financial accounting, fees, P&L and independent reconciliation
+
+- [ ] **FA-01 [EXPLICIT, I]** Reconcile signal→episode→reservation→risk→order/revalidation→partial/full fill→protection/exit→ledger→Learning/UI lifecycle.
+- [ ] **FA-02 [EXPLICIT, I]** Reconcile signed quantities, precision, balances, cash, reservations, unsettled amounts, liabilities, fees, conversions and realized/unrealized P&L.
+- [ ] **FA-03 [EXPLICIT, I/M2]** Separate estimated from actual costs and maker/taker fees; count fee once, including partial fills and conversion.
+- [ ] **FA-04 [EXPLICIT, M3]** Compute performance on consistently defined net-cost basis and reconcile positive/negative/neutral cohorts and denominators.
+- [ ] **FA-05 [EXPLICIT, I/U5]** Require independent source/ledger evidence; two projections of the same ledger are not independent reconciliation.
+- [ ] **FA-06 [EXPLICIT, U5]** Expose evidence epochs/cursors, interval coverage, matched/unmatched rows, mismatch and missing fee/mark/identity/FX reasons.
+- [ ] **FA-07 [DERIVED, I]** Make duplicate, out-of-order, cancellation-race and restart recovery idempotent with durable authoritative intent/outcomes.
+- [ ] **FA-08 [EXPLICIT, U5]** Withhold profitability/return when valuation interval evidence is incomplete; flat cash, probes and incomplete settlement are not proof.
+- [ ] **FA-09 [DERIVED, U5]** Keep Scout balances, simulated profit and outcomes outside financial portfolio totals.
+- [ ] **FA-10 [EXPLICIT, I]** Independently reconcile canonical execution identity across reservation, client/server order, parent order, fill, trade and Paper match IDs; unmatched identity is explicit.
+- [ ] **FA-11 [EXPLICIT, I]** Reconcile signed filled quantities, requested/filled/remaining amounts, partials, instrument precision and quantity conservation.
+- [ ] **FA-12 [EXPLICIT, I]** Reconcile execution prices, absolute notionals, quote currency and documented currency precision/rounding.
+- [ ] **FA-13 [EXPLICIT, I]** Reconcile each fee/cost cashflow by source, amount, sign, currency, maker/taker class and exact-once treatment, including rebates only when authoritative.
+- [ ] **FA-14 [EXPLICIT, I]** Reconcile balances, cash, reserved funds, unsettled amounts, liabilities, deposits, withdrawals and transfers independently.
+- [ ] **FA-15 [EXPLICIT, I]** Reconcile currency conversion/FX source, timestamp, rate, reporting currency and conversion exactly once.
+- [ ] **FA-16 [EXPLICIT, U5/M3]** Reconcile valuation interval identity, timestamps, cadence, coverage, completeness, as-of time and stale/missing marks.
+- [ ] **FA-17 [EXPLICIT, M3/I]** Reconcile marked position values and realized/unrealized P&L to executable side, valuation source and interval.
+- [ ] **FA-18 [EXPLICIT, M3/I]** Reconcile capital attribution and return denominators, including overlapping positions and capital changes.
+- [ ] **FA-19 [EXPLICIT, I]** Reconcile reservation creation, partial consumption, release, cancellation, close and restart without duplicate or leaked capital.
+- [ ] **FA-20 [EXPLICIT, I]** Reconcile source epochs, cursors, interval boundaries, duplicate/out-of-order rows and deterministic equal-time ordering.
+- [ ] **FA-21 [EXPLICIT, I/U5]** Report matched, unmatched, mismatch, quarantined and incomplete row counts with source populations and exclusion reasons.
+- [ ] **FA-22 [EXPLICIT, M3/U5]** Withhold aggregate profitability and risk-adjusted reports when required execution, fee, FX, valuation interval or capital attribution evidence is incomplete.
+
+## 17. Performance analytics and risk-adjusted metrics
+
+- [ ] **PA-01 [EXPLICIT, M3]** Report net expectancy, PF, average net win/loss, break-even win rate, costs, gross/net outcome rates and valid denominators.
+- [ ] **PA-02 [EXPLICIT, M3]** Calculate Sharpe, Sortino, Calmar, maximum drawdown, annualized volatility/downside deviation and rolling 7/30/90-day windows.
+- [ ] **PA-03 [EXPLICIT, M3]** Group by portfolio, exchange, strategy, symbol, strategy-symbol, profile, direction, horizon and strict/exploratory cohort; never mix Scout and AutoTrader.
+- [ ] **PA-04 [EXPLICIT, M3]** Attach sample count, observation duration, interval coverage, cost basis, capital attribution, risk-free rate, annualization convention, suitability and supported uncertainty method.
+- [ ] **PA-05 [EXPLICIT, M3]** Calculate only from authoritative consistent net valuation intervals with explicit deposits/withdrawals/transfers/overlap/capital treatment.
+- [ ] **PA-06 [EXPLICIT, M3]** Withhold incomplete windows and undefined/zero-variance/short/sparse/irregular metrics with reason; never synthesize zero or infinity.
+- [ ] **PA-07 [EXPLICIT, M3]** Use documented calendar-time convention, actually valued inactive intervals, disclosed cadence/risk-free conversion and serial-correlation-aware uncertainty.
+- [ ] **PA-08 [EXPLICIT, M3]** Define drawdown from attributed net wealth and Calmar as annualized compound return divided by positive maximum drawdown.
+- [ ] **PA-09 [EXPLICIT, M3]** Expose sortable/filterable comparable history in Strategy Performance, Portfolio, Capital Allocation, Learning, What-if and exit-candidate comparisons.
+- [ ] **PA-10 [EXPLICIT, M3]** Do not optimize Sharpe alone or invent promotion thresholds; consider expectancy, uncertainty, costs, liquidity, drawdown, correlation and OOS stability.
+- [ ] **PA-11 [EXPLICIT, M3]** Deterministically test formulas, gaps, irregular sampling, annualization, zero volatility, capital attribution and withholding; UI tests cover provenance/grouping/filter/sort.
+
+## 18. Active evidence-gap detection, scheduling, acquisition and recovery
+
+- [ ] **EG-01 [EXPLICIT, M13]** Maintain decision-specific gaps and effective sample/window/freshness needs; do not impose universal sample targets.
+- [ ] **EG-02 [EXPLICIT, M13]** Rank gaps by information value, blocked decision, uncertainty, freshness and capacity; reserve under-sampled coverage.
+- [ ] **EG-03 [EXPLICIT, M13]** Schedule supported backfill, Scout, walk-forward and forecast/signal evidence with deduplication, bounded retry/concurrency and market availability.
+- [ ] **EG-04 [EXPLICIT, M13]** Expose queued, collecting, waiting-for-market, capacity-blocked, stale/stalled, failed, excluded, completed, accepted and resolved as distinct non-linear states.
+- [ ] **EG-05 [EXPLICIT, M13]** Detect missing ranges, worker heartbeat/decision, last/next evaluation, progress, stalled work and recovery action.
+- [ ] **EG-06 [EXPLICIT, M13]** Accepted evidence closes/reduces gaps and triggers decision reassessment; negative evidence can satisfy an acquisition need.
+- [ ] **EG-07 [DERIVED, I]** Restart recovers job/gap state without duplicate assignments or false completion.
+- [ ] **EG-08 [EXPLICIT, U8]** UI presents gap reason, root cause, priority, blocked decision, ranges, samples/windows, confidence, freshness, activity, accepted gain and blocker/action.
+
+## 19. Persistence, restart recovery, idempotency and deduplication
+
+- [ ] **PR-01 [EXPLICIT, I]** Persist canonical identities, profile/config versions, timestamps, source/mode and lifecycle state compatibly.
+- [ ] **PR-02 [EXPLICIT, I]** Recover acknowledged durable records after service/worker restart and reconcile bounded pages without losing authoritative evidence.
+- [ ] **PR-03 [EXPLICIT, I]** Test duplicate/out-of-order events, 4,096-entry cache overflow, persistence failure and RSocket disconnect.
+- [ ] **PR-04 [DERIVED, I]** Deduplicate opportunity, order/fill, Learning event, acquisition job and source cursor by stable identity across retries/restarts.
+- [ ] **PR-05 [EXPLICIT, M13]** Recover evidence gaps, acquisition jobs, profile state and expiry accurately; do not mark lost/stale work completed.
+- [ ] **PR-06 [DERIVED, I]** Preserve historical records and fail closed for ambiguous lineage rather than backfilling/inferencing.
+- [ ] **PR-07 [EXPLICIT, U]** UI models cancel subscriptions/requests and clean up instance-owned lifecycle on removal or scope changes.
+
+## 20. System latency, throughput and workload isolation
+
+- [ ] **LT-01 [EXPLICIT, I]** Measure ingress-to-validated/risk-approved/reserved-submit-ready latency including queue wait and feature evaluation; separate raw market and precomputed signal paths.
+- [ ] **LT-02 [EXPLICIT, I]** Report p50/p95/p99/p99.9, throughput, queue age, contention, CPU/memory and dropped telemetry, including rejected decisions.
+- [ ] **LT-03 [EXPLICIT, I]** Measure emergency stop trigger-to-output and separate exchange transmission, acknowledgement and fill timing.
+- [ ] **LT-04 [EXPLICIT, I]** Test sustained 100+ signals/sec, simultaneous cross-symbol bursts/reservations and configured Scout load on representative release hardware.
+- [ ] **LT-05 [EXPLICIT, I]** Enforce proposed stretch/acceptance limits: normal p50 0.5/2ms, p95 2/5ms, p99 5/10ms and emergency IOC p99 1/2ms; do not revise absent documented evidence/approval.
+- [ ] **LT-06 [EXPLICIT, I]** Bound queues, memory, retries, storage and background resources; telemetry/analytics/UI cannot block trading.
+- [ ] **LT-07 [EXPLICIT, I]** Give emergency protective exits priority; stale state/saturation/persistence failure suspends affected entries while preserving exits/reconciliation.
+- [ ] **LT-08 [EXPLICIT, I]** Load/soak tests cover DB/RSocket failures, snapshot concurrency, UI subscriptions, emergency stops, safe recovery and no authoritative event loss.
+- [ ] **LT-09 [DERIVED, I]** Record hardware/build/workload/sample count/revision/dirty state and compare identical workloads; a component mock benchmark cannot pass end-to-end acceptance.
+
+## 21. Controls & Safety widget
+
+- [ ] **UI1-01 [EXPLICIT, U1/Q]** Compactly show enabled state distinct from Paper/Live mode, market-data exchange versus execution venue/account, audit, safety latch, emergency stop and config version/freshness/change.
+- [ ] **UI1-02 [EXPLICIT, U1]** Show supported global/venue controls and authorized apply/confirm/disable/emergency actions; preserve safety semantics.
+- [ ] **UI1-03 [EXPLICIT, U1]** Compact two-column settings show capital, order size, daily notional/loss, position count, exploration allowance, stop/target and allowed scope; advanced details expand.
+- [ ] **UI1-04 [EXPLICIT, U1]** Remove editable strategy/horizon budget maps and stale zero transmissions; link computed allocation without requiring allocation widget mounted.
+- [ ] **UI1-05 [DERIVED, U1]** Unknown/stale settings are explicit; Paper never appears as LIVE and infrastructure detail stays in Grafana.
+- [ ] **UI1-06 [EXPLICIT, U1]** Display enabled/disabled automation state independently from execution mode.
+- [ ] **UI1-07 [EXPLICIT, U1]** Display Paper/Live mode and make Paper impossible to mislabel as LIVE.
+- [ ] **UI1-08 [EXPLICIT, U1]** Display market-data exchange independently from execution venue and account.
+- [ ] **UI1-09 [EXPLICIT, U1]** Display audit state, safety latch and emergency-stop state independently.
+- [ ] **UI1-10 [EXPLICIT, U1]** Display effective configuration version, freshness and last change.
+- [ ] **UI1-11 [EXPLICIT, U1]** Expose only supported global and venue controls with authorized apply/confirm/disable/emergency interactions.
+- [ ] **UI1-12 [EXPLICIT, U1]** Show capital and order-size settings.
+- [ ] **UI1-13 [EXPLICIT, U1]** Show daily notional/loss and position-count limits.
+- [ ] **UI1-14 [EXPLICIT, U1]** Show exploration allowance and configured stop/target limits with scope.
+- [ ] **UI1-15 [EXPLICIT, U1]** Keep advanced settings in expandable detail.
+- [ ] **UI1-16 [EXPLICIT, U1]** Remove editable per-strategy and per-horizon budget maps.
+- [ ] **UI1-17 [EXPLICIT, U1]** Do not transmit stale or zero legacy budget-map values.
+- [ ] **UI1-18 [DERIVED, U1]** Provide concise unavailable/unknown/stale explanations without presenting missing settings as zero.
+
+## 22. Decision Funnel widget
+
+- [ ] **UI2-01 [EXPLICIT, U2/Q]** Separate AutoTrader and Scout modes; summary funnel, breakdown table and selectable heatmap.
+- [ ] **UI2-02 [EXPLICIT, U2]** Show cycle ID/time/age/freshness/outcome/blocker and latest/1h/24h/7d/30d/custom retention filters.
+- [ ] **UI2-03 [EXPLICIT, U2]** AutoTrader stages cover market events, worker evaluations, received signals, allowed/fresh/directional opportunities, strategy/evidence checks, strict/exploratory, portfolio/risk, selection, execution eligibility, attempts/submission/ack, fills, opened/closed/reconciled trades and Learning acceptance.
+- [ ] **UI2-04 [EXPLICIT, U2]** Scout stages cover signal, eligibility, assignment, opening, completion, evaluation, acceptance/exclusion and effective gain without mixing counts.
+- [ ] **UI2-05 [EXPLICIT, U2]** Group/filter by exchange, symbol, strategy, symbol+strategy, profile/version, direction, horizon and policy; heatmap supports required stage/blocker/activity metrics.
+- [ ] **UI2-06 [EXPLICIT, U2]** Candidate drilldown includes identities/profile/direction/mode, decision-time price/bid/ask/source/book age, stage/gate/observed/comparator/required value, reasons and linked worker/order/fill.
+- [ ] **UI2-07 [DERIVED, U2]** Show original exploratory reservation/source episode and release/dedup status where supported; rejected/post-selection failures are not labeled “no signal.”
+- [ ] **UI2-08 [DERIVED, U2]** Funnel/table/heatmap aggregate clicks preserve filters and drill into matching records/details with back navigation.
+- [ ] **UI2-09 [EXPLICIT, U2]** Provide independent AutoTrader and Scout population selectors.
+- [ ] **UI2-10 [EXPLICIT, U2]** Provide summary funnel, breakdown table and selectable heatmap views.
+- [ ] **UI2-11 [EXPLICIT, U2]** Show cycle identity, timestamp, age, freshness, outcome and primary blocker.
+- [ ] **UI2-12 [EXPLICIT, U2]** Provide latest, 1h, 24h, 7d, 30d and custom time-range filters.
+- [ ] **UI2-13 [EXPLICIT, U2]** Show AutoTrader market-event and worker-evaluation denominators separately.
+- [ ] **UI2-14 [EXPLICIT, U2]** Show received, allowed, fresh, directional and opportunity populations.
+- [ ] **UI2-15 [EXPLICIT, U2]** Show strategy/evidence, strict/exploratory, portfolio/risk and selection stages.
+- [ ] **UI2-16 [EXPLICIT, U2]** Show execution eligibility, attempts, submissions, acknowledgements, fills, opened/closed/reconciled trades and Learning acceptance.
+- [ ] **UI2-17 [EXPLICIT, U2]** Show Scout signal, eligibility, assignment, opening, completion, evaluation, acceptance, exclusion and effective-gain stages.
+- [ ] **UI2-18 [EXPLICIT, U2]** Filter/group by exchange, symbol, strategy, symbol+strategy, profile/version, direction, horizon and policy.
+- [ ] **UI2-19 [EXPLICIT, U2]** Select heatmap metric for stage, blocker and activity dimensions.
+- [ ] **UI2-20 [EXPLICIT, U2]** Drill into decision identities, profile, direction, mode and decision-time market source/price/bid/ask/book age.
+- [ ] **UI2-21 [EXPLICIT, U2]** Drill into gate, observed value, comparator, required value, reason and linked worker/order/fill.
+- [ ] **UI2-22 [DERIVED, U2]** Preserve exploratory reservation/source episode and release/dedup status where supported.
+- [ ] **UI2-23 [DERIVED, U2]** Do not label post-selection failure or rejected candidates as “no signal.”
+- [ ] **UI2-24 [EXPLICIT, U2]** Disclose denominator reconciliation and non-monotonic producer populations.
+- [ ] **UI2-25 [EXPLICIT, U2]** Distinguish unavailable, truncated, zero, missing and stale populations.
+- [ ] **UI2-26 [EXPLICIT, U2]** Filter the funnel by exchange.
+- [ ] **UI2-27 [EXPLICIT, U2]** Filter the funnel by symbol.
+- [ ] **UI2-28 [EXPLICIT, U2]** Filter the funnel by strategy and symbol+strategy.
+- [ ] **UI2-29 [EXPLICIT, U2]** Filter the funnel by profile/version.
+- [ ] **UI2-30 [EXPLICIT, U2]** Filter the funnel by direction.
+- [ ] **UI2-31 [EXPLICIT, U2]** Filter the funnel by horizon.
+- [ ] **UI2-32 [EXPLICIT, U2]** Filter the funnel by strict/exploratory policy.
+- [ ] **UI2-33 [EXPLICIT, U2]** Drill down from a stage count to the matching records.
+- [ ] **UI2-34 [EXPLICIT, U2]** Drill down from a blocker count to the matching records.
+- [ ] **UI2-35 [EXPLICIT, U2]** Drill down from a heatmap cell to its exact population.
+- [ ] **UI2-36 [EXPLICIT, U2]** Preserve filter, grouping and selected stage when navigating back.
+- [ ] **UI2-37 [EXPLICIT, U2]** Render canonical stage progression, conversion rates and dominant blockers as compact funnel visualization.
+- [ ] **UI2-38 [EXPLICIT, U2]** Keep underlying individual rejection records accessible after grouped blocker summaries.
+- [ ] **UI2-39 [EXPLICIT, U2]** Group funnels by whole portfolio.
+- [ ] **UI2-40 [EXPLICIT, U2]** Group funnels by symbol, strategy and symbol/strategy pair.
+- [ ] **UI2-41 [EXPLICIT, U2]** Group funnels by profile, direction and horizon.
+- [ ] **UI2-42 [EXPLICIT, U2]** Group funnels by regime, strict/exploratory eligibility and actual selection mode where available.
+- [ ] **UI2-43 [EXPLICIT, U2]** Include configured but inactive strategies and monitored symbols, including zero-activity combinations.
+- [ ] **UI2-44 [EXPLICIT, U2]** Distinguish configured-inactive, no qualifying signal, rejected, evidence-blocked and execution-blocked states.
+- [ ] **UI2-45 [EXPLICIT, U2]** Distinguish missing diagnostics, stale data and unsupported symbol/strategy combinations.
+- [ ] **UI2-46 [EXPLICIT, U2]** Show stage absolute counts and conversion percentages.
+- [ ] **UI2-47 [EXPLICIT, U2]** Show rejection counts, dominant reasons, latest activity, freshness, coverage, pending outcomes and truncation.
+- [ ] **UI2-48 [EXPLICIT, U2]** Permit sorting by applicable funnel matrix metrics.
+- [ ] **UI2-49 [EXPLICIT, U2]** Heatmap-select signal count, eligible count, strict/exploratory rate, selection/submission/fill rate, dominant rejection stage and time since activity.
+- [ ] **UI2-50 [EXPLICIT, U2]** Show only authoritative rejection gates and distinguish primary rejection from additional failed gates.
+- [ ] **UI2-51 [EXPLICIT, U2]** Do not count one rejected candidate multiple times unless explicitly reporting gate occurrences.
+- [ ] **UI2-52 [EXPLICIT, U2]** Drill decision/event/episode/cycle identity, symbol, strategy, profile/version, direction and horizon.
+- [ ] **UI2-53 [EXPLICIT, U2]** Drill strict eligibility, exploratory eligibility and actual selection mode separately.
+- [ ] **UI2-54 [EXPLICIT, U2]** Drill decision-time price, executable bid/ask, source and freshness.
+- [ ] **UI2-55 [EXPLICIT, U2]** Drill gate, observed value, required value, comparator, pass/fail and primary/additional reason.
+- [ ] **UI2-56 [EXPLICIT, U2]** Drill selection/ranking and associated order/fill/trade identities.
+- [ ] **UI2-57 [EXPLICIT, U2]** Link each candidate to originating worker evaluation and downstream lifecycle.
+- [ ] **UI2-58 [EXPLICIT, U2]** Visualize signal, direction, conversion, rejection, eligibility, submission and fill trends over time.
+- [ ] **UI2-59 [EXPLICIT, U2]** Visualize persistent symbol/strategy starvation and symbol/strategy conversion comparisons.
+- [ ] **UI2-60 [EXPLICIT, U2]** Limit selectable history to retained evidence and disclose actual range coverage.
+- [ ] **UI2-61 [EXPLICIT, U2]** Preserve distinct identities and deduplication for unique events, repeated evaluations, unique episodes, retries, acknowledgements and partial fills.
+- [ ] **UI2-62 [EXPLICIT, U2]** Distinguish pending outcomes from terminal failures.
+
+## 23. Orders & Positions widget
+
+- [ ] **UI3-01 [EXPLICIT, U3/Q/H]** Separate AutoTrader Open/Orders/Closed/Protection from simulated Scout Open/Completed; show shared instrument/order filters, venue/account and as-of time.
+- [ ] **UI3-02 [EXPLICIT, U3]** Summary shows open positions, pending orders, exposure, net unrealized P&L and protection status.
+- [ ] **UI3-03 [EXPLICIT, U3/H]** Open rows embed Net vs Breakeven executable-close bar, net breakeven, SL/TP/profit-protection markers, net close-now P&L and distances for long/short.
+- [ ] **UI3-04 [EXPLICIT, U3]** Use paid entry and supported estimated exit fees, executable bid/ask, consistent net basis and clear missing/stale/trigger-versus-execution state.
+- [ ] **UI3-05 [EXPLICIT, U3]** Configurable columns include symbol, strategy/profile, direction, policy, venue, quantity/notional, prices, holding/max hold, gross/net P&L, fees, forecast/exit and freshness.
+- [ ] **UI3-06 [EXPLICIT, U3]** Expand lineage/protection details; orders preserve IDs, parent link, type, requested/filled/remaining, prices, maker/taker, state/timestamps/ack/cancel/reject/expiry/recovery.
+- [ ] **UI3-07 [EXPLICIT, U3]** Protection shows type/trigger/quantity/lifecycle/recovery/audit and flags missing/invalid protection.
+- [ ] **UI3-08 [EXPLICIT, U3]** Closed rows show realized gross/net, fees, hold, supported exit reason, reconciliation/Learning status and path-qualified MFE/MAE/capture.
+- [ ] **UI3-09 [DERIVED, H]** Empty positions render one concise state; stale/missing marks remain visible; expanded details wrap without overlap/horizontal overflow.
+- [ ] **UI3-10 [DERIVED, U3]** Open-position bars update without full table refresh; multiple widget instances keep independent filters/layout/state.
+- [ ] **UI3-11 [EXPLICIT, U3]** Provide AutoTrader Open, Orders, Closed and Protection tabs.
+- [ ] **UI3-12 [EXPLICIT, U3]** Provide separate simulated Scout Open and Completed modes.
+- [ ] **UI3-13 [EXPLICIT, U3]** Provide shared instrument/order filters and separate venue/account and as-of context.
+- [ ] **UI3-14 [EXPLICIT, U3]** Show open-position, pending-order, exposure, net-unrealized-P&L and protection summary metrics.
+- [ ] **UI3-15 [EXPLICIT, U3]** Render executable-close Net-vs-Breakeven bars with long/short correct direction.
+- [ ] **UI3-16 [EXPLICIT, U3]** Render net breakeven and stop-loss, take-profit, profit-protection markers.
+- [ ] **UI3-17 [EXPLICIT, U3]** Render net close-now P&L and distance to each applicable barrier.
+- [ ] **UI3-18 [EXPLICIT, U3]** Use paid entry costs, supported estimated exit fees and executable bid/ask for net close calculations.
+- [ ] **UI3-19 [EXPLICIT, U3]** Distinguish missing/stale marks and trigger price from executable outcome.
+- [ ] **UI3-20 [EXPLICIT, U3]** Allow configurable position/order columns for identity, policy, venue, quantities, prices, holding, P&L, fees, forecasts/exits and freshness.
+- [ ] **UI3-21 [EXPLICIT, U3]** Expand lineage and protection details without placing raw diagnostics in the primary table.
+- [ ] **UI3-22 [EXPLICIT, U3]** Preserve order IDs, parent linkage, type, requested/filled/remaining amounts, prices and maker/taker state.
+- [ ] **UI3-23 [EXPLICIT, U3]** Preserve order lifecycle timestamps, acknowledgement, cancel/reject/expiry and recovery details.
+- [ ] **UI3-24 [EXPLICIT, U3]** Show protection type, trigger, quantity, lifecycle, recovery and audit; flag missing/invalid protection.
+- [ ] **UI3-25 [EXPLICIT, U3]** Show closed gross/net realized P&L, fees, holding, supported exit reason, reconciliation/Learning status and qualified excursion metrics.
+- [ ] **UI3-26 [EXPLICIT, U3]** Filter positions/orders by instrument.
+- [ ] **UI3-27 [EXPLICIT, U3]** Filter positions/orders by order state and lifecycle.
+- [ ] **UI3-28 [EXPLICIT, U3]** Filter positions/orders by venue/account while retaining market-data exchange as a separate dimension.
+- [ ] **UI3-29 [EXPLICIT, U3]** Configure symbol, strategy/profile, direction and policy columns independently.
+- [ ] **UI3-30 [EXPLICIT, U3]** Configure venue, quantity/notional, entry/mark/exit price columns independently.
+- [ ] **UI3-31 [EXPLICIT, U3]** Configure holding/max-hold, gross/net P&L, fees and forecast/exit columns independently.
+- [ ] **UI3-32 [EXPLICIT, U3]** Configure freshness and lifecycle status columns independently.
+- [ ] **UI3-33 [EXPLICIT, U3]** Drill position summary metrics to matching open-position records.
+- [ ] **UI3-34 [EXPLICIT, U3]** Drill order summary metrics to matching order records.
+- [ ] **UI3-35 [EXPLICIT, U3]** Expand a row to lineage, protection, fill and recovery details.
+- [ ] **UI3-36 [EXPLICIT, U3]** Show requested, filled and remaining quantities as distinct order values.
+- [ ] **UI3-37 [EXPLICIT, U3]** Show order acknowledgements, cancellations, rejections and expiries as distinct lifecycle events.
+- [ ] **UI3-38 [EXPLICIT, U3]** Show protection state transitions and missing/invalid protection warnings.
+- [ ] **UI3-39 [EXPLICIT, U3]** Show open/closed state and AutoTrader/Scout mode without combining their financial populations.
+- [ ] **UI3-40 [EXPLICIT, U3]** Update executable-close bars from current authoritative marks without refreshing the full table.
+- [ ] **UI3-41 [EXPLICIT, U3]** Show entry price and current executable price independently.
+- [ ] **UI3-42 [EXPLICIT, U3]** Show gross and net unrealized P&L independently.
+- [ ] **UI3-43 [EXPLICIT, U3]** Show paid fees and estimated exit fees independently.
+- [ ] **UI3-44 [EXPLICIT, U3]** Show holding duration and maximum permitted holding duration independently.
+- [ ] **UI3-45 [EXPLICIT, U3]** Show selected exit policy/profile version and parameter source.
+- [ ] **UI3-46 [EXPLICIT, U3]** Show original stop/target and immutable initial monetary risk denominator.
+- [ ] **UI3-47 [EXPLICIT, U3]** Show subsequent protection adjustments with authorization/reason and trigger/execution prices.
+- [ ] **UI3-48 [EXPLICIT, U3]** Show profit-protection state and protective order/barrier status.
+- [ ] **UI3-49 [EXPLICIT, U3]** Show forecast-driven exit or deferral state.
+- [ ] **UI3-50 [EXPLICIT, U3]** Visualize position exposure by symbol and strategy.
+- [ ] **UI3-51 [EXPLICIT, U3]** Visualize open-position holding duration, position-level net P&L and exit-reason distribution.
+- [ ] **UI3-52 [EXPLICIT, U3]** Link each position to decision, execution, reconciliation, performance and Learning outcome.
+- [ ] **UI3-53 [EXPLICIT, U3]** Report realized R only when initial risk, executable path and fee evidence are complete and reconciled.
+
+## 24. Execution Quality widget
+
+- [ ] **UI4-01 [EXPLICIT, U4]** Separate actual AutoTrader execution from Scout simulation; Overview/Orders/History with sortable breakdowns by venue/instrument/strategy/direction/horizon/type/policy.
+- [ ] **UI4-02 [EXPLICIT, U4]** Show eligible/attempted/submitted/acknowledged, full/partial/no-fill, reject/cancel/expiry, fill times, maker/taker, fees, slippage and cost coverage.
+- [ ] **UI4-03 [EXPLICIT, U4]** Distinguish overlapping lifecycle counts from mutually exclusive terminal outcomes.
+- [ ] **UI4-04 [EXPLICIT, U4]** Aggregate drills to filtered orders; inline detail/pricing bar shows limit, relevant bid/ask/time/distance, age/lifetime, fills, market touch, cancellation/revalidation and completeness.
+- [ ] **UI4-05 [EXPLICIT, U4]** Preserve evidence to diagnose pricing/staleness/matcher/cancellation/revalidation/lifecycle; no dedicated per-order lifetime chart.
+- [ ] **UI4-06 [EXPLICIT, U4]** Opportunity cost defines counterfactual/reference/window/horizon/cohort/sample/cost; observed movement is not causal saved/lost profit without attribution.
+- [ ] **UI4-07 [EXPLICIT, U4]** Scout simulation shows path/cost assumptions/completed/excluded/coverage; never imply actual fills.
+- [ ] **UI4-08 [EXPLICIT, U4]** Provide Overview, Orders and History tabs.
+- [ ] **UI4-09 [EXPLICIT, U4]** Group/sort by venue, instrument, strategy, direction, horizon, order type and policy.
+- [ ] **UI4-10 [EXPLICIT, U4]** Report eligible, attempted, submitted and acknowledged counts separately.
+- [ ] **UI4-11 [EXPLICIT, U4]** Report full/partial/no-fill, reject/cancel/expiry terminal outcomes separately.
+- [ ] **UI4-12 [EXPLICIT, U4]** Report time-to-first-fill and time-to-completion.
+- [ ] **UI4-13 [EXPLICIT, U4]** Report maker/taker fees, slippage and cost coverage.
+- [ ] **UI4-14 [EXPLICIT, U4]** Distinguish overlapping lifecycle counts from mutually exclusive terminal outcomes.
+- [ ] **UI4-15 [EXPLICIT, U4]** Drill aggregates to the exact filtered order population and expandable individual order details.
+- [ ] **UI4-16 [EXPLICIT, U4]** Show limit price, relevant bid/ask, timestamp and price distance in the individual order visualisation.
+- [ ] **UI4-17 [EXPLICIT, U4]** Show age/lifetime, fills, market touch, cancellation and revalidation completeness in order detail.
+- [ ] **UI4-18 [EXPLICIT, U4]** Define counterfactual reference, window, horizon, cohort, sample and costs for opportunity-cost display.
+- [ ] **UI4-19 [EXPLICIT, U4]** Keep observed price movement distinct from attributed saved/lost profit.
+- [ ] **UI4-20 [EXPLICIT, U4]** Display Scout path/cost assumptions, completed/excluded counts and coverage as simulation.
+- [ ] **UI4-21 [EXPLICIT, U4]** Filter execution records by venue.
+- [ ] **UI4-22 [EXPLICIT, U4]** Filter execution records by instrument, strategy and direction.
+- [ ] **UI4-23 [EXPLICIT, U4]** Filter execution records by horizon, order type and execution policy.
+- [ ] **UI4-24 [EXPLICIT, U4]** Drill each lifecycle metric to matching order records.
+- [ ] **UI4-25 [EXPLICIT, U4]** Drill price-distance visualization to the individual order and its relevant market quote.
+- [ ] **UI4-26 [EXPLICIT, U4]** Distinguish order market touch from confirmed fill.
+- [ ] **UI4-27 [EXPLICIT, U4]** Keep raw order lifecycle records out of the primary view while retaining detail access.
+- [ ] **UI4-28 [EXPLICIT, U4]** Display actual AutoTrader execution and Scout simulation in separate modes.
+- [ ] **UI4-29 [EXPLICIT, U4]** Show eligible opportunity and attempted-order counts.
+- [ ] **UI4-30 [EXPLICIT, U4]** Show submitted and acknowledged order counts.
+- [ ] **UI4-31 [EXPLICIT, U4]** Show full-fill, partial-fill and unfilled rates with denominators.
+- [ ] **UI4-32 [EXPLICIT, U4]** Show rejection, cancellation and expiry rates with terminal denominators.
+- [ ] **UI4-33 [EXPLICIT, U4]** Show time-to-first-fill and time-to-completion distributions.
+- [ ] **UI4-34 [EXPLICIT, U4]** Show maker/taker distribution and execution fees.
+- [ ] **UI4-35 [EXPLICIT, U4]** Show slippage and evidence coverage.
+- [ ] **UI4-36 [EXPLICIT, U4]** Visualize fill rates by symbol/strategy, cancellation/expiry trends and time-to-fill distributions.
+- [ ] **UI4-37 [EXPLICIT, U4]** Visualize maker/taker proportions, fees/slippage over time, conversion trends and passive effectiveness.
+- [ ] **UI4-38 [EXPLICIT, U4]** Distinguish pricing defects, stale/missing market data, matcher defects, premature cancellation, incorrect revalidation and lifecycle inconsistency.
+- [ ] **UI4-39 [EXPLICIT, U4]** Provide available matching evidence for whether a passive order price was reached.
+- [ ] **UI4-40 [EXPLICIT, U4]** Define executable reference price, observation window, evaluation horizon, population, sample, costs and completeness for counterfactual returns.
+
+## 25. Portfolio & Reconciliation widget
+
+- [ ] **UI5-01 [EXPLICIT, U5]** Financial accounts only; compact equity/cash/currency/P&L/fees/trading capital/available-reserved-deployed/utilization/return/drawdown summary.
+- [ ] **UI5-02 [EXPLICIT, U5]** Show marked position value, valuation/FX timestamps and reporting currency only where supported.
+- [ ] **UI5-03 [EXPLICIT, U5]** Overview/Balances/Reconciliation include consolidated/per-account balances, history, deposits/withdrawals/capital adjustments and gross win/loss plus fee attribution.
+- [ ] **UI5-04 [EXPLICIT, U5]** Compact reconciliation status expands source records, epochs/cursors, interval/history coverage, match/unmatch/mismatch and missing-data reasons.
+- [ ] **UI5-05 [EXPLICIT, U5]** Distinguish complete/provisional/not-evaluated/incomplete/stale/unavailable; flat cash/probe/same-ledger projections do not prove settlement/profit/independence.
+- [ ] **UI5-06 [EXPLICIT, U5]** Totals drill to transactions; Scout excluded and detailed strategy profitability belongs in Strategy Performance.
+- [ ] **UI5-07 [EXPLICIT, U5]** Show equity and cash by currency/account.
+- [ ] **UI5-08 [EXPLICIT, U5]** Show gross gains, gross losses, fees and net realized P&L as distinct values.
+- [ ] **UI5-09 [EXPLICIT, U5]** Show trading capital, available/reserved/deployed capital, utilization, return and drawdown.
+- [ ] **UI5-10 [EXPLICIT, U5]** Show marked position value only with valuation source/time and supported reporting currency.
+- [ ] **UI5-11 [EXPLICIT, U5]** Provide Overview, Balances and Reconciliation tabs.
+- [ ] **UI5-12 [EXPLICIT, U5]** Show consolidated and per-account balances.
+- [ ] **UI5-13 [EXPLICIT, U5]** Show selectable historical portfolio/capital/P&L charts.
+- [ ] **UI5-14 [EXPLICIT, U5]** Show deposits, withdrawals, transfers and capital adjustments.
+- [ ] **UI5-15 [EXPLICIT, U5]** Show gross win/loss and fee attribution by source.
+- [ ] **UI5-16 [EXPLICIT, U5]** Expand reconciliation status to source records, epoch/cursor and interval/history coverage.
+- [ ] **UI5-17 [EXPLICIT, U5]** Show matched, unmatched, mismatch and missing-data reasons.
+- [ ] **UI5-18 [EXPLICIT, U5]** Distinguish complete, provisional, not-evaluated, incomplete, stale and unavailable states.
+- [ ] **UI5-19 [EXPLICIT, U5]** Do not treat flat cash, probes or same-ledger projections as proof of settlement, profitability or independent reconciliation.
+- [ ] **UI5-20 [EXPLICIT, U5]** Drill financial totals to their contributing transactions.
+- [ ] **UI5-21 [EXPLICIT, U5]** Exclude Scout balances and simulated profits from financial totals.
+- [ ] **UI5-22 [DERIVED, U5]** Filter by account, venue, reporting currency and time interval without mixing populations.
+- [ ] **UI5-23 [DERIVED, U5]** Withhold return metrics when valuation intervals, FX or capital attribution are incomplete.
+- [ ] **UI5-24 [DERIVED, U5]** Preserve historical interval completeness and explicit valuation cadence in chart selection.
+- [ ] **UI5-25 [EXPLICIT, U5]** Filter balances, transactions and reconciliation by account.
+- [ ] **UI5-26 [EXPLICIT, U5]** Filter balances, transactions and reconciliation by venue.
+- [ ] **UI5-27 [EXPLICIT, U5]** Filter portfolio history by reporting currency and selected time range.
+- [ ] **UI5-28 [EXPLICIT, U5]** Drill equity/cash/P&L/fee totals into contributing transactions and source records.
+- [ ] **UI5-29 [EXPLICIT, U5]** Visualize gross gains, gross losses, fees and net realized P&L separately.
+- [ ] **UI5-30 [EXPLICIT, U5]** Visualize selected historical portfolio values with source/coverage context.
+- [ ] **UI5-31 [EXPLICIT, U5]** Expand reconciliation state without placing raw diagnostics in the summary.
+- [ ] **UI5-32 [EXPLICIT, U5]** Show opening capital and current cash by currency.
+- [ ] **UI5-33 [EXPLICIT, U5]** Show current equity and available trading capital.
+- [ ] **UI5-34 [EXPLICIT, U5]** Show reserved capital, deployed capital and utilization separately.
+- [ ] **UI5-35 [EXPLICIT, U5]** Show gross realized P&L, net realized P&L and unrealized P&L separately.
+- [ ] **UI5-36 [EXPLICIT, U5]** Show paid fees and estimated exit fees separately.
+- [ ] **UI5-37 [EXPLICIT, U5]** Show contributions/withdrawals and current/maximum drawdown.
+- [ ] **UI5-38 [EXPLICIT, U5]** Show equity curve, cumulative net P&L, daily/weekly returns and drawdown histories.
+- [ ] **UI5-39 [EXPLICIT, U5]** Show capital utilization, fees-over-time, cash and position-exposure histories.
+- [ ] **UI5-40 [EXPLICIT, U5]** Show financial evidence epoch, source/ledger cursors and snapshot timestamps.
+- [ ] **UI5-41 [EXPLICIT, U5]** Show independent execution, fee, cash-movement and contribution coverage.
+- [ ] **UI5-42 [EXPLICIT, U5]** Show FX coverage/freshness and complete/incomplete interval coverage.
+- [ ] **UI5-43 [EXPLICIT, U5]** Show source attribution and provenance limitations.
+- [ ] **UI5-44 [EXPLICIT, U5]** Drill mismatches and missing evidence to affected source records and trades.
+- [ ] **UI5-45 [EXPLICIT, U5]** Distinguish match probes from settled executions and flat cash from profitable trading.
+- [ ] **UI5-46 [EXPLICIT, U5]** Do not claim independent reconciliation from agreement between projections of one ledger.
+- [ ] **UI5-47 [EXPLICIT, U5]** Account for contributions/withdrawals in returns from authoritative financial contracts.
+- [ ] **UI5-48 [EXPLICIT, U5]** Count fees once in net return and present display magnitudes without re-subtraction.
+
+## 26. Capital Allocation widget
+
+- [ ] **UI6-01 [EXPLICIT, U6]** Read-only allocation; no manual strategy/horizon budgets; reuse authoritative shared allocator contract.
+- [ ] **UI6-02 [EXPLICIT, U6]** Shared utilization bar shows eligible pool/cap/deployed/reserved/available/utilization; daily flow, exploration, slots and binding constraints separately.
+- [ ] **UI6-03 [EXPLICIT, U6]** Allocation/Candidates/History group by account/venue/strategy/symbol/combined/horizon/direction/policy; no double-counting/shared permanent budgets.
+- [ ] **UI6-04 [EXPLICIT, U6]** Candidate rows show rank/eligibility/edge/confidence/evidence/proposed amount/mode/reason/constraint/time/source; proposal is not committed capital.
+- [ ] **UI6-05 [EXPLICIT, U6]** Clickable blocker counts, historical utilization and constrained/unused capital; valid idle cash and Scout capacity semantics.
+- [ ] **UI6-06 [DERIVED, U6]** Distinguish unavailable, zero, stale, unallocated and non-attributable values; no inferred zeros.
+- [ ] **UI6-07 [EXPLICIT, U6]** Show eligible pool and cap separately.
+- [ ] **UI6-08 [EXPLICIT, U6]** Show deployed, reserved, available and utilized capital in a shared utilization bar.
+- [ ] **UI6-09 [EXPLICIT, U6]** Show daily flow, exploration, slots and binding constraints as distinct metrics.
+- [ ] **UI6-10 [EXPLICIT, U6]** Provide Allocation, Candidates and History tabs.
+- [ ] **UI6-11 [EXPLICIT, U6]** Group allocation by account, venue, strategy, symbol, combined context, horizon, direction and policy.
+- [ ] **UI6-12 [EXPLICIT, U6]** Show candidate rank, eligibility, edge, confidence, evidence, proposed amount, mode, reason, constraint, time and source.
+- [ ] **UI6-13 [EXPLICIT, U6]** Label candidate amount as proposal rather than committed capital.
+- [ ] **UI6-14 [EXPLICIT, U6]** Drill blocker counts, historical utilization and constrained/unused capital.
+- [ ] **UI6-15 [EXPLICIT, U6]** Explain valid idle cash and Scout capacity semantics.
+- [ ] **UI6-16 [DERIVED, U6]** Filter by period and supported opportunity context while preserving shared-pool totals.
+- [ ] **UI6-17 [DERIVED, U6]** Ensure grouping views do not duplicate shared/permanent strategy budgets.
+- [ ] **UI6-18 [EXPLICIT, U6]** Show base/effective budgets, multipliers, utilization, reservations, idle reasons and marginal opportunity value.
+- [ ] **UI6-19 [EXPLICIT, U6]** Show ranking, eligibility, evidence gaps and rejection rationale.
+- [ ] **UI6-20 [EXPLICIT, U6]** Keep allocation view read-only and source it from the authoritative allocator.
+- [ ] **UI6-21 [EXPLICIT, U6]** Filter allocation by account and venue.
+- [ ] **UI6-22 [EXPLICIT, U6]** Filter allocation by strategy, symbol and combined strategy/symbol.
+- [ ] **UI6-23 [EXPLICIT, U6]** Filter allocation by horizon, direction and policy.
+- [ ] **UI6-24 [EXPLICIT, U6]** Drill candidate and constraint rows to their originating opportunity and decision evidence.
+- [ ] **UI6-25 [EXPLICIT, U6]** Visualize deployed, reserved and available capital in one shared-pool utilization bar.
+- [ ] **UI6-26 [EXPLICIT, U6]** Visualize binding and idle-capital reasons without treating candidate proposals as reservations.
+
+## 27. Strategy Performance widget
+
+- [ ] **UI7-01 [EXPLICIT, U7]** Separate AutoTrader/Scout modes and Performance/Heatmap/History views.
+- [ ] **UI7-02 [EXPLICIT, U7]** Summary reports qualified outcome count, net P&L/ simulated return, win rate, PF, expectancy and effective evidence only when supported.
+- [ ] **UI7-03 [EXPLICIT, U7]** Sort/group by venue, strategy, symbol, pair, profile/version, horizon, direction, regime and strict/exploratory; retain inactive cohorts/exclusions.
+- [ ] **UI7-04 [EXPLICIT, U7]** Metrics cover gross/net, win/PF/expectancy/uncertainty, win/loss/payoff/breakeven, fees/slippage, risk/drawdown, capital-hours, holding/time-to-profit, MFE/MAE/capture/giveback, samples/confidence/freshness/eligibility.
+- [ ] **UI7-05 [EXPLICIT, U7]** Visuals include diverging win/loss/payoff bars, selectable heatmap and historical net performance/expectancy/drawdown/comparisons.
+- [ ] **UI7-06 [EXPLICIT, U7]** Strict/exploratory comparisons use comparable cohort/windows/regime/cost basis.
+- [ ] **UI7-07 [EXPLICIT, U7]** Metric drills reach trades/outcomes and profile/decision/execution/allocation/evidence/promotion context.
+- [ ] **UI7-08 [EXPLICIT, U7]** Unreconciled/ineligible observations are excluded from qualified metrics with reasons; descriptive observations are not promoted/ranked as validated; Scout never ranks actual strategies.
+- [ ] **UI7-09 [EXPLICIT, U7]** Provide Performance, Heatmap and History tabs with separate AutoTrader and Scout modes.
+- [ ] **UI7-10 [EXPLICIT, U7]** Show qualified outcome count, net P&L/simulated return, win rate, profit factor, expectancy and effective evidence only when supported.
+- [ ] **UI7-11 [EXPLICIT, U7]** Sort/group by venue, strategy, symbol, pair, profile/version, horizon, direction, regime and strict/exploratory mode.
+- [ ] **UI7-12 [EXPLICIT, U7]** Retain inactive cohorts and disclose exclusions.
+- [ ] **UI7-13 [EXPLICIT, U7]** Show gross/net outcomes, win/loss/payoff/breakeven and uncertainty.
+- [ ] **UI7-14 [EXPLICIT, U7]** Show fees/slippage, risk/drawdown and capital-hours.
+- [ ] **UI7-15 [EXPLICIT, U7]** Show holding/time-to-profit, MFE/MAE, capture and giveback.
+- [ ] **UI7-16 [EXPLICIT, U7]** Show samples, confidence, freshness and eligibility.
+- [ ] **UI7-17 [EXPLICIT, U7]** Visualize win/loss/payoff with diverging bars.
+- [ ] **UI7-18 [EXPLICIT, U7]** Provide selectable performance heatmaps.
+- [ ] **UI7-19 [EXPLICIT, U7]** Provide selectable historical net performance, expectancy, drawdown and comparison charts.
+- [ ] **UI7-20 [EXPLICIT, U7]** Compare strict/exploratory only on comparable cohort, time window, regime and cost basis.
+- [ ] **UI7-21 [EXPLICIT, U7]** Drill each metric to trades/outcomes and profile context.
+- [ ] **UI7-22 [EXPLICIT, U7]** Drill profile and decision context.
+- [ ] **UI7-23 [EXPLICIT, U7]** Drill execution, allocation, evidence and promotion context.
+- [ ] **UI7-24 [EXPLICIT, U7]** Exclude unreconciled/ineligible observations from qualified metrics with reasons.
+- [ ] **UI7-25 [EXPLICIT, U7]** Keep Scout ranking and descriptive evidence distinct from validated actual-strategy ranking.
+- [ ] **UI7-26 [EXPLICIT, U7]** Filter/group performance by venue.
+- [ ] **UI7-27 [EXPLICIT, U7]** Filter/group performance by strategy and symbol.
+- [ ] **UI7-28 [EXPLICIT, U7]** Filter/group performance by strategy-symbol pair and profile/version.
+- [ ] **UI7-29 [EXPLICIT, U7]** Filter/group performance by horizon, direction and regime.
+- [ ] **UI7-30 [EXPLICIT, U7]** Filter/group performance by strict/exploratory cohort and AutoTrader/Scout population.
+- [ ] **UI7-31 [EXPLICIT, U7]** Drill heatmap cells to matching outcome records.
+- [ ] **UI7-32 [EXPLICIT, U7]** Drill historical chart points to matching time-window outcomes.
+- [ ] **UI7-33 [EXPLICIT, U7]** Drill performance rows to decision, execution, allocation and evidence records.
+- [ ] **UI7-34 [EXPLICIT, U7]** Keep win-rate, profit-factor and expectancy denominators qualified by included/excluded outcomes.
+- [ ] **UI7-35 [EXPLICIT, U7]** Show uncertainty and effective-sample basis alongside comparative metrics.
+- [ ] **UI7-36 [EXPLICIT, U7]** Provide selectable historical periods and comparable cohort windows.
+- [ ] **UI7-37 [EXPLICIT, U7]** Display risk-adjusted measures only when valuation and capital-attribution evidence supports them.
+- [ ] **UI7-38 [EXPLICIT, U7]** Use compact sortable performance tables and heatmaps.
+- [ ] **UI7-39 [EXPLICIT, U7]** Show fees distinctly from gross gains/losses and net returns.
+- [ ] **UI7-40 [DERIVED, U7]** Preserve filter and grouping state when drilling and returning from a metric.
+- [ ] **UI7-41 [EXPLICIT, U7/M3]** Show net expectancy and profit factor.
+- [ ] **UI7-42 [EXPLICIT, U7/M3]** Show average net win/loss and break-even win rate.
+- [ ] **UI7-43 [EXPLICIT, U7/M3]** Show gross/net outcome rates, costs and valid denominators.
+- [ ] **UI7-44 [EXPLICIT, U7/M3]** Show Sharpe, Sortino and Calmar only from suitable authoritative valuation intervals.
+- [ ] **UI7-45 [EXPLICIT, U7/M3]** Show maximum drawdown, annualized volatility and downside deviation.
+- [ ] **UI7-46 [EXPLICIT, U7/M3]** Show rolling 7-, 30- and 90-day results where coverage supports them.
+- [ ] **UI7-47 [EXPLICIT, U7/M3]** Show sample count, duration, interval completeness, cost basis and capital attribution.
+- [ ] **UI7-48 [EXPLICIT, U7/M3]** Show risk-free assumption, annualization convention, statistical suitability and supported uncertainty method.
+- [ ] **UI7-49 [EXPLICIT, U7/M3]** Withhold undefined, zero-variance, short, sparse or irregular metrics with reason; never show zero/infinity as substitute.
+- [ ] **UI7-50 [EXPLICIT, U7/M3]** Use risk-adjusted results with expectancy, uncertainty, cost, liquidity, drawdown, correlation and out-of-sample stability; do not optimize Sharpe alone.
+- [ ] **UI7-51 [EXPLICIT, U7]** Show average winner/loser, payoff and breakeven metrics.
+- [ ] **UI7-52 [EXPLICIT, U7]** Show return on capital-hours and capital efficiency.
+- [ ] **UI7-53 [EXPLICIT, U7]** Show signal freshness and eligibility alongside performance evidence.
+- [ ] **UI7-54 [EXPLICIT, U7]** Keep AutoTrader and Scout observation populations separate in all aggregate, ranking and comparison views.
+- [ ] **UI7-55 [EXPLICIT, M15.1/U7]** Provide a read-only Learned Exit Policies view within the approved operator surface.
+- [ ] **UI7-56 [EXPLICIT, M15.1/U7]** Show policy exchange, symbol, strategy, profile version and supported direction/regime.
+- [ ] **UI7-57 [EXPLICIT, M15.1/U7]** Show stop, target, maximum hold, trailing/profit protection, planned reward/risk and parameter source.
+- [ ] **UI7-58 [EXPLICIT, M15.1/U7]** Show effective samples, validation status, last evaluation and promotion state.
+- [ ] **UI7-59 [EXPLICIT, M15.1/U7]** Drill policy to prior/candidate values, path evidence, What-if results and sensitivity heatmaps.
+- [ ] **UI7-60 [EXPLICIT, M15.1/U7]** Drill policy to winner/loser transitions, out-of-sample validation, promotion history and accept/reject reasons.
+
+## 28. Learning & Evidence Acquisition widget
+
+- [ ] **UI8-01 [EXPLICIT, U8]** Read-only by default; autonomous acquisition prioritization, not manual Scout commissioning; summary and Evidence/Activity/History/Promotion views.
+- [ ] **UI8-02 [EXPLICIT, U8]** Evidence matrix groups context and shows raw/effective current/required samples/windows, coverage, confidence, freshness, missing ranges, gap/root, priority, blocked decision, accepted gain, heartbeat and evaluation times.
+- [ ] **UI8-03 [EXPLICIT, U8]** Activity shows all acquisition states, method/job/progress/evaluation/retry/recovery/blocker; states need not be sequential.
+- [ ] **UI8-04 [EXPLICIT, U8]** Scout effectiveness distinguishes active/completed/accepted/excluded, acceptance, effective gain/outcome, gaps resolved and promoted profiles; actual AutoTrader evidence remains attributed.
+- [ ] **UI8-05 [EXPLICIT, U8]** History shows effective growth/coverage/accepted gain/acquisition cost/completion/resolution; promotion explains changes, blockers, strict activation and reconciled follow-up.
+- [ ] **UI8-06 [EXPLICIT, U8]** Preserve configurable signal replay/performance, missed-opportunity, skipped audit, forecast accuracy, strength/outcomes, paired markouts, walk-forward, parameter sensitivity, profile comparison and Scout research with provenance/coverage.
+- [ ] **UI8-07 [DERIVED, U8]** Never infer absent ranges, worker health, acceptance or promotion from cumulative activity/sample totals.
+- [ ] **UI8-08 [EXPLICIT, U8]** Provide summary, Evidence, Activity, History and Promotion views.
+- [ ] **UI8-09 [EXPLICIT, U8]** Keep the widget read-only by default; expose autonomous acquisition priority rather than manual Scout commissioning.
+- [ ] **UI8-10 [EXPLICIT, U8]** Group evidence matrix by decision context.
+- [ ] **UI8-11 [EXPLICIT, U8]** Show raw/effective current and required samples/windows, coverage, confidence, freshness and missing ranges.
+- [ ] **UI8-12 [EXPLICIT, U8]** Show gap/root cause, priority, blocked decision, accepted gain, heartbeat and evaluation times.
+- [ ] **UI8-13 [EXPLICIT, U8]** Show all acquisition states, methods, jobs, progress, evaluation, retry, recovery and blocker.
+- [ ] **UI8-14 [EXPLICIT, U8]** Allow non-sequential acquisition states; do not imply every job follows one fixed linear workflow.
+- [ ] **UI8-15 [EXPLICIT, U8]** Show Scout active/completed/accepted/excluded, acceptance, effective gain/outcome, resolved gaps and promoted profiles.
+- [ ] **UI8-16 [EXPLICIT, U8]** Preserve actual AutoTrader evidence attribution separately from Scout evidence.
+- [ ] **UI8-17 [EXPLICIT, U8]** Show history for effective growth, coverage, accepted gain, acquisition cost, completion and resolution.
+- [ ] **UI8-18 [EXPLICIT, U8]** Explain promotion changes, blockers, strict activation and reconciled follow-up.
+- [ ] **UI8-19 [EXPLICIT, U8]** Preserve configurable signal replay/performance and missed-opportunity research.
+- [ ] **UI8-20 [EXPLICIT, U8]** Preserve skipped-decision audit, forecast accuracy and strength/outcome research.
+- [ ] **UI8-21 [EXPLICIT, U8]** Preserve paired markouts, walk-forward, parameter sensitivity and profile comparison.
+- [ ] **UI8-22 [EXPLICIT, U8]** Preserve Scout research with provenance and coverage.
+- [ ] **UI8-23 [DERIVED, U8]** Drill every evidence/activity aggregate to matching records with filters preserved.
+- [ ] **UI8-24 [DERIVED, U8]** Distinguish worker health, ranges, acceptance and promotion from incomplete aggregate totals.
+- [ ] **UI8-25 [EXPLICIT, U8]** Show accepted evidence gains independently from collection activity.
+- [ ] **UI8-26 [EXPLICIT, U8]** Filter evidence coverage by strategy, symbol, timeframe, direction and regime.
+- [ ] **UI8-27 [EXPLICIT, U8]** Filter acquisition activity by state, method, job and time.
+- [ ] **UI8-28 [EXPLICIT, U8]** Filter history and promotion records by profile/version and evaluation period.
+- [ ] **UI8-29 [EXPLICIT, U8]** Drill gap/root-cause summaries to exact missing ranges and blocked decisions.
+- [ ] **UI8-30 [EXPLICIT, U8]** Drill activity states to job attempts, retries, recovery and blocker records.
+- [ ] **UI8-31 [EXPLICIT, U8]** Drill accepted gain to accepted evidence records and affected coverage.
+- [ ] **UI8-32 [EXPLICIT, U8]** Drill promotion state to candidate, validation, decision snapshot and subsequent outcome evidence.
+- [ ] **UI8-33 [EXPLICIT, U8]** Visualize current/required effective evidence and coverage compactly.
+- [ ] **UI8-34 [EXPLICIT, U8]** Visualize acquisition progress and accepted evidence gain separately.
+- [ ] **UI8-35 [EXPLICIT, U8]** Visualize profile eligibility/blockers without inferring a promotion.
+- [ ] **UI8-36 [EXPLICIT, U8]** Preserve evaluation and acquisition history with timestamps, provenance and freshness.
+- [ ] **UI8-37 [EXPLICIT, U8]** Expose last and next evaluation times and last progress time.
+- [ ] **UI8-38 [EXPLICIT, U8]** Expose last worker heartbeat and last decision independently.
+- [ ] **UI8-39 [EXPLICIT, U8]** Expose recovery action and blocker for stalled/failed work.
+- [ ] **UI8-40 [EXPLICIT, U8]** Distinguish queued, collecting, waiting-for-market, capacity-blocked, stale/stalled, failed, excluded, completed, accepted and resolved states.
+
+## 29. Excursions & Exit Analysis widget
+
+- [ ] **UI9-01 [EXPLICIT, H]** Independently addable research surface for excursion/exit cohorts, metrics and source-qualified paths.
+- [ ] **UI9-02 [EXPLICIT, H]** Show chronological executable post-exit curves and 100ms–60m/strategy-horizon windows with completeness and cohort denominators.
+- [ ] **UI9-03 [EXPLICIT, H]** Separate barrier touches from terminal outcomes; report winner→loser/loser→winner, breakeven and uncertainty by original cohort.
+- [ ] **UI9-04 [EXPLICIT, H]** Offer research-only SL/TP/hold/trailing/breakeven/profit-protection What-if with chronological execution assumptions.
+- [ ] **UI9-05 [EXPLICIT, H]** Compare same eligible cohort, original/alternative net P&L, PF/payoff/expectancy-R/holding/capital efficiency and independent-trade vs portfolio replay.
+- [ ] **UI9-06 [EXPLICIT, H]** Heatmap/path/trade/post-exit drill-downs preserve identity, source, fees, executable side and coverage.
+- [ ] **UI9-07 [DERIVED, H]** Incomplete, unavailable and uncertain paths remain excluded or explicitly bounded; no passive-fill inference or automatic promotion.
+- [ ] **UI9-08 [EXPLICIT, H]** Provide independently addable Excursions & Exit Analysis research view.
+- [ ] **UI9-09 [EXPLICIT, H]** Select excursion/exit cohorts and source-qualified metrics.
+- [ ] **UI9-10 [EXPLICIT, H]** Show chronological executable post-exit curves with completeness and cohort denominators.
+- [ ] **UI9-11 [EXPLICIT, H]** Expose 100ms, 500ms, 1s, 5s and extended 60-minute/strategy-horizon observations where available.
+- [ ] **UI9-12 [EXPLICIT, H]** Separate barrier touches from terminal outcomes.
+- [ ] **UI9-13 [EXPLICIT, H]** Show winner-to-loser and loser-to-winner transitions by original cohort.
+- [ ] **UI9-14 [EXPLICIT, H]** Show breakeven and uncertain states with complete-window denominators.
+- [ ] **UI9-15 [EXPLICIT, H]** Provide research-only controls for SL, TP, hold, trailing, breakeven and profit protection.
+- [ ] **UI9-16 [EXPLICIT, H]** Replay first valid exit chronologically with costs, liquidity, partial fills and uncertainty; do not infer passive fill from price touch.
+- [ ] **UI9-17 [EXPLICIT, H]** Compare same eligible cohort and show original/alternative P&L, PF, payoff, expectancy/R, holding and capital efficiency.
+- [ ] **UI9-18 [EXPLICIT, H]** Separate trade replay from chronological portfolio replay and drill heatmaps, individual paths and post-exit curves.
+- [ ] **UI9-19 [EXPLICIT, H]** Filter excursion/exit analysis by strategy, symbol, direction, regime, profile and original outcome cohort.
+- [ ] **UI9-20 [EXPLICIT, H]** Filter paths by observation horizon and completeness state.
+- [ ] **UI9-21 [EXPLICIT, H]** Drill cohort metrics and heatmap cells to exact trades and chronological source paths.
+- [ ] **UI9-22 [EXPLICIT, H]** Show gross/net MFE and MAE, immutable initial risk/R and profit capture/giveback as distinct metrics.
+- [ ] **UI9-23 [EXPLICIT, H]** Show time-to-extreme, time-to-first-profit and signal decay as distinct metrics where supported.
+- [ ] **UI9-24 [EXPLICIT, H]** Show post-exit curve with executable side, fees, source cadence and completeness.
+- [ ] **UI9-25 [EXPLICIT, H]** Show barrier touch and terminal outcome as distinct visual encodings.
+- [ ] **UI9-26 [EXPLICIT, H]** Show winner-to-loser and loser-to-winner counts/rates by original cohort.
+- [ ] **UI9-27 [EXPLICIT, H]** Show complete-window denominator and breakeven/uncertain outcome cohorts.
+- [ ] **UI9-28 [EXPLICIT, H]** Keep What-if controls research-only with no trading-configuration write path.
+- [ ] **UI9-29 [EXPLICIT, H]** Expose replay assumptions, source resolution and unavailable/interpolated intervals before interpreting results.
+- [ ] **UI9-30 [EXPLICIT, H]** Compare original versus alternative P&L, PF, payoff, expectancy/R, holding and capital efficiency for the same cohort.
+- [ ] **UI9-31 [EXPLICIT, H]** Separate independent-trade replay outputs from portfolio-sequence replay outputs.
+- [ ] **UI9-32 [EXPLICIT, H]** Drill a parameter heatmap cell to replayed trades and source paths.
+- [ ] **UI9-33 [EXPLICIT, H]** Provide Overview, Continuation, Transitions, Sensitivity and Trade Replay views.
+- [ ] **UI9-34 [EXPLICIT, H]** Provide filters for observation period and supported strategy/cohort.
+- [ ] **UI9-35 [EXPLICIT, H]** Select a metric and compare original with alternative replay values.
+- [ ] **UI9-36 [EXPLICIT, H]** Select stop-loss, take-profit, maximum-hold and trailing/protection replay parameters independently.
+- [ ] **UI9-37 [EXPLICIT, H]** Visualize original win/loss/breakeven cohorts and barrier transitions separately.
+
+## 30. Shared UI architecture, responsiveness, interactions and saved layouts
+
+- [ ] **UIX-01 [EXPLICIT, U/Q]** All generic design tokens, typography, spacing, tables, controls, bars, heatmaps, charts, tooltips, drilldowns and state visuals belong in `ui-platform`; trading logic/contracts stay in `react-app`.
+- [ ] **UIX-02 [EXPLICIT, U/Q]** Dependency direction is react-app → ui-platform; shared APIs remain domain-agnostic and independently tested.
+- [ ] **UIX-03 [EXPLICIT, U]** Every widget has tested instance-owned Model lifecycle for subscriptions, cancellation, filters, sorting, pagination, drilldown, persistence, error and cleanup; TSX remains thin.
+- [ ] **UIX-04 [EXPLICIT, U/Q]** Widgets are independently addable/removable, support multiple instances, drag/drop/resize and preserve saved configuration/layout.
+- [ ] **UIX-05 [EXPLICIT, U/Q]** Compact hierarchy, aligned numeric columns, tabular figures, appropriate precision, purposeful charts, progressive disclosure and shared responsive tokens match approved PNG/HTML references.
+- [ ] **UIX-06 [EXPLICIT, U/H]** Small/medium/large widths, long names, expanded rows, mixed outcomes, missing data and multiple instances render without overlap or unwanted horizontal overflow.
+- [ ] **UIX-07 [EXPLICIT, U]** Shared loading/stale/empty/unavailable/error/truncated/not-applicable states distinguish zero from missing.
+- [ ] **UIX-08 [EXPLICIT, U]** Aggregate clicks drill into matching records, then details; back preserves filters and selection semantics.
+- [ ] **UIX-09 [EXPLICIT, U]** Retired widget types are removed from catalog only after equivalent integrity; saved references are preserved and render non-destructive unavailable/compatibility state until manual operator action.
+- [ ] **UIX-10 [EXPLICIT, U]** Keep unrelated market widgets; market-data exchange and execution venue/account are separate dimensions.
+- [ ] **UIX-11 [EXPLICIT, H]** Browser acceptance uses populated deterministic fixtures plus runtime data; compare screenshots to supplied references at small/medium/large sizes and inspect actual screenshots.
+- [ ] **UIX-12 [DERIVED, U]** Test accessibility, keyboard interactions, resize, sorting/filtering, lifecycle cancellation, persistence and independent state where applicable.
+- [ ] **UIX-13 [EXPLICIT, U/Q]** Keep generic tokens, typography, spacing, semantic colors and reusable presentation components in ui-platform.
+- [ ] **UIX-14 [EXPLICIT, U/Q]** Keep trading business calculations, contracts, API requests and application state in react-app.
+- [ ] **UIX-15 [EXPLICIT, U/Q]** Preserve one-way react-app → ui-platform dependency and independently test shared generic components.
+- [ ] **UIX-16 [EXPLICIT, U]** Every application view has tested Model.ts lifecycle ownership; TSX binds presentation and commands only.
+- [ ] **UIX-17 [EXPLICIT, U]** Models own requests/subscriptions, filters/sort/pagination, navigation, persistence, errors, cancellation, recovery and cleanup.
+- [ ] **UIX-18 [EXPLICIT, U/H]** Preserve existing dashboard drag/drop/resize/save and multiple independent instances; do not migrate or rewrite saved layouts automatically.
+- [ ] **UIX-19 [EXPLICIT, U/Q]** Use compact aligned tables, right-aligned numeric columns and tabular numeric typography.
+- [ ] **UIX-20 [EXPLICIT, U/Q]** Keep summary-first hierarchy and expandable technical detail.
+- [ ] **UIX-21 [EXPLICIT, U/Q]** Use generic shared sort/filter/table/chart/tab/time-range/tooltip/empty/loading/stale/error components where available.
+- [ ] **UIX-22 [EXPLICIT, U/Q]** Keep generic reusable UI components free of trading terms, calculations, service contracts and domain state.
+- [ ] **UIX-23 [EXPLICIT, U]** Support independently persisted instance filters, grouping, time range and selected view.
+- [ ] **UIX-24 [EXPLICIT, U]** Suspend hidden-widget work, cancel superseded requests and ignore late responses.
+- [ ] **UIX-25 [EXPLICIT, U]** Make activation and cleanup safe under repeated lifecycle calls and React Strict Mode.
+- [ ] **UIX-26 [EXPLICIT, U]** Keep widgets adaptable to their allocated dashboard size, with summary prioritized at smaller sizes.
+- [ ] **UIX-27 [EXPLICIT, Q]** Use compact spacing, aligned labels, semantic colors and appropriate instrument precision.
+- [ ] **UIX-28 [EXPLICIT, Q]** Provide accessible keyboard interactions for controls and drill-down navigation.
+- [ ] **UIX-29 [EXPLICIT, Q]** Test sorting/filtering, cancellation, persistence and independent instance state.
+- [ ] **UIX-30 [EXPLICIT, H/Q]** Validate small/medium/large sizes with populated and runtime data and inspect screenshots against approved PNG references.
+
+## 31. Cross-system integration and autonomous feedback loops
+
+- [ ] **CI-01 [EXPLICIT, I]** Deterministic harness exercises actual production business logic with recorded feeds, controlled clocks/seeds and simulated transport/exchange boundaries.
+- [ ] **CI-02 [EXPLICIT, I]** Maintain requirement-to-test matrix with owners, fixtures, expected outcomes and CI result; independent review critical assertions.
+- [ ] **CI-03 [EXPLICIT, I]** Exercise end-to-end lifecycle from signal through durable accepted Learning and rendered authoritative UI.
+- [ ] **CI-04 [EXPLICIT, I]** Test competing reservations, concurrency, rejection, timeouts, partial fill, close, restart, cancellation race and capital conservation.
+- [ ] **CI-05 [EXPLICIT, I]** Test evidence recovery, worker restarts, cache overflow, transport disconnect, persistence errors, pagination, attribution, mode separation and no double counting.
+- [ ] **CI-06 [EXPLICIT, I]** Test multi-regime chronology, versioned parameters, sparse/stale/missing/NaN inputs, invalid forecasts, stalls, fallback/abstention, demotion and safe recovery.
+- [ ] **CI-07 [EXPLICIT, I]** Validate API and UI against authoritative ledger/reservations/eligibility/evidence and representative browser integration.
+- [ ] **CI-08 [DERIVED, M4/M13]** For every autonomous parameter in EN-08, EO-10/11, XP-04/05, HD-03, PS-02 and CA-01/05, evidence acquisition→persistence→ingestion→candidate→evaluation→validation→promotion→publication→consumption→decision→feedback is individually traced; absent links are labeled.
+- [ ] **CI-09 [EXPLICIT, I]** Never weaken assertions, delete failing tests or mock away the behavior under test to pass gates.
+- [ ] **CI-10 [EXPLICIT, I]** Separate deterministic correctness, runtime activation, empirical profitability and operator approval; integration is not a profitability guarantee.
+
+## 32. Regression, deployment, empirical and operator acceptance
+
+- [ ] **AC-01 [EXPLICIT, I]** Run relevant focused and cumulative regression gates; inspect actual results, assertions, fixtures and exclusions.
+- [ ] **AC-02 [EXPLICIT, I]** Verify source revision, dirty/unknown state, image digest, build time, schema/config version, runtime identity, health and restart for deployed artifacts.
+- [ ] **AC-03 [EXPLICIT, M/I]** Deployed/runtime behavior is verified independently from source implementation/tests; changed source not deployed remains not deployed.
+- [ ] **AC-04 [EXPLICIT, M3/M5/M13]** Empirical claims require qualified net evidence, adequate effective independent samples, chronology, uncertainty and applicable reconciliation.
+- [ ] **AC-05 [EXPLICIT, U/H]** Each widget passes data trace, deterministic interactions, actual browser rendering, visual comparison, responsive/scroll, lifecycle, legacy disposition and operator review.
+- [ ] **AC-06 [EXPLICIT, H]** Orders & Positions operator approval precedes applying visual language to remaining widgets; final operator acceptance is separately recorded.
+- [ ] **AC-07 [DERIVED, I]** Natural-market evidence is pending evidence, not engineering work to wait for; no forced trade or market condition.
+- [ ] **AC-08 [EXPLICIT, M/I]** Preserve Paper-only mode and safety settings; no live behavior/config, deployment or runtime mutation without separate authorization.
+- [ ] **AC-09 [EXPLICIT, M/I]** Current status reports unaccepted performance evidence as unaccepted and distinguishes local mock benchmarks from production/load acceptance.
+- [ ] **AC-10 [DERIVED, audit]** Audit every requirement against source, tests, retained results, Beads and runtime/deployment evidence; source presence or issue closure alone is insufficient.
+
+## 34. Mandatory wave acceptance gates and regressions
+
+- [ ] **WG-00 [EXPLICIT, M]** Step 0 profile/delegation setup remains historical-complete; do not reopen absent material runtime/configuration change.
+- [ ] **WG-01 [EXPLICIT, M/I]** Phase 0 records each dependent package's required contract, owner, deterministic fixture, applicable baseline and known failures.
+- [ ] **WG-02 [EXPLICIT, M/I]** Phase 0 permits independent work where technically possible; it is not a blanket blocker or acceptance substitute.
+- [ ] **WG-03 [EXPLICIT, M/I]** Wave 1A accounting, attribution, persistence, reservation and concurrency regressions pass for each remediated path.
+- [ ] **WG-04 [EXPLICIT, M/I]** Wave 1A affected Insights lifecycle metrics reconcile or remain explicitly quarantined.
+- [ ] **WG-05 [EXPLICIT, M/I]** Wave 1B diagnostics are reproducible against reconciled evidence with chronological isolation verified.
+- [ ] **WG-06 [EXPLICIT, M/I]** Wave 2 completes ENG remediation, freezes instrumentation, and establishes shared evidence/risk contracts.
+- [ ] **WG-07 [EXPLICIT, M/I]** Wave 2 active evidence scheduling/recovery and Evidence Coverage UI pass applicable gates.
+- [ ] **WG-08 [EXPLICIT, M/I]** Wave 2 order revalidation and exploration deduplication proceed only after their relevant contracts pass.
+- [ ] **WG-09 [EXPLICIT, M/I]** Wave 2 Insights diagnostic workload isolation, cancellation and sample-population contract passes.
+- [ ] **WG-10 [EXPLICIT, M/I]** Wave 2 canonical financial reconciliation gate passes before dependent statistical evaluation, optimization acceptance or learned-parameter promotion.
+- [ ] **WG-11 [EXPLICIT, M/I]** Wave 2 full lifecycle, recovery, evidence acquisition, instrumentation, API/UI and reconciliation suites pass.
+- [ ] **WG-12 [EXPLICIT, M/I]** Wave 2 shared latency objectives pass under representative release load, bursts, failures and soak workloads.
+- [ ] **WG-13 [EXPLICIT, M/I]** Wave 2 diagnostics concurrent with trading remain bounded and timeout cleanup passes.
+- [ ] **WG-14 [EXPLICIT, M/I]** Wave 3 Learning, promotion, forecasts, filters, allocation, risk and circuit-breaker deterministic scenarios pass.
+- [ ] **WG-15 [EXPLICIT, M/I]** Wave 3 strict financial reconciliation, trustworthy attribution, eligible evidence and statistical validation pass before optimization acceptance/promotion.
+- [ ] **WG-16 [EXPLICIT, M/I]** Wave 3 paired/sequential paper validation and combined-feature interaction evidence are documented against frozen baseline.
+- [ ] **WG-17 [EXPLICIT, M/I]** Wave 3 cumulative latency and resource regression checks pass.
+- [ ] **WG-18 [EXPLICIT, M/I]** Wave 4 advanced optimization, cumulative regression, load and safety suites pass.
+- [ ] **WG-19 [EXPLICIT, I]** Each work package adds focused regression tests and runs relevant prior cumulative gates in CI.
+- [ ] **WG-20 [EXPLICIT, I]** Critical assertions receive independent review; record CI run, fixture/config versions, coverage and review evidence.
+- [ ] **WG-21 [EXPLICIT, I]** Do not delete failing tests, weaken assertions or mock away behavior under test to pass a gate.
+- [ ] **WG-22 [EXPLICIT, I]** Fast-path isolated engineering fixes exclude shared schema/interface, trading behavior and risk-control changes and retain coordinated review.
+- [ ] **WG-23 [EXPLICIT, I]** Failed gates block only dependent acceptance, promotion or activation; independent work may continue without bypassing them.
+- [ ] **WG-24 [EXPLICIT, I]** Deterministic correctness, runtime activation, empirical profitability and operator approval remain separate acceptance dimensions.
+
+## 33. Additional requirements, proposed and deferred scope
+
+- [ ] **AD-01 [EXPLICIT, M6/U]** Grafana per-symbol feed/worker reliability dashboard exposes freshness, invalid/gap/reconnect and worker state.
+- [ ] **AD-02 [EXPLICIT, M6/U]** Grafana deployment traceability dashboard reports artifact provenance/health; unknown provenance is unattested, never inferred from tag.
+- [ ] **AD-03 [EXPLICIT, U]** Keep standalone market-data screens outside required v35 operator surface; decision-time context remains in funnel.
+- [ ] **AD-04 [EXPLICIT, U]** Preserve unrelated general market widgets and saved views; retirement is non-destructive.
+- [ ] **AD-05 [DEFERRED, M16]** Passive stop-loss execution optimization remains deferred; protective exits themselves remain mandatory.
+- [ ] **AD-06 [DEFERRED, M99]** Versioned implementation-budget dashboard/CLI is explicitly deferred; no v35 completion requirement.
+- [ ] **AD-07 [DEFERRED, M9]** Continuous advanced covariance optimization is deferred to Wave 4 unless existing implementation/evidence supports it.
+- [ ] **AD-08 [PROPOSED, audit]** New general-purpose market dashboards beyond retained existing widgets are outside approved v35 scope and require operator approval.
+- [ ] **AD-09 [PROPOSED, audit]** Additional autonomous policy parameters or external evidence providers not specified by M/U require operator approval and a separately approved contract.
+- [ ] **AD-10 [AUDIT RULE, audit]** Do not silently promote proposed work into the approved denominator or use deferred work to lower completion.
+- [ ] **SQ-01 [SCOPE QUESTION, M/I]** Operator to decide whether v35 includes actual OKX spot margin/borrowing leverage support. Approved sources currently require respecting leverage constraints and supported venue constraints only; actual capability is not established. Excluded from denominator pending decision.
+
+## Autonomous parameter chain ledger
+
+This ledger makes the required end-to-end trace explicit; each chain maps to checklist IDs above. Matrix statuses determine what is actually verified.
+
+| Parameter family | Evidence → persistence → Learning/candidate/validation/publication → consumer/decision → feedback | Required IDs | Audit trace distinctions |
+|---|---|---|---|
+| Entry strength/threshold/timing | Decision-context and markout evidence → durable attributed samples → bounded paired candidates/chronological holdout → validated profile → Strategy/AutoTrader gate → selected/rejected/fill/outcome evidence back | EN-05–08, LE-01–16, CI-08 | hardcoded/bootstrap vs operator set vs learned; learned-but-not-consumed; fallback/abstention; hard safety veto |
+| Strategy/regime eligibility | Typed regime/gate evidence → versioned gate contract → candidate/replay validation → named strategy consumer → actual eligibility result and reason → outcome/gap feedback | SE-05/08, EL-01–08, EG-01–08, CI-08 | strategy-specific gate vs unsupported path; fail-closed missing regime; gate output must reach actual evaluator |
+| Expected net edge/forecast | Price/flow/cost outcomes by horizon → durable source/cost lineage → calibration/edge candidate and OOS validation → consumer at entry/revalidation/ranking/exit → predicted-vs-realized feedback | EN-01–04/09/10, EO-11, LE-01–16 | strength is not return; stale/unreliable fallback; unknown net edge cannot become positive default |
+| Post-only/IOC/offset/lifetime/revalidation/fallback | Successful/partial/failed fills, misses, costs and opportunity window → durable order evidence → fill/adverse-selection/decay/capital-cost comparisons → versioned execution profile → AutoTrader order policy/revalidation → terminal result feedback | EO-01–14, CI-08 | hardcoded wait/offset vs learned; unsupported venue/IOC; mandatory exits take precedence |
+| SL/TP/trailing/breakeven/profit protection | Complete executable paths, immutable risk, exact fees and outcomes → persistent exact lineage → chronological candidate evaluation/holdout → profile-owned version/fallback → exit evaluator/barrier → trigger/execution/net outcome feedback | XP-01–10, MM-01–07, WF-01–08 | bootstrap/operator/learned/consumed/fallback/overridden; global hard controls; WP16 deferred |
+| Maximum hold/early exit | Signal decay/flow/regime/edge and path outcomes → durable holding lineage → bounded candidate/replay validation → profile → exit evaluator → net outcome/exit attribution feedback | HD-01–05, WF-01–08, LE-01–16 | configured maximum vs learned; fallback and emergency protection |
+| Volatility/liquidity/sizing/leverage | Market/volatility/liquidity, balance/collateral and outcomes → versioned risk snapshot → bounded sizing candidates/validation → shared allocator/PM constraints → reservation/order size → realized costs/risk feedback | PS-01–08, CA-01–09, CR-01–06, CI-08 | hard limits/operator config vs learned adjustment; supported leverage/venue; stale fallback |
+| Capital allocation | Eligible opportunities, edge, uncertainty, covariance, cost, drawdown and capital/time outcomes → durable opportunity/portfolio state → allocation comparison vs fixed baseline → bounded allocator snapshot → rank/reserve/recycle → portfolio outcome feedback | CA-01–09, PS-02/04–07, PA-02–11, CI-08 | learned vs hard capacity; idle cash reason; shared pool conservation; no per-strategy manual budgets |
+| Correlation/exposure | Aligned returns/exposures and event dependence → consistent versioned snapshot → validated cluster risk → allocator/risk consumer → decision/risk result → realized portfolio/outcome dependence feedback | CR-01–06, PS-04–07, CI-08 | rho/hedge data vs effective evidence independence; fallback freshness; advanced covariance deferred |
+
+Each item below must be independently traced; the table is a cross-reference and does not add a duplicate requirement.
+
+| Individual parameter | Requirement ID | Required chain |
+|---|---|---|
+| Entry strength threshold | EN-11 | evidence → persistence → candidate → chronological validation → promotion/publication → evaluator/AutoTrader consumption → actual gate result → attributed outcome feedback |
+| Entry timing/window | EN-12 | same complete chain, with decision-time evidence and missed/accepted opportunity attribution |
+| Forecast horizon selection | EN-13 | same complete chain, including calibration and realized outcome by horizon |
+| Each enabled entry filter threshold | EN-14 | same complete chain per filter and supported context; no pooled evidence hiding a missing filter chain |
+| Post-only versus IOC selection | EO-15 | order/fill/miss evidence → candidate → paired validation → profile → policy selection → terminal outcome feedback |
+| Passive price offset | EO-16 | executable price/queue/fill evidence → candidate → validation → profile → selected offset → terminal feedback |
+| Entry order lifetime | EO-17 | fill/miss/decay/reservation evidence → candidate → validation → profile → selected lifetime → terminal feedback |
+| Post-only fallback to IOC | EO-18 | expiry/revalidation/cost evidence → candidate → validation → profile → fallback decision → terminal feedback |
+| Stop-loss distance | XP-11 | complete executable path/risk/cost evidence → Learning/candidate/validation → profile → barrier consumer → trigger/execution/outcome feedback |
+| Take-profit distance | XP-12 | same chain independently |
+| Trailing activation | XP-13 | same chain independently |
+| Trailing distance | XP-14 | same chain independently |
+| Breakeven activation | XP-15 | same chain independently |
+| Breakeven offset | XP-16 | same chain independently |
+| Profit-protection activation | XP-17 | same chain independently |
+| Profit-protection giveback | XP-18 | same chain independently |
+| Volatility-adjusted protection distance | XP-19 | same chain independently where supported |
+| Maximum holding duration | XP-20 | same chain independently; cross-reference HD-03/HD-08 |
+

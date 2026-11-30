@@ -94,6 +94,9 @@ pub struct CorrelatedMarketOrderReadySample {
     pub durable_reservation_visible_at_hook: Option<bool>,
     pub transport_followed_order_ready: Option<bool>,
     pub client_order_identity_present_at_transport: Option<bool>,
+    pub selection_mode: Option<String>,
+    pub strict_eligibility: Option<bool>,
+    pub exploratory_eligibility: Option<bool>,
     pub failure: Option<String>,
 }
 
@@ -109,8 +112,15 @@ pub struct CorrelatedMarketOrderReadySession {
 }
 
 #[cfg(feature = "benchmark-support")]
+pub type BenchmarkClock = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+#[cfg(feature = "benchmark-support")]
 impl CorrelatedMarketOrderReadySession {
     pub async fn start() -> anyhow::Result<Self> {
+        Self::start_with_test_clock(None).await
+    }
+
+    pub async fn start_with_test_clock(clock: Option<BenchmarkClock>) -> anyhow::Result<Self> {
         use rsocket_rust::prelude::*;
         use rsocket_rust_transport_websocket::WebsocketServerTransport;
         use std::sync::atomic::{AtomicUsize, Ordering};
@@ -206,8 +216,11 @@ impl CorrelatedMarketOrderReadySession {
         let mut settings = Settings::default();
         settings.strategies = vec![strategy];
         settings.signal_strategies_enabled = true;
-        settings.paper_learning_exploration_until_ms = current_time_ms().saturating_add(60_000);
-        let state = benchmark_fixture_state(settings, "correlated-raw", fixture_index);
+        let virtual_now_ms = clock.as_ref().map_or_else(current_time_ms, |clock| clock());
+        settings.paper_learning_exploration_until_ms =
+            virtual_now_ms.saturating_add(if clock.is_some() { 10 * 60_000 } else { 60_000 });
+        let mut state = benchmark_fixture_state(settings, "correlated-raw", fixture_index);
+        state.benchmark_clock = clock;
         let socket_api = AutoTraderSocketApi {
             state: state.clone(),
         };
@@ -221,6 +234,76 @@ impl CorrelatedMarketOrderReadySession {
             socket_api,
             settings_path,
         })
+    }
+
+    pub async fn live_strategy_profiles(&self) -> Vec<strategy::LiveStrategyProfileSet> {
+        self.socket_api.live_profile_sets().await
+    }
+
+    pub async fn set_live_momentum_threshold(
+        &self,
+        symbol: &str,
+        minimum_momentum: f64,
+    ) -> anyhow::Result<()> {
+        let spec = Strategy::LiveMomentum
+            .parameter_specs()
+            .into_iter()
+            .find(|spec| spec.key.as_str() == "minimum_momentum")
+            .ok_or_else(|| anyhow::anyhow!("live momentum threshold parameter missing"))?;
+        anyhow::ensure!(
+            minimum_momentum.is_finite()
+                && minimum_momentum >= spec.min
+                && minimum_momentum <= spec.max
+                && spec.step > 0.0
+                && (((minimum_momentum - spec.min) / spec.step).round()
+                    - (minimum_momentum - spec.min) / spec.step)
+                    .abs()
+                    <= 1e-6,
+            "live momentum threshold is outside its configured parameter contract"
+        );
+        self.state
+            .settings
+            .lock()
+            .await
+            .strategy_parameter_overrides
+            .insert(
+                strategy_parameter_key(symbol, Strategy::LiveMomentum, "minimum_momentum"),
+                minimum_momentum,
+            );
+        Ok(())
+    }
+
+    pub fn live_worker_socket_api(&self) -> AutoTraderSocketApi {
+        self.socket_api.clone()
+    }
+
+    pub fn uses_isolated_fixture_storage(&self) -> bool {
+        self.settings_path.starts_with(std::env::temp_dir())
+            && self
+                .settings_path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .is_some_and(|name| name.starts_with("auto-trader-bench-"))
+    }
+
+    pub async fn latest_live_worker_report(
+        &self,
+        symbol: &str,
+        event_id: &str,
+    ) -> Option<strategy::LiveStrategyDecisionReport> {
+        self.state
+            .latest_worker_decisions
+            .lock()
+            .await
+            .values()
+            .find(|report| report.symbol == symbol && report.event_id == event_id)
+            .cloned()
+    }
+
+    pub async fn has_live_worker_report(&self, symbol: &str, event_id: &str) -> bool {
+        self.latest_live_worker_report(symbol, event_id)
+            .await
+            .is_some()
     }
 
     /// Evaluate the actual emitted Insights signal with the registered
@@ -348,6 +431,105 @@ impl CorrelatedMarketOrderReadySession {
             "AutoTrader live-decision receiver rejected the evaluated report: {accepted:?}"
         );
 
+        self.run_reported_signal(
+            signal,
+            decision,
+            source_event_id,
+            executable_market,
+            raw_ingress_started,
+        )
+        .await
+    }
+
+    pub async fn process_reported_worker_decision(
+        &self,
+        report: strategy::LiveStrategyDecisionReport,
+        executable_market: serde_json::Value,
+        raw_ingress_started: std::time::Instant,
+    ) -> anyhow::Result<CorrelatedMarketOrderReadySample> {
+        let key = (
+            report.symbol.clone(),
+            report.strategy.as_str().to_owned(),
+            report.profile_id.clone(),
+        );
+        let accepted = self
+            .state
+            .latest_worker_decisions
+            .lock()
+            .await
+            .get(&key)
+            .is_some_and(|stored| {
+                stored.event_id == report.event_id
+                    && stored.episode_id == report.episode_id
+                    && stored.decision == report.decision
+            });
+        anyhow::ensure!(accepted, "worker report was not accepted by AutoTrader");
+        let signal = report.signal;
+        let decision = report.decision;
+        let source_event_id = report.event_id;
+        if decision == strategy::LiveStrategyDecision::Enter {
+            let mut dashboard = self
+                .state
+                .pending_live_signals
+                .lock()
+                .await
+                .remove(&(
+                    PendingSignalKind::Live,
+                    format!("{}|{}", report.symbol, report.profile_id),
+                ))
+                .ok_or_else(|| {
+                    anyhow::anyhow!("accepted Enter report was not queued by AutoTrader")
+                })?;
+            let mut markets = (*dashboard.markets).clone();
+            markets.insert(report.symbol.clone(), executable_market);
+            dashboard.markets = Arc::new(markets);
+            return self
+                .run_reported_dashboard(dashboard, decision, source_event_id, raw_ingress_started)
+                .await;
+        }
+        self.run_reported_signal(
+            signal,
+            decision,
+            source_event_id,
+            executable_market,
+            raw_ingress_started,
+        )
+        .await
+    }
+
+    async fn run_reported_signal(
+        &self,
+        signal: strategy::StrategyMarketSignal,
+        decision: strategy::LiveStrategyDecision,
+        source_event_id: String,
+        executable_market: serde_json::Value,
+        raw_ingress_started: std::time::Instant,
+    ) -> anyhow::Result<CorrelatedMarketOrderReadySample> {
+        let symbol = signal.symbol.clone();
+        let dashboard = Dashboard {
+            best: vec![signal],
+            missed_opportunity_bands: Arc::new(Vec::new()),
+            markets: Arc::new(BTreeMap::from([(symbol.clone(), executable_market)])),
+            queued_at: None,
+            queue_wait_ms: None,
+        };
+        self.run_reported_dashboard(dashboard, decision, source_event_id, raw_ingress_started)
+            .await
+    }
+
+    async fn run_reported_dashboard(
+        &self,
+        dashboard: Dashboard,
+        decision: strategy::LiveStrategyDecision,
+        source_event_id: String,
+        raw_ingress_started: std::time::Instant,
+    ) -> anyhow::Result<CorrelatedMarketOrderReadySample> {
+        let signal = dashboard
+            .best
+            .first()
+            .cloned()
+            .ok_or_else(|| anyhow::anyhow!("AutoTrader queued an empty live dashboard"))?;
+        let symbol = signal.symbol.clone();
         let observer_event_id = signal
             .strategy_decision
             .as_ref()
@@ -378,14 +560,6 @@ impl CorrelatedMarketOrderReadySession {
                 .unwrap_or(false);
             let _ = ready_tx.send((observed_decision_id, ready_at, durable));
         });
-        let symbol = signal.symbol.clone();
-        let dashboard = Dashboard {
-            best: vec![signal],
-            missed_opportunity_bands: Arc::new(Vec::new()),
-            markets: Arc::new(BTreeMap::from([(symbol, executable_market)])),
-            queued_at: None,
-            queue_wait_ms: None,
-        };
         let cycle = match run_cycle_inner(&self.state, dashboard).await {
             Ok(cycle) => cycle,
             Err((_, message)) => {
@@ -399,11 +573,31 @@ impl CorrelatedMarketOrderReadySession {
                     durable_reservation_visible_at_hook: None,
                     transport_followed_order_ready: None,
                     client_order_identity_present_at_transport: None,
+                    selection_mode: None,
+                    strict_eligibility: None,
+                    exploratory_eligibility: None,
                     failure: Some(message),
                 });
             }
         };
         let cycle_status = cycle.status.to_owned();
+        let selection = cycle
+            .entry_diagnostic
+            .as_ref()
+            .and_then(|diagnostic| {
+                diagnostic
+                    .candidate_details
+                    .iter()
+                    .find(|candidate| candidate.symbol == symbol)
+            })
+            .map(|candidate| {
+                (
+                    candidate.selection_mode.clone(),
+                    candidate.strict_eligibility,
+                    candidate.exploratory_eligibility,
+                )
+            })
+            .unwrap_or((None, None, None));
         if cycle_status != "order_submitting" {
             remove_benchmark_order_ready_observer(&observer_event_id);
             return Ok(CorrelatedMarketOrderReadySample {
@@ -415,6 +609,9 @@ impl CorrelatedMarketOrderReadySession {
                 durable_reservation_visible_at_hook: None,
                 transport_followed_order_ready: None,
                 client_order_identity_present_at_transport: None,
+                selection_mode: selection.0,
+                strict_eligibility: selection.1,
+                exploratory_eligibility: selection.2,
                 failure: cycle.reason,
             });
         }
@@ -480,6 +677,9 @@ impl CorrelatedMarketOrderReadySession {
                     .and_then(serde_json::Value::as_str)
                     .is_some_and(|value| !value.is_empty()),
             ),
+            selection_mode: selection.0,
+            strict_eligibility: selection.1,
+            exploratory_eligibility: selection.2,
             failure: None,
         })
     }
@@ -2528,6 +2728,8 @@ pub fn benchmark_decision_parameters_path(
                 search_family_coverage: strategy::StrategyWalkForwardCoverage::Unknown,
                 point_in_time_cutoff_timestamp_ms: None,
                 final_holdout_status: strategy::StrategyWalkForwardValidationStatus::NotValidated,
+                validation_lineage: None,
+                independence_status: strategy::StrategyWalkForwardValidationStatus::NotValidated,
                 oos_fold_count: 0,
                 spa_p_value: None,
                 sample_count: index,
@@ -2701,6 +2903,8 @@ fn benchmark_snapshot_state(settings: Settings) -> AutoTraderState {
         std::process::id()
     ));
     AutoTraderState {
+        #[cfg(any(feature = "benchmark-support", test))]
+        benchmark_clock: None,
         latest_live_strategy_signals: Arc::new(Mutex::new(BTreeMap::new())),
         strategy_diagnostic: Arc::new(std::sync::Mutex::new(Vec::new())),
         latest_strategy_blockers: Arc::new(std::sync::Mutex::new(BTreeMap::new())),

@@ -91,6 +91,45 @@ pub(super) fn description() -> &'static str {
 }
 
 #[cfg(test)]
+mod entry_gate_edges {
+    use super::*;
+    use crate::{Signal, SignalComponents};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn directional_book_floor_accepts_at_threshold_for_both_sides() {
+        let parameters = BTreeMap::from([
+            ("minimum_book_imbalance".to_owned(), 0.15),
+            ("minimum_signal_strength".to_owned(), 0.3),
+        ]);
+        for (direction, imbalance, strength, expected) in [
+            ("bullish", 0.15, 0.3, StrategyDecision::Enter),
+            ("bullish", 0.149, 0.3, StrategyDecision::Reject),
+            ("bearish", -0.15, 0.3, StrategyDecision::Enter),
+            ("bearish", -0.151, 0.3, StrategyDecision::Reject),
+            ("bullish", 0.2, 0.299, StrategyDecision::Reject),
+        ] {
+            let signal = Signal {
+                symbol: "BTC-USDT".into(),
+                direction: direction.into(),
+                strength,
+                components: SignalComponents {
+                    book_imbalance: Some(imbalance),
+                    ..Default::default()
+                },
+                market_regime: Some("trend".into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                evaluate(&StrategySignal::entry(&signal, &parameters)).unwrap(),
+                expected,
+                "{direction} imbalance {imbalance} at strength {strength}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod parameter_bounds_live_order_book {
     use crate::{
         all_strategy_parameter_specs, validate_strategy_parameter_overrides, Strategy,

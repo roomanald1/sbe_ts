@@ -359,6 +359,25 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                 "sell"
             };
             let fill_price = delta_notional / delta_quantity;
+            let (pre_fill_quantity, reconciliation_identity) = {
+                let settings = state.settings.lock().await;
+                settings
+                    .strategy_positions
+                    .get(&symbol)
+                    .and_then(|lots| lots.get(&strategy))
+                    .map(|position| (position.quantity, position.lifecycle_identity.clone()))
+                    .unwrap_or_default()
+            };
+            let independent_reconciliation = if delta_quantity + 1e-12 >= pre_fill_quantity.abs()
+                && pre_fill_quantity.abs() > 1e-12
+            {
+                match reconciliation_identity.as_ref() {
+                    Some(identity) => fetch_independent_closed_trade_reconciliation(identity).await,
+                    None => None,
+                }
+            } else {
+                None
+            };
             let mut settings = state.settings.lock().await;
             let entry_decision_id = settings
                 .strategy_positions
@@ -555,7 +574,7 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                     &symbol,
                     &strategy,
                     &cooldown_position,
-                    current_time_ms(),
+                    state.now_ms(),
                 )
             } else {
                 false
@@ -623,6 +642,7 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                         &outcome_fill_response,
                         lifecycle_identity.as_ref(),
                         outcome_key,
+                        independent_reconciliation.clone(),
                     ))
                 });
                 authoritative_lineage_complete =
@@ -754,10 +774,7 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                 }
             }
             if let Some(decision_id) = entry_decision_id {
-                let update_timestamp = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
+                let update_timestamp = state.now_ms();
                 let evidence_position = TraderPosition {
                     quantity: position_quantity,
                     average_entry_price: entry_price_before,
@@ -831,6 +848,10 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                     payload["entry_context"]["trade_id"] = serde_json::json!(trade_id);
                 }
                 payload["canonical_lifecycle_identity"] = serde_json::json!(lifecycle_identity);
+                payload["independent_reconciliation"] = independent_reconciliation
+                    .as_ref()
+                    .map(|receipt| serde_json::to_value(receipt).unwrap_or(serde_json::Value::Null))
+                    .unwrap_or(serde_json::Value::Null);
                 payload["canonical_identity_status"] =
                     serde_json::json!(if lifecycle_identity.as_ref().is_some_and(|identity| {
                         identity.schema_version == 1
@@ -886,7 +907,8 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                     serde_json::json!(strategy_decision);
                 if fully_closed {
                     let mut settings = state.settings.lock().await;
-                    let post_exit_event_id = queue_post_exit_observation(&mut settings, &payload);
+                    let post_exit_event_id =
+                        queue_post_exit_observation(&mut settings, &payload, state.now_ms());
                     request_settings_persist(state)?;
                     drop(settings);
                     if let Some(event_id) = post_exit_event_id {

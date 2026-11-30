@@ -1210,11 +1210,182 @@ async fn publish_scout_markouts(outcomes: Vec<(String, SignalEvaluation, bool, O
 #[cfg(test)]
 mod signal_ingestion_tests {
     use super::*;
+    use futures_util::{Stream, stream};
+    use rsocket_rust::prelude::*;
+    use rsocket_rust_transport_websocket::WebsocketServerTransport;
+    use std::{
+        pin::Pin,
+        sync::atomic::{AtomicU64, Ordering},
+    };
 
     const INGEST_BENCHMARK_SAMPLES: usize = 128;
     const INGEST_BENCHMARK_WARMUP_EVENTS: usize = 40;
     const INGEST_BENCHMARK_START_MS: u64 = 1_800_000_000_000;
     const INGEST_BENCHMARK_STEP_MS: u64 = 2_000;
+
+    #[derive(Clone)]
+    struct LocalCompressedInsightsStream {
+        runtime: Arc<SignalRuntime>,
+        subscribed: Arc<tokio::sync::Notify>,
+    }
+
+    #[rsocket_rust::async_trait]
+    impl RSocket for LocalCompressedInsightsStream {
+        async fn metadata_push(&self, _: Payload) -> anyhow::Result<()> {
+            anyhow::bail!("unsupported")
+        }
+
+        async fn fire_and_forget(&self, _: Payload) -> anyhow::Result<()> {
+            anyhow::bail!("unsupported")
+        }
+
+        async fn request_response(&self, _: Payload) -> anyhow::Result<Option<Payload>> {
+            anyhow::bail!("Insights fixture only exposes its production strategy stream")
+        }
+
+        fn request_stream(
+            &self,
+            request: Payload,
+        ) -> Pin<Box<dyn Stream<Item = anyhow::Result<Payload>> + Send + 'static>> {
+            let route = request
+                .data()
+                .and_then(|data| std::str::from_utf8(data.as_ref()).ok())
+                .unwrap_or_default();
+            if route != "strategy-signals:live:zlib-v1" {
+                return Box::pin(stream::once(async {
+                    Err(anyhow::anyhow!("unsupported Insights fixture stream"))
+                }));
+            }
+            self.subscribed.notify_one();
+            let receiver = self.runtime.compressed_strategy_signal_events.subscribe();
+            Box::pin(stream::unfold(receiver, |mut receiver| async move {
+                loop {
+                    match receiver.recv().await {
+                        Ok(bytes) => {
+                            let payload = Payload::builder().set_data(bytes).build();
+                            break Some((Ok(payload), receiver));
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break None,
+                    }
+                }
+            }))
+        }
+
+        fn request_channel(
+            &self,
+            _: Flux<anyhow::Result<Payload>>,
+        ) -> Flux<anyhow::Result<Payload>> {
+            Box::pin(stream::empty())
+        }
+    }
+
+    #[derive(Clone)]
+    struct LocalAutoTraderDecisionSocket(auto_trader::auto_trader::AutoTraderSocketApi);
+
+    #[derive(Default)]
+    struct LocalTaskGuard {
+        tasks: Vec<tokio::task::JoinHandle<()>>,
+    }
+
+    impl LocalTaskGuard {
+        async fn shutdown(mut self) {
+            for task in &self.tasks {
+                task.abort();
+            }
+            for task in self.tasks.drain(..) {
+                let _ = task.await;
+            }
+        }
+    }
+
+    impl Drop for LocalTaskGuard {
+        fn drop(&mut self) {
+            for task in &self.tasks {
+                task.abort();
+            }
+        }
+    }
+
+    #[rsocket_rust::async_trait]
+    impl RSocket for LocalAutoTraderDecisionSocket {
+        async fn metadata_push(&self, _: Payload) -> anyhow::Result<()> {
+            anyhow::bail!("unsupported")
+        }
+
+        async fn fire_and_forget(&self, _: Payload) -> anyhow::Result<()> {
+            anyhow::bail!("unsupported")
+        }
+
+        async fn request_response(&self, request: Payload) -> anyhow::Result<Option<Payload>> {
+            let data = request
+                .data()
+                .ok_or_else(|| anyhow::anyhow!("request data missing"))?;
+            let request: strategy::LiveStrategySocketRequest =
+                serde_json::from_slice(data.as_ref())?;
+            let response = match request {
+                strategy::LiveStrategySocketRequest::ReportDecision(report) => {
+                    match self.0.report_decision(report).await {
+                        Ok(status) if (200..300).contains(&status) => {
+                            strategy::LiveStrategySocketResponse::DecisionAccepted {
+                                status,
+                                detail: None,
+                            }
+                        }
+                        Ok(status) => strategy::LiveStrategySocketResponse::Rejected {
+                            status,
+                            detail: "AutoTrader rejected the worker decision".into(),
+                        },
+                        Err((status, detail)) => {
+                            strategy::LiveStrategySocketResponse::Rejected { status, detail }
+                        }
+                    }
+                }
+                _ => strategy::LiveStrategySocketResponse::Rejected {
+                    status: 400,
+                    detail: "unexpected worker socket operation".into(),
+                },
+            };
+            Ok(Some(
+                Payload::builder()
+                    .set_data(serde_json::to_vec(&response)?)
+                    .build(),
+            ))
+        }
+
+        fn request_stream(
+            &self,
+            _: Payload,
+        ) -> Pin<Box<dyn Stream<Item = anyhow::Result<Payload>> + Send + 'static>> {
+            Box::pin(stream::empty())
+        }
+
+        fn request_channel(
+            &self,
+            _: Flux<anyhow::Result<Payload>>,
+        ) -> Flux<anyhow::Result<Payload>> {
+            Box::pin(stream::empty())
+        }
+    }
+
+    async fn local_rsocket_address() -> anyhow::Result<std::net::SocketAddr> {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+        Ok(listener.local_addr()?)
+    }
+
+    async fn ingest_controlled_raw_event(
+        runtime: &Arc<SignalRuntime>,
+        raw_event: &[u8],
+    ) -> anyhow::Result<String> {
+        let request = decode_signal_event(raw_event).context("raw SBE event failed to decode")?;
+        let source_event_id = stable_signal_source_event_id(&request.symbol, &request.event);
+        ingest_signal_event(axum::extract::State(Arc::clone(runtime)), Json(request))
+            .await
+            .map_err(|(status, detail)| {
+                anyhow::anyhow!("Insights rejected raw event ({status}): {detail}")
+            })?;
+        Ok(source_event_id)
+    }
 
     fn benchmark_event(index: usize) -> Vec<u8> {
         let timestamp = INGEST_BENCHMARK_START_MS + index as u64 * INGEST_BENCHMARK_STEP_MS;
@@ -1289,6 +1460,15 @@ mod signal_ingestion_tests {
     }
 
     fn raw_book_event_for_symbol(symbol_name: &str, timestamp_ms: u64, mid: f64) -> Vec<u8> {
+        raw_book_event_for_symbol_with_top_bid_size(symbol_name, timestamp_ms, mid, 100.0)
+    }
+
+    fn raw_book_event_for_symbol_with_top_bid_size(
+        symbol_name: &str,
+        timestamp_ms: u64,
+        mid: f64,
+        top_bid_size: f64,
+    ) -> Vec<u8> {
         let mut bytes = vec![0_u8; 272];
         bytes[2..4].copy_from_slice(&2_u16.to_le_bytes());
         let mut symbol = [b' '; 32];
@@ -1301,7 +1481,8 @@ mod signal_ingestion_tests {
             let offset = 48 + index * 16;
             let bid = mid - 0.01 - index as f64 * 0.01;
             bytes[offset..offset + 8].copy_from_slice(&bid.to_le_bytes());
-            bytes[offset + 8..offset + 16].copy_from_slice(&100.0_f64.to_le_bytes());
+            let bid_size = if index == 0 { top_bid_size } else { 100.0 };
+            bytes[offset + 8..offset + 16].copy_from_slice(&bid_size.to_le_bytes());
             let offset = 160 + index * 16;
             let ask = mid + 0.01 + index as f64 * 0.01;
             bytes[offset..offset + 8].copy_from_slice(&ask.to_le_bytes());
@@ -1616,6 +1797,329 @@ mod signal_ingestion_tests {
         );
         assert_eq!(elapsed_ns.len(), INGEST_BENCHMARK_SAMPLES);
         assert_eq!(benchmark_input_hash(), input_hash);
+    }
+
+    #[tokio::test]
+    async fn controlled_raw_market_events_reach_live_worker_and_autotrader_classifier()
+    -> anyhow::Result<()> {
+        const VIRTUAL_START_MS: u64 = 1_800_000_000_000;
+        const SYMBOLS: [&str; 3] = ["BTC-USDT", "ETH-USDT", "SOL-USDT"];
+        const ALL_SYMBOLS: [&str; 4] = ["BTC-USDT", "ETH-USDT", "SOL-USDT", "XRP-USDT"];
+        // Test the catalog maximum without relaxing Strategy parameters.
+        let threshold = (100.02_f64 / 100.0 - 1.0) * 100.0;
+        let virtual_now_ms = Arc::new(AtomicU64::new(VIRTUAL_START_MS - 90_000));
+        let worker_clock_value = Arc::clone(&virtual_now_ms);
+        let worker_clock: Arc<dyn Fn() -> u64 + Send + Sync> =
+            Arc::new(move || worker_clock_value.load(Ordering::Acquire));
+        let autotrader_clock = Arc::clone(&worker_clock);
+        let session =
+            auto_trader::auto_trader::CorrelatedMarketOrderReadySession::start_with_test_clock(
+                Some(autotrader_clock),
+            )
+            .await?;
+        assert!(session.uses_isolated_fixture_storage());
+        for symbol in SYMBOLS {
+            session
+                .set_live_momentum_threshold(symbol, threshold)
+                .await?;
+        }
+
+        let (mut runtime, _research_records) = benchmark_runtime();
+        assert!(runtime.signal_store.is_none());
+        Arc::get_mut(&mut runtime)
+            .expect("test runtime has not been shared")
+            .signal_process_started_at_ms = VIRTUAL_START_MS - 90_000;
+
+        // Feed a controlled 80-second flat path through the production SBE
+        // decoder and Insights handler for every measured/stale symbol.
+        for symbol in ALL_SYMBOLS {
+            for index in 0..INGEST_BENCHMARK_WARMUP_EVENTS {
+                let timestamp = VIRTUAL_START_MS - 80_000 + index as u64 * 2_000;
+                virtual_now_ms.store(timestamp, Ordering::Release);
+                let raw = raw_price_event_for_symbol(symbol, timestamp, 100.0);
+                ingest_controlled_raw_event(&runtime, &raw).await?;
+            }
+        }
+
+        let insights_address = local_rsocket_address().await?;
+        let mut local_tasks = LocalTaskGuard::default();
+        let subscribed = Arc::new(tokio::sync::Notify::new());
+        let insights_service = LocalCompressedInsightsStream {
+            runtime: Arc::clone(&runtime),
+            subscribed: Arc::clone(&subscribed),
+        };
+        local_tasks.tasks.push(tokio::spawn(async move {
+            RSocketFactory::receive()
+                .transport(WebsocketServerTransport::from(insights_address.to_string()))
+                .acceptor(Box::new(move |_, _| Ok(Box::new(insights_service.clone()))))
+                .serve()
+                .await
+                .expect("local production-format Insights stream must serve");
+        }));
+        let autotrader_address = local_rsocket_address().await?;
+        let autotrader_service = LocalAutoTraderDecisionSocket(session.live_worker_socket_api());
+        local_tasks.tasks.push(tokio::spawn(async move {
+            RSocketFactory::receive()
+                .transport(WebsocketServerTransport::from(
+                    autotrader_address.to_string(),
+                ))
+                .acceptor(Box::new(move |_, _| {
+                    Ok(Box::new(autotrader_service.clone()))
+                }))
+                .serve()
+                .await
+                .expect("local production AutoTrader decision adapter must serve");
+        }));
+        let worker_address = local_rsocket_address().await?;
+        let metrics_address = local_rsocket_address().await?;
+        let worker_url = format!("ws://{worker_address}");
+        local_tasks.tasks.push(tokio::spawn(async move {
+            if let Err(error) = strategy::serve_live_worker_with_clock_for_test(
+                strategy::LiveWorkerConfig {
+                    strategy: strategy::Strategy::LiveMomentum,
+                    listen_addr: worker_address.to_string(),
+                    max_in_flight: 8,
+                    max_payload_bytes: 262_144,
+                    metrics_listen_addr: metrics_address.to_string(),
+                    insights_stream_url: format!("ws://{insights_address}"),
+                    auto_trader_rsocket_url: format!("ws://{autotrader_address}"),
+                },
+                worker_clock,
+            )
+            .await
+            {
+                eprintln!("Test Strategy live worker stopped: {error:#}");
+            }
+        }));
+        tokio::time::timeout(Duration::from_secs(5), subscribed.notified())
+            .await
+            .context("Strategy worker did not subscribe to the production Insights stream")?;
+        let profile_set = session
+            .live_strategy_profiles()
+            .await
+            .into_iter()
+            .find(|set| set.strategy == strategy::Strategy::LiveMomentum)
+            .context("AutoTrader did not expose the LiveMomentum profile set")?;
+        let profile_response = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                match strategy::request_live_strategy_socket(
+                    &worker_url,
+                    &strategy::LiveStrategySocketRequest::UpdateProfiles(profile_set.clone()),
+                )
+                .await
+                {
+                    Ok(response @ strategy::LiveStrategySocketResponse::ProfilesApplied { .. }) => {
+                        break Ok(response);
+                    }
+                    Err(_) => tokio::task::yield_now().await,
+                    Ok(response) => {
+                        break Err(anyhow::anyhow!("unexpected profile response: {response:?}"));
+                    }
+                }
+            }
+        })
+        .await
+        .context("Strategy worker profile adapter did not become ready")??;
+        assert!(matches!(
+            profile_response,
+            strategy::LiveStrategySocketResponse::ProfilesApplied { .. }
+        ));
+
+        let cases = [
+            ("BTC-USDT", VIRTUAL_START_MS, 100.0199_f64, "Reject"),
+            ("ETH-USDT", VIRTUAL_START_MS + 20_000, 100.02_f64, "Reject"),
+            ("SOL-USDT", VIRTUAL_START_MS + 40_000, 100.0201_f64, "Enter"),
+        ];
+        let mut outcomes = Vec::with_capacity(cases.len());
+        for (symbol, event_base, final_price, expected_decision) in cases {
+            if event_base > VIRTUAL_START_MS {
+                let baseline_at = event_base - 10_000;
+                virtual_now_ms.store(baseline_at, Ordering::Release);
+                let baseline = raw_price_event_for_symbol(symbol, baseline_at, 100.0);
+                ingest_controlled_raw_event(&runtime, &baseline).await?;
+            }
+            let price_at = event_base;
+            virtual_now_ms.store(price_at, Ordering::Release);
+            let price = raw_price_event_for_symbol(symbol, price_at, 100.0);
+            ingest_controlled_raw_event(&runtime, &price).await?;
+
+            let initial_book_at = event_base + 500;
+            virtual_now_ms.store(initial_book_at, Ordering::Release);
+            let initial_book =
+                raw_book_event_for_symbol_with_top_bid_size(symbol, initial_book_at, 100.0, 100.0);
+            ingest_controlled_raw_event(&runtime, &initial_book).await?;
+
+            let sell_at = event_base + 1_000;
+            virtual_now_ms.store(sell_at, Ordering::Release);
+            let sell = raw_trade_event_for_symbol(symbol, sell_at, 99.99, 10.0, false);
+            ingest_controlled_raw_event(&runtime, &sell).await?;
+
+            for buy_at in [event_base + 1_300, event_base + 1_500, event_base + 1_700] {
+                virtual_now_ms.store(buy_at, Ordering::Release);
+                let buy = raw_trade_event_for_symbol(symbol, buy_at, 100.01, 20.0, true);
+                ingest_controlled_raw_event(&runtime, &buy).await?;
+            }
+
+            let book_at = event_base + 2_000;
+            virtual_now_ms.store(book_at, Ordering::Release);
+            let replenished_book =
+                raw_book_event_for_symbol_with_top_bid_size(symbol, book_at, 100.0, 106.0);
+            ingest_controlled_raw_event(&runtime, &replenished_book).await?;
+
+            let final_at = event_base + 4_000;
+            virtual_now_ms.store(final_at, Ordering::Release);
+            let final_price_event = raw_price_event_for_symbol(symbol, final_at, final_price);
+            let raw_source_event_id =
+                ingest_controlled_raw_event(&runtime, &final_price_event).await?;
+            let worker_event_id =
+                strategy::LiveStrategyEventIdentity::from_source_event_id(&raw_source_event_id)
+                    .event_id;
+            let cached =
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    loop {
+                        let encoded = runtime.latest_strategy_signal_updates.get(symbol);
+                        if let Some(encoded) = encoded
+                            && let Ok(update) = serde_json::from_slice::<
+                                strategy::StrategyInsightUpdate,
+                            >(encoded.value())
+                            && update.event_id == raw_source_event_id
+                        {
+                            break Ok::<strategy::StrategyInsightUpdate, anyhow::Error>(update);
+                        }
+                        tokio::task::yield_now().await;
+                    }
+                })
+                .await
+                .context("Insights did not publish a source-backed StrategyInsightUpdate")??;
+            let signal = cached
+                .signal
+                .as_ref()
+                .context("Insights update omitted StrategyMarketSignal")?;
+            assert_eq!(cached.event_id, raw_source_event_id);
+            assert_eq!(cached.event_time_ms, final_at);
+            assert_eq!(signal.timestamp, final_at);
+            assert_eq!(
+                signal
+                    .strategy_decision
+                    .as_ref()
+                    .and_then(|value| value["live_worker_event_id"].as_str()),
+                Some(worker_event_id.as_str())
+            );
+            assert!(signal.components.trade_flow_imbalance.unwrap_or_default() > 0.0);
+            assert!(signal.components.book_imbalance.unwrap_or_default() > 0.0);
+            assert!(
+                signal.strength >= 0.3,
+                "worker signal strength was below profile minimum: {signal:?}"
+            );
+            let momentum = signal
+                .components
+                .momentum_10s_percent
+                .context("10s momentum was not computed")?;
+
+            let report = tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    if let Some(report) = session
+                        .latest_live_worker_report(symbol, &worker_event_id)
+                        .await
+                    {
+                        break Ok::<strategy::LiveStrategyDecisionReport, anyhow::Error>(report);
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .context("actual Strategy worker did not report the source event to AutoTrader")??;
+            assert_eq!(report.event_id, worker_event_id);
+            assert_eq!(report.signal.timestamp, final_at);
+            assert_eq!(
+                report.signal.components.momentum_10s_percent,
+                Some(momentum)
+            );
+            assert_eq!(format!("{:?}", report.decision), expected_decision);
+            let raw_ingress_started = std::time::Instant::now();
+            let sample = session
+                .process_reported_worker_decision(
+                    report,
+                    executable_book_market(book_at, 100.0),
+                    raw_ingress_started,
+                )
+                .await?;
+            assert_eq!(sample.source_event_id, worker_event_id);
+            assert_ne!(sample.cycle_status, "cycle_error", "{sample:?}");
+            if expected_decision == "Enter" {
+                assert_eq!(sample.cycle_status, "order_submitting", "{sample:?}");
+                assert_eq!(sample.order_ready_ms.is_some(), true, "{sample:?}");
+                assert_eq!(sample.durable_reservation_visible_at_hook, Some(true));
+                assert_eq!(sample.transport_followed_order_ready, Some(true));
+            }
+            outcomes.push((
+                symbol,
+                momentum,
+                expected_decision,
+                sample.cycle_status,
+                sample.selection_mode,
+                sample.strict_eligibility,
+                sample.exploratory_eligibility,
+            ));
+        }
+        assert!(
+            outcomes[0].1 < threshold,
+            "below-threshold momentum unexpectedly passed: {outcomes:?}"
+        );
+        assert_eq!(
+            outcomes[1].1, threshold,
+            "exact-boundary momentum drifted: {outcomes:?}"
+        );
+        assert!(
+            outcomes[2].1 > threshold,
+            "above-threshold momentum did not pass: {outcomes:?}"
+        );
+        assert_eq!(outcomes[2].2, "Enter");
+        assert_eq!(outcomes[2].4.as_deref(), Some("exploratory"));
+        assert_eq!(outcomes[2].5, Some(false));
+        assert_eq!(outcomes[2].6, Some(true));
+
+        let stale_source_at = VIRTUAL_START_MS + 50_000;
+        let stale_book_at = VIRTUAL_START_MS + 40_000;
+        virtual_now_ms.store(stale_source_at, Ordering::Release);
+        let prior_xrp_update = runtime
+            .latest_strategy_signal_updates
+            .get("XRP-USDT")
+            .map(|encoded| {
+                serde_json::from_slice::<strategy::StrategyInsightUpdate>(encoded.value())
+            })
+            .transpose()?
+            .context("XRP warm-up did not leave a prior cached strategy update")?;
+        let stale_raw = raw_book_event_for_symbol("XRP-USDT", stale_book_at, 100.0);
+        let stale_source_id = ingest_controlled_raw_event(&runtime, &stale_raw).await?;
+        let stale_worker_id =
+            strategy::LiveStrategyEventIdentity::from_source_event_id(&stale_source_id).event_id;
+        let cached_after_stale = runtime
+            .latest_strategy_signal_updates
+            .get("XRP-USDT")
+            .map(|encoded| {
+                serde_json::from_slice::<strategy::StrategyInsightUpdate>(encoded.value())
+            })
+            .transpose()?
+            .context("stale ingress removed the prior Insights strategy update")?;
+        assert_ne!(prior_xrp_update.event_id, stale_source_id);
+        assert_eq!(cached_after_stale.event_id, prior_xrp_update.event_id);
+        assert_eq!(
+            cached_after_stale.event_time_ms,
+            prior_xrp_update.event_time_ms
+        );
+        assert!(
+            !session
+                .has_live_worker_report("XRP-USDT", &stale_worker_id)
+                .await
+        );
+        assert!(
+            decode_signal_event(&[]).is_none(),
+            "missing raw input must fail closed"
+        );
+
+        local_tasks.shutdown().await;
+        Ok(())
     }
 
     #[tokio::test]

@@ -415,6 +415,28 @@ describe('OrdersPositionsWidgetModel', () => {
     second.stop();
   });
 
+  it('requests the selected Scout status from the server and resets pagination', () => {
+    const filters: Array<{ status?: string; page?: number }> = [];
+    const scouts = {
+      setFilters(value: { status?: string; page?: number }) {
+        filters.push(value);
+      },
+      stop() {},
+    } as unknown as AutoTraderScoutModel;
+    const model = new OrdersPositionsWidgetModel(
+      undefined,
+      undefined,
+      undefined,
+      scouts,
+    );
+
+    model.setScoutStatus('closed');
+    model.setScoutPage(2);
+
+    assert.deepEqual(filters, [{ status: 'closed', page: 0 }, { page: 2 }]);
+    model.stop();
+  });
+
   it('projects an outcome transition into exactly one open or resolved population', () => {
     const open = scoutOutcome();
     const openProjection = projectScoutOutcomes([open]);
@@ -478,12 +500,18 @@ describe('OrdersPositionsWidgetModel', () => {
       scouts,
     );
     model.start();
+    const workerTimings = [
+      { strategy: 'live-momentum', elapsedMs: 27 },
+      { strategy: 'live-order-book', elapsedMs: 91 },
+    ];
     scoutState$.next({
       ...baseScoutState,
       rows: [scoutOutcome()],
+      workerTimings,
       loading: false,
     });
     assert.equal(model.state$.value.scoutRows.length, 1);
+    assert.deepEqual(model.state$.value.scoutWorkerTimings, workerTimings);
     model.stop();
     scoutState$.next({
       ...baseScoutState,

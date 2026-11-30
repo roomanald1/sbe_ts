@@ -37,9 +37,10 @@ pub use input::{
     LiveMarketStateClassification, Signal, SignalComponents, SignalDirection, StrategyInput,
     StrategyInputLike, StrategyMarketSignal, StrategySignal, StrategySpecificSignal,
     StrategyWalkForwardCoverage, StrategyWalkForwardEstimator, StrategyWalkForwardEvidence,
-    StrategyWalkForwardEvidenceScope, StrategyWalkForwardValidationStatus, WindowedSignalValue,
-    classify_live_market_state, market_regime, prepare_live_strategy_signal,
-    regime_conditioned_parameter_value, strategy_parameter_value,
+    StrategyWalkForwardEvidenceScope, StrategyWalkForwardValidationLineage,
+    StrategyWalkForwardValidationStatus, WindowedSignalValue, classify_live_market_state,
+    market_regime, prepare_live_strategy_signal, regime_conditioned_parameter_value,
+    strategy_parameter_value,
 };
 pub use live_evaluation::{
     DatedCarryScanUpdate, DatedCarrySettlementUpdate, LIVE_EVALUATION_CONTRACT_VERSION,
@@ -51,6 +52,8 @@ pub use live_evaluation::{
     LiveStrategyWorkerDiagnostic, STRATEGY_INSIGHT_UPDATE_VERSION, StrategyInsightUpdate,
     decode_learning_snapshot_payload, encode_learning_snapshot_payload,
 };
+#[cfg(feature = "test-support")]
+pub use live_worker::serve_live_worker_with_clock_for_test;
 #[cfg(feature = "service")]
 pub use live_worker::{LiveWorkerConfig, serve_live_worker};
 pub use parameter_profiles::{
@@ -285,6 +288,12 @@ fn strategy_decision_rejection_reason(
     strategy: Strategy,
     input: &StrategySignal<'_>,
 ) -> Option<String> {
+    if strategy.requires_bullish_daily_entry() && input.direction != Some(SignalDirection::Long) {
+        return Some(format!(
+            "{} rejected entry: daily strategy requires a bullish/long signal",
+            strategy.as_str()
+        ));
+    }
     let Some(signal) = input.signal else {
         return Some(format!(
             "{} rejected entry: no signal data was provided to evaluate its entry rules",
@@ -572,7 +581,7 @@ pub mod strategy_dated_futures_carry {
     }
 }
 fn walk_forward_rejection_reason(strategy: Strategy, input: &StrategySignal<'_>) -> Option<String> {
-    let evidence = input.walk_forward_evidence?;
+    let evidence = input.walk_forward_evidence.as_ref()?;
     let specs = strategy.parameter_specs();
     let bounded_parameter = |key: StrategyParameterKey| {
         let spec = specs.iter().find(|spec| spec.key == key)?;
@@ -679,6 +688,22 @@ impl Strategy {
     pub fn is_dated_carry(self) -> bool {
         matches!(self, Self::DatedCarry)
     }
+    fn requires_bullish_daily_entry(self) -> bool {
+        matches!(
+            self,
+            Self::Donchian55Btc200
+                | Self::Donchian20Sma200
+                | Self::Donchian20Btc200
+                | Self::Donchian10Btc200
+                | Self::Donchian20Btc200Hold3
+                | Self::RiskAdjustedTrendPortfolio
+                | Self::TrendSleevesBtc200
+                | Self::Trend50200
+                | Self::RelativeStrength90Sma200
+                | Self::RiskAdjustedMonthlyMomentum
+                | Self::Rsi2OversoldRebound
+        )
+    }
     pub fn is_live_insight(self) -> bool {
         self.definition().live_insight
     }
@@ -725,6 +750,12 @@ impl Strategy {
                 ) {
                     return Ok(decision);
                 }
+            }
+            if !input.position_open
+                && self.requires_bullish_daily_entry()
+                && input.direction != Some(SignalDirection::Long)
+            {
+                return Ok(StrategyDecision::Reject);
             }
             let decision = (self.definition().evaluate)(input)?;
             if decision != StrategyDecision::Enter {
@@ -1104,6 +1135,359 @@ mod strategy_signal_contract_tests {
             assert_eq!(evaluate(&inactive), StrategyDecision::Reject);
         }
         assert!(checked > 0, "registry must include daily strategies");
+    }
+
+    #[test]
+    fn daily_long_only_strategies_reject_bearish_candidates() {
+        let daily = Strategy::all()
+            .filter(|strategy| !strategy.is_live_insight() && !strategy.is_dated_carry());
+        let mut checked = 0;
+        for strategy in daily {
+            checked += 1;
+            let parameters = strategy
+                .parameter_specs()
+                .into_iter()
+                .map(|spec| (spec.key.as_str().to_owned(), spec.default))
+                .collect::<BTreeMap<_, _>>();
+            let long_candidate = benchmark_signal(strategy.as_str(), true);
+            assert_eq!(
+                strategy
+                    .evaluate(&StrategySignal::entry(&long_candidate, &parameters))
+                    .unwrap(),
+                StrategyDecision::Enter,
+                "{} must retain the source-qualified bullish entry",
+                strategy.as_str()
+            );
+            let mut bearish_candidate = long_candidate;
+            bearish_candidate.direction = "bearish".into();
+            let bearish_input = StrategySignal::entry(&bearish_candidate, &parameters);
+            assert_eq!(
+                strategy.evaluate(&bearish_input).unwrap(),
+                StrategyDecision::Reject,
+                "{} must not route its bullish daily rule into a short order",
+                strategy.as_str()
+            );
+            assert!(
+                strategy
+                    .entry_rejection_reason(&bearish_input)
+                    .is_some_and(|reason| reason.contains("requires a bullish/long signal")),
+                "{} should explain the direction mismatch",
+                strategy.as_str()
+            );
+        }
+        assert_eq!(checked, 11, "the registered daily strategy set changed");
+    }
+
+    #[test]
+    fn live_strategy_dispatch_uses_configured_thresholds_for_both_directions() {
+        use StrategyParameterKey as K;
+
+        let cases = [
+            (Strategy::LiveMomentum, K::MinimumMomentumTrend, true),
+            (Strategy::LiveTradeFlow, K::MinimumFlowImbalanceTrend, false),
+            (Strategy::LiveOrderBook, K::MinimumBookImbalanceTrend, false),
+            (
+                Strategy::LiveVwapDislocation,
+                K::MinimumVwapDislocationBpsTrend,
+                false,
+            ),
+            (
+                Strategy::LiveAbsorptionPressure,
+                K::MinimumAbsorptionPressureTrend,
+                false,
+            ),
+        ];
+        for (strategy, threshold_key, strict) in cases {
+            let parameters = strategy
+                .parameter_specs()
+                .into_iter()
+                .map(|spec| (spec.key.as_str().to_owned(), spec.default))
+                .collect::<BTreeMap<_, _>>();
+            let threshold = parameters[threshold_key.as_str()];
+            for direction in ["bullish", "bearish"] {
+                let side = if direction == "bullish" { 1.0 } else { -1.0 };
+                for (offset, expected) in [
+                    (-0.001, StrategyDecision::Reject),
+                    (
+                        0.0,
+                        if strict {
+                            StrategyDecision::Reject
+                        } else {
+                            StrategyDecision::Enter
+                        },
+                    ),
+                    (0.001, StrategyDecision::Enter),
+                ] {
+                    let aligned = threshold + offset;
+                    let mut signal = Signal {
+                        symbol: "BTC-USDT".into(),
+                        direction: direction.into(),
+                        strength: parameters[K::MinimumSignalStrength.as_str()],
+                        timestamp: 10,
+                        stale: false,
+                        strategy_candidate: true,
+                        strategy: Some(strategy.as_str().into()),
+                        market_regime: Some("trend".into()),
+                        ..Default::default()
+                    };
+                    match strategy {
+                        Strategy::LiveMomentum => {
+                            signal.components.momentum_10s_percent = Some(side * aligned);
+                        }
+                        Strategy::LiveTradeFlow => {
+                            signal.components.trade_flow_imbalance = Some(side * aligned);
+                        }
+                        Strategy::LiveOrderBook => {
+                            signal.components.book_imbalance = Some(side * aligned);
+                        }
+                        Strategy::LiveVwapDislocation => {
+                            signal.components.mispricing_vs_vwap_bps = Some(side * aligned);
+                        }
+                        Strategy::LiveAbsorptionPressure => {
+                            signal.components.pressure_without_price_move = Some(-side * aligned);
+                        }
+                        _ => unreachable!("only registered directional live strategies are listed"),
+                    }
+                    assert_eq!(
+                        strategy
+                            .evaluate(&StrategySignal::entry(&signal, &parameters))
+                            .unwrap(),
+                        expected,
+                        "{} {direction} observed {} against {} {}",
+                        strategy.as_str(),
+                        side * aligned,
+                        threshold,
+                        threshold_key.as_str()
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn minimum_signal_strength_is_below_at_above_for_live_entry_families() {
+        use StrategyParameterKey as K;
+
+        let cases = [
+            (Strategy::LiveMomentum, K::MinimumMomentumTrend),
+            (Strategy::LiveTradeFlow, K::MinimumFlowImbalanceTrend),
+            (Strategy::LiveOrderBook, K::MinimumBookImbalanceTrend),
+            (
+                Strategy::LiveVwapDislocation,
+                K::MinimumVwapDislocationBpsTrend,
+            ),
+            (
+                Strategy::LiveAbsorptionPressure,
+                K::MinimumAbsorptionPressureTrend,
+            ),
+        ];
+        for (strategy, threshold_key) in cases {
+            let parameters = strategy
+                .parameter_specs()
+                .into_iter()
+                .map(|spec| (spec.key.as_str().to_owned(), spec.default))
+                .collect::<BTreeMap<_, _>>();
+            let threshold = parameters[threshold_key.as_str()] + 0.001;
+            for (strength, expected) in [
+                (0.299, StrategyDecision::Reject),
+                (0.3, StrategyDecision::Enter),
+                (0.301, StrategyDecision::Enter),
+            ] {
+                let mut signal = Signal {
+                    symbol: "BTC-USDT".into(),
+                    direction: "bullish".into(),
+                    strength,
+                    timestamp: 10,
+                    stale: false,
+                    strategy_candidate: true,
+                    strategy: Some(strategy.as_str().into()),
+                    market_regime: Some("trend".into()),
+                    ..Default::default()
+                };
+                match strategy {
+                    Strategy::LiveMomentum => {
+                        signal.components.momentum_10s_percent = Some(threshold);
+                    }
+                    Strategy::LiveTradeFlow => {
+                        signal.components.trade_flow_imbalance = Some(threshold);
+                    }
+                    Strategy::LiveOrderBook => {
+                        signal.components.book_imbalance = Some(threshold);
+                    }
+                    Strategy::LiveVwapDislocation => {
+                        signal.components.mispricing_vs_vwap_bps = Some(threshold);
+                    }
+                    Strategy::LiveAbsorptionPressure => {
+                        signal.components.pressure_without_price_move = Some(-threshold);
+                    }
+                    _ => unreachable!("only live directional strategies are listed"),
+                }
+                assert_eq!(
+                    strategy
+                        .evaluate(&StrategySignal::entry(&signal, &parameters))
+                        .unwrap(),
+                    expected,
+                    "{} strength {strength}",
+                    strategy.as_str()
+                );
+            }
+        }
+
+        let strategy = Strategy::LiveRangeMeanReversion;
+        let parameters = strategy
+            .parameter_specs()
+            .into_iter()
+            .map(|spec| (spec.key.as_str().to_owned(), spec.default))
+            .collect::<BTreeMap<_, _>>();
+        for (strength, expected) in [
+            (0.299, StrategyDecision::Reject),
+            (0.3, StrategyDecision::Enter),
+            (0.301, StrategyDecision::Enter),
+        ] {
+            let signal = Signal {
+                symbol: "BTC-USDT".into(),
+                direction: "bullish".into(),
+                strength,
+                timestamp: 10,
+                stale: false,
+                strategy_candidate: true,
+                strategy: Some(strategy.as_str().into()),
+                range_location: Some(0.12),
+                ranging_probability: Some(0.70),
+                ..Default::default()
+            };
+            assert_eq!(
+                strategy
+                    .evaluate(&StrategySignal::entry(&signal, &parameters))
+                    .unwrap(),
+                expected,
+                "range mean reversion strength {strength}"
+            );
+        }
+    }
+
+    #[test]
+    fn btc_regime_gate_is_strictly_above_for_every_btc_gated_daily_strategy() {
+        let strategies = [
+            Strategy::Donchian55Btc200,
+            Strategy::Donchian20Btc200,
+            Strategy::Donchian10Btc200,
+            Strategy::Donchian20Btc200Hold3,
+            Strategy::RiskAdjustedTrendPortfolio,
+            Strategy::TrendSleevesBtc200,
+            Strategy::RiskAdjustedMonthlyMomentum,
+        ];
+        for strategy in strategies {
+            let parameters = strategy
+                .parameter_specs()
+                .into_iter()
+                .map(|spec| (spec.key.as_str().to_owned(), spec.default))
+                .collect::<BTreeMap<_, _>>();
+            for (btc_close, expected) in [
+                (99.99, StrategyDecision::Reject),
+                (100.0, StrategyDecision::Reject),
+                (100.01, StrategyDecision::Enter),
+            ] {
+                let mut signal = benchmark_signal(strategy.as_str(), true);
+                let features = signal.strategy_decision.as_mut().unwrap();
+                features["btc_gate_required"] = serde_json::json!(true);
+                features["btc_close"] = serde_json::json!(btc_close);
+                features["btc_sma"] = serde_json::json!(100.0);
+                assert_eq!(
+                    strategy
+                        .evaluate(&StrategySignal::entry(&signal, &parameters))
+                        .unwrap(),
+                    expected,
+                    "{} BTC close {btc_close} against SMA200 boundary",
+                    strategy.as_str()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn donchian_pullback_boundary_is_consistent_across_all_registered_breakouts() {
+        let strategies = [
+            Strategy::Donchian55Btc200,
+            Strategy::Donchian20Sma200,
+            Strategy::Donchian20Btc200,
+            Strategy::Donchian10Btc200,
+            Strategy::Donchian20Btc200Hold3,
+        ];
+        for strategy in strategies {
+            let mut parameters = strategy
+                .parameter_specs()
+                .into_iter()
+                .map(|spec| (spec.key.as_str().to_owned(), spec.default))
+                .collect::<BTreeMap<_, _>>();
+            parameters.insert(
+                StrategyParameterKey::BreakoutEntryDistancePercent
+                    .as_str()
+                    .to_owned(),
+                6.25,
+            );
+            for (close, expected) in [
+                (119.99, StrategyDecision::Scout),
+                (120.0, StrategyDecision::Enter),
+                (120.01, StrategyDecision::Enter),
+            ] {
+                let mut signal = benchmark_signal(strategy.as_str(), true);
+                let features = signal.strategy_decision.as_mut().unwrap();
+                features["observed_close"] = serde_json::json!(close);
+                features["primary_level"] = serde_json::json!(128.0);
+                features["secondary_level"] = serde_json::json!(90.0);
+                features["btc_gate_required"] =
+                    serde_json::json!(strategy != Strategy::Donchian20Sma200);
+                features["btc_close"] = serde_json::json!(120.0);
+                features["btc_sma"] = serde_json::json!(100.0);
+                assert_eq!(
+                    strategy
+                        .evaluate(&StrategySignal::entry(&signal, &parameters))
+                        .unwrap(),
+                    expected,
+                    "{} close {close} at the 6.25% pullback limit",
+                    strategy.as_str()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn range_mean_reversion_dispatch_reaches_entry_at_configured_probability_and_edges() {
+        let strategy = Strategy::LiveRangeMeanReversion;
+        let parameters = strategy
+            .parameter_specs()
+            .into_iter()
+            .map(|spec| (spec.key.as_str().to_owned(), spec.default))
+            .collect::<BTreeMap<_, _>>();
+        for direction in ["bullish", "bearish"] {
+            let location = if direction == "bullish" { 0.12 } else { 0.88 };
+            for (probability, expected) in [
+                (0.699, StrategyDecision::Reject),
+                (0.70, StrategyDecision::Enter),
+                (0.701, StrategyDecision::Enter),
+            ] {
+                let signal = Signal {
+                    symbol: "BTC-USDT".into(),
+                    direction: direction.into(),
+                    strength: parameters[StrategyParameterKey::MinimumSignalStrength.as_str()],
+                    timestamp: 10,
+                    stale: false,
+                    strategy_candidate: true,
+                    strategy: Some(strategy.as_str().into()),
+                    range_location: Some(location),
+                    ranging_probability: Some(probability),
+                    ..Default::default()
+                };
+                assert_eq!(
+                    strategy
+                        .evaluate(&StrategySignal::entry(&signal, &parameters))
+                        .unwrap(),
+                    expected,
+                    "{direction} range probability {probability} at location {location}"
+                );
+            }
+        }
     }
 
     #[test]
@@ -1633,6 +2017,61 @@ mod strategy_signal_contract_tests {
         assert!(reason.contains("n=10000"));
         assert!(reason.contains("walk_forward_expectancy_not_proven"));
         assert!(reason.contains("lower 95% confidence bound -0.100%"));
+    }
+
+    #[test]
+    fn positive_net_rate_parameter_is_not_a_strict_walk_forward_rejection_gate() {
+        let strategy = Strategy::LiveMomentum;
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let signal = Signal {
+            range_location: None,
+            symbol: "XRP-USDC".to_owned(),
+            direction: "bullish".to_owned(),
+            strength: 1.0,
+            timestamp: now_ms,
+            stale: false,
+            score: 1.0,
+            ranging_probability: None,
+            components: SignalComponents::default(),
+            strategy_candidate: true,
+            strategy: None,
+            strategy_decision: Some(serde_json::json!({
+                "strategy_walk_forward": {
+                    "sampleCount": 10,
+                    "effectiveSampleSize": 10.0,
+                    "positiveNetRate": 0.0,
+                    "averageNetReturnPercent": 0.1,
+                    "expectancyCiLowPercent": 0.01,
+                    "lastSampleTimestampMs": now_ms - 1000
+                }
+            })),
+            market_regime: None,
+            market_state: None,
+            news_attribution: None,
+            entry_gate: None,
+        };
+        let mut parameters = strategy
+            .parameter_specs()
+            .into_iter()
+            .map(|spec| (spec.key.as_str().to_owned(), spec.default))
+            .collect::<BTreeMap<_, _>>();
+        for positive_rate_floor in [0.20, 0.45, 0.65] {
+            parameters.insert(
+                StrategyParameterKey::ScoutMinimumPositiveNetRate
+                    .as_str()
+                    .to_owned(),
+                positive_rate_floor,
+            );
+            let input = StrategySignal::entry(&signal, &parameters);
+            assert_eq!(
+                walk_forward_rejection_reason(strategy, &input),
+                None,
+                "strict walk-forward gate unexpectedly used floor {positive_rate_floor}"
+            );
+        }
     }
 
     #[test]

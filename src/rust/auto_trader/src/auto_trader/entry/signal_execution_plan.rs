@@ -213,11 +213,7 @@ fn learned_pause_block_reason(
     if !learned_strategy_entry_paused(settings, kind, now_ms) {
         return None;
     }
-    validated_strategy_entry_edge(signal, kind).err()
-}
-
-fn validated_strategy_entry_edge(signal: &Signal, strategy: Strategy) -> Result<f64, String> {
-    validated_strategy_entry_edge_at(signal, strategy, current_time_ms())
+    validated_strategy_entry_edge_at(signal, kind, now_ms).err()
 }
 
 fn validated_strategy_entry_edge_at(
@@ -279,6 +275,32 @@ fn validated_strategy_entry_edge_at(
             evidence.sample_count, minimum
         ));
     }
+    if evidence.history_coverage != strategy::StrategyWalkForwardCoverage::Complete {
+        return Err("walk_forward_history_coverage_incomplete_or_unknown".to_owned());
+    }
+    if evidence.cost_coverage != strategy::StrategyWalkForwardCoverage::Complete {
+        return Err("walk_forward_cost_coverage_incomplete_or_unknown".to_owned());
+    }
+    if evidence.search_family_coverage != strategy::StrategyWalkForwardCoverage::Complete {
+        return Err("walk_forward_search_family_coverage_incomplete_or_unknown".to_owned());
+    }
+    if evidence.final_holdout_status != strategy::StrategyWalkForwardValidationStatus::Validated {
+        return Err("walk_forward_final_holdout_not_validated".to_owned());
+    }
+    validate_walk_forward_validation_lineage(&evidence, signal.timestamp)?;
+    if evidence.independence_status != strategy::StrategyWalkForwardValidationStatus::Validated {
+        return Err("walk_forward_independence_not_validated".to_owned());
+    }
+    if evidence.evidence_contract_version < 3 {
+        return Err("walk_forward_independence_contract_unsupported".to_owned());
+    }
+    if !matches!(
+        evidence.evidence_scope,
+        strategy::StrategyWalkForwardEvidenceScope::ExactProfileUnconditioned
+            | strategy::StrategyWalkForwardEvidenceScope::ExactProfileRegime
+    ) {
+        return Err("walk_forward_evidence_not_exact_profile".to_owned());
+    }
     let effective_samples = evidence
         .effective_sample_size
         .unwrap_or(evidence.sample_count as f64);
@@ -306,7 +328,92 @@ fn validated_strategy_entry_edge_at(
     Ok(lower_bound)
 }
 
-fn allow_bounded_strategy_exploration(signal: &Signal, strategy: Strategy) -> Result<(), String> {
+fn validate_walk_forward_validation_lineage(
+    evidence: &strategy::StrategyWalkForwardEvidence,
+    signal_timestamp_ms: u64,
+) -> Result<(), String> {
+    if evidence.estimator != strategy::StrategyWalkForwardEstimator::RollingOriginPortfolio {
+        return Err("walk_forward_estimator_not_approved".to_owned());
+    }
+    if evidence.oos_fold_count == 0 {
+        return Err("walk_forward_oos_folds_unavailable".to_owned());
+    }
+    let cutoff = evidence
+        .point_in_time_cutoff_timestamp_ms
+        .ok_or_else(|| "walk_forward_cutoff_unavailable".to_owned())?;
+    if cutoff >= signal_timestamp_ms {
+        return Err("walk_forward_cutoff_not_point_in_time".to_owned());
+    }
+    if evidence.last_sample_timestamp_ms >= cutoff {
+        return Err("walk_forward_sample_outside_cutoff".to_owned());
+    }
+    let lineage = evidence
+        .validation_lineage
+        .as_ref()
+        .ok_or_else(|| "walk_forward_final_holdout_lineage_missing".to_owned())?;
+    let bounded_ref = |value: &Option<String>, max_bytes| {
+        value
+            .as_deref()
+            .is_some_and(|text| !text.trim().is_empty() && text.len() <= max_bytes)
+    };
+    let valid_sha256 = |value: &Option<String>| {
+        value.as_deref().is_some_and(|digest| {
+            digest.len() == 71
+                && digest.starts_with("sha256:")
+                && digest[7..]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+        })
+    };
+    let source_strings_bytes = [
+        &lineage.source_certificate_id,
+        &lineage.source_epoch,
+        &lineage.source_cursor_start,
+        &lineage.source_cursor_end,
+        &lineage.oos_source_event_ids_sha256,
+        &lineage.oos_fold_ranges_sha256,
+        &lineage.final_holdout_source_event_ids_sha256,
+        &lineage.oos_holdout_intersection_ids_sha256,
+    ]
+    .iter()
+    .filter_map(|value| value.as_ref())
+    .map(String::len)
+    .sum::<usize>();
+    if lineage.schema_version != 1
+        || !bounded_ref(&lineage.source_certificate_id, 128)
+        || !bounded_ref(&lineage.source_epoch, 128)
+        || !bounded_ref(&lineage.source_cursor_start, 256)
+        || !bounded_ref(&lineage.source_cursor_end, 256)
+        || source_strings_bytes > 1_536
+        || lineage.oos_fold_count != evidence.oos_fold_count
+        || lineage.oos_source_event_count < evidence.oos_fold_count
+        || lineage.final_holdout_source_event_count == 0
+        || !valid_sha256(&lineage.oos_source_event_ids_sha256)
+        || !valid_sha256(&lineage.oos_fold_ranges_sha256)
+        || !valid_sha256(&lineage.final_holdout_source_event_ids_sha256)
+        || !valid_sha256(&lineage.oos_holdout_intersection_ids_sha256)
+    {
+        return Err("walk_forward_validation_lineage_incomplete".to_owned());
+    }
+    if lineage.oos_start_timestamp_ms == 0
+        || lineage.oos_end_timestamp_ms < lineage.oos_start_timestamp_ms
+        || lineage.final_holdout_start_timestamp_ms <= lineage.oos_end_timestamp_ms
+        || lineage.final_holdout_end_timestamp_ms < lineage.final_holdout_start_timestamp_ms
+        || lineage.final_holdout_end_timestamp_ms >= cutoff
+        || lineage.oos_holdout_intersection_count != 0
+        || lineage.oos_holdout_intersection_ids_sha256.as_deref()
+            != Some("sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    {
+        return Err("walk_forward_validation_lineage_invalid_or_overlapping".to_owned());
+    }
+    Ok(())
+}
+
+fn allow_bounded_strategy_exploration(
+    signal: &Signal,
+    strategy: Strategy,
+    now_ms: u64,
+) -> Result<(), String> {
     let parameters = signal_strategy_parameters(signal);
     let (minimum_samples, maximum_age_seconds) =
         strategy_scout_entry_limits(&parameters, strategy)?;
@@ -322,10 +429,6 @@ fn allow_bounded_strategy_exploration(signal: &Signal, strategy: Strategy) -> Re
     {
         return Ok(());
     }
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
     if now_ms.saturating_sub(evidence.last_sample_timestamp_ms)
         > maximum_age_seconds.saturating_mul(1_000)
     {
@@ -378,9 +481,9 @@ fn strategy_entry_walk_forward_gate(
             if paper_learning_exploration {
                 // Reset Learning starts a temporary paper-only sampling window.
             } else if exploratory {
-                allow_bounded_strategy_exploration(signal, kind)?;
+                allow_bounded_strategy_exploration(signal, kind, now_ms)?;
             } else {
-                validated_strategy_entry_edge(signal, kind)?;
+                validated_strategy_entry_edge_at(signal, kind, now_ms)?;
             }
         }
     }
@@ -1128,7 +1231,7 @@ async fn prepare_signal_execution_plan(
         .then(|| {
             strategy
                 .filter(|kind| !kind.is_dated_carry())
-                .and_then(|kind| validated_strategy_entry_edge(signal, kind).err())
+                .and_then(|kind| validated_strategy_entry_edge_at(signal, kind, now_ms).err())
                 .filter(|reason| reason.starts_with("walk_forward_stale:"))
         })
         .flatten();
@@ -2626,7 +2729,7 @@ mod signal_execution_budget_tests {
     }
 
     #[test]
-    fn entry_requires_positive_expectancy_lower_bound_from_prior_profile_evidence() {
+    fn strict_entry_fails_closed_without_validated_walk_forward_certificate() {
         let strategy = Strategy::LiveTradeFlow;
         let now_ms = current_time_ms();
         let mut candidate = signal(strategy.as_str(), 0.8, now_ms);
@@ -2649,14 +2752,134 @@ mod signal_execution_budget_tests {
         decision["strategy_walk_forward"]["expectancyCiLowPercent"] = serde_json::json!(0.1);
         candidate.strategy_decision = Some(decision.clone());
         assert_eq!(
-            validated_strategy_entry_edge_at(&candidate, strategy, now_ms).unwrap(),
-            0.1,
+            validated_strategy_entry_edge_at(&candidate, strategy, now_ms).unwrap_err(),
+            "walk_forward_history_coverage_incomplete_or_unknown"
         );
-        decision["strategy_walk_forward"]["lastSampleTimestampMs"] = serde_json::json!(now_ms);
-        candidate.strategy_decision = Some(decision);
-        assert!(validated_strategy_entry_edge_at(&candidate, strategy, now_ms).is_err());
-        candidate.timestamp = now_ms + 1;
-        assert!(validated_strategy_entry_edge_at(&candidate, strategy, now_ms).is_err());
+        decision["strategy_walk_forward"]["historyCoverage"] = serde_json::json!("complete");
+        candidate.strategy_decision = Some(decision.clone());
+        assert_eq!(
+            validated_strategy_entry_edge_at(&candidate, strategy, now_ms).unwrap_err(),
+            "walk_forward_cost_coverage_incomplete_or_unknown"
+        );
+        decision["strategy_walk_forward"]["costCoverage"] = serde_json::json!("complete");
+        candidate.strategy_decision = Some(decision.clone());
+        assert_eq!(
+            validated_strategy_entry_edge_at(&candidate, strategy, now_ms).unwrap_err(),
+            "walk_forward_search_family_coverage_incomplete_or_unknown"
+        );
+        decision["strategy_walk_forward"]["searchFamilyCoverage"] = serde_json::json!("complete");
+        candidate.strategy_decision = Some(decision.clone());
+        assert_eq!(
+            validated_strategy_entry_edge_at(&candidate, strategy, now_ms).unwrap_err(),
+            "walk_forward_final_holdout_not_validated"
+        );
+        decision["strategy_walk_forward"]["finalHoldoutStatus"] = serde_json::json!("validated");
+        candidate.strategy_decision = Some(decision.clone());
+        assert_eq!(
+            validated_strategy_entry_edge_at(&candidate, strategy, now_ms).unwrap_err(),
+            "walk_forward_estimator_not_approved"
+        );
+        decision["strategy_walk_forward"]["estimator"] =
+            serde_json::json!("rolling_origin_portfolio");
+        candidate.strategy_decision = Some(decision.clone());
+        assert_eq!(
+            validated_strategy_entry_edge_at(&candidate, strategy, now_ms).unwrap_err(),
+            "walk_forward_oos_folds_unavailable"
+        );
+        decision["strategy_walk_forward"]["oosFoldCount"] = serde_json::json!(1);
+        candidate.strategy_decision = Some(decision.clone());
+        assert_eq!(
+            validated_strategy_entry_edge_at(&candidate, strategy, now_ms).unwrap_err(),
+            "walk_forward_cutoff_unavailable"
+        );
+        decision["strategy_walk_forward"]["pointInTimeCutoffTimestampMs"] =
+            serde_json::json!(now_ms - 500);
+        candidate.strategy_decision = Some(decision.clone());
+        assert_eq!(
+            validated_strategy_entry_edge_at(&candidate, strategy, now_ms).unwrap_err(),
+            "walk_forward_final_holdout_lineage_missing"
+        );
+    }
+
+    #[test]
+    fn strict_certificate_requires_prior_cutoff_and_nonoverlapping_holdout_lineage() {
+        let now_ms = current_time_ms();
+        let mut evidence = strategy::StrategyWalkForwardEvidence {
+            estimator: strategy::StrategyWalkForwardEstimator::RollingOriginPortfolio,
+            oos_fold_count: 1,
+            point_in_time_cutoff_timestamp_ms: Some(now_ms),
+            last_sample_timestamp_ms: now_ms - 1,
+            ..Default::default()
+        };
+        assert_eq!(
+            validate_walk_forward_validation_lineage(&evidence, now_ms).unwrap_err(),
+            "walk_forward_cutoff_not_point_in_time"
+        );
+
+        evidence.point_in_time_cutoff_timestamp_ms = Some(now_ms - 1);
+        assert_eq!(
+            validate_walk_forward_validation_lineage(&evidence, now_ms).unwrap_err(),
+            "walk_forward_sample_outside_cutoff"
+        );
+
+        evidence.last_sample_timestamp_ms = now_ms - 2;
+        assert_eq!(
+            validate_walk_forward_validation_lineage(&evidence, now_ms).unwrap_err(),
+            "walk_forward_final_holdout_lineage_missing"
+        );
+
+        evidence.validation_lineage = Some(strategy::StrategyWalkForwardValidationLineage {
+            schema_version: 1,
+            source_certificate_id: Some("certificate-1".into()),
+            source_epoch: Some("epoch-1".into()),
+            source_cursor_start: Some("cursor-start".into()),
+            source_cursor_end: Some("cursor-end".into()),
+            oos_fold_count: 1,
+            oos_source_event_count: 1,
+            oos_source_event_ids_sha256: Some(format!("sha256:{}", "1".repeat(64))),
+            oos_fold_ranges_sha256: Some(format!("sha256:{}", "2".repeat(64))),
+            oos_start_timestamp_ms: now_ms - 4,
+            oos_end_timestamp_ms: now_ms - 3,
+            final_holdout_source_event_count: 1,
+            final_holdout_source_event_ids_sha256: Some(format!("sha256:{}", "3".repeat(64))),
+            final_holdout_start_timestamp_ms: now_ms - 2,
+            final_holdout_end_timestamp_ms: now_ms - 2,
+            oos_holdout_intersection_count: 1,
+            oos_holdout_intersection_ids_sha256: Some(format!("sha256:{}", "4".repeat(64))),
+        });
+        assert_eq!(
+            validate_walk_forward_validation_lineage(&evidence, now_ms).unwrap_err(),
+            "walk_forward_validation_lineage_invalid_or_overlapping"
+        );
+        {
+            let lineage = evidence.validation_lineage.as_mut().unwrap();
+            lineage.oos_holdout_intersection_count = 0;
+            lineage.oos_holdout_intersection_ids_sha256 = Some(
+                "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into(),
+            );
+            lineage.final_holdout_start_timestamp_ms = now_ms - 3;
+        }
+        assert_eq!(
+            validate_walk_forward_validation_lineage(&evidence, now_ms).unwrap_err(),
+            "walk_forward_validation_lineage_invalid_or_overlapping"
+        );
+        {
+            let lineage = evidence.validation_lineage.as_mut().unwrap();
+            lineage.source_cursor_end = None;
+        }
+        assert_eq!(
+            validate_walk_forward_validation_lineage(&evidence, now_ms).unwrap_err(),
+            "walk_forward_validation_lineage_incomplete"
+        );
+        {
+            let lineage = evidence.validation_lineage.as_mut().unwrap();
+            lineage.source_cursor_end = Some("cursor-end".into());
+            lineage.source_certificate_id = Some("c".repeat(129));
+        }
+        assert_eq!(
+            validate_walk_forward_validation_lineage(&evidence, now_ms).unwrap_err(),
+            "walk_forward_validation_lineage_incomplete"
+        );
     }
 
     #[test]

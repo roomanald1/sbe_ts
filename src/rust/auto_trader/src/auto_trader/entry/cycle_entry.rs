@@ -1409,15 +1409,7 @@ async fn run_cycle_inner(
     }
     *state.latest_missed_opportunity_bands.lock().await =
         Arc::clone(&dashboard.missed_opportunity_bands);
-    let timestamp_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(|_| {
-            (
-                StatusCode::INTERNAL_SERVER_ERROR,
-                "System clock is before Unix epoch".into(),
-            )
-        })?
-        .as_millis() as u64;
+    let timestamp_ms = state.now_ms();
     let now = timestamp_ms / 1_000;
     let cycle_id = format!(
         "autotrader-{timestamp_ms}-{}",
@@ -1846,7 +1838,7 @@ async fn run_cycle_inner(
             }
             latest.entry(key).or_default().push(signal.clone());
         }
-        bound_latest_strategy_signals(&mut latest, &active_position_keys, current_time_ms());
+        bound_latest_strategy_signals(&mut latest, &active_position_keys, state.now_ms());
     }
 
     if has_daily_strategy_signals {
@@ -1997,11 +1989,8 @@ async fn run_cycle_inner(
     // Walk-forward and learned-threshold calls can take hundreds of
     // milliseconds. Recheck the input age after those calls before allowing
     // any signal to proceed toward entry.
-    let observed_now = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default();
-    let now_ms = observed_now.as_millis() as u64;
-    let now = observed_now.as_secs();
+    let now_ms = state.now_ms();
+    let now = now_ms / 1_000;
     let FreshSignalCandidates {
         fresh_directional,
         fresh_directional_count,
@@ -2402,7 +2391,7 @@ async fn run_cycle_inner(
                 match enqueue_scheduled_missed_opportunity_feedback(
                     &mut settings,
                     event,
-                    current_time_ms(),
+                    state.now_ms(),
                 ) {
                     MissedFeedbackEnqueueResult::Queued
                     | MissedFeedbackEnqueueResult::CoalescedExistingCase => {

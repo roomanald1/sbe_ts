@@ -378,6 +378,7 @@ async fn collect_due_post_exit_observations(state: &AutoTraderState) -> Result<(
             "price_path_evidence": price_path_evidence,
             "price_path": price_path.clone(),
             "counterfactual_exit_fee_attribution": fee_attribution.clone(),
+            "independent_reconciliation": observation["independent_reconciliation"],
             "missed_pnl_quote": hold_improvement_percent
                 .map(|improvement| improvement / 100.0 * entry_notional),
             "learning_context": observation["learning_context"],

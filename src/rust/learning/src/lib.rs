@@ -35,6 +35,7 @@ mod scout_coordinator;
 mod scout_replay;
 mod scout_replay_config;
 mod thresholds;
+pub(crate) mod walk_forward_coverage;
 mod walk_forward_statistics;
 
 pub use exit_policy::{DurableTradeWhatIfReplay, ProfitProtectionParameters};
@@ -644,7 +645,11 @@ mod evidence_request_tests {
                 retry_at_ms,
             );
             assert_eq!(retry_id.as_deref(), Some(id.as_str()));
-            assert!(start_evidence_request(&mut recovered_state, &id, retry_at_ms));
+            assert!(start_evidence_request(
+                &mut recovered_state,
+                &id,
+                retry_at_ms
+            ));
             assert_eq!(
                 recovered_state.evidence_requests[&id].status,
                 EvidenceRequestStatus::Running
@@ -825,6 +830,7 @@ mod evidence_request_tests {
                     direction_scope: None,
                     status,
                     attempts: 0,
+                    attempt_started_at_ms: None,
                     created_at_ms: index as u64,
                     updated_at_ms: index as u64,
                     next_attempt_at_ms: 0,
@@ -946,6 +952,10 @@ struct EvidenceRequest {
     direction_scope: Option<String>,
     status: EvidenceRequestStatus,
     attempts: u32,
+    /// Controlled-clock start of the current dispatch attempt. Legacy rows
+    /// remain unknown and cannot be joined to a closed trade.
+    #[serde(default)]
+    attempt_started_at_ms: Option<u64>,
     created_at_ms: u64,
     updated_at_ms: u64,
     next_attempt_at_ms: u64,
@@ -969,6 +979,43 @@ struct EvidenceGainRecord {
     schema_version: u16,
     record_id: String,
     outcome_event_id: String,
+    /// Event that supplied the exact request-scoped Scout coverage transition.
+    #[serde(default)]
+    coverage_event_id: Option<String>,
+    #[serde(default)]
+    coverage_source_event_id: Option<String>,
+    #[serde(default)]
+    coverage_profile_id: Option<String>,
+    #[serde(default)]
+    coverage_source_profile_id: Option<String>,
+    #[serde(default)]
+    coverage_source_profile_version: Option<u64>,
+    #[serde(default)]
+    coverage_attempt_started_at_ms: Option<u64>,
+    #[serde(default)]
+    coverage_observed_at_ms: Option<u64>,
+    /// Separately reconciled executable trade provenance, joined only after
+    /// exact request/source/profile identity checks.
+    #[serde(default)]
+    reconciliation_event_id: Option<String>,
+    #[serde(default)]
+    reconciliation_source_event_id: Option<String>,
+    #[serde(default)]
+    reconciliation_profile_id: Option<String>,
+    #[serde(default)]
+    reconciliation_opportunity_id: Option<String>,
+    #[serde(default)]
+    reconciliation_observed_at_ms: Option<u64>,
+    #[serde(default)]
+    reconciliation_match_ledger_epoch: Option<String>,
+    #[serde(default)]
+    reconciliation_financial_evidence_epoch: Option<String>,
+    #[serde(default)]
+    reconciliation_observed_max_cursor: Option<u64>,
+    #[serde(default)]
+    coverage_blocked_reasons: Vec<String>,
+    #[serde(default)]
+    reconciliation_blocked_reasons: Vec<String>,
     source_event_id: Option<String>,
     trade_id: Option<String>,
     episode_id: Option<String>,
@@ -1216,6 +1263,7 @@ fn schedule_evidence_request_for_profile_with_direction(
         }
         if request.status == EvidenceRequestStatus::Completed {
             request.attempts = 0;
+            request.attempt_started_at_ms = None;
             request.next_attempt_at_ms = now_ms;
             request.coverage_before_status = Some(freshness.to_owned());
             request.completion_source_event_id = None;
@@ -1226,6 +1274,7 @@ fn schedule_evidence_request_for_profile_with_direction(
         {
             return None;
         } else {
+            request.attempt_started_at_ms = None;
             request.coverage_before_status = Some(freshness.to_owned());
         }
         request.profile_version = profile_version;
@@ -1262,6 +1311,7 @@ fn schedule_evidence_request_for_profile_with_direction(
             direction_scope: direction_scope.map(str::to_owned),
             status: EvidenceRequestStatus::Pending,
             attempts: 0,
+            attempt_started_at_ms: None,
             created_at_ms: now_ms,
             updated_at_ms: now_ms,
             next_attempt_at_ms: now_ms,
@@ -1284,6 +1334,7 @@ fn start_evidence_request(state: &mut LearningState, id: &str, now_ms: u64) -> b
     }
     request.status = EvidenceRequestStatus::Running;
     request.attempts = request.attempts.saturating_add(1);
+    request.attempt_started_at_ms = Some(now_ms);
     request.updated_at_ms = now_ms;
     true
 }
@@ -2415,6 +2466,118 @@ fn evidence_gain_effective_delta(record: &EvidenceGainRecord) -> Option<f64> {
     delta.is_finite().then_some(delta)
 }
 
+fn evidence_gain_is_independently_accepted(record: &EvidenceGainRecord) -> bool {
+    let nonempty = |value: &str| !value.trim().is_empty();
+    let (
+        Some(coverage_event_id),
+        Some(coverage_source_event_id),
+        Some(coverage_profile_id),
+        Some(coverage_source_profile_id),
+        Some(coverage_source_profile_version),
+        Some(coverage_attempt_started_at_ms),
+        Some(coverage_observed_at_ms),
+        Some(reconciliation_event_id),
+        Some(reconciliation_source_event_id),
+        Some(reconciliation_profile_id),
+        Some(reconciliation_opportunity_id),
+        Some(reconciliation_observed_at_ms),
+        Some(match_ledger_epoch),
+        Some(financial_evidence_epoch),
+        Some(observed_max_cursor),
+        Some(profile_id),
+        Some(profile_version),
+        Some(source_event_id),
+        Some(trade_id),
+        Some(episode_id),
+        Some(cohort_id),
+        Some(request_id),
+        Some(request_attempt),
+    ) = (
+        record.coverage_event_id.as_deref(),
+        record.coverage_source_event_id.as_deref(),
+        record.coverage_profile_id.as_deref(),
+        record.coverage_source_profile_id.as_deref(),
+        record.coverage_source_profile_version,
+        record.coverage_attempt_started_at_ms,
+        record.coverage_observed_at_ms,
+        record.reconciliation_event_id.as_deref(),
+        record.reconciliation_source_event_id.as_deref(),
+        record.reconciliation_profile_id.as_deref(),
+        record.reconciliation_opportunity_id.as_deref(),
+        record.reconciliation_observed_at_ms,
+        record.reconciliation_match_ledger_epoch.as_deref(),
+        record.reconciliation_financial_evidence_epoch.as_deref(),
+        record.reconciliation_observed_max_cursor,
+        record.profile_id.as_deref(),
+        record.profile_version,
+        record.source_event_id.as_deref(),
+        record.trade_id.as_deref(),
+        record.episode_id.as_deref(),
+        record.evidence_cohort_id.as_deref(),
+        record.evidence_request_id.as_deref(),
+        record.evidence_request_attempt,
+    )
+    else {
+        return false;
+    };
+    record.schema_version == 3
+        && record.eligibility_status == "accepted"
+        && record.new_coverage_observed
+        && record.coverage_after_status == "fresh"
+        && record.cost_status == "complete"
+        && record.reconciliation_status == "reconciled"
+        && evidence_gain_effective_delta(record).is_some_and(|delta| delta > 0.0)
+        && nonempty(coverage_event_id)
+        && nonempty(coverage_source_event_id)
+        && nonempty(reconciliation_event_id)
+        && nonempty(reconciliation_source_event_id)
+        && coverage_event_id != reconciliation_event_id
+        && nonempty(coverage_profile_id)
+        && coverage_profile_id == coverage_source_profile_id
+        && coverage_profile_id == profile_id
+        && profile_version == coverage_source_profile_version
+        && reconciliation_profile_id == coverage_profile_id
+        && nonempty(cohort_id)
+        && nonempty(request_id)
+        && request_attempt > 0
+        && nonempty(trade_id)
+        && nonempty(episode_id)
+        && nonempty(reconciliation_opportunity_id)
+        && source_event_id == coverage_source_event_id
+        && strategy::LiveStrategyEventIdentity::from_source_event_id(coverage_source_event_id)
+            .event_id
+            == reconciliation_source_event_id
+        && coverage_attempt_started_at_ms <= coverage_observed_at_ms
+        && coverage_observed_at_ms > 0
+        && reconciliation_observed_at_ms > 0
+        && nonempty(match_ledger_epoch)
+        && nonempty(financial_evidence_epoch)
+        && observed_max_cursor > 0
+}
+
+fn project_evidence_gain_record(mut record: EvidenceGainRecord) -> EvidenceGainRecord {
+    if record.eligibility_status == "accepted" && !evidence_gain_is_independently_accepted(&record)
+    {
+        record.eligibility_status = "blocked".into();
+        let reason = if record.schema_version < 3
+            || record.coverage_event_id.is_none()
+            || record.reconciliation_event_id.is_none()
+        {
+            "legacy_unlinked_accepted_record"
+        } else {
+            "invalid_independent_acceptance_provenance"
+        };
+        if !record
+            .blocked_reasons
+            .iter()
+            .any(|existing| existing == reason)
+        {
+            record.blocked_reasons.push(reason.into());
+        }
+    }
+    record
+}
+
 fn evidence_gain_summary<'a>(
     records: impl IntoIterator<Item = &'a EvidenceGainRecord>,
 ) -> EvidenceGainSummary {
@@ -2437,11 +2600,7 @@ fn evidence_gain_summary<'a>(
             observed_positive_effective_sample_gain_records += 1;
             observed_positive_effective_sample_delta += delta.unwrap_or_default();
         }
-        let independently_accepted = record.new_coverage_observed
-            && record.cost_status == "complete"
-            && record.reconciliation_status == "reconciled"
-            && record.eligibility_status == "accepted"
-            && delta.is_some_and(|value| value > 0.0);
+        let independently_accepted = evidence_gain_is_independently_accepted(record);
         if independently_accepted {
             independently_accepted_gain_records += 1;
             independently_accepted_effective_sample_delta += delta.unwrap_or_default();
@@ -2514,12 +2673,18 @@ async fn get_evidence_gains(
     let total_count = matching.len();
     let records = matching.into_iter().take(limit).collect::<Vec<_>>();
     let omitted_count = total_count.saturating_sub(records.len());
-    let next = if omitted_count > 0 {
-        records.last()
+    let (next_before_observed_at_ms, next_before_record_id) = if omitted_count > 0 {
+        records.last().map_or((None, None), |record| {
+            (Some(record.observed_at_ms), Some(record.record_id.clone()))
+        })
     } else {
-        None
+        (None, None)
     };
     let summary = evidence_gain_summary(&records);
+    let records = records
+        .into_iter()
+        .map(project_evidence_gain_record)
+        .collect::<Vec<_>>();
     Ok(Json(EvidenceGainsResponse {
         schema_version: 1,
         as_of_ms,
@@ -2536,8 +2701,8 @@ async fn get_evidence_gains(
         retained_window_summary_scope: "all currently retained evidence-gain records matching since_ms, independent of page cursor; not all ScoutOutcome events",
         retention_limit: MAX_EVIDENCE_GAIN_RECORDS,
         retention_overflowed: state.evidence_gain_records_overflowed,
-        next_before_observed_at_ms: next.map(|record| record.observed_at_ms),
-        next_before_record_id: next.map(|record| record.record_id.clone()),
+        next_before_observed_at_ms,
+        next_before_record_id,
         summary,
         retained_window_summary,
         records,
@@ -2558,13 +2723,36 @@ mod evidence_gain_api_tests {
         reconciliation_status: &str,
         eligibility_status: &str,
     ) -> EvidenceGainRecord {
+        let accepted = eligibility_status == "accepted";
+        let source_event_id = format!("source-{record_id}");
+        let trade_id = format!("trade-{record_id}");
+        let episode_id = format!("episode-{record_id}");
         EvidenceGainRecord {
-            schema_version: 2,
+            schema_version: if accepted { 3 } else { 2 },
             record_id: record_id.to_owned(),
             outcome_event_id: format!("event-{record_id}"),
-            source_event_id: Some(format!("source-{record_id}")),
-            trade_id: None,
-            episode_id: Some(format!("episode-{record_id}")),
+            coverage_event_id: Some(format!("scout-{record_id}")),
+            coverage_source_event_id: Some(source_event_id.clone()),
+            coverage_profile_id: Some("profile-1".to_owned()),
+            coverage_source_profile_id: Some("profile-1".to_owned()),
+            coverage_source_profile_version: Some(1),
+            coverage_attempt_started_at_ms: Some(observed_at_ms - 1),
+            coverage_observed_at_ms: Some(observed_at_ms),
+            reconciliation_event_id: accepted.then(|| format!("closed-{record_id}")),
+            reconciliation_source_event_id: accepted.then(|| {
+                strategy::LiveStrategyEventIdentity::from_source_event_id(&source_event_id).event_id
+            }),
+            reconciliation_profile_id: accepted.then(|| "profile-1".to_owned()),
+            reconciliation_opportunity_id: accepted.then(|| format!("opportunity-{record_id}")),
+            reconciliation_observed_at_ms: accepted.then_some(observed_at_ms + 1),
+            reconciliation_match_ledger_epoch: accepted.then(|| "match-epoch".to_owned()),
+            reconciliation_financial_evidence_epoch: accepted.then(|| "financial-epoch".to_owned()),
+            reconciliation_observed_max_cursor: accepted.then_some(10),
+            coverage_blocked_reasons: vec![],
+            reconciliation_blocked_reasons: vec![],
+            source_event_id: Some(source_event_id),
+            trade_id: accepted.then_some(trade_id),
+            episode_id: Some(episode_id),
             profile_id: Some("profile-1".to_owned()),
             profile_hash: Some("hash-1".to_owned()),
             profile_version: Some(1),
@@ -2586,7 +2774,7 @@ mod evidence_gain_api_tests {
             cost_status: cost_status.to_owned(),
             reconciliation_status: reconciliation_status.to_owned(),
             eligibility_status: eligibility_status.to_owned(),
-            blocked_reasons: if eligibility_status == "accepted" {
+            blocked_reasons: if accepted {
                 Vec::new()
             } else {
                 vec!["reconciliation_unknown".to_owned()]
@@ -2805,6 +2993,77 @@ mod evidence_gain_api_tests {
             1
         );
         assert!(!response.retention_overflowed);
+    }
+
+    #[tokio::test]
+    async fn legacy_accepted_shaped_record_is_reblocked_in_detail_and_excluded_from_summaries() {
+        let mut serialized = serde_json::to_value(record(
+            "legacy-accepted",
+            100,
+            Some(0.8),
+            Some(1.2),
+            true,
+            "complete",
+            "reconciled",
+            "accepted",
+        ))
+        .unwrap();
+        serialized["schema_version"] = serde_json::json!(2);
+        for field in [
+            "coverage_event_id",
+            "coverage_source_event_id",
+            "coverage_profile_id",
+            "coverage_source_profile_id",
+            "coverage_source_profile_version",
+            "coverage_attempt_started_at_ms",
+            "coverage_observed_at_ms",
+            "reconciliation_event_id",
+            "reconciliation_source_event_id",
+            "reconciliation_profile_id",
+            "reconciliation_opportunity_id",
+            "reconciliation_observed_at_ms",
+            "reconciliation_match_ledger_epoch",
+            "reconciliation_financial_evidence_epoch",
+            "reconciliation_observed_max_cursor",
+            "coverage_blocked_reasons",
+            "reconciliation_blocked_reasons",
+        ] {
+            serialized.as_object_mut().unwrap().remove(field);
+        }
+        let legacy: EvidenceGainRecord = serde_json::from_value(serialized).unwrap();
+        assert_eq!(legacy.schema_version, 2);
+        assert_eq!(legacy.eligibility_status, "accepted");
+
+        let service = service(vec![legacy], false);
+        let response = get_evidence_gains(
+            State(service.clone()),
+            Query(EvidenceGainPageQuery::default()),
+        )
+        .await
+        .unwrap()
+        .0;
+
+        assert_eq!(response.total_count, 1, "legacy history remains retained");
+        assert_eq!(response.records.len(), 1);
+        assert_eq!(response.records[0].eligibility_status, "blocked");
+        assert!(
+            response.records[0]
+                .blocked_reasons
+                .contains(&"legacy_unlinked_accepted_record".to_owned())
+        );
+        assert_eq!(response.summary.independently_accepted_gain_records, 0);
+        assert_eq!(
+            response
+                .retained_window_summary
+                .independently_accepted_gain_records,
+            0
+        );
+        assert_eq!(response.summary.blocked_or_unreconciled_records, 1);
+        let state = service.state.lock().await;
+        assert_eq!(
+            state.evidence_gain_records["legacy-accepted"].eligibility_status, "accepted",
+            "projection must preserve the original retained row"
+        );
     }
 }
 

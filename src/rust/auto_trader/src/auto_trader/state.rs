@@ -1,5 +1,7 @@
 #[derive(Clone)]
 struct AutoTraderState {
+    #[cfg(any(feature = "benchmark-support", test))]
+    benchmark_clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
     latest_live_strategy_signals: Arc<Mutex<BTreeMap<(String, String), Vec<Signal>>>>,
     strategy_diagnostic: Arc<std::sync::Mutex<Vec<StrategyDiagnostic>>>,
     latest_strategy_blockers: Arc<std::sync::Mutex<BTreeMap<String, StrategyBlocker>>>,
@@ -63,6 +65,16 @@ struct AutoTraderState {
     dated_carry: Arc<Mutex<DatedCarryBook>>,
     dated_carry_work_lock: Arc<Mutex<()>>,
     dated_carry_path: PathBuf,
+}
+
+impl AutoTraderState {
+    pub(super) fn now_ms(&self) -> u64 {
+        #[cfg(any(feature = "benchmark-support", test))]
+        if let Some(clock) = &self.benchmark_clock {
+            return clock();
+        }
+        current_time_ms()
+    }
 }
 
 #[derive(Clone)]

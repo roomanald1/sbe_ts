@@ -308,6 +308,68 @@ fn maker_fill_strategy_decision(order: &TraderOrder) -> Option<serde_json::Value
     Some(decision.clone())
 }
 
+fn maker_fill_exit_parameter_provenance(
+    order: &TraderOrder,
+    lifecycle_identity: Option<&CanonicalLifecycleIdentity>,
+) -> Option<serde_json::Value> {
+    let snapshot = order.revalidation_snapshot.as_ref()?;
+    let profile_id = snapshot
+        .profile_id
+        .as_deref()
+        .filter(|value| !value.is_empty())?;
+    let profile_version = snapshot.profile_version.filter(|value| *value > 0)?;
+    let identity = lifecycle_identity?;
+    if snapshot.symbol != order.symbol
+        || snapshot.strategy != order.strategy.as_deref().unwrap_or("unattributed")
+        || snapshot.event_identity_version != Some(1)
+        || snapshot.parameter_hash.as_deref() != Some(profile_id)
+        || identity.schema_version != 1
+        || identity.episode_id != snapshot.episode_id.as_deref().unwrap_or_default()
+        || identity.profile_id.as_deref() != Some(profile_id)
+        || identity.profile_version != Some(profile_version)
+    {
+        return None;
+    }
+    let recovery = snapshot.submission_recovery_context.as_ref()?;
+    if recovery["schema_version"].as_u64() != Some(1) {
+        return None;
+    }
+    let decision = maker_fill_strategy_decision(order)?;
+    if decision["learning_profile_id"].as_str() != Some(profile_id)
+        || decision["learning_profile_version"].as_u64() != Some(profile_version)
+    {
+        return None;
+    }
+    let provenance = recovery.get("exit_parameter_provenance")?;
+    if provenance["schema_version"].as_u64() != Some(1)
+        || provenance["profile_id"].as_str() != Some(profile_id)
+        || provenance["profile_version"].as_u64() != Some(profile_version)
+        || provenance["selected_parameter_profile_id"].as_str() != Some(profile_id)
+        || provenance["selected_parameter_profile_version"].as_u64() != Some(profile_version)
+    {
+        return None;
+    }
+    Some(provenance.clone())
+}
+
+fn attach_maker_fill_exit_parameter_provenance(
+    position: &mut TraderPosition,
+    decision_id: &str,
+    provenance: Option<&serde_json::Value>,
+) {
+    if position.entry_decision_id.as_deref() != Some(decision_id) {
+        return;
+    }
+    let Some(provenance) = provenance else {
+        return;
+    };
+    match position.exit_parameter_provenance.as_ref() {
+        None => position.exit_parameter_provenance = Some(provenance.clone()),
+        Some(existing) if existing == provenance => {}
+        Some(_) => {}
+    }
+}
+
 fn apply_maker_entry_fill_evidence(
     position: &mut TraderPosition,
     evidence: Option<&(serde_json::Value, serde_json::Value)>,
@@ -413,6 +475,8 @@ async fn reconcile_maker_fills(
                 .as_deref()
                 .and_then(|decision_id| canonical_lifecycle_links.get(decision_id));
             let strategy_decision = maker_fill_strategy_decision(&order);
+            let exit_parameter_provenance =
+                maker_fill_exit_parameter_provenance(&order, lifecycle_identity);
             let maker_entry_evidence =
                 authoritative_maker_entry_fill_response(&order, &fill, lifecycle_identity);
             let execution_kind = order
@@ -459,6 +523,17 @@ async fn reconcile_maker_fills(
                 None,
                 None,
             );
+            if let Some(decision_id) = order.decision_id.as_deref() {
+                if let Some(position) = strategy_positions.get_mut(&order.symbol).and_then(|lots| {
+                    lots.get_mut(order.strategy.as_deref().unwrap_or("unattributed"))
+                }) {
+                    attach_maker_fill_exit_parameter_provenance(
+                        position,
+                        decision_id,
+                        exit_parameter_provenance.as_ref(),
+                    );
+                }
+            }
             if order.exploratory && order.purpose == "signal" {
                 if let Some(position) = strategy_positions.get_mut(&order.symbol).and_then(|lots| {
                     lots.get_mut(order.strategy.as_deref().unwrap_or("unattributed"))
@@ -789,6 +864,109 @@ mod maker_reconciliation_tests {
 
         order.revalidation_snapshot.as_mut().unwrap().event_id = Some("different-event".into());
         assert!(maker_fill_strategy_decision(&order).is_none());
+    }
+
+    fn maker_order_with_exit_provenance() -> TraderOrder {
+        let mut order = test_maker_order();
+        order.revalidation_snapshot = Some(
+            serde_json::from_value(serde_json::json!({
+                "symbol": "BTC-USDT",
+                "strategy": "live-vwap-dislocation",
+                "direction": "bullish",
+                "signal_timestamp_ms": 1_000,
+                "profile_id": "profile-1",
+                "profile_version": 2,
+                "parameter_hash": "profile-1",
+                "event_identity_version": 1,
+                "event_id": "worker-event-1",
+                "episode_id": "episode-1",
+                "submission_recovery_context": {
+                    "schema_version": 1,
+                    "signal": {
+                        "strategy_decision": {
+                            "live_worker_event_identity_version": 1,
+                            "live_worker_event_id": "worker-event-1",
+                            "live_worker_episode_id": "episode-1",
+                            "learning_profile_id": "profile-1",
+                            "learning_profile_version": 2
+                        }
+                    },
+                    "exit_parameter_provenance": {
+                        "schema_version": 1,
+                        "profile_id": "profile-1",
+                        "profile_version": 2,
+                        "selected_parameter_profile_id": "profile-1",
+                        "selected_parameter_profile_version": 2,
+                        "trailing_protection": {"source": "validated_exit_policy"}
+                    }
+                }
+            }))
+            .unwrap(),
+        );
+        order
+    }
+
+    #[test]
+    fn maker_fill_propagates_only_exact_saved_exit_provenance() {
+        let order = maker_order_with_exit_provenance();
+        let identity = test_lifecycle_identity();
+        let provenance = maker_fill_exit_parameter_provenance(&order, Some(&identity))
+            .expect("matching persisted worker/profile identity permits exact provenance");
+        let mut position = TraderPosition {
+            entry_decision_id: Some("decision-1".into()),
+            ..TraderPosition::default()
+        };
+        attach_maker_fill_exit_parameter_provenance(&mut position, "decision-1", Some(&provenance));
+        assert_eq!(position.exit_parameter_provenance, Some(provenance.clone()));
+
+        let mut missing = order.clone();
+        missing
+            .revalidation_snapshot
+            .as_mut()
+            .unwrap()
+            .submission_recovery_context
+            .as_mut()
+            .unwrap()["exit_parameter_provenance"] = serde_json::Value::Null;
+        assert!(maker_fill_exit_parameter_provenance(&missing, Some(&identity)).is_none());
+
+        let mut mismatched_profile = order.clone();
+        mismatched_profile
+            .revalidation_snapshot
+            .as_mut()
+            .unwrap()
+            .submission_recovery_context
+            .as_mut()
+            .unwrap()["exit_parameter_provenance"]["profile_id"] =
+            serde_json::json!("other-profile");
+        assert!(
+            maker_fill_exit_parameter_provenance(&mismatched_profile, Some(&identity)).is_none()
+        );
+
+        let mut mismatched_version = order.clone();
+        mismatched_version
+            .revalidation_snapshot
+            .as_mut()
+            .unwrap()
+            .submission_recovery_context
+            .as_mut()
+            .unwrap()["exit_parameter_provenance"]["profile_version"] = serde_json::json!(3);
+        assert!(
+            maker_fill_exit_parameter_provenance(&mismatched_version, Some(&identity)).is_none()
+        );
+
+        let mut mismatched_event = order.clone();
+        mismatched_event
+            .revalidation_snapshot
+            .as_mut()
+            .unwrap()
+            .event_id = Some("different-event".into());
+        assert!(maker_fill_exit_parameter_provenance(&mismatched_event, Some(&identity)).is_none());
+
+        let mut mismatched_lifecycle = test_lifecycle_identity();
+        mismatched_lifecycle.profile_version = Some(3);
+        assert!(
+            maker_fill_exit_parameter_provenance(&order, Some(&mismatched_lifecycle)).is_none()
+        );
     }
 
     #[test]

@@ -259,6 +259,52 @@ mod tests {
     }
 
     #[test]
+    fn configured_regime_threshold_overrides_learned_inheritance_and_probe_is_last() {
+        let strategy = Strategy::LiveMomentum;
+        let symbol = "BTC-USDT";
+        let base = StrategyParameterKey::MinimumMomentum.as_str();
+        let regime = StrategyParameterKey::MinimumMomentumTrend.as_str();
+        let learned = BTreeMap::from([(base.to_owned(), 0.003)]);
+        let base_override =
+            BTreeMap::from([(strategy_parameter_key(symbol, strategy, base), 0.005)]);
+
+        let inherited =
+            effective_parameter_values(strategy, symbol, &learned, &base_override, None);
+        assert_eq!(inherited[base], 0.005);
+        assert_eq!(inherited[regime], 0.005);
+
+        let regime_override = BTreeMap::from([
+            (strategy_parameter_key(symbol, strategy, base), 0.005),
+            (strategy_parameter_key(symbol, strategy, regime), 0.007),
+        ]);
+        let configured =
+            effective_parameter_values(strategy, symbol, &learned, &regime_override, None);
+        assert_eq!(configured[base], 0.005);
+        assert_eq!(configured[regime], 0.007);
+
+        let probed = effective_parameter_values(
+            strategy,
+            symbol,
+            &learned,
+            &regime_override,
+            Some((regime, 0.009)),
+        );
+        assert_eq!(probed[regime], 0.009);
+
+        let invalid_override =
+            BTreeMap::from([(strategy_parameter_key(symbol, strategy, base), 0.021)]);
+        let fallback =
+            effective_parameter_values(strategy, symbol, &learned, &invalid_override, None);
+        assert_eq!(fallback[base], 0.003);
+        assert_eq!(fallback[regime], 0.003);
+
+        let defaults =
+            effective_parameter_values(strategy, symbol, &BTreeMap::new(), &BTreeMap::new(), None);
+        assert_eq!(defaults[base], 0.0);
+        assert_eq!(defaults[regime], 0.0);
+    }
+
+    #[test]
     fn confidence_edge_is_bounded_and_empty_samples_are_neutral() {
         assert_eq!(confident_win_rate_edge(0, 0), 0.0);
         assert!(confident_win_rate_edge(10, 10) <= 1.0);

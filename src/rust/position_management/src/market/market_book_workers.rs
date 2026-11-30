@@ -1,7 +1,7 @@
 async fn expire_orders_loop(store: Arc<PositionStore>) {
     loop {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        let Ok(now) = now_ms() else {
+        let Ok(now) = store.now_ms() else {
             continue;
         };
         let mut ledger = store.ledger.lock().await;
@@ -43,7 +43,7 @@ async fn barrier_order_loop(store: Arc<PositionStore>) {
             continue;
         }
         let marks = store.market_marks_snapshot();
-        let Ok(now) = now_ms() else {
+        let Ok(now) = store.now_ms() else {
             continue;
         };
         for barrier in barriers {

@@ -23,6 +23,9 @@ const MAX_CANDIDATES_PER_PARAMETER: usize = 16;
 const MIN_POST_EXIT_PATH_SAMPLES: usize = 10;
 const MIN_HORIZON_COVERAGE_PERCENT: u64 = 80;
 const MAX_POST_EXIT_PATH_GAP_PERCENT: u64 = 20;
+// AutoTrader persists post-exit observations at 60s and declares a 120s
+// maximum gap; pre-exit replay remains subject to the 1s executable-path rule.
+const MAX_DURABLE_POST_EXIT_SAMPLE_GAP_MS: u64 = 120_000;
 const MAX_COUNTERFACTUAL_EXIT_FEE_RATE: f64 = 0.1;
 const MS_PER_DAY: f64 = 86_400_000.0;
 
@@ -2708,6 +2711,15 @@ impl DurableTradeWhatIfReplay {
         let Some(max_age) = sample["freshness_max_age_ms"].as_u64() else {
             return false;
         };
+        let post_exit_gap_policy_applies = timestamp > self.exit_timestamp_ms
+            || self
+                .previous_timestamp_ms
+                .is_some_and(|previous| previous > self.exit_timestamp_ms);
+        let maximum_sample_gap_ms = if post_exit_gap_policy_applies {
+            MAX_DURABLE_POST_EXIT_SAMPLE_GAP_MS
+        } else {
+            1_000
+        };
         if timestamp == 0
             || timestamp > self.context["observed_at_ms"].as_u64().unwrap_or_default()
             || sequence == 0
@@ -2728,7 +2740,7 @@ impl DurableTradeWhatIfReplay {
                 .is_none_or(|cursor| cursor == 0)
             || !valid_evidence_identifier(sample["quote_source_record_id"].as_str())
             || self.previous_timestamp_ms.is_some_and(|previous| {
-                timestamp <= previous || timestamp.saturating_sub(previous) > 1_000
+                timestamp <= previous || timestamp.saturating_sub(previous) > maximum_sample_gap_ms
             })
             || self
                 .previous_sequence
@@ -5260,6 +5272,122 @@ mod tests {
                 candidate,
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn durable_what_if_gap_boundary_is_one_second_pre_exit_and_120_seconds_post_exit() {
+        let (base_context, base_metadata, fixture_samples, candidate) = durable_what_if_fixture();
+        let entry_timestamp_ms = base_context["entry_context"]["timestamp_ms"]
+            .as_u64()
+            .unwrap();
+        let exit_timestamp_ms = entry_timestamp_ms + 2_000;
+        let horizon_ms = 30 * 60_000_u64;
+        let prepare = |timestamps: &[u64]| {
+            let mut context = base_context.clone();
+            context["exit_timestamp_ms"] = serde_json::json!(exit_timestamp_ms);
+            context["horizon_ms"] = serde_json::json!(horizon_ms);
+            context["observed_at_ms"] = serde_json::json!(exit_timestamp_ms + horizon_ms);
+            context["pre_exit_price_path_evidence"]["threshold_crossings"] =
+                Value::Array(Vec::new());
+            context["exit_fill_evidence"]["fills"][0]["timestamp_ms"] =
+                serde_json::json!(exit_timestamp_ms);
+            context["counterfactual_exit_fee_attribution"]["exit_fee_schedule_ref"]["timestamp_ms"] =
+                serde_json::json!(exit_timestamp_ms);
+            let mut metadata = base_metadata.clone();
+            metadata["sample_count"] = serde_json::json!(timestamps.len());
+            let replay = DurableTradeWhatIfReplay::new(
+                &context,
+                &metadata,
+                "fixture-candidate",
+                "v1",
+                candidate,
+            )
+            .expect("boundary fixture retains valid replay lineage");
+            let samples = timestamps
+                .iter()
+                .enumerate()
+                .map(|(index, timestamp)| {
+                    let mut sample = fixture_samples[0].clone();
+                    let sequence = index as u64 + 1;
+                    sample["timestamp"] = serde_json::json!(timestamp);
+                    sample["sequence"] = serde_json::json!(sequence);
+                    sample["source_updated_at_ms"] = serde_json::json!(timestamp.saturating_sub(1));
+                    sample["quote_source_cursor"] = serde_json::json!(sequence);
+                    sample["quote_source_record_id"] =
+                        serde_json::json!(format!("fixture-boundary-row-{sequence}"));
+                    sample
+                })
+                .collect::<Vec<_>>();
+            (replay, samples)
+        };
+
+        let (mut pre_exit_at_limit, pre_exit_at_limit_samples) = prepare(&[
+            entry_timestamp_ms,
+            entry_timestamp_ms + 1_000,
+            exit_timestamp_ms,
+        ]);
+        for sample in &pre_exit_at_limit_samples {
+            assert!(
+                pre_exit_at_limit.push_sample(sample),
+                "sample sequence {} at {}: exact exit-boundary quote remains under the pre-exit one-second limit",
+                sample["sequence"],
+                sample["timestamp"]
+            );
+        }
+
+        let (mut exit_boundary_over_limit, exit_boundary_samples) = prepare(&[
+            entry_timestamp_ms,
+            entry_timestamp_ms + 999,
+            exit_timestamp_ms,
+        ]);
+        assert!(exit_boundary_over_limit.push_sample(&exit_boundary_samples[0]));
+        assert!(exit_boundary_over_limit.push_sample(&exit_boundary_samples[1]));
+        assert!(
+            !exit_boundary_over_limit.push_sample(&exit_boundary_samples[2]),
+            "the exact exit timestamp does not switch to the coarser post-exit allowance"
+        );
+
+        let (mut pre_exit_over_limit, pre_exit_over_limit_samples) =
+            prepare(&[entry_timestamp_ms, entry_timestamp_ms + 1_001]);
+        assert!(pre_exit_over_limit.push_sample(&pre_exit_over_limit_samples[0]));
+        assert!(
+            !pre_exit_over_limit.push_sample(&pre_exit_over_limit_samples[1]),
+            "pre-exit gaps above one second remain unavailable"
+        );
+
+        let (mut post_exit_at_limit, post_exit_at_limit_samples) = prepare(&[
+            entry_timestamp_ms,
+            entry_timestamp_ms + 1_000,
+            exit_timestamp_ms,
+            exit_timestamp_ms + MAX_DURABLE_POST_EXIT_SAMPLE_GAP_MS,
+        ]);
+        for sample in &post_exit_at_limit_samples {
+            assert!(
+                post_exit_at_limit.push_sample(sample),
+                "sample sequence {} at {}: the declared 120-second post-exit gap is accepted",
+                sample["sequence"],
+                sample["timestamp"]
+            );
+        }
+
+        let (mut post_exit_over_limit, post_exit_over_limit_samples) = prepare(&[
+            entry_timestamp_ms,
+            entry_timestamp_ms + 1_000,
+            exit_timestamp_ms,
+            exit_timestamp_ms + MAX_DURABLE_POST_EXIT_SAMPLE_GAP_MS + 1,
+        ]);
+        for sample in &post_exit_over_limit_samples[..3] {
+            assert!(
+                post_exit_over_limit.push_sample(sample),
+                "sample sequence {} at {}: pre-exit and boundary rows remain valid",
+                sample["sequence"],
+                sample["timestamp"]
+            );
+        }
+        assert!(
+            !post_exit_over_limit.push_sample(&post_exit_over_limit_samples[3]),
+            "post-exit gaps above the durable 120-second contract remain unavailable"
         );
     }
 

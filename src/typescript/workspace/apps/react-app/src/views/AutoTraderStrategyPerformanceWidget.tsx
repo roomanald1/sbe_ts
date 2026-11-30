@@ -1316,7 +1316,7 @@ export function AutoTraderStrategyPerformanceWidget({
             ? 'Refreshing outcomes'
             : viewState.sourceView === 'scouts'
               ? `${scoutOutcomeCount.toLocaleString()} raw Scout outcomes`
-              : `${closedRows.length} returned closed audit rows · ${performanceTimeRangeLabel(viewState.performanceTimeRange)}`}
+              : `${closedRows.length} returned closed audit rows · Strict closed rows ${evidenceSummary.strictRows.toLocaleString()} · Exploratory closed rows ${evidenceSummary.exploratoryRows.toLocaleString()} · ${performanceTimeRangeLabel(viewState.performanceTimeRange)}`}
         </OperatorStatus>
       </div>
       {viewState.sourceView === 'autotrader' && (

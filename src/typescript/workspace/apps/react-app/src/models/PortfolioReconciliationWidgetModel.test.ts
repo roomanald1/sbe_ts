@@ -46,6 +46,66 @@ describe('PortfolioReconciliationWidgetModel', () => {
     model.stop();
   });
 
+  it('follows interval cursors until complete history is returned', async () => {
+    const requestedPaths: string[] = [];
+    const model = new PortfolioReconciliationWidgetModel(async (path) => {
+      requestedPaths.push(path);
+      if (path.includes('financial-snapshot'))
+        return response({ account: { cash: 1 } });
+      if (path.includes('after_cursor=250'))
+        return response({
+          coverage: 'pm_internal_complete',
+          truncated: false,
+          next_cursor: 300,
+          intervals: [{ evidence_id: 'second' }],
+        });
+      return response({
+        coverage: 'truncated',
+        truncated: true,
+        next_cursor: 250,
+        intervals: [{ evidence_id: 'first' }],
+      });
+    });
+    await model.refresh();
+    assert.equal(requestedPaths.length, 3);
+    assert.ok(
+      requestedPaths.includes(
+        '/positions/portfolio-evidence/intervals?limit=250&after_cursor=250',
+      ),
+    );
+    assert.deepEqual(
+      model.state$.value.intervals.map(({ evidenceId }) => evidenceId),
+      ['first', 'second'],
+    );
+    assert.equal(model.state$.value.intervalCoverage, 'pm_internal_complete');
+    assert.equal(model.state$.value.truncated, false);
+    assert.equal(model.state$.value.dataStatus, 'available');
+    model.stop();
+  });
+
+  it('retains accumulated intervals and partial status when a continuation fails', async () => {
+    const model = new PortfolioReconciliationWidgetModel(async (path) => {
+      if (path.includes('financial-snapshot'))
+        return response({ account: { cash: 1 } });
+      if (path.includes('after_cursor=250')) return response({}, 503);
+      return response({
+        coverage: 'truncated',
+        truncated: true,
+        next_cursor: 250,
+        intervals: [{ evidence_id: 'first' }],
+      });
+    });
+    await model.refresh();
+    assert.deepEqual(
+      model.state$.value.intervals.map(({ evidenceId }) => evidenceId),
+      ['first'],
+    );
+    assert.equal(model.state$.value.truncated, true);
+    assert.equal(model.state$.value.dataStatus, 'partial');
+    assert.match(model.state$.value.intervalError ?? '', /503/);
+    model.stop();
+  });
+
   it('keeps PM completeness separate from independent reconciliation and contribution-adjusted returns', () => {
     const result = projectPortfolioIntervals({
       coverage: 'pm_internal_complete',

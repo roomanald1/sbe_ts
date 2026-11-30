@@ -125,6 +125,17 @@ async fn submit_position_exit_order(
         .lifecycle_identity
         .as_ref()
         .or(lifecycle_identity.as_ref());
+    let reconciliation_fill_complete = response["filled_quantity"]
+        .as_f64()
+        .is_some_and(|filled| filled.is_finite() && filled + 1e-12 >= quantity);
+    let independent_reconciliation = if reconciliation_fill_complete {
+        match canonical_lifecycle_identity {
+            Some(identity) => fetch_independent_closed_trade_reconciliation(identity).await,
+            None => None,
+        }
+    } else {
+        None
+    };
     let mut settings = state.settings.lock().await;
     let filled = response["filled_quantity"].as_f64().unwrap_or(0.0);
     let average_price = response["average_execution_price"].as_f64();
@@ -203,7 +214,7 @@ async fn submit_position_exit_order(
                 &symbol,
                 &strategy_key,
                 &position,
-                current_time_ms(),
+                state.now_ms(),
             );
         }
         if !position.scout_entry
@@ -241,7 +252,7 @@ async fn submit_position_exit_order(
                     let context = build_trade_replay_context(
                         &symbol,
                         position.entry_timestamp_ms,
-                        current_time_ms(),
+                        state.now_ms(),
                         if position.quantity > 0.0 {
                             "long"
                         } else {
@@ -260,6 +271,7 @@ async fn submit_position_exit_order(
                         &response,
                         canonical_lifecycle_identity,
                         trade_key,
+                        independent_reconciliation.clone(),
                     ))
                 });
             authoritative_outcome_lineage_complete =
@@ -356,10 +368,7 @@ async fn submit_position_exit_order(
         }
     }
     if let Some(decision_id) = entry_decision_id {
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64;
+        let now = state.now_ms();
         let mut payload = position_exit_audit_payload(
             &decision_id,
             now,
@@ -392,6 +401,10 @@ async fn submit_position_exit_order(
         );
         payload["authoritative_outcome_lineage_complete"] =
             serde_json::json!(authoritative_outcome_lineage_complete);
+        payload["independent_reconciliation"] = independent_reconciliation
+            .as_ref()
+            .map(|receipt| serde_json::to_value(receipt).unwrap_or(serde_json::Value::Null))
+            .unwrap_or(serde_json::Value::Null);
         if payload["trade_closed"].as_bool() == Some(true)
             && !authoritative_outcome_lineage_complete
         {
@@ -399,7 +412,8 @@ async fn submit_position_exit_order(
         }
         if payload["trade_closed"].as_bool() == Some(true) {
             let mut settings = state.settings.lock().await;
-            let post_exit_event_id = queue_post_exit_observation(&mut settings, &payload);
+            let post_exit_event_id =
+                queue_post_exit_observation(&mut settings, &payload, state.now_ms());
             request_settings_persist(state)?;
             drop(settings);
             if let Some(event_id) = post_exit_event_id {

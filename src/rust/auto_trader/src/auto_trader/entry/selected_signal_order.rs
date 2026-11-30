@@ -400,7 +400,7 @@ async fn submit_selected_signal(
         .as_deref()
         .and_then(Strategy::from_name)
         .filter(|kind| !kind.is_dated_carry())
-        .and_then(|kind| validated_strategy_entry_edge(signal, kind).ok());
+        .and_then(|kind| validated_strategy_entry_edge_at(signal, kind, request.now_ms).ok());
     let contextual_net_edge = exploratory_contextual_net_edge(&exploration_risk_adjustment);
     let reducing_rebalance = signal.direction == "bearish"
         && is_portfolio_rebalance_signal(
@@ -522,10 +522,7 @@ async fn submit_selected_signal(
         }
         settings.last_risk_note.push_str(&note);
     }
-    let now_timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
+    let now_timestamp = request.now_ms;
     let timestamp = next_unique_order_timestamp(now_timestamp);
     let max_signal_age_ms = signal_max_age_seconds(signal) * 1_000;
     if timestamp.saturating_sub(signal.timestamp) > max_signal_age_ms {
@@ -682,11 +679,7 @@ async fn submit_selected_signal(
                         signal,
                         request.exploratory,
                         now_ms,
-                    ) - allocated_notional_for_candidate(
-                        &settings,
-                        strategy_key,
-                        &signal.symbol,
-                    )
+                    ) - allocated_notional_for_candidate(&settings, strategy_key, &signal.symbol)
                 }
             })
             .unwrap_or(f64::INFINITY);

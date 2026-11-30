@@ -11,7 +11,7 @@ use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     pin::Pin,
     sync::{Arc, Mutex as StdMutex, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use strategy::{
     MAX_REPLAY_SIGNALS, ScoutCandidateBatch, ScoutCandidateBatchDurableResult,
@@ -2200,6 +2200,7 @@ impl ScoutCoordinator {
                 signal_json["strategy_candidate"] = serde_json::json!(true);
                 signal_json["strategy_decision"] = context
                     .entry_walk_forward_evidence
+                    .as_ref()
                     .map(|evidence| serde_json::json!({"strategy_walk_forward": evidence}))
                     .unwrap_or(serde_json::Value::Null);
                 signal_json["market_regime"] = serde_json::Value::Null;
@@ -2454,6 +2455,7 @@ impl ScoutCoordinator {
                 let request_id = command.request_id.clone();
                 async move {
                     let worker_request_id = format!("{request_id}:{}", strategy.as_str());
+                    let started = Instant::now();
                     let result = match endpoint {
                         Some(endpoint) => {
                             coordinator
@@ -2475,12 +2477,20 @@ impl ScoutCoordinator {
                             strategy.as_str()
                         )),
                     };
-                    result.unwrap_or_else(|error| ScoutWorkerRouteResult {
-                        request_id: worker_request_id,
-                        strategy,
-                        status: 503,
-                        body: serde_json::json!({"error": error.to_string()}),
-                    })
+                    let elapsed_ms =
+                        u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                    result
+                        .map(|mut result| {
+                            result.elapsed_ms = Some(elapsed_ms);
+                            result
+                        })
+                        .unwrap_or_else(|error| ScoutWorkerRouteResult {
+                            request_id: worker_request_id,
+                            strategy,
+                            status: 503,
+                            body: serde_json::json!({"error": error.to_string()}),
+                            elapsed_ms: Some(elapsed_ms),
+                        })
                 }
             }))
             .buffer_unordered(MAX_SCOUT_WORKER_ROUTE_FANOUT)
@@ -2946,11 +2956,21 @@ impl ScoutCoordinator {
             });
         }
         let portfolio_intervals = fetch_position_manager_portfolio_intervals().await;
-        let replay = crate::scout_replay::build_paired_return_stream_with_portfolio_intervals(
+        let mut replay = crate::scout_replay::build_paired_return_stream_with_portfolio_intervals(
             &outcomes.body,
             &searches.body,
             &portfolio_intervals,
         );
+        let exact_profile_source_coverage = {
+            let state = self.state.state.lock().await;
+            crate::walk_forward_coverage::derive_walk_forward_source_coverage(
+                &state,
+                &replay,
+                &outcomes.body,
+                &searches.body,
+            )
+        };
+        replay["exactProfileSourceCoverage"] = exact_profile_source_coverage;
         self.persist_scout_replay_run(&replay).await?;
         Ok(ScoutCoordinatorRouteResult {
             request_id: request_id.to_owned(),
@@ -2964,10 +2984,25 @@ impl ScoutCoordinator {
             anyhow::bail!("Scout replay response has no stable run ID");
         };
         let mut state = self.state.state.lock().await;
+        let created_at_ms = crate::now_ms();
         if state.scout_replay_runs.contains_key(run_id) {
+            let coverage_changed = {
+                let existing = state.scout_replay_runs.get_mut(run_id).unwrap();
+                if existing["exactProfileSourceCoverage"] == replay["exactProfileSourceCoverage"] {
+                    false
+                } else {
+                    existing["exactProfileSourceCoverage"] =
+                        replay["exactProfileSourceCoverage"].clone();
+                    existing["coverageObservedAtMs"] = serde_json::json!(created_at_ms);
+                    true
+                }
+            };
+            if coverage_changed {
+                crate::persist(&self.state.path, &state)
+                    .map_err(|error| anyhow::anyhow!(error.1))?;
+            }
             return Ok(());
         }
-        let created_at_ms = crate::now_ms();
         state.scout_replay_runs.insert(
             run_id.to_owned(),
             serde_json::json!({
@@ -2976,8 +3011,10 @@ impl ScoutCoordinator {
                 "configVersion": replay["configVersion"],
                 "configHash": replay["configHash"],
                 "createdAtMs": created_at_ms,
+                "coverageObservedAtMs": created_at_ms,
                 "status": replay["status"],
                 "coverage": replay["coverage"],
+                "exactProfileSourceCoverage": replay["exactProfileSourceCoverage"],
                 "dependenceAwareInference": replay["dependenceAwareInference"],
                 "rollingOrigin": replay["rollingOrigin"],
             }),
@@ -3114,6 +3151,19 @@ fn aggregate_route_results(
         return aggregate_decision_funnel_route(command, results);
     }
     if path == "/outcomes" {
+        let worker_timings = results
+            .iter()
+            .filter_map(|result| {
+                let elapsed_ms = result.elapsed_ms?;
+                Some(serde_json::json!({
+                    "strategy": result.strategy.as_str(),
+                    "elapsedMs": elapsed_ms,
+                }))
+            })
+            .collect::<Vec<_>>();
+        let target_workers = results.len();
+        let failed_workers = results.iter().filter(|result| result.status >= 400).count();
+        let responded_workers = target_workers.saturating_sub(failed_workers);
         let errors = results
             .iter()
             .filter(|result| result.status >= 400)
@@ -3133,15 +3183,33 @@ fn aggregate_route_results(
             return ScoutCoordinatorRouteResult {
                 request_id: command.request_id,
                 status: 503,
-                body: serde_json::json!({"error": "No Scout workers returned outcomes", "workerErrors": errors}),
+                body: serde_json::json!({
+                    "error": "No Scout workers returned outcomes",
+                    "coverage": {
+                        "complete": false,
+                        "status": "incomplete",
+                        "targetWorkers": target_workers,
+                        "respondedWorkers": responded_workers,
+                        "failedWorkers": failed_workers,
+                    },
+                    "workerTimings": worker_timings,
+                    "workerErrors": errors,
+                }),
             };
         }
         let mut aggregated = aggregate_route_results_without_replay_failures(command, successful);
+        let complete = target_workers > 0 && failed_workers == 0;
+        aggregated.body["coverage"] = serde_json::json!({
+            "complete": complete,
+            "status": if complete { "complete" } else { "incomplete" },
+            "targetWorkers": target_workers,
+            "respondedWorkers": responded_workers,
+            "failedWorkers": failed_workers,
+        });
         if !errors.is_empty() {
-            aggregated.body["coverage"] =
-                serde_json::json!({"complete": false, "status": "incomplete"});
             aggregated.body["workerErrors"] = serde_json::Value::Array(errors);
         }
+        aggregated.body["workerTimings"] = serde_json::Value::Array(worker_timings);
         return aggregated;
     }
     if matches!(path, "/replay/outcomes" | "/replay/searches") {
@@ -4127,13 +4195,15 @@ fn walk_forward_evidence(
     let last_sample_timestamp_ms = samples.last()?.observed_at_ms;
     let statistics = crate::walk_forward_statistics::summarize_walk_forward_samples(samples);
     Some(strategy::StrategyWalkForwardEvidence {
-        evidence_contract_version: 2,
+        evidence_contract_version: 3,
         estimator: strategy::StrategyWalkForwardEstimator::CompletedOutcomeClusters,
         history_coverage: strategy::StrategyWalkForwardCoverage::Partial,
         cost_coverage: strategy::StrategyWalkForwardCoverage::Unknown,
         search_family_coverage: strategy::StrategyWalkForwardCoverage::Unknown,
         point_in_time_cutoff_timestamp_ms: Some(signal_timestamp_ms),
         final_holdout_status: strategy::StrategyWalkForwardValidationStatus::NotValidated,
+        validation_lineage: None,
+        independence_status: strategy::StrategyWalkForwardValidationStatus::NotValidated,
         oos_fold_count: 0,
         spa_p_value: None,
         sample_count: statistics.sample_count,
@@ -5082,7 +5152,11 @@ mod tests {
             "configHash":"fnv1a64:config",
             "status":"incomplete",
             "coverage":{"matchedPairs":2},
-            "rollingOrigin":{"folds":[{"foldIndex":0,"evaluationPairIds":["pair-1"]}]}
+            "rollingOrigin":{"folds":[{"foldIndex":0,"evaluationPairIds":["pair-1"]}]},
+            "exactProfileSourceCoverage":{
+                "schemaVersion":1,
+                "cohorts":[{"profileId":"profile-1","profileVersion":3,"historyCoverage":"partial","costCoverage":"partial","searchFamilyCoverage":"unknown"}]
+            }
         });
         coordinator.persist_scout_replay_run(&replay).await.unwrap();
         let state = crate::load_state(&path).unwrap();
@@ -5092,6 +5166,24 @@ mod tests {
         assert_eq!(
             run["rollingOrigin"]["folds"][0]["evaluationPairIds"][0],
             "pair-1"
+        );
+        assert_eq!(
+            run["exactProfileSourceCoverage"]["cohorts"][0]["profileId"],
+            "profile-1"
+        );
+        assert_eq!(run["coverageObservedAtMs"].as_u64().is_some(), true);
+        let mut refreshed_replay = replay.clone();
+        refreshed_replay["exactProfileSourceCoverage"]["cohorts"][0]["historyCoverage"] =
+            serde_json::json!("complete");
+        coordinator
+            .persist_scout_replay_run(&refreshed_replay)
+            .await
+            .unwrap();
+        let refreshed_state = crate::load_state(&path).unwrap();
+        assert_eq!(
+            refreshed_state.scout_replay_runs["scout-replay-v1-fnv1a64:test"]["exactProfileSourceCoverage"]
+                ["cohorts"][0]["historyCoverage"],
+            "complete"
         );
         let listed = coordinator
             .local_route(ScoutCoordinatorRouteCommand {
@@ -5107,6 +5199,10 @@ mod tests {
         assert_eq!(
             listed.body["runs"][0]["runId"],
             "scout-replay-v1-fnv1a64:test"
+        );
+        assert_eq!(
+            listed.body["runs"][0]["exactProfileSourceCoverage"]["cohorts"][0]["historyCoverage"],
+            "complete"
         );
         let _ = std::fs::remove_file(path);
     }
@@ -5190,12 +5286,14 @@ mod tests {
                     "groups": [{"key": "BTC-USDT / alpha"}],
                     "items": [{"request_id": "req-1", "candidate_id": "input:0"}]
                 }),
+                elapsed_ms: None,
             },
             ScoutWorkerRouteResult {
                 request_id: "funnel-aggregate-test:dated-futures-carry".into(),
                 strategy: Strategy::DatedCarry,
                 status: 503,
                 body: serde_json::json!({"error": "worker timeout"}),
+                elapsed_ms: None,
             },
         ];
 
@@ -5666,6 +5764,111 @@ mod tests {
     }
 
     #[test]
+    fn outcomes_fanout_reports_complete_and_partial_worker_coverage() {
+        let command = || ScoutCoordinatorRouteCommand {
+            request_id: "outcomes-coverage-test".into(),
+            strategy: None,
+            method: ScoutWorkerHttpMethod::Get,
+            path: "/outcomes?source=live&page=0&page_size=50".into(),
+            payload: serde_json::Value::Null,
+        };
+        let successful = |strategy: strategy::Strategy, decision_id| ScoutWorkerRouteResult {
+            request_id: format!("outcomes-coverage-test:{}", strategy.as_str()),
+            strategy,
+            status: 200,
+            body: serde_json::json!({
+                "rows": [{"decisionId": decision_id, "openedAt": 1, "strategy": strategy.as_str()}],
+                "summary": {"all": {"total": 1}, "live": {"total": 1}},
+                "learningRows": [],
+                "learningOutcomes": [],
+                "pendingParameterProbes": [],
+                "symbols": ["BTC-USDT"]
+            }),
+            elapsed_ms: Some(if strategy == Strategy::LiveMomentum {
+                12
+            } else {
+                37
+            }),
+        };
+
+        let complete = aggregate_route_results(
+            command(),
+            vec![
+                successful(Strategy::LiveMomentum, "decision-1"),
+                successful(Strategy::LiveTradeFlow, "decision-2"),
+            ],
+        );
+        assert_eq!(complete.status, 200);
+        assert_eq!(complete.body["coverage"]["complete"], true);
+        assert_eq!(complete.body["coverage"]["status"], "complete");
+        assert_eq!(complete.body["coverage"]["targetWorkers"], 2);
+        assert_eq!(complete.body["coverage"]["respondedWorkers"], 2);
+        assert_eq!(complete.body["coverage"]["failedWorkers"], 0);
+        assert!(complete.body.get("workerErrors").is_none());
+        assert_eq!(complete.body["workerTimings"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            complete.body["workerTimings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|timing| timing["strategy"] == "live-momentum")
+                .unwrap()["elapsedMs"],
+            12
+        );
+
+        let partial = aggregate_route_results(
+            command(),
+            vec![
+                successful(Strategy::LiveMomentum, "decision-1"),
+                ScoutWorkerRouteResult {
+                    request_id: "outcomes-coverage-test:live-trade-flow".into(),
+                    strategy: Strategy::LiveTradeFlow,
+                    status: 503,
+                    body: serde_json::json!({"error": "worker timeout"}),
+                    elapsed_ms: Some(81),
+                },
+            ],
+        );
+        assert_eq!(partial.status, 200);
+        assert_eq!(partial.body["coverage"]["complete"], false);
+        assert_eq!(partial.body["coverage"]["status"], "incomplete");
+        assert_eq!(partial.body["coverage"]["targetWorkers"], 2);
+        assert_eq!(partial.body["coverage"]["respondedWorkers"], 1);
+        assert_eq!(partial.body["coverage"]["failedWorkers"], 1);
+        assert_eq!(
+            partial.body["workerErrors"][0]["strategy"],
+            "live-trade-flow"
+        );
+        assert_eq!(partial.body["totalRows"], 1);
+        assert_eq!(
+            partial.body["workerTimings"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|timing| timing["strategy"] == "live-trade-flow")
+                .unwrap()["elapsedMs"],
+            81
+        );
+
+        let all_failed = aggregate_route_results(
+            command(),
+            vec![ScoutWorkerRouteResult {
+                request_id: "outcomes-coverage-test:live-momentum".into(),
+                strategy: Strategy::LiveMomentum,
+                status: 503,
+                body: serde_json::json!({"error": "worker timeout"}),
+                elapsed_ms: Some(95),
+            }],
+        );
+        assert_eq!(all_failed.status, 503);
+        assert_eq!(all_failed.body["coverage"]["targetWorkers"], 1);
+        assert_eq!(all_failed.body["coverage"]["respondedWorkers"], 0);
+        assert_eq!(all_failed.body["coverage"]["failedWorkers"], 1);
+        assert_eq!(all_failed.body["workerErrors"].as_array().unwrap().len(), 1);
+        assert_eq!(all_failed.body["workerTimings"][0]["elapsedMs"], 95);
+    }
+
+    #[test]
     fn profile_direction_horizons_use_only_exact_canonical_gap_scopes() {
         let profile = StrategyProfile {
             profile_id: "profile-v2".into(),
@@ -5913,6 +6116,7 @@ mod tests {
                     direction_scope: Some("long".into()),
                     status: crate::EvidenceRequestStatus::Pending,
                     attempts: 0,
+                    attempt_started_at_ms: None,
                     created_at_ms: 1,
                     updated_at_ms: 1,
                     next_attempt_at_ms: 0,

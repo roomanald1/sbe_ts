@@ -4,17 +4,28 @@
 //! supplies, not Position Management's own SQLite implementation.
 
 use super::*;
+use axum::http::Request;
 use http_body_util::BodyExt;
 use rsocket_rust::prelude::*;
 use rsocket_rust_transport_websocket::WebsocketServerTransport;
-use std::{collections::BTreeMap, pin::Pin, sync::Mutex as StdMutex};
+use std::{
+    collections::BTreeMap,
+    pin::Pin,
+    sync::{
+        Mutex as StdMutex,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 use tower::ServiceExt;
+
+const PAPER_EXCHANGE_VIRTUAL_NOW_MS: u64 = 1_800_000_000_000;
 
 #[derive(Clone, Default)]
 struct LifecycleResponder {
     requests: Arc<StdMutex<Vec<crate::service_rpc::RpcRequest>>>,
     learning_routes: Arc<StdMutex<Vec<strategy::ScoutCoordinatorRouteCommand>>>,
     learning_router: Arc<StdMutex<axum::Router>>,
+    paper_exchange_router: Arc<StdMutex<Option<axum::Router>>>,
     idempotent_orders: Arc<StdMutex<BTreeMap<String, serde_json::Value>>>,
     barriers: Arc<StdMutex<BTreeMap<String, serde_json::Value>>>,
     accepted_order_count: Arc<std::sync::atomic::AtomicUsize>,
@@ -36,6 +47,110 @@ struct DurablePathPageResponder {
     fixtures: Arc<BTreeMap<String, DurablePathFixture>>,
     requests: Arc<StdMutex<Vec<String>>>,
     responses: Arc<StdMutex<Vec<serde_json::Value>>>,
+}
+
+#[derive(Clone)]
+struct DeterministicBookFeed {
+    clock: Arc<AtomicU64>,
+    crossed: Arc<std::sync::atomic::AtomicBool>,
+    exit_quote: Arc<StdMutex<Option<(f64, f64)>>>,
+}
+
+impl DeterministicBookFeed {
+    fn book_message(&self, symbol: &str, _sequence: u64) -> Vec<u8> {
+        let mut bytes = vec![0_u8; 272];
+        let symbol_bytes = symbol.as_bytes();
+        bytes[8..40].fill(b' ');
+        bytes[8..8 + symbol_bytes.len()].copy_from_slice(symbol_bytes);
+        let timestamp = self.clock.load(Ordering::Acquire);
+        bytes[40..48].copy_from_slice(&timestamp.to_le_bytes());
+        let crossed = self.crossed.load(Ordering::Acquire);
+        let exit_quote = *self
+            .exit_quote
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        for level in 0..7 {
+            let bid_offset = 48 + level * 16;
+            let ask_offset = 160 + level * 16;
+            let (top_bid, top_ask) = exit_quote.unwrap_or_else(|| {
+                if crossed {
+                    (99.97, 99.98)
+                } else {
+                    (100.0, 100.02)
+                }
+            });
+            let bid = top_bid - level as f64 * 0.01;
+            let ask = top_ask + level as f64 * 0.01;
+            bytes[bid_offset..bid_offset + 8].copy_from_slice(&bid.to_le_bytes());
+            bytes[bid_offset + 8..bid_offset + 16].copy_from_slice(&10.0_f64.to_le_bytes());
+            bytes[ask_offset..ask_offset + 8].copy_from_slice(&ask.to_le_bytes());
+            bytes[ask_offset + 8..ask_offset + 16].copy_from_slice(&10.0_f64.to_le_bytes());
+        }
+        bytes
+    }
+}
+
+#[rsocket_rust::async_trait]
+impl RSocket for DeterministicBookFeed {
+    async fn metadata_push(&self, _: Payload) -> anyhow::Result<()> {
+        anyhow::bail!("unsupported")
+    }
+
+    async fn fire_and_forget(&self, _: Payload) -> anyhow::Result<()> {
+        anyhow::bail!("unsupported")
+    }
+
+    async fn request_response(&self, _: Payload) -> anyhow::Result<Option<Payload>> {
+        anyhow::bail!("unsupported")
+    }
+
+    fn request_stream(
+        &self,
+        payload: Payload,
+    ) -> Pin<Box<dyn futures_util::Stream<Item = anyhow::Result<Payload>> + Send + 'static>> {
+        let route = payload
+            .data()
+            .and_then(|bytes| std::str::from_utf8(bytes.as_ref()).ok())
+            .unwrap_or_default()
+            .to_owned();
+        let Some(symbol) = route
+            .strip_prefix("book:")
+            .filter(|symbol| *symbol == "BTC-USDT")
+            .map(str::to_owned)
+        else {
+            return Box::pin(futures_util::stream::pending());
+        };
+        let clock = Arc::clone(&self.clock);
+        let crossed = Arc::clone(&self.crossed);
+        let exit_quote = Arc::clone(&self.exit_quote);
+        Box::pin(futures_util::stream::unfold(0_u64, move |sequence| {
+            let symbol = symbol.clone();
+            let clock = Arc::clone(&clock);
+            let crossed = Arc::clone(&crossed);
+            let exit_quote = Arc::clone(&exit_quote);
+            async move {
+                if sequence > 0 {
+                    tokio::time::sleep(Duration::from_millis(500)).await;
+                }
+                let virtual_now_ms =
+                    PAPER_EXCHANGE_VIRTUAL_NOW_MS.saturating_add(sequence.saturating_mul(1_000));
+                clock.store(virtual_now_ms, Ordering::Release);
+                let current_book = Self {
+                    clock,
+                    crossed,
+                    exit_quote,
+                };
+                let payload = Payload::builder()
+                    .set_data(current_book.book_message(&symbol, sequence % 10))
+                    .build();
+                Some((Ok(payload), sequence.saturating_add(1)))
+            }
+        }))
+    }
+
+    fn request_channel(&self, _: Flux<anyhow::Result<Payload>>) -> Flux<anyhow::Result<Payload>> {
+        Box::pin(futures_util::stream::empty())
+    }
 }
 
 #[rsocket_rust::async_trait]
@@ -289,6 +404,45 @@ impl RSocket for LifecycleResponder {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .push(request.clone());
+
+        let paper_exchange_router = self
+            .paper_exchange_router
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if request.path.starts_with("/internal/")
+            && let Some(router) = paper_exchange_router
+        {
+            let mut builder = Request::builder()
+                .method(request.method.as_str())
+                .uri(request.path.as_str())
+                .header("content-type", "application/json");
+            let body = request
+                .body
+                .as_ref()
+                .map(serde_json::to_vec)
+                .transpose()?
+                .unwrap_or_default();
+            let http_request = builder
+                .body(axum::body::Body::from(body))
+                .map_err(anyhow::Error::from)?;
+            let http_response = router.oneshot(http_request).await?;
+            let status = http_response.status().as_u16();
+            let bytes = http_response.into_body().collect().await?.to_bytes();
+            let body = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+                serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())
+            });
+            let response = crate::service_rpc::RpcResponse {
+                status,
+                body,
+                headers: BTreeMap::new(),
+            };
+            return Ok(Some(
+                Payload::builder()
+                    .set_data(serde_json::to_vec(&response)?)
+                    .build(),
+            ));
+        }
 
         let (status, body) = match (request.method.as_str(), request.path.as_str()) {
             // The real Position Management service owns validation, fill
@@ -618,6 +772,51 @@ fn versioned_lifecycle_dashboard(fixture_index: usize, source_key: &str) -> Dash
     dashboard
 }
 
+fn versioned_trailing_lifecycle_dashboard(
+    fixture_index: usize,
+    source_key: &str,
+    timestamp_ms: u64,
+) -> (Dashboard, String, BTreeMap<String, f64>) {
+    let mut dashboard = versioned_lifecycle_dashboard(fixture_index, source_key);
+    let signal = &mut dashboard.best[0];
+    signal.timestamp = timestamp_ms;
+    let symbol = signal.symbol.clone();
+    let direction = signal.direction.clone();
+    let strategy_name = signal
+        .strategy
+        .as_deref()
+        .expect("fixture signal has a strategy")
+        .to_owned();
+    let strategy_kind = Strategy::from_name(&strategy_name).unwrap();
+    let decision = signal.strategy_decision.as_mut().unwrap();
+    let mut parameters =
+        serde_json::from_value::<BTreeMap<String, f64>>(decision["strategy_parameters"].clone())
+            .unwrap();
+    parameters.insert("stop_loss_percent".into(), 0.50);
+    parameters.insert("take_profit_percent".into(), 0.80);
+    parameters.insert("trailing_activation_percent".into(), 0.30);
+    parameters.insert("trailing_distance_percent".into(), 0.10);
+    parameters.insert("breakeven_activation_percent".into(), 0.25);
+    let profile_id = strategy::profile_id(&symbol, &strategy_name, &parameters);
+    decision["strategy_parameters"] = serde_json::json!(parameters);
+    decision["learning_profile_id"] = serde_json::json!(profile_id);
+    decision["learning_profile_version"] = serde_json::json!(1);
+    let source_event_id = format!("insights-event:v1:sha256:{source_key}");
+    let event_identity = strategy::LiveStrategyEventIdentity::for_thesis(
+        &source_event_id,
+        strategy_kind,
+        &symbol,
+        &profile_id,
+        &direction,
+        None,
+    );
+    decision["live_worker_event_id"] = serde_json::json!(event_identity.event_id);
+    decision["live_worker_event_identity_version"] =
+        serde_json::json!(event_identity.schema_version);
+    decision["live_worker_episode_id"] = serde_json::json!(event_identity.episode_id);
+    (dashboard, profile_id, parameters)
+}
+
 fn exit_profile_policy(
     symbol: &str,
     strategy: &str,
@@ -757,6 +956,16 @@ struct EndpointEnvironmentRestore {
     position: Option<std::ffi::OsString>,
     learning: Option<std::ffi::OsString>,
     paper_exchange: Option<std::ffi::OsString>,
+}
+
+struct IntegrationEnvironmentRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+impl Drop for IntegrationEnvironmentRestore {
+    fn drop(&mut self) {
+        for (name, value) in self.0.drain(..) {
+            restore_env(name, value);
+        }
+    }
 }
 
 impl Drop for EndpointEnvironmentRestore {
@@ -1663,8 +1872,16 @@ async fn selected_entry_exit_outbox_and_sqlite_restart_keep_one_lifecycle() {
             .cloned();
         if entry_order
             .as_ref()
-            .is_some_and(|order| order.status != "submitting")
+            .is_some_and(|order| order.status == "filled")
         {
+            break;
+        }
+        if entry_order.as_ref().is_some_and(|order| {
+            !matches!(
+                order.status.as_str(),
+                "submitting" | "resting" | "partially_filled"
+            )
+        }) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2220,9 +2437,115 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
 
     let pm_db_path = unique_path("real-pm-ledger").with_extension("sqlite");
     let learning_db_path = unique_path("real-pm-learning").with_extension("sqlite");
+    let paper_ledger_path = unique_path("real-paper-exchange-ledger").with_extension("sqlite");
+    let _restore_paper_environment = IntegrationEnvironmentRestore(
+        [
+            "FEED_HANDLERS_RSOCKET_URL",
+            "PAPER_EXCHANGE_EXECUTION_LEDGER_FILE",
+            "PAPER_EXCHANGE_FEE_SCHEDULE_ID",
+            "PAPER_EXCHANGE_FEE_SCHEDULE_VERSION",
+            "PAPER_OKX_SPOT_MAKER_FEE_RATE",
+            "PAPER_OKX_SPOT_TAKER_FEE_RATE",
+        ]
+        .into_iter()
+        .map(|name| (name, std::env::var_os(name)))
+        .collect(),
+    );
+    let feed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let feed_address = feed_listener.local_addr().unwrap();
+    drop(feed_listener);
+    let feed_endpoint = format!("ws://{feed_address}");
+    // SAFETY: this test holds the service endpoint environment lock and uses
+    // RAII restoration for every Paper Exchange and deterministic feed value.
+    unsafe {
+        std::env::set_var("FEED_HANDLERS_RSOCKET_URL", &feed_endpoint);
+        std::env::set_var("PAPER_EXCHANGE_EXECUTION_LEDGER_FILE", &paper_ledger_path);
+        std::env::set_var("PAPER_EXCHANGE_FEE_SCHEDULE_ID", "fixture-fees");
+        std::env::set_var("PAPER_EXCHANGE_FEE_SCHEDULE_VERSION", "fixture-v1");
+        std::env::set_var("PAPER_OKX_SPOT_MAKER_FEE_RATE", "0.001");
+        std::env::set_var("PAPER_OKX_SPOT_TAKER_FEE_RATE", "0.001");
+    }
+    let paper_clock = Arc::new(AtomicU64::new(PAPER_EXCHANGE_VIRTUAL_NOW_MS));
+    let crossed_book = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let exit_quote = Arc::new(StdMutex::new(None));
+    let feed = DeterministicBookFeed {
+        clock: Arc::clone(&paper_clock),
+        crossed: Arc::clone(&crossed_book),
+        exit_quote: Arc::clone(&exit_quote),
+    };
+    let _feed_server = tokio::spawn(async move {
+        RSocketFactory::receive()
+            .transport(WebsocketServerTransport::from(feed_address.to_string()))
+            .acceptor(Box::new(move |_, _| Ok(Box::new(feed.clone()))))
+            .serve()
+            .await
+            .expect("deterministic FeedHandlers boundary should serve book events");
+    });
+    let paper_market = paper_exchange::market_data::MarketData::new_with_virtual_clock_for_test(
+        Arc::clone(&paper_clock),
+    );
+    paper_market
+        .ensure_book_subscription("BTC-USDT")
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if paper_market.book("BTC-USDT").is_some() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("deterministic FeedHandlers book reaches real Paper Exchange MarketData");
+    let paper_market_router = paper_exchange::market_data::router(Arc::clone(&paper_market));
+    let paper_orders_router =
+        paper_exchange::orders_api::router(Arc::clone(&paper_market)).unwrap();
+    let paper_router = paper_market_router.merge(paper_orders_router);
+    let book_response = paper_router
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri("/internal/market-book?symbol=BTC-USDT")
+                .body(axum::body::Body::empty())
+                .unwrap(),
+        )
+        .await
+        .expect("composed Paper Exchange router should serve market-book");
+    assert_eq!(book_response.status(), axum::http::StatusCode::OK);
+    let book_bytes = book_response
+        .into_body()
+        .collect()
+        .await
+        .expect("market-book response body should be readable")
+        .to_bytes();
+    let sourced_book: serde_json::Value = serde_json::from_slice(&book_bytes)
+        .expect("market-book response should contain its JSON snapshot");
+    assert!(
+        sourced_book["source_epoch"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
+    assert!(
+        sourced_book["source_cursor"]
+            .as_u64()
+            .is_some_and(|cursor| cursor > 0)
+    );
+    assert!(
+        sourced_book["updated_at_ms"]
+            .as_u64()
+            .is_some_and(|timestamp| {
+                timestamp > 0 && timestamp <= paper_clock.load(Ordering::Acquire)
+            })
+    );
+    assert_eq!(sourced_book["bids"][0]["price"], 100.0);
+    assert_eq!(sourced_book["bids"][0]["size"], 10.0);
+    assert_eq!(sourced_book["asks"][0]["price"], 100.02);
+    assert_eq!(sourced_book["asks"][0]["size"], 10.0);
     let learning_router = learning::router(learning_db_path.clone()).unwrap();
     let responder = LifecycleResponder {
         learning_router: Arc::new(StdMutex::new(learning_router)),
+        paper_exchange_router: Arc::new(StdMutex::new(Some(paper_router))),
         ..LifecycleResponder::default()
     };
     let service = responder.clone();
@@ -2256,22 +2579,58 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         ("USD".to_owned(), 1.0),
         ("USDT".to_owned(), 1.0),
     ]));
-    let mut pm_server = Some(
-        position_management::positions::start_test_rsocket_service(
+    let (first_pm_server, first_barrier_worker) =
+        position_management::positions::start_test_rsocket_service_with_barrier_worker(
             pm_db_path.clone(),
             first_pm_address.to_string(),
+            Arc::clone(&paper_clock),
         )
         .await
-        .expect("real PM service should start on its isolated temporary ledger"),
-    );
+        .expect("real PM service and its barrier worker should start on the isolated ledger");
+    let mut pm_server = Some(first_pm_server);
+    let mut barrier_worker = Some(first_barrier_worker);
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     let fixture_index = 700_101;
     let mut state = benchmark_precomputed_ingress_state("real-pm-lifecycle");
+    let autotrader_clock = Arc::clone(&paper_clock);
+    state.benchmark_clock = Some(Arc::new(move || autotrader_clock.load(Ordering::Acquire)));
     state.settings_path = unique_path("real-pm-auto-trader");
     state.dated_carry_path = unique_path("real-pm-carry");
     let sqlite_path = state.settings_path.clone();
-    let dashboard = versioned_lifecycle_dashboard(fixture_index, "real-pm-source-700101");
+    let (dashboard, trailing_profile_id, trailing_profile_parameters) =
+        versioned_trailing_lifecycle_dashboard(
+            fixture_index,
+            "real-pm-source-700101",
+            paper_clock.load(Ordering::Acquire),
+        );
+    {
+        let mut settings = state.settings.lock().await;
+        settings.learned_profiles.insert(
+            "BTC-USDT:live-momentum".to_owned(),
+            strategy::StrategyProfile {
+                profile_id: trailing_profile_id.clone(),
+                version: 1,
+                symbol: "BTC-USDT".into(),
+                strategy: "live-momentum".into(),
+                parameters: trailing_profile_parameters.clone(),
+                learning_samples: 40,
+                positive_samples: 24,
+                realized_pnl: 2.0,
+            },
+        );
+        let mut policy =
+            exit_profile_policy("BTC-USDT", "live-momentum", 0.50, 0.80, current_time_ms());
+        policy.profile_id = Some(trailing_profile_id.clone());
+        policy.profile_version = Some(1);
+        policy.trailing_activation_percent = Some(0.30);
+        policy.trailing_distance_percent = Some(0.10);
+        policy.breakeven_activation_percent = Some(0.25);
+        settings.learned_exit_protection_policies.insert(
+            exit_protection_policy_key("BTC-USDT", "live-momentum", &trailing_profile_id, 1),
+            policy,
+        );
+    }
     let worker_decision = dashboard.best[0]
         .strategy_decision
         .clone()
@@ -2283,7 +2642,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     let durable_writer_gate = state.settings_persist_write_lock.clone().lock_owned().await;
     let entry_state = state.clone();
     let entry_task = tokio::spawn(async move { run_cycle_inner(&entry_state, dashboard).await });
-    tokio::time::timeout(Duration::from_secs(5), async {
+    let reservation_wait = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let reserved = state
                 .settings
@@ -2298,8 +2657,112 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     })
-    .await
-    .expect("the in-memory reservation should reach its durability wait");
+    .await;
+    if reservation_wait.is_err() {
+        let task_result = if entry_task.is_finished() {
+            match entry_task.await {
+                Ok(Ok(result)) => serde_json::to_value(result).unwrap_or_else(
+                    |error| serde_json::json!({"serialization_error": error.to_string()}),
+                ),
+                Ok(Err((status, reason))) => {
+                    serde_json::json!({"status": status.as_u16(), "reason": reason})
+                }
+                Err(error) => serde_json::json!({
+                    "join_error": error.to_string(),
+                    "panicked": error.is_panic(),
+                }),
+            }
+        } else {
+            entry_task.abort();
+            let join_result = entry_task.await;
+            let join_diagnostic = match join_result {
+                Ok(Ok(result)) => serde_json::json!({
+                    "status": result.status,
+                    "reason": result.reason,
+                }),
+                Ok(Err((status, reason))) => serde_json::json!({
+                    "status": status.as_u16(),
+                    "reason": reason,
+                }),
+                Err(error) => serde_json::json!({
+                    "join_error": error.to_string(),
+                    "panicked": error.is_panic(),
+                    "cancelled": error.is_cancelled(),
+                }),
+            };
+            serde_json::json!({
+                "state": "still_pending_after_reservation_timeout",
+                "join_result": join_diagnostic,
+            })
+        };
+        let settings_diagnostics = state
+            .settings
+            .try_lock()
+            .map(|settings| {
+                serde_json::json!({
+                    "last_decision": settings.last_decision,
+                    "last_decision_at": settings.last_decision_at,
+                    "last_risk_note": settings.last_risk_note,
+                    "signal_orders": settings.orders.iter()
+                        .filter(|order| order.purpose == "signal")
+                        .map(|order| serde_json::json!({
+                            "symbol": order.symbol,
+                            "status": order.status,
+                            "failure_reason": order.failure_reason,
+                            "decision_id": order.decision_id,
+                        }))
+                        .collect::<Vec<_>>(),
+                })
+            })
+            .unwrap_or_else(|_| serde_json::json!({"state": "settings_locked"}));
+        let event_id = worker_decision
+            .get("live_worker_event_id")
+            .and_then(serde_json::Value::as_str);
+        let worker_report_diagnostics = event_id.map(|event_id| {
+            let report = state
+                .latest_worker_decisions
+                .try_lock()
+                .ok()
+                .and_then(|reports| {
+                    reports
+                        .values()
+                        .find(|report| report.event_id == event_id)
+                        .map(|report| {
+                            serde_json::json!({
+                                "event_id": report.event_id,
+                                "decision": report.decision,
+                                "reason": report.reason,
+                                "event_time_ms": report.event_time_ms,
+                            })
+                        })
+                });
+            let diagnostic =
+                state
+                    .latest_worker_diagnostics
+                    .try_lock()
+                    .ok()
+                    .and_then(|diagnostics| {
+                        diagnostics
+                            .values()
+                            .find(|diagnostic| diagnostic.event_id == event_id)
+                            .map(|diagnostic| {
+                                serde_json::json!({
+                                    "event_id": diagnostic.event_id,
+                                    "reason": diagnostic.reason,
+                                    "event_time_ms": diagnostic.event_time_ms,
+                                })
+                            })
+                    });
+            serde_json::json!({"report": report, "diagnostic": diagnostic})
+        });
+        panic!(
+            "in-memory reservation did not reach its durability wait; virtual_now_ms={}, task_result={}, settings={}, worker_report_diagnostics={}",
+            state.now_ms(),
+            task_result,
+            settings_diagnostics,
+            worker_report_diagnostics.unwrap_or(serde_json::Value::Null),
+        );
+    }
     let cycle_progress = state
         .cycle_lock
         .try_lock()
@@ -2319,9 +2782,36 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         entry_result.status, "order_submitting",
         "the production entry should pass through the real PM service"
     );
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let resting = state
+                .settings
+                .lock()
+                .await
+                .orders
+                .iter()
+                .any(|order| order.purpose == "signal" && order.status == "resting");
+            if resting {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("real PM should durably accept the non-crossing post-only entry first");
+    // Advance only after the real resting order exists. The next deterministic
+    // book presents a 99.98 ask against the observed 99.99 buy limit, exercising
+    // PM's production resting-limit matcher and Paper Exchange's real execution
+    // path without replaying the initial probe.
+    crossed_book.store(true, Ordering::Release);
 
     let mut entry_order = None;
-    for _ in 0..500 {
+    for attempt in 0..500 {
+        if attempt % 10 == 0 {
+            // Consume production maker-fill reconciliation after the explicit
+            // deterministic crossing book reaches PM's resting matcher.
+            let _ = reconcile_maker_fills(&first_pm_endpoint, &state).await;
+        }
         entry_order = state
             .settings
             .lock()
@@ -2332,8 +2822,16 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
             .cloned();
         if entry_order
             .as_ref()
-            .is_some_and(|order| order.status != "submitting")
+            .is_some_and(|order| order.status == "filled")
         {
+            break;
+        }
+        if entry_order.as_ref().is_some_and(|order| {
+            !matches!(
+                order.status.as_str(),
+                "submitting" | "resting" | "partially_filled"
+            )
+        }) {
             break;
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
@@ -2357,6 +2855,22 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     assert_eq!(
         revalidation_identity.episode_id.as_deref(),
         worker_decision["live_worker_episode_id"].as_str()
+    );
+    let expected_exit_provenance = revalidation_identity
+        .submission_recovery_context
+        .as_ref()
+        .and_then(|context| context.get("exit_parameter_provenance"))
+        .cloned()
+        .expect("accepted order durably captures its exit provenance");
+    assert_eq!(
+        expected_exit_provenance["profile_id"].as_str(),
+        revalidation_identity.profile_id.as_deref(),
+        "saved exit provenance profile is bound to the accepted revalidation profile"
+    );
+    assert_eq!(
+        expected_exit_provenance["profile_version"].as_u64(),
+        revalidation_identity.profile_version,
+        "saved exit provenance version is bound to the accepted revalidation profile version"
     );
     let decision_id = entry_order
         .decision_id
@@ -2383,6 +2897,27 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         )
     };
     assert_eq!(
+        position.exit_parameter_provenance.as_ref(),
+        Some(&expected_exit_provenance),
+        "asynchronous maker reconciliation must restore the exact exit provenance captured with the accepted order"
+    );
+    assert_eq!(
+        position
+            .exit_parameter_provenance
+            .as_ref()
+            .and_then(|value| value["profile_id"].as_str()),
+        revalidation_identity.profile_id.as_deref(),
+        "maker-fill provenance keeps the accepted revalidation profile identity"
+    );
+    assert_eq!(
+        position
+            .exit_parameter_provenance
+            .as_ref()
+            .and_then(|value| value["profile_version"].as_u64()),
+        revalidation_identity.profile_version,
+        "maker-fill provenance keeps the accepted revalidation profile version"
+    );
+    assert_eq!(
         identity.episode_id,
         worker_decision["live_worker_episode_id"]
             .as_str()
@@ -2399,24 +2934,222 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         .count();
     assert!(accepted_matches_before_retry >= 1);
 
-    let exit_timestamp = entry_order.timestamp.saturating_add(1);
-    let exit_result = submit_position_exit_order(
-        &state,
-        entry_order.symbol.clone(),
-        strategy_key.clone(),
-        position,
-        100.99,
-        101.01,
-        "stop-loss",
-        0.01,
-        1.0,
-        2.0,
-        exit_timestamp,
-        serde_json::json!({"fixture": "real-position-management-ledger"}),
-    )
+    let protected_hold = maybe_exit_auto_position(&state).await.unwrap();
+    assert!(
+        protected_hold.is_none(),
+        "a quote above the protective trigger should arm protection without closing the entry"
+    );
+    let barriers = crate::service_rpc::position_get("/positions/barriers")
+        .await
+        .expect("real PM should return the armed protective barrier");
+    let protective_barrier = barriers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|barrier| {
+            barrier["source"] == "auto"
+                && barrier["parent_order_id"]
+                    .as_str()
+                    .is_some_and(|value| value.starts_with("auto-stop-"))
+                && barrier["status"] == "armed"
+        })
+        .expect("production exit maintenance should arm an auto stop in real PM");
+    assert_eq!(protective_barrier["trigger_direction"], "below");
+    let barrier_id = protective_barrier["id"]
+        .as_str()
+        .expect("PM barrier has a stable ID")
+        .to_owned();
+    let trigger_price = protective_barrier["trigger_price"]
+        .as_f64()
+        .expect("PM barrier has a finite trigger price");
+    assert!(trigger_price.is_finite() && trigger_price > 0.0);
+    let mark_before_rally =
+        crate::service_rpc::execution_get("/internal/market-mark?symbol=BTC-USDT")
+            .await
+            .expect("Paper Exchange exposes the current persisted source mark");
+    let source_cursor_before_rally = mark_before_rally["source_cursor"]
+        .as_u64()
+        .expect("pre-rally market mark has a source cursor");
+    let favorable_bid = position.average_entry_price + 0.75;
+    let favorable_ask = favorable_bid + 0.02;
+    assert!(favorable_bid > trigger_price);
+    *exit_quote
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((favorable_bid, favorable_ask));
+    let favorable_mark = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let mark = crate::service_rpc::execution_get("/internal/market-mark?symbol=BTC-USDT")
+                .await
+                .expect("controlled favorable quote remains a sourced Paper Exchange mark");
+            if mark["source_cursor"]
+                .as_u64()
+                .is_some_and(|cursor| cursor > source_cursor_before_rally)
+                && mark["bid"].as_f64() == Some(favorable_bid)
+                && mark["ask"].as_f64() == Some(favorable_ask)
+            {
+                break mark;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
     .await
-    .unwrap();
-    assert!(exit_result.is_some());
+    .expect("favorable quote should advance the persisted source cursor");
+    assert_eq!(favorable_mark["bid"], favorable_bid);
+    assert_eq!(favorable_mark["ask"], favorable_ask);
+
+    // The first cycle records the favorable executable mark and activates the
+    // entry-captured trailing policy. A second cycle runs existing protection
+    // maintenance, which must amend the real PM barrier before any crossing.
+    let favorable_observation = maybe_exit_auto_position(&state).await.unwrap();
+    assert!(
+        favorable_observation.is_none(),
+        "a favorable mark activates trailing protection without closing the position"
+    );
+    let trailing_maintenance = maybe_exit_auto_position(&state).await.unwrap();
+    assert!(
+        trailing_maintenance.is_none(),
+        "trailing maintenance must retain the open position"
+    );
+    let adjusted_barriers = crate::service_rpc::position_get("/positions/barriers")
+        .await
+        .expect("real PM should return the adjusted trailing barrier");
+    let adjusted_barrier = adjusted_barriers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|barrier| barrier["id"] == barrier_id && barrier["status"] == "armed")
+        .expect("trailing protection remains armed in real PM");
+    let trailing_trigger = adjusted_barrier["trigger_price"]
+        .as_f64()
+        .expect("adjusted trailing barrier has a finite trigger");
+    let trailing_position_diagnostics = {
+        let settings = state.settings.lock().await;
+        let position = &settings.strategy_positions["BTC-USDT"]["live-momentum"];
+        let protection_target = profile_protective_barrier_target_return_percent(position);
+        let trigger_override = protection_target
+            .and_then(|target| profile_trigger_override(position, target))
+            .map(|override_| {
+                serde_json::json!({
+                    "trigger_price": override_.trigger_price,
+                    "reason": override_.reason,
+                    "profile_id": override_.profile_id,
+                    "profile_version": override_.profile_version,
+                    "policy_source": override_.policy_source,
+                })
+            });
+        serde_json::json!({
+            "trailing_peak_return_percent": position.trailing_peak_return_percent,
+            "breakeven_protection_activated": position.breakeven_protection_activated,
+            "strategy_parameters": position.strategy_decision.as_ref()
+                .and_then(|decision| decision.get("strategy_parameters")),
+            "exit_parameter_provenance": position.exit_parameter_provenance,
+            "lifecycle_profile_id": position.lifecycle_identity.as_ref().and_then(|identity| identity.profile_id.as_deref()),
+            "lifecycle_profile_version": position.lifecycle_identity.as_ref().and_then(|identity| identity.profile_version),
+            "protective_stops": position.protective_stops.iter().map(|stop| &stop.barrier_id).collect::<Vec<_>>(),
+            "last_risk_note": settings.last_risk_note,
+            "protection_target": protection_target.map(|target| serde_json::json!({
+                "net_return_percent": target.net_return_percent,
+                "reason": target.reason,
+            })),
+            "trigger_override": trigger_override,
+            "price_path_event_sample_count": position.price_path_event_sample_count,
+            "price_path_last_event_timestamp_ms": position.price_path_last_event_timestamp_ms,
+        })
+    };
+    assert!(
+        trailing_trigger > trigger_price,
+        "trailing trigger was not amended: old={trigger_price}, new={trailing_trigger}, virtual_now_ms={}, favorable_mark={}, pm_barrier={}, position={trailing_position_diagnostics}",
+        state.now_ms(),
+        favorable_mark,
+        adjusted_barrier,
+    );
+    assert!(trailing_trigger < favorable_bid);
+    let trailing_adjustment = adjusted_barrier["trigger_adjustments"]
+        .as_array()
+        .and_then(|adjustments| adjustments.last())
+        .expect("PM retains the real trailing trigger adjustment");
+    assert_eq!(trailing_adjustment["reason"], "trailing-stop");
+    assert_eq!(
+        trailing_adjustment["profile_id"],
+        revalidation_identity.profile_id.as_deref().unwrap()
+    );
+    assert_eq!(
+        trailing_adjustment["profile_version"],
+        revalidation_identity.profile_version.unwrap()
+    );
+
+    let mark_before_cross =
+        crate::service_rpc::execution_get("/internal/market-mark?symbol=BTC-USDT")
+            .await
+            .expect("Paper Exchange exposes the current persisted favorable mark");
+    let source_cursor_before_cross = mark_before_cross["source_cursor"]
+        .as_u64()
+        .expect("pre-cross market mark has a source cursor");
+    let exit_bid = trailing_trigger - 0.10;
+    let exit_ask = exit_bid + 0.02;
+    assert!(exit_bid > trigger_price && exit_ask >= exit_bid);
+    *exit_quote
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((exit_bid, exit_ask));
+    let crossed_mark = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let mark = crate::service_rpc::execution_get("/internal/market-mark?symbol=BTC-USDT")
+                .await
+                .expect("controlled trailing crossing remains a sourced Paper Exchange mark");
+            if mark["source_cursor"]
+                .as_u64()
+                .is_some_and(|cursor| cursor > source_cursor_before_cross)
+                && mark["bid"]
+                    .as_f64()
+                    .is_some_and(|bid| bid <= trailing_trigger)
+                && mark["ask"].as_f64().is_some_and(|ask| ask >= exit_bid)
+            {
+                break mark;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("trailing crossing should advance the persisted source cursor");
+    assert_eq!(crossed_mark["bid"], exit_bid);
+    assert_eq!(crossed_mark["ask"], exit_ask);
+
+    let filled_barrier = tokio::time::timeout(Duration::from_secs(8), async {
+        loop {
+            let barriers = crate::service_rpc::position_get("/positions/barriers")
+                .await
+                .expect("real PM should keep the barrier ledger readable");
+            let status = barriers
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|barrier| barrier["id"] == barrier_id)
+                .and_then(|barrier| barrier["status"].as_str());
+            if status == Some("filled") {
+                break barriers;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("PM's production barrier worker should execute the trailing-protection crossing");
+    let barrier_fill = filled_barrier
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|barrier| barrier["id"] == barrier_id)
+        .unwrap();
+    assert_eq!(
+        barrier_fill["trigger_adjustments"]
+            .as_array()
+            .and_then(|adjustments| adjustments.last())
+            .and_then(|adjustment| adjustment["reason"].as_str()),
+        Some("trailing-stop")
+    );
+    assert_eq!(barrier_fill["filled_quantity"], position.quantity.abs());
+    assert!(barrier_fill["average_execution_price"].as_f64().is_some());
+    let reconciled_exit = maybe_exit_auto_position(&state).await.unwrap();
+    assert!(reconciled_exit.is_none());
     {
         let settings = state.settings.lock().await;
         let reset = settings
@@ -2469,6 +3202,105 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         lifecycle_trades.len(),
         "each persisted lifecycle fill has its own stable ID"
     );
+    let reconciliation = crate::service_rpc::position_get(&format!(
+        "/positions/closed-trade-reconciliation?trade_id={}",
+        identity.trade_id
+    ))
+    .await
+    .expect("PM can query exact Paper Exchange settlement rows for the closed trade");
+    assert_eq!(reconciliation["status"], "reconciled");
+    let receipt = &reconciliation["receipt"];
+    assert!(serde_json::to_vec(receipt).unwrap().len() <= 8 * 1024);
+    assert_eq!(receipt["status"], "reconciled");
+    assert_eq!(receipt["canonical_trade_id"], identity.trade_id);
+    assert_eq!(receipt["episode_id"], identity.episode_id);
+    assert_eq!(receipt["opportunity_id"], identity.opportunity_id);
+    assert!(
+        receipt["match_ledger_epoch"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
+    assert!(
+        receipt["financial_evidence_epoch"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+    );
+    assert!(
+        receipt["observed_max_cursor"]
+            .as_u64()
+            .is_some_and(|cursor| cursor > 0)
+    );
+    assert_eq!(
+        receipt["entry_fill_ids"].as_array().unwrap().len()
+            + receipt["exit_fill_ids"].as_array().unwrap().len(),
+        lifecycle_trades.len(),
+        "receipt binds every PM lifecycle fill to one settled PEx execution"
+    );
+    assert_eq!(
+        receipt["fills"].as_array().unwrap().len(),
+        lifecycle_trades.len()
+    );
+    for fill in receipt["fills"].as_array().unwrap() {
+        assert!(fill["pm_fee_amount"].as_f64().is_some_and(f64::is_finite));
+        assert_eq!(fill["pm_fee_amount"], fill["paper_exchange_fee_amount"]);
+        assert_eq!(fill["pm_fee_currency"], fill["paper_exchange_fee_currency"]);
+        assert_eq!(fill["settlement_event"]["event_type"], "settled_execution");
+        assert_eq!(
+            fill["settlement_event"]["execution_id"],
+            fill["paper_exchange_execution_id"]
+        );
+        assert_eq!(
+            fill["settlement_event"]["event_id"],
+            fill["settlement_source_event_id"]
+        );
+        assert_eq!(
+            fill["settlement_event"]["fee_schedule_id"],
+            fill["fee_schedule_id"]
+        );
+        assert_eq!(fill["fee_schedule_event"]["event_type"], "fee_schedule");
+        assert_eq!(
+            fill["fee_schedule_event"]["fee_schedule_version"],
+            fill["fee_schedule_version"]
+        );
+        assert_eq!(
+            fill["fee_schedule_event"]["event_id"],
+            fill["fee_schedule_source_event_id"]
+        );
+        assert!(
+            fill["settlement_source_record_id"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
+        assert!(
+            fill["fee_schedule_source_record_id"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+        );
+    }
+    let receipt_fills = receipt["fills"].as_array().unwrap();
+    let entry_fill = receipt_fills
+        .iter()
+        .find(|fill| fill["role"] == "entry")
+        .expect("closed-trade receipt identifies the entry settlement");
+    let exit_fill = receipt_fills
+        .iter()
+        .find(|fill| fill["role"] == "exit")
+        .expect("closed-trade receipt identifies the protective exit settlement");
+    assert_eq!(
+        entry_fill["settlement_event"]["execution_origin"], "resting_limit",
+        "entry must settle through PM's later resting-limit match"
+    );
+    assert_eq!(
+        exit_fill["settlement_event"]["execution_origin"], "protective_barrier",
+        "the PM barrier worker must settle its triggered protective market order"
+    );
+    let absent_reconciliation = crate::service_rpc::position_get(
+        "/positions/closed-trade-reconciliation?trade_id=fixture-no-such-trade",
+    )
+    .await
+    .unwrap();
+    assert_eq!(absent_reconciliation["status"], "unavailable");
+    assert!(absent_reconciliation["receipt"].is_null());
     for trade in lifecycle_trades {
         assert_eq!(
             trade["lifecycle"]["opportunity_id"],
@@ -2511,6 +3343,12 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
             .expect("closed trade should queue canonical Learning outcome")
     };
     let learning_payload = serde_json::to_value(&trade_outcome).unwrap();
+    assert!(serde_json::to_vec(&learning_payload).unwrap().len() <= 16 * 1024);
+    assert_eq!(
+        learning_payload["replay_context"]["lineage"]["independent_reconciliation"]["status"],
+        "reconciled",
+        "the exact PM/PEx receipt reaches the durable Learning handoff"
+    );
     let learning_result = crate::service_rpc::learning_request(
         strategy::ScoutWorkerHttpMethod::Post,
         "/feedback",
@@ -2545,6 +3383,9 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     let stopped_server = pm_server.take().unwrap();
     stopped_server.abort();
     let _ = stopped_server.await;
+    let stopped_barrier_worker = barrier_worker.take().unwrap();
+    stopped_barrier_worker.abort();
+    let _ = stopped_barrier_worker.await;
     let legacy_payload = serde_json::json!({
         "id": "legacy-no-provenance",
         "symbol": "BTC-USDT",
@@ -2575,21 +3416,24 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     unsafe {
         std::env::set_var("POSITION_MANAGEMENT_RSOCKET_URL", &second_pm_endpoint);
     }
-    pm_server = Some(
-        position_management::positions::start_test_rsocket_service(
+    let (restarted_pm_server, restarted_barrier_worker) =
+        position_management::positions::start_test_rsocket_service_with_barrier_worker(
             pm_db_path.clone(),
             second_pm_address.to_string(),
+            Arc::clone(&paper_clock),
         )
         .await
-        .expect("restarted PM service should reopen its same SQLite ledger"),
-    );
+        .expect("restarted PM service and barrier worker should reopen its SQLite ledger");
+    pm_server = Some(restarted_pm_server);
+    barrier_worker = Some(restarted_barrier_worker);
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let duplicate_worker_event = run_cycle_inner(
-        &state,
-        versioned_lifecycle_dashboard(fixture_index, "real-pm-source-700101"),
-    )
-    .await
-    .unwrap();
+    let (duplicate_dashboard, duplicate_profile_id, _) = versioned_trailing_lifecycle_dashboard(
+        fixture_index,
+        "real-pm-source-700101",
+        paper_clock.load(Ordering::Acquire),
+    );
+    assert_eq!(duplicate_profile_id, trailing_profile_id);
+    let duplicate_worker_event = run_cycle_inner(&state, duplicate_dashboard).await.unwrap();
     assert_eq!(duplicate_worker_event.status, "skipped");
     assert_eq!(
         duplicate_worker_event.reason.as_deref(),
@@ -2673,6 +3517,11 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
 
     if let Some(server) = pm_server.take() {
         server.abort();
+        let _ = server.await;
+    }
+    if let Some(worker) = barrier_worker.take() {
+        worker.abort();
+        let _ = worker.await;
     }
     exchange_and_learning_server.abort();
     let _ = std::fs::remove_file(&state.settings_path);
@@ -2686,6 +3535,9 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     let _ = std::fs::remove_file(&learning_db_path);
     let _ = std::fs::remove_file(learning_db_path.with_extension("sqlite-wal"));
     let _ = std::fs::remove_file(learning_db_path.with_extension("sqlite-shm"));
+    let _ = std::fs::remove_file(&paper_ledger_path);
+    let _ = std::fs::remove_file(paper_ledger_path.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(paper_ledger_path.with_extension("sqlite-shm"));
 }
 
 #[tokio::test]
@@ -3330,7 +4182,7 @@ async fn executable_path_restart_and_learning_gate_exclude_interrupted_trade_evi
     );
 
     let mut pending_settings = Settings::default();
-    let _ = queue_post_exit_observation(&mut pending_settings, &complete_audit);
+    let _ = queue_post_exit_observation(&mut pending_settings, &complete_audit, 1_000);
     let pending = pending_settings
         .post_exit_observations
         .first()

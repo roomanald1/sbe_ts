@@ -710,6 +710,12 @@ function ClosedRowDetails({
           </dd>
         </div>
         <div>
+          <dt>Opened / closed</dt>
+          <dd>
+            {stamp(position.openedAt)} / {stamp(position.closedAt)}
+          </dd>
+        </div>
+        <div>
           <dt>Reported P&amp;L / fees</dt>
           <dd>
             {money(position.pnl, position.pnlQuoteCurrency)} /{' '}
@@ -820,7 +826,7 @@ function ClosedPositionsTable({
           <th scope="col">MAE</th>
           <th scope="col">Exit</th>
           <SortableHeader
-            label="Evidence"
+            label="Closed / evidence"
             active={sort.key === 'closedAt'}
             direction={sort.direction}
             onSort={() => onSort?.('closedAt')}
@@ -892,6 +898,8 @@ function ClosedPositionsTable({
                     (risk?.eligibleForRMultiple ? ' · R eligible' : '')
                   }
                 >
+                  <time>{stamp(position.closedAt)}</time>
+                  {' · '}
                   {path?.complete ? 'Path complete' : 'Path incomplete'}
                   {risk?.eligibleForRMultiple ? ' · R eligible' : ''}
                 </span>
@@ -1133,6 +1141,50 @@ function ScoutOutcomeTable({ rows }: { rows: AutoTraderScoutPosition[] }) {
   );
 }
 
+function ScoutOutcomePagination({
+  state,
+  onPageChange,
+}: {
+  state: OrdersPositionsState;
+  onPageChange?: (page: number) => void;
+}) {
+  if (state.scoutPageCount <= 1) return null;
+  const firstRow = state.scoutTotalRows
+    ? state.scoutPage * state.scoutPageSize + 1
+    : 0;
+  const lastRow = Math.min(
+    state.scoutPage * state.scoutPageSize + state.scoutRows.length,
+    state.scoutTotalRows,
+  );
+  return (
+    <nav
+      className="orders-positions-pagination"
+      aria-label="Scout outcome pages"
+    >
+      <button
+        type="button"
+        disabled={state.scoutLoading || !state.scoutHasPrevious}
+        onClick={() => onPageChange?.(state.scoutPage - 1)}
+      >
+        Previous outcomes page
+      </button>
+      <span aria-live="polite">
+        {state.scoutRows.length
+          ? `${firstRow}–${lastRow} of ${state.scoutTotalRows} ${state.scoutStatus} outcomes`
+          : `No rows on this page · ${state.scoutTotalRows} ${state.scoutStatus} outcomes`}{' '}
+        · page {state.scoutPage + 1} of {state.scoutPageCount}
+      </span>
+      <button
+        type="button"
+        disabled={state.scoutLoading || !state.scoutHasNext}
+        onClick={() => onPageChange?.(state.scoutPage + 1)}
+      >
+        Next outcomes page
+      </button>
+    </nav>
+  );
+}
+
 export function OrdersPositionsPanel({
   state,
   nowMs = Date.now(),
@@ -1140,6 +1192,8 @@ export function OrdersPositionsPanel({
   onOpenSort,
   onClosedSort,
   onPopulationChange,
+  onScoutStatusChange,
+  onScoutPageChange,
 }: {
   state: OrdersPositionsState;
   nowMs?: number;
@@ -1147,6 +1201,8 @@ export function OrdersPositionsPanel({
   onOpenSort?: (key: PositionSort['key']) => void;
   onClosedSort?: (key: ClosedSort['key']) => void;
   onPopulationChange?: (population: 'autotrader' | 'scouts') => void;
+  onScoutStatusChange?: (status: 'open' | 'closed') => void;
+  onScoutPageChange?: (page: number) => void;
 }) {
   const [tab, setTab] = useState<Tab>(initialTab);
   const population = state.population;
@@ -1290,6 +1346,27 @@ export function OrdersPositionsPanel({
             Positions unavailable · {state.outcomesError}
           </p>
         )}
+        {population === 'scouts' &&
+          (tab === 'positions' || tab === 'closed') &&
+          state.scoutWorkerTimings.some(
+            (timing) =>
+              Number.isFinite(timing.elapsedMs) && timing.elapsedMs >= 0,
+          ) && (
+            <p role="status" className="operator-muted">
+              Worker request durations ·{' '}
+              {state.scoutWorkerTimings
+                .filter(
+                  (timing) =>
+                    Number.isFinite(timing.elapsedMs) && timing.elapsedMs >= 0,
+                )
+                .sort((left, right) => right.elapsedMs - left.elapsedMs)
+                .map(
+                  (timing) =>
+                    `${timing.strategy} ${Math.round(timing.elapsedMs)} ms`,
+                )
+                .join('; ')}
+            </p>
+          )}
         <OperatorMetricStrip
           metrics={metrics}
           label="Orders and positions summary"
@@ -1314,6 +1391,7 @@ export function OrdersPositionsPanel({
             aria-pressed={population === 'scouts'}
             onClick={() => {
               onPopulationChange?.('scouts');
+              onScoutStatusChange?.(tab === 'closed' ? 'closed' : 'open');
               if (tab === 'active' || tab === 'history' || tab === 'protection')
                 setTab('positions');
             }}
@@ -1340,7 +1418,15 @@ export function OrdersPositionsPanel({
                 : tab
           }
           label="Orders and positions views"
-          onSelect={(id) => setTab(id as Tab)}
+          onSelect={(id) => {
+            const nextTab = id as Tab;
+            setTab(nextTab);
+            if (
+              population === 'scouts' &&
+              (nextTab === 'positions' || nextTab === 'closed')
+            )
+              onScoutStatusChange?.(nextTab === 'closed' ? 'closed' : 'open');
+          }}
         />
         {population === 'autotrader' &&
           (tab === 'active' || tab === 'history') && (
@@ -1356,6 +1442,23 @@ export function OrdersPositionsPanel({
           )}
         {population === 'scouts' &&
           (tab === 'positions' || tab === 'closed') &&
+          state.scoutWorkerErrors.length > 0 && (
+            <p role="status" className="operator-muted">
+              {state.scoutError
+                ? 'Scout worker failures'
+                : 'Partial Scout outcomes'}{' '}
+              · {state.scoutCoverage?.respondedWorkers ?? '?'} of{' '}
+              {state.scoutCoverage?.targetWorkers ?? '?'} workers responded;{' '}
+              {state.scoutWorkerErrors
+                .map(
+                  (worker) =>
+                    `${worker.strategy} (${worker.status}): ${worker.error}`,
+                )
+                .join('; ')}
+            </p>
+          )}
+        {population === 'scouts' &&
+          (tab === 'positions' || tab === 'closed') &&
           (state.scoutError ? (
             <p role="status" className="operator-muted">
               Scout outcomes unavailable · {state.scoutError}
@@ -1368,11 +1471,21 @@ export function OrdersPositionsPanel({
             <ScoutOutcomeTable rows={shownScoutRows} />
           ) : (
             <p role="status" className="operator-muted">
-              {tab === 'closed'
-                ? 'No resolved Scout outcomes in this view.'
-                : 'No open Scout outcomes in this view.'}
+              {state.scoutTotalRows > 0
+                ? `No ${tab === 'closed' ? 'resolved' : 'open'} Scout outcome rows returned on page ${state.scoutPage + 1} of ${state.scoutPageCount}.`
+                : tab === 'closed'
+                  ? 'No resolved Scout outcomes for this source and date range.'
+                  : 'No open Scout outcomes for this source and date range.'}
             </p>
           ))}
+        {population === 'scouts' &&
+          (tab === 'positions' || tab === 'closed') &&
+          !state.scoutError && (
+            <ScoutOutcomePagination
+              state={state}
+              onPageChange={onScoutPageChange}
+            />
+          )}
         {population === 'autotrader' &&
           tab === 'positions' &&
           (openRows.length ? (
@@ -1536,6 +1649,8 @@ export function OrdersPositionsWidget() {
       onOpenSort={(key) => model.sortOpenBy(key)}
       onClosedSort={(key) => model.sortClosedBy(key)}
       onPopulationChange={(population) => model.setPopulation(population)}
+      onScoutStatusChange={(status) => model.setScoutStatus(status)}
+      onScoutPageChange={(page) => model.setScoutPage(page)}
     />
   );
 }

@@ -424,6 +424,76 @@ class FinancialSnapshotContractTests(unittest.TestCase):
         # label does not erase coverage established by the populated pages.
         self.assertEqual(collected["page_evidence"][-1]["evidence"], "/tmp/page-3.json")
 
+    def test_interval_collector_retains_complete_500_row_cursor_pages(self):
+        first_page_rows = [
+            {"evidence_id": f"interval-{index}", "complete": True}
+            for index in range(1, 501)
+        ]
+        final_page_rows = [{"evidence_id": "interval-501", "complete": True}]
+        pages = [
+            {
+                "schema_version": 1,
+                "coverage": "pm_internal_complete",
+                "truncated": True,
+                "next_cursor": 500,
+                "intervals": first_page_rows,
+            },
+            {
+                "schema_version": 1,
+                "coverage": "pm_internal_complete",
+                "truncated": False,
+                "next_cursor": None,
+                "intervals": final_page_rows,
+            },
+        ]
+        responses = [
+            {
+                "service": "positions",
+                "route": "/positions/portfolio-evidence/intervals",
+                "application_status": 200,
+                "bytes": 2_800_000 if index == 0 else 5_600,
+                "body": page,
+            }
+            for index, page in enumerate(pages)
+        ]
+        saved_pages = [
+            "/tmp/interval-500-page-1.json",
+            "/tmp/interval-500-page-2.json",
+            "/tmp/interval-500-bundle.json",
+        ]
+        with patch("financial_snapshot.api", side_effect=responses) as api_mock, \
+                patch("financial_snapshot.save", side_effect=saved_pages) as save_mock:
+            collected = collect_paged_source(
+                "positions", "portfolio-evidence-intervals", "after_cursor", page_size=500
+            )
+
+        calls = [call.kwargs for call in api_mock.call_args_list]
+        self.assertEqual(
+            [call["params"] for call in calls],
+            [
+                {"limit": 500, "after_cursor": 0},
+                {"limit": 500, "after_cursor": 500},
+            ],
+        )
+        self.assertEqual(
+            [call["max_bytes"] for call in calls],
+            [32_000_000, 32_000_000],
+        )
+        self.assertEqual(collected["status"], "COLLECTED")
+        self.assertEqual(collected["records"], 501)
+        self.assertEqual(collected["body"]["coverage"], "pm_internal_complete")
+        self.assertTrue(collected["body"]["collector_complete"])
+        self.assertFalse(collected["body"]["truncated"])
+        self.assertEqual(
+            [row["evidence_id"] for row in collected["body"]["intervals"]],
+            [f"interval-{index}" for index in range(1, 502)],
+        )
+        self.assertEqual(
+            [page["evidence"] for page in collected["page_evidence"]],
+            saved_pages[:2],
+        )
+        self.assertEqual(save_mock.call_count, 3)
+
     def test_interval_collector_does_not_upgrade_incomplete_rows(self):
         pages = [
             {"schema_version": 1, "coverage": "pm_internal_complete",
@@ -506,7 +576,7 @@ class FinancialSnapshotContractTests(unittest.TestCase):
             "has_more": False,
             "contract_version": 1,
             "retention_ms": 1_800_000,
-            "sample_interval_ms": 10_000,
+            "sample_interval_ms": 4_000,
             "freshness_max_age_ms": 5_000,
         }
         response = {
@@ -546,7 +616,7 @@ class FinancialSnapshotContractTests(unittest.TestCase):
         page = {
             "evidence": [mark], "next_cursor": 8, "has_more": True,
             "contract_version": 1, "retention_ms": 1_800_000,
-            "sample_interval_ms": 10_000, "freshness_max_age_ms": 5_000,
+            "sample_interval_ms": 4_000, "freshness_max_age_ms": 5_000,
         }
         response = {"body": page, "bytes": 10, "route": "/internal/market-mark-evidence"}
         with patch("financial_snapshot.api", return_value=response), \
@@ -1416,7 +1486,7 @@ class FinancialSnapshotContractTests(unittest.TestCase):
                 "source_system": "paper_exchange.market_data_cache",
                 "complete": True,
                 "retention_ms": 1_800_000,
-                "sample_interval_ms": 10_000,
+                "sample_interval_ms": 4_000,
                 "freshness_max_age_ms": 5_000,
                 "queried_symbols": ["BTC-USDT", "ETH-USDT"],
                 "complete_symbols": ["BTC-USDT", "ETH-USDT"],
@@ -1714,7 +1784,7 @@ class FinancialSnapshotContractTests(unittest.TestCase):
                         "source_system": "paper_exchange.market_data_cache",
                         "complete": True,
                         "retention_ms": 1_800_000,
-                        "sample_interval_ms": 10_000,
+                        "sample_interval_ms": 4_000,
                         "freshness_max_age_ms": 5_000,
                         "queried_symbols": [],
                         "complete_symbols": [],

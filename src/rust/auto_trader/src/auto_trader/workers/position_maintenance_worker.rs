@@ -168,13 +168,19 @@ fn persisted_request_matches_context(
     context: &PersistedEntryRecoveryContext,
 ) -> bool {
     let lifecycle = &request.body["lifecycle"];
-    let expected_path = if matches!(context.order_type, AutoOrderType::Vwap | AutoOrderType::Twap) {
+    let expected_path = if matches!(
+        context.order_type,
+        AutoOrderType::Vwap | AutoOrderType::Twap
+    ) {
         "/positions/vwap"
     } else {
         "/positions/orders"
     };
     request.path == expected_path
-        && request.body.get("symbol").and_then(serde_json::Value::as_str)
+        && request
+            .body
+            .get("symbol")
+            .and_then(serde_json::Value::as_str)
             == Some(context.signal.symbol.as_str())
         && request.body.get("side").and_then(serde_json::Value::as_str)
             == Some(context.side.as_str())
@@ -183,25 +189,33 @@ fn persisted_request_matches_context(
             .get("quantity")
             .and_then(serde_json::Value::as_f64)
             .is_some_and(|quantity| (quantity - context.quantity).abs() <= 1e-12)
-        && request.body.get("client_order_id").and_then(serde_json::Value::as_str)
+        && request
+            .body
+            .get("client_order_id")
+            .and_then(serde_json::Value::as_str)
             == Some(context.lifecycle_identity.opportunity_id.as_str())
-        && lifecycle.get("opportunity_id").and_then(serde_json::Value::as_str)
+        && lifecycle
+            .get("opportunity_id")
+            .and_then(serde_json::Value::as_str)
             == Some(context.lifecycle_identity.opportunity_id.as_str())
-        && lifecycle.get("episode_id").and_then(serde_json::Value::as_str)
+        && lifecycle
+            .get("episode_id")
+            .and_then(serde_json::Value::as_str)
             == Some(context.lifecycle_identity.episode_id.as_str())
-        && lifecycle.get("trade_id").and_then(serde_json::Value::as_str)
+        && lifecycle
+            .get("trade_id")
+            .and_then(serde_json::Value::as_str)
             == Some(context.lifecycle_identity.trade_id.as_str())
 }
 
 fn persisted_recovery_parts<'a>(
     snapshot: Option<&'a RestingOrderRevalidationSnapshot>,
 ) -> Result<(&'a PersistedEntryRequest, &'a serde_json::Value), String> {
-    let snapshot = snapshot
-        .ok_or_else(|| "legacy submitting order has no request snapshot".to_owned())?;
-    let request = snapshot
-        .submission_request
-        .as_ref()
-        .ok_or_else(|| "legacy submitting order has no exact Position Management request".to_owned())?;
+    let snapshot =
+        snapshot.ok_or_else(|| "legacy submitting order has no request snapshot".to_owned())?;
+    let request = snapshot.submission_request.as_ref().ok_or_else(|| {
+        "legacy submitting order has no exact Position Management request".to_owned()
+    })?;
     let context = snapshot
         .submission_recovery_context
         .as_ref()
@@ -257,9 +271,11 @@ async fn recover_submitting_entry_orders(state: &AutoTraderState) {
 
 async fn mark_submission_unknown(state: &AutoTraderState, timestamp: u64, reason: &str) {
     let mut settings = state.settings.lock().await;
-    if let Some(current) = settings.orders.iter_mut().find(|candidate| {
-        candidate.timestamp == timestamp && candidate.status == "submitting"
-    }) {
+    if let Some(current) = settings
+        .orders
+        .iter_mut()
+        .find(|candidate| candidate.timestamp == timestamp && candidate.status == "submitting")
+    {
         current.status = "unknown_submission".to_owned();
         current.failure_reason = Some(format!("recovery_not_replayed: {reason}"));
         let _ = request_settings_persist(state);
@@ -274,7 +290,7 @@ const RESTING_SIGNAL_REVALIDATION_MAX_CANCELS_PER_CYCLE: usize = 32;
 async fn revalidate_resting_signal_orders(
     state: &AutoTraderState,
 ) -> Result<(), (StatusCode, String)> {
-    let now_ms = current_time_ms();
+    let now_ms = state.now_ms();
     let candidates = {
         let settings = state.settings.lock().await;
         settings
@@ -625,7 +641,7 @@ async fn sync_auto_positions(state: &AutoTraderState) -> Result<(), (StatusCode,
                 audit,
                 realized_delta,
                 strategy_lots,
-                current_time_ms(),
+                state.now_ms(),
                 known_barrier_ids,
             ));
         }
@@ -831,10 +847,7 @@ async fn reconcile_inactive_execution_orders(
         .filter_map(|order| order["id"].as_str())
         .collect::<std::collections::HashSet<_>>();
     let mut settings = state.settings.lock().await;
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
+    let now_ms = state.now_ms();
     let mut changed = false;
     let mut completed_orders = Vec::new();
     for order in settings.orders.iter_mut().filter(|order| {
@@ -969,8 +982,7 @@ mod inactive_execution_order_tests {
             .as_deref(),
             Some("fresh evaluator rejection")
         );
-        let mut same_event_retry =
-            report(strategy::LiveStrategyDecision::Reject, 4_500, 4_400);
+        let mut same_event_retry = report(strategy::LiveStrategyDecision::Reject, 4_500, 4_400);
         same_event_retry.event_id = "event-1".to_owned();
         same_event_retry.episode_id = "episode-1".to_owned();
         assert!(
@@ -1086,7 +1098,10 @@ mod submitting_entry_recovery_contract_tests {
         let snapshot: super::RestingOrderRevalidationSnapshot =
             serde_json::from_value(original.clone()).unwrap();
         let serialized = serde_json::to_value(snapshot).unwrap();
-        assert_eq!(serialized["submission_request"], original["submission_request"]);
+        assert_eq!(
+            serialized["submission_request"],
+            original["submission_request"]
+        );
         assert_eq!(
             serialized["submission_recovery_context"],
             original["submission_recovery_context"]
@@ -1095,7 +1110,10 @@ mod submitting_entry_recovery_contract_tests {
             serde_json::from_value(serialized).unwrap();
         let (stored_request, context) = persisted_recovery_parts(Some(&snapshot)).unwrap();
         assert_eq!(stored_request.path, "/positions/orders");
-        assert_eq!(stored_request.body["client_order_id"], "autotrader:v1:opportunity:epoch:1");
+        assert_eq!(
+            stored_request.body["client_order_id"],
+            "autotrader:v1:opportunity:epoch:1"
+        );
         assert_eq!(context["decision_id"], "decision-a");
     }
 
@@ -1104,7 +1122,8 @@ mod submitting_entry_recovery_contract_tests {
         let legacy: super::RestingOrderRevalidationSnapshot = serde_json::from_value(json!({
             "symbol": "BTC-USDT", "strategy": "live-momentum", "direction": "bullish",
             "signal_timestamp_ms": 1200
-        })).unwrap();
+        }))
+        .unwrap();
         assert!(persisted_recovery_parts(Some(&legacy)).is_err());
         assert!(persisted_recovery_parts(None).is_err());
 
@@ -1124,7 +1143,11 @@ mod submitting_entry_recovery_contract_tests {
             assert!(super::persisted_entry_request_is_replayable(&request));
         }
         let mut missing_key = request("/positions/orders");
-        missing_key.body.as_object_mut().unwrap().remove("client_order_id");
+        missing_key
+            .body
+            .as_object_mut()
+            .unwrap()
+            .remove("client_order_id");
         assert!(!super::persisted_entry_request_is_replayable(&missing_key));
     }
 }

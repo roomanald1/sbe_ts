@@ -4,6 +4,43 @@ const TRADE_PRICE_PATH_FINE_WINDOW_MS: u64 = 30 * 60 * 1_000;
 const TRADE_PRICE_PATH_COARSE_INTERVAL_MS: u64 = 60 * 1_000;
 const TRADE_PRICE_PATH_COARSE_SAMPLE_LEAD_MS: u64 = 5_000;
 
+async fn fetch_independent_closed_trade_reconciliation(
+    identity: &CanonicalLifecycleIdentity,
+) -> Option<strategy::IndependentClosedTradeReconciliation> {
+    if identity.schema_version != 1
+        || identity.trade_id.trim().is_empty()
+        || identity.episode_id.trim().is_empty()
+        || identity.opportunity_id.trim().is_empty()
+        || identity.trade_id.chars().any(|character| {
+            !character.is_ascii_alphanumeric() && !matches!(character, '-' | '_' | '.' | ':')
+        })
+    {
+        return None;
+    }
+    let response = crate::service_rpc::position_get(&format!(
+        "/positions/closed-trade-reconciliation?trade_id={}",
+        identity.trade_id
+    ))
+    .await
+    .ok()?;
+    if response.get("status").and_then(serde_json::Value::as_str) != Some("reconciled") {
+        return None;
+    }
+    let receipt: strategy::IndependentClosedTradeReconciliation =
+        serde_json::from_value(response.get("receipt")?.clone()).ok()?;
+    (receipt.schema_version == 1
+        && receipt.status == strategy::IndependentClosedTradeReconciliationStatus::Reconciled
+        && receipt.source == "paper_exchange_settled_execution_exact_id_lookup"
+        && receipt.canonical_trade_id == identity.trade_id
+        && receipt.episode_id == identity.episode_id
+        && receipt.opportunity_id == identity.opportunity_id
+        && !receipt.match_ledger_epoch.trim().is_empty()
+        && !receipt.financial_evidence_epoch.trim().is_empty()
+        && receipt.observed_max_cursor > 0
+        && receipt.reconciled_at_ms > 0)
+        .then_some(receipt)
+}
+
 fn trade_price_path_interval_ms(entry_timestamp_ms: u64, last_timestamp_ms: u64) -> u64 {
     if last_timestamp_ms.saturating_sub(entry_timestamp_ms) < TRADE_PRICE_PATH_FINE_WINDOW_MS {
         TRADE_PRICE_PATH_SAMPLE_INTERVAL_MS
@@ -1609,6 +1646,7 @@ fn position_exit_audit_payload(
 fn queue_post_exit_observation(
     settings: &mut Settings,
     payload: &serde_json::Value,
+    now: u64,
 ) -> Option<String> {
     let reason = payload["reason"].as_str().unwrap_or_default();
     if !matches!(
@@ -1655,7 +1693,6 @@ fn queue_post_exit_observation(
     } else {
         -1.0
     };
-    let now = current_time_ms();
     let event_id = format!("exit-timing:{trade_id}");
     if settings
         .post_exit_observations
@@ -1688,6 +1725,7 @@ fn queue_post_exit_observation(
         "exit_parameter_provenance": payload["exit_parameter_provenance"],
         "canonical_identity_status": payload["canonical_identity_status"],
         "lineage_status": payload["lineage_status"],
+        "independent_reconciliation": payload["independent_reconciliation"],
         "exit_timestamp_ms": now,
         "observe_at_ms": now.saturating_add(POST_EXIT_OBSERVATION_HORIZON_MS),
         "next_sample_at_ms": now,
@@ -2913,7 +2951,7 @@ mod tests {
         });
 
         assert_eq!(
-            queue_post_exit_observation(&mut settings, &payload).as_deref(),
+            queue_post_exit_observation(&mut settings, &payload, 1_000).as_deref(),
             Some("exit-timing:trade-early-exit")
         );
 
@@ -2970,7 +3008,8 @@ mod tests {
             });
 
             assert_eq!(
-                queue_post_exit_observation(&mut settings, &payload).as_deref(),
+                queue_post_exit_observation(&mut settings, &payload, index as u64 + 1_000)
+                    .as_deref(),
                 Some(expected_event_id.as_str()),
                 "profile-controlled exit reason {reason} must be retained"
             );
@@ -2984,7 +3023,7 @@ mod tests {
             "canonical_identity_status":"complete",
             "canonical_lifecycle_identity":{"schema_version":1,"trade_id":"operator-disabled-trade"}
         });
-        assert!(queue_post_exit_observation(&mut settings, &ignored).is_none());
+        assert!(queue_post_exit_observation(&mut settings, &ignored, 2_000).is_none());
         assert_eq!(settings.post_exit_observations.len(), policy_reasons.len());
     }
 
@@ -3005,7 +3044,7 @@ mod tests {
         });
 
         assert_eq!(
-            queue_post_exit_observation(&mut settings, &payload).as_deref(),
+            queue_post_exit_observation(&mut settings, &payload, 3_000).as_deref(),
             Some("exit-timing:canonical-trade")
         );
         assert_eq!(

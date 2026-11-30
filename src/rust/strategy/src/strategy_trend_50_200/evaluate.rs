@@ -163,6 +163,35 @@ mod tests {
                 .all(|gate| gate.gate_id != "own_primary_sma")
         );
     }
+
+    #[test]
+    fn both_daily_sma_entry_gates_are_strictly_above_at_the_boundary() {
+        let parameters = BTreeMap::new();
+        for (field, other_level) in [
+            ("primary_level", "secondary_level"),
+            ("secondary_level", "primary_level"),
+        ] {
+            for (close, expected) in [
+                (99.99, StrategyDecision::Reject),
+                (100.0, StrategyDecision::Reject),
+                (100.01, StrategyDecision::Enter),
+            ] {
+                let mut candidate = signal("trend-50-200", true);
+                candidate.strategy_decision = Some(serde_json::json!({
+                    "observed_close":close,
+                    "primary_level":100.0,
+                    "secondary_level":100.0
+                }));
+                candidate.strategy_decision.as_mut().unwrap()[other_level] =
+                    serde_json::json!(90.0);
+                assert_eq!(
+                    evaluate(&StrategySignal::entry(&candidate, &parameters)).unwrap(),
+                    expected,
+                    "{field}: close {close}"
+                );
+            }
+        }
+    }
 }
 
 pub(super) fn should_exit_when_insight_inactive(entry_insight_active: bool) -> bool {

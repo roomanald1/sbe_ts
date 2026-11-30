@@ -27,6 +27,7 @@ tower = { version = "0.5.2", features = ["util"] }
 [dev-dependencies]
 http-body-util = "0.1.5"
 position_management = { path = "../position_management", features = ["test-support"] }
+paper_exchange = { path = "../paper_exchange", features = ["test-support"] }
 
 [[bench]]
 name = "strategy_evaluation"

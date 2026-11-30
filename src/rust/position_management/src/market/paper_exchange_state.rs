@@ -313,6 +313,18 @@ struct PositionStore {
     market_marks: StdRwLock<HashMap<String, MarketMark>>,
     market_mark_pollers: StdMutex<HashSet<String>>,
     vwap_runs: Mutex<HashMap<String, VwapRunEntry>>,
+    #[cfg(feature = "test-support")]
+    test_clock: Option<Arc<std::sync::atomic::AtomicU64>>,
+}
+
+impl PositionStore {
+    fn now_ms(&self) -> anyhow::Result<u64> {
+        #[cfg(feature = "test-support")]
+        if let Some(clock) = &self.test_clock {
+            return Ok(clock.load(Ordering::Acquire));
+        }
+        now_ms()
+    }
 }
 
 #[cfg(test)]

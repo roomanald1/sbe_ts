@@ -193,7 +193,7 @@ impl PositionStore {
         });
     }
     async fn match_resting(&self, symbol: &str) -> anyhow::Result<()> {
-        let now = now_ms()?;
+        let now = self.now_ms()?;
         {
             let mut ledger = self.ledger.lock().await;
             let mut retained = Vec::with_capacity(ledger.orders.len());
@@ -394,7 +394,7 @@ impl PositionStore {
             terminalize_resting_order(&mut ledger, order, reason, now);
         }
         if !fills.is_empty() {
-            let timestamp = now_ms()?;
+            let timestamp = self.now_ms()?;
             let offset = ledger.trades.len();
             let mut canonical_lifecycle_fill = false;
             for (

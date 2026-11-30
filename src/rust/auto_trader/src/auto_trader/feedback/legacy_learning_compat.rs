@@ -503,6 +503,10 @@ fn replay_context_from_close_audit(
             evidence_gain_correlation: audit["strategy_decision"]["evidence_gain_correlation_id"]
                 .as_str()
                 .map(str::to_owned),
+            independent_reconciliation: audit
+                .get("independent_reconciliation")
+                .cloned()
+                .and_then(|value| serde_json::from_value(value).ok()),
         });
     }
     Some(context)
@@ -608,6 +612,7 @@ mod feedback_outbox_tests {
                 fee_currency: Some("USDT".into()),
                 fees_complete: true,
                 evidence_gain_correlation: Some("evidence-9".into()),
+                independent_reconciliation: None,
             }),
         }
     }

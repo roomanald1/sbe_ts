@@ -36,12 +36,19 @@ describe('PortfolioReconciliationPanel', () => {
         snapshot_id: 'snapshot-1',
         captured_at_ms: 1_800_000_000_000,
         account: {
-          currency: 'USD',
+          currency: 'EUR',
           cash: 0,
           equity_available: false,
           fees_paid: 0,
+          realized_pnl: 0,
         },
+        realized_pnl: {
+          realized_pnl_all_time_usd: -0.12,
+        },
+        positions: { positions: [{ symbol: 'BTC-USDT', quantity: 1 }] },
         ledger_coverage: {
+          trade_rows: 2,
+          unknown_fee_fills: 1,
           ledger_evidence_epoch: 'pm-ledger-evidence:v1:epoch-1',
           ledger_evidence_epoch_status: 'initialized_empty',
           independent_execution_ledger_reconciled: false,
@@ -55,11 +62,17 @@ describe('PortfolioReconciliationPanel', () => {
     };
     const html = renderToStaticMarkup(createElement(Panel, { state }));
     assert.match(html, /Cash/);
-    assert.match(html, /\$0\.00/);
+    assert.match(html, /€0\.00/);
     assert.match(html, /Equity[\s\S]*?Unavailable/);
+    assert.match(html, /1 of 2 trade rows have unknown fees/);
+    assert.match(
+      html,
+      /1 open position lacks a current complete mark\/FX valuation/,
+    );
     assert.match(html, /Independent reconciliation[\s\S]*?Not reconciled/);
     assert.match(html, /No interval evidence/);
     assert.match(html, /Fees paid are already reflected/);
+    assert.match(html, /Net realised[\s\S]*?-\$0\.12/);
     assert.match(html, /Reconciliation/);
   });
 

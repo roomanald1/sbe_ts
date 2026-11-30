@@ -1,4 +1,6 @@
-use crate::{strategy_parameter_value, Strategy, StrategyDecision, StrategyParameterKey, StrategySignal};
+use crate::{
+    Strategy, StrategyDecision, StrategyParameterKey, StrategySignal, strategy_parameter_value,
+};
 
 pub(crate) fn evaluate(input: &StrategySignal<'_>) -> Result<StrategyDecision, String> {
     let exit_when_inactive = input
@@ -13,19 +15,25 @@ pub(crate) fn evaluate(input: &StrategySignal<'_>) -> Result<StrategyDecision, S
     let Some(signal) = input.signal.as_ref() else {
         return Ok(StrategyDecision::Reject);
     };
-    let Some(entry_distance) = strategy_parameter_value(&input.parameters, StrategyParameterKey::BreakoutEntryDistancePercent) else {
+    let Some(entry_distance) = strategy_parameter_value(
+        &input.parameters,
+        StrategyParameterKey::BreakoutEntryDistancePercent,
+    ) else {
         return Err("Missing learned breakout entry distance".into());
     };
     let qualifies = input.daily_features.is_some_and(|features| {
         input.within_learned_breakout_entry_distance(entry_distance)
             && features.close_above(features.secondary_level)
     });
-    if signal.strategy_candidate && input.strategy == Some(Strategy::Donchian20Sma200) && qualifies {
+    if signal.strategy_candidate && input.strategy == Some(Strategy::Donchian20Sma200) && qualifies
+    {
         Ok(StrategyDecision::Enter)
     } else if signal.strategy_candidate
         && input.strategy == Some(Strategy::Donchian20Sma200)
         && input.within_scout_breakout_buffer()
-        && input.daily_features.is_some_and(|features| features.close_above(features.secondary_level))
+        && input
+            .daily_features
+            .is_some_and(|features| features.close_above(features.secondary_level))
     {
         Ok(StrategyDecision::Scout)
     } else {
@@ -121,6 +129,27 @@ mod tests {
             StrategyDecision::Enter
         );
     }
+
+    #[test]
+    fn own_sma_boundary_is_strict_even_when_the_breakout_passes() {
+        let parameters = BTreeMap::from([("breakout_entry_distance_percent".to_owned(), 0.0)]);
+        for (close, expected) in [
+            (99.99, StrategyDecision::Reject),
+            (100.0, StrategyDecision::Reject),
+            (100.01, StrategyDecision::Enter),
+        ] {
+            let mut candidate = signal("donchian-20-sma200", true);
+            let features = candidate.strategy_decision.as_mut().unwrap();
+            features["observed_close"] = serde_json::json!(close);
+            features["primary_level"] = serde_json::json!(90.0);
+            features["secondary_level"] = serde_json::json!(100.0);
+            assert_eq!(
+                evaluate(&StrategySignal::entry(&candidate, &parameters)).unwrap(),
+                expected,
+                "SMA close {close}"
+            );
+        }
+    }
 }
 
 pub(super) fn should_exit_when_insight_inactive(entry_insight_active: bool) -> bool {
@@ -136,8 +165,8 @@ pub(super) fn description() -> &'static str {
 #[cfg(test)]
 mod parameter_bounds_donchian_20_sma200 {
     use crate::{
-        all_strategy_parameter_specs, validate_strategy_parameter_overrides, Strategy,
-        StrategyParameterSpec,
+        Strategy, StrategyParameterSpec, all_strategy_parameter_specs,
+        validate_strategy_parameter_overrides,
     };
     use std::collections::BTreeMap;
 

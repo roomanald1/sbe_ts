@@ -36,6 +36,16 @@ const emptyState: OrdersPositionsState = {
   closedPositions: [],
   scoutRows: [],
   scoutProjection: projectScoutOutcomes([]),
+  scoutSource: 'all',
+  scoutStatus: 'open',
+  scoutPage: 0,
+  scoutPageSize: 50,
+  scoutPageCount: 0,
+  scoutTotalRows: 0,
+  scoutHasPrevious: false,
+  scoutHasNext: false,
+  scoutWorkerErrors: [],
+  scoutWorkerTimings: [],
   scoutLoading: false,
   scoutUpdatedAtMs: null,
   scoutCounts: { open: 0, completed: 0 },
@@ -238,6 +248,85 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.match(html, /0\.625%/);
     assert.match(html, /1m, 5m/);
     assert.doesNotMatch(html, /Exposure|Protection exceptions|PM unavailable/);
+  });
+
+  it('keeps summary totals distinct from the resolved page and exposes page navigation and partial worker errors', () => {
+    const html = render(
+      {
+        ...emptyState,
+        population: 'scouts',
+        scoutCounts: { open: 1286, completed: 6748 },
+        scoutStatus: 'closed',
+        scoutPage: 0,
+        scoutPageSize: 50,
+        scoutPageCount: 6,
+        scoutTotalRows: 254,
+        scoutHasPrevious: false,
+        scoutHasNext: true,
+        scoutCoverage: {
+          complete: false,
+          status: 'incomplete',
+          targetWorkers: 18,
+          respondedWorkers: 17,
+          failedWorkers: 1,
+        },
+        scoutWorkerErrors: [
+          { strategy: 'live-order-book', status: 503, error: 'timeout' },
+        ],
+        scoutWorkerTimings: [
+          { strategy: 'live-momentum', elapsedMs: 42 },
+          { strategy: 'live-order-book', elapsedMs: 619 },
+          { strategy: 'invalid-timing', elapsedMs: Number.NaN },
+        ],
+      },
+      'closed',
+    );
+
+    assert.match(html, /Resolved Scout outcomes[\s\S]*?6748/);
+    assert.match(
+      html,
+      /No resolved Scout outcome rows returned on page 1 of 6/,
+    );
+    assert.match(
+      html,
+      /No rows on this page · 254 closed outcomes · page 1 of 6/,
+    );
+    assert.match(html, /Next outcomes page/);
+    assert.match(html, /Previous outcomes page/);
+    assert.match(html, /17 of 18 workers responded/);
+    assert.match(html, /live-order-book/);
+    assert.match(
+      html,
+      /Worker request durations · live-order-book 619 ms; live-momentum 42 ms/,
+    );
+    assert.doesNotMatch(html, /invalid-timing/);
+
+    const failedHtml = render(
+      {
+        ...emptyState,
+        population: 'scouts',
+        scoutError: 'Scout outcome workers timed out: live-order-book',
+        scoutCoverage: {
+          complete: false,
+          status: 'incomplete',
+          targetWorkers: 1,
+          respondedWorkers: 0,
+          failedWorkers: 1,
+        },
+        scoutWorkerErrors: [
+          {
+            strategy: 'live-order-book',
+            status: 503,
+            error: 'connection closed after timeout',
+          },
+        ],
+      },
+      'closed',
+    );
+    assert.match(
+      failedHtml,
+      /live-order-book \(503\): connection closed after timeout/,
+    );
   });
 
   it('renders compact sortable open rows with unavailable numbers and expandable identifiers', () => {
@@ -607,10 +696,14 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.match(html, /MFE/);
     assert.match(html, /MAE/);
     assert.match(html, /Exit/);
-    assert.match(html, /Evidence/);
+    assert.match(html, /Closed \/ evidence/);
+    assert.match(html, /<time>[^<]+<\/time>/);
     assert.match(html, /Net realised/);
     assert.match(html, /aria-sort="descending"/);
     assert.match(html, /<summary>Details<\/summary>/);
+    assert.ok(
+      html.includes(`<time>${new Date(1_500).toLocaleString()}</time>`),
+    );
     assert.match(
       html,
       /Net return[\s\S]*?Unavailable in this position contract/,
@@ -618,6 +711,11 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.match(html, /Realised R multiple/);
     assert.match(html, /Executable path evidence/);
     assert.match(html, /Symbol \/ strategy[\s\S]*?BTC-USDT \/ trend-50-200/);
+    assert.ok(
+      html.includes(
+        `Opened / closed</dt><dd>${new Date(1_000).toLocaleString()} / ${new Date(1_500).toLocaleString()}`,
+      ),
+    );
     assert.match(html, /trade-1/);
     assert.match(html, /Incomplete executable path/);
   });

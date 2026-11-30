@@ -229,6 +229,32 @@ mod strategy_walk_forward_tests {
     }
 
     #[test]
+    fn directional_flow_floor_accepts_at_threshold_for_both_sides() {
+        let parameters = BTreeMap::from([
+            ("minimum_flow_imbalance".into(), 0.5),
+            ("minimum_signal_strength".into(), 0.3),
+        ]);
+        for (direction, flow, expected) in [
+            ("bullish", 0.5, StrategyDecision::Enter),
+            ("bullish", 0.499, StrategyDecision::Reject),
+            ("bearish", -0.5, StrategyDecision::Enter),
+            ("bearish", -0.501, StrategyDecision::Reject),
+        ] {
+            let mut candidate = signal();
+            candidate.direction = direction.into();
+            candidate.market_regime = Some("trend".into());
+            candidate.components.trade_flow_imbalance = Some(flow);
+            assert_eq!(
+                Strategy::LiveTradeFlow
+                    .evaluate(&StrategySignal::entry(&candidate, &parameters))
+                    .unwrap(),
+                expected,
+                "{direction} flow {flow}"
+            );
+        }
+    }
+
+    #[test]
     fn only_mature_negative_strategy_evidence_blocks_an_entry() {
         let signal = signal();
         let now_ms = std::time::SystemTime::now()

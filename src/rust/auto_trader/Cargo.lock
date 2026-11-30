@@ -73,6 +73,7 @@ dependencies = [
  "futures-util",
  "http-body-util",
  "learning",
+ "paper_exchange",
  "position_management",
  "rmp-serde",
  "rsocket_rust",

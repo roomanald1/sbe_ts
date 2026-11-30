@@ -98,6 +98,41 @@ mod tests {
         assert_eq!(evaluate(&still_active).unwrap(), StrategyDecision::Hold);
         assert_eq!(evaluate(&disabled).unwrap(), StrategyDecision::Exit);
     }
+
+    #[test]
+    fn leader_score_is_inclusive_and_own_sma_is_strict() {
+        let parameters = BTreeMap::new();
+        for (metric, expected) in [
+            (4.99, StrategyDecision::Reject),
+            (5.0, StrategyDecision::Enter),
+            (5.01, StrategyDecision::Enter),
+        ] {
+            let mut candidate = signal("relative-strength-90-sma200", true);
+            let features = candidate.strategy_decision.as_mut().unwrap();
+            features["cross_sectional_metric_value"] = serde_json::json!(metric);
+            features["cross_sectional_threshold"] = serde_json::json!(5.0);
+            assert_eq!(
+                evaluate(&StrategySignal::entry(&candidate, &parameters)).unwrap(),
+                expected,
+                "leader metric {metric}"
+            );
+        }
+        for (close, expected) in [
+            (99.99, StrategyDecision::Reject),
+            (100.0, StrategyDecision::Reject),
+            (100.01, StrategyDecision::Enter),
+        ] {
+            let mut candidate = signal("relative-strength-90-sma200", true);
+            let features = candidate.strategy_decision.as_mut().unwrap();
+            features["observed_close"] = serde_json::json!(close);
+            features["secondary_level"] = serde_json::json!(100.0);
+            assert_eq!(
+                evaluate(&StrategySignal::entry(&candidate, &parameters)).unwrap(),
+                expected,
+                "own SMA close {close}"
+            );
+        }
+    }
 }
 
 pub(super) fn should_exit_when_insight_inactive(entry_insight_active: bool) -> bool {
@@ -113,8 +148,8 @@ pub(super) fn description() -> &'static str {
 #[cfg(test)]
 mod parameter_bounds_relative_strength_90_sma200 {
     use crate::{
-        all_strategy_parameter_specs, validate_strategy_parameter_overrides, Strategy,
-        StrategyParameterSpec,
+        Strategy, StrategyParameterSpec, all_strategy_parameter_specs,
+        validate_strategy_parameter_overrides,
     };
     use std::collections::BTreeMap;
 

@@ -92,7 +92,7 @@ async fn submit_barrier_order(
         None
     };
     let capacity_rates = cached_usd_rates_for_order().await?;
-    let timestamp = now_ms().map_err(internal_error)?;
+    let timestamp = store.now_ms().map_err(internal_error)?;
     let mut ledger = lock_order_ledger(&store.ledger).await?;
     if let Some(response) = request
         .client_order_id

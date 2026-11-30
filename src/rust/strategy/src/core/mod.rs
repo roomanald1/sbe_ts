@@ -24,8 +24,10 @@ pub use execution::{
 };
 pub use feedback::{
     ExitPolicyMetricCoverage, ExitPolicyMetricCoverageStatus, ExitPolicyMetricReport,
-    FeedbackEvent, LearnedExitPolicyAssessment, LearnedExitProtectionPolicy,
-    LearnedProfileSnapshot, ScoutComparisonMetadata, ScoutParameterVariant,
+    FeedbackEvent, IndependentClosedTradeReconciliation,
+    IndependentClosedTradeReconciliationStatus, LearnedExitPolicyAssessment,
+    LearnedExitProtectionPolicy, LearnedProfileSnapshot, ReconciledExecution,
+    ReconciledExecutionRole, ScoutComparisonMetadata, ScoutParameterVariant,
     StrategyThresholdObservation, TradeOutcomeLineage, TradeReplayContext,
 };
 pub use profiles::{ParameterSpec, StrategyProfile, StrategyProfileRegistration, profile_id};

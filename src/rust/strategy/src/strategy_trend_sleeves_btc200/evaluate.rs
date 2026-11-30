@@ -98,6 +98,43 @@ mod tests {
         assert_eq!(evaluate(&still_active).unwrap(), StrategyDecision::Hold);
         assert_eq!(evaluate(&disabled).unwrap(), StrategyDecision::Exit);
     }
+
+    #[test]
+    fn sleeve_sma_and_btc_regime_boundaries_are_strict() {
+        let parameters = BTreeMap::new();
+        for (close, expected) in [
+            (99.99, StrategyDecision::Reject),
+            (100.0, StrategyDecision::Reject),
+            (100.01, StrategyDecision::Enter),
+        ] {
+            let mut candidate = signal("trend-sleeves-btc200", true);
+            let features = candidate.strategy_decision.as_mut().unwrap();
+            features["observed_close"] = serde_json::json!(close);
+            features["primary_level"] = serde_json::json!(100.0);
+            features["btc_gate_required"] = serde_json::json!(false);
+            assert_eq!(
+                evaluate(&StrategySignal::entry(&candidate, &parameters)).unwrap(),
+                expected,
+                "sleeve SMA close {close}"
+            );
+        }
+        for (btc_close, expected) in [
+            (99.99, StrategyDecision::Reject),
+            (100.0, StrategyDecision::Reject),
+            (100.01, StrategyDecision::Enter),
+        ] {
+            let mut candidate = signal("trend-sleeves-btc200", true);
+            let features = candidate.strategy_decision.as_mut().unwrap();
+            features["btc_gate_required"] = serde_json::json!(true);
+            features["btc_close"] = serde_json::json!(btc_close);
+            features["btc_sma"] = serde_json::json!(100.0);
+            assert_eq!(
+                evaluate(&StrategySignal::entry(&candidate, &parameters)).unwrap(),
+                expected,
+                "BTC SMA close {btc_close}"
+            );
+        }
+    }
 }
 
 pub(super) fn should_exit_when_insight_inactive(entry_insight_active: bool) -> bool {
@@ -113,8 +150,8 @@ pub(super) fn description() -> &'static str {
 #[cfg(test)]
 mod parameter_bounds_trend_sleeves_btc200 {
     use crate::{
-        all_strategy_parameter_specs, validate_strategy_parameter_overrides, Strategy,
-        StrategyParameterSpec,
+        Strategy, StrategyParameterSpec, all_strategy_parameter_specs,
+        validate_strategy_parameter_overrides,
     };
     use std::collections::BTreeMap;
 

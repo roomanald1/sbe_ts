@@ -139,6 +139,43 @@ mod tests {
         assert!(!enters("neutral", Some(1.0), Some(1.0)));
         assert!(!enters("bullish", None, None));
     }
+
+    #[test]
+    fn momentum_floor_is_strict_and_regime_override_precedes_base() {
+        let mut signal = signal("bullish", Some(0.002), None);
+        signal.market_regime = Some("range".into());
+        let parameters = BTreeMap::from([
+            ("minimum_momentum".to_owned(), 0.001),
+            ("minimum_momentum_range".to_owned(), 0.002),
+            ("minimum_signal_strength".to_owned(), 0.3),
+        ]);
+
+        // The regime-specific value takes precedence over the lower base value,
+        // and momentum equal to that threshold does not satisfy the strict `>`.
+        assert_eq!(
+            evaluate(&StrategySignal::entry(&signal, &parameters)).unwrap(),
+            StrategyDecision::Reject
+        );
+
+        signal.components.momentum_10s_percent = Some(0.0021);
+        assert_eq!(
+            evaluate(&StrategySignal::entry(&signal, &parameters)).unwrap(),
+            StrategyDecision::Enter
+        );
+
+        // Without a regime override, the base threshold is used.
+        signal.market_regime = Some("trend".into());
+        signal.components.momentum_10s_percent = Some(0.001);
+        assert_eq!(
+            evaluate(&StrategySignal::entry(&signal, &parameters)).unwrap(),
+            StrategyDecision::Reject
+        );
+        signal.components.momentum_10s_percent = Some(0.0011);
+        assert_eq!(
+            evaluate(&StrategySignal::entry(&signal, &parameters)).unwrap(),
+            StrategyDecision::Enter
+        );
+    }
 }
 
 pub(super) fn should_exit_when_disabled(enabled: bool) -> bool {

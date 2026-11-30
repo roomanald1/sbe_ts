@@ -28,6 +28,10 @@ fn live_worker_now_ms() -> u64 {
         .as_millis() as u64
 }
 
+fn live_update_is_stale(now_ms: u64, event_time_ms: u64, max_age_ms: u64) -> bool {
+    now_ms.saturating_sub(event_time_ms) > max_age_ms
+}
+
 fn live_thesis_event_identity(
     source_event_id: &str,
     strategy: Strategy,
@@ -326,6 +330,7 @@ fn env_usize(name: &str, default: usize) -> anyhow::Result<usize> {
 
 struct LiveWorker {
     config: LiveWorkerConfig,
+    now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
     in_flight: Arc<Semaphore>,
     entry_callbacks: Arc<Semaphore>,
     feedback_callbacks: Arc<Semaphore>,
@@ -345,7 +350,15 @@ const LIVE_WORKER_CACHE_CAPACITY: usize = 8_192;
 
 impl LiveWorker {
     fn new(config: LiveWorkerConfig) -> Self {
+        Self::new_with_clock(config, Arc::new(live_worker_now_ms))
+    }
+
+    fn new_with_clock(
+        config: LiveWorkerConfig,
+        now_ms: Arc<dyn Fn() -> u64 + Send + Sync>,
+    ) -> Self {
         Self {
+            now_ms,
             in_flight: Arc::new(Semaphore::new(config.max_in_flight)),
             entry_callbacks: Arc::new(Semaphore::new(2)),
             // Match the four coalesced Insights update lanes so feedback callbacks
@@ -368,6 +381,10 @@ impl LiveWorker {
             // preserve parallel scans without flooding downstream route locks.
             insight_update_slots: Arc::new(Semaphore::new(4)),
         }
+    }
+
+    fn now_ms(&self) -> u64 {
+        (self.now_ms)()
     }
 
     async fn apply_profile_set(&self, update: crate::LiveStrategyProfileSet) -> anyhow::Result<()> {
@@ -417,7 +434,7 @@ impl LiveWorker {
             "pushed profile set contains an invalid or duplicate episode reset"
         );
         self.metrics.set_profile_set_version(update.set_version);
-        self.metrics.record_profile_update(live_worker_now_ms());
+        self.metrics.record_profile_update(self.now_ms());
         *self.profiles.write().await = Some(update);
         Ok(())
     }
@@ -525,7 +542,7 @@ impl LiveWorker {
         if let Some(snapshot) = update.daily_snapshot.clone() {
             if !self.remember_insight_event("daily", &update.event_id).await
                 || update.event_time_ms != snapshot.as_of_ms
-                || live_worker_now_ms().saturating_sub(update.event_time_ms) > 10 * 60_000
+                || live_update_is_stale(self.now_ms(), update.event_time_ms, 10 * 60_000)
             {
                 return Ok(());
             }
@@ -537,7 +554,7 @@ impl LiveWorker {
         if update.contract_version != crate::STRATEGY_INSIGHT_UPDATE_VERSION
             || update.event_time_ms != input_signal.timestamp
             || input_signal.stale
-            || live_worker_now_ms().saturating_sub(update.event_time_ms) > 5_000
+            || live_update_is_stale(self.now_ms(), update.event_time_ms, 5_000)
             || !self
                 .remember_insight_event(&input_signal.symbol, &update.event_id)
                 .await
@@ -745,7 +762,7 @@ impl LiveWorker {
                     "local live strategy evidence evaluation",
                     Duration::from_secs(1),
                     self.evaluate(&serde_json::to_vec(&make_entry_request(
-                        walk_forward_evidence,
+                        walk_forward_evidence.clone(),
                     ))?),
                 )
                 .await;
@@ -918,7 +935,7 @@ impl LiveWorker {
                         return "Entry evaluator returned neither a decision nor an error".into();
                     }
                     let mut input = crate::StrategySignal::entry(&signal, &profile.parameters);
-                    input.walk_forward_evidence = walk_forward_evidence;
+                    input.walk_forward_evidence = walk_forward_evidence.clone();
                     self.config
                         .strategy
                         .entry_rejection_reason(&input)
@@ -997,7 +1014,7 @@ impl LiveWorker {
         let source_identity =
             crate::LiveStrategyEventIdentity::from_source_event_id(&update.event_id);
         if self.config.strategy != Strategy::DatedCarry
-            || live_worker_now_ms().saturating_sub(update.event_time_ms) > 120_000
+            || live_update_is_stale(self.now_ms(), update.event_time_ms, 120_000)
             || !self
                 .remember_insight_event(
                     &format!("dated-carry:{}", update.event_id),
@@ -1054,7 +1071,7 @@ impl LiveWorker {
                 profile: eval_profile.clone(),
                 input: crate::LiveEvaluationInput::DatedCarryEntry {
                     emitted_at_ms: update.event_time_ms,
-                    evaluated_at_ms: live_worker_now_ms(),
+                    evaluated_at_ms: self.now_ms(),
                     candidate: candidate.clone(),
                 },
             };
@@ -1128,7 +1145,7 @@ impl LiveWorker {
                 profile: eval_profile.clone(),
                 input: crate::LiveEvaluationInput::Settlement {
                     emitted_at_ms: settlement.emitted_at_ms,
-                    evaluated_at_ms: live_worker_now_ms(),
+                    evaluated_at_ms: self.now_ms(),
                     spot_symbol: settlement.spot_symbol.clone(),
                     future_symbol: settlement.future_symbol.clone(),
                     expiry_ms: settlement.expiry_ms,
@@ -1325,7 +1342,7 @@ impl LiveWorker {
                 decision_data["learning_profile_symbol"] =
                     serde_json::json!(profile.profile_symbol);
                 decision_data["learning_profile_version"] = serde_json::json!(profile.version);
-                if let Some(evidence) = walk_forward_evidence {
+                if let Some(evidence) = walk_forward_evidence.as_ref() {
                     decision_data["strategy_walk_forward"] = serde_json::to_value(evidence)?;
                 }
                 signal.strategy_decision = Some(decision_data);
@@ -1364,7 +1381,7 @@ impl LiveWorker {
                     crate::LiveEvaluationInput::Entry {
                         signal: signal.clone(),
                         daily_features,
-                        walk_forward_evidence,
+                        walk_forward_evidence: walk_forward_evidence.clone(),
                     }
                 };
                 let request = crate::LiveEvaluationRequest {
@@ -1670,7 +1687,7 @@ fn evaluate_request(
             }
             let mut input = StrategyInput::entry(signal, parameters);
             input.daily_features = *daily_features;
-            input.walk_forward_evidence = *walk_forward_evidence;
+            input.walk_forward_evidence = walk_forward_evidence.clone();
             input
         }
         LiveEvaluationInput::OpenPosition { position } => {
@@ -1838,7 +1855,26 @@ impl RSocket for Responder {
 }
 
 pub async fn serve_live_worker(config: LiveWorkerConfig) -> anyhow::Result<()> {
-    let worker = Arc::new(LiveWorker::new(config.clone()));
+    serve_live_worker_inner(config, Arc::new(LiveWorker::new)).await
+}
+
+#[cfg(feature = "test-support")]
+pub async fn serve_live_worker_with_clock_for_test(
+    config: LiveWorkerConfig,
+    clock: Arc<dyn Fn() -> u64 + Send + Sync>,
+) -> anyhow::Result<()> {
+    serve_live_worker_inner(
+        config,
+        Arc::new(move |config| LiveWorker::new_with_clock(config, Arc::clone(&clock))),
+    )
+    .await
+}
+
+async fn serve_live_worker_inner(
+    config: LiveWorkerConfig,
+    make_worker: Arc<dyn Fn(LiveWorkerConfig) -> LiveWorker + Send + Sync>,
+) -> anyhow::Result<()> {
+    let worker = Arc::new(make_worker(config.clone()));
     let metrics_server = serve_metrics(config.metrics_listen_addr, Arc::clone(&worker.metrics));
     let insights_worker = Arc::clone(&worker);
     let insights_subscriber = run_insights_subscription(insights_worker);
@@ -1931,8 +1967,8 @@ fn walk_forward_evidence_for_signal(
     signal: &crate::StrategyMarketSignal,
 ) -> Option<crate::StrategyWalkForwardEvidence> {
     crate::market_regime(signal)
-        .and_then(|regime| profile.walk_forward_evidence_by_regime.get(regime).copied())
-        .or(profile.walk_forward_evidence)
+        .and_then(|regime| profile.walk_forward_evidence_by_regime.get(regime).cloned())
+        .or_else(|| profile.walk_forward_evidence.clone())
 }
 
 fn insight_update_key(update: &crate::StrategyInsightUpdate) -> String {
@@ -1976,10 +2012,8 @@ async fn process_one_insight_update(
     update: crate::StrategyInsightUpdate,
     _permit: tokio::sync::OwnedSemaphorePermit,
 ) {
-    let is_stale = |now_ms: u64| {
-        update.signal.is_some() && now_ms.saturating_sub(update.event_time_ms) > 5_000
-    };
-    if is_stale(live_worker_now_ms()) {
+    if update.signal.is_some() && live_update_is_stale(worker.now_ms(), update.event_time_ms, 5_000)
+    {
         return;
     }
     worker.metrics.record_insight_update(update.event_time_ms);
@@ -2149,6 +2183,84 @@ mod tests {
             insights_stream_url: "ws://127.0.0.1:1".into(),
             auto_trader_rsocket_url: "ws://127.0.0.1:1".into(),
         })
+    }
+
+    #[test]
+    fn injected_clock_drives_update_freshness_and_evaluation_timestamp() {
+        let clock_ms = Arc::new(std::sync::atomic::AtomicU64::new(20_000));
+        let clock_source = Arc::clone(&clock_ms);
+        let worker = LiveWorker::new_with_clock(
+            LiveWorkerConfig {
+                strategy: Strategy::LiveMomentum,
+                listen_addr: "127.0.0.1:0".into(),
+                max_in_flight: 1,
+                max_payload_bytes: 64 * 1024,
+                metrics_listen_addr: "127.0.0.1:0".into(),
+                insights_stream_url: "ws://127.0.0.1:1".into(),
+                auto_trader_rsocket_url: "ws://127.0.0.1:1".into(),
+            },
+            Arc::new(move || clock_source.load(std::sync::atomic::Ordering::SeqCst)),
+        );
+
+        assert_eq!(worker.now_ms(), 20_000);
+        assert!(!live_update_is_stale(worker.now_ms(), 15_000, 5_000));
+        assert!(live_update_is_stale(worker.now_ms(), 14_999, 5_000));
+        let evaluation_input = crate::LiveEvaluationInput::Settlement {
+            emitted_at_ms: 19_000,
+            evaluated_at_ms: worker.now_ms(),
+            spot_symbol: "BTC-USDT".into(),
+            future_symbol: "BTC-USD-20261225".into(),
+            expiry_ms: 1,
+            spot_exit_twap: 1.0,
+            settlement_price: 1.0,
+            settlement_source: None,
+        };
+        let crate::LiveEvaluationInput::Settlement {
+            evaluated_at_ms, ..
+        } = evaluation_input
+        else {
+            unreachable!();
+        };
+        assert_eq!(evaluated_at_ms, 20_000);
+
+        clock_ms.store(20_001, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(worker.now_ms(), 20_001);
+        assert!(live_update_is_stale(worker.now_ms(), 15_000, 5_000));
+    }
+
+    #[test]
+    fn evaluation_profile_snaps_learned_values_and_defaults_missing_or_non_finite_values() {
+        let parameters = BTreeMap::from([
+            ("minimum_momentum".to_owned(), 0.0117),
+            ("minimum_momentum_trend".to_owned(), 0.1),
+            ("minimum_signal_strength".to_owned(), f64::NAN),
+            ("obsolete_parameter".to_owned(), 99.0),
+        ]);
+        let profile = crate::LiveStrategyProfile {
+            profile_id: "stale-profile-id".into(),
+            profile_symbol: "BTC-USDT".into(),
+            version: 7,
+            market_regime: None,
+            market_state_key: None,
+            parameters,
+            walk_forward_evidence: None,
+            walk_forward_evidence_by_regime: Default::default(),
+        };
+
+        let effective = evaluation_profile(&profile, Strategy::LiveMomentum);
+        assert_eq!(effective.parameters["minimum_momentum"], 0.012);
+        assert_eq!(effective.parameters["minimum_momentum_trend"], 0.02);
+        assert_eq!(effective.parameters["minimum_signal_strength"], 0.3);
+        assert!(!effective.parameters.contains_key("obsolete_parameter"));
+        assert_eq!(effective.version, profile.version);
+        assert_eq!(
+            effective.profile_id,
+            crate::profile_id(
+                "BTC-USDT",
+                Strategy::LiveMomentum.as_str(),
+                &effective.parameters
+            )
+        );
     }
 
     #[tokio::test]

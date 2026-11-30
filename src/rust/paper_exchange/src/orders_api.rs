@@ -427,10 +427,14 @@ async fn match_order(
         .ensure_book_subscription(&request.symbol)
         .await
         .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+    let recorded_at_utc_ms = state
+        .market
+        .now_ms()
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     let book = state
         .market
         .book(&request.symbol)
-        .filter(|book| now_ms().is_ok_and(|now| now.saturating_sub(book.updated_at_ms) <= 5_000))
+        .filter(|book| recorded_at_utc_ms.saturating_sub(book.updated_at_ms) <= 5_000)
         .ok_or((
             StatusCode::SERVICE_UNAVAILABLE,
             "Live market book unavailable".into(),
@@ -457,12 +461,13 @@ async fn match_order(
     let response_for_commit = response.clone();
     let request_for_commit = request.clone();
     let committed = tokio::task::spawn_blocking(move || {
-        commit_match(
+        commit_match_at(
             &path,
             &order_id,
             &fingerprint,
             &request_for_commit,
             response_for_commit,
+            recorded_at_utc_ms,
         )
     })
     .await;
@@ -2166,6 +2171,14 @@ fn ensure_simulator_opening_capital_with(
     transaction: &Transaction<'_>,
     opening_capital: Option<(String, f64)>,
 ) -> anyhow::Result<Option<&'static str>> {
+    ensure_simulator_opening_capital_with_at(transaction, opening_capital, now_ms()?)
+}
+
+fn ensure_simulator_opening_capital_with_at(
+    transaction: &Transaction<'_>,
+    opening_capital: Option<(String, f64)>,
+    timestamp: u64,
+) -> anyhow::Result<Option<&'static str>> {
     let mut statement = transaction.prepare(
         "SELECT event_json FROM financial_evidence_events WHERE event_type = 'account_balance'",
     )?;
@@ -2208,7 +2221,6 @@ fn ensure_simulator_opening_capital_with(
     let Some((portfolio_id, amount)) = opening_capital else {
         return Ok(Some("missing_explicit_opening_capital_configuration"));
     };
-    let timestamp = now_ms()?;
     let source_epoch = ledger_source_epoch(transaction)?;
     let event = FinancialEvidenceEvent {
         schema_version: FINANCIAL_EVIDENCE_SCHEMA_VERSION.to_owned(),
@@ -2310,6 +2322,26 @@ fn commit_match(
     )
 }
 
+fn commit_match_at(
+    path: &PathBuf,
+    order_id: &str,
+    fingerprint: &str,
+    request: &MatchRequest,
+    response: MatchResponse,
+    recorded_at_utc_ms: u64,
+) -> anyhow::Result<MatchResponse> {
+    commit_match_with_config_at(
+        path,
+        order_id,
+        fingerprint,
+        request,
+        response,
+        configured_simulator_fee_schedule(),
+        configured_opening_capital(),
+        recorded_at_utc_ms,
+    )
+}
+
 fn commit_match_with_config(
     path: &PathBuf,
     order_id: &str,
@@ -2318,6 +2350,28 @@ fn commit_match_with_config(
     mut response: MatchResponse,
     fee_schedule_config: Option<SimulatorFeeScheduleConfig>,
     opening_capital: Option<(String, f64)>,
+) -> anyhow::Result<MatchResponse> {
+    commit_match_with_config_at(
+        path,
+        order_id,
+        fingerprint,
+        request,
+        response,
+        fee_schedule_config,
+        opening_capital,
+        now_ms()?,
+    )
+}
+
+fn commit_match_with_config_at(
+    path: &PathBuf,
+    order_id: &str,
+    fingerprint: &str,
+    request: &MatchRequest,
+    mut response: MatchResponse,
+    fee_schedule_config: Option<SimulatorFeeScheduleConfig>,
+    opening_capital: Option<(String, f64)>,
+    recorded_at_utc_ms: u64,
 ) -> anyhow::Result<MatchResponse> {
     let mut connection = open_ledger(path)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2338,9 +2392,11 @@ fn commit_match_with_config(
         return Ok(serde_json::from_str(&payload)?);
     }
 
-    let _opening_capital_status =
-        ensure_simulator_opening_capital_with(&transaction, opening_capital)?;
-    let recorded_at_utc_ms = now_ms()?;
+    let _opening_capital_status = ensure_simulator_opening_capital_with_at(
+        &transaction,
+        opening_capital,
+        recorded_at_utc_ms,
+    )?;
     transaction.execute(
         "INSERT INTO match_requests(order_id, request_fingerprint, symbol, side, requested_quantity,
                                    limit_price, response_json, request_schema_version, recorded_at_utc_ms,
@@ -2608,7 +2664,7 @@ fn initialize_simulator_account_evidence(path: &PathBuf) -> anyhow::Result<()> {
     Ok(())
 }
 
-fn router_with_path(market: Arc<MarketData>, ledger_path: PathBuf) -> Router {
+pub(crate) fn router_with_path(market: Arc<MarketData>, ledger_path: PathBuf) -> Router {
     let state = OrderApiState {
         market,
         ledger_path,

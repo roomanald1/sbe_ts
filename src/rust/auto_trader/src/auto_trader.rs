@@ -119,6 +119,8 @@ mod strategy_cleanup_integration_tests {
         let path =
             std::env::temp_dir().join(format!("auto-trader-cleanup-{}.json", std::process::id()));
         AutoTraderState {
+            #[cfg(any(feature = "benchmark-support", test))]
+            benchmark_clock: None,
             latest_live_strategy_signals: Arc::new(Mutex::new(BTreeMap::new())),
             strategy_diagnostic: Arc::new(std::sync::Mutex::new(Vec::new())),
             latest_strategy_blockers: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
@@ -340,11 +342,35 @@ mod strategy_cleanup_integration_tests {
             });
 
         let state = test_state(Settings::default());
-        AutoTraderSocketApi {
+        let socket_api = AutoTraderSocketApi {
             state: state.clone(),
-        }
-        .apply_learning_snapshot(snapshot)
-        .await;
+        };
+        socket_api.apply_learning_snapshot(snapshot).await;
+        let live_profile_set = socket_api
+            .live_profile_sets()
+            .await
+            .into_iter()
+            .find(|set| set.strategy == strategy)
+            .expect("AutoTrader publishes the sampled strategy profile set");
+        let live_profile = live_profile_set
+            .profiles
+            .iter()
+            .find(|profile| profile.profile_symbol == symbol)
+            .expect("AutoTrader live profile adapter retains the sampled symbol");
+        let live_evidence = live_profile
+            .walk_forward_evidence
+            .as_ref()
+            .expect("public Learning snapshot evidence reaches AutoTrader live profile");
+        assert_eq!(live_evidence.sample_count, 1);
+        assert_eq!(live_evidence.evidence_contract_version, 3);
+        assert_eq!(
+            live_evidence.history_coverage,
+            strategy::StrategyWalkForwardCoverage::Partial
+        );
+        assert_eq!(
+            live_evidence.independence_status,
+            strategy::StrategyWalkForwardValidationStatus::NotValidated
+        );
         let Json(daily_scan) = get_daily_strategy_parameters(State(state.clone())).await;
         assert!(
             daily_scan
@@ -416,6 +442,66 @@ mod strategy_cleanup_integration_tests {
         assert_eq!(evidence.sample_count, 1);
         assert_eq!(evidence.positive_net_rate, Some(1.0));
         assert_eq!(evidence.average_net_return_percent, Some(0.25));
+        assert_eq!(
+            evidence.history_coverage,
+            strategy::StrategyWalkForwardCoverage::Partial
+        );
+        assert_eq!(
+            evidence.cost_coverage,
+            strategy::StrategyWalkForwardCoverage::Unknown
+        );
+        assert_eq!(
+            evidence.final_holdout_status,
+            strategy::StrategyWalkForwardValidationStatus::NotValidated
+        );
+        assert_eq!(
+            evidence.independence_status,
+            strategy::StrategyWalkForwardValidationStatus::NotValidated
+        );
+        let mut strict_candidate = strategy::StrategyMarketSignal {
+            symbol: symbol.to_owned(),
+            direction: "bullish".to_owned(),
+            strength: 0.8,
+            timestamp: current_time_ms(),
+            strategy: Some(strategy.as_str().to_owned()),
+            ..Default::default()
+        };
+        strict_candidate.strategy_decision = Some(serde_json::json!({
+            "strategy_parameters": {
+                "scout_minimum_walk_forward_samples": 3.0,
+                "scout_maximum_evidence_age_seconds": 86_400.0
+            },
+            "strategy_walk_forward": live_evidence
+        }));
+        let readiness = profile_evidence_readiness(
+            symbol,
+            strategy,
+            &signal_strategy_parameters(&strict_candidate),
+            Some(live_evidence),
+            current_time_ms(),
+        );
+        for blocker in [
+            "oos_estimator_not_approved",
+            "oos_folds_unavailable",
+            "oos_validation_lineage_incomplete_or_invalid",
+            "history_coverage_incomplete_or_unknown",
+            "cost_coverage_incomplete_or_unknown",
+            "search_family_coverage_incomplete_or_unknown",
+            "final_holdout_not_validated",
+            "independence_not_validated",
+        ] {
+            assert!(
+                readiness
+                    .promotion_blockers
+                    .iter()
+                    .any(|value| value == blocker)
+            );
+        }
+        assert_eq!(
+            validated_strategy_entry_edge_at(&strict_candidate, strategy, current_time_ms())
+                .unwrap_err(),
+            "walk_forward_insufficient_samples: 1 outcomes; requires at least 3"
+        );
         assert_eq!(
             profile.walk_forward_evidence_by_regime["trend"].sample_count,
             1

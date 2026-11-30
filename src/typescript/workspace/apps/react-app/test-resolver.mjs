@@ -10,8 +10,14 @@ export async function resolve(specifier, context, nextResolve) {
   } catch (err) {
     if (err.code === 'ERR_MODULE_NOT_FOUND' && specifier.startsWith('.')) {
       const parentDir = context.parentURL ? new URL('.', context.parentURL).pathname : process.cwd();
+      // The UI package follows NodeNext conventions and writes `.js` specifiers
+      // in TypeScript source. Resolve those to their TS source during tests when
+      // the corresponding emitted JavaScript file is not present yet.
+      const sourceSpecifier = specifier.endsWith('.js')
+        ? specifier.slice(0, -'.js'.length)
+        : specifier;
       for (const ext of EXTENSIONS) {
-        const candidate = pathResolve(parentDir, specifier + ext);
+        const candidate = pathResolve(parentDir, sourceSpecifier + ext);
         if (existsSync(candidate) && !statSync(candidate).isDirectory()) {
           return {
             url: pathToFileURL(candidate).href,

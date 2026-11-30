@@ -13,6 +13,8 @@ pub enum SignalDirection {
 #[serde(default)]
 pub struct StrategyMarketSignal {
     pub symbol: String,
+    /// Canonical execution side: bullish/long maps to buy and bearish/short to
+    /// sell. Registered daily trend strategies only publish bullish entries.
     pub direction: String,
     pub strength: f64,
     pub timestamp: u64,
@@ -476,7 +478,36 @@ pub enum StrategyWalkForwardValidationStatus {
     NotValidated,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, serde::Serialize)]
+/// Source lineage for rolling-origin out-of-sample folds and the untouched
+/// final holdout. This bounded summary points to a durable Learning
+/// certificate that resolves the exact event IDs, fold membership, cursors,
+/// and cost evidence for an independent audit. Digests use SHA-256 over sorted
+/// unique UTF-8 event IDs joined by newline; fold ranges use a canonical
+/// serialized ordered range list. The intersection digest is the digest of
+/// the empty set only when the OOS and final-holdout ID sets are disjoint.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, serde::Serialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct StrategyWalkForwardValidationLineage {
+    pub schema_version: u16,
+    pub source_certificate_id: Option<String>,
+    pub source_epoch: Option<String>,
+    pub source_cursor_start: Option<String>,
+    pub source_cursor_end: Option<String>,
+    pub oos_fold_count: usize,
+    pub oos_source_event_count: usize,
+    pub oos_source_event_ids_sha256: Option<String>,
+    pub oos_fold_ranges_sha256: Option<String>,
+    pub oos_start_timestamp_ms: u64,
+    pub oos_end_timestamp_ms: u64,
+    pub final_holdout_source_event_count: usize,
+    pub final_holdout_source_event_ids_sha256: Option<String>,
+    pub final_holdout_start_timestamp_ms: u64,
+    pub final_holdout_end_timestamp_ms: u64,
+    pub oos_holdout_intersection_count: usize,
+    pub oos_holdout_intersection_ids_sha256: Option<String>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, serde::Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct StrategyWalkForwardEvidence {
     /// Contract version carried with Learning snapshots, AutoTrader profiles,
@@ -488,6 +519,11 @@ pub struct StrategyWalkForwardEvidence {
     pub search_family_coverage: StrategyWalkForwardCoverage,
     pub point_in_time_cutoff_timestamp_ms: Option<u64>,
     pub final_holdout_status: StrategyWalkForwardValidationStatus,
+    /// Absent on legacy and currently unvalidated Learning evidence.
+    pub validation_lineage: Option<StrategyWalkForwardValidationLineage>,
+    /// Explicit source-backed dependence/independence validation. Clustered
+    /// intervals alone do not establish independent observations.
+    pub independence_status: StrategyWalkForwardValidationStatus,
     pub oos_fold_count: usize,
     pub spa_p_value: Option<f64>,
     pub sample_count: usize,
@@ -859,24 +895,33 @@ mod walk_forward_evidence_contract_tests {
             legacy.final_holdout_status,
             StrategyWalkForwardValidationStatus::NotValidated
         );
+        assert_eq!(
+            legacy.independence_status,
+            StrategyWalkForwardValidationStatus::NotValidated
+        );
+        assert!(legacy.validation_lineage.is_none());
 
         let versioned = StrategyWalkForwardEvidence {
-            evidence_contract_version: 2,
+            evidence_contract_version: 3,
             estimator: StrategyWalkForwardEstimator::RollingOriginPortfolio,
             history_coverage: StrategyWalkForwardCoverage::Complete,
             cost_coverage: StrategyWalkForwardCoverage::Complete,
             search_family_coverage: StrategyWalkForwardCoverage::Complete,
             point_in_time_cutoff_timestamp_ms: Some(123),
             final_holdout_status: StrategyWalkForwardValidationStatus::Validated,
+            independence_status: StrategyWalkForwardValidationStatus::NotValidated,
+            validation_lineage: None,
             oos_fold_count: 8,
             spa_p_value: Some(0.02),
             ..Default::default()
         };
         let payload = serde_json::to_value(versioned).unwrap();
-        assert_eq!(payload["evidenceContractVersion"], 2);
+        assert_eq!(payload["evidenceContractVersion"], 3);
         assert_eq!(payload["estimator"], "rolling_origin_portfolio");
         assert_eq!(payload["pointInTimeCutoffTimestampMs"], 123);
         assert_eq!(payload["finalHoldoutStatus"], "validated");
+        assert_eq!(payload["independenceStatus"], "not_validated");
+        assert!(payload["validationLineage"].is_null());
         assert_eq!(payload["spaPValue"], 0.02);
     }
 }
@@ -1069,7 +1114,7 @@ impl StrategyInputLike for StrategyInput {
             signal: self.signal.as_ref(),
             specific_signal: self.specific_signal.clone(),
             daily_features: self.daily_features,
-            walk_forward_evidence: self.walk_forward_evidence,
+            walk_forward_evidence: self.walk_forward_evidence.clone(),
             direction: self.direction,
             strategy: self.strategy,
             parameters: &self.parameters,

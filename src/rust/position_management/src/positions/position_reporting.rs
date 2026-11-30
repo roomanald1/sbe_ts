@@ -1467,6 +1467,450 @@ async fn current_operational_settled_execution_evidence(
     result
 }
 
+#[derive(Deserialize)]
+struct ClosedTradeReconciliationQuery {
+    trade_id: String,
+}
+
+const MAX_CLOSED_TRADE_RECONCILIATION_RECEIPT_BYTES: usize = 8 * 1024;
+
+fn closed_trade_reconciliation_receipt_fits_learning_budget(receipt: &serde_json::Value) -> bool {
+    serde_json::to_vec(receipt)
+        .is_ok_and(|encoded| encoded.len() <= MAX_CLOSED_TRADE_RECONCILIATION_RECEIPT_BYTES)
+}
+
+async fn get_closed_trade_reconciliation(
+    State(store): State<Arc<PositionStore>>,
+    Query(query): Query<ClosedTradeReconciliationQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if query.trade_id.trim().is_empty()
+        || query.trade_id.len() > 256
+        || query.trade_id.chars().any(|character| {
+            !character.is_ascii_alphanumeric() && !matches!(character, '-' | '_' | '.' | ':')
+        })
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "A bounded canonical trade ID is required".into(),
+        ));
+    }
+
+    // Clone only the exact lifecycle rows while holding the PM ledger lock.
+    // The Paper Exchange request below runs after releasing the lock.
+    let rows = {
+        let ledger = store.ledger.lock().await;
+        ledger
+            .trades
+            .iter()
+            .filter(|trade| {
+                trade.source == "auto"
+                    && trade
+                        .lifecycle
+                        .as_ref()
+                        .is_some_and(|identity| identity.trade_id == query.trade_id)
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+    let Some(first) = rows.first() else {
+        return Ok(Json(
+            serde_json::json!({"status":"unavailable","reason":"canonical_trade_fills_missing","receipt":null}),
+        ));
+    };
+    if rows.len() > 128 {
+        return Ok(Json(
+            serde_json::json!({"status":"partial","reason":"closed_trade_fill_count_exceeds_exact_lookup_bound","receipt":null}),
+        ));
+    }
+    let mut execution_ids = rows
+        .iter()
+        .filter_map(|trade| trade.paper_exchange_execution_id.clone())
+        .collect::<Vec<_>>();
+    execution_ids.sort();
+    execution_ids.dedup();
+    if execution_ids.len() != rows.len() {
+        return Ok(Json(
+            serde_json::json!({"status":"partial","reason":"paper_exchange_execution_identity_missing_or_duplicate","receipt":null}),
+        ));
+    }
+    let evidence = current_operational_settled_execution_evidence(&execution_ids).await;
+    let reconciled_at_ms = store.now_ms().map_err(internal_error)?;
+    let lifecycle = first.lifecycle.as_ref().expect("filtered lifecycle row");
+    let (receipt, reason) = closed_trade_reconciliation_receipt(
+        &rows,
+        lifecycle,
+        &query.trade_id,
+        &evidence,
+        reconciled_at_ms,
+    );
+    Ok(Json(match receipt {
+        Some(receipt) => serde_json::json!({"status":"reconciled","receipt":receipt}),
+        None => {
+            let status = if reason.contains("mismatch") {
+                "mismatch"
+            } else {
+                "partial"
+            };
+            serde_json::json!({"status":status,"reason":reason,"receipt":null})
+        }
+    }))
+}
+
+fn closed_trade_reconciliation_receipt(
+    rows: &[PositionTrade],
+    lifecycle: &CanonicalLifecycleLink,
+    canonical_trade_id: &str,
+    settled: &std::collections::HashMap<String, serde_json::Value>,
+    reconciled_at_ms: u64,
+) -> (Option<serde_json::Value>, &'static str) {
+    const SOURCE: &str = "paper_exchange_settled_execution_exact_id_lookup";
+    let fail = |reason| (None, reason);
+    if rows.is_empty()
+        || lifecycle.schema_version != 1
+        || lifecycle.trade_id != canonical_trade_id
+        || lifecycle.episode_id.trim().is_empty()
+        || lifecycle.opportunity_id.trim().is_empty()
+        || rows.iter().any(|trade| {
+            trade.lifecycle.as_ref().is_none_or(|candidate| {
+                candidate.schema_version != lifecycle.schema_version
+                    || candidate.trade_id != lifecycle.trade_id
+                    || candidate.episode_id != lifecycle.episode_id
+                    || candidate.opportunity_id != lifecycle.opportunity_id
+            })
+        })
+    {
+        return fail("canonical_lifecycle_identity_incomplete_or_mismatched");
+    }
+
+    let mut ordered = rows.iter().collect::<Vec<_>>();
+    ordered.sort_by(|left, right| {
+        left.timestamp
+            .cmp(&right.timestamp)
+            .then(left.id.cmp(&right.id))
+    });
+    let entry_side = ordered[0].side.clone();
+    let exit_side = match &entry_side {
+        TradeSide::Buy => TradeSide::Sell,
+        TradeSide::Sell => TradeSide::Buy,
+    };
+    let entry_rows = ordered
+        .iter()
+        .copied()
+        .filter(|trade| trade.side == entry_side)
+        .collect::<Vec<_>>();
+    let exit_rows = ordered
+        .iter()
+        .copied()
+        .filter(|trade| trade.side == exit_side)
+        .collect::<Vec<_>>();
+    if entry_rows.is_empty() || exit_rows.is_empty() {
+        return fail("closed_trade_entry_or_exit_rows_missing");
+    }
+    let entry_quantity = entry_rows.iter().map(|trade| trade.quantity).sum::<f64>();
+    let exit_quantity = exit_rows.iter().map(|trade| trade.quantity).sum::<f64>();
+    if !entry_quantity.is_finite()
+        || !exit_quantity.is_finite()
+        || entry_quantity <= 0.0
+        || exit_quantity <= 0.0
+        || (entry_quantity - exit_quantity).abs()
+            > 1e-9 * entry_quantity.max(exit_quantity).max(1.0)
+    {
+        return fail("trade_fill_quantities_do_not_prove_closed_position");
+    }
+    let symbol = ordered[0].symbol.as_str();
+    let Some((_, quote_currency)) = symbol.split_once('-') else {
+        return fail("trade_symbol_quote_currency_missing");
+    };
+    if ordered.iter().any(|trade| trade.symbol != symbol) {
+        return fail("trade_fill_symbols_mismatch");
+    }
+    let entry_fill_ids = entry_rows
+        .iter()
+        .filter_map(|trade| trade.fill_id.clone())
+        .collect::<Vec<_>>();
+    let exit_fill_ids = exit_rows
+        .iter()
+        .filter_map(|trade| trade.fill_id.clone())
+        .collect::<Vec<_>>();
+
+    let mut fill_ids = std::collections::BTreeSet::new();
+    let mut executions = Vec::with_capacity(ordered.len());
+    let mut common_match_epoch: Option<String> = None;
+    let mut common_financial_epoch: Option<String> = None;
+    let mut common_observed_cursor: Option<u64> = None;
+    for (role, role_rows) in [("entry", entry_rows), ("exit", exit_rows)] {
+        for trade in role_rows {
+            let (Some(fill_id), Some(execution_id), Some(parent_order_id), Some(client_order_id)) = (
+                trade
+                    .fill_id
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty()),
+                trade
+                    .paper_exchange_execution_id
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty()),
+                trade
+                    .parent_order_id
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty()),
+                trade
+                    .client_order_id
+                    .as_deref()
+                    .filter(|value| !value.trim().is_empty()),
+            ) else {
+                return fail("pm_fill_or_execution_identity_missing");
+            };
+            if !fill_ids.insert(fill_id.to_owned())
+                || !trade.fee_known
+                || trade.fee_currency != quote_currency
+                || !trade.quantity.is_finite()
+                || trade.quantity <= 0.0
+                || !trade.execution_price.is_finite()
+                || trade.execution_price <= 0.0
+                || !trade.fee.is_finite()
+            {
+                return fail("pm_fill_identity_or_fee_incomplete");
+            }
+            let Some(lookup) = settled.get(execution_id) else {
+                return fail("paper_exchange_settlement_missing");
+            };
+            let entry = lookup.get("entry").unwrap_or(lookup);
+            let Some(settlement) = entry.get("settlement") else {
+                return fail("paper_exchange_settlement_missing");
+            };
+            let Some(settlement_event) = settlement.get("event") else {
+                return fail("paper_exchange_settlement_event_missing");
+            };
+            let Some(fee_schedule) = entry.get("fee_schedule") else {
+                return fail("paper_exchange_fee_schedule_missing");
+            };
+            let Some(schedule_event) = fee_schedule.get("event") else {
+                return fail("paper_exchange_fee_schedule_event_missing");
+            };
+            let match_epoch = lookup
+                .get("match_ledger_epoch")
+                .and_then(serde_json::Value::as_str);
+            let financial_epoch = lookup
+                .get("financial_evidence_epoch")
+                .and_then(serde_json::Value::as_str);
+            let observed_cursor = lookup
+                .get("observed_max_cursor")
+                .and_then(serde_json::Value::as_u64);
+            let settlement_epoch = settlement
+                .get("source_epoch")
+                .and_then(serde_json::Value::as_str);
+            let settlement_record_id = settlement
+                .get("source_record_id")
+                .and_then(serde_json::Value::as_str);
+            let settlement_event_id = settlement_event
+                .get("event_id")
+                .and_then(serde_json::Value::as_str);
+            let settlement_provider_cursor = settlement
+                .get("provider_cursor")
+                .and_then(serde_json::Value::as_u64);
+            let settlement_local_cursor = settlement
+                .get("local_cursor")
+                .and_then(serde_json::Value::as_u64);
+            let settlement_timestamp = settlement
+                .get("source_timestamp_utc_ms")
+                .and_then(serde_json::Value::as_u64);
+            let pex_event_order = settlement_event
+                .get("order_id")
+                .and_then(serde_json::Value::as_str);
+            let pex_fee = settlement_event
+                .get("fee")
+                .and_then(serde_json::Value::as_f64);
+            let pex_fee_currency = settlement_event
+                .get("fee_currency")
+                .and_then(serde_json::Value::as_str);
+            let schedule_id = settlement_event
+                .get("fee_schedule_id")
+                .and_then(serde_json::Value::as_str);
+            let schedule_version = settlement_event
+                .get("fee_schedule_version")
+                .and_then(serde_json::Value::as_str);
+            let execution_origin = settlement_event
+                .get("execution_origin")
+                .and_then(serde_json::Value::as_str);
+            let order_class = match execution_origin {
+                Some("resting_limit") => "maker",
+                Some("market_match" | "protective_barrier" | "vwap" | "twap" | "other") => "taker",
+                _ => return fail("paper_exchange_execution_order_class_invalid"),
+            };
+            let Some(pm_side) = serde_json::to_value(&trade.side)
+                .ok()
+                .and_then(|value| value.as_str().map(str::to_owned))
+            else {
+                return fail("pm_fill_side_invalid");
+            };
+            let approximately_equal = |left: f64, right: f64| {
+                left.is_finite()
+                    && right.is_finite()
+                    && (left - right).abs() <= 1e-9 * left.abs().max(right.abs()).max(1.0)
+            };
+            if !exact_settled_entry_execution_valid(trade, symbol, quote_currency, Some(lookup))
+                || !active_entry_fee_evidence_valid(
+                    trade,
+                    symbol,
+                    quote_currency,
+                    trade.timestamp,
+                    Some(lookup),
+                )
+                || pex_event_order != Some(parent_order_id)
+                || parent_order_id != client_order_id
+                || settlement_event
+                    .get("client_order_id")
+                    .is_some_and(|value| value.as_str() != Some(client_order_id))
+                || !pex_fee.is_some_and(|fee| approximately_equal(fee, -trade.fee.abs()))
+                || schedule_id.is_none_or(str::is_empty)
+                || schedule_version.is_none_or(str::is_empty)
+                || !match_epoch.is_some_and(|epoch| !epoch.trim().is_empty())
+                || !financial_epoch.is_some_and(|epoch| !epoch.trim().is_empty())
+                || !observed_cursor.is_some_and(|cursor| cursor > 0)
+                || !settlement_local_cursor.is_some_and(|cursor| {
+                    cursor > 0 && cursor <= observed_cursor.unwrap_or_default()
+                })
+                || !settlement_provider_cursor.is_some_and(|cursor| {
+                    cursor > 0 && cursor <= observed_cursor.unwrap_or_default()
+                })
+                || settlement_epoch != match_epoch
+                || settlement_record_id != Some(execution_id)
+                || settlement_event_id.is_none_or(str::is_empty)
+                || settlement_provider_cursor != trade.paper_exchange_source_cursor
+                || !settlement_timestamp.is_some_and(|timestamp| {
+                    timestamp >= trade.timestamp && timestamp <= reconciled_at_ms
+                })
+                || !pex_fee_currency.is_some_and(|currency| currency == quote_currency)
+                || common_match_epoch
+                    .as_deref()
+                    .is_some_and(|epoch| Some(epoch) != match_epoch)
+                || common_financial_epoch
+                    .as_deref()
+                    .is_some_and(|epoch| Some(epoch) != financial_epoch)
+                || common_observed_cursor.is_some_and(|cursor| Some(cursor) != observed_cursor)
+            {
+                return fail("paper_exchange_settlement_or_fee_evidence_mismatch");
+            }
+            common_match_epoch.get_or_insert_with(|| match_epoch.unwrap_or_default().to_owned());
+            common_financial_epoch
+                .get_or_insert_with(|| financial_epoch.unwrap_or_default().to_owned());
+            common_observed_cursor.get_or_insert(observed_cursor.unwrap_or_default());
+            let schedule_source_system = fee_schedule
+                .get("source_system")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let schedule_source_epoch = fee_schedule
+                .get("source_epoch")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let schedule_record_id = fee_schedule
+                .get("source_record_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let schedule_event_id = schedule_event
+                .get("event_id")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or_default();
+            let schedule_provider_cursor = fee_schedule
+                .get("provider_cursor")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default();
+            let schedule_local_cursor = fee_schedule
+                .get("local_cursor")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default();
+            let schedule_timestamp = fee_schedule
+                .get("source_timestamp_utc_ms")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default();
+            let schedule_effective_at = schedule_event
+                .get("effective_from_utc_ms")
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or_default();
+            if schedule_source_system.trim().is_empty()
+                || schedule_source_epoch.trim().is_empty()
+                || schedule_record_id.trim().is_empty()
+                || schedule_event_id.trim().is_empty()
+                || schedule_provider_cursor == 0
+                || schedule_provider_cursor > observed_cursor.unwrap_or_default()
+                || schedule_local_cursor == 0
+                || schedule_local_cursor > observed_cursor.unwrap_or_default()
+                || schedule_timestamp == 0
+                || schedule_timestamp > settlement_timestamp.unwrap_or_default()
+                || schedule_timestamp > reconciled_at_ms
+                || schedule_effective_at == 0
+                || schedule_effective_at > settlement_timestamp.unwrap_or_default()
+            {
+                return fail("paper_exchange_fee_schedule_source_lineage_incomplete");
+            }
+            let mut execution = serde_json::json!({
+                "role": role,
+                "pm_fill_id": fill_id,
+                "pm_row_id": trade.id,
+                "pm_fill_timestamp_ms": trade.timestamp,
+                "pm_order_id": parent_order_id,
+                "pm_client_order_id": client_order_id,
+                "paper_exchange_execution_id": execution_id,
+                "paper_exchange_order_id": pex_event_order,
+                "paper_exchange_client_order_id": pex_event_order,
+                "pm_symbol": trade.symbol,
+                "paper_exchange_symbol": settlement_event["symbol"],
+                "pm_side": pm_side,
+                "paper_exchange_side": settlement_event["side"],
+                "pm_quantity": trade.quantity,
+                "paper_exchange_quantity": settlement_event["quantity"],
+                "pm_execution_price": trade.execution_price,
+                "paper_exchange_execution_price": settlement_event["price"],
+                "pm_fee_amount": -trade.fee.abs(),
+                "pm_fee_currency": trade.fee_currency,
+                "paper_exchange_fee_amount": pex_fee,
+                "paper_exchange_fee_currency": pex_fee_currency,
+                "fee_schedule_id": schedule_id,
+                "fee_schedule_version": schedule_version,
+                "fee_order_class": order_class,
+                "match_fill_cursor": entry["match_fill_cursor"],
+                "settlement_local_cursor": settlement_local_cursor,
+                "settlement_provider_cursor": settlement_provider_cursor,
+                "settlement_source_epoch": settlement_epoch,
+                "settlement_source_system": settlement["source_system"],
+                "settlement_source_record_id": settlement_record_id,
+                "settlement_source_event_id": settlement_event_id,
+                "settlement_source_timestamp_utc_ms": settlement_timestamp,
+                "fee_schedule_source_system": schedule_source_system,
+                "fee_schedule_source_epoch": schedule_source_epoch,
+                "fee_schedule_source_record_id": schedule_record_id,
+                "fee_schedule_source_event_id": schedule_event_id,
+                "fee_schedule_provider_cursor": schedule_provider_cursor,
+                "fee_schedule_local_cursor": schedule_local_cursor,
+                "fee_schedule_timestamp_utc_ms": schedule_timestamp,
+                "fee_schedule_effective_at_ms": schedule_effective_at,
+            });
+            execution["settlement_event"] = settlement_event.clone();
+            execution["fee_schedule_event"] = schedule_event.clone();
+            executions.push(execution);
+        }
+    }
+    let receipt = serde_json::json!({
+        "schema_version": 1,
+        "status": "reconciled",
+        "source": SOURCE,
+        "match_ledger_epoch": common_match_epoch.unwrap_or_default(),
+        "financial_evidence_epoch": common_financial_epoch.unwrap_or_default(),
+        "observed_max_cursor": common_observed_cursor.unwrap_or_default(),
+        "reconciled_at_ms": reconciled_at_ms,
+        "canonical_trade_id": canonical_trade_id,
+        "episode_id": lifecycle.episode_id,
+        "opportunity_id": lifecycle.opportunity_id,
+        "entry_fill_ids": entry_fill_ids,
+        "exit_fill_ids": exit_fill_ids,
+        "fills": executions,
+    });
+    if !closed_trade_reconciliation_receipt_fits_learning_budget(&receipt) {
+        return fail("closed_trade_reconciliation_receipt_exceeds_learning_size_budget");
+    }
+    (Some(receipt), "reconciled")
+}
+
 #[derive(Clone)]
 struct CachedOperationalFeeSchedule {
     cached_at_ms: u64,
@@ -2031,6 +2475,22 @@ async fn get_positions(
 mod financial_snapshot_tests {
     use super::*;
 
+    #[test]
+    fn high_fill_reconciliation_receipt_exceeding_learning_budget_fails_closed() {
+        let large_fill = serde_json::json!({
+            "settlement_event":{"payload":"s".repeat(320)},
+            "fee_schedule_event":{"payload":"f".repeat(320)}
+        });
+        let receipt = serde_json::json!({
+            "schema_version":1,
+            "status":"reconciled",
+            "fills":vec![large_fill; 16]
+        });
+        assert!(!closed_trade_reconciliation_receipt_fits_learning_budget(
+            &receipt
+        ));
+    }
+
     fn test_store() -> PositionStore {
         let (state_updates, _) = broadcast::channel(8);
         PositionStore {
@@ -2046,6 +2506,8 @@ mod financial_snapshot_tests {
             market_marks: StdRwLock::new(HashMap::new()),
             market_mark_pollers: StdMutex::new(HashSet::new()),
             vwap_runs: Mutex::new(HashMap::new()),
+            #[cfg(feature = "test-support")]
+            test_clock: None,
         }
     }
 

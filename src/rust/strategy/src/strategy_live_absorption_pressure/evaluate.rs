@@ -94,6 +94,44 @@ pub(super) fn description() -> &'static str {
 }
 
 #[cfg(test)]
+mod entry_gate_edges {
+    use super::*;
+    use crate::{Signal, SignalComponents};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn opposing_pressure_floor_accepts_at_threshold_for_both_sides() {
+        let parameters = BTreeMap::from([
+            ("minimum_absorption_pressure".to_owned(), 0.2),
+            ("minimum_signal_strength".to_owned(), 0.3),
+        ]);
+        for (direction, pressure, expected) in [
+            ("bullish", -0.2, StrategyDecision::Enter),
+            ("bullish", -0.199, StrategyDecision::Reject),
+            ("bearish", 0.2, StrategyDecision::Enter),
+            ("bearish", 0.199, StrategyDecision::Reject),
+        ] {
+            let signal = Signal {
+                symbol: "BTC-USDT".into(),
+                direction: direction.into(),
+                strength: 0.3,
+                components: SignalComponents {
+                    pressure_without_price_move: Some(pressure),
+                    ..Default::default()
+                },
+                market_regime: Some("trend".into()),
+                ..Default::default()
+            };
+            assert_eq!(
+                evaluate(&StrategySignal::entry(&signal, &parameters)).unwrap(),
+                expected,
+                "{direction} pressure {pressure}"
+            );
+        }
+    }
+}
+
+#[cfg(test)]
 mod parameter_bounds_live_absorption_pressure {
     use crate::{
         all_strategy_parameter_specs, validate_strategy_parameter_overrides, Strategy,

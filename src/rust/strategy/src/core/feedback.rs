@@ -383,4 +383,93 @@ pub struct TradeOutcomeLineage {
     pub fees_complete: bool,
     #[serde(default)]
     pub evidence_gain_correlation: Option<String>,
+    /// Independent closed-trade reconciliation against execution and fee
+    /// ledgers. Missing and non-reconciled receipts remain ineligible.
+    #[serde(default)]
+    pub independent_reconciliation: Option<IndependentClosedTradeReconciliation>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum IndependentClosedTradeReconciliationStatus {
+    Reconciled,
+    Partial,
+    Mismatch,
+    Unavailable,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ReconciledExecutionRole {
+    Entry,
+    Exit,
+}
+
+/// One PM fill matched to the exact settled Paper Exchange execution and fee
+/// schedule used to independently reconcile a closed trade.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ReconciledExecution {
+    pub role: ReconciledExecutionRole,
+    pub pm_fill_id: String,
+    pub pm_row_id: String,
+    pub pm_fill_timestamp_ms: u64,
+    pub pm_order_id: String,
+    pub pm_client_order_id: String,
+    pub paper_exchange_execution_id: String,
+    pub paper_exchange_order_id: String,
+    pub paper_exchange_client_order_id: String,
+    pub pm_symbol: String,
+    pub paper_exchange_symbol: String,
+    pub pm_side: String,
+    pub paper_exchange_side: String,
+    pub pm_quantity: f64,
+    pub paper_exchange_quantity: f64,
+    pub pm_execution_price: f64,
+    pub paper_exchange_execution_price: f64,
+    pub pm_fee_amount: f64,
+    pub pm_fee_currency: String,
+    pub paper_exchange_fee_amount: f64,
+    pub paper_exchange_fee_currency: String,
+    pub fee_schedule_id: String,
+    pub fee_schedule_version: String,
+    pub fee_order_class: String,
+    pub match_fill_cursor: u64,
+    pub settlement_local_cursor: u64,
+    pub settlement_provider_cursor: u64,
+    pub settlement_source_epoch: String,
+    pub settlement_source_system: String,
+    pub settlement_source_record_id: String,
+    pub settlement_source_event_id: String,
+    pub settlement_source_timestamp_utc_ms: u64,
+    pub settlement_event: serde_json::Value,
+    pub fee_schedule_source_system: String,
+    pub fee_schedule_source_epoch: String,
+    pub fee_schedule_source_record_id: String,
+    pub fee_schedule_source_event_id: String,
+    pub fee_schedule_provider_cursor: u64,
+    pub fee_schedule_local_cursor: u64,
+    pub fee_schedule_timestamp_utc_ms: u64,
+    pub fee_schedule_effective_at_ms: u64,
+    pub fee_schedule_event: serde_json::Value,
+}
+
+/// Versioned independent reconciliation receipt for one closed lifecycle.
+/// Producer omissions and all non-reconciled statuses are deliberately
+/// preserved as ineligible evidence.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct IndependentClosedTradeReconciliation {
+    pub schema_version: u16,
+    pub status: IndependentClosedTradeReconciliationStatus,
+    pub source: String,
+    pub match_ledger_epoch: String,
+    pub financial_evidence_epoch: String,
+    pub observed_max_cursor: u64,
+    pub reconciled_at_ms: u64,
+    pub canonical_trade_id: String,
+    pub episode_id: String,
+    pub opportunity_id: String,
+    pub entry_fill_ids: Vec<String>,
+    pub exit_fill_ids: Vec<String>,
+    /// Deterministic entry-then-exit order.
+    pub fills: Vec<ReconciledExecution>,
 }

@@ -1118,29 +1118,115 @@ fn learning_outcome(event: &FeedbackEvent) -> LearningOutcome {
     }
 }
 
+fn trade_learning_context_scope(
+    learning_context: &str,
+    symbol: &str,
+    strategy_name: &str,
+) -> Option<(String, String)> {
+    let context = learning_context
+        .strip_prefix("scout:v1:")
+        .or_else(|| learning_context.strip_prefix("scout:"))
+        .unwrap_or(learning_context);
+    let context = context.strip_suffix(":trade").unwrap_or(context);
+    let mut parts = context.split(':');
+    let direction = parts.next()?;
+    let regime = parts.next()?;
+    let context_symbol = parts.next()?;
+    let context_strategy = parts.next()?;
+    (matches!(direction, "long" | "short")
+        && matches!(regime, "range" | "trend" | "volatile" | "mixed")
+        && context_symbol == symbol
+        && context_strategy == strategy_name)
+        .then(|| (direction.to_owned(), regime.to_owned()))
+}
+
+fn resolve_evidence_request_for_trade(
+    state: &LearningState,
+    event: &FeedbackEvent,
+) -> Option<String> {
+    let FeedbackEvent::TradeOutcome {
+        symbol,
+        strategy: strategy_name,
+        entry_profile_id: Some(entry_profile_id),
+        profile_version: Some(event_profile_version),
+        learning_context: Some(learning_context),
+        replay_context: Some(context),
+        ..
+    } = event
+    else {
+        return None;
+    };
+    let lineage = context.lineage.as_ref()?;
+    let lineage_profile_version = lineage.profile_version?;
+    let direction_context = trade_learning_context_scope(learning_context, symbol, strategy_name)?;
+    let direction_from_position = match context.side.as_str() {
+        "long" => "long",
+        "short" => "short",
+        _ => return None,
+    };
+    if direction_context.0 != direction_from_position
+        || lineage_profile_version != *event_profile_version
+        || lineage.entry_policy.as_deref() != Some("exploratory")
+        || !lineage
+            .source_event_id
+            .as_deref()
+            .is_some_and(|source| !source.trim().is_empty())
+    {
+        return None;
+    }
+    let expected_identity = |request: &EvidenceRequest| {
+        request
+            .source_insight_event_id
+            .as_deref()
+            .is_some_and(|source| {
+                strategy::LiveStrategyEventIdentity::from_source_event_id(source).event_id
+                    == lineage.source_event_id.as_deref().unwrap_or_default()
+            })
+    };
+    let explicit_request_id = lineage
+        .evidence_gain_correlation
+        .as_deref()
+        .filter(|value| !value.trim().is_empty());
+    let matches = state
+        .evidence_requests
+        .iter()
+        .filter(|(request_id, request)| {
+            explicit_request_id.is_none_or(|explicit| explicit == request_id.as_str())
+                && request.symbol == *symbol
+                && request.strategy == *strategy_name
+                && request.profile_id == *entry_profile_id
+                && request.profile_version == Some(lineage_profile_version)
+                && request.regime == direction_context.1
+                && request.direction_scope.as_deref() == Some(direction_context.0.as_str())
+                && request.attempts > 0
+                && request.attempt_started_at_ms.is_some()
+                && matches!(
+                    request.status,
+                    EvidenceRequestStatus::Running
+                        | EvidenceRequestStatus::Dispatched
+                        | EvidenceRequestStatus::Completed
+                )
+                && expected_identity(request)
+        })
+        .map(|(id, _)| id.clone())
+        .collect::<Vec<_>>();
+    (matches.len() == 1).then(|| matches[0].clone())
+}
+
 fn evidence_gain_scope(
     state: &LearningState,
     event: &FeedbackEvent,
 ) -> (Option<String>, Option<String>, Option<u32>) {
-    let (symbol, strategy, profile_id) = match event {
+    let (symbol, strategy) = match event {
         FeedbackEvent::MissedOpportunityCandidate {
-            symbol,
-            strategy,
-            profile_id,
-            ..
+            symbol, strategy, ..
         }
         | FeedbackEvent::ScoutOutcome {
-            symbol,
-            strategy,
-            profile_id,
-            ..
+            symbol, strategy, ..
         }
         | FeedbackEvent::TradeOutcome {
-            symbol,
-            strategy,
-            profile_id,
-            ..
-        } => (symbol, strategy, profile_id),
+            symbol, strategy, ..
+        } => (symbol, strategy),
     };
     let request_id = match event {
         FeedbackEvent::ScoutOutcome {
@@ -1175,15 +1261,7 @@ fn evidence_gain_scope(
                 })
             },
         ),
-        FeedbackEvent::TradeOutcome {
-            replay_context: Some(context),
-            ..
-        } => context
-            .lineage
-            .as_ref()
-            .and_then(|lineage| lineage.evidence_gain_correlation.as_deref())
-            .filter(|id| state.evidence_requests.contains_key(*id))
-            .map(str::to_owned),
+        FeedbackEvent::TradeOutcome { .. } => resolve_evidence_request_for_trade(state, event),
         _ => None,
     }
     .filter(|id| state.evidence_requests.contains_key(id));
@@ -1200,12 +1278,708 @@ fn evidence_gain_scope(
     (cohort_id, request_id, attempt)
 }
 
+fn reconciliation_receipt_is_valid(
+    context: &strategy::TradeReplayContext,
+    lineage: &strategy::TradeOutcomeLineage,
+    receipt: &strategy::IndependentClosedTradeReconciliation,
+    observed_now_ms: u64,
+) -> bool {
+    use strategy::{
+        IndependentClosedTradeReconciliationStatus as Status, ReconciledExecutionRole as Role,
+    };
+
+    let nonempty = |value: &str| !value.trim().is_empty();
+    let close_enough = |left: f64, right: f64| {
+        left.is_finite()
+            && right.is_finite()
+            && (left - right).abs() <= 1e-10 * left.abs().max(right.abs()).max(1.0)
+    };
+    let (Some(trade_id), Some(episode_id), Some(opportunity_id), Some(fee_currency)) = (
+        lineage.trade_id.as_deref(),
+        lineage.episode_id.as_deref(),
+        lineage.opportunity_id.as_deref(),
+        lineage.fee_currency.as_deref(),
+    ) else {
+        return false;
+    };
+    let Some((_, quote_currency)) = context.market_symbol.split_once('-') else {
+        return false;
+    };
+    if receipt.status != Status::Reconciled
+        || receipt.schema_version != 1
+        || receipt.source != "paper_exchange_settled_execution_exact_id_lookup"
+        || !nonempty(&receipt.match_ledger_epoch)
+        || !nonempty(&receipt.financial_evidence_epoch)
+        || receipt.observed_max_cursor == 0
+        || receipt.reconciled_at_ms == 0
+        || receipt.reconciled_at_ms < context.exit_timestamp_ms
+        || receipt.reconciled_at_ms > observed_now_ms
+        || receipt.canonical_trade_id != trade_id
+        || receipt.episode_id != episode_id
+        || receipt.opportunity_id != opportunity_id
+        || receipt.entry_fill_ids != lineage.entry_fill_ids
+        || receipt.exit_fill_ids != lineage.exit_fill_ids
+        || receipt.entry_fill_ids.is_empty()
+        || receipt.exit_fill_ids.is_empty()
+        || receipt.entry_fill_ids.iter().any(|id| !nonempty(id))
+        || receipt.exit_fill_ids.iter().any(|id| !nonempty(id))
+        || receipt
+            .entry_fill_ids
+            .iter()
+            .any(|id| receipt.exit_fill_ids.contains(id))
+        || receipt.fills.len() != receipt.entry_fill_ids.len() + receipt.exit_fill_ids.len()
+        || !context.execution_costs_complete
+        || !lineage.fees_complete
+        || !nonempty(fee_currency)
+        || fee_currency != quote_currency
+        || !lineage
+            .entry_fill_ids
+            .iter()
+            .all(|id| !lineage.exit_fill_ids.contains(id))
+    {
+        return false;
+    }
+
+    let expected_sides = match context.side.as_str() {
+        "long" => ("buy", "sell"),
+        "short" => ("sell", "buy"),
+        _ => return false,
+    };
+    let mut seen_pm = BTreeSet::new();
+    let mut seen_execution = BTreeSet::new();
+    let mut entry_quantity = 0.0;
+    let mut exit_quantity = 0.0;
+    let mut entry_notional = 0.0;
+    let mut exit_notional = 0.0;
+    let mut entry_fees = 0.0;
+    let mut exit_fees = 0.0;
+    for (index, fill) in receipt.fills.iter().enumerate() {
+        let (expected_role, expected_fill_id, expected_side) =
+            if index < receipt.entry_fill_ids.len() {
+                (
+                    Role::Entry,
+                    &receipt.entry_fill_ids[index],
+                    expected_sides.0,
+                )
+            } else {
+                let exit_index = index - receipt.entry_fill_ids.len();
+                (
+                    Role::Exit,
+                    &receipt.exit_fill_ids[exit_index],
+                    expected_sides.1,
+                )
+            };
+        let execution_origin = fill.settlement_event["execution_origin"].as_str();
+        let expected_order_class = match execution_origin {
+            Some("resting_limit") => Some("maker"),
+            Some("market_match" | "protective_barrier" | "vwap" | "twap" | "other") => {
+                Some("taker")
+            }
+            _ => None,
+        };
+        if fill.role != expected_role
+            || &fill.pm_fill_id != expected_fill_id
+            || !seen_pm.insert(fill.pm_fill_id.as_str())
+            || !seen_execution.insert(fill.paper_exchange_execution_id.as_str())
+            || ![
+                fill.pm_fill_id.as_str(),
+                fill.pm_row_id.as_str(),
+                fill.pm_order_id.as_str(),
+                fill.pm_client_order_id.as_str(),
+                fill.paper_exchange_execution_id.as_str(),
+                fill.paper_exchange_order_id.as_str(),
+                fill.paper_exchange_client_order_id.as_str(),
+                fill.pm_symbol.as_str(),
+                fill.paper_exchange_symbol.as_str(),
+                fill.pm_side.as_str(),
+                fill.paper_exchange_side.as_str(),
+                fill.pm_fee_currency.as_str(),
+                fill.paper_exchange_fee_currency.as_str(),
+                fill.fee_schedule_id.as_str(),
+                fill.fee_schedule_version.as_str(),
+                fill.fee_order_class.as_str(),
+                fill.settlement_source_epoch.as_str(),
+                fill.settlement_source_system.as_str(),
+                fill.settlement_source_record_id.as_str(),
+                fill.fee_schedule_source_system.as_str(),
+                fill.fee_schedule_source_epoch.as_str(),
+                fill.fee_schedule_source_record_id.as_str(),
+                fill.fee_schedule_source_event_id.as_str(),
+                fill.settlement_source_event_id.as_str(),
+            ]
+            .into_iter()
+            .all(nonempty)
+            || fill.pm_symbol != context.market_symbol
+            || fill.paper_exchange_symbol != context.market_symbol
+            || fill.pm_side != expected_side
+            || fill.paper_exchange_side != expected_side
+            || fill.pm_order_id != fill.paper_exchange_order_id
+            || fill.pm_client_order_id != fill.paper_exchange_client_order_id
+            || fill.settlement_source_record_id != fill.paper_exchange_execution_id
+            || fill.settlement_event["schema_version"].as_str()
+                != Some("paper_exchange_financial_evidence:v1")
+            || fill.settlement_event["event_id"].as_str()
+                != Some(fill.settlement_source_event_id.as_str())
+            || fill.settlement_event["source_system"].as_str()
+                != Some(fill.settlement_source_system.as_str())
+            || fill.settlement_event["event_type"].as_str() != Some("settled_execution")
+            || fill.settlement_event["execution_id"].as_str()
+                != Some(fill.paper_exchange_execution_id.as_str())
+            || fill.settlement_event["order_id"].as_str()
+                != Some(fill.paper_exchange_order_id.as_str())
+            || fill.settlement_event["symbol"].as_str() != Some(fill.paper_exchange_symbol.as_str())
+            || fill.settlement_event["side"].as_str() != Some(fill.paper_exchange_side.as_str())
+            || !fill.settlement_event["quantity"]
+                .as_f64()
+                .is_some_and(|value| close_enough(value, fill.paper_exchange_quantity))
+            || !fill.settlement_event["price"]
+                .as_f64()
+                .is_some_and(|value| close_enough(value, fill.paper_exchange_execution_price))
+            || !fill.settlement_event["fee"]
+                .as_f64()
+                .is_some_and(|value| value == fill.paper_exchange_fee_amount)
+            || fill.settlement_event["fee_currency"].as_str()
+                != Some(fill.paper_exchange_fee_currency.as_str())
+            || fill.settlement_event["fee_schedule_id"].as_str()
+                != Some(fill.fee_schedule_id.as_str())
+            || fill.settlement_event["fee_schedule_version"].as_str()
+                != Some(fill.fee_schedule_version.as_str())
+            || fill.settlement_event["source_epoch"].as_str()
+                != Some(fill.settlement_source_epoch.as_str())
+            || fill.settlement_event["source_cursor"].as_u64()
+                != Some(fill.settlement_provider_cursor)
+            || fill.settlement_event["source_record_id"].as_str()
+                != Some(fill.settlement_source_record_id.as_str())
+            || fill.settlement_event["source_timestamp_utc_ms"].as_u64()
+                != Some(fill.settlement_source_timestamp_utc_ms)
+            || fill.fee_schedule_event["schema_version"].as_str()
+                != Some("paper_exchange_financial_evidence:v1")
+            || fill.fee_schedule_event["event_id"].as_str()
+                != Some(fill.fee_schedule_source_event_id.as_str())
+            || fill.fee_schedule_event["source_system"].as_str()
+                != Some(fill.fee_schedule_source_system.as_str())
+            || expected_order_class != Some(fill.fee_order_class.as_str())
+            || fill.fee_schedule_event["event_type"].as_str() != Some("fee_schedule")
+            || fill.fee_schedule_event["symbol"].as_str() != Some(fill.pm_symbol.as_str())
+            || fill.fee_schedule_event["fee_schedule_id"].as_str()
+                != Some(fill.fee_schedule_id.as_str())
+            || fill.fee_schedule_event["fee_schedule_version"].as_str()
+                != Some(fill.fee_schedule_version.as_str())
+            || fill.fee_schedule_event["effective_from_utc_ms"].as_u64()
+                != Some(fill.fee_schedule_effective_at_ms)
+            || fill.fee_schedule_event["source_epoch"].as_str()
+                != Some(fill.fee_schedule_source_epoch.as_str())
+            || fill.fee_schedule_event["source_cursor"].as_u64()
+                != Some(fill.fee_schedule_provider_cursor)
+            || fill.fee_schedule_event["source_record_id"].as_str()
+                != Some(fill.fee_schedule_source_record_id.as_str())
+            || fill.fee_schedule_event["source_timestamp_utc_ms"].as_u64()
+                != Some(fill.fee_schedule_timestamp_utc_ms)
+            || fill.settlement_event["source_epoch"].as_str()
+                != Some(receipt.match_ledger_epoch.as_str())
+            || fill.settlement_event["source_cursor"].as_u64()
+                != Some(fill.settlement_provider_cursor)
+            || fill.fee_schedule_event["source_cursor"].as_u64()
+                != Some(fill.fee_schedule_provider_cursor)
+            || fill.settlement_event["source_record_id"].as_str()
+                != Some(fill.settlement_source_record_id.as_str())
+            || fill.fee_schedule_event["source_record_id"].as_str()
+                != Some(fill.fee_schedule_source_record_id.as_str())
+            || !fill.fee_schedule_event["effective_from_utc_ms"]
+                .as_u64()
+                .is_some_and(|effective_from| {
+                    effective_from == fill.fee_schedule_effective_at_ms
+                        && effective_from <= fill.settlement_source_timestamp_utc_ms
+                })
+            || (!fill.fee_schedule_event["effective_to_utc_ms"].is_null()
+                && !fill.fee_schedule_event["effective_to_utc_ms"]
+                    .as_u64()
+                    .is_some_and(|effective_to| {
+                        effective_to > fill.settlement_source_timestamp_utc_ms
+                    }))
+            || fill.fee_schedule_event["source_timestamp_utc_ms"]
+                .as_u64()
+                .is_none_or(|source_timestamp| {
+                    source_timestamp != fill.fee_schedule_timestamp_utc_ms
+                        || source_timestamp > fill.settlement_source_timestamp_utc_ms
+                })
+            || !fill.fee_schedule_event["maker_rate"]
+                .as_f64()
+                .is_some_and(|rate| rate.is_finite() && (0.0..=0.1).contains(&rate))
+            || !fill.fee_schedule_event["taker_rate"]
+                .as_f64()
+                .is_some_and(|rate| rate.is_finite() && (0.0..=0.1).contains(&rate))
+            || !fill.fee_schedule_event[if fill.fee_order_class == "maker" {
+                "maker_rate"
+            } else {
+                "taker_rate"
+            }]
+            .as_f64()
+            .is_some_and(|rate| {
+                close_enough(
+                    fill.paper_exchange_fee_amount,
+                    -(fill.paper_exchange_quantity * fill.paper_exchange_execution_price * rate),
+                )
+            })
+            || !close_enough(fill.pm_quantity, fill.paper_exchange_quantity)
+            || !close_enough(fill.pm_execution_price, fill.paper_exchange_execution_price)
+            || !fill.pm_quantity.is_finite()
+            || fill.pm_quantity <= 0.0
+            || !fill.pm_execution_price.is_finite()
+            || fill.pm_execution_price <= 0.0
+            || !fill.pm_fee_amount.is_finite()
+            || !fill.paper_exchange_fee_amount.is_finite()
+            || fill.pm_fee_amount != fill.paper_exchange_fee_amount
+            || fill.pm_fee_currency != fee_currency
+            || fill.paper_exchange_fee_currency != fee_currency
+            || fill.settlement_source_epoch != receipt.match_ledger_epoch
+            || fill.fee_schedule_source_epoch != receipt.financial_evidence_epoch
+            || fill.settlement_source_system != "paper_exchange_simulator"
+            || fill.fee_schedule_source_system != "paper_exchange_simulator_configuration"
+            || fill.match_fill_cursor == 0
+            || fill.settlement_local_cursor == 0
+            || fill.settlement_provider_cursor == 0
+            || fill.fee_schedule_local_cursor == 0
+            || fill.fee_schedule_provider_cursor == 0
+            || fill.settlement_local_cursor > receipt.observed_max_cursor
+            || fill.settlement_provider_cursor > receipt.observed_max_cursor
+            || fill.fee_schedule_local_cursor > receipt.observed_max_cursor
+            || fill.fee_schedule_provider_cursor > receipt.observed_max_cursor
+            || fill.fee_schedule_timestamp_utc_ms > fill.settlement_source_timestamp_utc_ms
+            || fill.pm_fill_timestamp_ms == 0
+            || fill.settlement_source_timestamp_utc_ms == 0
+            || fill.fee_schedule_timestamp_utc_ms == 0
+            || fill.fee_schedule_effective_at_ms == 0
+            || fill.settlement_source_timestamp_utc_ms < fill.pm_fill_timestamp_ms
+            || receipt.reconciled_at_ms < fill.settlement_source_timestamp_utc_ms
+            || receipt.reconciled_at_ms < fill.fee_schedule_timestamp_utc_ms
+            || fill.fee_schedule_effective_at_ms > fill.settlement_source_timestamp_utc_ms
+            || !fill.settlement_event.is_object()
+            || !fill.fee_schedule_event.is_object()
+        {
+            return false;
+        }
+        match fill.role {
+            Role::Entry => {
+                entry_quantity += fill.pm_quantity;
+                entry_notional += fill.pm_quantity * fill.pm_execution_price;
+                entry_fees += fill.pm_fee_amount;
+            }
+            Role::Exit => {
+                exit_quantity += fill.pm_quantity;
+                exit_notional += fill.pm_quantity * fill.pm_execution_price;
+                exit_fees += fill.pm_fee_amount;
+            }
+        }
+    }
+    close_enough(entry_quantity, context.quantity)
+        && close_enough(exit_quantity, context.quantity)
+        && entry_quantity > 0.0
+        && exit_quantity > 0.0
+        && close_enough(entry_notional / entry_quantity, context.entry_price)
+        && close_enough(exit_notional / exit_quantity, context.exit_price)
+        && close_enough(entry_fees.abs(), context.entry_fees.abs())
+        && close_enough(exit_fees.abs(), context.exit_fees.abs())
+}
+
+fn reconciliation_status(
+    context: Option<&strategy::TradeReplayContext>,
+    lineage: Option<&strategy::TradeOutcomeLineage>,
+    observed_now_ms: u64,
+) -> (&'static str, bool) {
+    use strategy::IndependentClosedTradeReconciliationStatus as Status;
+    let Some(receipt) = lineage.and_then(|lineage| lineage.independent_reconciliation.as_ref())
+    else {
+        return ("unknown", false);
+    };
+    match receipt.status {
+        Status::Reconciled
+            if context.zip(lineage).is_some_and(|(context, lineage)| {
+                reconciliation_receipt_is_valid(context, lineage, receipt, observed_now_ms)
+            }) =>
+        {
+            ("reconciled", true)
+        }
+        Status::Reconciled | Status::Mismatch => ("mismatch", false),
+        Status::Partial => ("partial", false),
+        Status::Unavailable => ("unavailable", false),
+    }
+}
+
+fn linked_evidence_gain_record_id(
+    request_id: &str,
+    attempt: u32,
+    cohort_id: &str,
+    source_insight_event_id: &str,
+) -> String {
+    let part = |value: &str| format!("{}:{value}", value.len());
+    format!(
+        "evidence-gain-linked:v1:{}:{}:{}:{}",
+        part(request_id),
+        attempt,
+        part(cohort_id),
+        part(source_insight_event_id),
+    )
+}
+
+fn refresh_linked_evidence_gain(record: &mut EvidenceGainRecord) {
+    let effective_delta = evidence_gain_effective_delta(record);
+    let coverage_valid = record.coverage_event_id.is_some()
+        && record.new_coverage_observed
+        && effective_delta.is_some_and(|delta| delta > 0.0);
+    let reconciliation_valid = record.reconciliation_event_id.is_some()
+        && record.cost_status == "complete"
+        && record.reconciliation_status == "reconciled";
+    let mut reasons = record.coverage_blocked_reasons.clone();
+    reasons.extend(record.reconciliation_blocked_reasons.iter().cloned());
+    reasons.sort();
+    reasons.dedup();
+    if !coverage_valid
+        && !reasons.iter().any(|reason| {
+            reason == "no_observed_fresh_coverage_transition"
+                || reason == "no_positive_effective_sample_gain"
+        })
+    {
+        reasons.push("no_observed_fresh_coverage_transition".into());
+    }
+    if !reconciliation_valid
+        && !reasons.iter().any(|reason| {
+            reason.starts_with("reconciliation_") || reason.starts_with("execution_costs_")
+        })
+    {
+        reasons.push("reconciliation_unknown".into());
+    }
+    record.schema_version = 3;
+    record.blocked_reasons = reasons;
+    record.eligibility_status =
+        if coverage_valid && reconciliation_valid && record.blocked_reasons.is_empty() {
+            "accepted".into()
+        } else {
+            "blocked".into()
+        };
+}
+
+fn linked_trade_attempt_matches(
+    record: Option<&EvidenceGainRecord>,
+    request: &EvidenceRequest,
+    request_attempt: u32,
+    entry_timestamp_ms: u64,
+) -> bool {
+    if record.is_some_and(|record| record.evidence_request_attempt != Some(request_attempt)) {
+        return false;
+    }
+    record
+        .and_then(|record| record.coverage_attempt_started_at_ms)
+        .or(request.attempt_started_at_ms)
+        .is_some_and(|started_at_ms| entry_timestamp_ms >= started_at_ms)
+}
+
+fn record_linked_evidence_gain_event(
+    state: &mut LearningState,
+    event: &FeedbackEvent,
+    before: EvidenceGainCoverageSnapshot,
+    after: EvidenceGainCoverageSnapshot,
+    now_ms: u64,
+) -> Option<bool> {
+    let (cohort_id, request_id, request_attempt) = evidence_gain_scope(state, event);
+    let request_id = request_id?;
+    let cohort_id = cohort_id?;
+    let request_attempt = request_attempt.filter(|attempt| *attempt > 0)?;
+    let request = state.evidence_requests.get(&request_id)?.clone();
+    let source_insight_event_id = request
+        .source_insight_event_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())?;
+    let record_id = linked_evidence_gain_record_id(
+        &request_id,
+        request_attempt,
+        &cohort_id,
+        source_insight_event_id,
+    );
+    let existing = state.evidence_gain_records.get(&record_id).cloned();
+    let is_coverage_event = matches!(event, FeedbackEvent::ScoutOutcome { .. });
+    let is_trade_event = matches!(event, FeedbackEvent::TradeOutcome { .. });
+    if !is_coverage_event && !is_trade_event {
+        return None;
+    }
+
+    let mut coverage_blocked_reasons = Vec::new();
+    let mut reconciliation_blocked_reasons = Vec::new();
+    let coverage_event_id;
+    let mut coverage_profile_id = None;
+    let coverage_source_profile_id;
+    let coverage_source_profile_version;
+    let mut coverage_attempt_started_at_ms = None;
+    let mut coverage_observed_at_ms = None;
+    let mut outcome_event_id = event_parts(event).0.to_owned();
+    let mut trade_id = None;
+    let mut episode_id = None;
+    let mut profile_hash = None;
+    let mut profile_version = request.profile_version;
+    let mut execution_mode = None;
+    let mut cost_status = "unknown".to_owned();
+    let mut reconciliation_status_value = "unknown".to_owned();
+    let mut reconciliation_event_id = None;
+    let mut reconciliation_source_event_id = None;
+    let mut reconciliation_profile_id = None;
+    let mut reconciliation_opportunity_id = None;
+    let mut reconciliation_observed_at_ms = None;
+    let mut reconciliation_match_ledger_epoch = None;
+    let mut reconciliation_financial_evidence_epoch = None;
+    let mut reconciliation_observed_max_cursor = None;
+    let coverage_before_status = before.status.clone();
+    let coverage_after_status = after.status.clone();
+    let sample_count_before = before.sample_count;
+    let sample_count_after = after.sample_count;
+    let effective_sample_size_before = before.effective_sample_size;
+    let effective_sample_size_after = after.effective_sample_size;
+    let last_sample_before_ms = before.last_sample_timestamp_ms;
+    let last_sample_after_ms = after.last_sample_timestamp_ms;
+    let mut new_coverage_observed = false;
+    if let FeedbackEvent::ScoutOutcome {
+        event_id,
+        source_insight_event_id: Some(event_source_id),
+        source_profile_id: Some(source_profile_id),
+        source_profile_version: Some(source_profile_version),
+        market_regime: Some(regime),
+        horizon_seconds: Some(horizon),
+        learning_context: Some(context),
+        observed_at_ms,
+        profile_id: event_profile_id,
+        ..
+    } = event
+    {
+        let direction = crate::profiles::scout_context_direction(
+            context,
+            &request.symbol,
+            &request.strategy,
+            regime,
+        );
+        if event_source_id != source_insight_event_id
+            || source_profile_id != &request.profile_id
+            || Some(*source_profile_version) != request.profile_version
+            || regime != &request.regime
+            || horizon.to_string() != request.horizon
+            || direction != request.direction_scope.as_deref()
+        {
+            return None;
+        }
+        let sample_count_increased = before
+            .sample_count
+            .zip(after.sample_count)
+            .is_some_and(|(before, after)| after > before);
+        let last_sample_advanced = after
+            .last_sample_timestamp_ms
+            .is_some_and(|after| after > before.last_sample_timestamp_ms.unwrap_or_default());
+        new_coverage_observed = matches!(before.status.as_str(), "missing" | "stale")
+            && after.status == "fresh"
+            && sample_count_increased
+            && last_sample_advanced;
+        if !new_coverage_observed {
+            coverage_blocked_reasons.push("no_observed_fresh_coverage_transition".into());
+        }
+        let effective_delta = before
+            .effective_sample_size
+            .zip(after.effective_sample_size)
+            .map(|(before, after)| after - before);
+        if !effective_delta.is_some_and(|delta| delta.is_finite() && delta > 0.0) {
+            coverage_blocked_reasons.push("no_positive_effective_sample_gain".into());
+        }
+        coverage_event_id = Some(event_id.clone());
+        coverage_profile_id = Some(event_profile_id.clone());
+        coverage_source_profile_id = Some(source_profile_id.clone());
+        coverage_source_profile_version = Some(*source_profile_version);
+        coverage_attempt_started_at_ms = request.attempt_started_at_ms;
+        coverage_observed_at_ms = Some(*observed_at_ms);
+        outcome_event_id = event_id.clone();
+    } else if let FeedbackEvent::TradeOutcome {
+        event_id,
+        entry_profile_id,
+        replay_context: Some(context),
+        ..
+    } = event
+    {
+        let lineage = context.lineage.as_ref()?;
+        if entry_profile_id.as_deref() != Some(request.profile_id.as_str())
+            || lineage.profile_version != request.profile_version
+            || lineage.source_event_id.as_deref().is_none_or(|source| {
+                source
+                    != strategy::LiveStrategyEventIdentity::from_source_event_id(
+                        source_insight_event_id,
+                    )
+                    .event_id
+            })
+        {
+            return Some(false);
+        }
+        if !linked_trade_attempt_matches(
+            existing.as_ref(),
+            &request,
+            request_attempt,
+            context.entry_timestamp_ms,
+        ) {
+            return Some(false);
+        }
+        let (status, valid) = reconciliation_status(Some(context), Some(lineage), now_ms);
+        reconciliation_status_value = status.into();
+        cost_status = if context.execution_costs_complete && lineage.fees_complete {
+            "complete".into()
+        } else {
+            "incomplete".into()
+        };
+        if !valid {
+            reconciliation_blocked_reasons.push(format!("reconciliation_{status}"));
+        }
+        if cost_status != "complete" {
+            reconciliation_blocked_reasons.push(format!("execution_costs_{cost_status}"));
+        }
+        if !validate_trade_replay_context(event).is_ok() {
+            reconciliation_blocked_reasons.push("authoritative_trade_lineage_missing".into());
+        }
+        trade_id = lineage.trade_id.clone();
+        episode_id = lineage.episode_id.clone();
+        profile_hash = lineage.profile_hash.clone();
+        profile_version = lineage.profile_version;
+        execution_mode = lineage.execution_mode.clone();
+        reconciliation_event_id = Some(event_id.clone());
+        reconciliation_source_event_id = lineage.source_event_id.clone();
+        reconciliation_profile_id = entry_profile_id.clone();
+        reconciliation_opportunity_id = lineage.opportunity_id.clone();
+        if let Some(receipt) = lineage.independent_reconciliation.as_ref() {
+            reconciliation_observed_at_ms = Some(receipt.reconciled_at_ms);
+            reconciliation_match_ledger_epoch = Some(receipt.match_ledger_epoch.clone());
+            reconciliation_financial_evidence_epoch =
+                Some(receipt.financial_evidence_epoch.clone());
+            reconciliation_observed_max_cursor = Some(receipt.observed_max_cursor);
+        }
+        coverage_event_id = None;
+        coverage_source_profile_id = None;
+        coverage_source_profile_version = None;
+    } else {
+        return None;
+    }
+
+    if is_coverage_event
+        && existing
+            .as_ref()
+            .is_some_and(|record| record.coverage_event_id.is_some())
+    {
+        return Some(false);
+    }
+    if is_trade_event
+        && existing
+            .as_ref()
+            .is_some_and(|record| record.reconciliation_event_id.is_some())
+    {
+        return Some(false);
+    }
+    let mut record = existing.unwrap_or_else(|| EvidenceGainRecord {
+        schema_version: 3,
+        record_id: record_id.clone(),
+        outcome_event_id: outcome_event_id.clone(),
+        coverage_event_id: None,
+        coverage_source_event_id: None,
+        coverage_profile_id: None,
+        coverage_source_profile_id: None,
+        coverage_source_profile_version: None,
+        coverage_attempt_started_at_ms: None,
+        coverage_observed_at_ms: None,
+        reconciliation_event_id: None,
+        reconciliation_source_event_id: None,
+        reconciliation_profile_id: None,
+        reconciliation_opportunity_id: None,
+        reconciliation_observed_at_ms: None,
+        reconciliation_match_ledger_epoch: None,
+        reconciliation_financial_evidence_epoch: None,
+        reconciliation_observed_max_cursor: None,
+        coverage_blocked_reasons: vec!["no_observed_fresh_coverage_transition".into()],
+        reconciliation_blocked_reasons: vec!["reconciliation_unknown".into()],
+        source_event_id: Some(source_insight_event_id.to_owned()),
+        trade_id: None,
+        episode_id: None,
+        profile_id: Some(request.profile_id.clone()),
+        profile_hash: None,
+        profile_version: request.profile_version,
+        execution_mode: None,
+        evidence_cohort_id: Some(cohort_id.clone()),
+        evidence_request_id: Some(request_id.clone()),
+        evidence_request_attempt: Some(request_attempt),
+        observed_at_ms: now_ms,
+        coverage_before_status: "missing".into(),
+        coverage_after_status: "missing".into(),
+        sample_count_before: Some(0),
+        sample_count_after: Some(0),
+        effective_sample_size_before: Some(0.0),
+        effective_sample_size_after: Some(0.0),
+        last_sample_before_ms: None,
+        last_sample_after_ms: None,
+        new_coverage_observed: false,
+        request_closed_at_ms: None,
+        cost_status: "unknown".into(),
+        reconciliation_status: "unknown".into(),
+        eligibility_status: "blocked".into(),
+        blocked_reasons: Vec::new(),
+    });
+
+    if is_coverage_event {
+        record.coverage_event_id = coverage_event_id;
+        record.coverage_source_event_id = Some(source_insight_event_id.to_owned());
+        record.coverage_profile_id = coverage_profile_id;
+        record.coverage_source_profile_id = coverage_source_profile_id;
+        record.coverage_source_profile_version = coverage_source_profile_version;
+        record.coverage_attempt_started_at_ms = coverage_attempt_started_at_ms;
+        record.coverage_observed_at_ms = coverage_observed_at_ms;
+        record.outcome_event_id = outcome_event_id;
+        record.source_event_id = Some(source_insight_event_id.to_owned());
+        record.coverage_before_status = coverage_before_status;
+        record.coverage_after_status = coverage_after_status;
+        record.sample_count_before = sample_count_before;
+        record.sample_count_after = sample_count_after;
+        record.effective_sample_size_before = effective_sample_size_before;
+        record.effective_sample_size_after = effective_sample_size_after;
+        record.last_sample_before_ms = last_sample_before_ms;
+        record.last_sample_after_ms = last_sample_after_ms;
+        record.new_coverage_observed = new_coverage_observed;
+        record.coverage_blocked_reasons = coverage_blocked_reasons;
+    } else {
+        record.reconciliation_event_id = reconciliation_event_id;
+        record.reconciliation_source_event_id = reconciliation_source_event_id;
+        record.reconciliation_profile_id = reconciliation_profile_id;
+        record.reconciliation_opportunity_id = reconciliation_opportunity_id;
+        record.reconciliation_observed_at_ms = reconciliation_observed_at_ms;
+        record.reconciliation_match_ledger_epoch = reconciliation_match_ledger_epoch;
+        record.reconciliation_financial_evidence_epoch = reconciliation_financial_evidence_epoch;
+        record.reconciliation_observed_max_cursor = reconciliation_observed_max_cursor;
+        record.trade_id = trade_id;
+        record.episode_id = episode_id;
+        record.profile_hash = profile_hash;
+        record.profile_version = profile_version;
+        record.execution_mode = execution_mode;
+        record.cost_status = cost_status;
+        record.reconciliation_status = reconciliation_status_value;
+        record.reconciliation_blocked_reasons = reconciliation_blocked_reasons;
+    }
+    record.evidence_cohort_id = Some(cohort_id);
+    record.evidence_request_id = Some(request_id);
+    record.evidence_request_attempt = Some(request_attempt);
+    refresh_linked_evidence_gain(&mut record);
+    state.evidence_gain_records.insert(record_id, record);
+    Some(true)
+}
+
 fn record_evidence_gain_event(
     state: &mut LearningState,
     event: &FeedbackEvent,
     before: EvidenceGainCoverageSnapshot,
     now_ms: u64,
 ) -> bool {
+    let linked_cohort_id = evidence_gain_scope(state, event).0;
+    let linked_after = evidence_gain_coverage_snapshot(state, linked_cohort_id.as_deref(), now_ms);
+    if let Some(linked) =
+        record_linked_evidence_gain_event(state, event, before.clone(), linked_after, now_ms)
+    {
+        return linked;
+    }
     let (event_id, _, _, _, profile_id) = event_parts(event);
     let (cohort_id, request_id, request_attempt) = evidence_gain_scope(state, event);
     let targeted_exploratory_trade = match event {
@@ -1229,6 +2003,8 @@ fn record_evidence_gain_event(
         profile_version,
         execution_mode,
         cost_status,
+        reconciliation_status,
+        reconciliation_valid,
         lineage_complete,
     ) = match event {
         FeedbackEvent::TradeOutcome {
@@ -1255,6 +2031,8 @@ fn record_evidence_gain_event(
                 (Some(_), Some(_)) => "incomplete",
                 _ => "unknown",
             };
+            let (reconciliation_status, reconciliation_valid) =
+                reconciliation_status(context, lineage, now_ms);
             (
                 lineage
                     .map(|lineage| lineage.outcome_event_id.clone())
@@ -1269,7 +2047,9 @@ fn record_evidence_gain_event(
                 lineage.and_then(|lineage| lineage.profile_version),
                 lineage.and_then(|lineage| lineage.execution_mode.clone()),
                 cost_status,
-                lineage.is_some(),
+                reconciliation_status,
+                reconciliation_valid,
+                lineage.is_some() && validate_trade_replay_context(event).is_ok(),
             )
         }
         FeedbackEvent::ScoutOutcome {
@@ -1286,6 +2066,8 @@ fn record_evidence_gain_event(
             *source_profile_version,
             None,
             "unknown",
+            "unknown",
+            false,
             false,
         ),
         FeedbackEvent::MissedOpportunityCandidate { event_id, .. } => (
@@ -1297,6 +2079,8 @@ fn record_evidence_gain_event(
             None,
             None,
             "unknown",
+            "unknown",
+            false,
             false,
         ),
     };
@@ -1325,12 +2109,18 @@ fn record_evidence_gain_event(
     if cost_status != "complete" {
         blocked_reasons.push(format!("execution_costs_{cost_status}"));
     }
-    // No Learning input currently carries independent ledger reconciliation
-    // for this transition, so this remains a durable blocker.
-    let reconciliation_status = "unknown";
-    blocked_reasons.push("reconciliation_unknown".to_owned());
+    if !reconciliation_valid {
+        blocked_reasons.push(format!("reconciliation_{reconciliation_status}"));
+    }
     if !new_coverage_observed {
         blocked_reasons.push("no_observed_fresh_coverage_transition".to_owned());
+    }
+    let effective_sample_delta = before
+        .effective_sample_size
+        .zip(after.effective_sample_size)
+        .map(|(before, after)| after - before);
+    if !effective_sample_delta.is_some_and(|delta| delta.is_finite() && delta > 0.0) {
+        blocked_reasons.push("no_positive_effective_sample_gain".to_owned());
     }
     let key_parts = [
         event_id.to_owned(),
@@ -1353,10 +2143,28 @@ fn record_evidence_gain_event(
     if state.evidence_gain_records.contains_key(&record_id) {
         return false;
     }
+    blocked_reasons.push("linked_evidence_halves_missing".to_owned());
     let record = EvidenceGainRecord {
         schema_version: 2,
         record_id: record_id.clone(),
         outcome_event_id,
+        coverage_event_id: None,
+        coverage_source_event_id: None,
+        coverage_profile_id: None,
+        coverage_source_profile_id: None,
+        coverage_source_profile_version: None,
+        coverage_attempt_started_at_ms: None,
+        coverage_observed_at_ms: None,
+        reconciliation_event_id: None,
+        reconciliation_source_event_id: None,
+        reconciliation_profile_id: None,
+        reconciliation_opportunity_id: None,
+        reconciliation_observed_at_ms: None,
+        reconciliation_match_ledger_epoch: None,
+        reconciliation_financial_evidence_epoch: None,
+        reconciliation_observed_max_cursor: None,
+        coverage_blocked_reasons: vec!["linked_scout_coverage_missing".into()],
+        reconciliation_blocked_reasons: vec!["linked_reconciled_trade_missing".into()],
         source_event_id,
         trade_id,
         episode_id,
@@ -1380,7 +2188,12 @@ fn record_evidence_gain_event(
         request_closed_at_ms: None,
         cost_status: cost_status.to_owned(),
         reconciliation_status: reconciliation_status.to_owned(),
-        eligibility_status: "blocked".to_owned(),
+        eligibility_status: if blocked_reasons.is_empty() {
+            "accepted"
+        } else {
+            "blocked"
+        }
+        .to_owned(),
         blocked_reasons,
     };
     if state.evidence_gain_records.len() >= MAX_EVIDENCE_GAIN_RECORDS {
@@ -2218,6 +3031,7 @@ mod tests {
             fee_currency: Some("USDT".into()),
             fees_complete: true,
             evidence_gain_correlation: Some("gain-group-11".into()),
+            independent_reconciliation: None,
         });
         FeedbackEvent::TradeOutcome {
             event_id: event_id.into(),
@@ -2351,6 +3165,185 @@ mod tests {
         }
     }
 
+    fn reconciled_execution_fixture(
+        role: strategy::ReconciledExecutionRole,
+        pm_fill_id: &str,
+        order_suffix: &str,
+        side: &str,
+        price: f64,
+        pm_fill_timestamp_ms: u64,
+        settlement_timestamp_ms: u64,
+        fee_amount: f64,
+        cursor: u64,
+    ) -> strategy::ReconciledExecution {
+        let execution_id = format!("pex-execution-{order_suffix}");
+        let order_id = format!("order-{order_suffix}");
+        let client_order_id = format!("client-{order_suffix}");
+        let settlement_event_id = format!("pex-settlement-event-{order_suffix}");
+        let schedule_event_id = format!("pex-fee-schedule-event-{order_suffix}");
+        let settlement_epoch = "match-epoch-1";
+        let fee_schedule_epoch = "financial-evidence-epoch-1";
+        let settlement_cursor = cursor + 20;
+        let fee_schedule_cursor = cursor + 10;
+        let fee_schedule_id = "schedule-1";
+        let fee_schedule_version = "v1";
+        let settlement_event = serde_json::json!({
+            "schema_version":"paper_exchange_financial_evidence:v1",
+            "event_type":"settled_execution",
+            "event_id":settlement_event_id.clone(),
+            "source_system":"paper_exchange_simulator",
+            "execution_id":execution_id.clone(),
+            "order_id":order_id.clone(),
+            "symbol":"BTC-USDT",
+            "side":side,
+            "quantity":1.0,
+            "price":price,
+            "fee":fee_amount,
+            "fee_currency":"USDT",
+            "fee_schedule_id":fee_schedule_id,
+            "fee_schedule_version":fee_schedule_version,
+            "execution_origin":"market_match",
+            "source_epoch":settlement_epoch,
+            "source_cursor":settlement_cursor,
+            "source_record_id":execution_id.clone(),
+            "source_timestamp_utc_ms":settlement_timestamp_ms,
+        });
+        let fee_schedule_event = serde_json::json!({
+            "schema_version":"paper_exchange_financial_evidence:v1",
+            "event_type":"fee_schedule",
+            "event_id":schedule_event_id.clone(),
+            "source_system":"paper_exchange_simulator_configuration",
+            "symbol":"BTC-USDT",
+            "fee_schedule_id":fee_schedule_id,
+            "fee_schedule_version":fee_schedule_version,
+            "effective_from_utc_ms":1,
+            "effective_to_utc_ms":null,
+            "maker_rate":0.001,
+            "taker_rate":0.001,
+            "source_epoch":fee_schedule_epoch,
+            "source_cursor":fee_schedule_cursor,
+            "source_record_id":"fee-record-1",
+            "source_timestamp_utc_ms":settlement_timestamp_ms - 1,
+        });
+        strategy::ReconciledExecution {
+            role,
+            pm_fill_id: pm_fill_id.into(),
+            pm_row_id: format!("pm-row-{order_suffix}"),
+            pm_fill_timestamp_ms,
+            pm_order_id: order_id.clone(),
+            pm_client_order_id: client_order_id.clone(),
+            paper_exchange_execution_id: execution_id.clone(),
+            paper_exchange_order_id: order_id,
+            paper_exchange_client_order_id: client_order_id,
+            pm_symbol: "BTC-USDT".into(),
+            paper_exchange_symbol: "BTC-USDT".into(),
+            pm_side: side.into(),
+            paper_exchange_side: side.into(),
+            pm_quantity: 1.0,
+            paper_exchange_quantity: 1.0,
+            pm_execution_price: price,
+            paper_exchange_execution_price: price,
+            pm_fee_amount: fee_amount,
+            pm_fee_currency: "USDT".into(),
+            paper_exchange_fee_amount: fee_amount,
+            paper_exchange_fee_currency: "USDT".into(),
+            fee_schedule_id: fee_schedule_id.into(),
+            fee_schedule_version: fee_schedule_version.into(),
+            fee_order_class: "taker".into(),
+            match_fill_cursor: cursor,
+            settlement_local_cursor: settlement_cursor,
+            settlement_provider_cursor: settlement_cursor,
+            settlement_source_epoch: settlement_epoch.into(),
+            settlement_source_system: "paper_exchange_simulator".into(),
+            settlement_source_record_id: execution_id,
+            settlement_source_event_id: settlement_event_id,
+            settlement_source_timestamp_utc_ms: settlement_timestamp_ms,
+            settlement_event,
+            fee_schedule_source_system: "paper_exchange_simulator_configuration".into(),
+            fee_schedule_source_epoch: fee_schedule_epoch.into(),
+            fee_schedule_source_record_id: "fee-record-1".into(),
+            fee_schedule_source_event_id: schedule_event_id,
+            fee_schedule_provider_cursor: fee_schedule_cursor,
+            fee_schedule_local_cursor: fee_schedule_cursor,
+            fee_schedule_timestamp_utc_ms: settlement_timestamp_ms - 1,
+            fee_schedule_effective_at_ms: 1,
+            fee_schedule_event,
+        }
+    }
+
+    fn reconciled_trade_fixture(
+        raw_source_event_id: &str,
+        attempt_started_at_ms: u64,
+    ) -> FeedbackEvent {
+        let entry_timestamp_ms = attempt_started_at_ms + 100;
+        let exit_timestamp_ms = attempt_started_at_ms + 200;
+        let canonical_source_id =
+            strategy::LiveStrategyEventIdentity::from_source_event_id(raw_source_event_id).event_id;
+        let entry_fee = -0.01;
+        let exit_fee = -0.011;
+        let receipt = strategy::IndependentClosedTradeReconciliation {
+            schema_version: 1,
+            status: strategy::IndependentClosedTradeReconciliationStatus::Reconciled,
+            source: "paper_exchange_settled_execution_exact_id_lookup".into(),
+            match_ledger_epoch: "match-epoch-1".into(),
+            financial_evidence_epoch: "financial-evidence-epoch-1".into(),
+            observed_max_cursor: 100,
+            reconciled_at_ms: attempt_started_at_ms + 300,
+            canonical_trade_id: "trade:9".into(),
+            episode_id: "episode:thesis-7".into(),
+            opportunity_id: "opportunity:8".into(),
+            entry_fill_ids: vec!["pm-fill:entry-1".into()],
+            exit_fill_ids: vec!["pm-fill:exit-1".into()],
+            fills: vec![
+                reconciled_execution_fixture(
+                    strategy::ReconciledExecutionRole::Entry,
+                    "pm-fill:entry-1",
+                    "entry",
+                    "buy",
+                    10.0,
+                    entry_timestamp_ms,
+                    entry_timestamp_ms + 10,
+                    entry_fee,
+                    1,
+                ),
+                reconciled_execution_fixture(
+                    strategy::ReconciledExecutionRole::Exit,
+                    "pm-fill:exit-1",
+                    "exit",
+                    "sell",
+                    11.0,
+                    exit_timestamp_ms,
+                    exit_timestamp_ms + 10,
+                    exit_fee,
+                    2,
+                ),
+            ],
+        };
+        let mut event =
+            versioned_exploratory_trade("trade:event-linked", &canonical_source_id, true);
+        if let FeedbackEvent::TradeOutcome {
+            profile_version,
+            entry_profile_id,
+            learning_context,
+            replay_context: Some(context),
+            ..
+        } = &mut event
+        {
+            *profile_version = Some(7);
+            *entry_profile_id = Some("profile-1".into());
+            *learning_context = Some("long:trend:BTC-USDT:live-momentum:trade".into());
+            context.entry_timestamp_ms = entry_timestamp_ms;
+            context.exit_timestamp_ms = exit_timestamp_ms;
+            context.entry_fees = entry_fee.abs();
+            context.exit_fees = exit_fee.abs();
+            let lineage = context.lineage.as_mut().unwrap();
+            lineage.profile_version = Some(7);
+            lineage.evidence_gain_correlation = None;
+            lineage.independent_reconciliation = Some(receipt);
+        }
+        event
+    }
+
     fn pending_evidence_request(now: u64) -> (String, EvidenceRequest) {
         let request_id = crate::evidence_request_key_for_profile_with_direction(
             "BTC-USDT",
@@ -2374,6 +3367,7 @@ mod tests {
                 direction_scope: Some("long".into()),
                 status: EvidenceRequestStatus::Dispatched,
                 attempts: 1,
+                attempt_started_at_ms: Some(now - 3_000),
                 created_at_ms: now - 2_000,
                 updated_at_ms: now - 1_000,
                 next_attempt_at_ms: now,
@@ -2407,6 +3401,221 @@ mod tests {
             outcomes: vec![learning_outcome(event)],
         };
         state.variants.insert(variant_key(&profile), variant);
+    }
+
+    fn linked_fixture_state(now: u64) -> (LearningState, String, String) {
+        let (request_id, request) = pending_evidence_request(now);
+        let source_event_id = request.source_insight_event_id.clone().unwrap();
+        let mut state = LearningState::default();
+        state.evidence_requests.insert(request_id.clone(), request);
+        (state, request_id, source_event_id)
+    }
+
+    fn missing_coverage_snapshot() -> EvidenceGainCoverageSnapshot {
+        EvidenceGainCoverageSnapshot {
+            status: "missing".into(),
+            sample_count: Some(0),
+            effective_sample_size: Some(0.0),
+            last_sample_timestamp_ms: None,
+        }
+    }
+
+    #[test]
+    fn linked_scout_coverage_and_reconciled_trade_join_in_either_event_order() {
+        let now = 30_000;
+        for trade_first in [false, true] {
+            let (mut state, request_id, source_event_id) = linked_fixture_state(now);
+            let attempt_started_at_ms = state.evidence_requests[&request_id]
+                .attempt_started_at_ms
+                .unwrap();
+            let scout = scoped_scout_event("scout-linked-positive", now - 1_000);
+            let trade = reconciled_trade_fixture(&source_event_id, attempt_started_at_ms);
+            let before = missing_coverage_snapshot();
+
+            if trade_first {
+                assert!(record_evidence_gain_event(
+                    &mut state,
+                    &trade,
+                    before.clone(),
+                    now
+                ));
+                assert!(
+                    state
+                        .evidence_gain_records
+                        .values()
+                        .all(|record| record.eligibility_status == "blocked")
+                );
+            }
+            add_scout_outcome(&mut state, &scout);
+            assert!(record_evidence_gain_event(
+                &mut state,
+                &scout,
+                before.clone(),
+                now
+            ));
+            if !trade_first {
+                assert!(record_evidence_gain_event(&mut state, &trade, before, now));
+            }
+
+            let linked = state
+                .evidence_gain_records
+                .values()
+                .find(|record| record.evidence_request_id.as_deref() == Some(request_id.as_str()))
+                .expect("exact request should retain the linked record");
+            assert_eq!(
+                linked.coverage_event_id.as_deref(),
+                Some("scout-linked-positive")
+            );
+            assert_eq!(
+                linked.coverage_source_event_id.as_deref(),
+                Some(source_event_id.as_str())
+            );
+            assert_eq!(
+                linked.reconciliation_profile_id.as_deref(),
+                Some("profile-1")
+            );
+            assert_eq!(
+                linked.reconciliation_opportunity_id.as_deref(),
+                Some("opportunity:8")
+            );
+            assert_eq!(
+                linked.coverage_attempt_started_at_ms,
+                Some(attempt_started_at_ms)
+            );
+            assert!(linked.new_coverage_observed);
+            assert!(
+                linked.effective_sample_size_after.unwrap()
+                    > linked.effective_sample_size_before.unwrap()
+            );
+            assert_eq!(linked.reconciliation_status, "reconciled");
+            assert_eq!(linked.cost_status, "complete");
+            assert_eq!(linked.eligibility_status, "accepted");
+            assert!(linked.blocked_reasons.is_empty());
+
+            let path = std::env::temp_dir().join(format!(
+                "learning-linked-evidence-restart-{}-{now}-{trade_first}.sqlite",
+                std::process::id()
+            ));
+            persist(&path, &state).unwrap();
+            let recovered = super::super::load_state(&path).unwrap();
+            let recovered_linked = recovered
+                .evidence_gain_records
+                .values()
+                .find(|record| record.evidence_request_id.as_deref() == Some(request_id.as_str()))
+                .expect("linked provenance should persist across restart");
+            assert_eq!(recovered_linked, linked);
+            assert_eq!(
+                recovered.evidence_requests[&request_id].attempt_started_at_ms,
+                Some(attempt_started_at_ms)
+            );
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    #[test]
+    fn linked_trade_rejects_missing_mismatched_ambiguous_and_stale_attempt_identity() {
+        let now = 30_000;
+        let (mut state, request_id, source_event_id) = linked_fixture_state(now);
+        let attempt_started_at_ms = state.evidence_requests[&request_id]
+            .attempt_started_at_ms
+            .unwrap();
+        let before = missing_coverage_snapshot();
+
+        let mismatch =
+            reconciled_trade_fixture("insights-event:wrong-source", attempt_started_at_ms);
+        assert!(record_evidence_gain_event(
+            &mut state,
+            &mismatch,
+            before.clone(),
+            now
+        ));
+        assert!(
+            state
+                .evidence_gain_records
+                .values()
+                .all(|record| record.eligibility_status == "blocked")
+        );
+
+        let mut missing = reconciled_trade_fixture(&source_event_id, attempt_started_at_ms);
+        if let FeedbackEvent::TradeOutcome {
+            replay_context: Some(context),
+            ..
+        } = &mut missing
+        {
+            context.lineage.as_mut().unwrap().source_event_id = None;
+        }
+        assert!(record_evidence_gain_event(
+            &mut state,
+            &missing,
+            before.clone(),
+            now
+        ));
+        assert!(
+            state
+                .evidence_gain_records
+                .values()
+                .all(|record| record.eligibility_status == "blocked")
+        );
+
+        let duplicate_request_id = format!("{request_id}:duplicate");
+        state.evidence_requests.insert(
+            duplicate_request_id,
+            state.evidence_requests[&request_id].clone(),
+        );
+        let ambiguous = reconciled_trade_fixture(&source_event_id, attempt_started_at_ms);
+        assert!(record_evidence_gain_event(
+            &mut state,
+            &ambiguous,
+            before.clone(),
+            now
+        ));
+        assert!(
+            state
+                .evidence_gain_records
+                .values()
+                .all(|record| record.eligibility_status == "blocked")
+        );
+        state
+            .evidence_requests
+            .remove(&format!("{request_id}:duplicate"));
+
+        let scout = scoped_scout_event("scout-linked-old-attempt", now - 1_000);
+        add_scout_outcome(&mut state, &scout);
+        assert!(record_evidence_gain_event(
+            &mut state,
+            &scout,
+            before.clone(),
+            now
+        ));
+        let old_record_id = state
+            .evidence_gain_records
+            .values()
+            .find(|record| record.coverage_event_id.is_some())
+            .unwrap()
+            .record_id
+            .clone();
+        let retry_started_at_ms = attempt_started_at_ms + 1_000;
+        let request = state.evidence_requests.get_mut(&request_id).unwrap();
+        request.attempts = 2;
+        request.attempt_started_at_ms = Some(retry_started_at_ms);
+        let stale_trade = reconciled_trade_fixture(&source_event_id, attempt_started_at_ms);
+        assert!(!record_evidence_gain_event(
+            &mut state,
+            &stale_trade,
+            before,
+            now + 2_000
+        ));
+        assert!(
+            state.evidence_gain_records[&old_record_id]
+                .reconciliation_event_id
+                .is_none()
+        );
+        assert!(
+            state
+                .evidence_gain_records
+                .values()
+                .all(|record| record.eligibility_status == "blocked")
+        );
     }
 
     #[test]
@@ -2459,7 +3668,7 @@ mod tests {
         assert!(record.new_coverage_observed);
         assert_eq!(record.sample_count_before, Some(0));
         assert_eq!(record.sample_count_after, Some(1));
-        assert_eq!(record.schema_version, 2);
+        assert_eq!(record.schema_version, 3);
         assert_eq!(
             record.evidence_request_id.as_deref(),
             Some(request_id.as_str())
@@ -2633,12 +3842,38 @@ mod tests {
         let missing_record = state.evidence_gain_records.values().next().unwrap();
         assert_eq!(missing_record.eligibility_status, "blocked");
         assert_eq!(missing_record.cost_status, "unknown");
+        assert_eq!(missing_record.reconciliation_status, "unknown");
         assert!(
             missing_record
                 .blocked_reasons
                 .contains(&"authoritative_trade_lineage_missing".to_owned())
         );
         assert!(!missing_record.new_coverage_observed);
+
+        let no_receipt = versioned_exploratory_trade("trade:no-receipt", "source:no-receipt", true);
+        assert!(record_evidence_gain_event(
+            &mut state,
+            &no_receipt,
+            EvidenceGainCoverageSnapshot {
+                status: "fresh".into(),
+                sample_count: Some(0),
+                effective_sample_size: Some(0.0),
+                last_sample_timestamp_ms: None,
+            },
+            now + 1
+        ));
+        let no_receipt_record = state
+            .evidence_gain_records
+            .values()
+            .find(|record| record.outcome_event_id == "trade:no-receipt")
+            .unwrap();
+        assert_eq!(no_receipt_record.reconciliation_status, "unknown");
+        assert_eq!(no_receipt_record.eligibility_status, "blocked");
+        assert!(
+            no_receipt_record
+                .blocked_reasons
+                .contains(&"reconciliation_unknown".to_owned())
+        );
 
         let mut incomplete = versioned_exploratory_trade("trade:fees", "source:fees", true);
         if let FeedbackEvent::TradeOutcome {
@@ -2853,6 +4088,101 @@ mod tests {
         assert!(error.1.contains("16 KiB"));
     }
 
+    #[tokio::test]
+    async fn high_fill_reconciliation_receipt_respects_existing_feedback_payload_limit() {
+        let service = ServiceState {
+            state: Arc::new(Mutex::new(LearningState::default())),
+            path: std::env::temp_dir().join(format!(
+                "learning-high-fill-receipt-{}.sqlite",
+                std::process::id()
+            )),
+            state_updates: Arc::new(tokio::sync::Notify::new()),
+        };
+        let mut event = versioned_exploratory_trade("trade:high-fill", "source:high-fill", true);
+        if let FeedbackEvent::TradeOutcome {
+            replay_context: Some(context),
+            ..
+        } = &mut event
+        {
+            context.lineage.as_mut().unwrap().independent_reconciliation =
+                Some(strategy::IndependentClosedTradeReconciliation {
+                    schema_version: 1,
+                    status: strategy::IndependentClosedTradeReconciliationStatus::Partial,
+                    source: "paper_exchange_settled_execution_exact_id_lookup".into(),
+                    match_ledger_epoch: "match-epoch".into(),
+                    financial_evidence_epoch: "financial-epoch".into(),
+                    observed_max_cursor: 1000,
+                    reconciled_at_ms: 100,
+                    canonical_trade_id: "trade:9".into(),
+                    episode_id: "episode:thesis-7".into(),
+                    opportunity_id: "opportunity:8".into(),
+                    entry_fill_ids: (0..64).map(|index| format!("entry-{index}")).collect(),
+                    exit_fill_ids: (0..64).map(|index| format!("exit-{index}")).collect(),
+                    fills: (0..128)
+                        .map(|index| strategy::ReconciledExecution {
+                            role: if index < 64 {
+                                strategy::ReconciledExecutionRole::Entry
+                            } else {
+                                strategy::ReconciledExecutionRole::Exit
+                            },
+                            pm_fill_id: format!("fill-{index}"),
+                            pm_row_id: format!("pm-row-{index}"),
+                            pm_fill_timestamp_ms: 1,
+                            pm_order_id: "order-1".into(),
+                            pm_client_order_id: "order-1".into(),
+                            paper_exchange_execution_id: format!("execution-{index}"),
+                            paper_exchange_order_id: "order-1".into(),
+                            paper_exchange_client_order_id: "order-1".into(),
+                            pm_symbol: "BTC-USDT".into(),
+                            paper_exchange_symbol: "BTC-USDT".into(),
+                            pm_side: "buy".into(),
+                            paper_exchange_side: "buy".into(),
+                            pm_quantity: 1.0,
+                            paper_exchange_quantity: 1.0,
+                            pm_execution_price: 10.0,
+                            paper_exchange_execution_price: 10.0,
+                            pm_fee_amount: -0.01,
+                            pm_fee_currency: "USDT".into(),
+                            paper_exchange_fee_amount: -0.01,
+                            paper_exchange_fee_currency: "USDT".into(),
+                            fee_schedule_id: "schedule-1".into(),
+                            fee_schedule_version: "v1".into(),
+                            fee_order_class: "taker".into(),
+                            match_fill_cursor: index as u64 + 1,
+                            settlement_local_cursor: index as u64 + 1,
+                            settlement_provider_cursor: index as u64 + 1,
+                            settlement_source_epoch: "match-epoch".into(),
+                            settlement_source_system: "paper_exchange_simulator".into(),
+                            settlement_source_record_id: format!("execution-{index}"),
+                            settlement_source_event_id: format!("settlement-event-{index}"),
+                            settlement_source_timestamp_utc_ms: 2,
+                            settlement_event: serde_json::json!({
+                                "payload": "x".repeat(512)
+                            }),
+                            fee_schedule_source_system: "paper_exchange_simulator_configuration"
+                                .into(),
+                            fee_schedule_source_epoch: "match-epoch".into(),
+                            fee_schedule_source_record_id: "schedule-row-1".into(),
+                            fee_schedule_source_event_id: "schedule-event-1".into(),
+                            fee_schedule_provider_cursor: 1,
+                            fee_schedule_local_cursor: 1,
+                            fee_schedule_timestamp_utc_ms: 1,
+                            fee_schedule_effective_at_ms: 1,
+                            fee_schedule_event: serde_json::json!({
+                                "payload": "y".repeat(512)
+                            }),
+                        })
+                        .collect(),
+                });
+        }
+        let error = accept_feedback(State(service), Json(event))
+            .await
+            .err()
+            .unwrap();
+        assert_eq!(error.0, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(error.1.contains("16 KiB"));
+    }
+
     #[test]
     fn trade_feedback_creates_one_durable_replay_job_and_missing_context_is_unsupported() {
         let event = FeedbackEvent::TradeOutcome {
@@ -2979,6 +4309,7 @@ mod tests {
                     fee_currency: Some("USDT".into()),
                     fees_complete: true,
                     evidence_gain_correlation: Some("gain:41".into()),
+                    independent_reconciliation: None,
                 }),
             }),
         };
@@ -3336,6 +4667,229 @@ mod tests {
             event_candidate_family_id(&alternate_candidate),
             Some(family)
         );
+    }
+
+    fn paired_promotion_fixture(
+        sample_count: usize,
+        shared_comparison_group: bool,
+    ) -> (LearningState, String, String, u64) {
+        let symbol = "BTC-USDT";
+        let strategy_name = "live-momentum";
+        let baseline = BTreeMap::from([
+            ("minimum_momentum".into(), 0.003),
+            ("minimum_signal_strength".into(), 0.3),
+        ]);
+        let candidate = BTreeMap::from([
+            ("minimum_momentum".into(), 0.002),
+            ("minimum_signal_strength".into(), 0.3),
+        ]);
+        let spec = ParameterSpec {
+            key: "minimum_momentum".into(),
+            label: "Minimum momentum".into(),
+            default: 0.003,
+            min: 0.0,
+            max: 0.02,
+            step: 0.001,
+            unit: "percent".into(),
+            learning_direction: -1.0,
+        };
+        let baseline_profile_id = strategy::profile_id(symbol, strategy_name, &baseline);
+        let candidate_profile = StrategyProfile {
+            profile_id: strategy::profile_id(symbol, strategy_name, &candidate),
+            version: 1,
+            symbol: symbol.into(),
+            strategy: strategy_name.into(),
+            parameters: candidate.clone(),
+            learning_samples: 0,
+            positive_samples: 0,
+            realized_pnl: 0.0,
+        };
+        let fixture_now_ms = now_ms();
+        let first_outcome_at_ms =
+            fixture_now_ms.saturating_sub((sample_count as u64 + 2) * SCOUT_PROMOTION_BLOCK_MS);
+        let mut outcomes = Vec::with_capacity(sample_count);
+        let mut last_event_id = String::new();
+        let mut last_block = 0;
+        for index in 0..sample_count {
+            let observed_at_ms = first_outcome_at_ms
+                .saturating_add((index as u64) * SCOUT_PROMOTION_BLOCK_MS)
+                .saturating_add(1_000);
+            last_event_id = format!("paired-scout-{index}");
+            last_block = observed_at_ms / SCOUT_PROMOTION_BLOCK_MS;
+            let event = FeedbackEvent::ScoutOutcome {
+                event_id: last_event_id.clone(),
+                observed_at_ms,
+                source_insight_event_id: Some(format!("insights-event-{index}")),
+                learning_context: Some("scout:v1:long:trend:BTC-USDT:live-momentum:trade".into()),
+                market_regime: Some("trend".into()),
+                symbol: symbol.into(),
+                strategy: strategy_name.into(),
+                source_profile_id: Some(baseline_profile_id.clone()),
+                source_profile_version: Some(4),
+                horizon_seconds: Some(300),
+                profile_id: candidate_profile.profile_id.clone(),
+                parameters: candidate.clone(),
+                baseline_parameters: baseline.clone(),
+                comparison: ScoutComparisonMetadata::Paired {
+                    group_id: if shared_comparison_group {
+                        "one-correlated-opportunity".into()
+                    } else {
+                        format!("comparison-{index}")
+                    },
+                    horizon_seconds: Some(300),
+                },
+                specs: vec![spec.clone()],
+                net_return_percent: 0.25,
+            };
+            outcomes.push(learning_outcome(&event));
+        }
+        let variant = RegisteredProfile {
+            profile: candidate_profile.clone(),
+            specs: vec![spec],
+            samples: 0,
+            positive: 0,
+            realized_pnl: 0.0,
+            outcomes,
+        };
+        let mut state = LearningState::default();
+        state
+            .variants
+            .insert(variant_key(&candidate_profile), variant);
+        state.active_profiles.insert(
+            key(symbol, strategy_name),
+            StrategyProfile {
+                profile_id: baseline_profile_id,
+                version: 4,
+                symbol: symbol.into(),
+                strategy: strategy_name.into(),
+                parameters: baseline,
+                learning_samples: 0,
+                positive_samples: 0,
+                realized_pnl: 0.0,
+            },
+        );
+        let family_id = event_candidate_family_id(&FeedbackEvent::ScoutOutcome {
+            event_id: last_event_id.clone(),
+            observed_at_ms: last_block * SCOUT_PROMOTION_BLOCK_MS + 1_000,
+            source_insight_event_id: None,
+            learning_context: None,
+            market_regime: Some("trend".into()),
+            symbol: symbol.into(),
+            strategy: strategy_name.into(),
+            source_profile_id: None,
+            source_profile_version: None,
+            horizon_seconds: Some(300),
+            profile_id: candidate_profile.profile_id,
+            parameters: candidate,
+            baseline_parameters: BTreeMap::from([
+                ("minimum_momentum".into(), 0.003),
+                ("minimum_signal_strength".into(), 0.3),
+            ]),
+            comparison: ScoutComparisonMetadata::Paired {
+                group_id: "family-size-witness".into(),
+                horizon_seconds: Some(300),
+            },
+            specs: vec![ParameterSpec {
+                key: "minimum_momentum".into(),
+                label: "Minimum momentum".into(),
+                default: 0.003,
+                min: 0.0,
+                max: 0.02,
+                step: 0.001,
+                unit: "percent".into(),
+                learning_direction: -1.0,
+            }],
+            net_return_percent: 0.25,
+        })
+        .unwrap();
+        (state, family_id, last_event_id, last_block)
+    }
+
+    #[tokio::test]
+    async fn paired_scout_promotion_is_consumed_by_a_subsequent_strategy_decision() {
+        let (mut state, family_id, event_id, block_id) = paired_promotion_fixture(20, false);
+        promote_qualified_scout_candidates(
+            &mut state,
+            "BTC-USDT",
+            "live-momentum",
+            10,
+            Some(&event_id),
+            Some(&family_id),
+            Some(block_id),
+        );
+
+        let promoted = &state.active_profiles["BTC-USDT:live-momentum"];
+        assert_eq!(promoted.version, 5);
+        assert_eq!(promoted.parameters["minimum_momentum"], 0.002);
+        let service = ServiceState {
+            state: Arc::new(Mutex::new(state)),
+            path: std::path::PathBuf::new(),
+            state_updates: Arc::new(tokio::sync::Notify::new()),
+        };
+        let Json(snapshot) = crate::profiles::get_decision_snapshot(State(service)).await;
+        let snapshot_value = serde_json::to_value(snapshot).unwrap();
+        let promoted_profile: StrategyProfile = serde_json::from_value(
+            snapshot_value["profiles"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|profile| profile["strategy"] == "live-momentum")
+                .unwrap()
+                .clone(),
+        )
+        .unwrap();
+        assert_eq!(promoted_profile.version, 5);
+        assert_eq!(promoted_profile.parameters["minimum_momentum"], 0.002);
+        let signal = strategy::Signal {
+            symbol: "BTC-USDT".into(),
+            direction: "bullish".into(),
+            strength: 0.3,
+            timestamp: 100_000,
+            stale: false,
+            score: 1.0,
+            components: strategy::SignalComponents {
+                momentum_10s_percent: Some(0.0025),
+                ..Default::default()
+            },
+            strategy: Some("live-momentum".into()),
+            ..Default::default()
+        };
+        let input = strategy::StrategySignal::entry(&signal, &promoted_profile.parameters);
+        assert_eq!(
+            strategy::Strategy::LiveMomentum.evaluate(&input).unwrap(),
+            strategy::StrategyDecision::Enter
+        );
+        let baseline = BTreeMap::from([
+            ("minimum_momentum".into(), 0.003),
+            ("minimum_signal_strength".into(), 0.3),
+        ]);
+        assert_eq!(
+            strategy::Strategy::LiveMomentum
+                .evaluate(&strategy::StrategySignal::entry(&signal, &baseline))
+                .unwrap(),
+            strategy::StrategyDecision::Reject
+        );
+    }
+
+    #[test]
+    fn paired_scout_promotion_rejects_insufficient_or_correlated_samples() {
+        for (sample_count, shared_group) in [(9, false), (20, true)] {
+            let (mut state, family_id, event_id, block_id) =
+                paired_promotion_fixture(sample_count, shared_group);
+            let baseline_version = state.active_profiles["BTC-USDT:live-momentum"].version;
+            promote_qualified_scout_candidates(
+                &mut state,
+                "BTC-USDT",
+                "live-momentum",
+                10,
+                Some(&event_id),
+                Some(&family_id),
+                Some(block_id),
+            );
+            let active = &state.active_profiles["BTC-USDT:live-momentum"];
+            assert_eq!(active.version, baseline_version);
+            assert_eq!(active.parameters["minimum_momentum"], 0.003);
+        }
     }
 
     #[test]

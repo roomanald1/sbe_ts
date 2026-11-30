@@ -70,3 +70,37 @@ pub(super) fn should_exit_when_disabled(enabled: bool) -> bool {
 pub(super) fn description() -> &'static str {
     "shared StopMarket protective stop and IOC stop/target exits; disabling this strategy closes its attributed positions"
 }
+
+#[cfg(test)]
+mod entry_gate_edges {
+    use super::*;
+    use crate::{Signal, SignalComponents};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn range_probability_and_edges_accept_the_exact_limits_on_both_sides() {
+        let parameters = BTreeMap::from([("minimum_signal_strength".to_owned(), 0.3)]);
+        for (direction, location, probability, expected) in [
+            ("bullish", 0.12, 0.70, StrategyDecision::Enter),
+            ("bullish", 0.1201, 0.70, StrategyDecision::Reject),
+            ("bearish", 0.88, 0.70, StrategyDecision::Enter),
+            ("bearish", 0.8799, 0.70, StrategyDecision::Reject),
+            ("bullish", 0.12, 0.699, StrategyDecision::Reject),
+        ] {
+            let signal = Signal {
+                symbol: "BTC-USDT".into(),
+                direction: direction.into(),
+                strength: 0.3,
+                range_location: Some(location),
+                ranging_probability: Some(probability),
+                components: SignalComponents::default(),
+                ..Default::default()
+            };
+            assert_eq!(
+                evaluate(&StrategySignal::entry(&signal, &parameters)).unwrap(),
+                expected,
+                "{direction} location {location} at range probability {probability}"
+            );
+        }
+    }
+}

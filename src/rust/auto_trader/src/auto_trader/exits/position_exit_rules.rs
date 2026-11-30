@@ -543,10 +543,7 @@ async fn evaluate_position_exit(
     else {
         return Ok(None);
     };
-    let observed_at = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
+    let observed_at = state.now_ms();
     let source_updated_at_ms = market["updated_at_ms"].as_u64();
     let freshness_contract_version = market["symbol_freshness"]["contract_version"]
         .as_u64()
@@ -1034,15 +1031,7 @@ async fn evaluate_position_exit(
                 .probability_lower_bound
                 .is_some_and(|value| value >= TAKE_PROFIT_HOLD_PROBABILITY_FLOOR)
         {
-            let now_ms = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .map_err(|_| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        "System clock is before Unix epoch".into(),
-                    )
-                })?
-                .as_millis() as u64;
+            let now_ms = state.now_ms();
             let mut settings = state.settings.lock().await;
             if let Some(current) = settings
                 .strategy_positions
@@ -1122,11 +1111,7 @@ async fn evaluate_position_exit(
     // Reserve the exit while holding the cycle lock, then release it before
     // protective-stop cancellation and order submission perform network I/O.
     let reservation_prepare_started = Instant::now();
-    let now_timestamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as u64;
-    let timestamp = next_unique_order_timestamp(now_timestamp);
+    let timestamp = next_unique_order_timestamp(state.now_ms());
     let side = if position.quantity > 0.0 {
         "sell"
     } else {
@@ -1509,8 +1494,8 @@ mod position_exit_profit_protection_tests {
         assert!(!off.breakeven_activated);
         assert!(!off.breakeven_exit);
 
-        disabled.strategy_decision.as_mut().unwrap()["strategy_parameters"]
-            ["breakeven_activation_percent"] = serde_json::json!(0.25);
+        disabled.strategy_decision.as_mut().unwrap()["strategy_parameters"]["breakeven_activation_percent"] =
+            serde_json::json!(0.25);
         disabled.breakeven_protection_activated = true;
         let at_flat = profile_exit_protection_state(&disabled, 0.0);
         assert!(at_flat.breakeven_exit);

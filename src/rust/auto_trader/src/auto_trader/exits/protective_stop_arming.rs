@@ -88,13 +88,7 @@ async fn arm_protective_stop(
             / (quantity * (1.0 + fee_rate))
     };
     let trigger_direction = if is_long { "below" } else { "above" };
-    let client_order_id = format!(
-        "auto-stop-{symbol}-{}",
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis()
-    );
+    let client_order_id = format!("auto-stop-{symbol}-{}", state.now_ms());
     let request = build_protective_stop_request(
         symbol,
         side,
@@ -123,12 +117,9 @@ async fn arm_protective_stop(
             "Protective stop response did not include a barrier id".into(),
         ))?
         .to_owned();
-    let timestamp = barrier["created_at"].as_u64().unwrap_or_else(|| {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u64
-    });
+    let timestamp = barrier["created_at"]
+        .as_u64()
+        .unwrap_or_else(|| state.now_ms());
     let mut settings = state.settings.lock().await;
     let stop = ProtectiveStop {
         barrier_id: id.clone(),

@@ -402,6 +402,7 @@ fn attach_authoritative_outcome_lineage(
     response: &serde_json::Value,
     identity: Option<&CanonicalLifecycleIdentity>,
     outcome_key: &str,
+    independent_reconciliation: Option<strategy::IndependentClosedTradeReconciliation>,
 ) -> strategy::TradeReplayContext {
     let Some(identity) = identity else {
         return context;
@@ -453,6 +454,36 @@ fn attach_authoritative_outcome_lineage(
     }
     let fee_currency = (currencies.len() == 1).then(|| currencies.into_iter().next().unwrap());
     fees_complete &= fee_currency.is_some();
+    let receipt_matches_fills = independent_reconciliation.as_ref().is_some_and(|receipt| {
+        receipt.schema_version == 1
+            && receipt.status == strategy::IndependentClosedTradeReconciliationStatus::Reconciled
+            && receipt.source == "paper_exchange_settled_execution_exact_id_lookup"
+            && receipt.canonical_trade_id == identity.trade_id
+            && receipt.episode_id == identity.episode_id
+            && receipt.opportunity_id == identity.opportunity_id
+            && receipt.entry_fill_ids == position.entry_fill_ids
+            && receipt.exit_fill_ids == exit_fill_ids
+            && receipt.fills.len() == receipt.entry_fill_ids.len() + receipt.exit_fill_ids.len()
+            && receipt
+                .fills
+                .iter()
+                .take(receipt.entry_fill_ids.len())
+                .zip(&receipt.entry_fill_ids)
+                .all(|(fill, id)| {
+                    fill.role == strategy::ReconciledExecutionRole::Entry && fill.pm_fill_id == *id
+                })
+            && receipt
+                .fills
+                .iter()
+                .skip(receipt.entry_fill_ids.len())
+                .zip(&receipt.exit_fill_ids)
+                .all(|(fill, id)| {
+                    fill.role == strategy::ReconciledExecutionRole::Exit && fill.pm_fill_id == *id
+                })
+    });
+    let independent_reconciliation = receipt_matches_fills
+        .then_some(independent_reconciliation)
+        .flatten();
     // The replay context already contains the measured entry/exit prices and
     // quantities. Its cost flag becomes complete only when the exact fee
     // lineage for both sides passes the checks above.
@@ -484,6 +515,7 @@ fn attach_authoritative_outcome_lineage(
             .and_then(|decision| decision.get("evidence_gain_correlation_id"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned),
+        independent_reconciliation,
     });
     context
 }
@@ -1434,6 +1466,7 @@ mod strategy_lot_pnl_tests {
             &response,
             Some(&identity),
             "trade-cost-lineage",
+            None,
         );
         assert!(complete.execution_costs_complete);
         let complete_lineage = complete.lineage.unwrap();
@@ -1462,6 +1495,7 @@ mod strategy_lot_pnl_tests {
             &incomplete_response,
             Some(&identity),
             "trade-cost-lineage-incomplete",
+            None,
         );
         assert!(!incomplete.execution_costs_complete);
         assert!(!incomplete.lineage.unwrap().fees_complete);
@@ -1480,6 +1514,7 @@ mod strategy_lot_pnl_tests {
             &mismatched_currency_response,
             Some(&identity),
             "trade-cost-lineage-currency-mismatch",
+            None,
         );
         assert!(!mismatched_currency.execution_costs_complete);
         assert!(!mismatched_currency.lineage.unwrap().fees_complete);

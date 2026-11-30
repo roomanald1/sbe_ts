@@ -315,6 +315,11 @@ export function PortfolioReconciliationPanel({
   const cashValue = financialSnapshotValue(account, 'cash');
   const equityValue = financialSnapshotValue(account, 'equity');
   const realizedValue = financialSnapshotValue(account, 'realized_pnl');
+  const realizedPnl = financialSnapshotValue(snapshot, 'realized_pnl');
+  const allTimeRealizedUsd = financialSnapshotValue(
+    realizedPnl,
+    'realized_pnl_all_time_usd',
+  );
   const unrealizedValue = financialSnapshotValue(account, 'unrealized_pnl');
   const paidFeesValue = financialSnapshotValue(account, 'fees_paid');
   const exitFeesValue = financialSnapshotValue(account, 'estimated_exit_fees');
@@ -330,6 +335,31 @@ export function PortfolioReconciliationPanel({
     ledgerCoverage,
     'independent_execution_ledger_reconciled',
   );
+  const unknownFeeFills = financialSnapshotValue(
+    ledgerCoverage,
+    'unknown_fee_fills',
+  );
+  const tradeRows = financialSnapshotValue(ledgerCoverage, 'trade_rows');
+  const unavailableAccountReasons: string[] = [];
+  if (unknownFeeFills !== undefined && Number(unknownFeeFills) > 0)
+    unavailableAccountReasons.push(
+      `${count(unknownFeeFills)} of ${count(tradeRows)} trade rows have unknown fees`,
+    );
+  const positionsValue = financialSnapshotValue(snapshot, 'positions');
+  const positions = financialSnapshotValue(positionsValue, 'positions');
+  const positionRows = Array.isArray(positions) ? positions : [];
+  const openPositionCount = positionRows.filter((position) => {
+    const quantity = financialSnapshotValue(position, 'quantity');
+    return typeof quantity === 'number' && Math.abs(quantity) > 1e-10;
+  }).length;
+  if (!equityAvailable && openPositionCount > 0)
+    unavailableAccountReasons.push(
+      `${openPositionCount} open position${openPositionCount === 1 ? ' lacks' : 's lack'} a current complete mark/FX valuation`,
+    );
+  const accountCoverageMessage =
+    !equityAvailable && unavailableAccountReasons.length
+      ? `PM cannot value equity completely: ${unavailableAccountReasons.join('; ')}.`
+      : null;
   const independentStatus: EvidenceStatus =
     independent === true
       ? 'complete'
@@ -508,6 +538,11 @@ export function PortfolioReconciliationPanel({
           {state.intervalError}
         </p>
       )}
+      {accountCoverageMessage && (
+        <p className="portfolio-widget-message is-warning" role="status">
+          {accountCoverageMessage}
+        </p>
+      )}
       {state.loading && !snapshot && (
         <p className="portfolio-widget-message" role="status">
           Loading portfolio evidence…
@@ -538,7 +573,12 @@ export function PortfolioReconciliationPanel({
             <dl>
               <div>
                 <dt>Net realised</dt>
-                <dd>{amount(realizedValue, currency)}</dd>
+                <dd>
+                  {allTimeRealizedUsd === undefined ||
+                  allTimeRealizedUsd === null
+                    ? amount(realizedValue, currency)
+                    : amount(allTimeRealizedUsd, 'USD')}
+                </dd>
               </div>
               <div>
                 <dt>Gross winning outcomes</dt>

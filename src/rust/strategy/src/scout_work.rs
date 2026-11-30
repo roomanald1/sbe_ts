@@ -257,6 +257,11 @@ pub struct ScoutWorkerRouteResult {
     pub strategy: Strategy,
     pub status: u16,
     pub body: Value,
+    /// Coordinator-measured time for one worker request/response attempt.
+    /// Local worker routes leave this absent; the Learning coordinator fills
+    /// it after the configured endpoint call completes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub elapsed_ms: Option<u64>,
 }
 
 /// Application-level Scout request received by Learning. When `strategy` is
@@ -912,6 +917,24 @@ mod tests {
         let decoded: ScoutWorkResult =
             serde_json::from_slice(&serde_json::to_vec(&result).unwrap()).unwrap();
         assert_eq!(decoded, result);
+    }
+
+    #[test]
+    fn worker_route_elapsed_time_is_optional_for_legacy_and_local_results() {
+        let legacy = serde_json::json!({
+            "request_id": "outcomes:live-momentum",
+            "strategy": "live-momentum",
+            "status": 200,
+            "body": {"rows": []}
+        });
+        let decoded: ScoutWorkerRouteResult = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.elapsed_ms, None);
+        assert!(
+            serde_json::to_value(&decoded)
+                .unwrap()
+                .get("elapsed_ms")
+                .is_none()
+        );
     }
 
     #[test]

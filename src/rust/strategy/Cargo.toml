@@ -23,6 +23,7 @@ service = [
     "live_socket_client",
     "dep:tower",
 ]
+test-support = ["service"]
 live_socket_client = []
 
 [dependencies]

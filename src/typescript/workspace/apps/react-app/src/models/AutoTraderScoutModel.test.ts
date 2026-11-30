@@ -54,6 +54,154 @@ describe('pairedScoutDeltas', () => {
 });
 
 describe('AutoTraderScoutModel', () => {
+  it('requests every resolved page with the closed status and preserves worker coverage', async () => {
+    const requests: string[] = [];
+    setScoutWorkerRpcRequesterForTests((_method, path) => {
+      requests.push(path);
+      const query = new URL(path, 'http://local').searchParams;
+      const page = Number(query.get('page'));
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            rows: [],
+            summary: {
+              all: {
+                total: 8_034,
+                open: 1_286,
+                resolved: 6_748,
+                wins: 4_000,
+                losses: 2_000,
+                flats: 748,
+                unavailable: 0,
+              },
+              live: {
+                total: 254,
+                open: 0,
+                resolved: 254,
+                wins: 120,
+                losses: 100,
+                flats: 34,
+                unavailable: 0,
+              },
+            },
+            learningRows: [],
+            symbols: [],
+            learningSymbol: null,
+            learningOutcomes: [],
+            updatedAt: 1_000,
+            source: 'all',
+            status: 'closed',
+            page,
+            pageNumber: page + 1,
+            pageSize: 50,
+            pageCount: 6,
+            totalRows: 254,
+            hasPrevious: page > 0,
+            hasNext: page < 5,
+            sortBy: 'openedAt',
+            sortDirection: 'desc',
+            coverage: {
+              complete: false,
+              status: 'incomplete',
+              targetWorkers: 18,
+              respondedWorkers: 17,
+              failedWorkers: 1,
+            },
+            workerErrors: [
+              { strategy: 'live-order-book', status: 503, error: 'timeout' },
+            ],
+            workerTimings: [
+              { strategy: 'live-momentum', elapsedMs: 18 },
+              { strategy: 'live-order-book', elapsedMs: 64 },
+            ],
+          }),
+          { status: 207, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+    });
+
+    const model = new AutoTraderScoutModel();
+    try {
+      model.setFilters({ source: 'all', status: 'closed', page: 0 });
+      await tick();
+      assert.equal(requests.length, 1);
+      assert.equal(
+        new URL(requests[0]!, 'http://local').searchParams.get('status'),
+        'closed',
+      );
+      assert.equal(model.state$.value.status, 'closed');
+      assert.equal(model.state$.value.summary.all.resolved, 6_748);
+      assert.equal(model.state$.value.totalRows, 254);
+      assert.equal(
+        model.state$.value.workerErrors?.[0]?.strategy,
+        'live-order-book',
+      );
+      assert.equal(model.state$.value.coverage?.respondedWorkers, 17);
+      assert.deepEqual(model.state$.value.workerTimings, [
+        { strategy: 'live-momentum', elapsedMs: 18 },
+        { strategy: 'live-order-book', elapsedMs: 64 },
+      ]);
+
+      model.setFilters({ page: 1 });
+      await tick();
+      assert.equal(requests.length, 2);
+      const secondPage = new URL(requests[1]!, 'http://local').searchParams;
+      assert.equal(secondPage.get('page'), '1');
+      assert.equal(secondPage.get('status'), 'closed');
+      assert.equal(secondPage.get('source'), 'all');
+    } finally {
+      model.stop();
+      setScoutWorkerRpcRequesterForTests();
+    }
+  });
+
+  it('keeps all-worker failure details when no outcomes page is available', async () => {
+    setScoutWorkerRpcRequesterForTests(() =>
+      Promise.resolve(
+        new Response(
+          JSON.stringify({
+            error: 'No Scout workers returned outcomes',
+            coverage: {
+              complete: false,
+              status: 'incomplete',
+              targetWorkers: 2,
+              respondedWorkers: 0,
+              failedWorkers: 2,
+            },
+            workerErrors: [
+              { strategy: 'live-momentum', status: 503, error: 'timeout' },
+              { strategy: 'live-order-book', status: 503, error: 'closed' },
+            ],
+            workerTimings: [
+              { strategy: 'live-momentum', elapsedMs: 60_000 },
+              { strategy: 'live-order-book', elapsedMs: 61_000 },
+            ],
+          }),
+          { status: 503, headers: { 'content-type': 'application/json' } },
+        ),
+      ),
+    );
+    const model = new AutoTraderScoutModel();
+    try {
+      model.setFilters({ source: 'all', status: 'closed' });
+      await tick();
+      assert.match(
+        model.state$.value.error ?? '',
+        /live-momentum, live-order-book/,
+      );
+      assert.deepEqual(
+        model.state$.value.workerErrors?.map((worker) => worker.strategy),
+        ['live-momentum', 'live-order-book'],
+      );
+      assert.equal(model.state$.value.coverage?.failedWorkers, 2);
+      assert.equal(model.state$.value.rows.length, 0);
+      assert.equal(model.state$.value.workerTimings?.length, 2);
+    } finally {
+      model.stop();
+      setScoutWorkerRpcRequesterForTests();
+    }
+  });
+
   it('coalesces filter changes while an outcomes fanout is still in flight', async () => {
     const requests: Array<{
       path: string;

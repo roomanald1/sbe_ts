@@ -153,6 +153,63 @@ mod tests {
         let missing_primary = StrategySignal::entry(&candidate, &parameters);
         assert!(entry_rejection_gate_measurements(&missing_primary).is_empty());
     }
+
+    #[test]
+    fn monthly_entry_thresholds_keep_strict_and_inclusive_boundaries() {
+        let parameters = BTreeMap::new();
+        for (metric, expected) in [
+            (4.99, StrategyDecision::Reject),
+            (5.0, StrategyDecision::Enter),
+            (5.01, StrategyDecision::Enter),
+        ] {
+            let mut candidate = signal("risk-adjusted-monthly-momentum", true);
+            let features = candidate.strategy_decision.as_mut().unwrap();
+            features["cross_sectional_metric_value"] = serde_json::json!(metric);
+            features["cross_sectional_threshold"] = serde_json::json!(5.0);
+            assert_eq!(
+                evaluate(&StrategySignal::entry(&candidate, &parameters)).unwrap(),
+                expected,
+                "cross-sectional score {metric}"
+            );
+        }
+        for (btc_close, expected) in [
+            (99.99, StrategyDecision::Reject),
+            (100.0, StrategyDecision::Reject),
+            (100.01, StrategyDecision::Enter),
+        ] {
+            let mut candidate = signal("risk-adjusted-monthly-momentum", true);
+            let features = candidate.strategy_decision.as_mut().unwrap();
+            features["btc_gate_required"] = serde_json::json!(true);
+            features["btc_close"] = serde_json::json!(btc_close);
+            features["btc_sma"] = serde_json::json!(100.0);
+            assert_eq!(
+                evaluate(&StrategySignal::entry(&candidate, &parameters)).unwrap(),
+                expected,
+                "BTC regime close {btc_close}"
+            );
+        }
+        for (weight, expected) in [
+            (-0.01, StrategyDecision::Reject),
+            (0.0, StrategyDecision::Reject),
+            (0.01, StrategyDecision::Enter),
+        ] {
+            let mut candidate = signal("risk-adjusted-monthly-momentum", true);
+            candidate.strategy_decision.as_mut().unwrap()["strategy_order_size_multiplier"] =
+                serde_json::json!(weight);
+            assert_eq!(
+                evaluate(&StrategySignal::entry(&candidate, &parameters)).unwrap(),
+                expected,
+                "order weight {weight}"
+            );
+        }
+        let mut no_anchor = signal("risk-adjusted-monthly-momentum", true);
+        no_anchor.strategy_decision.as_mut().unwrap()["monthly_anchor_close_time_ms"] =
+            serde_json::json!(0);
+        assert_eq!(
+            evaluate(&StrategySignal::entry(&no_anchor, &parameters)).unwrap(),
+            StrategyDecision::Reject
+        );
+    }
 }
 
 pub(super) fn should_exit_when_insight_inactive(active: bool) -> bool {

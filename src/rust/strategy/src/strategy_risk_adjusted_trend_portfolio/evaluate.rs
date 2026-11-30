@@ -1,13 +1,20 @@
-use crate::{strategy_parameter_value, Strategy, StrategyDecision, StrategyParameterKey, StrategySignal};
+use crate::{
+    Strategy, StrategyDecision, StrategyParameterKey, StrategySignal, strategy_parameter_value,
+};
 
 pub(crate) fn evaluate(input: &StrategySignal<'_>) -> Result<StrategyDecision, String> {
     if input.position_open
         && input.strategy == Some(Strategy::RiskAdjustedTrendPortfolio)
         && input.daily_features.is_some_and(|features| {
-            features.strategy_order_size_multiplier.zip(strategy_parameter_value(
-                &input.parameters,
-                StrategyParameterKey::TrendPortfolioExitWeightFloor,
-            )).is_some_and(|(weight, floor)| weight.is_finite() && floor.is_finite() && weight < floor)
+            features
+                .strategy_order_size_multiplier
+                .zip(strategy_parameter_value(
+                    &input.parameters,
+                    StrategyParameterKey::TrendPortfolioExitWeightFloor,
+                ))
+                .is_some_and(|(weight, floor)| {
+                    weight.is_finite() && floor.is_finite() && weight < floor
+                })
         })
     {
         return Ok(StrategyDecision::Exit);
@@ -121,13 +128,56 @@ mod tests {
         input.position_open = true;
         input.daily_features = serde_json::from_value(serde_json::json!({
             "strategy_order_size_multiplier": 0.04
-        })).ok();
+        }))
+        .ok();
         assert_eq!(evaluate(&input).unwrap(), StrategyDecision::Exit);
 
         input.daily_features = serde_json::from_value(serde_json::json!({
             "strategy_order_size_multiplier": 0.06
-        })).ok();
+        }))
+        .ok();
         assert_eq!(evaluate(&input).unwrap(), StrategyDecision::Hold);
+
+        input.daily_features = serde_json::from_value(serde_json::json!({
+            "strategy_order_size_multiplier": 0.05
+        }))
+        .ok();
+        assert_eq!(evaluate(&input).unwrap(), StrategyDecision::Hold);
+    }
+
+    #[test]
+    fn entry_weight_and_btc_regime_use_strict_positive_and_above_gates() {
+        let parameters = BTreeMap::new();
+        for (weight, expected) in [
+            (-0.01, StrategyDecision::Reject),
+            (0.0, StrategyDecision::Reject),
+            (0.01, StrategyDecision::Enter),
+        ] {
+            let mut candidate = signal("risk-adjusted-trend-portfolio", true);
+            candidate.strategy_decision.as_mut().unwrap()["strategy_order_size_multiplier"] =
+                serde_json::json!(weight);
+            assert_eq!(
+                evaluate(&StrategySignal::entry(&candidate, &parameters)).unwrap(),
+                expected,
+                "order weight {weight}"
+            );
+        }
+        for (btc_close, expected) in [
+            (99.99, StrategyDecision::Reject),
+            (100.0, StrategyDecision::Reject),
+            (100.01, StrategyDecision::Enter),
+        ] {
+            let mut candidate = signal("risk-adjusted-trend-portfolio", true);
+            let features = candidate.strategy_decision.as_mut().unwrap();
+            features["btc_gate_required"] = serde_json::json!(true);
+            features["btc_close"] = serde_json::json!(btc_close);
+            features["btc_sma"] = serde_json::json!(100.0);
+            assert_eq!(
+                evaluate(&StrategySignal::entry(&candidate, &parameters)).unwrap(),
+                expected,
+                "BTC regime close {btc_close}"
+            );
+        }
     }
 }
 
@@ -147,8 +197,8 @@ pub(super) fn description() -> &'static str {
 #[cfg(test)]
 mod parameter_bounds_risk_adjusted_trend_portfolio {
     use crate::{
-        all_strategy_parameter_specs, validate_strategy_parameter_overrides, Strategy,
-        StrategyParameterSpec,
+        Strategy, StrategyParameterSpec, all_strategy_parameter_specs,
+        validate_strategy_parameter_overrides,
     };
     use std::collections::BTreeMap;
 

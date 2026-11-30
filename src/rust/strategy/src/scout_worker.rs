@@ -387,6 +387,7 @@ impl StrategyWorker {
             strategy: command.strategy,
             status,
             body,
+            elapsed_ms: None,
         })
     }
 

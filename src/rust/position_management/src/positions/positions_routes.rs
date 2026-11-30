@@ -166,6 +166,10 @@ fn position_router(store: Arc<PositionStore>) -> Router {
         .route("/positions/usd-rates", get(get_usd_rates))
         .route("/positions/fee-rates", get(get_fee_rates))
         .route("/positions/trades", get(get_position_trades))
+        .route(
+            "/positions/closed-trade-reconciliation",
+            get(get_closed_trade_reconciliation),
+        )
         .route("/positions/vwap", get(get_vwap_runs).post(start_vwap))
         .route("/positions/twap", post(start_twap))
         .route("/positions/vwap/{id}", axum::routing::delete(cancel_vwap))
@@ -207,6 +211,26 @@ pub async fn start_test_rsocket_service(
     let _ = POSITION_STORE_FOR_QUEUE_METRICS.set(Arc::clone(&store));
     let router = position_router(Arc::clone(&store));
     Ok(start_position_rsocket(router, store, address))
+}
+
+/// Start the real test RSocket service with only its existing barrier matcher
+/// worker enabled and a caller-owned virtual clock. Other service pollers stay
+/// disabled so this fixture has no unrelated feed or exchange dependencies.
+#[cfg(feature = "test-support")]
+pub async fn start_test_rsocket_service_with_barrier_worker(
+    path: PathBuf,
+    address: String,
+    clock: Arc<std::sync::atomic::AtomicU64>,
+) -> anyhow::Result<(tokio::task::JoinHandle<()>, tokio::task::JoinHandle<()>)> {
+    crate::positions::paper_exchange_client::clear_paper_exchange_client_for_tests();
+    let mut store = PositionStore::load_from_path_without_writer(path).await?;
+    store.test_clock = Some(clock);
+    let store = Arc::new(store);
+    let _ = POSITION_STORE_FOR_QUEUE_METRICS.set(Arc::clone(&store));
+    let router = position_router(Arc::clone(&store));
+    let barrier_worker = tokio::spawn(barrier_order_loop(Arc::clone(&store)));
+    let server = start_position_rsocket(router, store, address);
+    Ok((server, barrier_worker))
 }
 
 pub fn queue_metrics() -> Vec<serde_json::Value> {
@@ -825,7 +849,7 @@ fn start_position_rsocket(
 
 #[cfg(test)]
 mod position_rsocket_contract_tests {
-    use super::{is_position_rpc_path, PositionRpcRequest};
+    use super::{PositionRpcRequest, is_position_rpc_path};
 
     #[test]
     fn accepts_only_position_management_rpc_routes() {

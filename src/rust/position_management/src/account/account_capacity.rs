@@ -65,7 +65,10 @@ fn ensure_paper_capacity_with_rates(
         }
     }
     let runs = store.vwap_runs.try_lock().map_err(|_| {
-        (StatusCode::SERVICE_UNAVAILABLE, "VWAP reservations busy".to_owned())
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            "VWAP reservations busy".to_owned(),
+        )
     })?;
     let marks = store.market_marks_snapshot();
     let mut reserved_sell = ledger
@@ -80,7 +83,10 @@ fn ensure_paper_capacity_with_rates(
         .sum::<f64>();
     for entry in runs.values() {
         let status = entry.status.try_lock().map_err(|_| {
-            (StatusCode::SERVICE_UNAVAILABLE, "VWAP reservation busy".to_owned())
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "VWAP reservation busy".to_owned(),
+            )
         })?;
         if status.status != "running" {
             continue;
@@ -96,13 +102,10 @@ fn ensure_paper_capacity_with_rates(
                 StatusCode::SERVICE_UNAVAILABLE,
                 format!("No OKX USD conversion rate for {run_quote}"),
             ))?;
-            let run_price = marks
-                .get(&status.symbol)
-                .and_then(|mark| mark.ask)
-                .ok_or((
-                    StatusCode::SERVICE_UNAVAILABLE,
-                    "Cannot reserve VWAP without a live ask price".into(),
-                ))?;
+            let run_price = marks.get(&status.symbol).and_then(|mark| mark.ask).ok_or((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Cannot reserve VWAP without a live ask price".into(),
+            ))?;
             reserved_buying_power +=
                 remaining * run_price * rate * (1.0 - configured_fee_rates().taker);
         } else if status.symbol == symbol {
@@ -196,7 +199,13 @@ fn ensure_paper_capacity_with_rates(
         let exposure = short_exposure + pending_short + new_borrow * price * quote_rate;
         let limit = account.equity.max(0.0) * account.max_leverage;
         if exposure > limit + EPSILON {
-            return Err((StatusCode::CONFLICT, format!("Paper spot margin limit exceeded: short exposure {:.2} USD exceeds {:.2} USD ({:.1}x equity)", exposure, limit, account.max_leverage)));
+            return Err((
+                StatusCode::CONFLICT,
+                format!(
+                    "Paper spot margin limit exceeded: short exposure {:.2} USD exceeds {:.2} USD ({:.1}x equity)",
+                    exposure, limit, account.max_leverage
+                ),
+            ));
         }
     }
     Ok(())
@@ -221,6 +230,8 @@ mod account_capacity_tests {
             market_marks: StdRwLock::new(HashMap::new()),
             market_mark_pollers: StdMutex::new(HashSet::new()),
             vwap_runs: Mutex::new(HashMap::new()),
+            #[cfg(feature = "test-support")]
+            test_clock: None,
         }
     }
 
@@ -233,12 +244,32 @@ mod account_capacity_tests {
             ..Ledger::default()
         };
         let rates = BTreeMap::from([("USDT".to_owned(), 1.0)]);
-        assert!(ensure_paper_capacity_with_rates(
-            &store, &ledger, &rates, "BTC-USDT", &TradeSide::Buy, 1.0, 100.0, 0.0, None
-        ).is_ok());
+        assert!(
+            ensure_paper_capacity_with_rates(
+                &store,
+                &ledger,
+                &rates,
+                "BTC-USDT",
+                &TradeSide::Buy,
+                1.0,
+                100.0,
+                0.0,
+                None
+            )
+            .is_ok()
+        );
         let error = ensure_paper_capacity_with_rates(
-            &store, &ledger, &rates, "BTC-USDT", &TradeSide::Buy, 20.0, 100.0, 0.0, None
-        ).unwrap_err();
+            &store,
+            &ledger,
+            &rates,
+            "BTC-USDT",
+            &TradeSide::Buy,
+            20.0,
+            100.0,
+            0.0,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(error.0, StatusCode::CONFLICT);
         assert!(error.1.contains("Insufficient paper account buying power"));
     }
@@ -246,10 +277,22 @@ mod account_capacity_tests {
     #[test]
     fn unavailable_quote_conversion_rejects_capacity_check() {
         let store = store();
-        let ledger = Ledger { initial_cash: 1_000.0, ..Ledger::default() };
+        let ledger = Ledger {
+            initial_cash: 1_000.0,
+            ..Ledger::default()
+        };
         let error = ensure_paper_capacity_with_rates(
-            &store, &ledger, &BTreeMap::new(), "BTC-USDT", &TradeSide::Buy, 1.0, 100.0, 0.0, None
-        ).unwrap_err();
+            &store,
+            &ledger,
+            &BTreeMap::new(),
+            "BTC-USDT",
+            &TradeSide::Buy,
+            1.0,
+            100.0,
+            0.0,
+            None,
+        )
+        .unwrap_err();
         assert_eq!(error.0, StatusCode::SERVICE_UNAVAILABLE);
         assert!(error.1.contains("No OKX USD conversion rate for USDT"));
     }

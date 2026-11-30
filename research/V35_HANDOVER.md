@@ -1,4 +1,41 @@
-## Emergency stop handover — 2026-11-30 07:50 UTC
+## Current recovery handover — 2026-11-30 14:50 UTC
+
+This checkpoint supersedes the emergency-stop status below. Work resumed after the forced VS Code shutdown using the existing Beads tasks and current plan. Deterministic offline verification is primary. Preserve all current dirty files. No Cargo/build is running; root owns the serialized build slot. No runtime database/settings changes, deployment, live polling, dashboard-layout changes, commit or v36 work occurred during this checkpoint. Keep deployed Paper collection running independently.
+
+### Active ownership
+
+| Owner | Beads | Current scope |
+|---|---|---|
+| Coordinator (Ronnie) | `sbe_ts-7eeb.13`, parent `sbe_ts-7eeb` | Checklist/matrix 713-row reconciliation, integration, serialized tests, performance and financial gate tracking. |
+| Specialist 1 | `sbe_ts-khs0.4` | Strategy-side strict reachability across supported strategies/directions and exact configured thresholds; no gate weakening, no Cargo. |
+| Specialist 2 | `sbe_ts-7eeb.11` / `sbe_ts-c7ag.1` | Deterministic excursion and exit lifecycle gaps using existing harnesses; no Cargo/live polling. |
+
+### Verified offline since resume
+
+- Paper Exchange real crossed resting-limit match with persisted executable source sizes: 51/51 library tests passed; retained log `/home/ronnie/.cache/sbe-diagnostics/bounded-1a4lw9m4.log`.
+- AutoTrader→Position Management→Paper Exchange production protective-barrier exit, settlement receipt/reconciliation and restart lifecycle: `production_entry_exit_persist_in_real_position_management_ledger_across_restart` passed 1/1.
+- Strict certificate gate order negative test passed 1/1; no positive certificate is claimed.
+- Controlled raw SBE market events through production Insights ingest, live Strategy worker and AutoTrader decision cycle passed 1/1 (`controlled_raw_market_events_reach_live_worker_and_autotrader_classifier`). This validates deterministic signal routing/order-readiness only, not natural trades or complete settlement/Learning promotion.
+- Learning source history/search census, mismatch/incomplete negatives, durable count and wrong-profile negatives, fee-lineage negative, and replay-run persistence/readback focused tests passed. Cost remains Partial because itemized fees/currency/execution lineage are absent.
+- Scout `/outcomes` fanout now reports successful/failed worker elapsed duration. Learning aggregation and Strategy backward-compatible worker DTO tests pass 1/1 each; Scout UI passes 38/38 plus TypeScript. Orders & Positions passes 32/32, including resolved outcome rows, pagination/coverage/errors, and closed timestamps.
+- Decision Funnel existing scale test: 67,299 opportunities in 5.53s under the `<10s` bound; 250,001 identity cap is fail-closed/partial in 3.13s. Logs are `/home/ronnie/.cache/sbe-diagnostics/bounded-bfc1ojmz.log` and `bounded-4sbej5gh.log`. These do not prove deployed response latency.
+- Financial snapshot contracts pass 39/39. Cached 08:14 snapshot remains BLOCKED/non-atomic. Cached 02:33 reconciliation is PROVISIONAL, with independent execution rows reconciled but zero matched portfolio intervals and null return values. Do not fabricate zero returns or mark Strategy Performance as available.
+- `just diff-check` passed at the last code integration checkpoint. Checklist parser and matrix parser show exactly 713 unique IDs each, with identical ID sets and no orphans. Both files now contain additive evidence checkpoints; every requirement row still needs individual current-source/evidence/Beads mapping.
+- The existing React NodeNext test resolver now maps explicit source `.js` imports to `.ts`, fixing the UI7 SSR test loader failure. Exit Policies 14/14 and Excursions 4/4 tests pass. New UI7/UI9 matrix rows carry PARTIAL only; missing production contracts and sensitivity/replay evidence remain unavailable.
+- Every matrix row now has an area-level Beads work-package pointer. Do not treat it as a requirement-level leaf assignment: `.13` continues to resolve exact owners/dependencies for remaining implementation gaps.
+- Strategy-side reachability tests pass 13/13; a real direction bug was fixed so the 11 bullish-only daily evaluators reject bearish-labeled candidates. AutoTrader strict classification still fails closed without v3 certificate provenance.
+- Persisted What-if replay cadence correction passed the root Cargo tests: the AutoTrader persisted 60s post-exit replay and Learning 1s/120s boundary suite each pass 1/1; larger gaps remain rejected.
+- Learning feedback tests pass 38/38, including exact-request Scout plus reconciled-trade accepted-gain joining in either event order, positive effective-N delta, complete costs, restart persistence and negative cases. The test uses isolated synthetic state; natural accepted gains remain an independent gate.
+- Strategy threshold audit passes 15/15 focused signal-contract tests plus below/at/above strength across six live evaluators and learned-profile normalization/precedence tests. Historical runtime snapshots cannot establish current profile versions/overrides. Strict AutoTrader positive entry remains blocked by certificate source lineage.
+
+### Blockers and boundaries
+
+- Strict positive certification is blocked on durable outcome/search/fold lineage from `.dk9`/`.89f`: current replay outputs lack restart-safe raw event/fold membership, complete source cursor/epoch/archive coverage, itemized fee/currency/execution costs, and validated independence. The `.5.2` resolver leaf is open/unassigned until dependencies land. Never infer independence from 4-hour grouping.
+- Natural market evidence remains unavailable for strict trade occurrence, new exploratory activity, natural Scout transitions, and accepted Learning gains; do not poll repeatedly or substitute synthetic/historical evidence into production Learning.
+- The latest quick prep report `/home/ronnie/.cache/sbe-diagnostics/preparation_report-3_zrisux.json` (13:58 UTC) is `REVIEW_REQUIRED`; Learning/feedback/performance evidence is stale and financial health is blocked.
+- All test-generated records remain isolated. The deployed runtime's health was not rechecked; last retained deployment evidence is the 07:39 UTC rollout in the historical notes below. Do not redeploy based on these offline changes.
+
+## Historical emergency stop — 2026-11-30 07:50 UTC
 
 Development stopped at the user's request. Preserve all working-tree edits; no commit, reset, revert or discard. No tests/builds/deployments are running. Both specialists are stopped/completed. Latest activation: targeted 07:39 UTC rollout of 38 Learning, Insights, live Strategy and Scout containers; build revision matches current HEAD, `SOURCE_DIRTY=true`, timestamp `2026-11-30T07:39:04Z`. Initial health gate failed while five Scout workers started; all recovered. Final read-only check: 46 running, 44 healthy, 2 without healthchecks, 0 unhealthy. 38 target fingerprints recorded. Earlier 06:55 rollout covered all 46 services. No runtime data/settings/saved layouts changed; natural evidence collection continues.
 
@@ -100,3 +137,16 @@ Updated: 2026-11-30 07:32 UTC. This is a compact integration handover; the autho
 - Existing exact path rows are immutable evidence. Missing historical cadence, source identity, epoch continuity or post-exit samples remain explicit gaps.
 - Beads records are the durable task-specific chronology. The files listed above are compact pointers to raw diagnostic evidence; retain their contents unchanged.
 - If fresh inspection contradicts this handover, record the new timestamped evidence in the owning Beads issue and update only the current summary fields.
+## Resume checkpoint — 2026-11-30 09:39 UTC
+
+The emergency-stop note below is historical; v35 work has resumed. Verification is deterministic and offline first. Do not repeat live API polling or wait for natural trades/Scout outcomes. Keep Paper collection running; no deployment, runtime database writes or settings changes during verification.
+
+- Active offline specialists: `sbe_ts-khs0.4` (`agent:strict_entry_audit`, Strategy/Learning) and `sbe_ts-7eeb.12` (`agent:offline_lifecycle`, controlled Insights→Strategy event-routing harness). The source work under `sbe_ts-7eeb.11` is awaiting serialized validation. Strategy/Learning owns a durable two-event evidence-gain join and feature-gated virtual-clock worker entrypoint; Insights/harness owns the real service composition. The shared raw Insights event→Strategy identity transform is verified; the join still requires exact scope/profile/attempt/cost/receipt. Root owns cross-system integration and the serialized Cargo slot, plus Orders & Positions UI and the 500-row financial collector edit. Preserve separate idle-session edits to Portfolio Reconciliation React and financial Python files; see Beads `sbe_ts-q8or.11.14` and `sbe_ts-gu78.1.10.5` before integration.
+- Latest bounded Learning read (08:20 UTC) was 2,713 evidence requests: 2,483 pending, 224 dispatched, 6 failed, 0 completed; 3 gains, 0 accepted. Do not re-poll; this is an empirical dependency, not a reason to stop deterministic work.
+- PM/AutoTrader now have an authored closed-trade reconciliation receipt producer: exact PM entry/exit IDs are checked against PEx settlement and fee-schedule events; source event IDs, fees, and distinct match-ledger/financial-evidence epochs are retained. Receipt serialization is capped at 8 KiB and overflow/mismatch produces no receipt. A temp PM/PEx lifecycle harness is authored but Rust tests have not run.
+- Learning accepted-gain eligibility was found structurally unreachable as a one-event transition: exact Scout coverage and independently reconciled execution live on separate events. The specialists are adding a durable fail-closed join keyed by unique request, attempt, scope/profile and a verified raw Insights event ID→Strategy identity transform. A source-backed trade receipt, complete costs and positive effective-N transition must all pass; missing/ambiguous identity remains blocked. The optional AutoTrader request-correlation field has no production writer and must not be fabricated.
+- Coordinator offline validation since resume: Strategy Performance model 14/14; component SSR 1/1; TypeScript project build, Prettier and `just diff-check` passed. Earlier focused tests remain React Scout/Orders 35/35; PM 101 passed/1 ignored; Paper Exchange 49/49; Learning 206/206; financial snapshot contracts 39/39. Strategy service previously had 258 passed/1 transient callback timeout; isolated rerun passed 1/1. Preserve both results. New Rust tests remain pending the single serialized Cargo slot.
+- Fresh financial snapshot (08:14 UTC) remains blocked by the 64 MB interval evidence bound; 500-row pages show retained incomplete history. No bounds/gates are being relaxed and no historical values will be fabricated. The 07:39 targeted deployment remains current; new edits are not deployed.
+- Continue from current Beads notes and the active work packages; source edits remain uncommitted and must be preserved.
+
+## Historical emergency-stop checkpoint — 2026-11-30 07:50 UTC

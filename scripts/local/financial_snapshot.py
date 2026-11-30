@@ -7,10 +7,10 @@ from pathlib import Path
 from common import api, collect, compact, emit, save, now
 
 MARK_EVIDENCE_RETENTION_MS = 30 * 60 * 1_000
-MARK_EVIDENCE_SAMPLE_INTERVAL_MS = 10_000
+MARK_EVIDENCE_SAMPLE_INTERVAL_MS = 4_000
 MARK_EVIDENCE_FRESHNESS_MS = 5_000
 MARK_EVIDENCE_MAX_SYMBOLS = 256
-MARK_EVIDENCE_MAX_PER_SYMBOL = 180
+MARK_EVIDENCE_MAX_PER_SYMBOL = 450
 MARK_EVIDENCE_MAX_RECORDS = 128 * MARK_EVIDENCE_MAX_PER_SYMBOL
 # Leave room for pretty-printed evidence envelopes under financial.py's 64 MB
 # source-file cap; this bound applies to the normalized compact mark body.
@@ -391,7 +391,7 @@ def main():
     if complete and result["status"] == "COLLECTED":
         for service, endpoint, cursor_name, size in (
             ("positions", "trades", "offset", 500),
-            ("positions", "portfolio-evidence-intervals", "after_cursor", 50),
+            ("positions", "portfolio-evidence-intervals", "after_cursor", 500),
             ("paper_exchange", "financial-evidence", "after_cursor", 500),
         ):
             try:
