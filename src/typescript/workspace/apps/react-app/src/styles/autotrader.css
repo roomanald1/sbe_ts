@@ -1111,74 +1111,33 @@
   line-height: 1.3;
 }
 
-.open-position-mfe-mae-cell {
+.position-excursion-path-cell {
   grid-column: 1 / -1;
 }
 
-.open-position-mfe-mae-cell dd {
+.position-excursion-path-cell dd {
   min-width: 0;
 }
 
-.open-position-mfe-mae-chart {
+.open-position-path-status,
+.open-position-path-refreshing {
   margin: 0;
-}
-
-.open-position-mfe-mae-chart__plot {
-  width: 100%;
-  height: 116px;
-  min-width: 0;
-}
-
-.open-position-mfe-mae-values {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 5px 12px;
-  margin-top: 2px;
-  color: #c2dbf1;
+  color: #92b5d4;
   font-size: 10px;
-  font-variant-numeric: tabular-nums;
 }
 
-.open-position-mfe-mae-values span {
-  display: inline-flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.open-position-mfe-mae-values i {
-  width: 7px;
-  height: 7px;
-  border-radius: 50%;
-}
-
-.open-position-mfe-mae-chart figcaption {
-  margin-top: 4px;
-  color: #92b5d4;
-  font-size: 9px;
-  line-height: 1.35;
-}
-
-.open-position-mfe-mae-unavailable {
-  margin: 0;
-  color: #92b5d4;
-}
-
-.open-position-mfe-mae-coverage {
+.open-position-path-coverage {
   margin-top: 4px;
   color: #92b5d4;
   font-size: 9px;
 }
 
-.open-position-mfe-mae-coverage summary {
+.open-position-path-coverage summary {
   color: #9bcafa;
   cursor: pointer;
 }
 
-.open-position-mfe-mae-coverage p {
-  margin: 4px 0;
-}
-
-.open-position-mfe-mae-coverage ul {
+.open-position-path-coverage ul {
   margin: 3px 0 0;
   padding-left: 18px;
   overflow-wrap: anywhere;
@@ -1328,9 +1287,6 @@
     align-items: flex-start;
   }
 
-  .open-position-mfe-mae-chart__plot {
-    height: 110px;
-  }
 }
 
 .orders-positions-redesign .closed-extended-progress progress {

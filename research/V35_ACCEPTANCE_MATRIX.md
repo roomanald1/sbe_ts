@@ -1,5 +1,18 @@
 # v35 Acceptance Matrix
 
+## Functional deliverable gates — 2026-12-01
+
+The 714 existing requirement rows remain the acceptance inventory. Integrate and validate the work through six functional deliverables rather than treating assertion-by-assertion mapping as the primary activity. The current implementation, integration, offline, engineering, deployment and natural-evidence state is recorded in the matching **Functional deliverable checkpoint** in [V35_FEATURE_CHECKLIST.md](./V35_FEATURE_CHECKLIST.md). This section does not add or split matrix rows.
+
+- **Autonomous parameter chain ledger:** source lineage, fee/cost coverage, arm accounting, rolling-origin builder, durable certificate resolution and exact profile publication are implemented. One composed Learning-persisted-certificate to production AutoTrader-decision proof remains actionable; full source-backed portfolio periods and untouched holdout evidence remain acceptance gates.
+- **Financial correctness:** lifecycle-aware P&L attribution fixes the confirmed cross-lifecycle basis defect. Durable executable mark lookup, PM interval lineage, live route activation and a numeric persistence SLO remain separate gates. The old mismatch blocker is superseded by the passing lifecycle regression and must not be repeated as an active source defect.
+- **Scout evidence acquisition:** durable epochs/cursors, mutation detection and cost/FX joins have deterministic coverage. Live population completeness and accepted/excluded disposition require manual activation and natural Scout records.
+- **Learning effectiveness:** eligible fee-complete evidence changes optimizer/profile output and is consumed by production parameter consumers in deterministic positive and negative cases. Natural independent evidence and actual deployed receipt remain pending.
+- **Execution optimisation:** cost-aware executable excursion measurement, exit comparison, persistence/restart and extended-path delivery have deterministic coverage. Strategy-specific live horizon completion remains an activation and market-evidence gate.
+- **Adaptive allocation:** continuous exploratory shared-pool sizing and strict-certificate fail-closed behavior have deterministic positive/negative coverage. Natural net outcomes and the fully producer-sourced certificate decision chain remain pending.
+
+Offline test evidence is reused across these deliverables where the tested production components overlap; successful constituent tests are not repeated solely to populate matrix cells.
+
 ## Approved progressive-allocation amendment — 2026-12-01
 
 Paper may take small, justified exploratory allocations before full certification. The existing shared pool and Learning feedback must continuously size opportunities from net after-cost outcomes and uncertainty, effective independent samples, real observation-day clusters, freshness, fill quality, drawdown/downside and regime, while retaining operator hard risk/capital controls and correlation-aware portfolio risk. Win rate, average wins/losses and profit factor are one return distribution and cannot be double-counted. Positive results can compound only within existing hard limits; deteriorating results reduce or suspend allocation. No elapsed-time increase, maturity tiers, strategy budget table or parallel validator. Full source-backed walk-forward certification and the 28/30-day holdout/training requirements remain unchanged for fully validated trading. Restart preserves accumulated evidence; missing observation periods remain missing. Natural evidence, deployment/runtime and operator acceptance stay separate.

@@ -788,19 +788,19 @@ export function AutoTraderExcursionsPanel({
                     potential missed profit:{' '}
                     {format(
                       selected.trade.extendedExcursionEvidence
-                        .potential_missed_profit_percent,
+                        .potential_missed_profit_percent ?? undefined,
                       '%',
                     )}
                     {' · additional adverse movement: '}
                     {format(
                       selected.trade.extendedExcursionEvidence
-                        .additional_adverse_movement_percent,
+                        .additional_adverse_movement_percent ?? undefined,
                       '%',
                     )}
                     {' · avoided loss: '}
                     {format(
                       selected.trade.extendedExcursionEvidence
-                        .avoided_loss_percent,
+                        .avoided_loss_percent ?? undefined,
                       '%',
                     )}
                   </p>

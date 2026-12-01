@@ -1,12 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Area,
-  Bar,
-  BarChart,
   Brush,
   CartesianGrid,
-  Cell,
-  LabelList,
   Line,
   LineChart,
   ReferenceLine,
@@ -48,6 +44,7 @@ import type {
   AutoTraderOutcome,
   ContinuousExcursionPath,
 } from '../models/AutoTraderOutcomesModel';
+import { autoTraderRpc } from '../auto_trader_rsocket';
 import type { AutoTraderScoutPosition } from '../models/AutoTraderScoutModel';
 
 type Tab = 'positions' | 'active' | 'protection' | 'history' | 'closed';
@@ -59,6 +56,28 @@ const viewTabs: Array<{ id: Tab; label: string }> = [
 ];
 
 const unavailable = '—';
+type TradePricePathGraphResponse = {
+  trade_id?: string;
+  storage_trade_id?: string;
+  storage_identity_status?: string;
+  coverage_status?: string;
+  history_complete?: boolean;
+  total_sample_count?: number;
+  graph_sample_count?: number;
+  graph_sampled?: boolean;
+  missing_reasons?: string[];
+  lifetime_excursion_evidence?: {
+    complete?: boolean;
+    gross_mfe_at_ms?: number;
+    gross_mae_at_ms?: number;
+  };
+  samples?: Array<{
+    timestamp_ms?: number;
+    path_epoch?: string;
+    sample?: { bid?: number; ask?: number };
+  }>;
+};
+
 function record(value: unknown): Record<string, unknown> | null {
   return value !== null && typeof value === 'object' && !Array.isArray(value)
     ? (value as Record<string, unknown>)
@@ -71,11 +90,17 @@ function finite(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
 function tradeDirectionOf(
-  position: Pick<AutoTraderOutcome, 'direction' | 'continuousPricePath'>,
+  position: Pick<
+    AutoTraderOutcome,
+    'direction' | 'side' | 'continuousPricePath'
+  >,
 ): 'Long' | 'Short' | null {
   const direction = position.direction.toLowerCase();
   if (['bullish', 'long', 'buy'].includes(direction)) return 'Long';
   if (['bearish', 'short', 'sell'].includes(direction)) return 'Short';
+  const positionSide = position.side.toLowerCase();
+  if (['buy', 'long', 'bullish'].includes(positionSide)) return 'Long';
+  if (['sell', 'short', 'bearish'].includes(positionSide)) return 'Short';
   if (finite(position.continuousPricePath?.direction)) {
     if (position.continuousPricePath.direction > 0) return 'Long';
     if (position.continuousPricePath.direction < 0) return 'Short';
@@ -395,158 +420,171 @@ function netBar(position: AutoTraderOutcome, stale = false) {
   );
 }
 
-function OpenPositionMfeMaeChart({
+type OpenExcursionPathState = {
+  loading: boolean;
+  path?: ContinuousExcursionPath;
+  coverageSummary?: string;
+  missingReasons: string[];
+  error?: string;
+};
+
+function OpenPositionExcursionPath({
   position,
+  tradeId,
 }: {
   position: AutoTraderOutcome;
+  tradeId?: string;
 }) {
-  const progress = position.openPathAcquisitionProgress;
-  const evidence = position.executablePricePathEvidence;
-  const mfe = [
-    progress?.lifetimeEventMfePercent,
-    evidence?.grossExecutableMfePercent,
-    position.grossMfePercent,
-  ].find((candidate): candidate is number => finite(candidate));
-  const mae = [
-    progress?.lifetimeEventMaePercent,
-    evidence?.grossExecutableMaePercent,
-    position.grossMaePercent,
-  ].find((candidate): candidate is number => finite(candidate));
-  const metrics = [
-    finite(mfe)
-      ? { label: 'MFE', value: Math.max(0, mfe), color: '#36b765' }
-      : undefined,
-    finite(mae)
-      ? { label: 'MAE', value: Math.min(0, mae), color: '#df5c5c' }
-      : undefined,
-  ].filter(
-    (metric): metric is { label: string; value: number; color: string } =>
-      metric !== undefined,
-  );
-  const samples =
-    progress?.lifetimeEventSampleCount ??
-    evidence?.retainedSampleCount ??
-    evidence?.totalSampleCount;
-  const missingReasons =
-    progress?.missingReasons ?? evidence?.missingCoverage ?? [];
-  const eventCoverage =
-    progress?.lifetimeEventComplete === true
-      ? 'event coverage complete to latest durable read'
-      : 'event coverage partial or unavailable';
+  const [state, setState] = useState<OpenExcursionPathState>({
+    loading: true,
+    missingReasons: [],
+  });
+  const { entryPrice, openedAt, side } = position;
+  const tradeDirection = tradeDirectionOf(position);
 
-  if (!metrics.length) {
+  useEffect(() => {
+    let disposed = false;
+    let inFlight = false;
+    const load = async () => {
+      if (inFlight || disposed) return;
+      inFlight = true;
+      setState((current) => ({ ...current, loading: true, error: undefined }));
+      try {
+        if (!tradeId) throw new Error('No stable trade identity is available.');
+        const query = new URLSearchParams({
+          trade_id: tradeId,
+          graph_limit: '240',
+        });
+        const response = await autoTraderRpc(
+          'GET',
+          `/positions/auto-trader/trade-price-path?${query.toString()}`,
+        );
+        if (!response.ok) {
+          throw new Error(`Durable path request returned ${response.status}.`);
+        }
+        const page = (await response.json()) as TradePricePathGraphResponse;
+        if (page.trade_id !== tradeId) {
+          throw new Error('Durable path identity did not match this position.');
+        }
+        if (page.graph_sampled !== true) {
+          throw new Error(
+            'Rebuild AutoTrader to enable bounded full-history graph samples.',
+          );
+        }
+        if (
+          !['canonical', 'exact_entry_decision_alias'].includes(
+            page.storage_identity_status ?? '',
+          )
+        ) {
+          throw new Error('Durable path identity is unavailable.');
+        }
+        const quotes = (page.samples ?? []).flatMap((item) => {
+          if (
+            !finite(item.timestamp_ms) ||
+            !finite(item.sample?.bid) ||
+            !finite(item.sample?.ask)
+          ) {
+            return [];
+          }
+          return [
+            {
+              timestamp: item.timestamp_ms,
+              bid: item.sample.bid,
+              ask: item.sample.ask,
+              pathEpoch: item.path_epoch,
+            },
+          ];
+        });
+        if (!quotes.length)
+          throw new Error('No durable quote samples are available.');
+        if (!tradeDirection)
+          throw new Error(
+            'Trade direction is unavailable for executable-side pricing.',
+          );
+        const eventEvidence = page.lifetime_excursion_evidence;
+        const path: ContinuousExcursionPath = {
+          side,
+          entryPrice,
+          entryTimestampMs: openedAt,
+          direction: tradeDirection === 'Long' ? 1 : -1,
+          originalMfeAtMs: eventEvidence?.gross_mfe_at_ms,
+          originalMaeAtMs: eventEvidence?.gross_mae_at_ms,
+          quotes,
+        };
+        const coverageSummary = [
+          page.history_complete === true
+            ? 'Complete durable history'
+            : 'Partial durable history',
+          `${quotes.length.toLocaleString()} of ${(page.total_sample_count ?? quotes.length).toLocaleString()} samples plotted`,
+          `MFE/MAE event evidence ${eventEvidence?.complete === true ? 'complete' : 'partial or unavailable'}`,
+        ].join(' · ');
+        if (!disposed) {
+          setState({
+            loading: false,
+            path,
+            coverageSummary,
+            missingReasons: page.missing_reasons ?? [],
+          });
+        }
+      } catch (error) {
+        if (!disposed) {
+          setState((current) => ({
+            ...current,
+            loading: false,
+            error: error instanceof Error ? error.message : String(error),
+          }));
+        }
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    void load();
+    const refreshTimer = setInterval(() => void load(), 30_000);
+    return () => {
+      disposed = true;
+      clearInterval(refreshTimer);
+    };
+  }, [tradeDirection, entryPrice, openedAt, side, tradeId]);
+
+  if (!state.path) {
     return (
-      <p className="open-position-mfe-mae-unavailable">
-        No canonical open-path MFE / MAE values are available.
+      <p className="open-position-path-status" role="status">
+        {state.loading
+          ? 'Loading durable open-position path…'
+          : (state.error ?? 'Open-position path unavailable.')}
       </p>
     );
   }
 
-  const minimum = Math.min(0, ...metrics.map((metric) => metric.value));
-  const maximum = Math.max(0, ...metrics.map((metric) => metric.value));
-  const padding = Math.max(0.05, (maximum - minimum) * 0.12);
   return (
-    <figure className="open-position-mfe-mae-chart">
-      <div
-        className="open-position-mfe-mae-chart__plot"
-        role="img"
-        aria-label={`Open executable excursion range: ${metrics.map(({ label, value }) => `${label} ${value >= 0 ? '+' : ''}${value.toFixed(3)}%`).join(', ')}`}
-      >
-        <ResponsiveContainer width="100%" height={116}>
-          <BarChart
-            data={metrics}
-            layout="vertical"
-            margin={{ top: 4, right: 12, bottom: 2, left: 0 }}
-          >
-            <CartesianGrid
-              horizontal={false}
-              stroke="#294761"
-              strokeDasharray="3 4"
-            />
-            <XAxis
-              type="number"
-              dataKey="value"
-              domain={[minimum - padding, maximum + padding]}
-              tickFormatter={(value: number) => `${value.toFixed(2)}%`}
-              tick={{ fill: '#b5cce2', fontSize: 10 }}
-              axisLine={{ stroke: '#426482' }}
-              tickLine={{ stroke: '#426482' }}
-            />
-            <YAxis
-              type="category"
-              dataKey="label"
-              width={42}
-              tick={{ fill: '#b5cce2', fontSize: 10 }}
-              axisLine={false}
-              tickLine={false}
-            />
-            <Tooltip
-              formatter={(value) => [
-                `${Number(value).toFixed(3)}%`,
-                'Gross excursion',
-              ]}
-              contentStyle={{
-                border: '1px solid #315b7e',
-                borderRadius: 4,
-                color: '#dcecff',
-                background: '#0c2032',
-                fontSize: 11,
-              }}
-            />
-            <ReferenceLine x={0} stroke="#b7cee4" strokeDasharray="4 4" />
-            <Bar dataKey="value" barSize={13} radius={2}>
-              <LabelList
-                dataKey="value"
-                position="right"
-                formatter={(value) => `${Number(value).toFixed(2)}%`}
-                fill="#d4e7f8"
-                fontSize={9}
-              />
-              {metrics.map((metric) => (
-                <Cell key={metric.label} fill={metric.color} />
-              ))}
-            </Bar>
-          </BarChart>
-        </ResponsiveContainer>
-      </div>
-      <div
-        className="open-position-mfe-mae-values"
-        aria-label="Open MFE and MAE values"
-      >
-        {metrics.map(({ label, value, color }) => (
-          <span key={label}>
-            <i style={{ backgroundColor: color }} />
-            {label} {value >= 0 ? '+' : ''}
-            {number(value, 3)}%
-          </span>
-        ))}
-      </div>
-      <figcaption>
-        Gross executable excursion range. Values can extend while this position
-        remains open.
-      </figcaption>
-      <details className="open-position-mfe-mae-coverage">
-        <summary>
-          Path coverage ·{' '}
-          {finite(samples) ? `${samples} samples` : 'count unavailable'} ·{' '}
-          {eventCoverage}
-        </summary>
-        <p>
-          History{' '}
-          {progress?.historyComplete === true
-            ? 'complete'
-            : 'partial or unavailable'}{' '}
-          to durable read {stamp(progress?.durableReadAtMs)}.
-        </p>
-        {missingReasons.length > 0 && (
+    <div className="open-position-path-graph">
+      <ExcursionPathChart
+        mode="open"
+        path={state.path}
+        coverageSummary={state.coverageSummary}
+      />
+      {state.loading && (
+        <small className="open-position-path-refreshing">Updating path…</small>
+      )}
+      {state.error && (
+        <small className="open-position-path-refreshing">
+          Path refresh failed: {state.error}
+        </small>
+      )}
+      {state.missingReasons.length > 0 && (
+        <details className="open-position-path-coverage">
+          <summary>
+            Coverage details · {state.missingReasons.length} reasons
+          </summary>
           <ul>
-            {missingReasons.map((reason) => (
+            {state.missingReasons.map((reason) => (
               <li key={reason}>{reason}</li>
             ))}
           </ul>
-        )}
-      </details>
-    </figure>
+        </details>
+      )}
+    </div>
   );
 }
 
@@ -560,6 +598,7 @@ function OpenRowDetails({
   nowMs: number;
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const [dialogOpen, setDialogOpen] = useState(false);
   const barriers = barriersForPosition(
     position,
     state.history.activeBarrierOrders,
@@ -570,6 +609,9 @@ function OpenRowDetails({
   const protection = position.currentPmBarrier;
   const operational = position.operationalPosition;
   const signalManagedExits = usesSignalManagedExits(position);
+  const tradeId =
+    position.tradeId ??
+    (typeof lifecycle?.trade_id === 'string' ? lifecycle.trade_id : undefined);
   const tradeDirection = tradeDirectionOf(position) ?? 'Direction unavailable';
   return (
     <div className="position-details-control">
@@ -577,7 +619,10 @@ function OpenRowDetails({
         type="button"
         className="position-details-trigger"
         aria-haspopup="dialog"
-        onClick={() => dialogRef.current?.showModal()}
+        onClick={() => {
+          setDialogOpen(true);
+          dialogRef.current?.showModal();
+        }}
       >
         View details
       </button>
@@ -585,6 +630,7 @@ function OpenRowDetails({
         ref={dialogRef}
         className="position-details-dialog"
         aria-labelledby={`open-position-title-${position.rowId}`}
+        onClose={() => setDialogOpen(false)}
       >
         <header className="position-details-header">
           <div>
@@ -946,12 +992,17 @@ function OpenRowDetails({
             <dt>Holding duration</dt>
             <dd>{duration(position.openedAt, nowMs)}</dd>
           </div>
-          <div className="open-position-mfe-mae-cell">
-            <dt>Open MFE / MAE</dt>
-            <dd>
-              <OpenPositionMfeMaeChart position={position} />
-            </dd>
-          </div>
+          {dialogOpen && (
+            <div className="position-excursion-path-cell">
+              <dt>Entry through current · MFE / MAE</dt>
+              <dd>
+                <OpenPositionExcursionPath
+                  position={position}
+                  tradeId={tradeId}
+                />
+              </dd>
+            </div>
+          )}
           <div>
             <dt>Entry / quantity / quote</dt>
             <dd>
@@ -1360,36 +1411,71 @@ export function ClosedExcursionPath({
 }: {
   path?: ContinuousExcursionPath;
 }) {
+  return <ExcursionPathChart mode="closed" path={path} />;
+}
+
+function ExcursionPathChart({
+  path,
+  mode,
+  coverageSummary,
+}: {
+  path?: ContinuousExcursionPath;
+  mode: 'closed' | 'open';
+  coverageSummary?: string;
+}) {
   const [chartResetKey, setChartResetKey] = useState(0);
   if (!path || !finite(path.entryPrice) || path.entryPrice <= 0) return null;
   // `side` is the closing order side in the activity contract: selling closes
   // a long and buying closes a short. Prefer the persisted exposure direction.
   const direction = path.direction ?? (path.side === 'sell' ? 1 : -1);
-  const quotes = path.quotes.flatMap((quote) => {
+  const observations = path.quotes.flatMap((quote) => {
     if (!finite(quote.timestamp)) return [];
     const price = direction > 0 ? quote.bid : quote.ask;
     if (!finite(price) || price <= 0) return [];
     const gross = (price / path.entryPrice! - 1) * direction * 100;
-    return [{ timestamp: quote.timestamp, value: gross }];
+    return [
+      { timestamp: quote.timestamp, value: gross, pathEpoch: quote.pathEpoch },
+    ];
   });
   if (finite(path.entryTimestampMs)) {
-    quotes.push({ timestamp: path.entryTimestampMs, value: 0 });
+    observations.push({
+      timestamp: path.entryTimestampMs,
+      value: 0,
+      pathEpoch: observations[0]?.pathEpoch,
+    });
   }
   if (
     finite(path.exitTimestampMs) &&
     finite(path.exitPrice) &&
     path.exitPrice > 0
   ) {
-    quotes.push({
+    observations.push({
       timestamp: path.exitTimestampMs,
       value: (path.exitPrice / path.entryPrice - 1) * direction * 100,
+      pathEpoch: observations.at(-1)?.pathEpoch,
     });
   }
-  quotes.sort((left, right) => left.timestamp - right.timestamp);
-  if (quotes.length < 2) return <span>{unavailable} · no path samples</span>;
-  const minTime = quotes[0].timestamp;
+  observations.sort((left, right) => left.timestamp - right.timestamp);
+  if (observations.length < 2)
+    return <span>{unavailable} · no path samples</span>;
+  const quotes: Array<{ timestamp: number; value: number | null }> = [];
+  observations.forEach((observation, index) => {
+    const previous = observations[index - 1];
+    if (
+      previous?.pathEpoch &&
+      observation.pathEpoch &&
+      previous.pathEpoch !== observation.pathEpoch
+    ) {
+      quotes.push({
+        timestamp: (previous.timestamp + observation.timestamp) / 2,
+        value: null,
+      });
+    }
+    quotes.push({ timestamp: observation.timestamp, value: observation.value });
+  });
+  const minTime = observations[0].timestamp;
   const valueAt = (timestamp: number) => {
-    const nearest = quotes.reduce((best, candidate) =>
+    const nearest = observations.reduce((best, candidate) =>
       Math.abs(candidate.timestamp - timestamp) <
       Math.abs(best.timestamp - timestamp)
         ? candidate
@@ -1399,6 +1485,9 @@ export function ClosedExcursionPath({
   };
   const marks = [
     ['Entry', path.entryTimestampMs, '#9aa7b8'],
+    ...(mode === 'open'
+      ? [['Current', observations.at(-1)?.timestamp, '#5da9f6'] as const]
+      : []),
     ['Exit', path.exitTimestampMs, '#f2a93b'],
     ['MFE', path.originalMfeAtMs, '#36b765'],
     ['MAE', path.originalMaeAtMs, '#df5c5c'],
@@ -1422,7 +1511,7 @@ export function ClosedExcursionPath({
       <div
         className="closed-excursion-chart"
         role="img"
-        aria-label="Gross executable return percentage over time from entry to latest observation"
+        aria-label={`Gross executable return percentage over time from entry to ${mode === 'open' ? 'current' : 'latest observation'}`}
       >
         <ResponsiveContainer width="100%" height={190}>
           <LineChart
@@ -1470,7 +1559,7 @@ export function ClosedExcursionPath({
               }}
             />
             <ReferenceLine y={0} stroke="#b7cee4" strokeDasharray="4 4" />
-            {finite(path.exitTimestampMs) && (
+            {mode === 'closed' && finite(path.exitTimestampMs) && (
               <ReferenceLine
                 x={path.exitTimestampMs}
                 stroke="#f2a93b"
@@ -1531,10 +1620,19 @@ export function ClosedExcursionPath({
         ))}
       </div>
       <figcaption>
-        Curve values show gross executable return from entry (0% baseline). The
-        dashed line marks exit; dots mark the source timestamps of original and
-        extended extrema. Fee-aware extended MFE/MAE percentages are shown
-        separately in the table.
+        {mode === 'open' ? (
+          <>
+            Gross executable return from entry to current durable samples.{' '}
+            {coverageSummary ?? 'Open-path coverage unavailable.'}
+          </>
+        ) : (
+          <>
+            Curve values show gross executable return from entry (0% baseline).
+            The dashed line marks exit; dots mark the source timestamps of
+            original and extended extrema. Fee-aware extended MFE/MAE
+            percentages are shown separately in the table.
+          </>
+        )}
       </figcaption>
     </figure>
   );

@@ -244,7 +244,12 @@ export type ContinuousExcursionPath = {
   extendedMfeAtMs?: number;
   extendedMaeAtMs?: number;
   resolution?: string;
-  quotes: Array<{ timestamp?: number; bid?: number; ask?: number }>;
+  quotes: Array<{
+    timestamp?: number;
+    bid?: number;
+    ask?: number;
+    pathEpoch?: string;
+  }>;
 };
 
 type RawClosedLedgerRow = Omit<

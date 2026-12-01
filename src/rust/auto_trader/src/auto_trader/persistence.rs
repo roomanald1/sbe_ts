@@ -2305,8 +2305,11 @@ struct TradePricePathQuery {
     after_timestamp_ms: Option<u64>,
     after_cursor: Option<i64>,
     limit: Option<usize>,
+    graph_limit: Option<usize>,
     horizon_ms: Option<u64>,
 }
+
+const MAX_TRADE_PRICE_PATH_GRAPH_POINTS: usize = 500;
 
 fn unique_open_path_decision_alias(
     settings: &Settings,
@@ -2384,6 +2387,100 @@ fn read_trade_price_path_page_for_lifecycle(
     }
 }
 
+fn read_trade_price_path_graph_for_lifecycle(
+    path: &PathBuf,
+    canonical_trade_id: &str,
+    decision_alias: Option<&str>,
+    graph_limit: usize,
+) -> Result<(serde_json::Value, String), (StatusCode, String)> {
+    let (mut page, storage_trade_id) = read_trade_price_path_progress_for_lifecycle(
+        path,
+        canonical_trade_id,
+        decision_alias,
+    )?;
+    let total_count = page["total_sample_count"].as_u64().unwrap_or_default();
+    let event_evidence = &page["lifetime_excursion_evidence"];
+    let mfe_timestamp = event_evidence["gross_mfe_at_ms"]
+        .as_u64()
+        .and_then(|value| i64::try_from(value).ok());
+    let mae_timestamp = event_evidence["gross_mae_at_ms"]
+        .as_u64()
+        .and_then(|value| i64::try_from(value).ok());
+
+    let mut samples = Vec::new();
+    if total_count > 0 {
+        let connection = rusqlite::Connection::open(path).map_err(settings_persistence_error)?;
+        let mut statement = connection
+            .prepare(
+                "WITH ordered AS (
+                    SELECT sample_cursor,path_epoch,sequence,timestamp_ms,sample_json,
+                           ROW_NUMBER() OVER (ORDER BY timestamp_ms,sample_cursor)-1 AS ordinal,
+                           COUNT(*) OVER () AS total
+                    FROM trade_price_path_samples WHERE trade_id=?1
+                 )
+                 SELECT sample_cursor,path_epoch,sequence,timestamp_ms,sample_json
+                 FROM ordered
+                 WHERE ?2 >= total OR ordinal=0 OR ordinal=total-1
+                    OR CAST(ordinal * (?2 - 1) / MAX(total - 1, 1) AS INTEGER)
+                       > CAST((ordinal - 1) * (?2 - 1) / MAX(total - 1, 1) AS INTEGER)
+                    OR timestamp_ms=?3 OR timestamp_ms=?4
+                 ORDER BY timestamp_ms,sample_cursor",
+            )
+            .map_err(settings_persistence_error)?;
+        let rows = statement
+            .query_map(
+                rusqlite::params![
+                    storage_trade_id,
+                    i64::try_from(graph_limit).map_err(settings_persistence_error)?,
+                    mfe_timestamp,
+                    mae_timestamp
+                ],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        decode_trade_price_sample_column(row, 4)?,
+                    ))
+                },
+            )
+            .map_err(settings_persistence_error)?;
+        for row in rows {
+            let (cursor, epoch, sequence, timestamp_ms, sample) =
+                row.map_err(settings_persistence_error)?;
+            samples.push(serde_json::json!({
+                "cursor":cursor,
+                "path_epoch":epoch,
+                "sequence":sequence,
+                "timestamp_ms":timestamp_ms,
+                "sample":serde_json::to_value(sample).map_err(settings_persistence_error)?
+            }));
+        }
+    }
+
+    page["trade_id"] = serde_json::json!(canonical_trade_id);
+    page["storage_trade_id"] = serde_json::json!(storage_trade_id);
+    page["storage_identity_status"] = serde_json::json!(
+        if page["storage_trade_id"] == page["trade_id"] {
+            "canonical"
+        } else {
+            "exact_entry_decision_alias"
+        }
+    );
+    page["samples"] = serde_json::json!(samples);
+    page["graph_sampled"] = serde_json::json!(true);
+    page["graph_sample_limit"] = serde_json::json!(graph_limit);
+    page["graph_sample_count"] = serde_json::json!(page["samples"].as_array().map_or(0, Vec::len));
+    page["graph_downsampled"] = serde_json::json!(
+        page["graph_sample_count"].as_u64().unwrap_or_default() < total_count
+    );
+    page["has_more"] = serde_json::json!(false);
+    page["next_timestamp_ms"] = serde_json::Value::Null;
+    page["next_cursor"] = serde_json::Value::Null;
+    Ok((page, storage_trade_id))
+}
+
 fn trade_path_acquisition_classification(
     position_open: bool,
     post_exit_pending: bool,
@@ -2438,6 +2535,20 @@ async fn get_trade_price_path(
         ));
     }
     let is_post_exit = scope == "post_exit";
+    if query.graph_limit.is_some_and(|limit| {
+        !(2..=MAX_TRADE_PRICE_PATH_GRAPH_POINTS).contains(&limit)
+            || is_post_exit
+            || query.after_timestamp_ms.is_some()
+            || query.after_cursor.is_some()
+    }) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            format!(
+                "graph_limit must be between 2 and {MAX_TRADE_PRICE_PATH_GRAPH_POINTS} for pre-exit paths"
+            ),
+        ));
+    }
+    let graph_limit = query.graph_limit;
     if requested_horizon_ms.is_some_and(|horizon| {
         !is_post_exit || horizon == 0 || horizon > 30 * 24 * 60 * 60 * 1_000
     }) {
@@ -2521,6 +2632,42 @@ async fn get_trade_price_path(
     }
     drop(settings);
     let path = settings_database_path(&state.settings_path);
+    if let Some(graph_limit) = graph_limit {
+        let lookup_trade_id = trade_id.clone();
+        let lookup_decision_alias = decision_alias.clone();
+        let path_for_read = path.clone();
+        let (mut page, storage_trade_id) = tokio::task::spawn_blocking(move || {
+            read_trade_price_path_graph_for_lifecycle(
+                &path_for_read,
+                &lookup_trade_id,
+                lookup_decision_alias.as_deref(),
+                graph_limit,
+            )
+        })
+        .await
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))??;
+        page["scope"] = serde_json::json!("pre_exit");
+        page["acquisition_classification"] = serde_json::json!(
+            trade_path_acquisition_classification(
+                position_open,
+                post_exit_pending,
+                page["history_complete"].as_bool() == Some(true),
+            )
+        );
+        page["acquisition_classification_basis"] =
+            serde_json::json!("current_open_position_or_post_exit_queue_and_durable_path_segments");
+        page = label_trade_path_storage_identity(page, &trade_id, &storage_trade_id);
+        let encoded_len = serde_json::to_vec(&page)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+            .len();
+        if encoded_len > MAX_TRADE_PRICE_PATH_PAGE_BYTES {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "The downsampled durable path exceeds the 512 KiB page bound".into(),
+            ));
+        }
+        return Ok(Json(page));
+    }
     let mut page_limit = requested_limit.min(MAX_POST_EXIT_PATH_PAGE_SIZE);
     loop {
         let lookup_trade_id = trade_id.clone();
@@ -6779,6 +6926,54 @@ mod trade_price_path_persistence_tests {
         assert_eq!(storage_key, "trade-path-test");
         assert_eq!(progress["total_sample_count"], 1);
 
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn lifecycle_graph_sampling_is_even_bounded_and_preserves_extrema() {
+        let path = temporary_database_path();
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let epoch = "path-epoch-graph";
+        let samples = (1..=1_000)
+            .map(|sequence| {
+                let mut sample = sample(sequence, 1_000 + sequence * 1_000, epoch);
+                sample.bid = if sequence == 1 {
+                    99.0
+                } else {
+                    100.0 + sequence as f64
+                };
+                sample.ask = sample.bid + 1.0;
+                sample.signed_quantity = Some(1.0);
+                sample.average_entry_price = Some(100.0);
+                sample
+            })
+            .collect();
+        append_snapshot(&connection, &position_with_samples(samples, true));
+
+        let (graph, storage_key) = read_trade_price_path_graph_for_lifecycle(
+            &path,
+            "trade-path-test",
+            None,
+            10,
+        )
+        .unwrap();
+        assert_eq!(storage_key, "trade-path-test");
+        assert_eq!(graph["total_sample_count"], 1_000);
+        assert_eq!(graph["graph_sample_limit"], 10);
+        assert_eq!(graph["graph_downsampled"], true);
+        let points = graph["samples"].as_array().unwrap();
+        assert!(points.len() <= 12, "extrema may add at most two points");
+        assert_eq!(points.first().unwrap()["timestamp_ms"], 2_000);
+        assert_eq!(points.last().unwrap()["timestamp_ms"], 1_001_000);
+        let extrema = &graph["lifetime_excursion_evidence"];
+        for key in ["gross_mfe_at_ms", "gross_mae_at_ms"] {
+            let timestamp = extrema[key].as_u64().unwrap();
+            assert!(points.iter().any(|point| point["timestamp_ms"] == timestamp));
+        }
+
+        drop(connection);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
