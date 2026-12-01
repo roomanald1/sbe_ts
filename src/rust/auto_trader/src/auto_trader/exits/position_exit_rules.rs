@@ -1321,6 +1321,13 @@ mod position_exit_profit_protection_tests {
         assert_eq!(at_boundary.status, "expired");
         assert_eq!(at_boundary.age_ms, Some(129_600_000));
         assert!(at_boundary.expired);
+        let exit_reason = |expired| {
+            position_exit_reason(
+                false, false, false, false, false, 0.0, 0.5, false, false, false, expired, 0.0, 0.8,
+            )
+        };
+        assert_eq!(exit_reason(before.expired), None);
+        assert_eq!(exit_reason(at_boundary.expired), Some("maximum-hold"));
     }
 
     #[test]
@@ -1560,6 +1567,98 @@ mod position_exit_profit_protection_tests {
             profit_protection_state(&short, short_net * 100.0, parameters)
                 .0
                 .is_some()
+        );
+    }
+
+    #[test]
+    fn profile_bound_profit_protection_activation_and_giveback_select_exit_reason() {
+        let mut long = position(
+            1.0,
+            serde_json::json!({
+                "strategy_parameters": {
+                    "profit_protection_activation_percent": 0.20,
+                    "profit_protection_giveback_percent": 0.10,
+                    "profit_protection_minimum_lock_percent": 0.05
+                }
+            }),
+            None,
+        );
+        long.strategy = Some("live-momentum".into());
+        long.exploratory = true;
+        long.entry_fees = 0.10;
+        let catalog_specs = Strategy::from_name("live-momentum")
+            .unwrap()
+            .parameter_specs();
+        for (key, value) in [
+            ("profit_protection_activation_percent", 0.20),
+            ("profit_protection_giveback_percent", 0.10),
+            ("profit_protection_minimum_lock_percent", 0.05),
+        ] {
+            let spec = catalog_specs
+                .iter()
+                .find(|spec| spec.key.as_str() == key)
+                .expect("profit protection field is in the selected strategy catalog");
+            assert!((spec.min..=spec.max).contains(&value), "{key}");
+        }
+        let parameters = profit_protection_parameters(&long);
+        assert_eq!(parameters.activation_percent, 0.20);
+        assert_eq!(parameters.giveback_percent, 0.10);
+        assert_eq!(parameters.minimum_lock_percent, 0.05);
+        let profit_exit_fee_rate = position_exit_fee_rate(&long, true);
+        let return_at = |target_percent: f64| {
+            let executable_bid =
+                (100.0 + long.entry_fees + target_percent) / (1.0 - profit_exit_fee_rate);
+            net_exit_return_fraction(&long, executable_bid, profit_exit_fee_rate) * 100.0
+        };
+
+        let below_activation = return_at(0.199);
+        assert!(below_activation < parameters.activation_percent);
+        let (peak, triggered) = profit_protection_state(&long, below_activation, parameters);
+        assert_eq!(peak, None);
+        assert!(
+            !triggered,
+            "sub-activation net return does not start protection"
+        );
+
+        let activated_return = return_at(0.201);
+        assert!(activated_return > parameters.activation_percent);
+        let (peak, triggered) = profit_protection_state(&long, activated_return, parameters);
+        assert_eq!(peak, Some(activated_return));
+        assert!(!triggered, "activation alone does not close the position");
+        let mut peaked_long = long.clone();
+        peaked_long.profit_protection_peak_return_percent = peak;
+
+        let just_above_giveback_return = return_at(0.1011);
+        let (_, just_above_giveback) =
+            profit_protection_state(&peaked_long, just_above_giveback_return, parameters);
+        assert!(
+            !just_above_giveback,
+            "return above the giveback floor remains open"
+        );
+        let giveback_return = return_at(0.1009);
+        let (_, giveback_crossed) =
+            profit_protection_state(&peaked_long, giveback_return, parameters);
+        assert!(
+            giveback_crossed,
+            "profile giveback crossing triggers protection"
+        );
+        assert_eq!(
+            position_exit_reason(
+                false,
+                false,
+                false,
+                false,
+                false,
+                giveback_return / 100.0,
+                0.5,
+                giveback_crossed,
+                false,
+                false,
+                false,
+                giveback_return / 100.0,
+                0.8,
+            ),
+            Some("profit-protection")
         );
     }
 

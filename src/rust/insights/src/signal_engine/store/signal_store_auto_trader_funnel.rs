@@ -1,6 +1,7 @@
 const AUTOTRADER_FUNNEL_MINUTE_MS: i64 = 60_000;
 const AUTOTRADER_FUNNEL_DETAIL_RETENTION_MS: i64 = 7 * 86_400_000;
 const AUTOTRADER_FUNNEL_DETAIL_ID_MAX_BYTES: usize = 512;
+const AUTOTRADER_FUNNEL_RECENT_INDEX_BYTES_LIMIT: u64 = 32 * 1024 * 1024;
 const AUTOTRADER_FUNNEL_STAGE_MAX_BYTES: usize = 128;
 const AUTOTRADER_FUNNEL_SYMBOL_MAX_BYTES: usize = 32;
 const AUTOTRADER_FUNNEL_STRATEGY_MAX_BYTES: usize = 64;
@@ -1313,7 +1314,39 @@ fn auto_trader_funnel_materialize_recent_opportunities(
             AUTOTRADER_FUNNEL_OPPORTUNITY_ROW_LIMIT + 1
         ],
     )?;
+    let estimated_index_bytes = connection.query_row(
+        "SELECT COALESCE(SUM(
+             2 * (
+                 length(CAST(stage_family AS BLOB))
+                 + length(CAST(symbol AS BLOB)) + 1
+                 + length(CAST(strategy AS BLOB)) + 1
+                 + length(CAST(opportunity_id AS BLOB)) + 40
+             )
+             + length(CAST(reason_code AS BLOB)) + 40
+         ), 0)
+         FROM temp.auto_trader_funnel_recent_opportunity",
+        [],
+        |row| row.get::<_, i64>(0),
+    )?;
+    if auto_trader_funnel_recent_indexes_fit_budget(estimated_index_bytes.max(0) as u64) {
+        connection.execute_batch(
+            "CREATE INDEX temp.auto_trader_funnel_recent_stage_identity
+                 ON auto_trader_funnel_recent_opportunity (
+                     stage_family, symbol, symbol_available, strategy,
+                     strategy_available, opportunity_id, minute_start_ms
+                 );
+             CREATE INDEX temp.auto_trader_funnel_recent_reason_identity
+                 ON auto_trader_funnel_recent_opportunity (
+                     stage_family, symbol, symbol_available, strategy,
+                     strategy_available, reason_code, opportunity_id, minute_start_ms
+                 );",
+        )?;
+    }
     Ok(())
+}
+
+fn auto_trader_funnel_recent_indexes_fit_budget(estimated_index_bytes: u64) -> bool {
+    estimated_index_bytes <= AUTOTRADER_FUNNEL_RECENT_INDEX_BYTES_LIMIT
 }
 
 fn auto_trader_funnel_recent_window_cap_statuses(
@@ -1354,7 +1387,16 @@ fn auto_trader_funnel_window_opportunity_counts(
     }
 
     let mut statement = connection.prepare(
-        "WITH unique_opportunities AS MATERIALIZED (
+        // A source update can be evaluated for more than one symbol/strategy.
+        // The opportunity identity is therefore the stable source event ID
+        // paired with its authoritative dimensions; reason is only added for
+        // reason-level counts so phase/reason changes do not inflate stage totals.
+        "WITH unique_stage_opportunities AS MATERIALIZED (
+           SELECT DISTINCT stage_family, symbol, symbol_available, strategy,
+                           strategy_available, opportunity_id
+           FROM temp.auto_trader_funnel_recent_opportunity
+           WHERE minute_start_ms >= ?1 AND minute_start_ms < ?2
+         ), unique_reason_opportunities AS MATERIALIZED (
            SELECT DISTINCT stage_family, symbol, symbol_available, strategy,
                            strategy_available, reason_code, opportunity_id
            FROM temp.auto_trader_funnel_recent_opportunity
@@ -1362,26 +1404,27 @@ fn auto_trader_funnel_window_opportunity_counts(
          ), opportunity_counts AS (
            SELECT 'stage' AS dimension, stage_family, NULL AS symbol_available,
                   NULL AS symbol, NULL AS strategy_available, NULL AS strategy,
-                  NULL AS reason_code, COUNT(DISTINCT opportunity_id) AS opportunity_count
-           FROM unique_opportunities GROUP BY stage_family
+                  NULL AS reason_code, COUNT(*) AS opportunity_count
+           FROM unique_stage_opportunities GROUP BY stage_family
            UNION ALL
            SELECT 'symbol', stage_family, symbol_available, symbol, NULL, NULL,
-                  NULL, COUNT(DISTINCT opportunity_id)
-           FROM unique_opportunities GROUP BY stage_family, symbol_available, symbol
+                  NULL, COUNT(*)
+           FROM unique_stage_opportunities
+           GROUP BY stage_family, symbol_available, symbol
            UNION ALL
            SELECT 'strategy', stage_family, NULL, NULL, strategy_available, strategy,
-                  NULL, COUNT(DISTINCT opportunity_id)
-           FROM unique_opportunities
+                  NULL, COUNT(*)
+           FROM unique_stage_opportunities
            GROUP BY stage_family, strategy_available, strategy
            UNION ALL
            SELECT 'symbol_strategy', stage_family, symbol_available, symbol,
-                  strategy_available, strategy, NULL, COUNT(DISTINCT opportunity_id)
-           FROM unique_opportunities
+                  strategy_available, strategy, NULL, COUNT(*)
+           FROM unique_stage_opportunities
            GROUP BY stage_family, symbol_available, symbol, strategy_available, strategy
            UNION ALL
            SELECT 'reason', stage_family, NULL, NULL, NULL, NULL, reason_code,
-                  COUNT(DISTINCT opportunity_id)
-           FROM unique_opportunities GROUP BY stage_family, reason_code
+                  COUNT(*)
+           FROM unique_reason_opportunities GROUP BY stage_family, reason_code
          )
          SELECT dimension, stage_family, symbol_available, symbol,
                 strategy_available, strategy, reason_code, opportunity_count
@@ -1542,9 +1585,8 @@ fn load_auto_trader_funnel_snapshot_sync(path: &PathBuf) -> Result<AutoTraderFun
         ("24h", 24 * 60 * 60 * 1_000_i64),
         ("7d", AUTOTRADER_FUNNEL_DETAIL_RETENTION_MS),
     ];
-    let window_starts_ms = std::array::from_fn(|index| {
-        as_of_ms.saturating_sub(window_specs[index].1)
-    });
+    let window_starts_ms =
+        std::array::from_fn(|index| as_of_ms.saturating_sub(window_specs[index].1));
     let mut grouped_windows =
         auto_trader_funnel_window_summary_groups(&connection, &window_starts_ms, as_of_ms)?;
     auto_trader_funnel_materialize_recent_opportunities(
@@ -1941,6 +1983,16 @@ fn load_auto_trader_funnel_details_sync(
 mod auto_trader_funnel_tests {
     use super::*;
 
+    #[test]
+    fn recent_identity_indexes_are_skipped_above_the_temporary_byte_budget() {
+        assert!(auto_trader_funnel_recent_indexes_fit_budget(
+            AUTOTRADER_FUNNEL_RECENT_INDEX_BYTES_LIMIT
+        ));
+        assert!(!auto_trader_funnel_recent_indexes_fit_budget(
+            AUTOTRADER_FUNNEL_RECENT_INDEX_BYTES_LIMIT + 1
+        ));
+    }
+
     fn unique_path(label: &str) -> PathBuf {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -2029,15 +2081,19 @@ mod auto_trader_funnel_tests {
             .unwrap();
 
         let snapshot = load_auto_trader_funnel_snapshot_sync(&path).unwrap();
-        assert!(snapshot
-            .stage_definitions
-            .iter()
-            .all(|stage| { stage.source_stage_pattern != DECISION_AUDIT_LOSS_WATERMARK_STAGE }));
-        for window in &snapshot.windows {
-            assert!(window
-                .stage_counts
+        assert!(
+            snapshot
+                .stage_definitions
                 .iter()
-                .all(|row| { row.stage_family != "other" || row.count == 0 }));
+                .all(|stage| { stage.source_stage_pattern != DECISION_AUDIT_LOSS_WATERMARK_STAGE })
+        );
+        for window in &snapshot.windows {
+            assert!(
+                window
+                    .stage_counts
+                    .iter()
+                    .all(|row| { row.stage_family != "other" || row.count == 0 })
+            );
         }
         let db = SignalStore::open_audit_database_at(&path).unwrap();
         let (raw_count, stored_timestamp): (i64, i64) = db
@@ -2221,12 +2277,16 @@ mod auto_trader_funnel_tests {
             .find(|definition| definition.stage_family == "dated_carry_exit")
             .unwrap();
         assert_ne!(entry_definition.population, exit_definition.population);
-        assert!(entry_definition
-            .source_stage_pattern
-            .contains("dated_carry_signal_entry"));
-        assert!(exit_definition
-            .source_stage_pattern
-            .contains("dated_carry_signal_settlement"));
+        assert!(
+            entry_definition
+                .source_stage_pattern
+                .contains("dated_carry_signal_entry")
+        );
+        assert!(
+            exit_definition
+                .source_stage_pattern
+                .contains("dated_carry_signal_settlement")
+        );
 
         let path = unique_path("dated-carry-aliases");
         let window_end_ms = current_window_end();
@@ -2255,10 +2315,12 @@ mod auto_trader_funnel_tests {
                     .count,
                 1
             );
-            assert!(one_hour
-                .stage_counts
-                .iter()
-                .all(|row| row.stage_family != "other" || row.count == 0));
+            assert!(
+                one_hour
+                    .stage_counts
+                    .iter()
+                    .all(|row| row.stage_family != "other" || row.count == 0)
+            );
             let page = load_auto_trader_funnel_details_sync(
                 &path,
                 AutoTraderFunnelDetailQuery {
@@ -2298,9 +2360,11 @@ mod auto_trader_funnel_tests {
             evaluation_definition.source_stage_pattern,
             "strategy:evaluation"
         );
-        assert!(evaluation_definition
-            .definition
-            .contains("separate from directional decisions and strategy rejections"));
+        assert!(
+            evaluation_definition
+                .definition
+                .contains("separate from directional decisions and strategy rejections")
+        );
         assert_ne!(
             evaluation_definition.population,
             definitions
@@ -2482,6 +2546,174 @@ mod auto_trader_funnel_tests {
     }
 
     #[test]
+    fn strategy_rejection_opportunities_are_distinct_by_source_symbol_and_strategy() {
+        let path = unique_path("strategy-rejection-opportunity-dimensions");
+        let window_end_ms = current_window_end();
+        let timestamp_ms = window_end_ms - 1;
+        set_complete_from(&path, window_end_ms - AUTOTRADER_FUNNEL_DETAIL_RETENTION_MS).unwrap();
+
+        let rows = [
+            (
+                "phase-btc-momentum-1",
+                "BTC-USDT",
+                "live-momentum",
+                "strength_floor",
+                "source-a",
+                "classifier",
+            ),
+            (
+                "phase-btc-momentum-2",
+                "BTC-USDT",
+                "live-momentum",
+                "strength_floor",
+                "source-a",
+                "reservation",
+            ),
+            (
+                "phase-eth-momentum",
+                "ETH-USDT",
+                "live-momentum",
+                "strength_floor",
+                "source-a",
+                "classifier",
+            ),
+            (
+                "phase-btc-order-book",
+                "BTC-USDT",
+                "live-order-book",
+                "strength_floor",
+                "source-a",
+                "classifier",
+            ),
+            (
+                "phase-btc-momentum-second-reason",
+                "BTC-USDT",
+                "live-momentum",
+                "momentum_floor",
+                "source-a",
+                "risk",
+            ),
+            (
+                "phase-btc-momentum-distinct-source",
+                "BTC-USDT",
+                "live-momentum",
+                "strength_floor",
+                "source-b",
+                "classifier",
+            ),
+        ];
+        for (decision_id, symbol, strategy, reason, source_id, phase) in rows {
+            let mut payload = rejection_payload(timestamp_ms, symbol);
+            payload["strategy"] = serde_json::json!(strategy);
+            payload["phase"] = serde_json::json!(phase);
+            payload["entry_gate"]["gate_id"] = serde_json::json!(reason);
+            payload["strategy_decision"] = serde_json::json!({
+                "live_worker_event_identity_version": 1,
+                "live_worker_event_id": format!("strategy-insight:v1:{source_id}"),
+            });
+            write_funnel_source_row(&path, decision_id, &payload).unwrap();
+        }
+
+        let snapshot = load_auto_trader_funnel_snapshot_sync(&path).unwrap();
+        let window = &snapshot.windows[0];
+        let stage = window
+            .stage_counts
+            .iter()
+            .find(|group| group.stage_family == "strategy_rejection")
+            .unwrap();
+        assert_eq!(
+            stage.count,
+            rows.len() as u64,
+            "audit event rows remain separate"
+        );
+        assert_eq!(stage.known_distinct_opportunity_count, Some(4));
+        assert_eq!(stage.opportunity_identity_status, "complete");
+
+        fn find_group<'a>(
+            groups: &'a [AutoTraderFunnelGroupCount],
+            symbol: Option<&str>,
+            strategy: Option<&str>,
+            reason: Option<&str>,
+        ) -> &'a AutoTraderFunnelGroupCount {
+            groups
+                .iter()
+                .find(|group| {
+                    group.stage_family == "strategy_rejection"
+                        && group.symbol.as_deref() == symbol
+                        && group.strategy.as_deref() == strategy
+                        && group.reason_code.as_deref() == reason
+                })
+                .unwrap()
+        }
+        let btc = find_group(&window.symbol_counts, Some("BTC-USDT"), None, None);
+        assert_eq!(btc.count, 5);
+        assert_eq!(btc.known_distinct_opportunity_count, Some(3));
+        let eth = find_group(&window.symbol_counts, Some("ETH-USDT"), None, None);
+        assert_eq!(eth.known_distinct_opportunity_count, Some(1));
+        let momentum = find_group(&window.strategy_counts, None, Some("live-momentum"), None);
+        assert_eq!(momentum.count, 5);
+        assert_eq!(momentum.known_distinct_opportunity_count, Some(3));
+        let btc_momentum = find_group(
+            &window.symbol_strategy_counts,
+            Some("BTC-USDT"),
+            Some("live-momentum"),
+            None,
+        );
+        assert_eq!(btc_momentum.count, 4);
+        assert_eq!(btc_momentum.known_distinct_opportunity_count, Some(2));
+        let strength = find_group(&window.reason_counts, None, None, Some("strength_floor"));
+        assert_eq!(strength.count, 5);
+        assert_eq!(strength.known_distinct_opportunity_count, Some(4));
+        let momentum_floor = find_group(&window.reason_counts, None, None, Some("momentum_floor"));
+        assert_eq!(momentum_floor.count, 1);
+        assert_eq!(momentum_floor.known_distinct_opportunity_count, Some(1));
+
+        let detail = load_auto_trader_funnel_details_sync(
+            &path,
+            AutoTraderFunnelDetailQuery {
+                window: "1h".into(),
+                stage_family: Some("strategy_rejection".into()),
+                symbol: None,
+                symbol_unavailable: None,
+                strategy: None,
+                strategy_unavailable: None,
+                reason_code: None,
+                before_timestamp_ms: None,
+                before_decision_id: None,
+                before_stage: None,
+                limit: Some(10),
+            },
+        )
+        .unwrap();
+        assert_eq!(detail.total_count, rows.len() as u64);
+        assert_eq!(detail.records.len(), rows.len());
+        assert_eq!(
+            detail.opportunity_identity_capture_status,
+            "stored_source_records_complete"
+        );
+        let mut raw_decision_ids = detail
+            .records
+            .iter()
+            .map(|record| record.decision_id.as_str())
+            .collect::<Vec<_>>();
+        raw_decision_ids.sort_unstable();
+        assert_eq!(raw_decision_ids.len(), rows.len());
+        assert_eq!(raw_decision_ids[0], "phase-btc-momentum-1");
+        assert_eq!(raw_decision_ids[1], "phase-btc-momentum-2");
+        assert_eq!(
+            detail
+                .records
+                .iter()
+                .filter(|record| record.opportunity_id.as_deref()
+                    == Some("strategy-insight:v1:source-a"))
+                .count(),
+            5,
+            "raw drilldown retains each source audit event even when the opportunity metric deduplicates it"
+        );
+        remove_database(&path);
+    }
+
+    #[test]
     fn opportunity_identity_requires_versioned_source_id_and_attributed_dimensions() {
         let payload = serde_json::json!({
             "strategy_decision": {
@@ -2610,6 +2842,99 @@ mod auto_trader_funnel_tests {
         assert_eq!(measurement["operator"], ">=");
         assert_eq!(measurement["required"], 0.70);
         assert_eq!(measurement["status"], "failed");
+    }
+
+    #[test]
+    fn strategy_measurement_survives_autotrader_payload_and_funnel_persistence() {
+        let entry_strategy = strategy::Strategy::LiveMomentum;
+        let parameters = entry_strategy
+            .parameter_specs()
+            .into_iter()
+            .map(|spec| (spec.key.as_str().to_owned(), spec.default))
+            .collect::<BTreeMap<_, _>>();
+        let window_end_ms = current_window_end();
+        let mut signal = strategy::Signal {
+            symbol: "BTC-USDT".into(),
+            direction: "bullish".into(),
+            strength: 1.0,
+            timestamp: (window_end_ms - 1) as u64,
+            strategy_candidate: true,
+            strategy: Some(entry_strategy.as_str().into()),
+            market_regime: Some("trend".into()),
+            ..Default::default()
+        };
+        signal.components.momentum_10s_percent = Some(-0.01);
+        let input = strategy::StrategySignal::entry(&signal, &parameters);
+        assert_eq!(
+            entry_strategy.evaluate(&input).unwrap(),
+            strategy::StrategyDecision::Reject
+        );
+        let measurements = entry_strategy.entry_rejection_gate_measurements(&input);
+        let momentum_gate = measurements
+            .iter()
+            .find(|measurement| measurement.gate_id == "momentum_floor")
+            .expect("Strategy should report its failed momentum gate");
+        assert_eq!(momentum_gate.observed, Some(-0.01));
+        assert_eq!(momentum_gate.operator, ">");
+        assert_eq!(momentum_gate.status, "failed");
+        assert_eq!(momentum_gate.unit.as_deref(), Some("percent"));
+
+        let payload = auto_trader::auto_trader::test_support_strategy_rejection_audit_payload_with_gate_measurements(
+            &signal,
+            entry_strategy.as_str(),
+            "Live strategy evaluator rejected the signal",
+            (window_end_ms - 1) as u64,
+            0.5,
+            0.75,
+            "live_worker",
+            &measurements,
+        );
+        assert!(payload["entry_gate"].get("gate_id").is_none());
+        assert_eq!(
+            payload["entry_gate"]["measurements"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|measurement| measurement["gateId"] == "momentum_floor")
+                .unwrap()["required"],
+            momentum_gate.required
+        );
+
+        let path = unique_path("strategy-autotrader-insights-gate-chain");
+        set_complete_from(&path, window_end_ms - 60 * 60 * 1_000).unwrap();
+        write_funnel_source_row(&path, "decision-typed-live-momentum", &payload).unwrap();
+        let detail = load_auto_trader_funnel_details_sync(
+            &path,
+            AutoTraderFunnelDetailQuery {
+                window: "1h".into(),
+                stage_family: Some("strategy_rejection".into()),
+                symbol: Some("BTC-USDT".into()),
+                symbol_unavailable: Some(false),
+                strategy: Some("live-momentum".into()),
+                strategy_unavailable: Some(false),
+                reason_code: Some("momentum_floor".into()),
+                before_timestamp_ms: None,
+                before_decision_id: None,
+                before_stage: None,
+                limit: Some(10),
+            },
+        )
+        .unwrap();
+        assert_eq!(detail.total_count, 1);
+        assert_eq!(detail.records.len(), 1);
+        let persisted = &detail.records[0].detail["gates"];
+        let persisted = persisted
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|measurement| measurement["gateId"] == "momentum_floor")
+            .unwrap();
+        assert_eq!(persisted["observed"], -0.01);
+        assert_eq!(persisted["operator"], ">");
+        assert_eq!(persisted["required"], momentum_gate.required);
+        assert_eq!(persisted["unit"], "percent");
+        assert_eq!(persisted["status"], "failed");
+        remove_database(&path);
     }
 
     #[test]
@@ -3032,10 +3357,12 @@ mod auto_trader_funnel_tests {
             1
         );
         assert_eq!(snapshot.upstream_completeness, "unknown");
-        assert!(snapshot
-            .stage_definitions
-            .iter()
-            .all(|definition| definition.supported));
+        assert!(
+            snapshot
+                .stage_definitions
+                .iter()
+                .all(|definition| definition.supported)
+        );
         let connection = SignalStore::open_audit_database_at(&path).unwrap();
         let plan = connection
             .prepare(
@@ -3139,8 +3466,8 @@ mod auto_trader_funnel_tests {
             OPPORTUNITY_COUNT as u64
         );
         assert!(
-            elapsed < std::time::Duration::from_secs(10),
-            "67,299-event snapshot took {elapsed:?}"
+            elapsed < std::time::Duration::from_secs(5),
+            "67,299-event snapshot exceeded the 5s Insights request deadline: {elapsed:?}"
         );
         remove_database(&path);
     }
@@ -3250,9 +3577,9 @@ mod auto_trader_funnel_tests {
                 .unwrap()
                 .count
         };
-        assert_eq!(stage_count(0), 2);
-        assert_eq!(stage_count(1), 3);
-        assert_eq!(stage_count(2), 4);
+        assert_eq!(stage_count(0), 3);
+        assert_eq!(stage_count(1), 4);
+        assert_eq!(stage_count(2), 5);
         assert_eq!(stage_event_count(0), 4);
         assert_eq!(stage_event_count(1), 6);
         assert_eq!(stage_event_count(2), 8);

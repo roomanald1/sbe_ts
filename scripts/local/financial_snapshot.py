@@ -1,4 +1,5 @@
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -15,6 +16,15 @@ MARK_EVIDENCE_MAX_RECORDS = 128 * MARK_EVIDENCE_MAX_PER_SYMBOL
 # Leave room for pretty-printed evidence envelopes under financial.py's 64 MB
 # source-file cap; this bound applies to the normalized compact mark body.
 MARK_EVIDENCE_MAX_BYTES = 16_000_000
+PORTFOLIO_INTERVAL_PAGE_SIZE = 500
+PORTFOLIO_INTERVAL_MAX_PAGES = 200
+PORTFOLIO_INTERVAL_MAX_ROWS = PORTFOLIO_INTERVAL_PAGE_SIZE * PORTFOLIO_INTERVAL_MAX_PAGES
+PORTFOLIO_INTERVAL_PAGE_MAX_BYTES = 32_000_000
+
+
+def _canonical_sha256(value):
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+    return hashlib.sha256(encoded).hexdigest()
 
 
 def _valid_market_symbol(symbol):
@@ -70,6 +80,13 @@ def collect_market_mark_history(position_intervals):
         raise ValueError("PM portfolio interval rows are unavailable for mark collection")
     symbols = set()
     for interval in position_intervals:
+        if isinstance(interval, str):
+            if not _valid_market_symbol(interval):
+                raise ValueError("PM portfolio interval symbol manifest is malformed")
+            symbols.add(interval.upper())
+            if len(symbols) > MARK_EVIDENCE_MAX_SYMBOLS:
+                raise ValueError("PM mark evidence symbol coverage exceeded its bounded cap")
+            continue
         if not isinstance(interval, dict):
             raise ValueError("PM portfolio interval row is malformed")
         valuations = interval.get("position_valuations", [])
@@ -214,6 +231,11 @@ def valid_financial_snapshot_body(body):
 
 def collect_paged_source(service, endpoint, cursor_name, page_size=500, cap=200):
     """Collect a bounded cursor/offset history and retain every source page."""
+    if endpoint == "portfolio-evidence-intervals" and (
+        page_size > PORTFOLIO_INTERVAL_PAGE_SIZE
+        or cap > PORTFOLIO_INTERVAL_MAX_PAGES
+    ):
+        raise ValueError("PM portfolio interval paging exceeds its fixed page or page-count bound")
     pages = []
     rows = []
     cursor = 0
@@ -223,6 +245,11 @@ def collect_paged_source(service, endpoint, cursor_name, page_size=500, cap=200)
     pinned_source_epoch = None
     cumulative_row_bytes = 0
     last_populated_page_untruncated = None
+    interval_count = 0
+    interval_ids = set()
+    interval_symbols = set()
+    interval_rows_complete = True
+    interval_source_total = None
     for _ in range(cap):
         params = {"limit": page_size, cursor_name: cursor}
         if (service == "paper_exchange" and endpoint == "financial-evidence"
@@ -237,7 +264,12 @@ def collect_paged_source(service, endpoint, cursor_name, page_size=500, cap=200)
         if not isinstance(page, dict):
             raise ValueError(f"{service}.{endpoint} page is not an object")
         path = save(response, f"{service}-{endpoint}-page")
-        pages.append({"evidence": path, "bytes": response.get("bytes"), "route": response.get("route")})
+        page_reference = {
+            "evidence": path,
+            "bytes": response.get("bytes"),
+            "route": response.get("route"),
+        }
+        pages.append(page_reference)
         if endpoint == "trades":
             page_rows = page.get("trades")
             total = page.get("total")
@@ -262,19 +294,85 @@ def collect_paged_source(service, endpoint, cursor_name, page_size=500, cap=200)
             cursor = next_cursor
         elif endpoint == "portfolio-evidence-intervals":
             page_rows = page.get("intervals")
-            if not isinstance(page_rows, list):
+            response_bytes = response.get("bytes")
+            if (
+                not isinstance(page_rows, list)
+                or len(page_rows) > page_size
+                or type(page.get("schema_version")) is not int
+                or type(page.get("truncated")) is not bool
+                or response.get("service") != "positions"
+                or response.get("application_status") != 200
+                or not isinstance(response.get("route"), str)
+                or response["route"].split("?", 1)[0]
+                != "/positions/portfolio-evidence/intervals"
+                or type(response_bytes) is not int
+                or response_bytes < 0
+                or response_bytes > PORTFOLIO_INTERVAL_PAGE_MAX_BYTES
+            ):
                 raise ValueError("PM portfolio interval page is malformed")
+            page_schema = page["schema_version"]
             if page_rows:
                 last_populated_page_untruncated = page.get("truncated") is False
             if identity is None:
-                identity = page.get("schema_version")
-            elif identity != page.get("schema_version"):
+                identity = page_schema
+            elif identity != page_schema:
                 raise ValueError("PM portfolio interval schema changed during collection")
-            rows.extend(page_rows)
-            cumulative_row_bytes += sum(len(json.dumps(row, separators=(",", ":"))) for row in page_rows)
-            if cumulative_row_bytes > 64_000_000:
-                raise ValueError("PM portfolio interval evidence exceeded the bounded collection size")
             next_cursor = page.get("next_cursor")
+            if next_cursor is not None and (type(next_cursor) is not int or next_cursor <= cursor):
+                raise ValueError("PM portfolio interval cursor is inconsistent")
+            if page.get("truncated") is True and (next_cursor is None or not page_rows):
+                raise ValueError("PM portfolio interval history is truncated without a progressing page")
+            page_source_total = page.get("total_intervals", page.get("total"))
+            if page_source_total is not None:
+                if type(page_source_total) is not int or page_source_total < 0:
+                    raise ValueError("PM portfolio interval source total is malformed")
+                if interval_source_total is None:
+                    interval_source_total = page_source_total
+                elif interval_source_total != page_source_total:
+                    raise ValueError("PM portfolio interval source total changed during collection")
+            first_evidence_id = None
+            last_evidence_id = None
+            for row in page_rows:
+                if not isinstance(row, dict):
+                    raise ValueError("PM portfolio interval row is malformed")
+                evidence_id = row.get("evidence_id")
+                if not isinstance(evidence_id, str) or not evidence_id or len(evidence_id) > 512:
+                    raise ValueError("PM portfolio interval row identity is malformed")
+                if evidence_id in interval_ids:
+                    raise ValueError("PM portfolio interval evidence ID is duplicated")
+                interval_ids.add(evidence_id)
+                if len(interval_ids) > PORTFOLIO_INTERVAL_MAX_ROWS:
+                    raise ValueError("PM portfolio interval row count exceeds its fixed bound")
+                first_evidence_id = first_evidence_id or evidence_id
+                last_evidence_id = evidence_id
+                interval_rows_complete = interval_rows_complete and row.get("complete") is True
+                valuations = row.get("position_valuations", [])
+                if not isinstance(valuations, list):
+                    raise ValueError("PM portfolio interval valuations are malformed")
+                for valuation in valuations:
+                    if not isinstance(valuation, dict):
+                        raise ValueError("PM position valuation row is malformed")
+                    symbol = valuation.get("symbol")
+                    if not _valid_market_symbol(symbol):
+                        raise ValueError("PM position valuation symbol is invalid")
+                    interval_symbols.add(symbol.upper())
+                    if len(interval_symbols) > MARK_EVIDENCE_MAX_SYMBOLS:
+                        raise ValueError("PM portfolio interval symbol coverage exceeded its bounded cap")
+            interval_count += len(page_rows)
+            if interval_count > PORTFOLIO_INTERVAL_MAX_ROWS:
+                raise ValueError("PM portfolio interval row count exceeds its fixed bound")
+            page_reference.update({
+                "after_cursor": cursor,
+                "next_cursor": next_cursor,
+                "schema_version": page_schema,
+                "coverage": page.get("coverage"),
+                "truncated": page["truncated"],
+                "row_count": len(page_rows),
+                "first_evidence_id": first_evidence_id,
+                "last_evidence_id": last_evidence_id,
+                "source_total_intervals": page_source_total,
+                "evidence_sha256": _canonical_sha256(response),
+            })
             if next_cursor is None:
                 if page.get("truncated") is True:
                     raise ValueError("PM portfolio interval history ended while truncated")
@@ -292,24 +390,38 @@ def collect_paged_source(service, endpoint, cursor_name, page_size=500, cap=200)
                     page.get("truncated") is False
                     and (last_populated_page_untruncated is not False)
                 )
-                rows_complete = bool(rows) and all(
-                    isinstance(row, dict) and row.get("complete") is True
-                    for row in rows
-                )
                 coverage = (
                     "pm_internal_complete"
-                    if rows_complete
+                    if complete_pages and interval_count > 0 and interval_rows_complete
                     else "pm_internal_incomplete"
-                    if rows
+                    if interval_count > 0
                     else page.get("coverage")
                 )
-                body = {"intervals": rows, "coverage": coverage,
-                        "schema_version": identity,
-                        "truncated": not complete_pages, "next_cursor": None,
-                        "collector_complete": True, "page_evidence": pages}
+                if interval_source_total is not None and interval_source_total != interval_count:
+                    raise ValueError("PM portfolio interval pages do not cover the source total")
+                page_manifest = {
+                    "schema_version": 1,
+                    "source_schema_version": identity,
+                    "page_count": len(pages),
+                    "interval_count": interval_count,
+                    "source_total_intervals": interval_source_total,
+                    "coverage": coverage,
+                    "truncated": not complete_pages,
+                    "complete": bool(complete_pages and interval_rows_complete and interval_count),
+                    "pages": pages,
+                }
+                body = {
+                    "schema_version": identity,
+                    "coverage": coverage,
+                    "truncated": not complete_pages,
+                    "next_cursor": None,
+                    "collector_complete": True,
+                    "total_intervals": interval_count,
+                    "position_symbols": sorted(interval_symbols),
+                    "page_reference_manifest": page_manifest,
+                }
+                record_count = interval_count
                 break
-            if type(next_cursor) is not int or next_cursor <= cursor:
-                raise ValueError("PM portfolio interval cursor is inconsistent")
             cursor = next_cursor
         else:
             current = (page.get("source_epoch"), page.get("max_cursor"))
@@ -350,6 +462,8 @@ def collect_paged_source(service, endpoint, cursor_name, page_size=500, cap=200)
     else:
         raise ValueError(f"{service}.{endpoint} exceeded bounded page count")
 
+    if endpoint != "portfolio-evidence-intervals":
+        record_count = len(rows)
     normalized_route = {
         ("positions", "trades"): "/positions/trades",
         ("positions", "portfolio-evidence-intervals"): "/positions/portfolio-evidence/intervals",
@@ -360,7 +474,7 @@ def collect_paged_source(service, endpoint, cursor_name, page_size=500, cap=200)
                  "application_status": 200, "bytes": len(encoded),
                  "body": body, "collector_bundle": True}
     return {"status": "COLLECTED", "service": service, "endpoint": endpoint,
-            "timestamp": now(), "bytes": len(encoded), "records": len(rows),
+            "timestamp": now(), "bytes": len(encoded), "records": record_count,
             "evidence": save(aggregate, f"{service}-{endpoint}-complete"),
             "body": body, "collector_bundle": True, "page_evidence": pages}
 def main():
@@ -414,7 +528,10 @@ def main():
             try:
                 reconciliation_sources.append(
                     collect_market_mark_history(
-                        intervals_source["body"].get("intervals")
+                        intervals_source["body"].get(
+                            "position_symbols",
+                            intervals_source["body"].get("intervals"),
+                        )
                     )
                 )
             except Exception as error:

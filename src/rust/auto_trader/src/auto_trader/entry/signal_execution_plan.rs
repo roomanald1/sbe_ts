@@ -288,6 +288,7 @@ fn validated_strategy_entry_edge_at(
         return Err("walk_forward_final_holdout_not_validated".to_owned());
     }
     validate_walk_forward_validation_lineage(&evidence, signal.timestamp)?;
+    validate_walk_forward_decision_context(&evidence, signal)?;
     if evidence.independence_status != strategy::StrategyWalkForwardValidationStatus::Validated {
         return Err("walk_forward_independence_not_validated".to_owned());
     }
@@ -301,6 +302,13 @@ fn validated_strategy_entry_edge_at(
     ) {
         return Err("walk_forward_evidence_not_exact_profile".to_owned());
     }
+    let (expected_profile_id, expected_profile_version) =
+        expected_walk_forward_profile_identity(signal, strategy, &parameters)?;
+    validate_walk_forward_profile_binding(
+        &evidence,
+        &expected_profile_id,
+        expected_profile_version,
+    )?;
     let effective_samples = evidence
         .effective_sample_size
         .unwrap_or(evidence.sample_count as f64);
@@ -326,6 +334,59 @@ fn validated_strategy_entry_edge_at(
         ));
     }
     Ok(lower_bound)
+}
+
+fn expected_walk_forward_profile_identity(
+    signal: &Signal,
+    strategy: Strategy,
+    parameters: &BTreeMap<String, f64>,
+) -> Result<(String, u64), String> {
+    let decision = signal.strategy_decision.as_ref();
+    let profile_symbol = decision
+        .and_then(|decision| decision.get("learning_profile_symbol"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or(&signal.symbol);
+    let profile_id = decision
+        .and_then(|decision| decision.get("learning_profile_id"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| "walk_forward_signal_profile_id_missing".to_owned())?;
+    let expected_profile_id = strategy::profile_id(profile_symbol, strategy.as_str(), parameters);
+    if profile_id != expected_profile_id.as_str() {
+        return Err("walk_forward_signal_profile_id_mismatch".to_owned());
+    }
+    let profile_version = decision
+        .and_then(|decision| decision.get("learning_profile_version"))
+        .or_else(|| decision.and_then(|decision| decision.get("live_worker_profile_version")))
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| "walk_forward_signal_profile_version_missing".to_owned())?;
+    Ok((expected_profile_id, profile_version))
+}
+
+fn validate_walk_forward_profile_binding(
+    evidence: &strategy::StrategyWalkForwardEvidence,
+    expected_profile_id: &str,
+    expected_profile_version: u64,
+) -> Result<(), String> {
+    let lineage = evidence
+        .validation_lineage
+        .as_ref()
+        .ok_or_else(|| "walk_forward_final_holdout_lineage_missing".to_owned())?;
+    let profile_id = lineage
+        .profile_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| "walk_forward_certificate_profile_id_missing".to_owned())?;
+    if profile_id != expected_profile_id {
+        return Err("walk_forward_certificate_profile_id_mismatch".to_owned());
+    }
+    let profile_version = lineage
+        .profile_version
+        .ok_or_else(|| "walk_forward_certificate_profile_version_missing".to_owned())?;
+    if profile_version != expected_profile_version {
+        return Err("walk_forward_certificate_profile_version_mismatch".to_owned());
+    }
+    Ok(())
 }
 
 fn validate_walk_forward_validation_lineage(
@@ -366,10 +427,13 @@ fn validate_walk_forward_validation_lineage(
         })
     };
     let source_strings_bytes = [
+        &lineage.profile_id,
+        &lineage.cost_evidence_class,
         &lineage.source_certificate_id,
         &lineage.source_epoch,
         &lineage.source_cursor_start,
         &lineage.source_cursor_end,
+        &lineage.source_lineage_sha256,
         &lineage.oos_source_event_ids_sha256,
         &lineage.oos_fold_ranges_sha256,
         &lineage.final_holdout_source_event_ids_sha256,
@@ -379,11 +443,41 @@ fn validate_walk_forward_validation_lineage(
     .filter_map(|value| value.as_ref())
     .map(String::len)
     .sum::<usize>();
-    if lineage.schema_version != 1
+    let valid_regime = lineage
+        .market_regime
+        .as_deref()
+        .is_some_and(|regime| matches!(regime, "range" | "trend" | "volatile" | "mixed"));
+    let valid_direction = lineage
+        .direction
+        .as_deref()
+        .is_some_and(|direction| matches!(direction, "long" | "short"));
+    let valid_source_cursor_pair = match (
+        lineage.source_cursor_start.as_ref(),
+        lineage.source_cursor_end.as_ref(),
+    ) {
+        (Some(start), Some(end)) => {
+            bounded_ref(&Some(start.clone()), 256) && bounded_ref(&Some(end.clone()), 256)
+        }
+        (None, None) => true,
+        _ => false,
+    };
+    let valid_horizon_scope = match (lineage.horizon_scope.as_deref(), lineage.horizon_seconds) {
+        (Some("fixed_seconds"), Some(seconds)) => seconds > 0,
+        (Some("strategy_exit_unconditioned"), None) => true,
+        _ => false,
+    };
+    if lineage.schema_version != 3
+        || !bounded_ref(&lineage.profile_id, 512)
+        || lineage.cost_evidence_class.as_deref()
+            != Some("source_backed_modeled_counterfactual_spot")
+        || lineage.profile_version.is_none()
+        || !valid_regime
+        || !valid_direction
+        || !valid_horizon_scope
         || !bounded_ref(&lineage.source_certificate_id, 128)
         || !bounded_ref(&lineage.source_epoch, 128)
-        || !bounded_ref(&lineage.source_cursor_start, 256)
-        || !bounded_ref(&lineage.source_cursor_end, 256)
+        || !valid_source_cursor_pair
+        || !valid_sha256(&lineage.source_lineage_sha256)
         || source_strings_bytes > 1_536
         || lineage.oos_fold_count != evidence.oos_fold_count
         || lineage.oos_source_event_count < evidence.oos_fold_count
@@ -405,6 +499,38 @@ fn validate_walk_forward_validation_lineage(
             != Some("sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
     {
         return Err("walk_forward_validation_lineage_invalid_or_overlapping".to_owned());
+    }
+    Ok(())
+}
+
+fn validate_walk_forward_decision_context(
+    evidence: &strategy::StrategyWalkForwardEvidence,
+    signal: &Signal,
+) -> Result<(), String> {
+    let lineage = evidence
+        .validation_lineage
+        .as_ref()
+        .ok_or_else(|| "walk_forward_final_holdout_lineage_missing".to_owned())?;
+    let regime = strategy::market_regime(signal)
+        .ok_or_else(|| "walk_forward_signal_regime_missing".to_owned())?;
+    if lineage.market_regime.as_deref() != Some(regime) {
+        return Err("walk_forward_certificate_regime_mismatch".to_owned());
+    }
+    let direction = match signal.direction.as_str() {
+        "bullish" => "long",
+        "bearish" => "short",
+        _ => return Err("walk_forward_signal_direction_invalid".to_owned()),
+    };
+    if lineage.direction.as_deref() != Some(direction) {
+        return Err("walk_forward_certificate_direction_mismatch".to_owned());
+    }
+    // StrategyMarketSignal has no fixed holding horizon. Such decisions can
+    // consume only a certificate built from strategy-exit outcomes; a Scout
+    // markout horizon is not a substitute for live decision context.
+    if lineage.horizon_scope.as_deref() != Some("strategy_exit_unconditioned")
+        || lineage.horizon_seconds.is_some()
+    {
+        return Err("walk_forward_certificate_horizon_scope_mismatch".to_owned());
     }
     Ok(())
 }
@@ -1825,6 +1951,13 @@ mod signal_execution_budget_tests {
         let exploration_cap = exploratory_notional_cap(&settings, 1.0);
         assert_eq!(exploration_cap, 500.0);
         assert_eq!(risk_bounded_order_cap(&settings, exploration_cap), 250.0);
+        for (initial_cap, expected) in [(249.99, 249.99), (250.0, 250.0), (250.01, 250.0)] {
+            assert_eq!(
+                risk_bounded_order_cap(&settings, initial_cap),
+                expected,
+                "risk cap at {initial_cap} with 25% of a 1000.00 notional maximum"
+            );
+        }
 
         settings.exploration_percent = 0.5;
         let small_probe =
@@ -1832,6 +1965,14 @@ mod signal_execution_budget_tests {
         assert_eq!(small_probe, 5.0);
         assert_eq!(minimum_book_order_for_entry(true, small_probe), 5.0);
         assert_eq!(minimum_book_order_for_entry(false, small_probe), 10.0);
+        for (notional, exploratory_minimum) in [(9.99, 9.99), (10.0, 10.0), (10.01, 10.0)] {
+            assert_eq!(
+                minimum_book_order_for_entry(true, notional),
+                exploratory_minimum,
+                "exploratory deep-book requirement at notional {notional}"
+            );
+            assert_eq!(minimum_book_order_for_entry(false, notional), 10.0);
+        }
     }
 
     #[test]
@@ -1878,6 +2019,13 @@ mod signal_execution_budget_tests {
             0.0,
             "a missing or invalid selected protective stop must fail closed"
         );
+        for (selected_stop, expected) in [(-0.001, 0.0), (0.0, 0.0), (0.001, base_notional)] {
+            assert_eq!(
+                stop_risk_bounded_notional(base_notional, reference_stop, selected_stop, 0.0,),
+                expected,
+                "selected stop {selected_stop} at the positive-stop validity boundary"
+            );
+        }
         assert_eq!(
             stop_risk_bounded_notional(base_notional, reference_stop, 1.0, f64::NAN),
             0.0,
@@ -1933,6 +2081,236 @@ mod signal_execution_budget_tests {
         signal
     }
 
+    fn strict_walk_forward_signal(now_ms: u64, sample_count: usize, sample_age_ms: u64) -> Signal {
+        let strategy = Strategy::Donchian20Btc200;
+        let mut candidate = signal(strategy.as_str(), 0.8, now_ms);
+        candidate.strategy_decision = Some(serde_json::json!({
+            "strategy_parameters": {
+                "scout_minimum_walk_forward_samples": 3.0,
+                "scout_maximum_evidence_age_seconds": 86400.0
+            },
+            "strategy_walk_forward": {
+                "sampleCount": sample_count,
+                "effectiveSampleSize": sample_count as f64,
+                "expectancyCiLowPercent": 1.0,
+                "lastSampleTimestampMs": now_ms - sample_age_ms
+            }
+        }));
+        candidate
+    }
+
+    #[test]
+    fn strict_walk_forward_count_and_freshness_boundaries_fail_closed_in_order() {
+        let now_ms = 2_000_000_000_000;
+        for (sample_count, expected_reason) in [
+            (2, "walk_forward_insufficient_samples"),
+            (3, "walk_forward_history_coverage_incomplete_or_unknown"),
+            (4, "walk_forward_history_coverage_incomplete_or_unknown"),
+        ] {
+            let candidate = strict_walk_forward_signal(now_ms, sample_count, 1_000);
+            let error =
+                validated_strategy_entry_edge_at(&candidate, Strategy::Donchian20Btc200, now_ms)
+                    .unwrap_err();
+            assert!(
+                error.contains(expected_reason),
+                "{sample_count} samples: {error}"
+            );
+        }
+
+        let maximum_age_ms = 86_400_000;
+        for (sample_age_ms, expected_reason) in [
+            (
+                maximum_age_ms - 1,
+                "walk_forward_history_coverage_incomplete_or_unknown",
+            ),
+            (
+                maximum_age_ms,
+                "walk_forward_history_coverage_incomplete_or_unknown",
+            ),
+            (maximum_age_ms + 1, "walk_forward_stale"),
+        ] {
+            let candidate = strict_walk_forward_signal(now_ms, 3, sample_age_ms);
+            let error =
+                validated_strategy_entry_edge_at(&candidate, Strategy::Donchian20Btc200, now_ms)
+                    .unwrap_err();
+            assert!(
+                error.contains(expected_reason),
+                "sample age {sample_age_ms}ms: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn effective_profile_adapter_keeps_strict_candidates_fail_closed_across_supported_directions() {
+        let now_ms = 2_000_000_000_000;
+        for strategy in Strategy::all() {
+            if strategy.is_dated_carry() || strategy.is_legacy_composite() {
+                continue;
+            }
+            let directions: &[&str] = if strategy.is_live_insight() {
+                &["bullish", "bearish"]
+            } else {
+                &["bullish"]
+            };
+            for direction in directions {
+                let learned_parameters = strategy
+                    .parameter_specs()
+                    .into_iter()
+                    .map(|spec| (spec.key.as_str().to_owned(), spec.default))
+                    .collect::<BTreeMap<_, _>>();
+                let profile_symbol = "ETH-USDT";
+                let parameters = strategy::effective_parameter_values(
+                    strategy,
+                    profile_symbol,
+                    &learned_parameters,
+                    &BTreeMap::new(),
+                    None,
+                );
+                let profile_id =
+                    strategy::profile_id(profile_symbol, strategy.as_str(), &parameters);
+                let profile_version: u64 = 4;
+                let mut settings = Settings::default();
+                settings.learned_profiles.insert(
+                    format!("{profile_symbol}:{}", strategy.as_str()),
+                    strategy::StrategyProfile {
+                        profile_id: profile_id.clone(),
+                        version: profile_version,
+                        symbol: profile_symbol.to_owned(),
+                        strategy: strategy.as_str().to_owned(),
+                        parameters: learned_parameters,
+                        learning_samples: 20,
+                        positive_samples: 12,
+                        realized_pnl: 1.0,
+                    },
+                );
+
+                let mut candidate = signal(strategy.as_str(), 0.8, now_ms);
+                candidate.symbol = profile_symbol.to_owned();
+                candidate.direction = (*direction).to_owned();
+                candidate.score = if *direction == "bullish" { 0.8 } else { -0.8 };
+                candidate.strategy_decision = Some(serde_json::json!({
+                    "strategy_parameters": {}
+                }));
+                inject_learned_parameters(&settings, &mut candidate);
+
+                let effective = signal_strategy_parameters(&candidate);
+                assert_eq!(effective, parameters);
+                assert_eq!(
+                    candidate.strategy_decision.as_ref().unwrap()["learning_profile_id"],
+                    profile_id
+                );
+                assert_eq!(
+                    candidate.strategy_decision.as_ref().unwrap()["learning_profile_version"],
+                    profile_version
+                );
+                let min_samples = effective["scout_minimum_walk_forward_samples"] as usize;
+                let decision = candidate.strategy_decision.as_mut().unwrap();
+                decision["strategy_walk_forward"] = serde_json::json!({
+                    "sampleCount": min_samples,
+                    "effectiveSampleSize": min_samples as f64,
+                    "expectancyCiLowPercent": 0.1,
+                    "lastSampleTimestampMs": now_ms - 1_000,
+                    "historyCoverage": "partial"
+                });
+                assert_eq!(
+                    validated_strategy_entry_edge_at(&candidate, strategy, now_ms).unwrap_err(),
+                    "walk_forward_history_coverage_incomplete_or_unknown",
+                    "{} {direction} at effective profile {} v{}",
+                    strategy.as_str(),
+                    profile_id,
+                    profile_version
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn legacy_metrics_select_only_bounded_exploration_without_full_certificate() {
+        let now_ms = 2_000_000_000_000;
+        let strategy = Strategy::LiveTradeFlow;
+        let mut candidate = signal(strategy.as_str(), 0.8, now_ms);
+        candidate.entry_gate = Some(serde_json::json!({"selection_mode":"strict"}));
+        let parameters = BTreeMap::from([
+            ("scout_minimum_walk_forward_samples".to_owned(), 3.0),
+            ("scout_maximum_evidence_age_seconds".to_owned(), 86400.0),
+        ]);
+        candidate.strategy_decision = Some(serde_json::json!({
+            "strategy_parameters": parameters,
+            "strategy_walk_forward": {
+                "sampleCount": 3,
+                "effectiveSampleSize": 3.0,
+                "expectancyCiLowPercent": 0.1,
+                "lastSampleTimestampMs": now_ms - 1_000
+            }
+        }));
+        let signals = [candidate.clone()];
+        let selected = [&signals[0]];
+        let dashboard = dashboard(signals.to_vec());
+        let thresholds = BTreeMap::new();
+        let positions = BTreeMap::new();
+
+        let selection = select_cycle_signal(SignalSelectionInput {
+            dashboard: &dashboard,
+            signals: &signals,
+            fresh_directional: &selected,
+            now: now_ms,
+            inferred_direction_count: 0,
+            neutral_direction_floor: 0.15,
+            stale_signal_count: 0,
+            stalest_signal_age_seconds: 0,
+            stale_symbols: &[],
+            non_directional_count: 0,
+            position_blocked_count: 0,
+            position_block_details: &[],
+            learning_thresholds: &thresholds,
+            risk_appetite: 1.0,
+            open_positions: &positions,
+            max_entries_per_auto_position: 3,
+        })
+        .unwrap_or_else(|_| panic!("legacy metric precheck considers this signal eligible"));
+        assert!(selection.exploratory);
+        assert_eq!(
+            selection.signal.strategy.as_deref(),
+            Some(strategy.as_str())
+        );
+
+        assert_eq!(
+            validated_strategy_entry_edge_at(selection.signal, strategy, now_ms).unwrap_err(),
+            "walk_forward_history_coverage_incomplete_or_unknown"
+        );
+        assert!(
+            strategy_entry_walk_forward_gate(
+                &Settings::default(),
+                selection.signal,
+                Some(strategy),
+                false,
+                false,
+                selection.exploratory,
+                now_ms,
+            )
+            .is_ok()
+        );
+
+        let mut settings = Settings::default();
+        settings.strategies = vec![strategy];
+        settings.daily_notional_limit = 500.0;
+        let allocations = shared_candidate_allocations(
+            &settings,
+            &dashboard,
+            now_ms,
+            Some((selection.signal, selection.exploratory)),
+        );
+        let allocation = allocations
+            .get(&(
+                strategy.as_str().to_owned(),
+                selection.signal.symbol.clone(),
+                "intraday".to_owned(),
+            ))
+            .expect("the selected signal receives bounded exploratory allocation");
+        assert_eq!(allocation.state, "exploratory");
+        assert_eq!(allocation.effective_allocation, 250.0);
+    }
+
     #[test]
     fn case_confidence_scales_size_and_respects_score_direction() {
         let weak = signal("live-momentum", 0.2, 1);
@@ -1948,6 +2326,23 @@ mod signal_execution_budget_tests {
         let mut contradictory = strong;
         contradictory.score = -1.0;
         assert_eq!(signal_confidence_size_multiplier(&contradictory), 0.25);
+    }
+
+    #[test]
+    fn confidence_sizing_score_sign_boundary_is_directional_and_not_an_entry_gate() {
+        for (direction, side) in [("bullish", 1.0), ("bearish", -1.0)] {
+            let mut opposite = signal("live-momentum", 1.0, 1);
+            opposite.direction = direction.to_owned();
+            opposite.score = -side * 0.001;
+            let mut neutral = opposite.clone();
+            neutral.score = 0.0;
+            let mut aligned = opposite.clone();
+            aligned.score = side * 0.001;
+
+            assert_eq!(signal_confidence_size_multiplier(&opposite), 0.25);
+            assert_eq!(signal_confidence_size_multiplier(&neutral), 0.25);
+            assert!(signal_confidence_size_multiplier(&aligned) > 0.25);
+        }
     }
 
     fn dashboard(best: Vec<Signal>) -> Dashboard {
@@ -2052,6 +2447,72 @@ mod signal_execution_budget_tests {
     }
 
     #[test]
+    fn selected_exploration_signal_age_includes_exact_daily_maximum() {
+        let strategy = Strategy::Donchian20Btc200;
+        let mut settings = Settings::default();
+        settings.strategies = vec![strategy];
+        settings.daily_notional_limit = 500.0;
+        let now_ms = 2_000_000_000_000;
+        let probe = signal(strategy.as_str(), 0.8, now_ms);
+        let maximum_age_ms = signal_max_age_seconds(&probe) * 1_000;
+
+        for (age_ms, expected) in [
+            (maximum_age_ms - 1, true),
+            (maximum_age_ms, true),
+            (maximum_age_ms + 1, false),
+        ] {
+            let candidate = signal(strategy.as_str(), 0.8, now_ms - age_ms);
+            let allocations = shared_candidate_allocations(
+                &settings,
+                &dashboard(Vec::new()),
+                now_ms,
+                Some((&candidate, true)),
+            );
+            assert_eq!(
+                allocations.contains_key(&(
+                    strategy.as_str().to_owned(),
+                    candidate.symbol.clone(),
+                    "daily".to_owned(),
+                )),
+                expected,
+                "signal age {age_ms}ms at maximum {maximum_age_ms}ms"
+            );
+        }
+    }
+
+    #[test]
+    fn shared_candidate_pool_requires_positive_unallocated_capital() {
+        let strategy = Strategy::Donchian20Btc200;
+        let now_ms = 100_000;
+        let candidate = signal(strategy.as_str(), 0.8, now_ms);
+        let dashboard = dashboard(Vec::new());
+        for (reserved, expected_positive_allocation) in
+            [(499.99, true), (500.0, false), (500.01, false)]
+        {
+            let mut settings = Settings::default();
+            settings.strategies = vec![strategy];
+            settings.daily_notional_limit = 500.0;
+            settings.dated_carry_reserved_usd = reserved;
+            let allocations = shared_candidate_allocations(
+                &settings,
+                &dashboard,
+                now_ms,
+                Some((&candidate, true)),
+            );
+            let allocation = allocations.get(&(
+                strategy.as_str().to_owned(),
+                candidate.symbol.clone(),
+                "daily".to_owned(),
+            ));
+            assert_eq!(
+                allocation.is_some_and(|snapshot| snapshot.effective_allocation > 0.0),
+                expected_positive_allocation,
+                "reserved capital {reserved} of 500.0"
+            );
+        }
+    }
+
+    #[test]
     fn candidates_without_validated_edge_receive_only_the_exploration_floor() {
         let mut settings = Settings::default();
         settings.strategies = vec![Strategy::Donchian20Btc200, Strategy::Donchian55Btc200];
@@ -2083,7 +2544,7 @@ mod signal_execution_budget_tests {
     }
 
     #[test]
-    fn validated_positive_edge_and_directional_confidence_weight_variable_budget() {
+    fn incomplete_legacy_edge_payload_does_not_grant_strict_variable_budget() {
         let now_ms = 100_000;
         let first = Strategy::Donchian20Btc200;
         let second = Strategy::Donchian55Btc200;
@@ -2113,6 +2574,14 @@ mod signal_execution_budget_tests {
         short.score = -0.25;
 
         let candidates = dashboard(vec![long.clone(), short.clone()]);
+        assert_eq!(
+            validated_strategy_entry_edge_at(&long, first, now_ms).unwrap_err(),
+            "walk_forward_history_coverage_incomplete_or_unknown"
+        );
+        assert_eq!(
+            validated_strategy_entry_edge_at(&short, second, now_ms).unwrap_err(),
+            "walk_forward_history_coverage_incomplete_or_unknown"
+        );
         let first_budget = signal_weighted_strategy_budget(
             &settings,
             &candidates,
@@ -2127,9 +2596,12 @@ mod signal_execution_budget_tests {
             StrategyCategory::Daily,
             now_ms,
         );
-        assert!(first_budget > second_budget);
-        assert!(first_budget > 150.0 && second_budget > 150.0);
-        assert!((first_budget + second_budget - 600.0).abs() < 1e-9);
+        assert_eq!(first_budget, 0.0);
+        assert_eq!(second_budget, 0.0);
+        assert!(
+            shared_candidate_allocations(&settings, &candidates, now_ms, None).is_empty(),
+            "legacy edge fields without v3 coverage and lineage cannot allocate strict budget"
+        );
 
         let mut contradictory = short;
         contradictory.score = 0.25;
@@ -2148,12 +2620,12 @@ mod signal_execution_budget_tests {
             StrategyCategory::Daily,
             now_ms,
         );
-        assert_eq!(second_with_mixed, 150.0);
-        assert_eq!(first_with_mixed, 450.0);
+        assert_eq!(second_with_mixed, 0.0);
+        assert_eq!(first_with_mixed, 0.0);
     }
 
     #[test]
-    fn variable_share_is_monotone_in_edge_and_directional_confidence() {
+    fn exploratory_floor_does_not_depend_on_unvalidated_edge_or_confidence_values() {
         let now_ms = 100_000;
         let first = Strategy::Donchian20Btc200;
         let second = Strategy::Donchian55Btc200;
@@ -2162,20 +2634,22 @@ mod signal_execution_budget_tests {
         settings.daily_notional_limit = 600.0;
         settings.daily_strategy_notional_limit = 600.0;
 
-        let lower_edge = signal_with_edge(
+        let mut lower_edge = signal_with_edge(
             first.as_str(),
             0.5,
             now_ms,
             Some(serde_json::json!(1.0)),
             now_ms - 1_000,
         );
-        let higher_edge = signal_with_edge(
+        let mut higher_edge = signal_with_edge(
             second.as_str(),
             0.5,
             now_ms,
             Some(serde_json::json!(2.0)),
             now_ms - 1_000,
         );
+        lower_edge.entry_gate = Some(serde_json::json!({"selection_mode":"exploratory"}));
+        higher_edge.entry_gate = Some(serde_json::json!({"selection_mode":"exploratory"}));
         let edge_dashboard = dashboard(vec![lower_edge, higher_edge]);
         let lower_edge_budget = signal_weighted_strategy_budget(
             &settings,
@@ -2191,22 +2665,25 @@ mod signal_execution_budget_tests {
             StrategyCategory::Daily,
             now_ms,
         );
-        assert!(higher_edge_budget > lower_edge_budget);
+        assert_eq!(lower_edge_budget, 150.0);
+        assert_eq!(higher_edge_budget, 150.0);
 
-        let lower_confidence = signal_with_edge(
+        let mut lower_confidence = signal_with_edge(
             first.as_str(),
             0.25,
             now_ms,
             Some(serde_json::json!(1.0)),
             now_ms - 1_000,
         );
-        let higher_confidence = signal_with_edge(
+        let mut higher_confidence = signal_with_edge(
             second.as_str(),
             1.0,
             now_ms,
             Some(serde_json::json!(1.0)),
             now_ms - 1_000,
         );
+        lower_confidence.entry_gate = Some(serde_json::json!({"selection_mode":"exploratory"}));
+        higher_confidence.entry_gate = Some(serde_json::json!({"selection_mode":"exploratory"}));
         let confidence_dashboard = dashboard(vec![lower_confidence, higher_confidence]);
         let lower_confidence_budget = signal_weighted_strategy_budget(
             &settings,
@@ -2222,7 +2699,8 @@ mod signal_execution_budget_tests {
             StrategyCategory::Daily,
             now_ms,
         );
-        assert!(higher_confidence_budget > lower_confidence_budget);
+        assert_eq!(lower_confidence_budget, 150.0);
+        assert_eq!(higher_confidence_budget, 150.0);
     }
 
     #[test]
@@ -2234,7 +2712,7 @@ mod signal_execution_budget_tests {
         settings.strategies = vec![first, second];
         settings.daily_notional_limit = 600.0;
         settings.daily_strategy_notional_limit = 600.0;
-        let proven = signal_with_edge(
+        let uncertified_strict = signal_with_edge(
             first.as_str(),
             1.0,
             now_ms,
@@ -2276,7 +2754,7 @@ mod signal_execution_budget_tests {
             // These candidates have no validated strict edge. They receive
             // only the exploration floor when explicitly selected as probes.
             candidate.entry_gate = Some(serde_json::json!({"selection_mode":"exploratory"}));
-            let candidates = dashboard(vec![proven.clone(), candidate]);
+            let candidates = dashboard(vec![uncertified_strict.clone(), candidate]);
             let first_budget = signal_weighted_strategy_budget(
                 &settings,
                 &candidates,
@@ -2291,9 +2769,9 @@ mod signal_execution_budget_tests {
                 StrategyCategory::Daily,
                 now_ms,
             );
-            assert_eq!(second_budget, 150.0);
-            assert_eq!(first_budget, 450.0);
-            assert!((first_budget + second_budget - 600.0).abs() < 1e-9);
+            assert_eq!(second_budget, 300.0);
+            assert_eq!(first_budget, 0.0);
+            assert_eq!(first_budget + second_budget, 300.0);
         }
 
         let mut future_signal = signal_with_edge(
@@ -2304,7 +2782,7 @@ mod signal_execution_budget_tests {
             now_ms - 1_000,
         );
         future_signal.score = 1.0;
-        let future_candidates = dashboard(vec![proven.clone(), future_signal]);
+        let future_candidates = dashboard(vec![uncertified_strict.clone(), future_signal]);
         assert_eq!(
             signal_weighted_strategy_budget(
                 &settings,
@@ -2336,7 +2814,7 @@ mod signal_execution_budget_tests {
     }
 
     #[test]
-    fn same_strategy_multiple_signals_do_not_multiply_its_edge_weight() {
+    fn incomplete_legacy_strict_edge_remains_ineligible_with_duplicate_signals() {
         let now_ms = 100_000;
         let first = Strategy::Donchian20Btc200;
         let second = Strategy::Donchian55Btc200;
@@ -2368,13 +2846,17 @@ mod signal_execution_budget_tests {
                 StrategyCategory::Daily,
                 now_ms,
             ),
+            0.0
+        );
+        assert_eq!(
             signal_weighted_strategy_budget(
                 &settings,
                 &multiple_signals,
                 first,
                 StrategyCategory::Daily,
                 now_ms,
-            )
+            ),
+            0.0
         );
     }
 
@@ -2502,11 +2984,13 @@ mod signal_execution_budget_tests {
             Some(serde_json::json!(0.5)),
             now_ms - 1_000,
         );
-        first.entry_gate = Some(serde_json::json!({"selection_mode":"strict"}));
+        first.entry_gate = Some(serde_json::json!({"selection_mode":"exploratory"}));
         let mut second = signal(daily_b.as_str(), 0.5, now_ms);
         second.symbol = "BTC-USDT".to_owned();
+        second.entry_gate = Some(serde_json::json!({"selection_mode":"exploratory"}));
         let mut third = signal(intraday.as_str(), 0.5, now_ms);
         third.symbol = "SOL-USDT".to_owned();
+        third.entry_gate = Some(serde_json::json!({"selection_mode":"exploratory"}));
         let dashboard = dashboard(vec![first, second, third]);
         let baseline = shared_candidate_allocations(&settings, &dashboard, now_ms, None);
         let baseline_total = baseline
@@ -2514,7 +2998,7 @@ mod signal_execution_budget_tests {
             .map(|allocation| allocation.effective_allocation)
             .sum::<f64>();
         assert_eq!(baseline.len(), 3);
-        assert!((baseline_total - 600.0).abs() < 1e-9);
+        assert!((baseline_total - 300.0).abs() < 1e-9);
         assert!(baseline.contains_key(&(
             daily_a.as_str().to_owned(),
             "ETH-USDT".to_owned(),
@@ -2829,11 +3313,19 @@ mod signal_execution_budget_tests {
         );
 
         evidence.validation_lineage = Some(strategy::StrategyWalkForwardValidationLineage {
-            schema_version: 1,
+            schema_version: 3,
+            profile_id: Some("profile-1".into()),
+            profile_version: Some(1),
+            cost_evidence_class: Some("source_backed_modeled_counterfactual_spot".into()),
+            market_regime: Some("trend".into()),
+            direction: Some("long".into()),
+            horizon_seconds: None,
+            horizon_scope: Some("strategy_exit_unconditioned".into()),
             source_certificate_id: Some("certificate-1".into()),
             source_epoch: Some("epoch-1".into()),
             source_cursor_start: Some("cursor-start".into()),
             source_cursor_end: Some("cursor-end".into()),
+            source_lineage_sha256: Some(format!("sha256:{}", "5".repeat(64))),
             oos_fold_count: 1,
             oos_source_event_count: 1,
             oos_source_event_ids_sha256: Some(format!("sha256:{}", "1".repeat(64))),
@@ -2883,6 +3375,188 @@ mod signal_execution_budget_tests {
     }
 
     #[test]
+    fn strict_certificate_profile_binding_rejects_missing_or_mismatched_identity() {
+        let evidence = strategy::StrategyWalkForwardEvidence {
+            validation_lineage: Some(strategy::StrategyWalkForwardValidationLineage {
+                schema_version: 3,
+                profile_id: Some("profile-a".into()),
+                profile_version: Some(7),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+
+        let mut missing_id = evidence.clone();
+        missing_id.validation_lineage.as_mut().unwrap().profile_id = None;
+        assert_eq!(
+            validate_walk_forward_profile_binding(&missing_id, "profile-a", 7).unwrap_err(),
+            "walk_forward_certificate_profile_id_missing"
+        );
+
+        assert_eq!(
+            validate_walk_forward_profile_binding(&evidence, "profile-b", 7).unwrap_err(),
+            "walk_forward_certificate_profile_id_mismatch"
+        );
+
+        let mut missing_version = evidence.clone();
+        missing_version
+            .validation_lineage
+            .as_mut()
+            .unwrap()
+            .profile_version = None;
+        assert_eq!(
+            validate_walk_forward_profile_binding(&missing_version, "profile-a", 7).unwrap_err(),
+            "walk_forward_certificate_profile_version_missing"
+        );
+
+        assert_eq!(
+            validate_walk_forward_profile_binding(&evidence, "profile-a", 8).unwrap_err(),
+            "walk_forward_certificate_profile_version_mismatch"
+        );
+    }
+
+    #[test]
+    fn exact_profile_walk_forward_certificate_receives_strict_allocation() {
+        let strategy = Strategy::LiveTradeFlow;
+        let now_ms = current_time_ms();
+        let mut candidate = signal(strategy.as_str(), 0.9, now_ms - 1_000);
+        candidate.market_regime = Some("trend".into());
+        candidate.entry_gate = Some(serde_json::json!({"selection_mode":"strict"}));
+        candidate.strategy_decision = Some(serde_json::json!({
+            "strategy_parameters": {
+                "scout_minimum_walk_forward_samples": 3.0,
+                "scout_maximum_evidence_age_seconds": 86400.0
+            },
+            "learning_profile_version": 7
+        }));
+        let parameters = signal_strategy_parameters(&candidate);
+        let profile_id = strategy::profile_id(&candidate.symbol, strategy.as_str(), &parameters);
+        let evidence = strategy::StrategyWalkForwardEvidence {
+            evidence_contract_version: 3,
+            estimator: strategy::StrategyWalkForwardEstimator::RollingOriginPortfolio,
+            history_coverage: strategy::StrategyWalkForwardCoverage::Complete,
+            cost_coverage: strategy::StrategyWalkForwardCoverage::Complete,
+            search_family_coverage: strategy::StrategyWalkForwardCoverage::Complete,
+            point_in_time_cutoff_timestamp_ms: Some(now_ms - 2_000),
+            final_holdout_status: strategy::StrategyWalkForwardValidationStatus::Validated,
+            validation_lineage: Some(strategy::StrategyWalkForwardValidationLineage {
+                schema_version: 3,
+                profile_id: Some(profile_id.clone()),
+                profile_version: Some(7),
+                cost_evidence_class: Some("source_backed_modeled_counterfactual_spot".into()),
+                market_regime: Some("trend".into()),
+                direction: Some("long".into()),
+                horizon_seconds: None,
+                horizon_scope: Some("strategy_exit_unconditioned".into()),
+                source_certificate_id: Some("offline-certificate-1".into()),
+                source_epoch: Some("worker-epoch-1".into()),
+                source_cursor_start: Some("1".into()),
+                source_cursor_end: Some("24".into()),
+                source_lineage_sha256: Some(format!("sha256:{}", "5".repeat(64))),
+                oos_fold_count: 2,
+                oos_source_event_count: 8,
+                oos_source_event_ids_sha256: Some(format!("sha256:{}", "1".repeat(64))),
+                oos_fold_ranges_sha256: Some(format!("sha256:{}", "2".repeat(64))),
+                oos_start_timestamp_ms: now_ms - 20_000,
+                oos_end_timestamp_ms: now_ms - 12_000,
+                final_holdout_source_event_count: 4,
+                final_holdout_source_event_ids_sha256: Some(format!("sha256:{}", "3".repeat(64))),
+                final_holdout_start_timestamp_ms: now_ms - 10_000,
+                final_holdout_end_timestamp_ms: now_ms - 8_000,
+                oos_holdout_intersection_count: 0,
+                oos_holdout_intersection_ids_sha256: Some(
+                    "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+                        .into(),
+                ),
+            }),
+            independence_status: strategy::StrategyWalkForwardValidationStatus::Validated,
+            oos_fold_count: 2,
+            sample_count: 8,
+            positive_net_rate: Some(0.75),
+            average_net_return_percent: Some(0.35),
+            last_sample_timestamp_ms: now_ms - 6_000,
+            expectancy_ci_low_percent: Some(0.08),
+            effective_sample_size: Some(7.5),
+            evidence_scope: strategy::StrategyWalkForwardEvidenceScope::ExactProfileRegime,
+            ..Default::default()
+        };
+        let mut decision = candidate.strategy_decision.take().unwrap();
+        decision["learning_profile_id"] = serde_json::json!(profile_id);
+        decision["strategy_walk_forward"] = serde_json::to_value(evidence).unwrap();
+        candidate.strategy_decision = Some(decision);
+
+        assert_eq!(
+            validated_strategy_entry_edge_at(&candidate, strategy, now_ms).unwrap(),
+            0.08
+        );
+        let dashboard = Dashboard {
+            best: Vec::new(),
+            missed_opportunity_bands: Arc::default(),
+            markets: Arc::default(),
+            queued_at: None,
+            queue_wait_ms: None,
+        };
+        let mut settings = Settings::default();
+        settings.strategies = vec![strategy];
+        settings.daily_notional_limit = 1_000.0;
+        let allocations =
+            shared_candidate_allocations(&settings, &dashboard, now_ms, Some((&candidate, false)));
+        let allocation = allocations
+            .get(&(
+                strategy.as_str().to_owned(),
+                candidate.symbol.clone(),
+                allocation_horizon(strategy).to_owned(),
+            ))
+            .expect("exact producer certificate should reach production allocation");
+        assert_eq!(allocation.state, "strict");
+        assert_eq!(allocation.evidence_eligible, Some(true));
+        assert!(allocation.effective_allocation > 0.0);
+
+        let mut wrong_regime = candidate;
+        wrong_regime.market_regime = Some("volatile".into());
+        assert_eq!(
+            validated_strategy_entry_edge_at(&wrong_regime, strategy, now_ms).unwrap_err(),
+            "walk_forward_certificate_regime_mismatch"
+        );
+    }
+
+    #[test]
+    fn signal_profile_identity_uses_effective_symbol_parameters_and_explicit_version() {
+        let strategy = Strategy::LiveTradeFlow;
+        let mut candidate = signal(strategy.as_str(), 0.8, 100_000);
+        candidate.strategy_decision = Some(serde_json::json!({
+            "strategy_parameters": { "minimum_flow_imbalance": 0.20 },
+            "learning_profile_symbol": "XRP-USDT"
+        }));
+        let parameters = signal_strategy_parameters(&candidate);
+        let expected_id = strategy::profile_id("XRP-USDT", strategy.as_str(), &parameters);
+
+        assert_eq!(
+            expected_walk_forward_profile_identity(&candidate, strategy, &parameters).unwrap_err(),
+            "walk_forward_signal_profile_id_missing"
+        );
+        candidate.strategy_decision.as_mut().unwrap()["learning_profile_id"] =
+            serde_json::json!("profile-from-another-parameter-set");
+        assert_eq!(
+            expected_walk_forward_profile_identity(&candidate, strategy, &parameters).unwrap_err(),
+            "walk_forward_signal_profile_id_mismatch"
+        );
+
+        candidate.strategy_decision.as_mut().unwrap()["learning_profile_id"] =
+            serde_json::json!(expected_id);
+        assert_eq!(
+            expected_walk_forward_profile_identity(&candidate, strategy, &parameters).unwrap_err(),
+            "walk_forward_signal_profile_version_missing"
+        );
+        candidate.strategy_decision.as_mut().unwrap()["live_worker_profile_version"] =
+            serde_json::json!(7);
+        assert_eq!(
+            expected_walk_forward_profile_identity(&candidate, strategy, &parameters).unwrap(),
+            (expected_id, 7)
+        );
+    }
+
+    #[test]
     fn loss_cluster_is_scoped_to_profile_and_market_context_and_expires() {
         let mut settings = Settings::default();
         let mut candidate = signal("live-trade-flow", 0.8, 100_000);
@@ -2898,14 +3572,39 @@ mod signal_execution_budget_tests {
             key.clone(),
             vec![(99_999, -0.1), (99_998, -0.2), (99_997, -0.1)],
         );
+        settings
+            .recent_profile_context_returns
+            .insert(key.clone(), vec![(99_999, -0.1), (99_998, -0.2)]);
+        assert!(!has_recent_profile_loss_cluster(
+            &candidate, &settings, 100_000
+        ));
+        settings.recent_profile_context_returns.insert(
+            key.clone(),
+            vec![(99_999, -0.1), (99_998, -0.2), (99_997, -0.1)],
+        );
         assert!(has_recent_profile_loss_cluster(
             &candidate, &settings, 100_000
         ));
+        settings
+            .recent_profile_context_returns
+            .insert(key.clone(), vec![(100_000, -0.1); 3]);
+        assert!(has_recent_profile_loss_cluster(
+            &candidate,
+            &settings,
+            100_000 + LOSS_CLUSTER_WINDOW_MS
+        ));
+        settings
+            .recent_profile_context_returns
+            .insert(key.clone(), vec![(99_999, -0.1); 3]);
         assert!(!has_recent_profile_loss_cluster(
             &candidate,
             &settings,
             100_000 + LOSS_CLUSTER_WINDOW_MS
         ));
+        settings.recent_profile_context_returns.insert(
+            key.clone(),
+            vec![(99_999, -0.1), (99_998, -0.2), (99_997, -0.1)],
+        );
         candidate.direction = "bearish".into();
         assert!(!has_recent_profile_loss_cluster(
             &candidate, &settings, 100_000

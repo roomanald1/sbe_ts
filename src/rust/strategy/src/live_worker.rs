@@ -1966,9 +1966,46 @@ fn walk_forward_evidence_for_signal(
     profile: &crate::LiveStrategyProfile,
     signal: &crate::StrategyMarketSignal,
 ) -> Option<crate::StrategyWalkForwardEvidence> {
-    crate::market_regime(signal)
-        .and_then(|regime| profile.walk_forward_evidence_by_regime.get(regime).cloned())
-        .or_else(|| profile.walk_forward_evidence.clone())
+    let Some(regime) = crate::market_regime(signal) else {
+        return profile
+            .walk_forward_evidence
+            .clone()
+            .filter(|evidence| evidence.evidence_contract_version < 3);
+    };
+    let direction = match signal.direction.as_str() {
+        "bullish" | "long" => "long",
+        "bearish" | "short" => "short",
+        _ => return None,
+    };
+    let key = format!("{regime}|direction:{direction}|horizon:strategy_exit_unconditioned");
+    if let Some(evidence) = profile.walk_forward_evidence_by_regime.get(&key) {
+        let lineage = evidence.validation_lineage.as_ref()?;
+        if evidence.evidence_contract_version == 3
+            && evidence.evidence_scope
+                == crate::StrategyWalkForwardEvidenceScope::ExactProfileRegime
+            && lineage.market_regime.as_deref() == Some(regime)
+            && lineage.direction.as_deref() == Some(direction)
+            && lineage.horizon_seconds.is_none()
+            && lineage.horizon_scope.as_deref() == Some("strategy_exit_unconditioned")
+        {
+            return Some(evidence.clone());
+        }
+        return None;
+    }
+
+    // Legacy aggregate evidence remains available only when no v3 certificate
+    // was selected. Version 3 evidence is never resolved through a fallback.
+    profile
+        .walk_forward_evidence_by_regime
+        .get(regime)
+        .filter(|evidence| evidence.evidence_contract_version < 3)
+        .cloned()
+        .or_else(|| {
+            profile
+                .walk_forward_evidence
+                .clone()
+                .filter(|evidence| evidence.evidence_contract_version < 3)
+        })
 }
 
 fn insight_update_key(update: &crate::StrategyInsightUpdate) -> String {
@@ -2817,6 +2854,7 @@ mod tests {
         );
         let signal = crate::StrategyMarketSignal {
             market_regime: Some("trend".into()),
+            direction: "bullish".into(),
             ..Default::default()
         };
         assert_eq!(
@@ -2832,6 +2870,51 @@ mod tests {
                 .sample_count,
             3
         );
+    }
+
+    #[test]
+    fn v3_profile_evidence_requires_exact_regime_direction_and_exit_scope_key() {
+        let mut profile = pushed_profile_set(1, "BTC-USDT").profiles.remove(0);
+        let evidence = crate::StrategyWalkForwardEvidence {
+            evidence_contract_version: 3,
+            evidence_scope: crate::StrategyWalkForwardEvidenceScope::ExactProfileRegime,
+            validation_lineage: Some(crate::StrategyWalkForwardValidationLineage {
+                schema_version: 3,
+                profile_id: Some(profile.profile_id.clone()),
+                profile_version: Some(profile.version),
+                market_regime: Some("trend".into()),
+                direction: Some("long".into()),
+                horizon_scope: Some("strategy_exit_unconditioned".into()),
+                ..Default::default()
+            }),
+            sample_count: 30,
+            ..Default::default()
+        };
+        profile.walk_forward_evidence_by_regime.insert(
+            "trend|direction:long|horizon:strategy_exit_unconditioned".into(),
+            evidence,
+        );
+        let matching = crate::StrategyMarketSignal {
+            direction: "bullish".into(),
+            market_regime: Some("trend".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            walk_forward_evidence_for_signal(&profile, &matching)
+                .unwrap()
+                .sample_count,
+            30
+        );
+        let wrong_direction = crate::StrategyMarketSignal {
+            direction: "bearish".into(),
+            ..matching.clone()
+        };
+        assert!(walk_forward_evidence_for_signal(&profile, &wrong_direction).is_none());
+        let wrong_regime = crate::StrategyMarketSignal {
+            market_regime: Some("range".into()),
+            ..matching
+        };
+        assert!(walk_forward_evidence_for_signal(&profile, &wrong_regime).is_none());
     }
 
     #[test]

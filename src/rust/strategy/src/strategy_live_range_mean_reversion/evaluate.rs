@@ -82,10 +82,17 @@ mod entry_gate_edges {
         let parameters = BTreeMap::from([("minimum_signal_strength".to_owned(), 0.3)]);
         for (direction, location, probability, expected) in [
             ("bullish", 0.12, 0.70, StrategyDecision::Enter),
+            ("bullish", 0.1199, 0.70, StrategyDecision::Enter),
             ("bullish", 0.1201, 0.70, StrategyDecision::Reject),
             ("bearish", 0.88, 0.70, StrategyDecision::Enter),
+            ("bearish", 0.8801, 0.70, StrategyDecision::Enter),
             ("bearish", 0.8799, 0.70, StrategyDecision::Reject),
+            ("bullish", 0.0, 0.70, StrategyDecision::Enter),
+            ("bullish", -0.001, 0.70, StrategyDecision::Reject),
+            ("bearish", 1.0, 0.70, StrategyDecision::Enter),
+            ("bearish", 1.001, 0.70, StrategyDecision::Reject),
             ("bullish", 0.12, 0.699, StrategyDecision::Reject),
+            ("bullish", 0.12, 0.701, StrategyDecision::Enter),
         ] {
             let signal = Signal {
                 symbol: "BTC-USDT".into(),

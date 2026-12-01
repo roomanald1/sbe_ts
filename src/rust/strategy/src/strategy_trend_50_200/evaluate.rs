@@ -162,6 +162,20 @@ mod tests {
                 .iter()
                 .all(|gate| gate.gate_id != "own_primary_sma")
         );
+
+        candidate.strategy_decision = Some(serde_json::json!({
+            "observed_close":null,
+            "primary_level":1.15,
+            "secondary_level":0.80
+        }));
+        let missing_close = StrategySignal::entry(&candidate, &parameters);
+        let measurements = entry_rejection_gate_measurements(&missing_close);
+        assert_eq!(measurements.len(), 2);
+        for gate in measurements {
+            assert_eq!(gate.observed, None, "{}", gate.gate_id);
+            assert_eq!(gate.status, "unavailable", "{}", gate.gate_id);
+            assert!(gate.required.is_finite(), "{}", gate.gate_id);
+        }
     }
 
     #[test]

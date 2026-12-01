@@ -185,8 +185,7 @@ fn live_profile_from_api(
         walk_forward_evidence_by_regime: walk_forward_evidence_by_regime_for_profile(
             settings,
             &profile_id,
-            &profile.symbol,
-            strategy,
+            version,
         ),
         profile_symbol: profile.symbol,
         version,
@@ -223,36 +222,86 @@ fn walk_forward_evidence_for_profile(
 fn walk_forward_evidence_by_regime_for_profile(
     settings: &Settings,
     profile_id: &str,
-    profile_symbol: &str,
-    strategy: Strategy,
+    profile_version: u64,
 ) -> BTreeMap<String, strategy::StrategyWalkForwardEvidence> {
-    ["range", "trend", "volatile", "mixed"]
-        .into_iter()
-        .filter_map(|regime| {
-            let exact = settings
-                .learned_walk_forward_evidence
-                .get(&format!("{profile_id}|regime:{regime}"))
-                .cloned();
-            let has_exact = exact.is_some();
-            let evidence = exact.or_else(|| {
-                settings
+    const REGIMES: [&str; 4] = ["range", "trend", "volatile", "mixed"];
+    const DIRECTIONS: [&str; 2] = ["long", "short"];
+    const HORIZON_SCOPES: [&str; 5] = [
+        "strategy_exit_unconditioned",
+        "fixed_seconds:60",
+        "fixed_seconds:300",
+        "fixed_seconds:900",
+        "fixed_seconds:3600",
+    ];
+    let mut evidence_by_context = BTreeMap::new();
+    for regime in REGIMES {
+        for direction in DIRECTIONS {
+            for horizon_scope in HORIZON_SCOPES {
+                let source_key = format!(
+                    "{profile_id}|regime:{regime}|direction:{direction}|horizon:{horizon_scope}"
+                );
+                let Some(mut evidence) = settings
                     .learned_walk_forward_evidence
-                    .get(&format!("{profile_symbol}|{}|regime:{regime}", strategy.as_str()))
+                    .get(&source_key)
                     .cloned()
-                    .map(|mut evidence| {
-                        evidence.evidence_scope = strategy::StrategyWalkForwardEvidenceScope::SymbolStrategyRegimeFallback;
-                        evidence
-                    })
-            })?;
-            if has_exact {
-                let mut evidence = evidence;
-                evidence.evidence_scope = strategy::StrategyWalkForwardEvidenceScope::ExactProfileRegime;
-                Some((regime.to_owned(), evidence))
-            } else {
-                Some((regime.to_owned(), evidence))
+                else {
+                    continue;
+                };
+                let Some(lineage) = evidence.validation_lineage.as_ref() else {
+                    continue;
+                };
+                let valid_source_lineage_digest = lineage
+                    .source_lineage_sha256
+                    .as_deref()
+                    .is_some_and(|digest| {
+                        digest.len() == 71
+                            && digest.starts_with("sha256:")
+                            && digest[7..]
+                                .bytes()
+                                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+                    });
+                if evidence.evidence_contract_version < 3
+                    || lineage.schema_version != 3
+                    || lineage.profile_id.as_deref() != Some(profile_id)
+                    || lineage.profile_version != Some(profile_version)
+                    || lineage.cost_evidence_class.as_deref()
+                        != Some("source_backed_modeled_counterfactual_spot")
+                    || lineage
+                        .source_certificate_id
+                        .as_deref()
+                        .is_none_or(str::is_empty)
+                    || !valid_source_lineage_digest
+                    || lineage.market_regime.as_deref() != Some(regime)
+                    || lineage.direction.as_deref() != Some(direction)
+                    || lineage.horizon_scope.as_deref() != Some(horizon_scope)
+                    || (horizon_scope == "strategy_exit_unconditioned"
+                        && lineage.horizon_seconds.is_some())
+                    || (horizon_scope.starts_with("fixed_seconds:")
+                        && lineage.horizon_seconds
+                            != horizon_scope
+                                .strip_prefix("fixed_seconds:")
+                                .and_then(|seconds| seconds.parse::<u64>().ok()))
+                    || evidence.history_coverage != strategy::StrategyWalkForwardCoverage::Complete
+                    || evidence.cost_coverage != strategy::StrategyWalkForwardCoverage::Complete
+                    || evidence.search_family_coverage
+                        != strategy::StrategyWalkForwardCoverage::Complete
+                    || evidence.final_holdout_status
+                        != strategy::StrategyWalkForwardValidationStatus::Validated
+                    || evidence.independence_status
+                        != strategy::StrategyWalkForwardValidationStatus::Validated
+                {
+                    continue;
+                }
+                evidence.evidence_scope =
+                    strategy::StrategyWalkForwardEvidenceScope::ExactProfileRegime;
+                evidence_by_context.insert(
+                    format!("{regime}|direction:{direction}|horizon:{horizon_scope}"),
+                    evidence,
+                );
             }
-        })
-        .collect()
+        }
+    }
+    evidence_by_context
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -431,8 +480,7 @@ fn build_live_strategy_profile_set(
         profile.walk_forward_evidence_by_regime = walk_forward_evidence_by_regime_for_profile(
             settings,
             &profile.profile_id,
-            &profile.profile_symbol,
-            strategy,
+            profile.version,
         );
     }
     let open_positions = settings
@@ -491,8 +539,10 @@ fn build_live_strategy_profile_set(
                     walk_forward_evidence_by_regime: walk_forward_evidence_by_regime_for_profile(
                         settings,
                         &profile_id,
-                        profile_symbol,
-                        strategy,
+                        decision
+                            .and_then(|value| value.get("learning_profile_version"))
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or_default(),
                     ),
                 });
             }
@@ -704,8 +754,7 @@ async fn get_decision_parameters(
             profile.walk_forward_evidence_by_regime = walk_forward_evidence_by_regime_for_profile(
                 &settings,
                 &profile_id,
-                &profile.symbol,
-                profile_strategy,
+                profile.profile_version.unwrap_or_default(),
             );
         }
         (
@@ -960,7 +1009,9 @@ async fn get_compact_decision_parameters(
                         &settings, &symbol, &symbol, *strategy,
                     ),
                     walk_forward_evidence_by_regime: walk_forward_evidence_by_regime_for_profile(
-                        &settings, &symbol, &symbol, *strategy,
+                        &settings,
+                        &symbol,
+                        learned.map_or(0, |profile| profile.version),
                     ),
                     evidence_readiness: profile_evidence_readiness(
                         &symbol,
@@ -1124,8 +1175,7 @@ async fn get_daily_strategy_parameters(
         profile.walk_forward_evidence_by_regime = walk_forward_evidence_by_regime_for_profile(
             &settings,
             &profile.symbol,
-            &profile.symbol,
-            profile_strategy,
+            profile.profile_version.unwrap_or_default(),
         );
     }
     Json(DailyStrategyParametersResponse { strategy_profiles })
@@ -1356,6 +1406,41 @@ mod decision_profile_tests {
         }
     }
 
+    fn exact_context_certificate(
+        profile_id: &str,
+        profile_version: u64,
+        regime: &str,
+        direction: &str,
+        horizon_scope: &str,
+        samples: usize,
+    ) -> strategy::StrategyWalkForwardEvidence {
+        let horizon_seconds = horizon_scope
+            .strip_prefix("fixed_seconds:")
+            .and_then(|seconds| seconds.parse::<u64>().ok());
+        let mut evidence = evidence(samples);
+        evidence.evidence_contract_version = 3;
+        evidence.history_coverage = strategy::StrategyWalkForwardCoverage::Complete;
+        evidence.cost_coverage = strategy::StrategyWalkForwardCoverage::Complete;
+        evidence.search_family_coverage = strategy::StrategyWalkForwardCoverage::Complete;
+        evidence.final_holdout_status = strategy::StrategyWalkForwardValidationStatus::Validated;
+        evidence.independence_status = strategy::StrategyWalkForwardValidationStatus::Validated;
+        evidence.point_in_time_cutoff_timestamp_ms = Some(9);
+        evidence.validation_lineage = Some(strategy::StrategyWalkForwardValidationLineage {
+            schema_version: 3,
+            profile_id: Some(profile_id.to_owned()),
+            profile_version: Some(profile_version),
+            cost_evidence_class: Some("source_backed_modeled_counterfactual_spot".into()),
+            market_regime: Some(regime.to_owned()),
+            direction: Some(direction.to_owned()),
+            horizon_seconds,
+            horizon_scope: Some(horizon_scope.to_owned()),
+            source_certificate_id: Some("certificate-1".into()),
+            source_lineage_sha256: Some(format!("sha256:{}", "4".repeat(64))),
+            ..Default::default()
+        });
+        evidence
+    }
+
     fn readiness_parameters() -> BTreeMap<String, f64> {
         Strategy::LiveMomentum
             .parameter_specs()
@@ -1538,7 +1623,7 @@ mod decision_profile_tests {
     }
 
     #[test]
-    fn live_profile_regime_evidence_prefers_exact_profile_then_symbol_and_strategy() {
+    fn live_profile_context_evidence_requires_exact_profile_regime_direction_and_horizon() {
         let profile_id = strategy::profile_id(
             "BTC-USDT",
             Strategy::LiveMomentum.as_str(),
@@ -1547,35 +1632,52 @@ mod decision_profile_tests {
         let mut settings = Settings::default();
         settings
             .learned_walk_forward_evidence
-            .insert("BTC-USDT|live-momentum|regime:trend".into(), evidence(7));
-        settings
-            .learned_walk_forward_evidence
-            .insert(format!("{profile_id}|regime:trend"), evidence(11));
-        let by_regime = walk_forward_evidence_by_regime_for_profile(
-            &settings,
-            &profile_id,
-            "BTC-USDT",
-            Strategy::LiveMomentum,
+            .insert(
+                "BTC-USDT|live-momentum|regime:trend|direction:long|horizon:strategy_exit_unconditioned"
+                    .into(),
+                exact_context_certificate(
+                    &profile_id,
+                    7,
+                    "trend",
+                    "long",
+                    "strategy_exit_unconditioned",
+                    7,
+                ),
+            );
+        settings.learned_walk_forward_evidence.insert(
+            format!("{profile_id}|regime:trend|direction:long|horizon:strategy_exit_unconditioned"),
+            exact_context_certificate(
+                &profile_id,
+                6,
+                "trend",
+                "long",
+                "strategy_exit_unconditioned",
+                11,
+            ),
         );
-        assert_eq!(by_regime["trend"].sample_count, 11);
+        assert!(walk_forward_evidence_by_regime_for_profile(&settings, &profile_id, 7).is_empty());
+
+        settings.learned_walk_forward_evidence.insert(
+            format!("{profile_id}|regime:trend|direction:long|horizon:strategy_exit_unconditioned"),
+            exact_context_certificate(
+                &profile_id,
+                7,
+                "trend",
+                "long",
+                "strategy_exit_unconditioned",
+                11,
+            ),
+        );
+        let context_key = "trend|direction:long|horizon:strategy_exit_unconditioned";
+        let by_context = walk_forward_evidence_by_regime_for_profile(&settings, &profile_id, 7);
+        assert_eq!(by_context[context_key].sample_count, 11);
         assert_eq!(
-            by_regime["trend"].evidence_scope,
+            by_context[context_key].evidence_scope,
             strategy::StrategyWalkForwardEvidenceScope::ExactProfileRegime
         );
-
-        settings
-            .learned_walk_forward_evidence
-            .remove(&format!("{profile_id}|regime:trend"));
-        let by_regime = walk_forward_evidence_by_regime_for_profile(
-            &settings,
-            &profile_id,
-            "BTC-USDT",
-            Strategy::LiveMomentum,
-        );
-        assert_eq!(by_regime["trend"].sample_count, 7);
-        assert_eq!(
-            by_regime["trend"].evidence_scope,
-            strategy::StrategyWalkForwardEvidenceScope::SymbolStrategyRegimeFallback
+        assert!(!by_context.contains_key("trend"));
+        assert!(
+            !by_context.contains_key("trend|direction:short|horizon:strategy_exit_unconditioned")
         );
 
         settings

@@ -13,7 +13,34 @@ async fn receive_scout_markout(
     let Some(instance) = instance else {
         return Ok(StatusCode::NO_CONTENT);
     };
-    let observation = scout_markout_observation(&instance, &markout);
+    let mut observation = scout_markout_observation(&instance, &markout);
+    if let Some(observation) = observation.as_mut() {
+        let quote_path = fetch_scout_source_quote_path(&markout).await;
+        let entry_at = quote_path["entryQuote"]["timestampMs"]
+            .as_u64()
+            .unwrap_or(markout.signal_timestamp_ms);
+        let exit_at = quote_path["exitQuote"]["timestampMs"]
+            .as_u64()
+            .unwrap_or(markout.evaluated_timestamp_ms);
+        let quote_currency = markout.symbol.split_once('-').map(|(_, quote)| quote);
+        let quote_fx_path =
+            if let Some(currency) = quote_currency.filter(|currency| *currency != "USD") {
+                let mut fx_markout = markout.clone();
+                fx_markout.symbol = format!("{currency}-USD");
+                fetch_scout_source_quote_path(&fx_markout).await
+            } else {
+                serde_json::json!({
+                    "schemaVersion": 1,
+                    "status": "not_required",
+                    "currency": "USD",
+                    "reason": "quote_currency_is_usd"
+                })
+            };
+        observation["sourceQuotePath"] = quote_path;
+        observation["quoteFxPath"] = quote_fx_path;
+        observation["modeledExecutionCostEvidence"] =
+            fetch_scout_modeled_fee_evidence(&markout.symbol, entry_at, exit_at).await;
+    }
     let observation_valid = observation.is_some();
     if let Some(observation) = observation {
         record_scout_markout_observation(&service, &markout.decision_id, observation).await?;
@@ -28,6 +55,389 @@ async fn receive_scout_markout(
         return receive_scout_horizon_outcome(&service, outcome).await;
     }
     receive_scout_outcome(State(service), Json(outcome)).await
+}
+
+async fn fetch_scout_source_quote_path(markout: &ScoutMarkoutRequest) -> serde_json::Value {
+    let unavailable = |reason: &str| {
+        serde_json::json!({
+            "schemaVersion": 1,
+            "status": "unavailable",
+            "reason": reason,
+            "symbol": markout.symbol,
+            "entryQuote": null,
+            "exitQuote": null,
+            "coverage": null,
+        })
+    };
+    let Some(endpoint) = std::env::var("PAPER_EXCHANGE_RSOCKET_URL")
+        .ok()
+        .filter(|value| value.starts_with("ws://") || value.starts_with("wss://"))
+    else {
+        return unavailable("paper_exchange_endpoint_missing_or_invalid");
+    };
+    let mut after_cursor = 0_i64;
+    let mut evidence = Vec::new();
+    let mut contract = None;
+    let mut retention_ms = None;
+    let mut sample_interval_ms = None;
+    let mut freshness_max_age_ms = None;
+    let mut truncated = false;
+    for page_index in 0..128 {
+        let response = strategies::request_scout_service_route_with_timeouts(
+            &endpoint,
+            &strategies::ScoutCoordinatorRouteCommand {
+                request_id: format!(
+                    "scout-mark-path:{}:{}:{page_index}",
+                    markout.decision_id, markout.evaluated_timestamp_ms
+                ),
+                strategy: None,
+                method: strategies::ScoutWorkerHttpMethod::Get,
+                path: format!(
+                    "/internal/market-mark-evidence?symbol={}&after_cursor={after_cursor}&limit=500",
+                    markout.symbol
+                ),
+                payload: serde_json::Value::Null,
+            },
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(3),
+        )
+        .await;
+        let Ok(response) = response else {
+            return unavailable("paper_exchange_market_mark_evidence_request_failed");
+        };
+        if !(200..300).contains(&response.status) {
+            return unavailable("paper_exchange_market_mark_evidence_request_rejected");
+        }
+        let body = response.body;
+        let Some(rows) = body["evidence"].as_array() else {
+            return unavailable("paper_exchange_market_mark_evidence_malformed");
+        };
+        let (
+            Some(contract_version),
+            Some(page_retention),
+            Some(page_interval),
+            Some(page_freshness),
+        ) = (
+            body["contract_version"].as_u64(),
+            body["retention_ms"].as_u64(),
+            body["sample_interval_ms"].as_u64(),
+            body["freshness_max_age_ms"].as_u64(),
+        )
+        else {
+            return unavailable("paper_exchange_market_mark_evidence_contract_missing");
+        };
+        if contract.is_some_and(|value| value != contract_version)
+            || retention_ms.is_some_and(|value| value != page_retention)
+            || sample_interval_ms.is_some_and(|value| value != page_interval)
+            || freshness_max_age_ms.is_some_and(|value| value != page_freshness)
+        {
+            return unavailable("paper_exchange_market_mark_evidence_contract_changed_during_scan");
+        }
+        contract = Some(contract_version);
+        retention_ms = Some(page_retention);
+        sample_interval_ms = Some(page_interval);
+        freshness_max_age_ms = Some(page_freshness);
+        evidence.extend(rows.iter().cloned());
+        if body["has_more"] != true {
+            break;
+        }
+        let Some(next_cursor) = body["next_cursor"]
+            .as_i64()
+            .filter(|cursor| *cursor > after_cursor)
+        else {
+            truncated = true;
+            break;
+        };
+        after_cursor = next_cursor;
+        if page_index == 127 {
+            truncated = true;
+        }
+    }
+    evidence.sort_by(|left, right| {
+        left["evidence_cursor"]
+            .as_i64()
+            .cmp(&right["evidence_cursor"].as_i64())
+    });
+    let valid_rows = evidence.iter().all(|row| {
+        row["symbol"].as_str() == Some(markout.symbol.as_str())
+            && row["source_epoch"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+            && row["source_cursor"]
+                .as_u64()
+                .is_some_and(|cursor| cursor > 0)
+            && row["source_record_id"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+            && row["quote_timestamp_ms"].as_u64().is_some()
+            && row["bid"]
+                .as_f64()
+                .is_some_and(|value| value.is_finite() && value > 0.0)
+            && row["ask"].as_f64().is_some_and(|value| {
+                value.is_finite() && value >= row["bid"].as_f64().unwrap_or_default()
+            })
+    });
+    let freshness = freshness_max_age_ms.unwrap_or_default();
+    let quote_before = |timestamp: u64| {
+        evidence
+            .iter()
+            .filter(|row| {
+                row["quote_timestamp_ms"]
+                    .as_u64()
+                    .is_some_and(|time| time <= timestamp)
+            })
+            .max_by_key(|row| row["quote_timestamp_ms"].as_u64().unwrap_or_default())
+            .filter(|row| {
+                row["quote_timestamp_ms"]
+                    .as_u64()
+                    .is_some_and(|time| timestamp.saturating_sub(time) <= freshness)
+            })
+    };
+    let entry_source = quote_before(markout.signal_timestamp_ms);
+    let exit_source = quote_before(markout.evaluated_timestamp_ms);
+    let (Some(entry_source), Some(exit_source)) = (entry_source, exit_source) else {
+        return unavailable("source_quote_missing_or_stale_at_entry_or_exit");
+    };
+    let entry_quote = serde_json::json!({
+        "sourceSystem": "paper_exchange.market_mark_evidence",
+        "sourceEpoch": entry_source["source_epoch"],
+        "sourceCursor": entry_source["source_cursor"],
+        "sourceRecordId": entry_source["source_record_id"],
+        "evidenceCursor": entry_source["evidence_cursor"],
+        "timestampMs": entry_source["quote_timestamp_ms"],
+        "bid": entry_source["bid"],
+        "ask": entry_source["ask"],
+    });
+    let exit_quote = serde_json::json!({
+        "sourceSystem": "paper_exchange.market_mark_evidence",
+        "sourceEpoch": exit_source["source_epoch"],
+        "sourceCursor": exit_source["source_cursor"],
+        "sourceRecordId": exit_source["source_record_id"],
+        "evidenceCursor": exit_source["evidence_cursor"],
+        "timestampMs": exit_source["quote_timestamp_ms"],
+        "bid": exit_source["bid"],
+        "ask": exit_source["ask"],
+    });
+    let entry_time = entry_source["quote_timestamp_ms"]
+        .as_u64()
+        .unwrap_or_default();
+    let exit_time = exit_source["quote_timestamp_ms"]
+        .as_u64()
+        .unwrap_or_default();
+    let path_rows = evidence
+        .iter()
+        .filter(|row| {
+            row["quote_timestamp_ms"]
+                .as_u64()
+                .is_some_and(|time| time >= entry_time && time <= exit_time)
+        })
+        .collect::<Vec<_>>();
+    let path_epochs = path_rows
+        .iter()
+        .filter_map(|row| row["source_epoch"].as_str())
+        .collect::<std::collections::BTreeSet<_>>();
+    let maximum_gap_ms = path_rows
+        .windows(2)
+        .filter_map(|pair| {
+            pair[0]["quote_timestamp_ms"]
+                .as_u64()
+                .zip(pair[1]["quote_timestamp_ms"].as_u64())
+                .map(|(left, right)| right.saturating_sub(left))
+        })
+        .max()
+        .unwrap_or_default();
+    let event_ids = path_rows
+        .iter()
+        .filter_map(|row| row["source_record_id"].as_str())
+        .collect::<Vec<_>>();
+    let event_id_bytes = serde_json::to_vec(&event_ids).unwrap_or_default();
+    let digest = format!("sha256:{:x}", sha2::Sha256::digest(&event_id_bytes));
+    const MAX_RETAINED_QUOTE_PATH_EVENTS: usize = 1_024;
+    let retained_path_complete = path_rows.len() <= MAX_RETAINED_QUOTE_PATH_EVENTS;
+    let source_events = if retained_path_complete {
+        path_rows
+            .iter()
+            .map(|row| {
+                serde_json::json!({
+                    "sourceSystem": "paper_exchange.market_mark_evidence",
+                    "sourceEpoch": row["source_epoch"],
+                    "sourceCursor": row["source_cursor"],
+                    "sourceRecordId": row["source_record_id"],
+                    "timestampMs": row["quote_timestamp_ms"],
+                    "bid": row["bid"],
+                    "ask": row["ask"],
+                })
+            })
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let entry_epoch = entry_source["source_epoch"].as_str();
+    let start_cursor = path_rows
+        .first()
+        .and_then(|row| row["source_cursor"].as_u64());
+    let end_cursor = path_rows
+        .last()
+        .and_then(|row| row["source_cursor"].as_u64());
+    let source_path_complete = !truncated
+        && valid_rows
+        && contract == Some(1)
+        && retention_ms.is_some_and(|value| value > 0)
+        && sample_interval_ms.is_some_and(|value| value > 0)
+        && freshness > 0
+        && path_epochs.len() == 1
+        && entry_epoch.is_some_and(|epoch| exit_source["source_epoch"] == epoch)
+        && start_cursor
+            .zip(end_cursor)
+            .is_some_and(|(start, end)| start <= end)
+        && maximum_gap_ms
+            <= sample_interval_ms
+                .unwrap_or_default()
+                .saturating_add(freshness)
+        && !path_rows.is_empty()
+        && retained_path_complete
+        && event_ids.len() == path_rows.len();
+    serde_json::json!({
+        "schemaVersion": 1,
+        "status": if source_path_complete { "complete" } else { "partial" },
+        "symbol": markout.symbol,
+        "sourceSystem": "paper_exchange.market_mark_evidence",
+        "sourceEpoch": entry_epoch,
+        "entryQuote": entry_quote,
+        "exitQuote": exit_quote,
+        "sourceEvents": source_events,
+        "coverage": {
+            "sourceEpoch": entry_epoch,
+            "sourceCursorStart": start_cursor,
+            "sourceCursorEnd": end_cursor,
+            "evidenceCursorStart": path_rows.first().map(|row| row["evidence_cursor"].clone()),
+            "evidenceCursorEnd": path_rows.last().map(|row| row["evidence_cursor"].clone()),
+            "eventCount": path_rows.len(),
+            "sourceEventIdsSha256": digest,
+            "maximumGapMs": maximum_gap_ms,
+            "sampleIntervalMs": sample_interval_ms,
+            "freshnessMaxAgeMs": freshness_max_age_ms,
+            "pagesComplete": !truncated,
+            "sourceEpochSetSize": path_epochs.len(),
+        },
+    })
+}
+
+async fn fetch_scout_modeled_fee_evidence(
+    symbol: &str,
+    entry_at_utc_ms: u64,
+    exit_at_utc_ms: u64,
+) -> serde_json::Value {
+    async fn fee_schedule_at(symbol: &str, at_utc_ms: u64) -> serde_json::Value {
+        let unavailable = |reason: &str| {
+            serde_json::json!({
+                "status": "unavailable",
+                "reason": reason,
+                "requestedAtUtcMs": at_utc_ms,
+                "snapshot": null,
+            })
+        };
+        let Some(endpoint) = std::env::var("PAPER_EXCHANGE_RSOCKET_URL")
+            .ok()
+            .filter(|value| value.starts_with("ws://") || value.starts_with("wss://"))
+        else {
+            return unavailable("paper_exchange_endpoint_missing_or_invalid");
+        };
+        let response = strategies::request_scout_service_route_with_timeouts(
+            &endpoint,
+            &strategies::ScoutCoordinatorRouteCommand {
+                request_id: format!("scout-fee-schedule:{symbol}:{at_utc_ms}"),
+                strategy: None,
+                method: strategies::ScoutWorkerHttpMethod::Get,
+                path: format!(
+                    "/internal/financial/fee-schedules?symbols={symbol}&at_utc_ms={at_utc_ms}"
+                ),
+                payload: serde_json::Value::Null,
+            },
+            std::time::Duration::from_secs(3),
+            std::time::Duration::from_secs(3),
+        )
+        .await;
+        let Ok(response) = response else {
+            return unavailable("paper_exchange_fee_schedule_request_failed");
+        };
+        if !(200..300).contains(&response.status) {
+            return unavailable("paper_exchange_fee_schedule_request_rejected");
+        }
+        let schedules = response.body["schedules"].as_array();
+        let Some(entries) = schedules else {
+            return unavailable("paper_exchange_fee_schedule_snapshot_malformed");
+        };
+        let matching = entries
+            .iter()
+            .filter(|entry| entry["symbol"].as_str() == Some(symbol))
+            .collect::<Vec<_>>();
+        if matching.len() != 1
+            || response.body["captured_at_utc_ms"].as_u64() != Some(at_utc_ms)
+            || response.body["schema_version"].as_str().is_none()
+            || response.body["ledger_epoch"]
+                .as_str()
+                .is_none_or(|epoch| epoch.trim().is_empty())
+        {
+            return unavailable("paper_exchange_fee_schedule_snapshot_scope_mismatch");
+        }
+        let entry = matching[0];
+        let source_cursor = entry["source_cursor"].as_u64();
+        let observed_max_cursor = response.body["observed_max_cursor"].as_u64();
+        let exact_source = entry["status"] == "matched"
+            && entry["source_epoch"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+            && entry["source_epoch"] == response.body["ledger_epoch"]
+            && source_cursor.is_some_and(|cursor| {
+                cursor > 0 && observed_max_cursor.is_some_and(|max| cursor <= max)
+            })
+            && entry["source_record_id"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+            && entry["source_timestamp_utc_ms"]
+                .as_u64()
+                .is_some_and(|timestamp| timestamp <= at_utc_ms)
+            && entry["fee_schedule_id"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+            && entry["fee_schedule_version"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+            && entry["instrument_class"].as_str() == Some("spot")
+            && entry["fee_currency_convention"].as_str() == Some("quote")
+            && entry["taker_rate"]
+                .as_f64()
+                .is_some_and(|rate| rate.is_finite() && rate >= 0.0)
+            && entry["effective_from_utc_ms"]
+                .as_u64()
+                .is_some_and(|start| start <= at_utc_ms)
+            && entry.get("effective_to_utc_ms").is_some_and(|end| {
+                end.is_null() || end.as_u64().is_some_and(|end| at_utc_ms < end)
+            });
+        if !exact_source {
+            return unavailable("paper_exchange_fee_schedule_source_lineage_incomplete");
+        }
+        serde_json::json!({
+            "status": "matched",
+            "requestedAtUtcMs": at_utc_ms,
+            "snapshot": response.body,
+            "schedule": entry,
+        })
+    }
+
+    let (entry, exit) = tokio::join!(
+        fee_schedule_at(symbol, entry_at_utc_ms),
+        fee_schedule_at(symbol, exit_at_utc_ms),
+    );
+    let matched = entry["status"] == "matched" && exit["status"] == "matched";
+    serde_json::json!({
+        "schemaVersion": 1,
+        "model": "paper_exchange_spot_taker_quote_path_v1",
+        "status": if matched { "fee_schedule_lineage_complete" } else { "partial" },
+        "entry": entry,
+        "exit": exit,
+    })
 }
 
 fn scout_horizon_is_timely(markout: &ScoutMarkoutRequest) -> bool {
@@ -324,30 +734,36 @@ async fn receive_scout_outcome(
     Json(outcome): Json<ScoutOutcomeRequest>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     let tested = validate_scout_outcome(&outcome)?;
+    let mut projection_changed = false;
     {
         let mut state = service.scout.data.lock().await;
         let outcome_key = scout_outcome_idempotency_key(&outcome);
         if !state.seen.contains(&outcome_key)
             && !scout_record_exists(&service.scout.path, "seen", &outcome_key)?
         {
+            // Build the new close state off to the side. A failed durable write
+            // must leave the live idempotency key and instance open so the
+            // same outcome can be retried safely.
+            let mut candidate = state.clone();
             let mut changed_records = BTreeSet::from([
                 format!("outcomes@{outcome_key}"),
                 format!("scout_instances@{}", outcome.decision_id),
                 format!("seen@{outcome_key}"),
             ]);
             if let Some(event) = learning_outcome_event(&outcome, &tested) {
-                if !outbox_has_learning(&state, &event) {
-                    state.outbox.push(ScoutOutboxItem::Learning(event));
+                if !outbox_has_learning(&candidate, &event) {
+                    candidate.outbox.push(ScoutOutboxItem::Learning(event));
                 }
             }
-            let (paired_updates, paired_ids) = record_paired_scout_outcome(&mut state, &outcome);
+            let (paired_updates, paired_ids) =
+                record_paired_scout_outcome(&mut candidate, &outcome);
             for comparison_id in paired_ids {
                 changed_records.insert(format!("pairs@{comparison_id}"));
             }
-            insert_scout_outcome(&mut state, outcome_key.clone(), outcome.clone());
-            ensure_scout_instance_loaded(&mut state, &service.scout.path, &outcome.decision_id)
+            insert_scout_outcome(&mut candidate, outcome_key.clone(), outcome.clone());
+            ensure_scout_instance_loaded(&mut candidate, &service.scout.path, &outcome.decision_id)
                 .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-            if let Some(instance) = state.scout_instances.get_mut(&outcome.decision_id) {
+            if let Some(instance) = candidate.scout_instances.get_mut(&outcome.decision_id) {
                 instance["scout_net_return_percent"] =
                     serde_json::json!(outcome.net_return_percent);
                 instance["scout_evaluated_timestamp_ms"] =
@@ -356,13 +772,13 @@ async fn receive_scout_outcome(
             }
             for (variant_id, delta) in paired_updates {
                 changed_records.insert(format!("scout_instances@{variant_id}"));
-                ensure_scout_instance_loaded(&mut state, &service.scout.path, &variant_id)
+                ensure_scout_instance_loaded(&mut candidate, &service.scout.path, &variant_id)
                     .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-                if let Some(instance) = state.scout_instances.get_mut(&variant_id) {
+                if let Some(instance) = candidate.scout_instances.get_mut(&variant_id) {
                     instance["paired_delta_percent"] = serde_json::json!(delta);
                 }
             }
-            trim_scout_outcome_cache(&mut state);
+            trim_scout_outcome_cache(&mut candidate);
             if !outcome.sample_group_id.is_empty() {
                 changed_records.insert(format!(
                     "scout_sample_active_scenarios@{}",
@@ -370,7 +786,7 @@ async fn receive_scout_outcome(
                 ));
                 changed_records.insert(format!("scout_plan_profiles@{}", outcome.sample_group_id));
                 changed_records.insert(format!("scout_active_audits@{}", outcome.sample_group_id));
-                let finished = state
+                let finished = candidate
                     .scout_sample_active_scenarios
                     .get_mut(&outcome.sample_group_id)
                     .is_some_and(|scenarios| {
@@ -381,19 +797,23 @@ async fn receive_scout_outcome(
                         scenarios.is_empty()
                     });
                 if finished {
-                    state
+                    candidate
                         .scout_sample_active_scenarios
                         .remove(&outcome.sample_group_id);
-                    state.scout_plan_profiles.remove(&outcome.sample_group_id);
-                    state.scout_active_audits.remove(&outcome.sample_group_id);
+                    candidate
+                        .scout_plan_profiles
+                        .remove(&outcome.sample_group_id);
+                    candidate
+                        .scout_active_audits
+                        .remove(&outcome.sample_group_id);
                 }
             }
-            state.scout_lifecycle_updated_at_ms =
-                state.scout_lifecycle_updated_at_ms.max(scout_now_ms());
-            state.seen.insert(outcome_key.clone());
-            while state.seen.len() > 100_000 {
-                if let Some(oldest) = state.seen.iter().next().cloned() {
-                    state.seen.remove(&oldest);
+            candidate.scout_lifecycle_updated_at_ms =
+                candidate.scout_lifecycle_updated_at_ms.max(scout_now_ms());
+            candidate.seen.insert(outcome_key.clone());
+            while candidate.seen.len() > 100_000 {
+                if let Some(oldest) = candidate.seen.iter().next().cloned() {
+                    candidate.seen.remove(&oldest);
                     changed_records.insert(format!("seen@{oldest}"));
                 }
             }
@@ -403,8 +823,16 @@ async fn receive_scout_outcome(
                 .iter()
                 .map(String::as_str)
                 .collect::<Vec<_>>();
-            persist_scout_state(&service.scout.path, &state, &changed_sections)?;
+            persist_scout_state(&service.scout.path, &candidate, &changed_sections)?;
+            *state = candidate;
+            projection_changed = true;
         }
+    }
+    if projection_changed {
+        // The durable outcome and its updated Scout instance are now visible
+        // to report readers. Evict cached open/resolved projections only after
+        // persistence succeeds so a failed write cannot fabricate a transition.
+        service.scout_outcomes_cache.lock().await.clear();
     }
     schedule_scout_outbox_flush(&service);
     Ok(StatusCode::NO_CONTENT)
@@ -2400,9 +2828,35 @@ fn add_portfolio_instance_index_entry(
 fn insert_scout_instance(
     state: &mut PersistedState,
     decision_id: &str,
-    instance: serde_json::Value,
+    mut instance: serde_json::Value,
 ) {
+    let configuration = scout_portfolio_configuration_evidence(&state.scout_configuration);
+    instance["scout_portfolio_configuration"] = configuration.clone();
+    instance["scout_portfolio_config_hash"] = configuration["configHash"].clone();
+    instance["scout_portfolio_capital_model"] = configuration["capitalModel"].clone();
+    instance["scout_portfolio_capital_usd"] = configuration["capitalUsd"].clone();
     cache_scout_instance(state, decision_id, instance);
+}
+
+fn scout_portfolio_configuration_evidence(config: &ScoutConfiguration) -> serde_json::Value {
+    let config_value = serde_json::to_value(config).unwrap_or(serde_json::Value::Null);
+    let config_bytes = serde_json::to_vec(&config_value).unwrap_or_default();
+    let config_hash = format!("sha256:{:x}", sha2::Sha256::digest(&config_bytes));
+    let capital_usd = (config.max_active_positions > 0
+        && config.max_sample_notional.is_finite()
+        && config.max_sample_notional > 0.0)
+        .then(|| config.max_active_positions as f64 * config.max_sample_notional)
+        .filter(|capital| capital.is_finite() && *capital > 0.0);
+    serde_json::json!({
+        "schemaVersion": 1,
+        "status": if capital_usd.is_some() { "complete" } else { "unavailable" },
+        "capitalModel": "max_active_positions_x_max_sample_notional_usd_v1",
+        "capitalUsd": capital_usd,
+        "maxActivePositions": config.max_active_positions,
+        "maxSampleNotionalUsd": config.max_sample_notional,
+        "configHash": config_hash,
+        "configuration": config_value,
+    })
 }
 
 fn compact_scout_instance(instance: &serde_json::Value) -> serde_json::Value {
@@ -2412,6 +2866,7 @@ fn compact_scout_instance(instance: &serde_json::Value) -> serde_json::Value {
         "source_learning_profile_id",
         "source_learning_profile_version",
         "symbol",
+        "market_regime",
         "direction",
         "timestamp",
         "signal_timestamp",
@@ -2420,6 +2875,10 @@ fn compact_scout_instance(instance: &serde_json::Value) -> serde_json::Value {
         "scout_entry_bid",
         "scout_entry_ask",
         "scout_notional_usd",
+        "scout_portfolio_configuration",
+        "scout_portfolio_config_hash",
+        "scout_portfolio_capital_model",
+        "scout_portfolio_capital_usd",
         "scout_learning_context",
         "scout_sample_group_id",
         "scout_exit_scenario",
@@ -3838,6 +4297,38 @@ fn live_scout_feature_signal(
 #[cfg(test)]
 mod scout_markout_instance_tests {
     use super::*;
+
+    #[test]
+    fn scout_instance_binds_modeled_capital_to_exact_configuration_hash() {
+        let mut state = PersistedState::default();
+        let expected_capital = state.scout_configuration.max_active_positions as f64
+            * state.scout_configuration.max_sample_notional;
+        let original = scout_portfolio_configuration_evidence(&state.scout_configuration);
+        let mut instance = serde_json::json!({
+            "decision_id":"portfolio-model-instance",
+            "scout_notional_usd":100.0,
+            "symbol":"BTC-USDT"
+        });
+        insert_scout_instance(&mut state, "portfolio-model-instance", instance.clone());
+        instance = state.scout_instances["portfolio-model-instance"].clone();
+        assert_eq!(instance["scout_portfolio_capital_usd"], expected_capital);
+        assert_eq!(
+            instance["scout_portfolio_config_hash"],
+            original["configHash"]
+        );
+        assert_eq!(
+            instance["scout_portfolio_configuration"]["status"],
+            "complete"
+        );
+        assert_eq!(
+            instance["scout_portfolio_capital_model"],
+            "max_active_positions_x_max_sample_notional_usd_v1"
+        );
+
+        state.scout_configuration.max_active_positions += 1;
+        let changed = scout_portfolio_configuration_evidence(&state.scout_configuration);
+        assert_ne!(changed["configHash"], original["configHash"]);
+    }
 
     #[tokio::test]
     async fn markout_observation_loads_and_updates_instance_after_restart() {

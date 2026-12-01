@@ -1,6 +1,8 @@
 const MAX_MARKET_MARKS: usize = 256;
 const MARKET_MARK_EVIDENCE_RETENTION_MS: u64 = 30 * 60 * 1_000;
-const MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL_MS: u64 = 10_000;
+// Keep aligned with Paper Exchange's MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL
+// returned by /internal/market-mark-evidence (4 seconds).
+const MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL_MS: u64 = 4_000;
 const MARKET_MARK_EVIDENCE_FRESHNESS_MS: u64 = 5_000;
 const MAX_MARK_EVIDENCE_QUERY_BYTES: usize = 2_048;
 
@@ -127,8 +129,45 @@ async fn verify_market_mark_source_evidence(symbol: &str, mark: &MarketMark) -> 
     market_mark_source_evidence_matches(symbol, mark, &page)
 }
 
+async fn refresh_market_mark_from_paper_exchange(
+    store: &Arc<PositionStore>,
+    symbol: &str,
+) -> anyhow::Result<()> {
+    let symbol = symbol.to_ascii_uppercase();
+    let path = format!("/internal/market-mark?symbol={symbol}");
+    let value = paper_exchange_client::paper_exchange_get(&path).await?;
+    let mut mark = serde_json::from_value::<MarketMark>(value)?;
+    let previous = store.market_mark(&symbol);
+    if let Some(previous) = previous.as_ref() {
+        reuse_market_mark_source_verification(previous, &mut mark);
+    }
+    if !mark.source_evidence_checked && market_mark_has_complete_source_identity(&symbol, &mark) {
+        mark.source_evidence_checked = true;
+        mark.source_evidence_verified = verify_market_mark_source_evidence(&symbol, &mark).await;
+    }
+    let is_new = previous
+        .as_ref()
+        .is_none_or(|previous| !same_market_mark_observation(previous, &mark));
+    store
+        .market_marks
+        .write()
+        .expect("market mark map poisoned")
+        .insert(symbol.clone(), mark);
+    if is_new {
+        store.match_resting(&symbol).await?;
+    }
+    Ok(())
+}
+
 impl PositionStore {
     fn ensure_market_mark_polling(self: &Arc<Self>, symbol: &str) {
+        let _ = self.start_market_mark_polling(symbol);
+    }
+
+    fn start_market_mark_polling(
+        self: &Arc<Self>,
+        symbol: &str,
+    ) -> Option<tokio::task::JoinHandle<()>> {
         let symbol = symbol.to_ascii_uppercase();
         let should_start = {
             let mut market_mark_pollers = self
@@ -148,49 +187,48 @@ impl PositionStore {
             }
         };
         if !should_start {
-            return;
+            return None;
         }
         let store = Arc::clone(self);
-        tokio::spawn(async move {
+        Some(tokio::spawn(async move {
             loop {
-                let path = format!("/internal/market-mark?symbol={symbol}");
-                match paper_exchange_client::paper_exchange_get(&path).await {
-                    Ok(value) => {
-                        if let Ok(mut mark) = serde_json::from_value::<MarketMark>(value) {
-                            let previous = store.market_mark(&symbol);
-                            if let Some(previous) = previous.as_ref() {
-                                reuse_market_mark_source_verification(previous, &mut mark);
-                            }
-                            if !mark.source_evidence_checked
-                                && market_mark_has_complete_source_identity(&symbol, &mark)
-                            {
-                                mark.source_evidence_checked = true;
-                                mark.source_evidence_verified =
-                                    verify_market_mark_source_evidence(&symbol, &mark).await;
-                            }
-                            let is_new = previous.as_ref().is_none_or(|previous| {
-                                !same_market_mark_observation(previous, &mark)
-                            });
-                            store
-                                .market_marks
-                                .write()
-                                .expect("market mark map poisoned")
-                                .insert(symbol.clone(), mark);
-                            if is_new {
-                                if let Err(error) = store.match_resting(&symbol).await {
-                                    crate::service_log!(
-                                        "ERROR",
-                                        "Unable to process resting orders for {symbol}: {error:#}"
-                                    );
-                                }
-                            }
-                        }
-                    }
-                    Err(_) => {}
+                if let Err(error) = refresh_market_mark_from_paper_exchange(&store, &symbol).await {
+                    crate::service_log!(
+                        "WARN",
+                        "Unable to refresh market mark for {symbol}: {error:#}"
+                    );
                 }
                 tokio::time::sleep(Duration::from_secs(1)).await;
             }
-        });
+        }))
+    }
+
+    #[cfg(feature = "test-support")]
+    async fn start_test_market_mark_poller(
+        self: &Arc<Self>,
+        symbol: &str,
+    ) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+        let worker = self.start_market_mark_polling(symbol).ok_or_else(|| {
+            anyhow::anyhow!("market mark poller already exists or capacity is full")
+        })?;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if self.market_mark(symbol).is_some_and(|mark| {
+                    mark.updated_at_ms > 0
+                        && mark.source_evidence_checked
+                        && mark.source_evidence_verified
+                }) {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .map_err(|_| {
+            worker.abort();
+            anyhow::anyhow!("PM market-mark poller did not ingest verified {symbol} mark")
+        })?;
+        Ok(worker)
     }
     async fn match_resting(&self, symbol: &str) -> anyhow::Result<()> {
         let now = self.now_ms()?;
@@ -522,8 +560,15 @@ mod market_mark_source_evidence_tests {
     fn source_evidence_requires_exact_identity_timestamp_and_both_book_sides() {
         let mark = mark();
         let mut page = evidence_page();
+        assert_eq!(MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL_MS, 4_000);
         assert!(market_mark_has_complete_source_identity("BTC-USD", &mark));
         assert!(market_mark_source_evidence_matches("BTC-USD", &mark, &page));
+
+        page.sample_interval_ms = 10_000;
+        assert!(!market_mark_source_evidence_matches(
+            "BTC-USD", &mark, &page
+        ));
+        page = evidence_page();
 
         page.evidence[0].source_cursor += 1;
         assert!(!market_mark_source_evidence_matches(

@@ -796,6 +796,13 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                 };
                 let price_path_evidence =
                     price_path_excursion_evidence(&evidence_position, update_timestamp);
+                let audit_exit_reason = protective_barrier_exit_reason(
+                    &stop,
+                    &symbol,
+                    lifecycle_identity.as_ref(),
+                    barrier,
+                )
+                .unwrap_or("unknown-protective-barrier");
                 let mut payload = protective_stop_audit_payload(
                     &decision_id,
                     &stop,
@@ -818,6 +825,7 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                     effective_take_profit_percent,
                     &price_path,
                     price_path_evidence,
+                    audit_exit_reason,
                     fully_closed,
                 );
                 payload["barrier_fill_lineage"] = serde_json::json!({
@@ -954,6 +962,87 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
     Ok(())
 }
 
+fn protective_barrier_exit_reason(
+    stop: &ProtectiveStop,
+    symbol: &str,
+    lifecycle_identity: Option<&CanonicalLifecycleIdentity>,
+    barrier: &serde_json::Value,
+) -> Option<&'static str> {
+    let Some(adjustment_value) = barrier.get("trigger_adjustments") else {
+        return Some("stop-loss");
+    };
+    let adjustments = adjustment_value.as_array()?;
+    let Some(adjustment) = adjustments.last() else {
+        return Some("stop-loss");
+    };
+    let identity = lifecycle_identity?;
+    let reason = match adjustment["reason"].as_str()? {
+        "trailing-stop" => "trailing-stop",
+        "breakeven-protection" => "breakeven-protection",
+        _ => return None,
+    };
+    let (Some(barrier_id), Some(barrier_side), Some(barrier_quantity), Some(trigger_price)) = (
+        barrier["id"].as_str(),
+        barrier["side"].as_str(),
+        barrier["quantity"].as_f64(),
+        barrier["trigger_price"].as_f64(),
+    ) else {
+        return None;
+    };
+    let new_trigger = adjustment["new_trigger_price"].as_f64()?;
+    let expected_trigger = adjustment["expected_trigger_price"].as_f64()?;
+    let adjustment_quantity = adjustment["quantity"].as_f64()?;
+    let parent_order_id = barrier["parent_order_id"].as_str()?;
+    let adjustment_parent_order_id = adjustment["parent_order_id"].as_str()?;
+    let adjustment_policy_source = adjustment["policy_source"].as_str()?;
+    let profile_id = identity.profile_id.as_deref()?;
+    let profile_version = identity.profile_version?;
+    if identity.schema_version != 1
+        || identity.trade_id.trim().is_empty()
+        || barrier["status"].as_str() != Some("filled")
+        || barrier["source"].as_str() != Some("auto")
+        || !parent_order_id.starts_with("auto-stop-")
+        || barrier_id != stop.barrier_id
+        || barrier["symbol"].as_str() != Some(symbol)
+        || adjustment["request_id"]
+            .as_str()
+            .is_none_or(|id| !id.starts_with("autotrader-protection-v1:"))
+        || adjustment["barrier_id"].as_str() != Some(barrier_id)
+        || adjustment["symbol"].as_str() != Some(symbol)
+        || adjustment["side"].as_str() != Some(barrier_side)
+        || adjustment_parent_order_id != parent_order_id
+        || adjustment["lifecycle_trade_id"].as_str() != Some(identity.trade_id.as_str())
+        || barrier["lifecycle"]["trade_id"].as_str() != Some(identity.trade_id.as_str())
+        || adjustment["profile_id"].as_str() != Some(profile_id)
+        || adjustment["profile_version"].as_u64() != Some(profile_version)
+        || barrier["lifecycle"]["profile_id"].as_str() != Some(profile_id)
+        || barrier["lifecycle"]["profile_version"].as_u64() != Some(profile_version)
+        || adjustment_policy_source.trim().is_empty()
+        || !barrier_quantity.is_finite()
+        || barrier_quantity <= 0.0
+        || (barrier_quantity - stop.quantity).abs() > 1e-12
+        || !adjustment_quantity.is_finite()
+        || (adjustment_quantity - barrier_quantity).abs() > 1e-12
+        || !expected_trigger.is_finite()
+        || expected_trigger <= 0.0
+        || !new_trigger.is_finite()
+        || new_trigger <= 0.0
+        || !trigger_price.is_finite()
+        || trigger_price.to_bits() != new_trigger.to_bits()
+        || !adjustment["adjusted_at_ms"]
+            .as_u64()
+            .is_some_and(|at| at > 0)
+        || !match (barrier_side, barrier["trigger_direction"].as_str()) {
+            ("sell", Some("below")) => new_trigger > expected_trigger,
+            ("buy", Some("above")) => new_trigger < expected_trigger,
+            _ => false,
+        }
+    {
+        return None;
+    }
+    Some(reason)
+}
+
 fn protective_stop_audit_payload(
     decision_id: &str,
     stop: &ProtectiveStop,
@@ -976,6 +1065,7 @@ fn protective_stop_audit_payload(
     effective_take_profit_percent: f64,
     price_path: &[TradePriceSample],
     price_path_evidence: serde_json::Value,
+    exit_reason: &str,
     trade_closed: bool,
 ) -> serde_json::Value {
     serde_json::json!({
@@ -990,7 +1080,7 @@ fn protective_stop_audit_payload(
         "symbol": symbol,
         "side": barrier["side"],
         "status": status,
-        "reason": "stop-loss",
+        "reason": exit_reason,
         "exit_order_type": "StopMarket",
         "submitted_at": barrier["triggered_at"],
         "barrier_order_id": stop.barrier_id,
@@ -1213,6 +1303,7 @@ mod protective_stop_audit_tests {
             10.0,
             &path,
             path_evidence,
+            "stop-loss",
             true,
         );
 
@@ -1223,5 +1314,104 @@ mod protective_stop_audit_tests {
         assert_eq!(payload["entry_context"]["quantity"], 2.0);
         assert_eq!(payload["price_path"][0]["bid"], 99.0);
         assert_eq!(payload["net_return_percent"], -2.05);
+        assert_eq!(payload["reason"], "stop-loss");
+    }
+
+    #[test]
+    fn protective_barrier_exit_reason_requires_exact_durable_adjustment_identity() {
+        let stop = ProtectiveStop {
+            barrier_id: "barrier-1".into(),
+            order_timestamp: 1_000,
+            quantity: 1.0,
+            ..ProtectiveStop::default()
+        };
+        let identity = CanonicalLifecycleIdentity {
+            schema_version: 1,
+            opportunity_id: "opportunity-1".into(),
+            episode_id: "episode-1".into(),
+            trade_id: "trade-1".into(),
+            profile_id: Some("profile-1".into()),
+            profile_hash: None,
+            profile_version: Some(1),
+            execution_mode: "paper".into(),
+            entry_policy: "exploratory".into(),
+            source: "auto_trader_entry_reservation".into(),
+        };
+        let mut barrier = serde_json::json!({
+            "id":"barrier-1",
+            "symbol":"BTC-USDT",
+            "side":"sell",
+            "status":"filled",
+            "source":"auto",
+            "parent_order_id":"auto-stop-BTC-1000",
+            "quantity":1.0,
+            "trigger_price":100.5,
+            "trigger_direction":"below",
+            "lifecycle": {
+                "trade_id":"trade-1",
+                "profile_id":"profile-1",
+                "profile_version":1
+            },
+            "trigger_adjustments":[{
+                "request_id":"autotrader-protection-v1:barrier-1:old:new",
+                "barrier_id":"barrier-1",
+                "symbol":"BTC-USDT",
+                "side":"sell",
+                "quantity":1.0,
+                "parent_order_id":"auto-stop-BTC-1000",
+                "lifecycle_trade_id":"trade-1",
+                "profile_id":"profile-1",
+                "profile_version":1,
+                "policy_source":"validated_exit_policy",
+                "reason":"trailing-stop",
+                "target_net_return_percent":0.4,
+                "expected_trigger_price":99.7,
+                "new_trigger_price":100.5,
+                "adjusted_at_ms":1_500
+            }]
+        });
+        assert_eq!(
+            protective_barrier_exit_reason(&stop, "BTC-USDT", Some(&identity), &barrier),
+            Some("trailing-stop")
+        );
+        barrier["trigger_adjustments"][0]["reason"] = serde_json::json!("breakeven-protection");
+        assert_eq!(
+            protective_barrier_exit_reason(&stop, "BTC-USDT", Some(&identity), &barrier),
+            Some("breakeven-protection")
+        );
+        barrier["trigger_adjustments"][0]["reason"] = serde_json::json!("unrecognized");
+        assert_eq!(
+            protective_barrier_exit_reason(&stop, "BTC-USDT", Some(&identity), &barrier),
+            None,
+            "unknown adjustment labels must not be taught as stop-loss or trailing evidence"
+        );
+        barrier["trigger_adjustments"][0]["reason"] = serde_json::json!("trailing-stop");
+        barrier["trigger_adjustments"][0]["profile_id"] = serde_json::json!("other-profile");
+        assert_eq!(
+            protective_barrier_exit_reason(&stop, "BTC-USDT", Some(&identity), &barrier),
+            None,
+            "mismatched lifecycle/profile identity fails closed"
+        );
+        barrier["trigger_adjustments"] = serde_json::json!([]);
+        assert_eq!(
+            protective_barrier_exit_reason(&stop, "BTC-USDT", Some(&identity), &barrier),
+            Some("stop-loss"),
+            "an unadjusted stop retains the stop-loss fallback"
+        );
+        barrier
+            .as_object_mut()
+            .unwrap()
+            .remove("trigger_adjustments");
+        assert_eq!(
+            protective_barrier_exit_reason(&stop, "BTC-USDT", Some(&identity), &barrier),
+            Some("stop-loss"),
+            "legacy barriers without adjustment rows retain the stop-loss fallback"
+        );
+        barrier["trigger_adjustments"] = serde_json::json!("invalid");
+        assert_eq!(
+            protective_barrier_exit_reason(&stop, "BTC-USDT", Some(&identity), &barrier),
+            None,
+            "malformed adjustment history is not relabeled as an unadjusted stop"
+        );
     }
 }

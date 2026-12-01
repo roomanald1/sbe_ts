@@ -235,10 +235,12 @@ mod strategy_walk_forward_tests {
             ("minimum_signal_strength".into(), 0.3),
         ]);
         for (direction, flow, expected) in [
-            ("bullish", 0.5, StrategyDecision::Enter),
             ("bullish", 0.499, StrategyDecision::Reject),
+            ("bullish", 0.5, StrategyDecision::Enter),
+            ("bullish", 0.501, StrategyDecision::Enter),
+            ("bearish", -0.499, StrategyDecision::Reject),
             ("bearish", -0.5, StrategyDecision::Enter),
-            ("bearish", -0.501, StrategyDecision::Reject),
+            ("bearish", -0.501, StrategyDecision::Enter),
         ] {
             let mut candidate = signal();
             candidate.direction = direction.into();
@@ -437,5 +439,31 @@ mod regime_price_confirmation_tests {
             Strategy::LiveTradeFlow.evaluate(&aligned).unwrap(),
             StrategyDecision::Enter
         );
+    }
+
+    #[test]
+    fn choppy_price_confirmation_requires_strictly_positive_directional_momentum() {
+        let parameters = parameters();
+        for (direction, side) in [("bullish", 1.0), ("bearish", -1.0)] {
+            for (directional_momentum, expected) in [
+                (-0.01, StrategyDecision::Reject),
+                (0.0, StrategyDecision::Reject),
+                (0.01, StrategyDecision::Enter),
+            ] {
+                let candidate = signal(
+                    "range",
+                    direction,
+                    side * 0.5,
+                    Some(side * directional_momentum),
+                );
+                assert_eq!(
+                    Strategy::LiveTradeFlow
+                        .evaluate(&StrategySignal::entry(&candidate, &parameters))
+                        .unwrap(),
+                    expected,
+                    "{direction} direction with directional momentum {directional_momentum}"
+                );
+            }
+        }
     }
 }

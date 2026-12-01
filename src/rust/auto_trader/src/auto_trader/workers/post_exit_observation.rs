@@ -1,4 +1,4 @@
-const POST_EXIT_OBSERVATION_HORIZON_MS: u64 = 30 * 60 * 1_000;
+const POST_EXIT_OBSERVATION_HORIZON_MS: u64 = 60 * 60 * 1_000;
 const POST_EXIT_SAMPLE_INTERVAL_MS: u64 = 60 * 1_000;
 const EXIT_TIMING_HISTORY_BACKFILL_VERSION: u32 = 1;
 const EXIT_TIMING_FEEDBACK_BATCH_SIZE: usize = 32;
@@ -50,7 +50,14 @@ fn start_post_exit_observation_worker(state: &AutoTraderState) {
 }
 
 async fn collect_due_post_exit_observations(state: &AutoTraderState) -> Result<(), String> {
-    let now = current_time_ms();
+    collect_due_post_exit_observations_with_clock(state, current_time_ms).await
+}
+
+async fn collect_due_post_exit_observations_with_clock(
+    state: &AutoTraderState,
+    now_ms: impl Fn() -> u64,
+) -> Result<(), String> {
+    let now = now_ms();
     let due = state
         .settings
         .lock()
@@ -72,7 +79,7 @@ async fn collect_due_post_exit_observations(state: &AutoTraderState) -> Result<(
             crate::service_rpc::execution_get(&format!("/internal/market-mark?symbol={symbol}"))
                 .await
                 .map_err(|error| error.to_string())?;
-        let observed_at = current_time_ms();
+        let observed_at = now_ms();
         let book_updated_at = market["updated_at_ms"].as_u64().unwrap_or_default();
         let freshness_contract = &market["symbol_freshness"];
         let freshness_max_age = freshness_contract["max_age_ms"].as_u64();
@@ -978,6 +985,7 @@ fn exit_timing_feedback_queue_lag(settings: &Settings, now_ms: u64) -> (usize, O
 #[cfg(test)]
 mod post_exit_feedback_tests {
     use super::*;
+    use anyhow::{Context, bail};
 
     #[test]
     fn exit_timing_payload_carries_exact_canonical_path_reference() {
@@ -1139,14 +1147,14 @@ mod post_exit_feedback_tests {
     }
 
     #[test]
-    fn post_exit_capture_covers_the_configured_thirty_minute_horizon() {
+    fn post_exit_capture_covers_the_configured_sixty_minute_horizon() {
         let exit_timestamp_ms = 10_000_u64;
         let expected_last_at_ms = exit_timestamp_ms + POST_EXIT_OBSERVATION_HORIZON_MS;
         // The first source event must be strictly after exit; the final event
         // reaches the configured observation horizon using the 60s cadence.
-        let path = (0..=30)
+        let path = (1..=60)
             .map(|minute| {
-                let timestamp = exit_timestamp_ms + 1_000 + minute * POST_EXIT_SAMPLE_INTERVAL_MS;
+                let timestamp = exit_timestamp_ms + minute * POST_EXIT_SAMPLE_INTERVAL_MS;
                 let mut sample = executable_path_sample(timestamp, timestamp);
                 sample["sequence"] = serde_json::json!(minute + 1);
                 sample["quote_source_cursor"] = serde_json::json!(minute + 1);
@@ -1157,18 +1165,15 @@ mod post_exit_feedback_tests {
             .iter()
             .filter(|sample| post_exit_sample_has_valid_freshness(sample))
             .count();
-        assert_eq!(path.len(), 31);
-        assert_eq!(
-            path.last().unwrap()["timestamp"],
-            expected_last_at_ms + 1_000
-        );
+        assert_eq!(path.len(), 60);
+        assert_eq!(path.last().unwrap()["timestamp"], expected_last_at_ms);
         assert!(post_exit_path_coverage_complete(
             &path,
             "active-path-epoch",
             usable_sample_count,
             true,
             false,
-            expected_last_at_ms + 1_000,
+            expected_last_at_ms,
             exit_timestamp_ms,
             expected_last_at_ms,
             POST_EXIT_SAMPLE_INTERVAL_MS * 2,
@@ -1177,7 +1182,7 @@ mod post_exit_feedback_tests {
         let gapped_path = path
             .iter()
             .enumerate()
-            .filter(|(index, _)| !(8..=12).contains(index))
+            .filter(|(index, _)| !(29..=30).contains(index))
             .map(|(_, sample)| sample.clone())
             .collect::<Vec<_>>();
         let gapped_usable_count = gapped_path
@@ -1190,11 +1195,336 @@ mod post_exit_feedback_tests {
             gapped_usable_count,
             false,
             false,
-            expected_last_at_ms + 1_000,
+            expected_last_at_ms,
             exit_timestamp_ms,
             expected_last_at_ms,
             POST_EXIT_SAMPLE_INTERVAL_MS * 2,
         ));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn production_post_exit_worker_persists_the_exact_sixty_minute_path() {
+        use rsocket_rust::prelude::*;
+        use rsocket_rust_transport_websocket::WebsocketServerTransport;
+
+        struct ControlledPaperMarkResponder {
+            now_ms: Arc<AtomicU64>,
+            next_cursor: Arc<AtomicU64>,
+        }
+
+        #[rsocket_rust::async_trait]
+        impl RSocket for ControlledPaperMarkResponder {
+            async fn metadata_push(&self, _request: Payload) -> anyhow::Result<()> {
+                bail!("unsupported")
+            }
+
+            async fn fire_and_forget(&self, _request: Payload) -> anyhow::Result<()> {
+                bail!("unsupported")
+            }
+
+            async fn request_response(&self, request: Payload) -> anyhow::Result<Option<Payload>> {
+                let request: crate::service_rpc::RpcRequest = serde_json::from_slice(
+                    request.data().context("request data missing")?.as_ref(),
+                )?;
+                let response = if request.path.starts_with("/internal/market-mark?") {
+                    let timestamp = self.now_ms.load(Ordering::Acquire);
+                    let cursor = self.next_cursor.fetch_add(1, Ordering::AcqRel) + 1;
+                    serde_json::json!({
+                        "status": 200,
+                        "body": {
+                            "symbol": "BTC-USDT",
+                            "bid": 100.0,
+                            "ask": 100.02,
+                            "mid": 100.01,
+                            "updated_at_ms": timestamp,
+                            "source_system": "paper_exchange.market_data_cache",
+                            "source_epoch": "paper-test-epoch-60m",
+                            "source_cursor": cursor,
+                            "source_record_id": format!("paper-test-book-{cursor}"),
+                            "symbol_freshness": {
+                                "contract_version": 1,
+                                "scope": "symbol",
+                                "state": "fresh",
+                                "max_age_ms": 5_000,
+                                "timestamp_field": "updated_at_ms"
+                            }
+                        }
+                    })
+                } else {
+                    serde_json::json!({
+                        "status": 404,
+                        "body": {"error": "fee schedule is unavailable in this path-only fixture"}
+                    })
+                };
+                Ok(Some(
+                    Payload::builder()
+                        .set_data(serde_json::to_vec(&response)?)
+                        .build(),
+                ))
+            }
+
+            fn request_stream(&self, _request: Payload) -> Flux<anyhow::Result<Payload>> {
+                Box::pin(futures_util::stream::empty())
+            }
+
+            fn request_channel(
+                &self,
+                requests: Flux<anyhow::Result<Payload>>,
+            ) -> Flux<anyhow::Result<Payload>> {
+                requests
+            }
+        }
+
+        struct RestorePaperExchangeEndpoint(Option<std::ffi::OsString>);
+        impl Drop for RestorePaperExchangeEndpoint {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0.take() {
+                        Some(value) => std::env::set_var("PAPER_EXCHANGE_RSOCKET_URL", value),
+                        None => std::env::remove_var("PAPER_EXCHANGE_RSOCKET_URL"),
+                    }
+                }
+            }
+        }
+
+        struct AbortServer(Option<tokio::task::JoinHandle<()>>);
+        impl AbortServer {
+            async fn abort_and_wait(mut self) {
+                if let Some(task) = self.0.take() {
+                    task.abort();
+                    let _ = task.await;
+                }
+            }
+        }
+        impl Drop for AbortServer {
+            fn drop(&mut self) {
+                if let Some(task) = self.0.as_ref() {
+                    task.abort();
+                }
+            }
+        }
+
+        let _environment = service_endpoint_environment_lock();
+        crate::service_rpc::clear_rpc_client_pool_for_tests();
+        let previous_endpoint = std::env::var_os("PAPER_EXCHANGE_RSOCKET_URL");
+        let _restore_endpoint = RestorePaperExchangeEndpoint(previous_endpoint);
+
+        let now_ms = Arc::new(AtomicU64::new(1_700_000_060_000));
+        let next_cursor = Arc::new(AtomicU64::new(0));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let responder = ControlledPaperMarkResponder {
+            now_ms: Arc::clone(&now_ms),
+            next_cursor,
+        };
+        let server = RSocketFactory::receive()
+            .transport(WebsocketServerTransport::from(address.to_string()))
+            .acceptor(Box::new(move |_setup, _socket| {
+                Ok(Box::new(ControlledPaperMarkResponder {
+                    now_ms: Arc::clone(&responder.now_ms),
+                    next_cursor: Arc::clone(&responder.next_cursor),
+                }))
+            }))
+            .serve();
+        let server = AbortServer(Some(tokio::spawn(async move {
+            server
+                .await
+                .expect("controlled Paper Exchange mark boundary is available");
+        })));
+        let endpoint = format!("ws://{address}");
+        unsafe {
+            std::env::set_var("PAPER_EXCHANGE_RSOCKET_URL", endpoint);
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let exit_timestamp_ms = 1_700_000_000_000_u64;
+        let trade_id = "paper-test-trade-60m";
+        let event_id = format!("exit-timing:{trade_id}");
+        let path_epoch = "auto-trader-position-path:v1:test:paper-test-trade-60m";
+        let observe_at_ms = exit_timestamp_ms + POST_EXIT_OBSERVATION_HORIZON_MS;
+        let mut state = super::strategy_cleanup_integration_tests::test_state(Settings::default());
+        let settings_path = std::env::temp_dir().join(format!(
+            "auto-trader-post-exit-60m-{}-{}.sqlite",
+            std::process::id(),
+            current_time_ms()
+        ));
+        state.settings_path = settings_path.clone();
+        state.dated_carry_path = settings_path.clone();
+        {
+            let mut settings = state.settings.lock().await;
+            settings.post_exit_observations.push(serde_json::json!({
+                "event_id":event_id,
+                "trade_id":trade_id,
+                "decision_id":"paper-test-decision-60m",
+                "canonical_lifecycle_identity":{
+                    "schema_version":1,
+                    "opportunity_id":"paper-test-opportunity-60m",
+                    "episode_id":"paper-test-episode-60m",
+                    "trade_id":trade_id
+                },
+                "canonical_identity_status":"complete",
+                "symbol":"BTC-USDT",
+                "strategy":"live-momentum",
+                "reason":"trailing-stop",
+                "side":"sell",
+                "direction":1.0,
+                "exit_price":100.0,
+                "exit_return_percent":0.0,
+                "exit_fees":0.01,
+                "exit_filled_quantity":1.0,
+                "effective_stop_loss_percent":0.5,
+                "effective_take_profit_percent":0.8,
+                "pre_exit_price_path":[executable_path_sample(exit_timestamp_ms, exit_timestamp_ms)],
+                "pre_exit_price_path_evidence":{
+                    "schema_version":1,
+                    "active_path_epoch":path_epoch,
+                    "total_sample_count":1,
+                    "complete":true,
+                    "identity_complete":true
+                },
+                "counterfactual_exit_fee_attribution":null,
+                "exit_fill_evidence":{"fills":[]},
+                "realized_r_evidence":{"status":"complete"},
+                "independent_reconciliation":{"status":"reconciled"},
+                "exit_timestamp_ms":exit_timestamp_ms,
+                "observe_at_ms":observe_at_ms,
+                "next_sample_at_ms":exit_timestamp_ms + POST_EXIT_SAMPLE_INTERVAL_MS,
+                "price_path":[],
+                "entry_context":{
+                    "quantity":1.0,
+                    "average_price":100.0,
+                    "fees":0.01,
+                    "entry_fill_links":[]
+                },
+                "strategy_decision":{}
+            }));
+        }
+
+        for minute in 1..=60_u64 {
+            let timestamp = exit_timestamp_ms + minute * POST_EXIT_SAMPLE_INTERVAL_MS;
+            now_ms.store(timestamp, Ordering::Release);
+            collect_due_post_exit_observations_with_clock(&state, || {
+                now_ms.load(Ordering::Acquire)
+            })
+            .await
+            .expect("production post-exit worker accepts each fresh controlled Paper mark");
+            if minute < 60 {
+                let settings = state.settings.lock().await;
+                let tracker = settings
+                    .post_exit_observations
+                    .iter()
+                    .find(|observation| observation["event_id"] == event_id)
+                    .expect("tracker remains pending until the 60-minute boundary");
+                assert_eq!(
+                    tracker["price_path"].as_array().unwrap().len(),
+                    minute as usize
+                );
+                assert_eq!(tracker["observe_at_ms"], observe_at_ms);
+            }
+        }
+
+        let settings = state.settings.lock().await.clone();
+        assert!(
+            settings
+                .post_exit_observations
+                .iter()
+                .all(|observation| observation["event_id"] != event_id),
+            "the production worker completes and retires the 60-minute tracker"
+        );
+        let completed = settings
+            .post_exit_adaptation_history
+            .iter()
+            .find(|observation| observation["event_id"] == event_id)
+            .expect("the terminal sample creates one complete exit-timing observation");
+        assert_eq!(completed["trade_id"], trade_id);
+        assert_eq!(
+            completed["canonical_lifecycle_identity"]["trade_id"],
+            trade_id
+        );
+        assert_eq!(completed["horizon_ms"], POST_EXIT_OBSERVATION_HORIZON_MS);
+        assert_eq!(completed["price_path_evidence"]["complete"], true);
+        let completed_path = completed["price_path"].as_array().unwrap();
+        assert_eq!(completed_path.len(), 60);
+        assert_eq!(
+            completed_path.first().unwrap()["timestamp"],
+            exit_timestamp_ms + POST_EXIT_SAMPLE_INTERVAL_MS
+        );
+        assert_eq!(
+            completed_path.last().unwrap()["timestamp"],
+            observe_at_ms,
+            "the final source sample lands exactly on the configured horizon"
+        );
+        assert_eq!(
+            completed["price_path_evidence"]["maximum_allowed_gap_ms"],
+            120_000
+        );
+        assert!(
+            settings
+                .exit_timing_feedback_outbox
+                .iter()
+                .any(|event| event["event_id"] == event_id)
+        );
+
+        persist_durable_settings_snapshot(&settings_path, &settings)
+            .expect("the full controlled 60-minute path persists in the existing snapshot");
+        let restored = read_settings_database(&settings_path)
+            .unwrap()
+            .expect("the full 60-minute post-exit observation restores from SQLite");
+        let restored_observation = restored
+            .post_exit_adaptation_history
+            .iter()
+            .find(|observation| observation["event_id"] == event_id)
+            .expect("restart retains the canonical observation");
+        assert_eq!(restored_observation["trade_id"], trade_id);
+        assert_eq!(
+            restored_observation["canonical_lifecycle_identity"]["trade_id"],
+            trade_id
+        );
+        assert_eq!(
+            restored_observation["price_path_evidence"]["complete"],
+            true
+        );
+        assert_eq!(
+            restored_observation["price_path"].as_array().unwrap().len(),
+            60
+        );
+        assert_eq!(
+            restored_observation["price_path"]
+                .as_array()
+                .unwrap()
+                .last()
+                .unwrap()["timestamp"],
+            observe_at_ms
+        );
+
+        let gap_path = completed_path
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !(29..=30).contains(index))
+            .map(|(_, sample)| sample.clone())
+            .collect::<Vec<_>>();
+        let gap_usable_samples = gap_path
+            .iter()
+            .filter(|sample| post_exit_sample_has_valid_freshness(sample))
+            .count();
+        assert!(!post_exit_path_coverage_complete(
+            &gap_path,
+            path_epoch,
+            gap_usable_samples,
+            true,
+            false,
+            observe_at_ms,
+            exit_timestamp_ms,
+            observe_at_ms,
+            POST_EXIT_SAMPLE_INTERVAL_MS * 2,
+        ));
+
+        server.abort_and_wait().await;
+        crate::service_rpc::clear_rpc_client_pool_for_tests();
+        let _ = std::fs::remove_file(&settings_path);
+        let _ = std::fs::remove_file(settings_path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(settings_path.with_extension("sqlite-shm"));
     }
 
     #[test]

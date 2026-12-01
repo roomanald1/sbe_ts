@@ -360,20 +360,6 @@ async fn submit_cycle_signal(
         && !daily_rule_checks.2
         || is_daily_cold_start_exploration_candidate(signal);
     let daily_cold_start = !exploratory && daily_cold_start;
-    eprintln!(
-        "COLD_START_TRACE strategy={:?} candidate={} exploratory_input={} daily_classification={} parameter_probe={} rule_checks={:?} cold_start={}",
-        signal.strategy,
-        signal.strategy_candidate,
-        exploratory,
-        signal
-            .strategy
-            .as_deref()
-            .and_then(Strategy::from_name)
-            .is_some_and(|kind| !kind.is_live_insight() && !kind.is_dated_carry()),
-        is_daily_parameter_exploration_probe(signal),
-        daily_rule_checks,
-        daily_cold_start,
-    );
     if signal
         .strategy
         .as_deref()

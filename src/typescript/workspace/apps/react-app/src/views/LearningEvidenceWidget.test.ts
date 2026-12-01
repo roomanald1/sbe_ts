@@ -148,6 +148,24 @@ function populatedEvidenceView(duplicateCohort = false) {
 }
 
 describe('LearningEvidenceView', () => {
+  it('renders authoritative request state totals alongside bounded details', () => {
+    const view = populatedEvidenceView();
+    view.requestTotal = 105;
+    view.omittedRequests = 104;
+    view.requestStates = [
+      { status: 'pending', count: 104 },
+      { status: 'dispatched', count: 1 },
+    ];
+    const html = renderToStaticMarkup(
+      createElement(LearningEvidenceView, { view, tab: 'activity' }),
+    );
+    assert.match(html, /105 total · 104 omitted/);
+    assert.match(html, /Queued/);
+    assert.match(html, />104</);
+    assert.match(html, /Dispatched; worker completion not reported/);
+    assert.match(html, />1</);
+  });
+
   it('renders duplicate identical coverage cohorts without React key collisions or dropping rows', () => {
     const view = populatedEvidenceView(true);
     assert.equal(view.cohorts?.length, 2);

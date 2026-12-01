@@ -2130,8 +2130,8 @@ mod signal_ingestion_tests {
             .as_millis() as u64;
 
         // Prime four allowed production symbols with bounded historical paths.
-        // Measured events use current wall time so AutoTrader's report
-        // freshness validation remains active across the workload.
+        // Measured events use a controlled clock shared with AutoTrader so
+        // source timestamps and decision-time freshness remain reproducible.
         let symbols = ["BTC-USDT", "ETH-USDT", "SOL-USDT", "XRP-USDT"];
         for symbol in symbols {
             for index in 0..INGEST_BENCHMARK_WARMUP_EVENTS {
@@ -2150,7 +2150,15 @@ mod signal_ingestion_tests {
                 );
             }
         }
-        let session = auto_trader::auto_trader::CorrelatedMarketOrderReadySession::start().await?;
+        let autotrader_now_ms = Arc::new(AtomicU64::new(now_ms));
+        let clock_value = Arc::clone(&autotrader_now_ms);
+        let autotrader_clock: Arc<dyn Fn() -> u64 + Send + Sync> =
+            Arc::new(move || clock_value.load(Ordering::Acquire));
+        let session =
+            auto_trader::auto_trader::CorrelatedMarketOrderReadySession::start_with_test_clock(
+                Some(autotrader_clock),
+            )
+            .await?;
         let mut samples = Vec::with_capacity(symbols.len());
         for symbol in symbols {
             // Keep raw events monotonic with enough separation for Insights'
@@ -2205,14 +2213,7 @@ mod signal_ingestion_tests {
             );
 
             let book_timestamp = source_timestamp_base.saturating_add(EVENT_STEP_MS * 2);
-            let evaluation_now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_millis() as u64;
-            assert!(book_timestamp <= evaluation_now_ms);
-            assert!(
-                evaluation_now_ms.saturating_sub(book_timestamp) <= 5_000,
-                "raw-to-order fixture signal must be point-in-time fresh: timestamp={book_timestamp}, now={evaluation_now_ms}"
-            );
+            assert!(book_timestamp >= latest_warmup_timestamp);
             let book_event = raw_book_event_for_symbol(symbol, book_timestamp, mid);
             let mut request = decode_signal_event(&book_event)
                 .expect("measured raw book decodes through the production feed codec");
@@ -2249,6 +2250,9 @@ mod signal_ingestion_tests {
             let signal: strategy::StrategyMarketSignal =
                 serde_json::from_value(value["signal"].clone())?;
             assert_eq!(signal.symbol, symbol);
+            // Drive AutoTrader's test clock from the signal under test so the
+            // decision freshness gate sees a reproducible point-in-time event.
+            autotrader_now_ms.store(signal.timestamp, Ordering::Release);
             let published_event_id = value["event_id"]
                 .as_str()
                 .context("qualified update event id missing")?;
@@ -2259,14 +2263,12 @@ mod signal_ingestion_tests {
             );
             assert!(signal.components.trade_flow_imbalance.unwrap_or_default() > 0.0);
             assert!(signal.components.book_imbalance.unwrap_or_default() > 0.0);
-            let boundary_now_ms = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)?
-                .as_millis() as u64;
-            assert!(signal.timestamp <= boundary_now_ms);
+            let latest_event_timestamp = source_timestamp_base + EVENT_STEP_MS * 3;
+            assert!(signal.timestamp >= source_timestamp_base);
             assert!(
-                boundary_now_ms.saturating_sub(signal.timestamp) <= 5_000,
-                "raw-to-order fixture signal must be fresh at AutoTrader: timestamp={}, now={boundary_now_ms}",
-                signal.timestamp
+                signal.timestamp <= latest_event_timestamp,
+                "raw-to-order fixture signal must not exceed its controlled event window: timestamp={}, latest={latest_event_timestamp}",
+                signal.timestamp,
             );
             let market = executable_book_market(book_timestamp, mid);
             let sample = session

@@ -1664,6 +1664,7 @@ fn now_ms() -> anyhow::Result<u64> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn empty_data() -> MarketData {
         MarketData {
@@ -2558,11 +2559,13 @@ mod tests {
         transaction.commit().unwrap();
         drop(connection);
 
+        let append_started = Instant::now();
         persist_mark_evidence_sync(
             &path,
             &sample_evidence("global-cap-epoch", 1, now_ms().unwrap()),
         )
         .unwrap();
+        let append_elapsed = append_started.elapsed();
         let connection = Connection::open(&path).unwrap();
         let count: i64 = connection
             .query_row(
@@ -2572,6 +2575,28 @@ mod tests {
             )
             .unwrap();
         assert!(count <= MAX_MARK_EVIDENCE_RECORDS as i64);
+        let page_count: i64 = connection
+            .query_row("PRAGMA page_count", [], |row| row.get(0))
+            .unwrap();
+        let page_size: i64 = connection
+            .query_row("PRAGMA page_size", [], |row| row.get(0))
+            .unwrap();
+        let allocated_bytes = page_count.saturating_mul(page_size).max(0) as u64;
+        let main_file_bytes = std::fs::metadata(&path)
+            .map(|metadata| metadata.len())
+            .unwrap_or_default();
+        let wal_file_bytes = std::fs::metadata(path.with_extension("sqlite-wal"))
+            .map(|metadata| metadata.len())
+            .unwrap_or_default();
+        eprintln!(
+            "PEx sampled executable-mark persistence resource observation: rows={count}, row_cap={}, symbols_cap={MAX_TICKER_HISTORY_SYMBOLS}, per_symbol_cap={MAX_MARK_EVIDENCE_PER_SYMBOL}, sample_interval_ms={}, retention_ms={}, configured_max_sample_rate_per_second={:.3}, append_at_cap_us={}, sqlite_pages={page_count}, sqlite_page_size={page_size}, sqlite_allocated_bytes={allocated_bytes}, allocated_bytes_per_row={:.1}, main_file_bytes={main_file_bytes}, wal_file_bytes={wal_file_bytes}",
+            MAX_MARK_EVIDENCE_RECORDS,
+            MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL.as_millis(),
+            TICKER_HISTORY_RETENTION.as_millis(),
+            MAX_MARK_EVIDENCE_RECORDS as f64 / TICKER_HISTORY_RETENTION.as_secs_f64(),
+            append_elapsed.as_micros(),
+            allocated_bytes as f64 / count.max(1) as f64,
+        );
         drop(connection);
         remove_test_database(&path);
     }

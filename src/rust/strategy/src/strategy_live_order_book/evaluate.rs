@@ -1,6 +1,6 @@
 use crate::{
-    regime_conditioned_parameter_value, strategy_parameter_value, SignalDirection, StrategyDecision, StrategyParameterKey,
-    StrategySignal,
+    SignalDirection, StrategyDecision, StrategyParameterKey, StrategySignal,
+    regime_conditioned_parameter_value, strategy_parameter_value,
 };
 pub(crate) fn evaluate(insight: &StrategySignal<'_>) -> Result<StrategyDecision, String> {
     if let Some(decision) =
@@ -11,12 +11,17 @@ pub(crate) fn evaluate(insight: &StrategySignal<'_>) -> Result<StrategyDecision,
     let Some(signal) = insight.signal.as_ref() else {
         return Ok(StrategyDecision::Reject);
     };
-    let Some(minimum) = regime_conditioned_parameter_value(signal, &insight.parameters, StrategyParameterKey::MinimumBookImbalance) else {
+    let Some(minimum) = regime_conditioned_parameter_value(
+        signal,
+        &insight.parameters,
+        StrategyParameterKey::MinimumBookImbalance,
+    ) else {
         return Ok(StrategyDecision::Reject);
     };
-    let Some(minimum_strength) =
-        strategy_parameter_value(&insight.parameters, StrategyParameterKey::MinimumSignalStrength)
-    else {
+    let Some(minimum_strength) = strategy_parameter_value(
+        &insight.parameters,
+        StrategyParameterKey::MinimumSignalStrength,
+    ) else {
         return Ok(StrategyDecision::Reject);
     };
     if !signal.strength.is_finite() || signal.strength < minimum_strength {
@@ -27,15 +32,17 @@ pub(crate) fn evaluate(insight: &StrategySignal<'_>) -> Result<StrategyDecision,
         Some(SignalDirection::Short) => -1.0,
         None => return Ok(StrategyDecision::Reject),
     };
-    Ok(if signal
-        .components
-        .book_imbalance
-        .is_some_and(|value| side * value >= minimum)
-    {
-        StrategyDecision::Enter
-    } else {
-        StrategyDecision::Reject
-    })
+    Ok(
+        if signal
+            .components
+            .book_imbalance
+            .is_some_and(|value| side * value >= minimum)
+        {
+            StrategyDecision::Enter
+        } else {
+            StrategyDecision::Reject
+        },
+    )
 }
 
 pub(crate) fn entry_rejection_reason(insight: &StrategySignal<'_>) -> Option<String> {
@@ -54,14 +61,13 @@ pub(crate) fn entry_rejection_reason(insight: &StrategySignal<'_>) -> Option<Str
         } else {
             "non-finite".to_owned()
         };
-        return Some(format!(
-            "Strength {observed} < {:.3}",
-            minimum_strength
-        ));
+        return Some(format!("Strength {observed} < {:.3}", minimum_strength));
     }
-    let Some(minimum) =
-        regime_conditioned_parameter_value(signal, &insight.parameters, StrategyParameterKey::MinimumBookImbalance)
-    else {
+    let Some(minimum) = regime_conditioned_parameter_value(
+        signal,
+        &insight.parameters,
+        StrategyParameterKey::MinimumBookImbalance,
+    ) else {
         return Some("Learned parameter minimum_book_imbalance is unavailable".to_owned());
     };
     let side = match insight.direction {
@@ -103,10 +109,12 @@ mod entry_gate_edges {
             ("minimum_signal_strength".to_owned(), 0.3),
         ]);
         for (direction, imbalance, strength, expected) in [
-            ("bullish", 0.15, 0.3, StrategyDecision::Enter),
             ("bullish", 0.149, 0.3, StrategyDecision::Reject),
+            ("bullish", 0.15, 0.3, StrategyDecision::Enter),
+            ("bullish", 0.151, 0.3, StrategyDecision::Enter),
+            ("bearish", -0.149, 0.3, StrategyDecision::Reject),
             ("bearish", -0.15, 0.3, StrategyDecision::Enter),
-            ("bearish", -0.151, 0.3, StrategyDecision::Reject),
+            ("bearish", -0.151, 0.3, StrategyDecision::Enter),
             ("bullish", 0.2, 0.299, StrategyDecision::Reject),
         ] {
             let signal = Signal {
@@ -132,8 +140,8 @@ mod entry_gate_edges {
 #[cfg(test)]
 mod parameter_bounds_live_order_book {
     use crate::{
-        all_strategy_parameter_specs, validate_strategy_parameter_overrides, Strategy,
-        StrategyParameterSpec,
+        Strategy, StrategyParameterSpec, all_strategy_parameter_specs,
+        validate_strategy_parameter_overrides,
     };
     use std::collections::BTreeMap;
 

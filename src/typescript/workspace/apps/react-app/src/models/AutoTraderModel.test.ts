@@ -7,7 +7,10 @@ import {
   projectStrategyDiagnostics,
   projectWorkerDecisionStatus,
 } from './AutoTraderModel';
-import { setAutoTraderRpcRequesterForTests } from '../auto_trader_rsocket';
+import {
+  setAutoTraderRpcRequesterForTests,
+  setAutoTraderSocketFactoryForTests,
+} from '../auto_trader_rsocket';
 
 describe('AutoTraderModel', () => {
   it('preserves exact zero activity outcome buckets only when all fields exist', () => {
@@ -279,6 +282,159 @@ describe('AutoTraderModel', () => {
     } finally {
       setAutoTraderRpcRequesterForTests();
       model.stop();
+    }
+  });
+
+  it('retains report counts through an RSocket outage and recovers on the next status poll', async () => {
+    const model = new AutoTraderModel();
+    const retained = {
+      cycleId: 'cycle-retained-during-outage',
+      timestampMs: 1_800_000_000_000,
+      outcome: 'candidates_rejected' as const,
+      rawSignalCount: 4,
+      allowedSignalCount: 3,
+      strategyCandidateCount: 2,
+      eligibleCandidateCount: 1,
+      rejectedCandidateCount: 1,
+      selectedCandidateCount: 0,
+      orderAttemptCount: 0,
+      submittedOrderCount: 0,
+      fillConfirmed: false,
+      primaryBlocker: 'retained-blocker',
+      candidateDetails: [],
+      detail: 'last authoritative report before transport outage',
+    };
+    const recovered = {
+      ...retained,
+      cycleId: 'cycle-after-automatic-reconnect',
+      timestampMs: 1_900_000_000_000,
+      rawSignalCount: 2,
+      allowedSignalCount: 2,
+      strategyCandidateCount: 1,
+      rejectedCandidateCount: 1,
+      primaryBlocker: 'recovered-blocker',
+      detail: 'new authoritative report after reconnect',
+    };
+    model.state$.next({
+      ...model.state$.value,
+      lastDecisionAt: retained.timestampMs,
+      latestEntryDiagnostic: retained,
+      entryDiagnosticHistory: [retained],
+    });
+
+    let connectionAttempts = 0;
+    let transportOutage = true;
+    setAutoTraderRpcRequesterForTests();
+    setAutoTraderSocketFactoryForTests(async () => {
+      connectionAttempts += 1;
+      return {
+        connectionStatus: () => ({
+          subscribe: (observer: {
+            onSubscribe: (subscription: {
+              cancel: () => void;
+              request: (count: number) => void;
+            }) => void;
+            onNext: (status: { kind: string }) => void;
+          }) => {
+            observer.onSubscribe({
+              cancel: () => undefined,
+              request: () => undefined,
+            });
+            observer.onNext({ kind: 'OPEN' });
+          },
+        }),
+        requestResponse: (payload: { data: Uint8Array }) => ({
+          subscribe: (observer: {
+            onComplete: (payload: { data: Uint8Array }) => void;
+            onError: (error: Error) => void;
+          }) => {
+            const request = JSON.parse(
+              Buffer.from(payload.data).toString(),
+            ) as {
+              method: string;
+              path: string;
+            };
+            assert.equal(request.method, 'GET');
+            assert.equal(request.path, '/positions/auto-trader');
+            queueMicrotask(() => {
+              if (transportOutage) {
+                observer.onError(
+                  new Error('AutoTrader RSocket connection closed'),
+                );
+                return;
+              }
+              observer.onComplete({
+                data: Buffer.from(
+                  JSON.stringify({
+                    status: 200,
+                    body: {
+                      last_decision_at: recovered.timestampMs,
+                      latest_entry_diagnostic: recovered,
+                      entry_diagnostic_history: [recovered],
+                      entry_diagnostic_history_retention: {
+                        basis: 'bounded_cycle_count',
+                        maximumCycles: 100,
+                        observedCycles: 1,
+                        oldestTimestampMs: recovered.timestampMs,
+                        newestTimestampMs: recovered.timestampMs,
+                      },
+                      latest_strategy_blockers: [],
+                      latest_symbol_entry_results: [],
+                    },
+                  }),
+                ),
+              });
+            });
+            return () => undefined;
+          },
+        }),
+        close: () => undefined,
+      };
+    });
+
+    try {
+      await model.refreshWorkerDecisionStatus();
+      assert.equal(
+        connectionAttempts,
+        2,
+        'read-only GET retries on a new socket',
+      );
+      assert.equal(
+        model.state$.value.latestEntryDiagnostic?.cycleId,
+        'cycle-retained-during-outage',
+      );
+      assert.equal(model.state$.value.lastDecisionAt, retained.timestampMs);
+      assert.equal(model.state$.value.latestEntryDiagnostic?.rawSignalCount, 4);
+      assert.equal(
+        model.state$.value.latestEntryDiagnostic?.eligibleCandidateCount,
+        1,
+      );
+      assert.match(
+        model.state$.value.autoTraderStatusRefreshError ?? '',
+        /RSocket connection closed/,
+      );
+
+      // This is the next ordinary status poll; no page reload or model reset
+      // occurs between the outage and the recovered authoritative response.
+      transportOutage = false;
+      await model.refreshWorkerDecisionStatus();
+      assert.equal(connectionAttempts, 3);
+      assert.equal(
+        model.state$.value.latestEntryDiagnostic?.cycleId,
+        'cycle-after-automatic-reconnect',
+      );
+      assert.equal(model.state$.value.lastDecisionAt, recovered.timestampMs);
+      assert.equal(model.state$.value.latestEntryDiagnostic?.rawSignalCount, 2);
+      assert.equal(
+        model.state$.value.latestEntryDiagnostic?.primaryBlocker,
+        'recovered-blocker',
+      );
+      assert.equal(model.state$.value.autoTraderStatusRefreshError, null);
+      assert.ok(model.state$.value.autoTraderStatusLastSuccessAtMs);
+    } finally {
+      model.stop();
+      setAutoTraderRpcRequesterForTests();
+      setAutoTraderSocketFactoryForTests();
     }
   });
 

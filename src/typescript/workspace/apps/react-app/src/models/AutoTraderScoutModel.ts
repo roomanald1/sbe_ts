@@ -20,6 +20,7 @@ export type AutoTraderScoutPosition = {
   strength: number;
   openedAt: number;
   durationLabel?: string;
+  durationMs?: number;
   closedAt?: number;
   entryPrice?: number;
   entryBid?: number;
@@ -40,17 +41,45 @@ export type AutoTraderScoutPosition = {
   horizonMarkouts?: Record<
     string,
     {
-      netReturnPercent: number;
-      grossReturnPercent?: number;
-      executionCostPercent?: number;
-      bestFavorablePercent?: number;
-      worstAdversePercent?: number;
-      timeToPositiveNetSeconds?: number;
-      postExitNetReturnPercent?: number;
-      observedAt?: number;
-      takerFeeRate?: number;
+      horizonSeconds?: number;
+      netReturnPercent?: number | null;
+      grossReturnPercent?: number | null;
+      executionCostPercent?: number | null;
+      bestFavorablePercent?: number | null;
+      worstAdversePercent?: number | null;
+      timeToPositiveNetSeconds?: number | null;
+      postExitNetReturnPercent?: number | null;
+      observedAt?: number | null;
+      takerFeeRate?: number | null;
+      scoutPathEvidence?: ScoutPathEvidence;
+      executablePathComparisonEligible?: boolean;
+      executableMaximumFavorableExcursionPercent?: number | null;
+      executableMaximumAdverseExcursionPercent?: number | null;
     }
   >;
+};
+
+export type ScoutPathEvidence = {
+  schema_version?: number;
+  status?: string;
+  reason?: string | null;
+  source?: string | null;
+  completeness_basis?: string | null;
+  completeness_reason?: string | null;
+  per_symbol_freshness_guaranteed?: boolean;
+  observation_only?: boolean;
+  direction?: string | null;
+  executable_side?: string | null;
+  entry_quote_timestamp?: number | null;
+  first_source_event_timestamp?: number | null;
+  last_source_event_timestamp?: number | null;
+  evaluated_timestamp?: number | null;
+  source_freshness_ms?: number | null;
+  sample_count?: number | null;
+  maximum_gap_ms?: number | null;
+  source_timestamps_monotonic?: boolean;
+  maximum_favorable_excursion_percent?: number | null;
+  maximum_adverse_excursion_percent?: number | null;
 };
 
 export type ScoutLearningSummary = {
@@ -327,6 +356,16 @@ export class AutoTraderScoutModel {
     const filterRevision = this.filterRevision;
     this.refreshing = true;
     this.state$.next({ ...this.state$.value, loading: true, error: undefined });
+    let resolvedPageRetry:
+      | {
+          resolvedCount: number;
+          summary?: ScoutOutcomesResponse['summary'];
+          coverage?: ScoutWorkerCoverage;
+          workerErrors?: ScoutWorkerError[];
+          workerTimings?: ScoutWorkerTiming[];
+        }
+      | undefined;
+    let responseData: ScoutOutcomesResponse | undefined;
     try {
       const filters = this.state$.value;
       const localDayStart = new Date();
@@ -341,18 +380,44 @@ export class AutoTraderScoutModel {
         sort_by: filters.sortBy,
         sort_direction: filters.sortDirection,
       });
-      const response = await scoutWorkerRpc(
+      let response = await scoutWorkerRpc(
         'GET',
         '/outcomes?' + query.toString(),
       );
-      const data = (await response.json()) as ScoutOutcomesResponse;
-      if (!response.ok) {
-        this.state$.next({
-          ...this.state$.value,
+      let data = (await response.json()) as ScoutOutcomesResponse;
+      responseData = data;
+      const selectedSummary = data.summary?.[filters.source];
+      const resolvedCount =
+        (selectedSummary?.resolved ?? 0) + (selectedSummary?.unavailable ?? 0);
+      const hasResolvedOutcomes = resolvedCount > 0;
+      const returnedResolvedRows = data.rows?.some(
+        (row) => row.status !== 'Open',
+      );
+      if (
+        response.ok &&
+        filters.status === 'closed' &&
+        hasResolvedOutcomes &&
+        !returnedResolvedRows &&
+        data.totalRows > 0
+      ) {
+        resolvedPageRetry = {
+          resolvedCount,
+          summary: data.summary,
           coverage: data.coverage,
-          workerErrors: data.workerErrors ?? [],
-          workerTimings: data.workerTimings ?? [],
-        });
+          workerErrors: data.workerErrors,
+          workerTimings: data.workerTimings,
+        };
+        // Some cached/legacy worker pages can contain the open population even
+        // when the request asks for closed rows. Ask the existing endpoint to
+        // order status groups first so resolved rows are visible without
+        // changing the selected filter or expanding the page size.
+        query.set('sort_by', 'status');
+        query.set('sort_direction', 'desc');
+        response = await scoutWorkerRpc('GET', '/outcomes?' + query.toString());
+        data = (await response.json()) as ScoutOutcomesResponse;
+        responseData = data;
+      }
+      if (!response.ok) {
         const failedWorkers = data.workerErrors
           ?.map((worker) => worker.strategy)
           .join(', ');
@@ -363,12 +428,22 @@ export class AutoTraderScoutModel {
         );
       }
       if (
+        resolvedPageRetry &&
+        !data.rows?.some((row) => row.status !== 'Open')
+      ) {
+        throw new Error(
+          `Scout page retry returned no resolved rows although the summary reports ${resolvedPageRetry.resolvedCount} resolved outcomes`,
+        );
+      }
+      if (
         requestId !== this.requestId ||
         filterRevision !== this.filterRevision
       )
         return;
       this.state$.next({
         ...data,
+        source: filters.source,
+        status: filters.status,
         workerTimings: data.workerTimings ?? [],
         loading: false,
         error: undefined,
@@ -378,13 +453,43 @@ export class AutoTraderScoutModel {
         requestId === this.requestId &&
         filterRevision === this.filterRevision
       ) {
+        const retryContext = resolvedPageRetry;
+        const responseCoverage =
+          responseData?.coverage ?? retryContext?.coverage;
+        const coverage = retryContext
+          ? {
+              ...(responseCoverage ?? {
+                complete: false,
+                status: 'incomplete',
+              }),
+              complete: false,
+              status: 'incomplete',
+            }
+          : responseCoverage;
+        const message =
+          error instanceof Error
+            ? error.message
+            : 'Could not load scout outcomes';
+        const retryError = retryContext
+          ? `Resolved Scout rows unavailable after a bounded retry (${retryContext.resolvedCount} reported): ${message}`
+          : message;
         this.state$.next({
           ...this.state$.value,
+          summary:
+            responseData?.summary ??
+            retryContext?.summary ??
+            this.state$.value.summary,
+          coverage: coverage ?? this.state$.value.coverage,
+          workerErrors:
+            responseData?.workerErrors ??
+            retryContext?.workerErrors ??
+            this.state$.value.workerErrors,
+          workerTimings:
+            responseData?.workerTimings ??
+            retryContext?.workerTimings ??
+            this.state$.value.workerTimings,
           loading: false,
-          error:
-            error instanceof Error
-              ? error.message
-              : 'Could not load scout outcomes',
+          error: retryError,
         });
       }
     } finally {

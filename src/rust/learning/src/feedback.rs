@@ -145,6 +145,7 @@ pub(super) async fn accept_feedback(
     if matches!(
         &event,
         FeedbackEvent::ScoutOutcome {
+            observed_at_ms,
             source_insight_event_id: Some(source_event_id),
             ..
         } if !strategy::core::feedback::valid_source_insight_event_id(source_event_id)
@@ -1230,6 +1231,7 @@ fn evidence_gain_scope(
     };
     let request_id = match event {
         FeedbackEvent::ScoutOutcome {
+            observed_at_ms,
             source_insight_event_id: Some(source_event_id),
             source_profile_id: Some(source_profile_id),
             source_profile_version: Some(profile_version),
@@ -1249,7 +1251,17 @@ fn evidence_gain_scope(
                     Some(direction),
                 );
                 state.evidence_requests.get(&id).and_then(|request| {
-                    (request.status == EvidenceRequestStatus::Dispatched
+                    let dispatched_attempt = request.status == EvidenceRequestStatus::Dispatched;
+                    // The feedback route completes an exact request before it
+                    // records the post-event coverage transition. Permit that
+                    // same just-completed attempt to link once, while rejecting
+                    // completed requests already correlated to another event.
+                    let completing_attempt = request.status == EvidenceRequestStatus::Completed
+                        && request.completion_source_event_id.is_none()
+                        && request
+                            .attempt_started_at_ms
+                            .is_some_and(|started_at_ms| *observed_at_ms >= started_at_ms);
+                    ((dispatched_attempt || completing_attempt)
                         && request.profile_id == *source_profile_id
                         && request.profile_version == Some(*profile_version)
                         && request.source_insight_event_id.as_deref()
@@ -1533,7 +1545,6 @@ fn reconciliation_receipt_is_valid(
             || fill.pm_fee_currency != fee_currency
             || fill.paper_exchange_fee_currency != fee_currency
             || fill.settlement_source_epoch != receipt.match_ledger_epoch
-            || fill.fee_schedule_source_epoch != receipt.financial_evidence_epoch
             || fill.settlement_source_system != "paper_exchange_simulator"
             || fill.fee_schedule_source_system != "paper_exchange_simulator_configuration"
             || fill.match_fill_cursor == 0
@@ -1550,8 +1561,11 @@ fn reconciliation_receipt_is_valid(
             || fill.settlement_source_timestamp_utc_ms == 0
             || fill.fee_schedule_timestamp_utc_ms == 0
             || fill.fee_schedule_effective_at_ms == 0
-            || fill.settlement_source_timestamp_utc_ms < fill.pm_fill_timestamp_ms
-            || receipt.reconciled_at_ms < fill.settlement_source_timestamp_utc_ms
+            || !execution_precedes_pm_ingestion_and_reconciliation(
+                fill.settlement_source_timestamp_utc_ms,
+                fill.pm_fill_timestamp_ms,
+                receipt.reconciled_at_ms,
+            )
             || receipt.reconciled_at_ms < fill.fee_schedule_timestamp_utc_ms
             || fill.fee_schedule_effective_at_ms > fill.settlement_source_timestamp_utc_ms
             || !fill.settlement_event.is_object()
@@ -1580,6 +1594,17 @@ fn reconciliation_receipt_is_valid(
         && close_enough(exit_notional / exit_quantity, context.exit_price)
         && close_enough(entry_fees.abs(), context.entry_fees.abs())
         && close_enough(exit_fees.abs(), context.exit_fees.abs())
+}
+
+fn execution_precedes_pm_ingestion_and_reconciliation(
+    settlement_timestamp_ms: u64,
+    pm_fill_timestamp_ms: u64,
+    reconciled_at_ms: u64,
+) -> bool {
+    settlement_timestamp_ms > 0
+        && pm_fill_timestamp_ms > 0
+        && settlement_timestamp_ms <= pm_fill_timestamp_ms
+        && pm_fill_timestamp_ms <= reconciled_at_ms
 }
 
 fn reconciliation_status(
@@ -2932,7 +2957,7 @@ pub fn update_profile(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -3182,7 +3207,7 @@ mod tests {
         let settlement_event_id = format!("pex-settlement-event-{order_suffix}");
         let schedule_event_id = format!("pex-fee-schedule-event-{order_suffix}");
         let settlement_epoch = "match-epoch-1";
-        let fee_schedule_epoch = "financial-evidence-epoch-1";
+        let fee_schedule_epoch = "match-epoch-1";
         let settlement_cursor = cursor + 20;
         let fee_schedule_cursor = cursor + 10;
         let fee_schedule_id = "schedule-1";
@@ -3271,7 +3296,7 @@ mod tests {
         }
     }
 
-    fn reconciled_trade_fixture(
+    pub(crate) fn reconciled_trade_fixture(
         raw_source_event_id: &str,
         attempt_started_at_ms: u64,
     ) -> FeedbackEvent {
@@ -3301,8 +3326,8 @@ mod tests {
                     "entry",
                     "buy",
                     10.0,
-                    entry_timestamp_ms,
                     entry_timestamp_ms + 10,
+                    entry_timestamp_ms,
                     entry_fee,
                     1,
                 ),
@@ -3312,8 +3337,8 @@ mod tests {
                     "exit",
                     "sell",
                     11.0,
-                    exit_timestamp_ms,
                     exit_timestamp_ms + 10,
+                    exit_timestamp_ms,
                     exit_fee,
                     2,
                 ),
@@ -3418,6 +3443,98 @@ mod tests {
             effective_sample_size: Some(0.0),
             last_sample_timestamp_ms: None,
         }
+    }
+
+    #[test]
+    fn reconciliation_clock_order_accepts_execution_before_or_at_pm_ingestion_only() {
+        assert!(execution_precedes_pm_ingestion_and_reconciliation(
+            100, 100, 100
+        ));
+        assert!(execution_precedes_pm_ingestion_and_reconciliation(
+            99, 100, 101
+        ));
+        assert!(!execution_precedes_pm_ingestion_and_reconciliation(
+            101, 100, 102
+        ));
+        assert!(!execution_precedes_pm_ingestion_and_reconciliation(
+            100, 101, 100
+        ));
+        assert!(!execution_precedes_pm_ingestion_and_reconciliation(
+            0, 100, 101
+        ));
+    }
+
+    #[test]
+    fn reconciliation_receipt_keeps_fee_event_epoch_separate_from_snapshot_epoch() {
+        let now = 2_000;
+        let event = reconciled_trade_fixture("strategy-insight:epoch-domains", 1_000);
+        let status = |event: &FeedbackEvent| {
+            let FeedbackEvent::TradeOutcome {
+                replay_context: Some(context),
+                ..
+            } = event
+            else {
+                panic!("fixture is a replayable trade outcome");
+            };
+            reconciliation_status(Some(context), context.lineage.as_ref(), now)
+        };
+        let FeedbackEvent::TradeOutcome {
+            replay_context: Some(context),
+            ..
+        } = &event
+        else {
+            panic!("fixture is a replayable trade outcome");
+        };
+        let lineage = context.lineage.as_ref().unwrap();
+        let receipt = lineage.independent_reconciliation.as_ref().unwrap();
+        assert_eq!(receipt.match_ledger_epoch, "match-epoch-1");
+        assert_eq!(
+            receipt.financial_evidence_epoch,
+            "financial-evidence-epoch-1"
+        );
+        assert_ne!(receipt.match_ledger_epoch, receipt.financial_evidence_epoch);
+        assert_eq!(
+            receipt.fills[0].fee_schedule_source_epoch,
+            receipt.fills[0].settlement_source_epoch
+        );
+        assert_eq!(status(&event), ("reconciled", true));
+
+        let mut mismatched_projection = event.clone();
+        if let FeedbackEvent::TradeOutcome {
+            replay_context: Some(context),
+            ..
+        } = &mut mismatched_projection
+        {
+            context
+                .lineage
+                .as_mut()
+                .unwrap()
+                .independent_reconciliation
+                .as_mut()
+                .unwrap()
+                .fills[0]
+                .fee_schedule_source_epoch = "unbound-schedule-epoch".into();
+        }
+        assert_eq!(status(&mismatched_projection), ("mismatch", false));
+
+        let mut mismatched_event = event.clone();
+        if let FeedbackEvent::TradeOutcome {
+            replay_context: Some(context),
+            ..
+        } = &mut mismatched_event
+        {
+            context
+                .lineage
+                .as_mut()
+                .unwrap()
+                .independent_reconciliation
+                .as_mut()
+                .unwrap()
+                .fills[0]
+                .fee_schedule_event["source_epoch"] =
+                serde_json::Value::String("unbound-schedule-epoch".into());
+        }
+        assert_eq!(status(&mismatched_event), ("mismatch", false));
     }
 
     #[test]
@@ -4807,26 +4924,193 @@ mod tests {
 
     #[tokio::test]
     async fn paired_scout_promotion_is_consumed_by_a_subsequent_strategy_decision() {
-        let (mut state, family_id, event_id, block_id) = paired_promotion_fixture(20, false);
-        promote_qualified_scout_candidates(
-            &mut state,
+        let (state, family_id, event_id, block_id) = paired_promotion_fixture(20, false);
+        let source_profile = state.active_profiles["BTC-USDT:live-momentum"].clone();
+        let source_event_id = "insights-event:gain-before-promotion";
+        let attempt_started_at_ms = now_ms().saturating_sub(5_000);
+        let observed_at_ms = now_ms().saturating_sub(1_000);
+        let request_id = crate::evidence_request_key_for_profile_with_direction(
             "BTC-USDT",
             "live-momentum",
-            10,
-            Some(&event_id),
-            Some(&family_id),
-            Some(block_id),
+            &source_profile.profile_id,
+            source_profile.version,
+            "trend",
+            "60",
+            Some("long"),
         );
-
-        let promoted = &state.active_profiles["BTC-USDT:live-momentum"];
-        assert_eq!(promoted.version, 5);
-        assert_eq!(promoted.parameters["minimum_momentum"], 0.002);
+        let candidate_variant = state
+            .variants
+            .values()
+            .find(|variant| variant.profile.parameters.get("minimum_momentum") == Some(&0.002))
+            .expect("paired validation fixture contains the selected candidate profile");
+        let candidate_profile = candidate_variant.profile.clone();
+        let candidate_specs = candidate_variant.specs.clone();
+        let learning_path = std::env::temp_dir().join(format!(
+            "learning-gain-promotion-consumption-{}-{observed_at_ms}.sqlite",
+            std::process::id()
+        ));
+        let mut state = state;
+        state.evidence_requests.insert(
+            request_id.clone(),
+            EvidenceRequest {
+                symbol: "BTC-USDT".into(),
+                strategy: "live-momentum".into(),
+                profile_id: source_profile.profile_id.clone(),
+                profile_version: Some(source_profile.version),
+                source_insight_event_id: Some(source_event_id.into()),
+                regime: "trend".into(),
+                horizon: "60".into(),
+                direction_scope: Some("long".into()),
+                status: EvidenceRequestStatus::Dispatched,
+                attempts: 1,
+                attempt_started_at_ms: Some(attempt_started_at_ms),
+                created_at_ms: attempt_started_at_ms,
+                updated_at_ms: attempt_started_at_ms,
+                next_attempt_at_ms: 0,
+                reason: None,
+                coverage_before_status: Some("missing".into()),
+                completion_source_event_id: None,
+                completion_trade_id: None,
+                completion_episode_id: None,
+            },
+        );
         let service = ServiceState {
             state: Arc::new(Mutex::new(state)),
-            path: std::path::PathBuf::new(),
+            path: learning_path.clone(),
             state_updates: Arc::new(tokio::sync::Notify::new()),
         };
-        let Json(snapshot) = crate::profiles::get_decision_snapshot(State(service)).await;
+        let mut trade = reconciled_trade_fixture(source_event_id, attempt_started_at_ms);
+        if let FeedbackEvent::TradeOutcome {
+            observed_at_ms,
+            profile_id,
+            profile_version,
+            entry_profile_id,
+            learning_context,
+            parameters,
+            replay_context: Some(context),
+            ..
+        } = &mut trade
+        {
+            *observed_at_ms = now_ms();
+            *profile_id = source_profile.profile_id.clone();
+            *profile_version = Some(source_profile.version);
+            *entry_profile_id = Some(source_profile.profile_id.clone());
+            *learning_context = Some("long:trend:BTC-USDT:live-momentum:trade".into());
+            *parameters = source_profile.parameters.clone();
+            let lineage = context.lineage.as_mut().unwrap();
+            lineage.profile_version = Some(source_profile.version);
+            lineage.evidence_gain_correlation = Some(request_id.clone());
+        } else {
+            panic!("receipt fixture must be an exploratory TradeOutcome");
+        }
+        crate::accept_learning_feedback(axum::extract::State(service.clone()), axum::Json(trade))
+            .await
+            .expect("exact reconciled trade joins the targeted Scout coverage event");
+        {
+            let state = service.state.lock().await;
+            let gain = state
+                .evidence_gain_records
+                .values()
+                .find(|record| record.evidence_request_id.as_deref() == Some(request_id.as_str()))
+                .expect("targeted request retains its gain record");
+            assert_eq!(gain.eligibility_status, "blocked");
+            assert!(
+                gain.blocked_reasons
+                    .iter()
+                    .any(|reason| reason == "no_observed_fresh_coverage_transition")
+            );
+        }
+        let coverage_scout = FeedbackEvent::ScoutOutcome {
+            event_id: "scout:source-profile-gain-coverage".into(),
+            observed_at_ms,
+            source_insight_event_id: Some(source_event_id.into()),
+            learning_context: Some("scout:v1:long:trend:BTC-USDT:live-momentum:trade".into()),
+            market_regime: Some("trend".into()),
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            source_profile_id: Some(source_profile.profile_id.clone()),
+            source_profile_version: Some(source_profile.version),
+            horizon_seconds: Some(60),
+            profile_id: source_profile.profile_id.clone(),
+            parameters: source_profile.parameters.clone(),
+            baseline_parameters: BTreeMap::new(),
+            comparison: ScoutComparisonMetadata::Independent,
+            specs: Vec::new(),
+            net_return_percent: 0.1,
+        };
+        let coverage_response = crate::accept_learning_feedback(
+            axum::extract::State(service.clone()),
+            axum::Json(coverage_scout),
+        )
+        .await
+        .expect("source-profile coverage resolves the targeted Learning request");
+        assert!(coverage_response.0.accepted);
+        {
+            let state = service.state.lock().await;
+            let gain = state
+                .evidence_gain_records
+                .values()
+                .find(|record| record.evidence_request_id.as_deref() == Some(request_id.as_str()))
+                .expect("reconciled trade and exact source-profile coverage join");
+            assert_eq!(gain.eligibility_status, "accepted");
+            assert_eq!(gain.reconciliation_status, "reconciled");
+            assert_eq!(gain.cost_status, "complete");
+            assert!(gain.new_coverage_observed);
+        }
+
+        let scout = FeedbackEvent::ScoutOutcome {
+            event_id: "scout:gain-before-promotion".into(),
+            observed_at_ms,
+            source_insight_event_id: Some(source_event_id.into()),
+            learning_context: Some("scout:v1:long:trend:BTC-USDT:live-momentum:trade".into()),
+            market_regime: Some("trend".into()),
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            source_profile_id: Some(source_profile.profile_id.clone()),
+            source_profile_version: Some(source_profile.version),
+            horizon_seconds: Some(60),
+            profile_id: candidate_profile.profile_id.clone(),
+            parameters: candidate_profile.parameters.clone(),
+            baseline_parameters: source_profile.parameters.clone(),
+            comparison: ScoutComparisonMetadata::Paired {
+                group_id: "paired-promotion-linked-gain".into(),
+                horizon_seconds: Some(60),
+            },
+            specs: candidate_specs,
+            net_return_percent: 0.25,
+        };
+        crate::accept_learning_feedback(axum::extract::State(service.clone()), axum::Json(scout))
+            .await
+            .expect("targeted paired Scout evidence is accepted through Learning");
+        {
+            let state = service.state.lock().await;
+            let gain = state
+                .evidence_gain_records
+                .values()
+                .find(|record| record.evidence_request_id.as_deref() == Some(request_id.as_str()))
+                .expect("linked Scout and trade retain the request-scoped gain");
+            assert_eq!(gain.eligibility_status, "accepted");
+            assert_eq!(gain.reconciliation_status, "reconciled");
+            assert_eq!(gain.cost_status, "complete");
+            assert!(gain.new_coverage_observed);
+        }
+        {
+            let mut state = service.state.lock().await;
+            promote_qualified_scout_candidates(
+                &mut state,
+                "BTC-USDT",
+                "live-momentum",
+                10,
+                Some(&event_id),
+                Some(&family_id),
+                Some(block_id),
+            );
+        }
+
+        let promoted = service.state.lock().await.active_profiles["BTC-USDT:live-momentum"].clone();
+        assert_eq!(promoted.version, 5);
+        assert_eq!(promoted.parameters["minimum_momentum"], 0.002);
+        let Json(snapshot) = crate::profiles::get_decision_snapshot(State(service.clone())).await;
         let snapshot_value = serde_json::to_value(snapshot).unwrap();
         let promoted_profile: StrategyProfile = serde_json::from_value(
             snapshot_value["profiles"]
@@ -4869,6 +5153,10 @@ mod tests {
                 .unwrap(),
             strategy::StrategyDecision::Reject
         );
+        drop(service);
+        let _ = std::fs::remove_file(&learning_path);
+        let _ = std::fs::remove_file(learning_path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(learning_path.with_extension("sqlite-shm"));
     }
 
     #[test]

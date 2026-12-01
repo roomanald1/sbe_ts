@@ -842,6 +842,9 @@ function ClosedPositionsTable({
             <tr key={position.rowId}>
               <td>
                 <strong title={position.symbol}>{position.symbol}</strong>
+                <time className="closed-at" aria-label="Closed at">
+                  {stamp(position.closedAt)}
+                </time>
                 <ClosedRowDetails position={position} />
               </td>
               <td>
@@ -1093,7 +1096,7 @@ function ScoutOutcomeTable({ rows }: { rows: AutoTraderScoutPosition[] }) {
         <tr>
           <th>Symbol / strategy</th>
           <th>Status</th>
-          <th>Observed</th>
+          <th>Opened / evaluated</th>
           <th>Net return</th>
           <th>Exit scenario</th>
           <th>Markout horizons</th>
@@ -1101,7 +1104,7 @@ function ScoutOutcomeTable({ rows }: { rows: AutoTraderScoutPosition[] }) {
       </thead>
       <tbody>
         {rows.map((row, index) => {
-          const horizons = Object.keys(row.horizonMarkouts ?? {});
+          const horizons = Object.entries(row.horizonMarkouts ?? {});
           return (
             <tr
               key={`${row.decisionId}:${row.exitScenario}:${row.openedAt}:${index}`}
@@ -1111,7 +1114,28 @@ function ScoutOutcomeTable({ rows }: { rows: AutoTraderScoutPosition[] }) {
                 <small>{row.strategy}</small>
               </td>
               <td>{row.status}</td>
-              <td>{stamp(row.closedAt ?? row.openedAt)}</td>
+              <td>
+                <time>{stamp(row.openedAt)}</time>
+                <small>Opened</small>
+                {finite(row.closedAt) ? (
+                  <>
+                    <time>{stamp(row.closedAt)}</time>
+                    <small>Evaluated / closed</small>
+                  </>
+                ) : row.status === 'Open' ? (
+                  <small>
+                    Open duration {row.durationLabel ?? unavailable}
+                    {finite(row.durationMs) &&
+                      ` · ${number(row.durationMs)} ms`}
+                  </small>
+                ) : null}
+                {row.status === 'Outcome unavailable' && (
+                  <small>
+                    No return was supplied; a separate expiry timestamp is not
+                    included in the Scout row.
+                  </small>
+                )}
+              </td>
               <td>
                 {finite(
                   row.displayNetReturnPercent ??
@@ -1130,9 +1154,117 @@ function ScoutOutcomeTable({ rows }: { rows: AutoTraderScoutPosition[] }) {
                 ) : (
                   unavailable
                 )}
+                {row.status === 'Open' &&
+                  !finite(row.openNetReturnPercent) &&
+                  !finite(row.markPrice) && (
+                    <small>
+                      Current mark and open return were not provided by the
+                      Scout outcome producer.
+                    </small>
+                  )}
               </td>
-              <td>{row.exitScenario}</td>
-              <td>{horizons.length ? horizons.join(', ') : unavailable}</td>
+              <td>
+                {row.exitScenario}
+                {row.status !== 'Open' && (
+                  <small>
+                    Exit price is not included in the Scout outcome row.
+                  </small>
+                )}
+              </td>
+              <td>
+                {horizons.length ? (
+                  <details>
+                    <summary>
+                      {horizons
+                        .map(([horizon, markout]) =>
+                          finite(markout.horizonSeconds)
+                            ? `${horizon} (${markout.horizonSeconds}s)`
+                            : horizon,
+                        )
+                        .join(', ')}
+                    </summary>
+                    {horizons.map(([horizon, markout]) => {
+                      const evidence = markout.scoutPathEvidence;
+                      const evidenceReason =
+                        evidence?.completeness_reason ?? evidence?.reason;
+                      const favorable =
+                        markout.executableMaximumFavorableExcursionPercent ??
+                        evidence?.maximum_favorable_excursion_percent;
+                      const adverse =
+                        markout.executableMaximumAdverseExcursionPercent ??
+                        evidence?.maximum_adverse_excursion_percent;
+                      return (
+                        <section
+                          key={`${row.decisionId}:${horizon}`}
+                          aria-label={`${horizon} Scout markout`}
+                        >
+                          <strong>{horizon} markout</strong>
+                          {finite(markout.horizonSeconds) && (
+                            <small>
+                              {markout.horizonSeconds} second horizon
+                            </small>
+                          )}
+                          <dl>
+                            <dt>Net / gross return</dt>
+                            <dd>
+                              {number(markout.netReturnPercent)}% /{' '}
+                              {number(markout.grossReturnPercent)}%
+                            </dd>
+                            <dt>Execution cost</dt>
+                            <dd>{number(markout.executionCostPercent)}%</dd>
+                            <dt>Best / worst markout</dt>
+                            <dd>
+                              {number(markout.bestFavorablePercent)}% /{' '}
+                              {number(markout.worstAdversePercent)}%
+                            </dd>
+                            <dt>Time to positive net / post-exit</dt>
+                            <dd>
+                              {number(markout.timeToPositiveNetSeconds)} s /{' '}
+                              {number(markout.postExitNetReturnPercent)}%
+                            </dd>
+                            <dt>Observed / taker fee</dt>
+                            <dd>
+                              {stamp(markout.observedAt)} /{' '}
+                              {number(
+                                finite(markout.takerFeeRate)
+                                  ? markout.takerFeeRate * 100
+                                  : undefined,
+                                4,
+                              )}
+                              %
+                            </dd>
+                          </dl>
+                          {evidence ? (
+                            <small>
+                              Executable path {evidence.status ?? unavailable}
+                              {markout.executablePathComparisonEligible ===
+                                true && ' · eligible for executable comparison'}
+                              {finite(evidence.sample_count) &&
+                                ` · ${evidence.sample_count} samples`}
+                              {finite(evidence.maximum_gap_ms) &&
+                                ` · maximum gap ${evidence.maximum_gap_ms} ms`}
+                              {finite(favorable) &&
+                                ` · executable MFE ${number(favorable)}%`}
+                              {finite(adverse) &&
+                                ` · executable MAE ${number(adverse)}%`}
+                              {evidenceReason && ` · ${evidenceReason}`}
+                            </small>
+                          ) : (
+                            <small>
+                              Executable path evidence was not included by the
+                              Scout outcome producer.
+                            </small>
+                          )}
+                        </section>
+                      );
+                    })}
+                  </details>
+                ) : (
+                  <small>
+                    No markout horizons were returned by the Scout producer.
+                  </small>
+                )}
+              </td>
             </tr>
           );
         })}
@@ -1442,19 +1574,25 @@ export function OrdersPositionsPanel({
           )}
         {population === 'scouts' &&
           (tab === 'positions' || tab === 'closed') &&
-          state.scoutWorkerErrors.length > 0 && (
+          (state.scoutWorkerErrors.length > 0 ||
+            state.scoutCoverage?.complete === false) && (
             <p role="status" className="operator-muted">
               {state.scoutError
                 ? 'Scout worker failures'
-                : 'Partial Scout outcomes'}{' '}
+                : state.scoutCoverage?.complete === false &&
+                    state.scoutWorkerErrors.length === 0
+                  ? 'Incomplete Scout outcome coverage'
+                  : 'Partial Scout outcomes'}{' '}
               · {state.scoutCoverage?.respondedWorkers ?? '?'} of{' '}
               {state.scoutCoverage?.targetWorkers ?? '?'} workers responded;{' '}
-              {state.scoutWorkerErrors
-                .map(
-                  (worker) =>
-                    `${worker.strategy} (${worker.status}): ${worker.error}`,
-                )
-                .join('; ')}
+              {state.scoutWorkerErrors.length > 0
+                ? state.scoutWorkerErrors
+                    .map(
+                      (worker) =>
+                        `${worker.strategy} (${worker.status}): ${worker.error}`,
+                    )
+                    .join('; ')
+                : 'The response marks coverage incomplete without per-worker error details.'}
             </p>
           )}
         {population === 'scouts' &&
@@ -1473,9 +1611,13 @@ export function OrdersPositionsPanel({
             <p role="status" className="operator-muted">
               {state.scoutTotalRows > 0
                 ? `No ${tab === 'closed' ? 'resolved' : 'open'} Scout outcome rows returned on page ${state.scoutPage + 1} of ${state.scoutPageCount}.`
-                : tab === 'closed'
-                  ? 'No resolved Scout outcomes for this source and date range.'
-                  : 'No open Scout outcomes for this source and date range.'}
+                : tab === 'closed' &&
+                    state.scoutStatus === 'closed' &&
+                    state.scoutCounts.completed > 0
+                  ? `No resolved rows returned for this filter; the Scout summary still reports ${state.scoutCounts.completed} completed or unavailable outcomes. The empty result does not confirm zero resolved records.`
+                  : tab === 'closed'
+                    ? 'No resolved Scout outcomes for this source and date range.'
+                    : 'No open Scout outcomes for this source and date range.'}
             </p>
           ))}
         {population === 'scouts' &&

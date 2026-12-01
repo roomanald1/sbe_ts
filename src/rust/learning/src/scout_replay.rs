@@ -19,14 +19,35 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
     searches: &Value,
     portfolio_intervals_response: &Value,
 ) -> Value {
-    let outcome_rows = outcomes["outcomes"].as_array().cloned().unwrap_or_default();
+    let source_history_start_ms = outcomes["coverage"]["sourceLineage"]["historyStartAtMs"]
+        .as_u64()
+        .zip(searches["coverage"]["sourceLineage"]["historyStartAtMs"].as_u64())
+        .map(|(outcomes_start, searches_start)| outcomes_start.max(searches_start));
+    let all_outcome_rows = outcomes["outcomes"].as_array().cloned().unwrap_or_default();
+    let outcome_rows = all_outcome_rows
+        .iter()
+        .filter(|row| {
+            source_history_start_ms.is_none_or(|start| {
+                row["signal_timestamp_ms"]
+                    .as_u64()
+                    .is_some_and(|timestamp| timestamp >= start)
+                    && row["evaluated_timestamp_ms"]
+                        .as_u64()
+                        .is_some_and(|timestamp| timestamp >= start)
+            })
+        })
+        .collect::<Vec<_>>();
+    let outcomes_before_source_history_start =
+        all_outcome_rows.len().saturating_sub(outcome_rows.len());
     let baseline_rows = outcome_rows
         .iter()
         .filter(|row| row["scout_comparison_role"].as_str() == Some("baseline"))
+        .copied()
         .collect::<Vec<_>>();
     let variant_rows = outcome_rows
         .iter()
         .filter(|row| row["scout_comparison_role"].as_str() == Some("variant"))
+        .copied()
         .collect::<Vec<_>>();
     let mut paired_variants = BTreeSet::new();
     let mut ambiguous_variant_matches = 0usize;
@@ -76,7 +97,8 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
             .map(|(baseline_end, candidate_end)| baseline_end.max(candidate_end));
         let signal_timestamp_ms = variant["signal_timestamp_ms"].as_u64();
         let sample_group_id = variant["sample_group_id"].as_str().unwrap_or_default();
-        let candidate_search_found = selected_search_contains_group(searches, sample_group_id);
+        let candidate_search_found =
+            selected_search_contains_group(searches, sample_group_id, source_history_start_ms);
         let baseline_cost_complete =
             baseline["cost_breakdown"]["includesAllExecutionCosts"].as_bool() == Some(true);
         let candidate_cost_complete =
@@ -97,53 +119,86 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
             })
             .cloned()
             .unwrap_or(Value::Null);
-        pairs.push(json!({
-                "pair_id": format!("{comparison_id}|{}|{baseline_id}|{variant_id}", variant["exit_scenario"].as_str().unwrap_or_default()),
-                "comparison_id": comparison_id,
-                "evidence_group_id": if sample_group_id.is_empty() { comparison_id } else { sample_group_id },
-                "sample_group_id": if sample_group_id.is_empty() { Value::Null } else { json!(sample_group_id) },
-                "signal_timestamp_ms": signal_timestamp_ms,
-                "evaluated_timestamp_ms": variant["evaluated_timestamp_ms"],
-                "label_window_start_timestamp_ms": variant["signal_timestamp_ms"],
-                "label_window_end_timestamp_ms": label_window_end_timestamp_ms,
-                "label_window_status": if label_window_end_timestamp_ms.is_some() { "observed_for_both_arms" } else { "missing_for_one_or_both_arms" },
-                "utc_day": signal_timestamp_ms.map(|timestamp| timestamp / 86_400_000),
-                "symbol": variant["symbol"],
-                "strategy": variant["strategy"],
-                "market_regime": variant["market_regime"],
-                "exit_scenario": variant["exit_scenario"],
-                "candidate_search_found": candidate_search_found,
-                "baseline": {
-                    "outcome_id": baseline_id,
-                    "profile_id": baseline["profile_id"],
-                    "net_return_percent": baseline_return,
-                    "notional_usd": baseline["notional_usd"],
-                    "portfolio_weight": baseline["portfolio_weight"],
-                    "cost_breakdown": baseline["cost_breakdown"],
-                },
-                "candidate": {
-                    "outcome_id": variant_id,
-                    "profile_id": variant["profile_id"],
-                    "net_return_percent": candidate_return,
-                    "notional_usd": variant["notional_usd"],
-                    "portfolio_weight": variant["portfolio_weight"],
-                    "cost_breakdown": variant["cost_breakdown"],
-                    "scoutParameter": {
-                        "key": variant["scout_parameter_key"],
-                        "value": variant["scout_parameter_value"],
-                        "profileSymbol": variant["scout_parameter_profile_symbol"],
-                        "profileId": variant["profile_id"],
-                        "authoritativeSpec": scout_parameter_spec,
-                    },
-                },
-                "executablePathEvidence": {
-                    "baseline": baseline_path,
-                    "candidate": candidate_path,
-                    "comparisonEligible": paired_path_eligible,
-                },
-                "net_return_delta_percent": candidate_return.zip(baseline_return).map(|(candidate, baseline)| candidate - baseline),
-                "cost_status": if baseline_cost_complete && candidate_cost_complete { "complete_for_both_arms" } else if both_cost_breakdowns_present { "partial_for_both_arms" } else { "one_or_both_arms_missing_cost_breakdown" },
-            }));
+        let mut baseline_leg = json!({"outcome_id": baseline_id});
+        let mut candidate_leg = json!({
+            "outcome_id": variant_id,
+            "scoutParameter": {
+                "key": variant["scout_parameter_key"],
+                "value": variant["scout_parameter_value"],
+                "profileSymbol": variant["scout_parameter_profile_symbol"],
+                "profileId": variant["profile_id"],
+                "authoritativeSpec": scout_parameter_spec,
+            }
+        });
+        for (leg, row, net_return) in [
+            (&mut baseline_leg, baseline, baseline_return),
+            (&mut candidate_leg, variant, candidate_return),
+        ] {
+            for (target, source) in [
+                ("source_event_id", "source_event_id"),
+                ("source_insight_event_id", "source_insight_event_id"),
+                ("evidence_group_id", "evidence_group_id"),
+                ("evidence_group_source", "evidence_group_source"),
+                ("decision_id", "decision_id"),
+                ("profile_id", "profile_id"),
+                ("profile_version", "profile_version"),
+                ("source_profile_id", "source_profile_id"),
+                ("source_profile_version", "source_profile_version"),
+                ("strategy_parameters", "strategy_parameters"),
+                ("learning_context", "learning_context"),
+                ("evaluated_timestamp_ms", "evaluated_timestamp_ms"),
+                ("notional_usd", "notional_usd"),
+                ("portfolio_weight", "portfolio_weight"),
+                ("cost_breakdown", "cost_breakdown"),
+                (
+                    "scout_portfolio_configuration",
+                    "scout_portfolio_configuration",
+                ),
+            ] {
+                leg[target] = row[source].clone();
+            }
+            leg["net_return_percent"] = json!(net_return);
+        }
+        let mut pair = json!({
+            "pair_id": format!("{comparison_id}|{}|{baseline_id}|{variant_id}", variant["exit_scenario"].as_str().unwrap_or_default()),
+            "comparison_id": comparison_id,
+            "evidence_group_id": if sample_group_id.is_empty() { comparison_id } else { sample_group_id },
+            "sample_group_id": if sample_group_id.is_empty() { Value::Null } else { json!(sample_group_id) },
+            "signal_timestamp_ms": signal_timestamp_ms,
+            "evaluated_timestamp_ms": variant["evaluated_timestamp_ms"],
+            "label_window_start_timestamp_ms": variant["signal_timestamp_ms"],
+            "label_window_end_timestamp_ms": label_window_end_timestamp_ms,
+            "label_window_status": if label_window_end_timestamp_ms.is_some() { "observed_for_both_arms" } else { "missing_for_one_or_both_arms" },
+            "utc_day": signal_timestamp_ms.map(|timestamp| timestamp / 86_400_000),
+            "symbol": variant["symbol"],
+            "strategy": variant["strategy"],
+            "market_regime": variant["market_regime"],
+            "exit_scenario": variant["exit_scenario"],
+            "candidate_search_found": candidate_search_found,
+            "baseline": baseline_leg,
+            "candidate": candidate_leg,
+            "executablePathEvidence": {
+                "baseline": baseline_path,
+                "candidate": candidate_path,
+                "comparisonEligible": paired_path_eligible,
+            },
+            "net_return_delta_percent": candidate_return.zip(baseline_return).map(|(candidate, baseline)| candidate - baseline),
+            "cost_status": if baseline_cost_complete && candidate_cost_complete { "complete_for_both_arms" } else if both_cost_breakdowns_present { "partial_for_both_arms" } else { "one_or_both_arms_missing_cost_breakdown" },
+        });
+        pair["sourceEventIds"] = json!([baseline["source_event_id"], variant["source_event_id"]]);
+        pair["baselineSourceEventId"] = baseline["source_event_id"].clone();
+        pair["candidateSourceEventId"] = variant["source_event_id"].clone();
+        pair["direction"] = json!(replay_direction(variant["learning_context"].as_str()));
+        pair["horizon_seconds"] = variant["horizon_seconds"]
+            .as_u64()
+            .or_else(|| {
+                variant["exit_scenario"]
+                    .as_str()
+                    .and_then(|scenario| scenario.strip_prefix("horizon-"))
+                    .and_then(|horizon| horizon.parse::<u64>().ok())
+            })
+            .into();
+        pairs.push(pair);
         paired_variants.insert(variant_id.to_owned());
     }
     pairs.sort_by(|left, right| {
@@ -234,7 +289,7 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
         config.expected_block_length_days,
         config.spa_minimum_day_clusters,
     );
-    json!({
+    let mut replay = json!({
         "runId": run_id,
         "datasetHash": dataset_hash,
         "datasetVersion": 1,
@@ -302,12 +357,790 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
         },
         "pmPortfolioCashPeriods": flat_cash_periods,
         "pairedObservations": pairs,
+    });
+    replay["coverage"]["sourceHistoryStartAtMs"] = json!(source_history_start_ms);
+    replay["coverage"]["outcomesBeforeSourceHistoryStart"] =
+        json!(outcomes_before_source_history_start);
+    replay
+}
+
+fn replay_direction(context: Option<&str>) -> Option<&str> {
+    let context = context?.strip_prefix("scout:")?.strip_suffix(":trade")?;
+    let mut parts = context.split(':');
+    let first = parts.next()?;
+    let direction = if first == "v1" { parts.next()? } else { first };
+    matches!(direction, "long" | "short").then_some(direction)
+}
+
+#[derive(Clone)]
+struct ScoutPortfolioPosition {
+    source_event_id: String,
+    evidence_group_id: String,
+    decision_id: String,
+    opened_at_ms: u64,
+    closed_at_ms: u64,
+    notional_usd: f64,
+    gross_return_percent: f64,
+    entry_fee_percent: f64,
+    exit_fee_percent: f64,
+    net_return_percent: f64,
+    source_quote_path: Value,
+    fx_quote_path: Value,
+    entry_fee_schedule_id: String,
+    exit_fee_schedule_id: String,
+    entry_fee_source_record_id: String,
+    exit_fee_source_record_id: String,
+}
+
+/// Build arm scoped paper portfolios only when complete source rows resolve to
+/// exact simulated decisions, quote/FX marks, costs, and configured capital.
+/// This never reads PM account cash or promotes certificate status.
+pub(super) fn build_scout_arm_portfolio_evidence(
+    replay: &Value,
+    source_instances: &Value,
+    source_coverage: &Value,
+) -> Value {
+    let pairs = replay["pairedObservations"].as_array();
+    let instances = source_instances["instances"].as_array();
+    let source_instances_complete = source_instances["coverage"]["complete"] == true
+        && source_instances["coverage"]["status"] == "complete"
+        && source_instances["coverage"]["returnedRecords"].as_u64()
+            == source_instances["coverage"]["totalDurableRecords"].as_u64()
+        && source_instances["coverage"]["malformedRecords"] == 0
+        && source_instances["coverage"]["sourceLineage"]["archiveCoverageComplete"] == true
+        && source_instances["coverage"]["sourceLineage"]["historyStartAtMs"]
+            == replay["coverage"]["sourceHistoryStartAtMs"];
+    let mut scopes = Vec::new();
+    for cohort in source_coverage["cohorts"].as_array().into_iter().flatten() {
+        if cohort["profileId"] == cohort["sourceProfileId"] {
+            // The source profile is the comparison baseline, not a candidate
+            // search arm. It is simulated only alongside an exact candidate.
+            continue;
+        }
+        let exact_history = cohort["historyCoverage"] == "complete";
+        let exact_costs = cohort["costCoverage"] == "complete";
+        let exact_search = cohort["searchFamilyCoverage"] == "complete";
+        let Some(pair_rows) = pairs else { continue };
+        let candidate_pairs = pair_rows
+            .iter()
+            .filter(|pair| pair_matches_cohort(pair, &pair["candidate"], cohort))
+            .collect::<Vec<_>>();
+        let expected_rows = cohort["sourceOutcomeCount"].as_u64();
+        let pair_census_complete =
+            expected_rows == Some(candidate_pairs.len() as u64) && !candidate_pairs.is_empty();
+        let candidate = build_scout_arm_account(
+            &candidate_pairs,
+            "candidate",
+            cohort,
+            instances,
+            source_instances_complete,
+        );
+        let baseline_profile_id = candidate_pairs
+            .first()
+            .and_then(|pair| pair["baseline"]["profile_id"].as_str());
+        let baseline_cohort = source_coverage["cohorts"].as_array().and_then(|cohorts| {
+            cohorts.iter().find(|candidate| {
+                candidate["profileId"].as_str() == baseline_profile_id
+                    && candidate["symbol"] == cohort["symbol"]
+                    && candidate["strategy"] == cohort["strategy"]
+                    && candidate["sourceProfileId"] == cohort["sourceProfileId"]
+                    && candidate["sourceProfileVersion"] == cohort["sourceProfileVersion"]
+                    && candidate["marketRegime"] == cohort["marketRegime"]
+                    && candidate["direction"] == cohort["direction"]
+                    && candidate["horizonSeconds"] == cohort["horizonSeconds"]
+            })
+        });
+        let baseline_pairs = baseline_cohort.map_or_else(Vec::new, |base_cohort| {
+            pair_rows
+                .iter()
+                .filter(|pair| pair_matches_cohort(pair, &pair["baseline"], base_cohort))
+                .collect::<Vec<_>>()
+        });
+        let baseline_pair_census_complete = baseline_cohort.is_some_and(|base_cohort| {
+            base_cohort["historyCoverage"] == "complete"
+                && base_cohort["costCoverage"] == "complete"
+                && base_cohort["sourceOutcomeCount"].as_u64() == Some(baseline_pairs.len() as u64)
+        });
+        let baseline = baseline_cohort.map_or_else(
+            || json!({"status":"partial","reason":"exact_baseline_cohort_missing"}),
+            |base_cohort| {
+                build_scout_arm_account(
+                    &baseline_pairs,
+                    "baseline",
+                    base_cohort,
+                    instances,
+                    source_instances_complete,
+                )
+            },
+        );
+        let complete = exact_history
+            && exact_costs
+            && exact_search
+            && pair_census_complete
+            && baseline_pair_census_complete
+            && candidate["status"] == "complete"
+            && baseline["status"] == "complete";
+        scopes.push(json!({
+            "profileId": cohort["profileId"],
+            "profileVersion": cohort["profileVersion"],
+            "symbol": cohort["symbol"],
+            "strategy": cohort["strategy"],
+            "sourceProfileId": cohort["sourceProfileId"],
+            "sourceProfileVersion": cohort["sourceProfileVersion"],
+            "marketRegime": cohort["marketRegime"],
+            "direction": cohort["direction"],
+            "horizonSeconds": cohort["horizonSeconds"],
+            "horizonScope": cohort["horizonScope"],
+            "status": if complete { "complete" } else { "partial" },
+            "sourceOutcomeCount": expected_rows,
+            "pairedSourceOutcomeCount": candidate_pairs.len(),
+            "candidate": candidate,
+            "baseline": baseline,
+            "blockers": {
+                "sourceInstances": (!source_instances_complete).then_some("instance_source_history_incomplete"),
+                "history": (!exact_history).then_some("source_history_incomplete"),
+                "cost": (!exact_costs).then_some("source_cost_incomplete"),
+                "search": (!exact_search).then_some("search_census_incomplete"),
+                "pairCensus": (!pair_census_complete).then_some("paired_outcomes_do_not_cover_exact_source_census"),
+            }
+        }));
+    }
+    let complete = !scopes.is_empty() && scopes.iter().all(|scope| scope["status"] == "complete");
+    json!({
+        "schemaVersion": 1,
+        "status": if complete { "complete" } else { "partial" },
+        "capitalSource": "scout_configuration_max_positions_x_max_sample_notional_usd",
+        "cashSource": "arm_scoped_modeled_cash_ledger",
+        "scopes": scopes,
     })
 }
 
+fn pair_matches_cohort(pair: &Value, leg: &Value, cohort: &Value) -> bool {
+    pair["symbol"] == cohort["symbol"]
+        && pair["strategy"] == cohort["strategy"]
+        && pair["market_regime"] == cohort["marketRegime"]
+        && pair["direction"] == cohort["direction"]
+        && pair["horizon_seconds"] == cohort["horizonSeconds"]
+        && leg["profile_id"] == cohort["profileId"]
+        && leg["source_profile_id"] == cohort["sourceProfileId"]
+        && leg["source_profile_version"] == cohort["sourceProfileVersion"]
+}
+
+fn build_scout_arm_account(
+    pairs: &[&Value],
+    arm_name: &str,
+    cohort: &Value,
+    instances: Option<&Vec<Value>>,
+    source_instances_complete: bool,
+) -> Value {
+    let Some(instances) = instances else {
+        return json!({"status":"partial","reason":"instance_source_history_unavailable"});
+    };
+    if pairs.is_empty() || !source_instances_complete {
+        return json!({"status":"partial","reason":"source_census_or_arm_outcomes_incomplete"});
+    }
+    let profile_id = cohort["profileId"].as_str().unwrap_or_default();
+    let profile_version = cohort["profileVersion"].as_u64();
+    let symbol = cohort["symbol"].as_str().unwrap_or_default();
+    let strategy_name = cohort["strategy"].as_str().unwrap_or_default();
+    let mut positions = Vec::with_capacity(pairs.len());
+    let mut seen_decisions = BTreeSet::new();
+    let mut seen_source_events = BTreeSet::new();
+    let mut capital_configuration = None;
+    for pair in pairs {
+        let leg = &pair[arm_name];
+        let Some(decision_id) = leg["decision_id"].as_str().filter(|id| !id.is_empty()) else {
+            return json!({"status":"partial","reason":"arm_decision_identity_missing"});
+        };
+        let Some(outcome_source_id) = leg["source_event_id"].as_str().filter(|id| !id.is_empty())
+        else {
+            return json!({"status":"partial","reason":"arm_outcome_source_id_missing"});
+        };
+        if !seen_decisions.insert(decision_id.to_owned())
+            || !seen_source_events.insert(outcome_source_id.to_owned())
+        {
+            return json!({"status":"partial","reason":"duplicate_arm_decision_or_outcome"});
+        }
+        let matches = instances
+            .iter()
+            .filter(|instance| {
+                instance["decision_id"].as_str() == Some(decision_id)
+                    && instance["symbol"].as_str() == Some(symbol)
+                    && instance["strategy"].as_str() == Some(strategy_name)
+                    && instance["source_insight_event_id"] == leg["source_insight_event_id"]
+                    && instance["source_learning_profile_id"] == cohort["sourceProfileId"]
+                    && instance["source_learning_profile_version"] == cohort["sourceProfileVersion"]
+            })
+            .collect::<Vec<_>>();
+        if matches.len() != 1 {
+            return json!({"status":"partial","reason":"arm_outcome_does_not_join_one_exact_source_instance"});
+        }
+        let instance = matches[0];
+        let Some(configuration) =
+            exact_scout_capital_configuration(&instance["scout_portfolio_configuration"])
+        else {
+            return json!({"status":"partial","reason":"modeled_capital_configuration_missing_or_drifted"});
+        };
+        if capital_configuration
+            .as_ref()
+            .is_some_and(|existing: &Value| existing["configHash"] != configuration["configHash"])
+        {
+            return json!({"status":"partial","reason":"scout_capital_configuration_drift"});
+        }
+        capital_configuration = Some(configuration.clone());
+        let expected_profile_id = leg["strategy_parameters"]
+            .as_object()
+            .and_then(|parameters| {
+                serde_json::from_value::<BTreeMap<String, f64>>(Value::Object(parameters.clone()))
+                    .ok()
+            })
+            .map(|parameters| strategy::profile_id(symbol, strategy_name, &parameters));
+        if expected_profile_id.as_deref() != leg["profile_id"].as_str()
+            || leg["profile_id"] != profile_id
+            || profile_version.is_none()
+            || leg["profile_version"].as_u64() != profile_version
+            || pair["direction"] != "long"
+        {
+            return json!({"status":"partial","reason":"arm_profile_or_instrument_identity_mismatch"});
+        }
+        let cost_row = json!({"symbol":pair["symbol"],"cost_breakdown":leg["cost_breakdown"]});
+        if !crate::walk_forward_coverage::complete_modeled_scout_cost(&cost_row) {
+            return json!({"status":"partial","reason":"arm_execution_fee_fx_or_quote_path_incomplete"});
+        }
+        let cost = &leg["cost_breakdown"];
+        let source_path = &cost["sourceQuotePathEvidence"];
+        let fx_path = &cost["quoteCurrencyFxEvidence"];
+        let Some(start_ms) = pair["signal_timestamp_ms"].as_u64() else {
+            return json!({"status":"partial","reason":"arm_signal_timestamp_missing"});
+        };
+        let Some(closed_at_ms) = source_path["exitQuote"]["timestampMs"].as_u64() else {
+            return json!({"status":"partial","reason":"arm_exit_mark_timestamp_missing"});
+        };
+        let quote_is_usd = cost["feeCurrency"] == "USD";
+        let (entry_fx, exit_fx) = if quote_is_usd {
+            (Some(1.0), Some(1.0))
+        } else {
+            (
+                fx_path["entryQuote"]["ask"].as_f64(),
+                fx_path["exitQuote"]["bid"].as_f64(),
+            )
+        };
+        let entry_price = source_path["entryQuote"]["ask"].as_f64();
+        let exit_price = source_path["exitQuote"]["bid"].as_f64();
+        let entry_fee_rate = cost["entryFeeScheduleEvidence"]["schedule"]["taker_rate"].as_f64();
+        let exit_fee_rate = cost["exitFeeScheduleEvidence"]["schedule"]["taker_rate"].as_f64();
+        let source_gross_return = entry_price.zip(exit_price).zip(entry_fx.zip(exit_fx)).map(
+            |((entry, exit), (entry_fx, exit_fx))| {
+                (exit * exit_fx / (entry * entry_fx) - 1.0) * 100.0
+            },
+        );
+        let source_entry_fee = entry_fee_rate.map(|rate| rate * 100.0);
+        let source_exit_fee = exit_fee_rate
+            .zip(entry_price.zip(exit_price))
+            .zip(entry_fx.zip(exit_fx))
+            .map(|((rate, (entry, exit)), (entry_fx, exit_fx))| {
+                rate * exit * exit_fx / (entry * entry_fx) * 100.0
+            });
+        let (
+            Some(notional_usd),
+            Some(gross_return_percent),
+            Some(entry_fee_percent),
+            Some(exit_fee_percent),
+            Some(net_return_percent),
+        ) = (
+            leg["notional_usd"].as_f64(),
+            cost["grossReturnPercent"].as_f64(),
+            cost["entryFeePercent"].as_f64(),
+            cost["exitFeePercent"].as_f64(),
+            cost["modeledNetReturnPercent"].as_f64(),
+        )
+        else {
+            return json!({"status":"partial","reason":"arm_return_notional_or_itemized_cost_missing"});
+        };
+        let maximum_notional = configuration["maxSampleNotionalUsd"]
+            .as_f64()
+            .unwrap_or_default();
+        let arithmetic_net = gross_return_percent - entry_fee_percent - exit_fee_percent;
+        if !notional_usd.is_finite()
+            || notional_usd <= 0.0
+            || notional_usd > maximum_notional
+            || start_ms >= closed_at_ms
+            || !source_gross_return
+                .is_some_and(|value| (gross_return_percent - value).abs() <= 1e-9)
+            || !source_entry_fee.is_some_and(|value| (entry_fee_percent - value).abs() <= 1e-9)
+            || !source_exit_fee.is_some_and(|value| (exit_fee_percent - value).abs() <= 1e-9)
+            || (arithmetic_net - net_return_percent).abs() > 1e-9
+            || (net_return_percent - leg["net_return_percent"].as_f64().unwrap_or(f64::NAN)).abs()
+                > 1e-9
+            || net_return_percent <= -100.0
+        {
+            return json!({"status":"partial","reason":"arm_cap_or_return_reconciliation_failed"});
+        }
+        let entry_quote = &source_path["entryQuote"];
+        let entry_fx = entry_fx.unwrap_or(f64::NAN);
+        let entry_price = entry_quote["ask"].as_f64().unwrap_or(f64::NAN);
+        if !entry_price.is_finite()
+            || entry_price <= 0.0
+            || !entry_fx.is_finite()
+            || entry_fx <= 0.0
+        {
+            return json!({"status":"partial","reason":"arm_entry_usd_conversion_missing"});
+        }
+        positions.push(ScoutPortfolioPosition {
+            source_event_id: outcome_source_id.to_owned(),
+            evidence_group_id: pair["evidence_group_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            decision_id: decision_id.to_owned(),
+            opened_at_ms: start_ms,
+            closed_at_ms,
+            notional_usd,
+            gross_return_percent,
+            entry_fee_percent,
+            exit_fee_percent,
+            net_return_percent,
+            source_quote_path: source_path.clone(),
+            fx_quote_path: fx_path.clone(),
+            entry_fee_schedule_id: cost["entryFeeScheduleEvidence"]["schedule"]["fee_schedule_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            exit_fee_schedule_id: cost["exitFeeScheduleEvidence"]["schedule"]["fee_schedule_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            entry_fee_source_record_id:
+                cost["entryFeeScheduleEvidence"]["schedule"]["source_record_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+            exit_fee_source_record_id:
+                cost["exitFeeScheduleEvidence"]["schedule"]["source_record_id"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+        });
+    }
+    let Some(expected_parameters) = pairs
+        .first()
+        .and_then(|pair| pair[arm_name]["strategy_parameters"].as_object())
+    else {
+        return json!({"status":"partial","reason":"arm_parameter_identity_missing"});
+    };
+    let expected_direction = match cohort["direction"].as_str() {
+        Some("long") => "bullish",
+        Some("short") => "bearish",
+        _ => return json!({"status":"partial","reason":"arm_direction_scope_invalid"}),
+    };
+    let source_start = cohort["historyStartAtMs"].as_u64();
+    let mut relevant_instance_decisions = BTreeSet::new();
+    for instance in instances.iter().filter(|instance| {
+        instance["symbol"].as_str() == Some(symbol)
+            && instance["strategy"].as_str() == Some(strategy_name)
+            && instance["source_learning_profile_id"] == cohort["sourceProfileId"]
+            && instance["source_learning_profile_version"] == cohort["sourceProfileVersion"]
+            && instance["direction"].as_str() == Some(expected_direction)
+            && instance["market_regime"] == cohort["marketRegime"]
+            && instance["strategy_parameters"].as_object() == Some(expected_parameters)
+    }) {
+        let Some(timestamp) = instance["signal_timestamp"].as_u64() else {
+            return json!({"status":"partial","reason":"source_instance_signal_time_missing"});
+        };
+        if source_start.is_some_and(|start| timestamp < start) {
+            continue;
+        }
+        let Some(decision_id) = instance["decision_id"].as_str() else {
+            return json!({"status":"partial","reason":"source_instance_decision_id_missing"});
+        };
+        if !relevant_instance_decisions.insert(decision_id.to_owned()) {
+            return json!({"status":"partial","reason":"duplicate_exact_profile_source_instance"});
+        }
+    }
+    if relevant_instance_decisions != seen_decisions {
+        return json!({"status":"partial","reason":"current_source_instance_census_does_not_match_arm_outcomes"});
+    }
+    let Some(source_start) = cohort["historyStartAtMs"].as_u64() else {
+        return json!({"status":"partial","reason":"source_history_start_missing"});
+    };
+    simulate_scout_cash_ledger(
+        positions,
+        capital_configuration.unwrap_or_default(),
+        source_start,
+    )
+}
+
+fn exact_scout_capital_configuration(configuration: &Value) -> Option<Value> {
+    let capital_usd = configuration["capitalUsd"].as_f64()?;
+    let max_positions = configuration["maxActivePositions"].as_u64()?;
+    let max_sample_notional = configuration["maxSampleNotionalUsd"].as_f64()?;
+    let config = &configuration["configuration"];
+    let expected_hash = format!(
+        "sha256:{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(config).ok()?)
+    );
+    (configuration["schemaVersion"] == 1
+        && configuration["status"] == "complete"
+        && configuration["capitalModel"] == "max_active_positions_x_max_sample_notional_usd_v1"
+        && configuration["configHash"].as_str() == Some(expected_hash.as_str())
+        && max_positions > 0
+        && max_sample_notional.is_finite()
+        && max_sample_notional > 0.0
+        && capital_usd == max_positions as f64 * max_sample_notional
+        && config["max_active_positions"].as_u64() == Some(max_positions)
+        && config["max_sample_notional"].as_f64() == Some(max_sample_notional))
+    .then(|| configuration.clone())
+}
+
+fn simulate_scout_cash_ledger(
+    mut positions: Vec<ScoutPortfolioPosition>,
+    capital_configuration: Value,
+    source_start_ms: u64,
+) -> Value {
+    let capital = capital_configuration["capitalUsd"]
+        .as_f64()
+        .unwrap_or(f64::NAN);
+    let maximum_positions = capital_configuration["maxActivePositions"]
+        .as_u64()
+        .unwrap_or_default() as usize;
+    if !capital.is_finite() || capital <= 0.0 || maximum_positions == 0 {
+        return json!({"status":"partial","reason":"modeled_capital_unavailable"});
+    }
+    positions.sort_by(|left, right| {
+        left.opened_at_ms
+            .cmp(&right.opened_at_ms)
+            .then_with(|| left.decision_id.cmp(&right.decision_id))
+            .then_with(|| left.source_event_id.cmp(&right.source_event_id))
+    });
+    if source_start_ms >= positions[0].opened_at_ms {
+        return json!({"status":"partial","reason":"source_history_start_does_not_precede_first_arm_entry"});
+    }
+    let source_end_ms = positions
+        .iter()
+        .map(|position| position.closed_at_ms)
+        .max()
+        .unwrap_or_default();
+    if source_end_ms <= source_start_ms {
+        return json!({"status":"partial","reason":"arm_source_time_range_invalid"});
+    }
+    const DAY_MS: u64 = 86_400_000;
+    let mut timeline = BTreeSet::new();
+    timeline.insert(source_start_ms);
+    let mut day_boundary = source_start_ms
+        .checked_div(DAY_MS)
+        .unwrap_or_default()
+        .saturating_add(1)
+        .saturating_mul(DAY_MS);
+    let mut daily_boundary_count = 0_u64;
+    while day_boundary < source_end_ms {
+        timeline.insert(day_boundary);
+        daily_boundary_count += 1;
+        if daily_boundary_count > 2_000 {
+            return json!({"status":"partial","reason":"arm_daily_valuation_bound_exceeded"});
+        }
+        day_boundary = day_boundary.saturating_add(DAY_MS);
+    }
+    for position in &positions {
+        timeline.insert(position.opened_at_ms);
+        timeline.insert(position.closed_at_ms);
+        for path in [&position.source_quote_path, &position.fx_quote_path] {
+            for event in path["sourceEvents"].as_array().into_iter().flatten() {
+                if let Some(timestamp) = event["timestampMs"].as_u64()
+                    && timestamp >= position.opened_at_ms
+                    && timestamp <= position.closed_at_ms
+                {
+                    timeline.insert(timestamp);
+                }
+            }
+        }
+    }
+    let mut cash = capital;
+    let mut active = BTreeSet::<usize>::new();
+    let mut started = BTreeSet::<usize>::new();
+    let mut closed = BTreeSet::<usize>::new();
+    let mut realized_pnl = 0.0_f64;
+    let mut capacity_skips = Vec::new();
+    let mut position_valuations = Vec::new();
+    let mut executed_positions = Vec::new();
+    let mut cash_periods = Vec::new();
+    let mut cash_ticks = Vec::<(u64, f64, Vec<String>)>::new();
+    let mut equity_curve = Vec::new();
+    let mut previous_cash_period_at = None;
+    for timestamp in timeline {
+        let closing = active
+            .iter()
+            .copied()
+            .filter(|index| positions[*index].closed_at_ms <= timestamp)
+            .collect::<Vec<_>>();
+        for index in closing {
+            let position = &positions[index];
+            let gross_proceeds =
+                position.notional_usd * (1.0 + position.gross_return_percent / 100.0);
+            let exit_fee = position.notional_usd * position.exit_fee_percent / 100.0;
+            let net_pnl = position.notional_usd * position.net_return_percent / 100.0;
+            cash += gross_proceeds - exit_fee;
+            realized_pnl += net_pnl;
+            active.remove(&index);
+            closed.insert(index);
+            if !cash.is_finite() || cash < -1e-8 {
+                return json!({"status":"partial","reason":"simulated_cash_became_negative"});
+            }
+        }
+        let cash_before_opening = cash;
+        for index in 0..positions.len() {
+            if positions[index].opened_at_ms != timestamp || started.contains(&index) {
+                continue;
+            }
+            let position = &positions[index];
+            if active.len() >= maximum_positions {
+                capacity_skips.push(json!({
+                    "decisionId": position.decision_id,
+                    "sourceEventId": position.source_event_id,
+                    "timestampMs": timestamp,
+                    "reason": "configured_position_capacity_reached",
+                }));
+                started.insert(index);
+                closed.insert(index);
+                continue;
+            }
+            let entry_fee = position.notional_usd * position.entry_fee_percent / 100.0;
+            let required_cash = position.notional_usd + entry_fee;
+            if cash + 1e-8 < required_cash {
+                capacity_skips.push(json!({
+                    "decisionId": position.decision_id,
+                    "sourceEventId": position.source_event_id,
+                    "timestampMs": timestamp,
+                    "reason": "available_arm_cash_below_notional_and_entry_fee",
+                }));
+                started.insert(index);
+                closed.insert(index);
+                continue;
+            }
+            cash -= required_cash;
+            started.insert(index);
+            active.insert(index);
+            executed_positions.push(index);
+        }
+        let mut position_values = Vec::new();
+        let mut active_source_ids = Vec::new();
+        for index in &active {
+            let position = &positions[*index];
+            let Some(market_mark) = latest_source_mark(&position.source_quote_path, timestamp)
+            else {
+                return json!({"status":"partial","reason":"open_arm_position_mark_unavailable"});
+            };
+            let mark_age =
+                timestamp.saturating_sub(market_mark["timestampMs"].as_u64().unwrap_or_default());
+            let market_freshness = position.source_quote_path["coverage"]["freshnessMaxAgeMs"]
+                .as_u64()
+                .unwrap_or_default();
+            if mark_age > market_freshness {
+                return json!({"status":"partial","reason":"open_arm_position_mark_stale"});
+            }
+            let entry_price = position.source_quote_path["entryQuote"]["ask"]
+                .as_f64()
+                .unwrap_or(f64::NAN);
+            let quote_currency = position.source_quote_path["symbol"]
+                .as_str()
+                .and_then(|symbol| symbol.split_once('-').map(|(_, quote)| quote));
+            let (entry_fx, mark_fx, fx_id) = if quote_currency == Some("USD") {
+                (1.0, 1.0, "not_required".to_owned())
+            } else {
+                let Some(fx_entry) = position.fx_quote_path["entryQuote"]["ask"].as_f64() else {
+                    return json!({"status":"partial","reason":"open_arm_position_entry_fx_missing"});
+                };
+                let Some(fx_mark) = latest_source_mark(&position.fx_quote_path, timestamp) else {
+                    return json!({"status":"partial","reason":"open_arm_position_fx_mark_missing"});
+                };
+                let fx_age =
+                    timestamp.saturating_sub(fx_mark["timestampMs"].as_u64().unwrap_or_default());
+                let fx_freshness = position.fx_quote_path["coverage"]["freshnessMaxAgeMs"]
+                    .as_u64()
+                    .unwrap_or_default();
+                if fx_age > fx_freshness {
+                    return json!({"status":"partial","reason":"open_arm_position_fx_mark_stale"});
+                }
+                (
+                    fx_entry,
+                    fx_mark["bid"].as_f64().unwrap_or(f64::NAN),
+                    fx_mark["sourceRecordId"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_owned(),
+                )
+            };
+            let bid = market_mark["bid"].as_f64().unwrap_or(f64::NAN);
+            let units = position.notional_usd / (entry_price * entry_fx);
+            let value_usd = units * bid * mark_fx;
+            if !value_usd.is_finite() || value_usd <= 0.0 {
+                return json!({"status":"partial","reason":"open_arm_position_usd_mark_invalid"});
+            }
+            position_values.push(json!({
+                "decisionId": position.decision_id,
+                "outcomeSourceEventId": position.source_event_id,
+                "markSourceEventId": market_mark["sourceRecordId"],
+                "fxSourceEventId": fx_id,
+                "timestampMs": timestamp,
+                "positionValueUsd": value_usd,
+            }));
+            active_source_ids.push(position.source_event_id.clone());
+        }
+        let total_position_value = position_values
+            .iter()
+            .filter_map(|position| position["positionValueUsd"].as_f64())
+            .sum::<f64>();
+        let equity_usd = cash + total_position_value;
+        if !equity_usd.is_finite() || equity_usd < 0.0 {
+            return json!({"status":"partial","reason":"simulated_equity_invalid"});
+        }
+        equity_curve.push(json!({
+            "timestampMs": timestamp,
+            "cashUsd": cash,
+            "positionValueUsd": total_position_value,
+            "equityUsd": equity_usd,
+            "activePositionCount": active.len(),
+            "activeOutcomeSourceEventIds": active_source_ids,
+            "activeEvidenceGroupIds": active.iter().map(|index| positions[*index].evidence_group_id.clone()).collect::<BTreeSet<_>>(),
+        }));
+        if active.is_empty() {
+            cash_ticks.push((timestamp, cash, Vec::new()));
+            if previous_cash_period_at.is_none() {
+                previous_cash_period_at = Some(timestamp);
+            }
+        } else if let Some(period_start) = previous_cash_period_at.take() {
+            cash_periods.push(json!({
+                "startTimestampMs": period_start,
+                "endTimestampMs": timestamp,
+                "cashUsd": cash_before_opening,
+                "sourceCoverage": "complete_replayed_arm_entry_exit_census",
+            }));
+        }
+        position_valuations.push(json!({
+            "timestampMs": timestamp,
+            "positions": position_values,
+        }));
+    }
+    if let Some(period_start) = previous_cash_period_at {
+        if let Some((end, period_cash, _)) = cash_ticks.last() {
+            cash_periods.push(json!({
+                "startTimestampMs": period_start,
+                "endTimestampMs": end,
+                "cashUsd": period_cash,
+                "sourceCoverage": "complete_replayed_arm_entry_exit_census",
+            }));
+        }
+    }
+    let daily_returns = daily_portfolio_returns(&equity_curve, capital);
+    let conservation_delta = cash - (capital + realized_pnl);
+    let complete = active.is_empty()
+        && started.len() == positions.len()
+        && closed.len() == positions.len()
+        && conservation_delta.is_finite()
+        && conservation_delta.abs() <= capital.abs().max(1.0) * 1e-9;
+    json!({
+        "status": if complete { "complete" } else { "partial" },
+        "capitalConfiguration": capital_configuration,
+        "startingCashUsd": capital,
+        "endingCashUsd": cash,
+        "realizedNetPnlUsd": realized_pnl,
+        "capitalConservationDeltaUsd": conservation_delta,
+        "cashConserved": complete,
+        "positionCapacitySkips": capacity_skips,
+        "positionPeriods": executed_positions.iter().map(|index| {
+            let position = &positions[*index];
+            json!({
+                "decisionId": position.decision_id,
+                "outcomeSourceEventId": position.source_event_id,
+                "evidenceGroupId": position.evidence_group_id,
+                "openedAtMs": position.opened_at_ms,
+                "closedAtMs": position.closed_at_ms,
+                "notionalUsd": position.notional_usd,
+                "entryFeePercent": position.entry_fee_percent,
+                "entryFeeScheduleId": position.entry_fee_schedule_id,
+                "entryFeeSourceRecordId": position.entry_fee_source_record_id,
+                "exitFeePercent": position.exit_fee_percent,
+                "exitFeeScheduleId": position.exit_fee_schedule_id,
+                "exitFeeSourceRecordId": position.exit_fee_source_record_id,
+                "grossReturnPercent": position.gross_return_percent,
+                "netReturnPercent": position.net_return_percent,
+                "entryQuoteSourceRecordId": position.source_quote_path["entryQuote"]["sourceRecordId"],
+                "exitQuoteSourceRecordId": position.source_quote_path["exitQuote"]["sourceRecordId"],
+                "quotePathDigest": position.source_quote_path["coverage"]["sourceEventIdsSha256"],
+                "fxEntrySourceRecordId": position.fx_quote_path["entryQuote"]["sourceRecordId"],
+                "fxExitSourceRecordId": position.fx_quote_path["exitQuote"]["sourceRecordId"],
+                "fxPathDigest": position.fx_quote_path["coverage"]["sourceEventIdsSha256"],
+            })
+        }).collect::<Vec<_>>(),
+        "cashPeriods": cash_periods,
+        "positionValuations": position_valuations,
+        "equityCurve": equity_curve,
+        "dailyPortfolioReturns": daily_returns,
+        "sourceOutcomeCount": positions.len(),
+        "openedOrCapacityResolvedCount": started.len(),
+    })
+}
+
+fn latest_source_mark(path: &Value, timestamp_ms: u64) -> Option<&Value> {
+    path["sourceEvents"]
+        .as_array()?
+        .iter()
+        .filter(|event| {
+            event["timestampMs"]
+                .as_u64()
+                .is_some_and(|at| at <= timestamp_ms)
+        })
+        .max_by_key(|event| event["timestampMs"].as_u64().unwrap_or_default())
+}
+
+fn daily_portfolio_returns(equity_curve: &[Value], starting_capital_usd: f64) -> Vec<Value> {
+    const DAY_MS: u64 = 86_400_000;
+    let mut previous: Option<(u64, f64)> = None;
+    let mut daily = Vec::new();
+    for point in equity_curve.iter().filter(|point| {
+        point["timestampMs"]
+            .as_u64()
+            .is_some_and(|timestamp| timestamp % DAY_MS == 0)
+    }) {
+        let Some(timestamp) = point["timestampMs"].as_u64() else {
+            continue;
+        };
+        let Some(equity) = point["equityUsd"].as_f64() else {
+            continue;
+        };
+        if let Some((previous_timestamp, previous_equity)) = previous {
+            if timestamp.saturating_sub(previous_timestamp) == DAY_MS
+                && previous_equity.is_finite()
+                && previous_equity > 0.0
+            {
+                let return_percent = (equity / previous_equity - 1.0) * 100.0;
+                if !return_percent.is_finite() {
+                    return Vec::new();
+                }
+                daily.push(json!({
+                    "utcDay": timestamp / DAY_MS - 1,
+                    "periodStartAtMs": previous_timestamp,
+                    "periodEndAtMs": timestamp,
+                    "portfolioReturnPercent": return_percent,
+                    "endingEquityUsd": equity,
+                    "activeOutcomeSourceEventIds": point["activeOutcomeSourceEventIds"],
+                    "activeEvidenceGroupIds": point["activeEvidenceGroupIds"],
+                }));
+            }
+        } else if (equity - starting_capital_usd).abs()
+            <= starting_capital_usd.abs().max(1.0) * 1e-9
+        {
+            // First full UTC boundary is the observed initial cash baseline.
+        }
+        previous = Some((timestamp, equity));
+    }
+    daily
+}
+
 fn executable_path_comparison(cost_breakdown: &Value) -> Value {
-    let evidence = cost_breakdown
-        .get("scoutPathEvidence")
+    let source_quote_path = cost_breakdown.get("sourceQuotePathEvidence");
+    let evidence = source_quote_path
+        .filter(|value| value.is_object())
+        .or_else(|| cost_breakdown.get("scoutPathEvidence"))
         .cloned()
         .unwrap_or_else(|| {
             json!({
@@ -318,9 +1151,14 @@ fn executable_path_comparison(cost_breakdown: &Value) -> Value {
                 "maximum_adverse_excursion_percent": null,
             })
         });
-    let complete = evidence["schema_version"] == 1
+    let complete = (evidence["schemaVersion"] == 1
         && evidence["status"] == "complete"
-        && evidence["complete"] == true;
+        && evidence["coverage"]["eventCount"]
+            .as_u64()
+            .is_some_and(|count| count > 0))
+        || (evidence["schema_version"] == 1
+            && evidence["status"] == "complete"
+            && evidence["complete"] == true);
     json!({
         "comparisonEligible": complete,
         "evidence": evidence,
@@ -941,7 +1779,9 @@ fn build_rolling_origin_folds(
             "selectedCandidateProfileId": Value::Null,
             "selectionStatus": "unavailable_until_portfolio_timeline_complete",
             "trainingPairIds": training.iter().map(|pair| pair["pair_id"].clone()).collect::<Vec<_>>(),
+            "trainingSourceEventIds": training.iter().flat_map(|pair| pair["sourceEventIds"].as_array().into_iter().flatten().cloned()).collect::<Vec<_>>(),
             "evaluationPairIds": evaluation.iter().map(|pair| pair["pair_id"].clone()).collect::<Vec<_>>(),
+            "evaluationSourceEventIds": evaluation.iter().flat_map(|pair| pair["sourceEventIds"].as_array().into_iter().flatten().cloned()).collect::<Vec<_>>(),
         }));
         origin_day = origin_day.saturating_add(config.origin_cadence_days);
     }
@@ -971,14 +1811,847 @@ fn build_rolling_origin_folds(
         "selectionAvailable": false,
         "folds": folds,
         "finalHoldoutPairIds": holdout.iter().map(|pair| pair["pair_id"].clone()).collect::<Vec<_>>(),
+        "finalHoldoutSourceEventIds": holdout.iter().flat_map(|pair| pair["sourceEventIds"].as_array().into_iter().flatten().cloned()).collect::<Vec<_>>(),
     })
 }
 
-fn selected_search_contains_group(searches: &Value, sample_group_id: &str) -> bool {
+/// Produce exact-context candidate selections without reading evaluation or
+/// holdout returns. Incomplete account streams remain unselected.
+pub(super) fn select_rolling_origin_candidate_families(replay: &Value) -> Value {
+    const DAY_MS: u64 = 86_400_000;
+    let config = crate::ScoutWalkForwardReplayConfig::default();
+    let mut families = BTreeMap::<String, Vec<&Value>>::new();
+    for scope in replay["armScopedPortfolioEvidence"]["scopes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+    {
+        let key = format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            scope["sourceProfileId"].as_str().unwrap_or_default(),
+            scope["symbol"].as_str().unwrap_or_default(),
+            scope["strategy"].as_str().unwrap_or_default(),
+            scope["marketRegime"].as_str().unwrap_or_default(),
+            scope["direction"].as_str().unwrap_or_default(),
+            scope["horizonScope"].as_str().unwrap_or("unknown"),
+            scope["horizonSeconds"].as_u64().unwrap_or_default(),
+        );
+        families.entry(key).or_default().push(scope);
+    }
+    let mut result = Vec::new();
+    for (family_key, scopes) in families {
+        if scopes.is_empty() || scopes.iter().any(|scope| scope["status"] != "complete") {
+            result.push(json!({"familyKey":family_key,"status":"incomplete_arm_source_coverage","folds":[]}));
+            continue;
+        }
+        let mut candidates = BTreeMap::<String, BTreeMap<u64, f64>>::new();
+        let mut baseline: Option<BTreeMap<u64, f64>> = None;
+        let mut complete = true;
+        for scope in &scopes {
+            let Some(profile_id) = scope["profileId"].as_str() else {
+                complete = false;
+                break;
+            };
+            let Some(candidate_rows) = scope["candidate"]["dailyPortfolioReturns"].as_array()
+            else {
+                complete = false;
+                break;
+            };
+            let Some(baseline_rows) = scope["baseline"]["dailyPortfolioReturns"].as_array() else {
+                complete = false;
+                break;
+            };
+            let candidate = daily_return_map(candidate_rows);
+            let current_baseline = daily_return_map(baseline_rows);
+            if candidate.len() != candidate_rows.len()
+                || current_baseline.len() != baseline_rows.len()
+                || candidate.is_empty()
+                || current_baseline.is_empty()
+                || baseline
+                    .as_ref()
+                    .is_some_and(|prior| prior != &current_baseline)
+            {
+                complete = false;
+                break;
+            }
+            candidates.insert(profile_id.to_owned(), candidate);
+            baseline.get_or_insert(current_baseline);
+        }
+        let Some(baseline) = baseline else {
+            result.push(
+                json!({"familyKey":family_key,"status":"incomplete_arm_daily_streams","folds":[]}),
+            );
+            continue;
+        };
+        if !complete || candidates.is_empty() {
+            result.push(
+                json!({"familyKey":family_key,"status":"incomplete_arm_daily_streams","folds":[]}),
+            );
+            continue;
+        }
+        let days = baseline
+            .keys()
+            .copied()
+            .filter(|day| {
+                candidates
+                    .values()
+                    .all(|candidate| candidate.contains_key(day))
+            })
+            .collect::<Vec<_>>();
+        if days.is_empty()
+            || days
+                .windows(2)
+                .any(|pair| pair[1] != pair[0].saturating_add(1))
+        {
+            result.push(json!({"familyKey":family_key,"status":"unaligned_or_gapped_daily_streams","folds":[]}));
+            continue;
+        }
+        let rows = days
+            .iter()
+            .map(
+                |day| crate::walk_forward_statistics::DailyPortfolioReturns {
+                    utc_day: *day,
+                    baseline_return_percent: baseline[day],
+                    candidate_returns_percent: candidates
+                        .iter()
+                        .map(|(profile_id, returns)| (profile_id.clone(), returns[day]))
+                        .collect(),
+                },
+            )
+            .collect::<Vec<_>>();
+        let mut folds = Vec::new();
+        for (fold_index, fold) in replay["rollingOrigin"]["folds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+        {
+            let Some(origin_at_ms) = fold["originAtMs"].as_u64() else {
+                folds.push(json!({"foldIndex":fold_index,"status":"origin_missing"}));
+                continue;
+            };
+            let evaluation_start_ms = fold["evaluationStartAtMs"].as_u64();
+            let evaluation_end_ms = fold["evaluationEndAtMs"].as_u64();
+            let training_rows = rows
+                .iter()
+                .filter(|row| row.utc_day.saturating_add(1).saturating_mul(DAY_MS) < origin_at_ms)
+                .cloned()
+                .collect::<Vec<_>>();
+            let inference = crate::walk_forward_statistics::stationary_bootstrap_spa(
+                &training_rows,
+                true,
+                true,
+                config.bootstrap_replicates,
+                config.expected_block_length_days,
+                config.spa_minimum_day_clusters,
+            );
+            let selected = (inference.status == "available")
+                .then(|| inference.best_mean_delta_candidate_id.clone())
+                .flatten();
+            let candidate_ids = candidates
+                .keys()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>();
+            let family_scope = scopes[0];
+            let training_ids = replay["pairedObservations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|pair| {
+                    candidate_ids
+                        .contains(pair["candidate"]["profile_id"].as_str().unwrap_or_default())
+                        && pair["market_regime"] == family_scope["marketRegime"]
+                        && pair["direction"] == family_scope["direction"]
+                        && pair["horizon_seconds"] == family_scope["horizonSeconds"]
+                        && pair["evaluated_timestamp_ms"]
+                            .as_u64()
+                            .is_some_and(|at| at < origin_at_ms)
+                        && pair["label_window_end_timestamp_ms"]
+                            .as_u64()
+                            .is_some_and(|end| end < origin_at_ms)
+                })
+                .flat_map(|pair| {
+                    pair["sourceEventIds"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect::<BTreeSet<_>>();
+            let evaluation_ids = replay["pairedObservations"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|pair| {
+                    selected.as_deref().is_some_and(|selected| {
+                        pair["candidate"]["profile_id"].as_str() == Some(selected)
+                    }) && pair["market_regime"] == family_scope["marketRegime"]
+                        && pair["direction"] == family_scope["direction"]
+                        && pair["horizon_seconds"] == family_scope["horizonSeconds"]
+                        && evaluation_start_ms
+                            .zip(evaluation_end_ms)
+                            .zip(pair["signal_timestamp_ms"].as_u64())
+                            .is_some_and(|((start, end), at)| at >= start && at < end)
+                })
+                .flat_map(|pair| {
+                    pair["sourceEventIds"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned)
+                })
+                .collect::<BTreeSet<_>>();
+            folds.push(json!({
+                "foldIndex":fold_index,
+                "originAtMs":origin_at_ms,
+                "trainingOutcomesStrictlyBeforeOrigin":true,
+                "evaluationStartAtMs":evaluation_start_ms,
+                "evaluationEndAtMs":evaluation_end_ms,
+                "trainingDayCount":training_rows.len(),
+                "trainingSourceEventIds":training_ids,
+                "selectedCandidateProfileId":selected,
+                "evaluationSourceEventIds":evaluation_ids,
+                "status":if selected.is_some(){"selected_from_training_only"}else{"not_validated"},
+                "selectionStatus":if selected.is_some(){"training_only_stationary_spa_max_mean_delta"}else{"not_validated"},
+                "trainingFamilySpa":inference,
+            }));
+        }
+        result.push(json!({
+            "familyKey":family_key,
+            "status":"evaluated",
+            "selectionObjective":"maximize_training_only_net_portfolio_expectancy_vs_baseline",
+            "candidateProfileIds":candidates.keys().collect::<Vec<_>>(),
+            "folds":folds,
+        }));
+    }
+    json!(result)
+}
+
+fn daily_return_map(rows: &[Value]) -> BTreeMap<u64, f64> {
+    rows.iter()
+        .filter_map(|row| {
+            Some((
+                row["utcDay"].as_u64()?,
+                row["portfolioReturnPercent"]
+                    .as_f64()
+                    .filter(|value| value.is_finite())?,
+            ))
+        })
+        .collect()
+}
+
+pub(super) fn build_rolling_origin_certificates(
+    replay: &Value,
+    exact_coverage: &Value,
+    active_profiles: &[strategy::StrategyProfile],
+) -> Vec<Value> {
+    const DAY_MS: u64 = 86_400_000;
+    let config = crate::ScoutWalkForwardReplayConfig::default();
+    let Some(scopes) = replay["armScopedPortfolioEvidence"]["scopes"].as_array() else {
+        return Vec::new();
+    };
+    let mut certificates = Vec::new();
+    for active in active_profiles {
+        let Some(active_scope) = scopes.iter().find(|scope| {
+            scope["profileId"].as_str() == Some(active.profile_id.as_str())
+                && scope["profileVersion"].as_u64() == Some(active.version)
+                && scope["symbol"].as_str() == Some(active.symbol.as_str())
+                && scope["strategy"].as_str() == Some(active.strategy.as_str())
+        }) else {
+            continue;
+        };
+        if active_scope["status"] != "complete" {
+            continue;
+        }
+        let Some(active_cohort) = exact_coverage["cohorts"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|cohort| {
+                cohort["profileId"].as_str() == Some(active.profile_id.as_str())
+                    && cohort["profileVersion"].as_u64() == Some(active.version)
+                    && cohort["symbol"].as_str() == Some(active.symbol.as_str())
+                    && cohort["strategy"].as_str() == Some(active.strategy.as_str())
+                    && cohort["marketRegime"] == active_scope["marketRegime"]
+                    && cohort["direction"] == active_scope["direction"]
+                    && cohort["horizonSeconds"] == active_scope["horizonSeconds"]
+            })
+        else {
+            continue;
+        };
+        if active_cohort["historyCoverage"] != "complete"
+            || active_cohort["costCoverage"] != "complete"
+            || active_cohort["searchFamilyCoverage"] != "complete"
+            || active_cohort["searchEvidence"]
+                .as_array()
+                .is_none_or(Vec::is_empty)
+            || active_cohort["searchEvidenceRecordCount"]
+                .as_u64()
+                .unwrap_or_default()
+                == 0
+        {
+            continue;
+        }
+        let (Some(regime), Some(direction), Some(horizon_scope), Some(source_profile_id)) = (
+            active_scope["marketRegime"].as_str(),
+            active_scope["direction"].as_str(),
+            active_scope["horizonScope"].as_str(),
+            active_scope["sourceProfileId"].as_str(),
+        ) else {
+            continue;
+        };
+        if !matches!(regime, "range" | "trend" | "volatile" | "mixed")
+            || !matches!(direction, "long" | "short")
+            || !matches!(
+                horizon_scope,
+                "strategy_exit_unconditioned" | "fixed_seconds"
+            )
+            || (horizon_scope == "strategy_exit_unconditioned"
+                && !active_scope["horizonSeconds"].is_null())
+            || (horizon_scope == "fixed_seconds"
+                && active_scope["horizonSeconds"].as_u64().is_none())
+        {
+            continue;
+        }
+        let family_key = format!(
+            "{}|{}|{}|{}|{}|{}|{}",
+            source_profile_id,
+            active.symbol,
+            active.strategy,
+            regime,
+            direction,
+            horizon_scope,
+            active_scope["horizonSeconds"].as_u64().unwrap_or_default(),
+        );
+        let Some(family_selection) = replay["rollingOrigin"]["exactProfileSelections"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|family| family["familyKey"].as_str() == Some(family_key.as_str()))
+        else {
+            continue;
+        };
+        if family_selection["status"] != "evaluated" {
+            continue;
+        }
+        let family_scopes = scopes
+            .iter()
+            .filter(|scope| {
+                scope["sourceProfileId"].as_str() == Some(source_profile_id)
+                    && scope["symbol"].as_str() == Some(active.symbol.as_str())
+                    && scope["strategy"].as_str() == Some(active.strategy.as_str())
+                    && scope["marketRegime"].as_str() == Some(regime)
+                    && scope["direction"].as_str() == Some(direction)
+                    && scope["horizonScope"].as_str() == Some(horizon_scope)
+                    && scope["horizonSeconds"] == active_scope["horizonSeconds"]
+            })
+            .collect::<Vec<_>>();
+        if family_scopes.is_empty()
+            || family_scopes
+                .iter()
+                .any(|scope| scope["status"] != "complete")
+        {
+            continue;
+        }
+        let mut candidates = BTreeMap::<String, BTreeMap<u64, f64>>::new();
+        let mut baseline: Option<BTreeMap<u64, f64>> = None;
+        let mut family_complete = true;
+        for scope in &family_scopes {
+            let Some(candidate_id) = scope["profileId"].as_str() else {
+                family_complete = false;
+                break;
+            };
+            let (Some(candidate_rows), Some(baseline_rows)) = (
+                scope["candidate"]["dailyPortfolioReturns"].as_array(),
+                scope["baseline"]["dailyPortfolioReturns"].as_array(),
+            ) else {
+                family_complete = false;
+                break;
+            };
+            let candidate = daily_return_map(candidate_rows);
+            let current_baseline = daily_return_map(baseline_rows);
+            if candidate.is_empty()
+                || baseline
+                    .as_ref()
+                    .is_some_and(|prior| prior != &current_baseline)
+                || candidate.len() != candidate_rows.len()
+                || current_baseline.len() != baseline_rows.len()
+            {
+                family_complete = false;
+                break;
+            }
+            baseline.get_or_insert(current_baseline);
+            candidates.insert(candidate_id.to_owned(), candidate);
+        }
+        let Some(baseline) = baseline else {
+            continue;
+        };
+        if !family_complete || !candidates.contains_key(&active.profile_id) {
+            continue;
+        }
+        let common_days = baseline
+            .keys()
+            .copied()
+            .filter(|day| {
+                candidates
+                    .values()
+                    .all(|candidate| candidate.contains_key(day))
+            })
+            .collect::<Vec<_>>();
+        if common_days.is_empty()
+            || common_days
+                .windows(2)
+                .any(|pair| pair[1] != pair[0].saturating_add(1))
+        {
+            continue;
+        }
+        let family_rows = common_days
+            .iter()
+            .map(
+                |day| crate::walk_forward_statistics::DailyPortfolioReturns {
+                    utc_day: *day,
+                    baseline_return_percent: baseline[day],
+                    candidate_returns_percent: candidates
+                        .iter()
+                        .map(|(id, returns)| (id.clone(), returns[day]))
+                        .collect(),
+                },
+            )
+            .collect::<Vec<_>>();
+        let folds = family_selection["folds"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let expected_fold_count = replay["rollingOrigin"]["folds"]
+            .as_array()
+            .map_or(0, Vec::len);
+        if folds.len() != expected_fold_count
+            || folds.is_empty()
+            || folds.iter().any(|fold| {
+                fold["status"] != "selected_from_training_only"
+                    || fold["selectedCandidateProfileId"].as_str()
+                        != Some(active.profile_id.as_str())
+                    || fold["trainingOutcomesStrictlyBeforeOrigin"] != true
+                    || fold["trainingSourceEventIds"]
+                        .as_array()
+                        .is_none_or(Vec::is_empty)
+                    || fold["evaluationSourceEventIds"]
+                        .as_array()
+                        .is_none_or(Vec::is_empty)
+                    || fold["trainingSourceEventIds"]
+                        .as_array()
+                        .is_some_and(|training| {
+                            fold["evaluationSourceEventIds"]
+                                .as_array()
+                                .is_some_and(|evaluation| {
+                                    training.iter().any(|id| evaluation.contains(id))
+                                })
+                        })
+            })
+        {
+            continue;
+        }
+        let mut oos_ranges = Vec::<(u64, u64)>::new();
+        let mut oos_rows = Vec::new();
+        for fold in &folds {
+            let (Some(start_ms), Some(end_ms)) = (
+                fold["evaluationStartAtMs"].as_u64(),
+                fold["evaluationEndAtMs"].as_u64(),
+            ) else {
+                oos_ranges.clear();
+                break;
+            };
+            if start_ms >= end_ms || fold["originAtMs"].as_u64() != Some(start_ms) {
+                oos_ranges.clear();
+                break;
+            }
+            let start_day = start_ms / DAY_MS;
+            let end_day = end_ms / DAY_MS;
+            let selected_rows = family_rows
+                .iter()
+                .filter(|row| row.utc_day >= start_day && row.utc_day < end_day)
+                .cloned()
+                .collect::<Vec<_>>();
+            if selected_rows.len() != config.evaluation_window_days as usize {
+                oos_ranges.clear();
+                break;
+            }
+            oos_ranges.push((start_day, end_day));
+            oos_rows.extend(selected_rows);
+        }
+        if oos_ranges.len() != folds.len() {
+            continue;
+        }
+        oos_rows.sort_by_key(|row| row.utc_day);
+        let active_oos_rows = oos_rows
+            .iter()
+            .map(
+                |row| crate::walk_forward_statistics::DailyPortfolioReturns {
+                    utc_day: row.utc_day,
+                    baseline_return_percent: row.baseline_return_percent,
+                    candidate_returns_percent: BTreeMap::from([(
+                        active.profile_id.clone(),
+                        row.candidate_returns_percent[&active.profile_id],
+                    )]),
+                },
+            )
+            .collect::<Vec<_>>();
+        let oos_inference = crate::walk_forward_statistics::summarize_oos_candidate(
+            &active_oos_rows,
+            &active.profile_id,
+            true,
+            true,
+            config.bootstrap_replicates,
+            config.expected_block_length_days,
+        );
+        let oos_spa = crate::walk_forward_statistics::stationary_bootstrap_spa(
+            &oos_rows,
+            true,
+            true,
+            config.bootstrap_replicates,
+            config.expected_block_length_days,
+            config.spa_minimum_day_clusters,
+        );
+        let (Some(holdout_start_ms), Some(holdout_end_ms)) = (
+            replay["rollingOrigin"]["holdoutStartAtMs"].as_u64(),
+            replay["rollingOrigin"]["holdoutEndAtMs"].as_u64(),
+        ) else {
+            continue;
+        };
+        let holdout_start_day = holdout_start_ms / DAY_MS;
+        let holdout_end_day = holdout_end_ms / DAY_MS;
+        if holdout_end_day.saturating_sub(holdout_start_day) != config.final_holdout_days
+            || oos_ranges.iter().any(|(_, end)| *end > holdout_start_day)
+        {
+            continue;
+        }
+        let holdout_rows = family_rows
+            .iter()
+            .filter(|row| row.utc_day >= holdout_start_day && row.utc_day < holdout_end_day)
+            .map(
+                |row| crate::walk_forward_statistics::DailyPortfolioReturns {
+                    utc_day: row.utc_day,
+                    baseline_return_percent: row.baseline_return_percent,
+                    candidate_returns_percent: BTreeMap::from([(
+                        active.profile_id.clone(),
+                        row.candidate_returns_percent[&active.profile_id],
+                    )]),
+                },
+            )
+            .collect::<Vec<_>>();
+        if holdout_rows.len() != config.final_holdout_days as usize {
+            continue;
+        }
+        let holdout_inference = crate::walk_forward_statistics::summarize_oos_candidate(
+            &holdout_rows,
+            &active.profile_id,
+            true,
+            true,
+            config.bootstrap_replicates,
+            config.expected_block_length_days,
+        );
+        let oos_groups = paired_evidence_groups(replay, &active.profile_id, &oos_ranges, DAY_MS);
+        let holdout_groups = paired_evidence_groups(
+            replay,
+            &active.profile_id,
+            &[(holdout_start_day, holdout_end_day)],
+            DAY_MS,
+        );
+        let mut oos_ids = BTreeSet::new();
+        let mut holdout_ids = BTreeSet::new();
+        for pair in replay["pairedObservations"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if pair["candidate"]["profile_id"].as_str() != Some(active.profile_id.as_str()) {
+                continue;
+            }
+            let Some(day) = pair["signal_timestamp_ms"].as_u64().map(|at| at / DAY_MS) else {
+                continue;
+            };
+            let target = if oos_ranges
+                .iter()
+                .any(|(start, end)| day >= *start && day < *end)
+            {
+                Some(&mut oos_ids)
+            } else if day >= holdout_start_day && day < holdout_end_day {
+                Some(&mut holdout_ids)
+            } else {
+                None
+            };
+            if let Some(target) = target {
+                target.extend(
+                    pair["sourceEventIds"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .map(str::to_owned),
+                );
+            }
+        }
+        let mut fold_training_ids = BTreeSet::new();
+        let mut fold_evaluation_ids = BTreeSet::new();
+        for fold in &folds {
+            fold_training_ids.extend(
+                fold["trainingSourceEventIds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
+            fold_evaluation_ids.extend(
+                fold["evaluationSourceEventIds"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+        let canonical_ids_digest = |ids: &BTreeSet<String>| {
+            format!(
+                "sha256:{:x}",
+                <sha2::Sha256 as sha2::Digest>::digest(
+                    ids.iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        .as_bytes()
+                )
+            )
+        };
+        let source_lineage = exact_coverage["sourceLineage"].clone();
+        let source_lineage_sha256 = exact_coverage["sourceLineageSha256"]
+            .as_str()
+            .unwrap_or_default()
+            .to_owned();
+        let calculated_lineage_hash = format!(
+            "sha256:{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(
+                serde_json::to_vec(&source_lineage).unwrap_or_default()
+            )
+        );
+        if source_lineage_sha256.is_empty() || source_lineage_sha256 != calculated_lineage_hash {
+            continue;
+        }
+        let oos_holdout_intersection = oos_ids
+            .intersection(&holdout_ids)
+            .cloned()
+            .collect::<BTreeSet<_>>();
+        let validated = oos_inference.status == "available"
+            && holdout_inference.status == "available"
+            && oos_spa.status == "available"
+            && oos_spa.p_value.is_some_and(|p| p <= 0.05)
+            && oos_inference
+                .expectancy_lcb_95_percent
+                .is_some_and(|value| value > 0.0)
+            && holdout_inference
+                .expectancy_lcb_95_percent
+                .is_some_and(|value| value > 0.0)
+            && oos_groups.len() as f64 >= config.minimum_effective_sample_size
+            && holdout_groups.len() as f64 >= config.minimum_effective_sample_size
+            && !oos_ids.is_empty()
+            && !holdout_ids.is_empty()
+            && oos_holdout_intersection.is_empty()
+            && fold_evaluation_ids == oos_ids
+            && fold_training_ids.is_disjoint(&holdout_ids)
+            && exact_coverage["workerHistoryComplete"] == true
+            && active_cohort["historyCoverage"] == "complete"
+            && active_cohort["costCoverage"] == "complete"
+            && active_cohort["searchFamilyCoverage"] == "complete";
+        if !validated {
+            continue;
+        }
+        let fold_ranges = folds
+            .iter()
+            .map(|fold| {
+                json!({
+                    "originAtMs":fold["originAtMs"],
+                    "evaluationStartAtMs":fold["evaluationStartAtMs"],
+                    "evaluationEndAtMs":fold["evaluationEndAtMs"],
+                })
+            })
+            .collect::<Vec<_>>();
+        let oos_ids_digest = canonical_ids_digest(&oos_ids);
+        let holdout_ids_digest = canonical_ids_digest(&holdout_ids);
+        let intersection_digest = canonical_ids_digest(&oos_holdout_intersection);
+        let lineage = json!({
+            "schemaVersion":3,
+            "profileId":active.profile_id,
+            "profileVersion":active.version,
+            "marketRegime":regime,
+            "direction":direction,
+            "horizonSeconds":active_scope["horizonSeconds"],
+            "horizonScope":horizon_scope,
+            "costEvidenceClass":"source_backed_modeled_counterfactual_spot",
+            "sourceEpoch":format!("composite:{source_lineage_sha256}"),
+            "sourceCursorStart":null,
+            "sourceCursorEnd":null,
+            "sourceLineageSha256":source_lineage_sha256,
+            "oosFoldCount":folds.len(),
+            "oosSourceEventCount":oos_ids.len(),
+            "oosSourceEventIdsSha256":oos_ids_digest,
+            "oosFoldRangesSha256":format!("sha256:{:x}",<sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(&fold_ranges).unwrap_or_default())),
+            "oosStartTimestampMs":oos_ranges.first().map(|(start,_)| start.saturating_mul(DAY_MS)),
+            "oosEndTimestampMs":oos_ranges.last().map(|(_,end)| end.saturating_mul(DAY_MS)),
+            "finalHoldoutSourceEventCount":holdout_ids.len(),
+            "finalHoldoutSourceEventIdsSha256":holdout_ids_digest,
+            "finalHoldoutStartTimestampMs":holdout_start_ms,
+            "finalHoldoutEndTimestampMs":holdout_end_ms,
+            "oosHoldoutIntersectionCount":oos_holdout_intersection.len(),
+            "oosHoldoutIntersectionIdsSha256":intersection_digest,
+        });
+        let parameter_digest = format!(
+            "sha256:{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(
+                serde_json::to_vec(&active.parameters).unwrap_or_default()
+            )
+        );
+        let mut certificate = json!({
+            "schemaVersion":3,
+            "status":"validated",
+            "profileId":active.profile_id,
+            "profileVersion":active.version,
+            "symbol":active.symbol,
+            "strategy":active.strategy,
+            "marketRegime":regime,
+            "direction":direction,
+            "horizonSeconds":active_scope["horizonSeconds"],
+            "horizonScope":horizon_scope,
+            "pointInTimeCutoffTimestampMs":holdout_start_ms,
+            "sourceRunId":replay["runId"],
+            "sourceDatasetHash":replay["datasetHash"],
+            "replayConfigVersion":config.config_version,
+            "replayConfigHash":config.config_hash(),
+            "activeProfileParameterDigest":parameter_digest,
+            "lineage":lineage,
+        });
+        let exact_source_coverage = json!({
+            "historyCoverage":active_cohort["historyCoverage"],
+            "costCoverage":active_cohort["costCoverage"],
+            "costEvidenceClass":"source_backed_modeled_counterfactual_spot",
+            "sourceOutcomeCount":active_cohort["sourceOutcomeCount"],
+            "sourceOutcomeIds":active_cohort["sourceOutcomeIds"],
+            "sourceOutcomeIdsSha256":active_cohort["sourceOutcomeIdsSha256"],
+            "costEvidenceSourceEventCount":active_cohort["completeCostSourceEventCount"],
+            "costEvidenceIdentityCount":active_cohort["costEvidenceIdentityCount"],
+            "costEvidenceSourceIds":active_cohort["costEvidenceSourceIds"],
+            "costEvidenceSourceIdsSha256":active_cohort["costEvidenceSourceIdsSha256"],
+            "learningEventIds":active_cohort["learningEventIds"],
+            "learningEventIdsSha256":active_cohort["learningEventIdsSha256"],
+            "searchFamilyCoverage":active_cohort["searchFamilyCoverage"],
+            "searchEvidence":active_cohort["searchEvidence"],
+            "searchEvidenceRecordCount":active_cohort["searchEvidenceRecordCount"],
+            "searchEvidenceSourceIdsSha256":active_cohort["searchEvidenceSourceIdsSha256"],
+            "searchEvidenceSourceEpochs":active_cohort["searchEvidenceSourceEpochs"],
+        });
+        let statistical_results = json!({
+            "selectionProcedure":"expanding_training_only_stationary_spa_max_mean_delta_v1",
+            "candidateProfileIds":candidates.keys().collect::<Vec<_>>(),
+            "foldSelections":folds,
+            "oosInference":oos_inference,
+            "oosFamilySpa":oos_spa,
+            "oosDistinctEvidenceGroups":oos_groups.len(),
+            "holdoutInference":holdout_inference,
+            "holdoutDistinctEvidenceGroups":holdout_groups.len(),
+            "finalHoldoutUsedForSelection":false,
+        });
+        let source_membership = json!({
+            "oosSourceEventIds":oos_ids,
+            "finalHoldoutSourceEventIds":holdout_ids,
+            "sourceLineage":source_lineage,
+            "sourceLineageSha256":source_lineage_sha256,
+        });
+        for section in [
+            exact_source_coverage,
+            statistical_results,
+            source_membership,
+        ] {
+            certificate
+                .as_object_mut()
+                .expect("certificate JSON object")
+                .extend(
+                    section
+                        .as_object()
+                        .expect("certificate section object")
+                        .clone(),
+                );
+        }
+        let certificate_id = format!(
+            "scout-wf-v3:{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(
+                serde_json::to_vec(&certificate).unwrap_or_default()
+            )
+        );
+        certificate["certificateId"] = json!(certificate_id);
+        certificate["lineage"]["sourceCertificateId"] = json!(certificate_id);
+        certificates.push(certificate);
+    }
+    certificates
+}
+
+fn paired_evidence_groups(
+    replay: &Value,
+    profile_id: &str,
+    ranges: &[(u64, u64)],
+    day_ms: u64,
+) -> BTreeSet<String> {
+    replay["pairedObservations"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|pair| {
+            pair["candidate"]["profile_id"].as_str() == Some(profile_id)
+                && pair["evidence_group_id"]
+                    .as_str()
+                    .is_some_and(|group| !group.is_empty())
+                && pair["evidence_group_id"] == pair["candidate"]["evidence_group_id"]
+                && pair["evidence_group_id"] == pair["baseline"]["evidence_group_id"]
+                && matches!(
+                    pair["candidate"]["evidence_group_source"].as_str(),
+                    Some("sample_group_id" | "comparison_id")
+                )
+                && matches!(
+                    pair["baseline"]["evidence_group_source"].as_str(),
+                    Some("sample_group_id" | "comparison_id")
+                )
+                && pair["candidateSourceEventId"] == pair["candidate"]["source_event_id"]
+                && pair["baselineSourceEventId"] == pair["baseline"]["source_event_id"]
+                && pair["sourceEventIds"].as_array().is_some_and(|ids| {
+                    ids.len() == 2
+                        && ids.iter().any(|id| id == &pair["candidateSourceEventId"])
+                        && ids.iter().any(|id| id == &pair["baselineSourceEventId"])
+                })
+        })
+        .filter_map(|pair| {
+            let day = pair["signal_timestamp_ms"].as_u64()? / day_ms;
+            ranges
+                .iter()
+                .any(|(start, end)| day >= *start && day < *end)
+                .then(|| pair["evidence_group_id"].as_str().map(str::to_owned))
+                .flatten()
+        })
+        .collect()
+}
+
+fn selected_search_contains_group(
+    searches: &Value,
+    sample_group_id: &str,
+    source_history_start_ms: Option<u64>,
+) -> bool {
     !sample_group_id.is_empty()
         && searches["searches"].as_array().is_some_and(|rows| {
             rows.iter().any(|search| {
-                search["candidates"].as_array().is_some_and(|candidates| {
+                source_history_start_ms.is_none_or(|start| {
+                    search["as_of_timestamp_ms"]
+                        .as_u64()
+                        .is_some_and(|timestamp| timestamp >= start)
+                }) && search["candidates"].as_array().is_some_and(|candidates| {
                     candidates.iter().any(|candidate| {
                         candidate["stage"] == "expanded"
                             && candidate["selection_result"] == "selected"
@@ -992,6 +2665,469 @@ fn selected_search_contains_group(searches: &Value, sample_group_id: &str) -> bo
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn exact_candidate_selection_uses_only_training_daily_portfolio_rows() {
+        const DAY_MS: u64 = 86_400_000;
+        let daily_rows = |return_percent: f64, amplitude: f64| {
+            (0..39)
+                .map(|day| {
+                    let variation = ((day % 5) as f64 - 2.0) * amplitude;
+                    json!({
+                        "utcDay":day,
+                        "periodStartAtMs":day * DAY_MS,
+                        "periodEndAtMs":(day + 1) * DAY_MS,
+                        "portfolioReturnPercent":return_percent + variation,
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let scope = |profile_id: &str, return_percent: f64| {
+            json!({
+                "profileId":profile_id,
+                "sourceProfileId":"baseline",
+                "symbol":"BTC-USDT",
+                "strategy":"live-momentum",
+                "marketRegime":"trend",
+                "direction":"long",
+                "horizonScope":"strategy_exit_unconditioned",
+                "horizonSeconds":null,
+                "status":"complete",
+                "candidate":{"dailyPortfolioReturns":daily_rows(return_percent,0.02)},
+                "baseline":{"dailyPortfolioReturns":daily_rows(0.0,0.01)},
+            })
+        };
+        let mut replay = json!({
+            "armScopedPortfolioEvidence":{"scopes":[
+                scope("candidate-best",0.5),
+                scope("candidate-worse",0.1),
+            ]},
+            "rollingOrigin":{"folds":[{
+                "originAtMs":31 * DAY_MS,
+                "evaluationStartAtMs":31 * DAY_MS,
+                "evaluationEndAtMs":38 * DAY_MS,
+            }]},
+        });
+        let selected = select_rolling_origin_candidate_families(&replay);
+        assert_eq!(selected.as_array().unwrap().len(), 1);
+        assert_eq!(selected[0]["status"], "evaluated");
+        assert_eq!(
+            selected[0]["folds"][0]["selectedCandidateProfileId"],
+            "candidate-best"
+        );
+        assert_eq!(selected[0]["folds"][0]["trainingDayCount"], 30);
+        assert_eq!(
+            selected[0]["folds"][0]["trainingOutcomesStrictlyBeforeOrigin"],
+            true
+        );
+
+        // Changing every candidate return in the evaluation window cannot
+        // affect the training-only selection.
+        for row in
+            replay["armScopedPortfolioEvidence"]["scopes"][1]["candidate"]["dailyPortfolioReturns"]
+                .as_array_mut()
+                .unwrap()
+        {
+            if row["utcDay"]
+                .as_u64()
+                .is_some_and(|day| (31..38).contains(&day))
+            {
+                row["portfolioReturnPercent"] = json!(900.0);
+            }
+        }
+        let evaluation_changed = select_rolling_origin_candidate_families(&replay);
+        assert_eq!(
+            evaluation_changed[0]["folds"][0]["selectedCandidateProfileId"],
+            "candidate-best"
+        );
+
+        replay["armScopedPortfolioEvidence"]["scopes"][1]["status"] = json!("partial");
+        let incomplete = select_rolling_origin_candidate_families(&replay);
+        assert_eq!(incomplete[0]["status"], "incomplete_arm_source_coverage");
+        assert!(incomplete[0]["folds"].as_array().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    pub(crate) async fn validated_certificate_uses_training_folds_and_untouched_active_profile_holdout() {
+        const DAY_MS: u64 = 86_400_000;
+        let daily_rows = |base: f64, amplitude: f64| {
+            (0..101)
+                .map(|day| {
+                    let noise = ((day % 5) as f64 - 2.0) * amplitude;
+                    json!({
+                        "utcDay":day,
+                        "periodStartAtMs":day * DAY_MS,
+                        "periodEndAtMs":(day + 1) * DAY_MS,
+                        "portfolioReturnPercent":base + noise,
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let best_candidate_rows = daily_rows(0.60, 0.025);
+        let worse_candidate_rows = daily_rows(0.15, 0.04);
+        let baseline_rows = daily_rows(0.05, 0.015);
+        let scope = |profile_id: &str, candidate_rows: Vec<Value>| {
+            json!({
+                "profileId":profile_id,
+                "profileVersion":1,
+                "sourceProfileId":"baseline-profile",
+                "sourceProfileVersion":1,
+                "symbol":"BTC-USDT",
+                "strategy":"live-momentum",
+                "marketRegime":"trend",
+                "direction":"long",
+                "horizonSeconds":null,
+                "horizonScope":"strategy_exit_unconditioned",
+                "historyCoverage":"complete",
+                "costCoverage":"complete",
+                "searchFamilyCoverage":"complete",
+                "status":"complete",
+                "candidate":{"status":"complete","dailyPortfolioReturns":candidate_rows},
+                "baseline":{"status":"complete","dailyPortfolioReturns":baseline_rows.clone()},
+            })
+        };
+        let family_key =
+            "baseline-profile|BTC-USDT|live-momentum|trend|long|strategy_exit_unconditioned|0";
+        let folds = (0..5)
+            .map(|index| {
+                let start_day = 31 + index * 7;
+                json!({
+                    "foldIndex":index,
+                    "originAtMs":start_day * DAY_MS,
+                    "evaluationStartAtMs":start_day * DAY_MS,
+                    "evaluationEndAtMs":(start_day + 7) * DAY_MS,
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut pairs = Vec::new();
+        for day in 0..101 {
+            for profile_id in ["active-profile", "other-profile"] {
+                let group = format!("opportunity-{profile_id}-{day}");
+                let candidate_id = format!("candidate-event-{profile_id}-{day}");
+                let baseline_id = format!("baseline-event-{profile_id}-{day}");
+                pairs.push(json!({
+                    "signal_timestamp_ms":day * DAY_MS + 1_000,
+                    "evaluated_timestamp_ms":(day + 1) * DAY_MS - 1,
+                    "label_window_end_timestamp_ms":(day + 1) * DAY_MS - 1,
+                    "market_regime":"trend",
+                    "direction":"long",
+                    "horizon_seconds":null,
+                    "evidence_group_id":group,
+                    "sourceEventIds":[baseline_id,candidate_id],
+                    "candidateSourceEventId":candidate_id,
+                    "baselineSourceEventId":baseline_id,
+                    "candidate":{"profile_id":profile_id,"source_event_id":candidate_id,"evidence_group_id":group,"evidence_group_source":"sample_group_id"},
+                    "baseline":{"profile_id":"baseline-profile","source_event_id":baseline_id,"evidence_group_id":group,"evidence_group_source":"sample_group_id"},
+                }));
+            }
+        }
+        let selection_folds = folds
+            .iter()
+            .enumerate()
+            .map(|(index, fold)| {
+                let origin = fold["originAtMs"].as_u64().unwrap();
+                let start = fold["evaluationStartAtMs"].as_u64().unwrap();
+                let end = fold["evaluationEndAtMs"].as_u64().unwrap();
+                let ids_for_pairs = |matching: &dyn Fn(&Value) -> bool| {
+                    pairs
+                        .iter()
+                        .filter(|pair| matching(pair))
+                        .flat_map(|pair| {
+                            pair["sourceEventIds"]
+                                .as_array()
+                                .into_iter()
+                                .flatten()
+                                .filter_map(Value::as_str)
+                                .map(str::to_owned)
+                        })
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect::<Vec<_>>()
+                };
+                let training_ids = ids_for_pairs(&|pair| {
+                    pair["market_regime"] == "trend"
+                        && pair["direction"] == "long"
+                        && (pair["candidate"]["profile_id"] == "active-profile"
+                            || pair["candidate"]["profile_id"] == "other-profile")
+                        && pair["evaluated_timestamp_ms"]
+                            .as_u64()
+                            .is_some_and(|at| at < origin)
+                        && pair["label_window_end_timestamp_ms"]
+                            .as_u64()
+                            .is_some_and(|at| at < origin)
+                });
+                let evaluation_ids = ids_for_pairs(&|pair| {
+                    pair["candidate"]["profile_id"] == "active-profile"
+                        && pair["signal_timestamp_ms"]
+                            .as_u64()
+                            .is_some_and(|at| at >= start && at < end)
+                });
+                json!({
+                    "foldIndex":index,
+                    "originAtMs":origin,
+                    "evaluationStartAtMs":start,
+                    "evaluationEndAtMs":end,
+                    "trainingOutcomesStrictlyBeforeOrigin":true,
+                    "status":"selected_from_training_only",
+                    "selectedCandidateProfileId":"active-profile",
+                    "trainingSourceEventIds":training_ids,
+                    "evaluationSourceEventIds":evaluation_ids,
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut replay = json!({
+            "runId":"run-certificate-test",
+            "datasetHash":"sha256:dataset",
+            "armScopedPortfolioEvidence":{"scopes":[
+                scope("active-profile",best_candidate_rows),
+                scope("other-profile",worse_candidate_rows),
+            ]},
+            "pairedObservations":pairs,
+            "rollingOrigin":{
+                "folds":folds,
+                "holdoutStartAtMs":73 * DAY_MS,
+                "holdoutEndAtMs":101 * DAY_MS,
+                "exactProfileSelections":[{
+                    "familyKey":family_key,
+                    "status":"evaluated",
+                    "folds":selection_folds,
+                }]
+            }
+        });
+        let lineage_bundle = json!({
+            "outcomes":{"sourceEpoch":"outcomes-1","sourceCursorStart":1,"sourceCursorEnd":126},
+            "searches":{"sourceEpoch":"searches-1","sourceCursorStart":1,"sourceCursorEnd":8},
+            "instances":{"sourceEpoch":"instances-1","sourceCursorStart":1,"sourceCursorEnd":126},
+        });
+        let lineage_sha256 = format!(
+            "sha256:{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(&lineage_bundle).unwrap())
+        );
+        let search_identity =
+            "live-momentum|searches-1|2|search-active-profile|opportunity-active-31|active-profile";
+        let search_evidence_digest = format!(
+            "sha256:{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(search_identity.as_bytes())
+        );
+        let digest_values = |values: &[String]| {
+            let canonical = values
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "sha256:{:x}",
+                <sha2::Sha256 as sha2::Digest>::digest(canonical.as_bytes())
+            )
+        };
+        let source_outcome_ids = (0..101)
+            .map(|index| format!("source-outcome-{index}"))
+            .collect::<Vec<_>>();
+        let cost_source_ids = (0..303)
+            .map(|index| format!("cost-source-{index}"))
+            .collect::<Vec<_>>();
+        let learning_event_ids = (0..101)
+            .map(|index| format!("learning-event-{index}"))
+            .collect::<Vec<_>>();
+        let source_outcome_ids_digest = digest_values(&source_outcome_ids);
+        let cost_source_ids_digest = digest_values(&cost_source_ids);
+        let learning_event_ids_digest = digest_values(&learning_event_ids);
+        let exact_coverage = json!({
+            "workerHistoryComplete":true,
+            "sourceLineage":lineage_bundle,
+            "sourceLineageSha256":lineage_sha256,
+            "cohorts":[{
+                "profileId":"active-profile","profileVersion":1,
+                "symbol":"BTC-USDT","strategy":"live-momentum",
+                "marketRegime":"trend","direction":"long","horizonSeconds":null,
+                "historyCoverage":"complete","costCoverage":"complete","searchFamilyCoverage":"complete",
+                "sourceOutcomeCount":101,
+                "sourceOutcomeIds":source_outcome_ids,
+                "sourceOutcomeIdsSha256":source_outcome_ids_digest,
+                "completeCostSourceEventCount":101,
+                "costEvidenceIdentityCount":303,
+                "costEvidenceSourceIds":cost_source_ids,
+                "costEvidenceSourceIdsSha256":cost_source_ids_digest,
+                "learningEventIds":learning_event_ids,
+                "learningEventIdsSha256":learning_event_ids_digest,
+                "searchEvidence":[{
+                    "searchId":"search-active-profile","sourceEventId":"live-momentum|searches-1|2",
+                    "sourceWorker":"live-momentum",
+                    "sourceEpoch":"searches-1","sourceCursor":2,
+                    "asOfTimestampMs":31 * DAY_MS,"sampleGroupId":"opportunity-active-31","profileId":"active-profile"
+                }],
+                "searchEvidenceRecordCount":1,
+                "searchEvidenceSourceIdsSha256":search_evidence_digest,
+                "searchEvidenceSourceEpochs":["searches-1"]
+            }]
+        });
+        let active_profile = strategy::StrategyProfile {
+            profile_id: "active-profile".into(),
+            version: 1,
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            parameters: BTreeMap::from([("lookback".into(), 20.0)]),
+            learning_samples: 0,
+            positive_samples: 0,
+            realized_pnl: 0.0,
+        };
+        let certificates =
+            build_rolling_origin_certificates(&replay, &exact_coverage, &[active_profile.clone()]);
+        assert_eq!(certificates.len(), 1, "{certificates:#?}");
+        assert_eq!(certificates[0]["status"], "validated");
+        assert_eq!(certificates[0]["oosFamilySpa"]["status"], "available");
+        assert_eq!(certificates[0]["oosDistinctEvidenceGroups"], 35);
+        assert_eq!(certificates[0]["holdoutDistinctEvidenceGroups"], 28);
+        assert_eq!(certificates[0]["lineage"]["sourceCursorStart"], Value::Null);
+        assert_eq!(certificates[0]["lineage"]["sourceCursorEnd"], Value::Null);
+        assert_eq!(
+            certificates[0]["lineage"]["sourceLineageSha256"],
+            lineage_sha256
+        );
+        assert_eq!(certificates[0]["lineage"]["oosHoldoutIntersectionCount"], 0);
+
+        // Exercise the production durable run writer, certificate resolver,
+        // public Learning snapshot handler and per-Strategy profile adapter.
+        let state_path = std::env::temp_dir().join(format!(
+            "learning-certified-scout-{}-{}.json",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let mut learning_state = crate::LearningState::default();
+        learning_state.active_profiles.insert(
+            format!("{}:{}", active_profile.symbol, active_profile.strategy),
+            active_profile.clone(),
+        );
+        let service = crate::ServiceState {
+            state: std::sync::Arc::new(tokio::sync::Mutex::new(learning_state)),
+            path: state_path.clone(),
+            state_updates: std::sync::Arc::new(tokio::sync::Notify::new()),
+        };
+        let coordinator = crate::scout_coordinator::ScoutCoordinator::new(
+            service.clone(),
+            "",
+            axum::Router::new(),
+        )
+        .unwrap();
+        let mut route_coverage = exact_coverage.clone();
+        route_coverage["armScopedPortfolioEvidence"] = replay["armScopedPortfolioEvidence"].clone();
+        replay["configVersion"] = json!(2);
+        replay["configHash"] = json!(crate::ScoutWalkForwardReplayConfig::default().config_hash());
+        coordinator
+            .finalize_scout_replay(&mut replay, route_coverage, &[active_profile.clone()])
+            .await
+            .unwrap();
+        let resolved = coordinator
+            .local_route(strategy::ScoutCoordinatorRouteCommand {
+                request_id: "producer-certificate-resolve".into(),
+                strategy: None,
+                method: strategy::ScoutWorkerHttpMethod::Get,
+                path: "/scout-replay/certificate?certificate_id=".to_owned()
+                    + replay["certificates"][0]["certificateId"].as_str().unwrap(),
+                payload: Value::Null,
+            })
+            .await
+            .unwrap();
+        assert_eq!(resolved.status, 200);
+        assert_eq!(resolved.body, replay["certificates"][0]);
+
+        let axum::Json(public_snapshot) =
+            crate::profiles::get_decision_snapshot(axum::extract::State(service)).await;
+        let profile_key =
+            "active-profile|regime:trend|direction:long|horizon:strategy_exit_unconditioned";
+        let published = &public_snapshot.snapshot.walk_forward_evidence[profile_key];
+        assert_eq!(published.evidence_contract_version, 3);
+        assert_eq!(
+            published
+                .validation_lineage
+                .as_ref()
+                .and_then(|lineage| lineage.source_certificate_id.as_deref()),
+            replay["certificates"][0]["certificateId"].as_str()
+        );
+        assert_eq!(
+            published
+                .validation_lineage
+                .as_ref()
+                .and_then(|lineage| lineage.source_lineage_sha256.as_deref()),
+            replay["certificates"][0]["sourceLineageSha256"].as_str()
+        );
+        let strategy_payload = crate::scout_coordinator::strategy_profile_snapshot(
+            &serde_json::to_value(&public_snapshot.snapshot).unwrap(),
+            strategy::Strategy::LiveMomentum,
+        );
+        assert_eq!(
+            strategy_payload["walk_forward_evidence"][profile_key],
+            serde_json::to_value(published).unwrap()
+        );
+        let _ = std::fs::remove_file(&state_path);
+        let _ = std::fs::remove_file(state_path.with_extension("json-wal"));
+        let _ = std::fs::remove_file(state_path.with_extension("json-shm"));
+
+        replay["rollingOrigin"]["holdoutStartAtMs"] = json!(100 * DAY_MS);
+        replay["rollingOrigin"]["holdoutEndAtMs"] = json!(101 * DAY_MS);
+        assert!(
+            build_rolling_origin_certificates(&replay, &exact_coverage, &[active_profile],)
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn scout_arm_cash_ledger_reconciles_modeled_capital_and_position_marks() {
+        let source_quote_path = json!({
+            "status":"complete", "symbol":"BTC-USD",
+            "entryQuote":{"ask":100.0},
+            "coverage":{"freshnessMaxAgeMs":10},
+            "sourceEvents":[
+                {"sourceRecordId":"mark-entry","timestampMs":100,"bid":100.0,"ask":100.0},
+                {"sourceRecordId":"mark-exit","timestampMs":200,"bid":102.0,"ask":102.0}
+            ]
+        });
+        let position = ScoutPortfolioPosition {
+            source_event_id: "worker|epoch|outcome-1".into(),
+            evidence_group_id: "opportunity-1".into(),
+            decision_id: "decision-1".into(),
+            opened_at_ms: 100,
+            closed_at_ms: 200,
+            notional_usd: 100.0,
+            gross_return_percent: 2.0,
+            entry_fee_percent: 0.1,
+            exit_fee_percent: 0.1,
+            net_return_percent: 1.8,
+            source_quote_path,
+            fx_quote_path: json!({"status":"not_required","currency":"USD"}),
+            entry_fee_schedule_id: "fees-v1".into(),
+            exit_fee_schedule_id: "fees-v1".into(),
+            entry_fee_source_record_id: "fee-source-entry".into(),
+            exit_fee_source_record_id: "fee-source-exit".into(),
+        };
+        let ledger = simulate_scout_cash_ledger(
+            vec![position],
+            json!({
+                "capitalUsd":1000.0,
+                "maxActivePositions":2,
+                "maxSampleNotionalUsd":500.0,
+                "configHash":"sha256:fixture"
+            }),
+            0,
+        );
+        assert_eq!(ledger["status"], "complete");
+        assert_eq!(ledger["startingCashUsd"], 1000.0);
+        assert!((ledger["endingCashUsd"].as_f64().unwrap() - 1001.8).abs() < 1e-9);
+        assert!((ledger["realizedNetPnlUsd"].as_f64().unwrap() - 1.8).abs() < 1e-9);
+        assert!(ledger["cashConserved"].as_bool().unwrap());
+        assert_eq!(ledger["equityCurve"][0]["activePositionCount"], 1);
+        assert_eq!(
+            ledger["equityCurve"][0]["activeOutcomeSourceEventIds"][0],
+            "worker|epoch|outcome-1"
+        );
+        assert_eq!(ledger["positionPeriods"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            ledger["positionPeriods"][0]["entryFeeSourceRecordId"],
+            "fee-source-entry"
+        );
+    }
 
     fn pm_interval(
         evidence_id: &str,
@@ -1505,6 +3641,7 @@ mod tests {
             });
             let mut baseline = shared.clone();
             baseline["outcome_id"] = json!(format!("baseline-{day}"));
+            baseline["source_event_id"] = json!(format!("worker|epoch|baseline-{day}"));
             baseline["scout_comparison_role"] = json!("baseline");
             baseline["scout_comparison_ids"] = json!([comparison_id]);
             baseline["profile_id"] = json!(baseline_profile_id);
@@ -1513,6 +3650,7 @@ mod tests {
 
             let mut variant = shared;
             variant["outcome_id"] = json!(format!("variant-{day}"));
+            variant["source_event_id"] = json!(format!("worker|epoch|variant-{day}"));
             variant["scout_comparison_role"] = json!("variant");
             variant["scout_comparison_id"] = json!(comparison_id);
             variant["profile_id"] = json!(candidate_profile_id);
@@ -1577,6 +3715,7 @@ mod tests {
                 pair["signal_timestamp_ms"],
                 pair["label_window_start_timestamp_ms"]
             );
+            assert_eq!(pair["sourceEventIds"].as_array().unwrap().len(), 2);
         }
 
         let folds = replay["rollingOrigin"]["folds"].as_array().unwrap();
@@ -1596,6 +3735,25 @@ mod tests {
                 && fold["strictlyBeforeOrigin"] == true
                 && fold["selectionStatus"] == "unavailable_until_portfolio_timeline_complete"
         }));
+        assert!(folds.iter().any(|fold| {
+            fold["evaluationPairIds"]
+                .as_array()
+                .is_some_and(|ids| ids.iter().any(|id| id == &pairs[31]["pair_id"]))
+                && fold["evaluationSourceEventIds"]
+                    .as_array()
+                    .is_some_and(|ids| {
+                        ids.iter().any(|id| id == "worker|epoch|baseline-31")
+                            && ids.iter().any(|id| id == "worker|epoch|variant-31")
+                    })
+        }));
+        assert!(
+            replay["rollingOrigin"]["finalHoldoutSourceEventIds"]
+                .as_array()
+                .is_some_and(|ids| {
+                    ids.iter().any(|id| id == "worker|epoch|baseline-99")
+                        && ids.iter().any(|id| id == "worker|epoch|variant-99")
+                })
+        );
         assert_eq!(
             replay["rollingOrigin"]["finalHoldoutUsedForSelection"],
             false

@@ -855,12 +855,18 @@ fn signal_decision_id(signal: &Signal) -> String {
     )
 }
 
+static LAST_ORDER_TIMESTAMP_MS: AtomicU64 = AtomicU64::new(0);
+
+#[cfg(feature = "benchmark-support")]
+pub(super) fn reset_order_timestamp_for_benchmark(now_ms: u64) {
+    LAST_ORDER_TIMESTAMP_MS.store(now_ms.saturating_sub(1), Ordering::Relaxed);
+}
+
 fn next_unique_order_timestamp(now: u64) -> u64 {
-    static LAST_TIMESTAMP: AtomicU64 = AtomicU64::new(0);
     loop {
-        let previous = LAST_TIMESTAMP.load(Ordering::Relaxed);
+        let previous = LAST_ORDER_TIMESTAMP_MS.load(Ordering::Relaxed);
         let next = now.max(previous.saturating_add(1));
-        if LAST_TIMESTAMP
+        if LAST_ORDER_TIMESTAMP_MS
             .compare_exchange(previous, next, Ordering::Relaxed, Ordering::Relaxed)
             .is_ok()
         {
@@ -1079,6 +1085,30 @@ fn strategy_rejection_audit_payload_with_gate_measurements(
     payload
 }
 
+#[cfg(feature = "benchmark-support")]
+#[doc(hidden)]
+pub fn test_support_strategy_rejection_audit_payload_with_gate_measurements(
+    signal: &Signal,
+    strategy: &str,
+    reason: &str,
+    timestamp_ms: u64,
+    stop_loss_percent: f64,
+    take_profit_percent: f64,
+    phase: &str,
+    measurements: &[strategy::StrategyGateMeasurement],
+) -> serde_json::Value {
+    strategy_rejection_audit_payload_with_gate_measurements(
+        signal,
+        strategy,
+        reason,
+        timestamp_ms,
+        stop_loss_percent,
+        take_profit_percent,
+        phase,
+        measurements,
+    )
+}
+
 fn attach_strategy_rejection_gate_measurements(
     payload: &mut serde_json::Value,
     measurements: &[strategy::StrategyGateMeasurement],
@@ -1201,6 +1231,32 @@ mod strategy_rejection_gate_payload_tests {
             }
             assert_eq!(actual["status"], expected.status);
         }
+    }
+
+    #[test]
+    fn unavailable_strategy_measurement_preserves_null_and_does_not_claim_failed_gate() {
+        let mut payload = serde_json::json!({
+            "entry_gate": { "selection_mode": "strategy_rejection" }
+        });
+        let measurements = [strategy::StrategyGateMeasurement {
+            gate_id: "momentum_floor".to_owned(),
+            observed: None,
+            operator: ">".to_owned(),
+            required: 0.02,
+            unit: Some("percent".to_owned()),
+            status: "unavailable".to_owned(),
+        }];
+
+        attach_strategy_rejection_gate_measurements(&mut payload, &measurements);
+
+        assert!(payload["entry_gate"].get("gate_id").is_none());
+        let serialized = &payload["entry_gate"]["measurements"][0];
+        assert_eq!(serialized["gateId"], "momentum_floor");
+        assert!(serialized["observed"].is_null());
+        assert_eq!(serialized["operator"], ">");
+        assert_eq!(serialized["required"], 0.02);
+        assert_eq!(serialized["unit"], "percent");
+        assert_eq!(serialized["status"], "unavailable");
     }
 }
 

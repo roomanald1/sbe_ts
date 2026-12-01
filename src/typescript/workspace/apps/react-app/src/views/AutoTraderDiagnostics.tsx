@@ -27,6 +27,7 @@ import {
   AutoTraderDiagnosticsModel,
   candidateDetailsForReportedStage,
   candidateFunnelRecords,
+  filterCandidateFunnelRecords,
   groupCandidateFunnelRecords,
   STRATEGY_REJECTION_AUDIT_LIMIT,
   STRATEGY_REJECTION_AUDIT_PAGE_SIZE,
@@ -215,10 +216,12 @@ function ScoutDecisionFunnelPartitionContent({
         <p role="status">Loading detail page {page + 1}…</p>
       )}
       <p className="decision-funnel-caveat">
-        {windowNote} Counts below retain source-specific definitions. No
-        conversion rates or cross-population joins are inferred. Caller-marked
-        eligible candidates are planner rows with persisted eligible=true; they
-        are not strict, exploratory or risk/capital eligibility.
+        {windowNote} Planner, instance and outcome populations are independent
+        producer record sets; they may be non-monotonic and define no shared
+        denominator. No conversion rates or cross-population joins are inferred.
+        Caller-marked eligible candidates are planner rows with persisted
+        eligible=true; they are not strict, exploratory or risk/capital
+        eligibility.
       </p>
       <CompactTable label="Scout source-defined record populations">
         <thead>
@@ -501,8 +504,9 @@ function ScoutDecisionFunnelContent({
       </p>
       <p className="decision-funnel-caveat">
         {windowNote} Counts remain partitioned by strategy worker; no counts,
-        identities, or conversion ratios are reduced across workers.{' '}
-        {incompleteNote}
+        identities, or conversion ratios are reduced across workers. Worker
+        populations may be non-monotonic and are not reconciled to one common
+        denominator. {incompleteNote}
       </p>
       <CompactTable label="Scout populations by strategy worker">
         <thead>
@@ -1114,12 +1118,12 @@ function PersistedAutoTraderFunnelContent({
           <h3>Persisted Insights audit event populations by stage family</h3>
           <p className="decision-funnel-caveat">
             Source-backed audit event populations by stage family. Stage
-            families are independent audit populations, not a monotonic funnel;
-            no conversion or cross-source total is computed. Upstream
-            completeness is Unknown because the source has no loss watermark.
-            Distinct opportunities are a separate metric: partial known counts
-            are lower bounds, and unsupported identity is unavailable rather
-            than zero.
+            families are independent and may be non-monotonic; the producer
+            defines no shared denominator, so no conversion or cross-source
+            total is computed. Upstream completeness is Unknown because the
+            source has no loss watermark. Distinct opportunities are a separate
+            metric: partial known counts are lower bounds, and unsupported
+            identity is unavailable rather than zero.
           </p>
           <OperatorMetricStrip
             label={`${windowName} persisted source coverage`}
@@ -1499,6 +1503,33 @@ function PersistedAutoTraderFunnelContent({
   );
 }
 
+export function drillCandidateHeatmapCell(
+  cell: {
+    symbol: string | null;
+    strategy: string | null;
+    sourceBacked: boolean;
+  },
+  actions: {
+    onSetSymbolFilter?: (symbol: string) => void;
+    onSetStrategyFilter?: (strategy: string) => void;
+    onSetTab?: (tab: DecisionFunnelViewState['tab']) => void;
+  },
+): boolean {
+  if (
+    !cell.sourceBacked ||
+    !cell.symbol ||
+    !cell.strategy ||
+    !actions.onSetSymbolFilter ||
+    !actions.onSetStrategyFilter ||
+    !actions.onSetTab
+  )
+    return false;
+  actions.onSetSymbolFilter(cell.symbol);
+  actions.onSetStrategyFilter(cell.strategy);
+  actions.onSetTab('funnel');
+  return true;
+}
+
 export function DecisionFunnelPanel({
   cycles,
   availableFromApiCount = cycles.length,
@@ -1511,6 +1542,8 @@ export function DecisionFunnelPanel({
   onSetEligibilityMode,
   onSetSymbolFilter,
   onSetStrategyFilter,
+  onSetProfileIdFilter,
+  onSetPolicyFilter,
   onSetCycleFilter,
   onSelectStageForCycle,
   onSetSourceMode,
@@ -1569,6 +1602,8 @@ export function DecisionFunnelPanel({
   ) => void;
   onSetSymbolFilter?: (symbol: string) => void;
   onSetStrategyFilter?: (strategy: string) => void;
+  onSetProfileIdFilter?: (profileId: string) => void;
+  onSetPolicyFilter?: (policy: DecisionFunnelViewState['policyFilter']) => void;
   onSetCycleFilter?: (cycleId: string) => void;
   onSelectStageForCycle?: (cycleId: string, stage: string) => void;
   onSetSourceMode?: (mode: DecisionFunnelViewState['sourceMode']) => void;
@@ -1614,6 +1649,8 @@ export function DecisionFunnelPanel({
     timeRange: 'latest',
     symbolFilter: '',
     strategyFilter: '',
+    profileIdFilter: '',
+    policyFilter: 'all',
     cycleFilter: 'all',
     selectedStage: null,
     scoutDetailSource: 'planner_candidates',
@@ -1629,6 +1666,8 @@ export function DecisionFunnelPanel({
     scoutPage,
     symbolFilter,
     strategyFilter,
+    profileIdFilter,
+    policyFilter,
     cycleFilter,
     selectedStage,
   } = controls;
@@ -1661,18 +1700,28 @@ export function DecisionFunnelPanel({
         .filter((strategy): strategy is string => Boolean(strategy)),
     ),
   ).sort();
+  const profileIds = Array.from(
+    new Set(
+      allRecords
+        .map(({ candidate }) => candidate.profileId)
+        .filter(
+          (profileId): profileId is string =>
+            typeof profileId === 'string' && profileId.length > 0,
+        ),
+    ),
+  ).sort();
   const rangeCycles = orderedCycles;
   const selectedCycles =
     cycleFilter === 'all'
       ? orderedCycles
       : orderedCycles.filter((cycle) => cycle.cycleId === cycleFilter);
   const funnelCycle = selectedCycles.at(-1);
-  const records = allRecords.filter(
-    ({ candidate, cycleId }) =>
-      (!symbolFilter || candidate.symbol === symbolFilter) &&
-      (!strategyFilter || candidate.strategy === strategyFilter) &&
-      (cycleFilter === 'all' || cycleId === cycleFilter),
-  );
+  const records = filterCandidateFunnelRecords(allRecords, {
+    symbolFilter,
+    strategyFilter,
+    profileIdFilter,
+    policyFilter,
+  }).filter(({ cycleId }) => cycleFilter === 'all' || cycleId === cycleFilter);
   const freshness = funnelCycle
     ? entryDiagnosticFreshness(funnelCycle.timestampMs, nowMs)
     : null;
@@ -1761,22 +1810,34 @@ export function DecisionFunnelPanel({
     records,
     dimension === 'pair' ? 'symbol_strategy' : dimension,
   );
-  const heatmapSymbols = Array.from(
-    new Set(
-      records.map(({ candidate }) => candidate.symbol || 'Unknown symbol'),
+  const candidatePairGroups = groupCandidateFunnelRecords(
+    records,
+    'symbol_strategy',
+  );
+  const pairGroupsByKeys = new Map(
+    candidatePairGroups.map(
+      (group) =>
+        [JSON.stringify([group.symbol, group.strategy]), group] as const,
     ),
-  ).sort();
-  const heatmapStrategies = Array.from(
-    new Set(
-      records.map(({ candidate }) => candidate.strategy ?? 'Unknown strategy'),
-    ),
-  ).sort();
-  const recordsFor = (symbol: string, strategy: string) =>
-    records.filter(
-      ({ candidate }) =>
-        (candidate.symbol || 'Unknown symbol') === symbol &&
-        (candidate.strategy ?? 'Unknown strategy') === strategy,
-    );
+  );
+  const pairGroupFor = (symbol: string | null, strategy: string | null) =>
+    pairGroupsByKeys.get(JSON.stringify([symbol, strategy]));
+  const heatmapAxis = (keys: Array<string | null>, unknownLabel: string) =>
+    Array.from(new Set(keys))
+      .map((key) => ({ key, label: key ?? unknownLabel }))
+      .sort(
+        (left, right) =>
+          left.label.localeCompare(right.label) ||
+          (left.key === null ? 1 : right.key === null ? -1 : 0),
+      );
+  const heatmapSymbols = heatmapAxis(
+    candidatePairGroups.map((group) => group.symbol),
+    'Unknown symbol',
+  );
+  const heatmapStrategies = heatmapAxis(
+    candidatePairGroups.map((group) => group.strategy),
+    'Unknown strategy',
+  );
   const eligibility = (group: CandidateFunnelRecord[]) => {
     const classified = group.filter(
       ({ candidate }) => candidate[eligibilityMode] != null,
@@ -1981,37 +2042,55 @@ export function DecisionFunnelPanel({
     historyRetention?.basis === 'bounded_cycle_count'
       ? `Range ${orderedCycles.length} · ${displayedCycleCount}/${availableFromApiCount} retained · cap ${historyRetention.maximumCycles} cycles; no time guarantee`
       : `Range ${orderedCycles.length} · ${displayedCycleCount}/${availableFromApiCount} retained · retention metadata unavailable`;
+  const heatmapCell = (
+    label: string,
+    symbol: string | null,
+    strategy: string | null,
+  ) => {
+    const group = pairGroupFor(symbol, strategy);
+    return {
+      label,
+      records: group?.records ?? [],
+      symbol,
+      strategy,
+      sourceBacked: group !== undefined,
+    };
+  };
   const heatmapRows: Array<{
     label: string;
-    cells: Array<{ label: string; records: CandidateFunnelRecord[] }>;
+    cells: Array<{
+      label: string;
+      records: CandidateFunnelRecord[];
+      symbol: string | null;
+      strategy: string | null;
+      sourceBacked: boolean;
+    }>;
   }> =
     dimension === 'pair'
       ? candidateGroups.map((group) => ({
           label: group.key,
           cells: [
-            {
-              label:
-                eligibilityMode === 'strictEligibility'
-                  ? 'Strict'
-                  : 'Exploratory',
-              records: group.records,
-            },
+            heatmapCell(
+              eligibilityMode === 'strictEligibility'
+                ? 'Strict'
+                : 'Exploratory',
+              group.symbol,
+              group.strategy,
+            ),
           ],
         }))
       : dimension === 'strategy'
         ? heatmapStrategies.map((strategy) => ({
-            label: strategy,
-            cells: heatmapSymbols.map((symbol) => ({
-              label: symbol,
-              records: recordsFor(symbol, strategy),
-            })),
+            label: strategy.label,
+            cells: heatmapSymbols.map((symbol) =>
+              heatmapCell(symbol.label, symbol.key, strategy.key),
+            ),
           }))
         : heatmapSymbols.map((symbol) => ({
-            label: symbol,
-            cells: heatmapStrategies.map((strategy) => ({
-              label: strategy,
-              records: recordsFor(symbol, strategy),
-            })),
+            label: symbol.label,
+            cells: heatmapStrategies.map((strategy) =>
+              heatmapCell(strategy.label, symbol.key, strategy.key),
+            ),
           }));
 
   return (
@@ -2231,7 +2310,51 @@ export function DecisionFunnelPanel({
               </select>
             </label>
           )}
+          {sourceMode === 'auto_trader' && !persistedMode && (
+            <label>
+              Profile ID
+              <select
+                aria-label="Filter by profile ID"
+                value={profileIdFilter}
+                onChange={(event) => onSetProfileIdFilter?.(event.target.value)}
+              >
+                <option value="">All recorded profiles</option>
+                {profileIds.map((profileId) => (
+                  <option key={profileId} value={profileId}>
+                    {profileId}
+                  </option>
+                ))}
+              </select>
+            </label>
+          )}
+          {sourceMode === 'auto_trader' && !persistedMode && (
+            <label>
+              Selection policy
+              <select
+                aria-label="Filter by selection policy"
+                value={policyFilter}
+                onChange={(event) =>
+                  onSetPolicyFilter?.(
+                    event.target
+                      .value as DecisionFunnelViewState['policyFilter'],
+                  )
+                }
+              >
+                <option value="all">All policies</option>
+                <option value="strict">Strict</option>
+                <option value="exploratory">Exploratory</option>
+                <option value="unknown">Unknown / unclassified</option>
+              </select>
+            </label>
+          )}
         </div>
+        <p className="decision-funnel-caveat">
+          {sourceMode === 'scout'
+            ? 'The typed Scout response supports symbol and strategy grouping; exchange, profile/version, direction, horizon and policy filters are unavailable from this contract.'
+            : persistedMode
+              ? 'Persisted Insights provides symbol and strategy groups only; exchange, profile/version, direction, horizon and policy filters are unavailable from this source.'
+              : 'Exchange, profile version, direction and horizon are not present in this cycle detail source.'}
+        </p>
         {sourceMode === 'auto_trader' && !persistedMode && (
           <OperatorTabBar
             tabs={[
@@ -2285,9 +2408,9 @@ export function DecisionFunnelPanel({
               <>
                 <p className="decision-funnel-caveat">
                   {rangeScopeNote} As of {asOf}. Counts are reported by stage;
-                  the source contract does not establish shared conversion
-                  denominators. Conversion is unavailable across these
-                  independently reported stage populations.
+                  stage populations may be non-monotonic and the source contract
+                  establishes no shared denominator. Conversion is unavailable
+                  across these independently reported stage populations.
                 </p>
                 {funnelCycle ? (
                   <>
@@ -2966,12 +3089,58 @@ export function DecisionFunnelPanel({
                   <div className="operator-funnel-heatmap__cells" role="cell">
                     {row.cells.map((cell) => {
                       const result = eligibility(cell.records);
+                      const drillable =
+                        cell.sourceBacked &&
+                        Boolean(cell.symbol) &&
+                        Boolean(cell.strategy) &&
+                        Boolean(onSetSymbolFilter) &&
+                        Boolean(onSetStrategyFilter) &&
+                        Boolean(onSetTab);
+                      const cellTitle = drillable
+                        ? `${result.eligible} eligible of ${result.count} classified records. Open exact ${cell.symbol} / ${cell.strategy} candidates.`
+                        : cell.symbol && cell.strategy
+                          ? 'No source-backed candidate records exist for this exact symbol/strategy pair.'
+                          : 'This cell has an unknown symbol or strategy key and cannot drill into an exact candidate population.';
+                      const selectCell = () =>
+                        drillCandidateHeatmapCell(cell, {
+                          onSetSymbolFilter,
+                          onSetStrategyFilter,
+                          onSetTab,
+                        });
                       return (
                         <span
                           className="operator-funnel-heatmap__cell"
                           key={`${row.label}:${cell.label}`}
                           data-eligibility={result.tone}
-                          title={`${result.eligible} eligible of ${result.count} classified records`}
+                          data-drill-symbol={
+                            drillable ? cell.symbol : undefined
+                          }
+                          data-drill-strategy={
+                            drillable ? cell.strategy : undefined
+                          }
+                          role="button"
+                          aria-disabled={!drillable}
+                          aria-label={
+                            drillable
+                              ? `Open exact candidate population for ${cell.symbol} / ${cell.strategy}`
+                              : `Not drillable. ${cellTitle}`
+                          }
+                          tabIndex={drillable ? 0 : -1}
+                          title={cellTitle}
+                          onClick={drillable ? selectCell : undefined}
+                          onKeyDown={
+                            drillable
+                              ? (event) => {
+                                  if (
+                                    event.key === 'Enter' ||
+                                    event.key === ' '
+                                  ) {
+                                    event.preventDefault();
+                                    selectCell();
+                                  }
+                                }
+                              : undefined
+                          }
                         >
                           <small>{cell.label}</small>
                           <b>{result.label}</b>
@@ -3981,6 +4150,10 @@ export function AutoTraderDiagnostics() {
           onSetEligibilityMode={(mode) => model.setEligibilityMode(mode)}
           onSetSymbolFilter={(symbol) => model.setSymbolFilter(symbol)}
           onSetStrategyFilter={(strategy) => model.setStrategyFilter(strategy)}
+          onSetProfileIdFilter={(profileId) =>
+            model.setProfileIdFilter(profileId)
+          }
+          onSetPolicyFilter={(policy) => model.setPolicyFilter(policy)}
           onSetCycleFilter={(cycleId) => model.setCycleFilter(cycleId)}
           onSelectStageForCycle={(cycleId, stage) =>
             model.selectFunnelStageForCycle(cycleId, stage)

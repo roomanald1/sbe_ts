@@ -101,6 +101,13 @@ export type EvidenceRequestsResponse = {
   as_of_ms: number;
   total_count: number;
   omitted_count: number;
+  status_counts?: {
+    pending: number;
+    running: number;
+    dispatched: number;
+    completed: number;
+    failed: number;
+  };
   requests: EvidenceRequestCoverage[];
   total_coverage_cohorts: number;
   omitted_coverage_cohorts: number;

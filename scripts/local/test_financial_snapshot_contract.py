@@ -1,5 +1,6 @@
 import unittest
 import copy
+import hashlib
 import json
 from types import SimpleNamespace
 from pathlib import Path
@@ -9,6 +10,7 @@ from unittest.mock import patch
 from financial import (
     compare_paper_exchange_match_evidence,
     MAX_RECONCILIATION_SOURCE_BYTES,
+    PortfolioIntervalPageSource,
     reconcile_independent_execution_fills,
     reconcile_independent_portfolio_intervals,
     reconcile_interval_position_marks,
@@ -392,7 +394,7 @@ class FinancialSnapshotContractTests(unittest.TestCase):
                          [1, 2])
         self.assertEqual(len(collected["page_evidence"]), 2)
 
-    def test_interval_collector_aggregates_complete_rows_before_empty_terminal_page(self):
+    def test_interval_collector_manifests_complete_rows_before_empty_terminal_page(self):
         pages = [
             {"schema_version": 1, "coverage": "pm_internal_complete",
              "truncated": True, "next_cursor": 2,
@@ -417,14 +419,23 @@ class FinancialSnapshotContractTests(unittest.TestCase):
                           for call in api_mock.call_args_list], [0, 2, 3])
         self.assertEqual(collected["body"]["coverage"], "pm_internal_complete")
         self.assertFalse(collected["body"]["truncated"])
-        self.assertEqual([row["evidence_id"] for row in collected["body"]["intervals"]],
-                         ["i-1", "i-2"])
+        manifest = collected["body"]["page_reference_manifest"]
+        self.assertEqual(manifest["interval_count"], 2)
+        self.assertEqual(manifest["page_count"], 3)
+        self.assertNotIn("intervals", collected["body"])
+        self.assertEqual(
+            [page["after_cursor"] for page in manifest["pages"]], [0, 2, 3]
+        )
+        self.assertEqual(
+            [page["first_evidence_id"] for page in manifest["pages"]],
+            ["i-1", "i-2", None],
+        )
         self.assertEqual(len(collected["page_evidence"]), 3)
         # The terminal empty page is retained for audit, but its local coverage
         # label does not erase coverage established by the populated pages.
         self.assertEqual(collected["page_evidence"][-1]["evidence"], "/tmp/page-3.json")
 
-    def test_interval_collector_retains_complete_500_row_cursor_pages(self):
+    def test_interval_collector_retains_complete_500_row_cursor_pages_by_reference(self):
         first_page_rows = [
             {"evidence_id": f"interval-{index}", "complete": True}
             for index in range(1, 501)
@@ -484,12 +495,16 @@ class FinancialSnapshotContractTests(unittest.TestCase):
         self.assertEqual(collected["body"]["coverage"], "pm_internal_complete")
         self.assertTrue(collected["body"]["collector_complete"])
         self.assertFalse(collected["body"]["truncated"])
+        manifest = collected["body"]["page_reference_manifest"]
+        self.assertEqual(manifest["interval_count"], 501)
+        self.assertEqual(manifest["source_total_intervals"], None)
+        self.assertEqual(manifest["pages"][0]["row_count"], 500)
+        self.assertEqual(manifest["pages"][0]["first_evidence_id"], "interval-1")
+        self.assertEqual(manifest["pages"][0]["last_evidence_id"], "interval-500")
+        self.assertEqual(manifest["pages"][1]["first_evidence_id"], "interval-501")
+        self.assertNotIn("intervals", collected["body"])
         self.assertEqual(
-            [row["evidence_id"] for row in collected["body"]["intervals"]],
-            [f"interval-{index}" for index in range(1, 502)],
-        )
-        self.assertEqual(
-            [page["evidence"] for page in collected["page_evidence"]],
+            [page["evidence"] for page in manifest["pages"]],
             saved_pages[:2],
         )
         self.assertEqual(save_mock.call_count, 3)
@@ -515,7 +530,7 @@ class FinancialSnapshotContractTests(unittest.TestCase):
 
         self.assertEqual(collected["body"]["coverage"], "pm_internal_incomplete")
         self.assertFalse(collected["body"]["truncated"])
-        self.assertFalse(collected["body"]["intervals"][1]["complete"])
+        self.assertFalse(collected["body"]["page_reference_manifest"]["complete"])
         self.assertEqual(len(collected["page_evidence"]), 2)
 
     def test_interval_collector_preserves_source_truncation_on_final_populated_page(self):
@@ -536,9 +551,11 @@ class FinancialSnapshotContractTests(unittest.TestCase):
                 "positions", "portfolio-evidence-intervals", "after_cursor", page_size=1
             )
 
-        self.assertEqual(collected["body"]["coverage"], "pm_internal_complete")
+        self.assertEqual(collected["body"]["coverage"], "pm_internal_incomplete")
         self.assertTrue(collected["body"]["truncated"])
-        self.assertEqual(len(collected["body"]["intervals"]), 1)
+        self.assertEqual(
+            collected["body"]["page_reference_manifest"]["interval_count"], 1
+        )
 
     def test_interval_collector_preserves_no_checkpoint_for_genuinely_empty_history(self):
         response = {"service": "positions", "route": "/positions/portfolio-evidence/intervals",
@@ -553,9 +570,490 @@ class FinancialSnapshotContractTests(unittest.TestCase):
             )
 
         self.assertEqual(collected["body"]["coverage"], "no_durable_checkpoint")
-        self.assertEqual(collected["body"]["intervals"], [])
+        self.assertEqual(collected["body"]["page_reference_manifest"]["interval_count"], 0)
         self.assertFalse(collected["body"]["truncated"])
         self.assertEqual(len(collected["page_evidence"]), 1)
+
+    def test_interval_page_manifest_rejects_gap_duplicate_truncation_schema_and_missing_page(self):
+        with TemporaryDirectory() as temporary:
+            cache = Path(temporary).resolve()
+            page_bodies = [
+                {"schema_version": 1, "coverage": "truncated", "truncated": True,
+                 "next_cursor": 10, "intervals": [{"evidence_id": "interval-1", "complete": True}]},
+                {"schema_version": 1, "coverage": "pm_internal_complete", "truncated": False,
+                 "next_cursor": None, "intervals": [{"evidence_id": "interval-2", "complete": True}]},
+            ]
+            references = []
+            for index, body in enumerate(page_bodies):
+                response_body = json.dumps(body, separators=(",", ":")).encode()
+                response = {
+                    "service": "positions",
+                    "route": "/positions/portfolio-evidence/intervals?limit=1",
+                    "application_status": 200,
+                    "bytes": len(response_body),
+                    "body": body,
+                }
+                path = cache / f"positions-portfolio-evidence-intervals-page-{index}.json"
+                path.write_text(json.dumps(response, separators=(",", ":")))
+                digest = hashlib.sha256(
+                    json.dumps(response, sort_keys=True, separators=(",", ":")).encode()
+                ).hexdigest()
+                references.append({
+                    "evidence": str(path),
+                    "bytes": len(response_body),
+                    "route": response["route"],
+                    "after_cursor": index * 10,
+                    "next_cursor": body["next_cursor"],
+                    "schema_version": 1,
+                    "coverage": body["coverage"],
+                    "truncated": body["truncated"],
+                    "row_count": 1,
+                    "first_evidence_id": body["intervals"][0]["evidence_id"],
+                    "last_evidence_id": body["intervals"][0]["evidence_id"],
+                    "source_total_intervals": None,
+                    "evidence_sha256": digest,
+                })
+            manifest = {
+                "schema_version": 1,
+                "source_schema_version": 1,
+                "page_count": 2,
+                "interval_count": 2,
+                "source_total_intervals": None,
+                "coverage": "pm_internal_complete",
+                "truncated": False,
+                "complete": True,
+                "pages": references,
+            }
+            self.assertEqual(PortfolioIntervalPageSource(cache, manifest).validate()["total_intervals"], 2)
+
+            gap = copy.deepcopy(manifest)
+            gap["pages"][1]["after_cursor"] = 9
+            with self.assertRaisesRegex(ValueError, "cursor"):
+                PortfolioIntervalPageSource(cache, gap).validate()
+
+            duplicate = copy.deepcopy(manifest)
+            second_reference = duplicate["pages"][1]
+            second_path = Path(second_reference["evidence"])
+            second_payload = json.loads(second_path.read_text())
+            second_payload["body"]["intervals"][0]["evidence_id"] = "interval-1"
+            second_path.write_text(json.dumps(second_payload, separators=(",", ":")))
+            second_reference["first_evidence_id"] = "interval-1"
+            second_reference["last_evidence_id"] = "interval-1"
+            second_reference["evidence_sha256"] = hashlib.sha256(
+                json.dumps(second_payload, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+            with self.assertRaisesRegex(ValueError, "duplicated"):
+                PortfolioIntervalPageSource(cache, duplicate).validate()
+            second_payload["body"]["intervals"][0]["evidence_id"] = "interval-2"
+            second_path.write_text(json.dumps(second_payload, separators=(",", ":")))
+
+            schema_change = copy.deepcopy(manifest)
+            schema_change["pages"][1]["schema_version"] = 2
+            with self.assertRaisesRegex(ValueError, "schema"):
+                PortfolioIntervalPageSource(cache, schema_change).validate()
+
+            bool_reference_schema = copy.deepcopy(manifest)
+            bool_reference_schema["pages"][1]["schema_version"] = True
+            with self.assertRaisesRegex(ValueError, "schema"):
+                PortfolioIntervalPageSource(cache, bool_reference_schema).validate()
+
+            bool_source_total = copy.deepcopy(manifest)
+            bool_source_total["source_total_intervals"] = True
+            for reference in bool_source_total["pages"]:
+                reference["source_total_intervals"] = True
+            with self.assertRaisesRegex(ValueError, "terminal"):
+                PortfolioIntervalPageSource(cache, bool_source_total).validate()
+
+            bool_page_schema = copy.deepcopy(manifest)
+            second_path = Path(bool_page_schema["pages"][1]["evidence"])
+            second_payload = json.loads(second_path.read_text())
+            second_payload["body"]["schema_version"] = True
+            second_path.write_text(json.dumps(second_payload, separators=(",", ":")))
+            bool_page_schema["pages"][1]["evidence_sha256"] = hashlib.sha256(
+                json.dumps(second_payload, sort_keys=True, separators=(",", ":")).encode()
+            ).hexdigest()
+            with self.assertRaisesRegex(ValueError, "metadata"):
+                PortfolioIntervalPageSource(cache, bool_page_schema).validate()
+            second_payload["body"]["schema_version"] = 1
+            second_path.write_text(json.dumps(second_payload, separators=(",", ":")))
+
+            bool_schema_version = copy.deepcopy(manifest)
+            bool_schema_version["source_schema_version"] = True
+            with self.assertRaisesRegex(ValueError, "manifest"):
+                PortfolioIntervalPageSource(cache, bool_schema_version).validate()
+
+            bool_page_count = copy.deepcopy(manifest)
+            bool_page_count["page_count"] = True
+            with self.assertRaisesRegex(ValueError, "manifest"):
+                PortfolioIntervalPageSource(cache, bool_page_count).validate()
+
+            truncated = copy.deepcopy(manifest)
+            truncated["truncated"] = True
+            truncated["complete"] = False
+            with self.assertRaisesRegex(ValueError, "truncation"):
+                PortfolioIntervalPageSource(cache, truncated).validate()
+
+            missing = copy.deepcopy(manifest)
+            Path(missing["pages"][1]["evidence"]).unlink()
+            with self.assertRaisesRegex(ValueError, "missing"):
+                PortfolioIntervalPageSource(cache, missing).validate()
+
+    def test_over_64mb_interval_pages_stream_through_reconciliation(self):
+        """Each source page stays bounded while the complete retained history exceeds 64MB."""
+        page_size = 100
+        padding = "x" * 100_000
+        baseline_id = "pm-baseline:large-stream-fixture"
+        base_cash = {"USD": 10_100.0, "USDT": 1_097.99}
+        base_values = dict(base_cash)
+
+        def make_pm_interval(index, baseline=False):
+            start = 0 if baseline else 1_000 + (index - 1) * 1_000
+            end = 1_000 if baseline else start + 1_000
+            row = {
+                "schema_version": 1,
+                "evidence_id": baseline_id if baseline else f"pm-interval-large-{index:04d}",
+                "portfolio_id": "paper-default",
+                "execution_mode": "paper",
+                "interval_start_utc_ms": start,
+                "interval_end_utc_ms": end,
+                "ledger_epoch": "epoch-a",
+                "fill_cursor_start": 0 if baseline else 3,
+                "fill_cursor_end": 3,
+                "trade_row_cursor_end": 3,
+                "topup_cursor_start": 0 if baseline else 1,
+                "topup_cursor_end": 1,
+                "baseline_evidence_id": baseline_id,
+                "is_baseline": baseline,
+                "complete": True,
+                "truncated": False,
+                "coverage_gap": False,
+                "heartbeat_gap": False,
+                "ledger_epoch_changed": False,
+                "all_symbols_covered": True,
+                "positions": [],
+                "position_valuations": [],
+                "open_position_valuation_complete": True,
+                "open_position_valuation_reasons": [],
+                "market_mark_at_utc_ms": end,
+                "portfolio_return_complete": True,
+                "portfolio_return_completeness_reasons": [],
+                "portfolio_return_scope": "pm_internal_flat_cash_only",
+                "unknown_cashflow_fills": 0,
+                "known_fee_fills": 3,
+                "unknown_fee_fills": 0,
+                "legacy_fill_rows_without_allocator_identity": 0,
+                "opening_cash_balances_by_currency": dict(base_cash),
+                "cash_balances_by_currency": dict(base_cash),
+                "opening_cash_value_usd_by_currency": dict(base_values),
+                "closing_cash_value_usd_by_currency": dict(base_values),
+                "opening_cash_total_usd": sum(base_values.values()),
+                "closing_cash_total_usd": sum(base_values.values()),
+                "opening_fx_rates_usd_by_currency": {"USD": 1.0, "USDT": 1.0},
+                "opening_fx_rates_updated_at_by_currency": {"USD": start, "USDT": start},
+                "opening_fx_source_record_ids_by_currency": {
+                    "USD": f"fx-record:USD:{start}", "USDT": f"fx-record:USDT:{start}",
+                },
+                "closing_fx_rates_usd_by_currency": {"USD": 1.0, "USDT": 1.0},
+                "closing_fx_rates_updated_at_by_currency": {"USD": end, "USDT": end},
+                "closing_fx_source_record_ids_by_currency": {
+                    "USD": f"fx-record:USD:{end}", "USDT": f"fx-record:USDT:{end}",
+                },
+                "cash_movements_by_currency": {},
+                "external_contributions_by_currency": {},
+                "external_contribution_events": [],
+                "flat_cash_period_net_pnl_usd": 0.0,
+                "flat_cash_period_return_pct": 0.0,
+                # This payload is retained page-by-page and intentionally pushes
+                # cumulative source bytes over the old aggregate source limit.
+                "audit_padding": padding,
+            }
+            return row
+
+        baseline = make_pm_interval(0, baseline=True)
+        period_pm = [make_pm_interval(index) for index in range(1, 651)]
+        pm_rows = [baseline, *period_pm]
+        independent_rows = []
+        for pm in period_pm:
+            start = pm["interval_start_utc_ms"]
+            end = pm["interval_end_utc_ms"]
+            index = start // 1_000
+            identity = {
+                key: pm[key]
+                for key in (
+                    "portfolio_id", "execution_mode", "ledger_epoch",
+                    "interval_start_utc_ms", "interval_end_utc_ms",
+                    "fill_cursor_start", "fill_cursor_end", "trade_row_cursor_end",
+                    "topup_cursor_start", "topup_cursor_end",
+                )
+            }
+            stable_balances = dict(base_cash)
+            independent_rows.append({
+                "interval_id": f"paper-exchange-interval-large-{index:04d}",
+                "complete": True,
+                **identity,
+                "opening_cash_balances_by_currency": dict(stable_balances),
+                "closing_cash_balances_by_currency": dict(stable_balances),
+                "opening_balance_evidence": {
+                    "schema_version": 1,
+                    "source_system": "paper_exchange_simulator_account_configuration",
+                    "source_record_id": f"opening-balance-{index}",
+                    "source_epoch": "account-epoch",
+                    "source_cursor": index * 2 + 1,
+                    "source_timestamp_utc_ms": start,
+                    "balances_by_currency": dict(stable_balances),
+                },
+                "closing_balance_evidence": {
+                    "schema_version": 1,
+                    "source_system": "paper_exchange_simulator_account_configuration",
+                    "source_record_id": f"closing-balance-{index}",
+                    "source_epoch": "account-epoch",
+                    "source_cursor": index * 2 + 2,
+                    "source_timestamp_utc_ms": end,
+                    "balances_by_currency": dict(stable_balances),
+                },
+                "opening_cash_value_usd_by_currency": dict(base_values),
+                "closing_cash_value_usd_by_currency": dict(base_values),
+                "opening_cash_total_usd": sum(base_values.values()),
+                "closing_cash_total_usd": sum(base_values.values()),
+                "cash_movements_by_currency": {},
+                "external_contributions_by_currency": {},
+                "external_contribution_events": [],
+                "known_fee_fills": 0,
+                "unknown_fee_fills": 0,
+                "fee_schedules": [{
+                    "fee_schedule_id": "paper-fees-v1",
+                    "fee_schedule_version": "v1",
+                    "symbol": "BTC-USDT",
+                    "source_system": "paper_exchange_simulator_configuration",
+                    "source_record_id": "paper-fee-schedule-record-v1",
+                    "effective_from_utc_ms": 0,
+                    "effective_to_utc_ms": None,
+                    "maker_rate": 0.001,
+                    "taker_rate": 0.001,
+                }],
+                "fills": [],
+                "fx_marks": [
+                    {
+                        "boundary": boundary,
+                        "currency": currency,
+                        "rate_usd": 1.0,
+                        "updated_at_utc_ms": timestamp,
+                        "schema_version": 1,
+                        "source_system": "paper_exchange_simulator_fx",
+                        "source_record_id": (
+                            f"fx-{'open' if boundary == 'opening' else 'close'}-"
+                            f"{currency.lower()}-{index}"
+                        ),
+                        "source_epoch": "fx-epoch",
+                        "source_cursor": index * 4 + offset,
+                    }
+                    for boundary, timestamp, offset in (
+                        ("opening", start, 1), ("closing", end, 3)
+                    )
+                    for currency, currency_offset in (("USD", 0), ("USDT", 1))
+                    for offset in (offset + currency_offset,)
+                ],
+            })
+
+        event_epoch = "paper-financial-epoch-large"
+        financial_events = []
+
+        def add_financial_event(event_id, event_type, source_system, record_id, timestamp, payload):
+            financial_events.append({
+                "event_id": event_id,
+                "event_type": event_type,
+                "source_system": source_system,
+                "source_epoch": event_epoch,
+                "source_record_id": record_id,
+                "source_timestamp_utc_ms": timestamp,
+                **payload,
+            })
+
+        add_financial_event(
+            "opening-capital-large",
+            "account_balance",
+            "paper_exchange_simulator_account_configuration",
+            "opening-capital-record-large",
+            500,
+            {"portfolio_id": "paper-default", "boundary": "opening",
+             "balances_by_currency": base_cash},
+        )
+        add_financial_event(
+            "fee-schedule-large",
+            "fee_schedule",
+            "paper_exchange_simulator_configuration",
+            "fee-schedule-record-large",
+            500,
+            {"fee_schedule_id": "paper-fees-v1", "fee_schedule_version": "v1",
+             "symbol": "BTC-USDT", "effective_from_utc_ms": 500,
+             "effective_to_utc_ms": None, "maker_rate": 0.001, "taker_rate": 0.001},
+        )
+        boundary_times = sorted({
+            timestamp
+            for row in pm_rows
+            if row.get("is_baseline") is not True
+            for timestamp in (row["interval_start_utc_ms"], row["interval_end_utc_ms"])
+        })
+        for timestamp in boundary_times:
+            for currency in ("USD", "USDT"):
+                add_financial_event(
+                    f"fx-{currency}-{timestamp}",
+                    "fx_mark",
+                    "paper_exchange_simulator_fx",
+                    f"fx-record:{currency}:{timestamp}",
+                    timestamp,
+                    {"portfolio_id": "paper-default", "currency": currency,
+                     "rate_usd": 1.0},
+                )
+        stored_financial_events = []
+        for cursor, event in enumerate(financial_events, start=1):
+            event = {
+                "schema_version": "paper_exchange_financial_evidence:v1",
+                "source_cursor": cursor,
+                **event,
+            }
+            stored_financial_events.append({
+                "source_cursor": cursor,
+                "source_system": event["source_system"],
+                "source_epoch": event_epoch,
+                "source_record_id": event["source_record_id"],
+                "source_timestamp_utc_ms": event["source_timestamp_utc_ms"],
+                "event": event,
+            })
+        financial_body = {
+            "schema_version": "paper_exchange_financial_evidence:v1",
+            "evidence_kind": "paper_exchange_source_attributed_account_evidence",
+            "source_epoch": event_epoch,
+            "cursor_kind": "financial_event",
+            "after_cursor": 0,
+            "next_cursor": None,
+            "max_cursor": len(stored_financial_events),
+            "page_size": len(stored_financial_events),
+            "page_complete": True,
+            "history_complete": True,
+            "opening_capital_status": "explicit_simulator_opening_capital_captured",
+            "fee_schedule_status": "versioned_simulator_fee_schedule_captured",
+            "source_attribution_status": "source_attributed_not_cryptographically_verified",
+            "uncovered_execution_flow_types": [],
+            "events": stored_financial_events,
+        }
+
+        with TemporaryDirectory() as temporary:
+            cache = Path(temporary).resolve()
+            save_counter = 0
+
+            def save_fixture(payload, label):
+                nonlocal save_counter
+                save_counter += 1
+                path = cache / f"{label}-{save_counter}.json"
+                path.write_text(json.dumps(payload, separators=(",", ":")))
+                return str(path)
+
+            def page_response(service, endpoint, **kwargs):
+                after = kwargs["params"]["after_cursor"]
+                page_rows = pm_rows[after:after + page_size]
+                next_cursor = after + len(page_rows) if page_rows else None
+                truncated = bool(page_rows) and after + len(page_rows) < len(pm_rows)
+                page = {
+                    "schema_version": 1,
+                    "coverage": (
+                        "no_durable_checkpoint" if not page_rows
+                        else "truncated" if truncated
+                        else "pm_internal_complete"
+                    ),
+                    "truncated": truncated,
+                    "next_cursor": next_cursor,
+                    "intervals": page_rows,
+                }
+                page_bytes = len(json.dumps(page, separators=(",", ":")).encode())
+                return {
+                    "service": service,
+                    "route": f"/positions/portfolio-evidence/intervals?after_cursor={after}",
+                    "application_status": 200,
+                    "bytes": page_bytes,
+                    "body": page,
+                }
+
+            with patch("financial_snapshot.api", side_effect=page_response) as api_mock, \
+                    patch("financial_snapshot.save", side_effect=save_fixture):
+                interval_source = collect_paged_source(
+                    "positions", "portfolio-evidence-intervals", "after_cursor",
+                    page_size=page_size,
+                )
+
+            page_manifest = interval_source["body"]["page_reference_manifest"]
+            self.assertGreater(sum(page["bytes"] for page in page_manifest["pages"]), 64_000_000)
+            self.assertLessEqual(
+                max(page["bytes"] for page in page_manifest["pages"]), 32_000_000
+            )
+            self.assertLess(
+                Path(interval_source["evidence"]).stat().st_size,
+                MAX_RECONCILIATION_SOURCE_BYTES,
+            )
+            self.assertNotIn("intervals", interval_source["body"])
+            self.assertEqual(interval_source["records"], len(pm_rows))
+            self.assertEqual(
+                len(api_mock.call_args_list),
+                page_manifest["page_count"],
+            )
+
+            pm_trades, _unused_contract, _coverage, _trade_rows, _trade_coverage = (
+                self.synthetic_portfolio_interval_inputs()
+            )
+            trades_body = {
+                "trades": pm_trades,
+                "total": len(pm_trades),
+                "has_older": False,
+            }
+            def write_source(service, endpoint, route, filename, body):
+                body_bytes = json.dumps(body, separators=(",", ":")).encode()
+                payload = {
+                    "service": service,
+                    "route": route,
+                    "application_status": 200,
+                    "bytes": len(body_bytes),
+                    "body": body,
+                }
+                path = cache / filename
+                path.write_text(json.dumps(payload, separators=(",", ":")))
+                return {
+                    "service": service,
+                    "endpoint": endpoint,
+                    "status": "COLLECTED",
+                    "evidence": str(path),
+                    "bytes": len(body_bytes),
+                }
+
+            sources = [
+                interval_source,
+                write_source(
+                    "positions", "trades", "/positions/trades",
+                    "positions-trades-large.json", trades_body
+                ),
+                write_source(
+                    "paper_exchange", "financial-evidence", "/internal/financial/evidence",
+                    "paper_exchange-financial-evidence-complete-large.json", financial_body,
+                ),
+            ]
+            loaded = load_execution_reconciliation_inputs(sources, cache)
+            self.assertIsNotNone(loaded)
+            self.assertIsInstance(loaded["pm_portfolio_intervals"], PortfolioIntervalPageSource)
+            self.assertIsNotNone(loaded["independent_portfolio_interval_contract"])
+            self.assertEqual(
+                loaded["portfolio_interval_source_coverage"]["returned_intervals"],
+                len(period_pm),
+            )
+            reconciled = reconcile_independent_portfolio_intervals(
+                loaded["pm_portfolio_intervals"],
+                loaded["independent_portfolio_interval_contract"],
+                loaded["portfolio_interval_source_coverage"],
+                loaded["position_trades"],
+                loaded["position_source_coverage"],
+                loaded["independent_market_mark_history"],
+            )
+            self.assertEqual(reconciled["status"], "RECONCILED", reconciled.get("blockers"))
+            self.assertEqual(reconciled["matched_interval_count"], len(period_pm))
+            self.assertTrue(reconciled["independent_portfolio_interval_reconciled"])
 
     def test_market_mark_history_collector_preserves_bounded_persisted_pages(self):
         mark = {

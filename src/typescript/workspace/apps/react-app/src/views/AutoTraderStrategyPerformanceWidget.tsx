@@ -32,6 +32,7 @@ import {
   projectStrategyOutcomeHistory,
   projectScoutOutcomeCounts,
   summarizeStrategyOutcomeEvidence,
+  STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS,
 } from '../models/AutoTraderStrategyPerformanceModel';
 import {
   sharedAutoTraderSettingsModel,
@@ -1362,24 +1363,61 @@ export function AutoTraderStrategyPerformanceWidget({
                 {
                   label: 'Scout outcomes',
                   value: scoutOutcomeCount.toLocaleString(),
+                  detail:
+                    STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS.rawScoutOutcomes,
                 },
                 {
                   label: 'Positive outcomes',
                   value: scoutPositiveCount.toLocaleString(),
+                  detail:
+                    'Learning-reported positive observations; not accepted independent gains.',
                 },
-                { label: 'Accepted gain', value: 'Unavailable' },
-                { label: 'Effective N', value: 'Unavailable' },
-                { label: 'Paper net P&L', value: 'Not Scout evidence' },
+                {
+                  label: 'Accepted gain',
+                  value: 'Unavailable',
+                  detail:
+                    STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS.acceptedScoutGain,
+                },
+                {
+                  label: 'Effective N',
+                  value: 'Unavailable',
+                  detail:
+                    STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS.scoutEffectiveSampleSize,
+                },
+                {
+                  label: 'Paper net P&L',
+                  value: 'Not Scout evidence',
+                  detail: STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS.paperNetPnl,
+                },
               ]
             : [
                 {
                   label: 'Closed audit rows',
                   value: closedRows.length.toLocaleString(),
+                  detail:
+                    STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS.closedAuditRows,
                 },
-                { label: 'Reconciled net P&L', value: 'Unavailable' },
-                { label: 'Win rate', value: 'Unavailable' },
-                { label: 'Profit factor', value: 'Unavailable' },
-                { label: 'Expectancy (R)', value: 'Unavailable' },
+                {
+                  label: 'Reconciled net P&L',
+                  value: 'Unavailable',
+                  detail:
+                    STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS.reconciledNetPnl,
+                },
+                {
+                  label: 'Win rate',
+                  value: 'Unavailable',
+                  detail: STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS.winRate,
+                },
+                {
+                  label: 'Profit factor',
+                  value: 'Unavailable',
+                  detail: STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS.profitFactor,
+                },
+                {
+                  label: 'Expectancy (R)',
+                  value: 'Unavailable',
+                  detail: STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS.expectancyR,
+                },
               ]
         }
       />

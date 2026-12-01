@@ -217,6 +217,8 @@ impl CorrelatedMarketOrderReadySession {
         settings.strategies = vec![strategy];
         settings.signal_strategies_enabled = true;
         let virtual_now_ms = clock.as_ref().map_or_else(current_time_ms, |clock| clock());
+        #[cfg(feature = "benchmark-support")]
+        reset_order_timestamp_for_benchmark(virtual_now_ms);
         settings.paper_learning_exploration_until_ms =
             virtual_now_ms.saturating_add(if clock.is_some() { 10 * 60_000 } else { 60_000 });
         let mut state = benchmark_fixture_state(settings, "correlated-raw", fixture_index);
@@ -2812,8 +2814,7 @@ pub fn benchmark_decision_parameters_path(
             profile.walk_forward_evidence_by_regime = walk_forward_evidence_by_regime_for_profile(
                 &settings,
                 &profile.symbol,
-                &profile.symbol,
-                profile_strategy,
+                profile.profile_version.unwrap_or_default(),
             );
         }
         output_variants = profiles

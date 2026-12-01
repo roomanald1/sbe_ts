@@ -481,16 +481,47 @@ pub enum StrategyWalkForwardValidationStatus {
 /// Source lineage for rolling-origin out-of-sample folds and the untouched
 /// final holdout. This bounded summary points to a durable Learning
 /// certificate that resolves the exact event IDs, fold membership, cursors,
-/// and cost evidence for an independent audit. Digests use SHA-256 over sorted
-/// unique UTF-8 event IDs joined by newline; fold ranges use a canonical
-/// serialized ordered range list. The intersection digest is the digest of
-/// the empty set only when the OOS and final-holdout ID sets are disjoint.
+/// and cost evidence for an independent audit. Schema version 3 binds that
+/// certificate to the effective parameter profile, version, regime, direction,
+/// and optional strategy decision horizon. Digests
+/// use SHA-256 over sorted unique UTF-8 event IDs joined by newline; fold
+/// ranges use a canonical serialized ordered range list. The intersection
+/// digest is the digest of the empty set only when the OOS and final-holdout
+/// ID sets are disjoint.
 #[derive(Clone, Debug, Default, Deserialize, PartialEq, serde::Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct StrategyWalkForwardValidationLineage {
     pub schema_version: u16,
+    /// Exact effective Strategy profile ID that produced the validation set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    /// Exact version of `profile_id` used to validate this evidence.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub profile_version: Option<u64>,
+    /// Canonical market regime of the exact source cohort.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub market_regime: Option<String>,
+    /// Canonical direction (`long` or `short`) of the exact source cohort.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+    /// Present only when the strategy decision is explicitly horizon scoped.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub horizon_seconds: Option<u64>,
+    /// Explicit accounting basis; Scout counterfactual fees are modeled from
+    /// source quotes and versioned schedules, never represented as settlement.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub cost_evidence_class: Option<String>,
+    /// `fixed_seconds` when `horizonSeconds` is present, or
+    /// `strategy_exit_unconditioned` only when every source outcome is an
+    /// exact strategy-exit row with no markout horizon.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub horizon_scope: Option<String>,
     pub source_certificate_id: Option<String>,
     pub source_epoch: Option<String>,
+    /// Digest of the canonical ordered per-worker source epoch/cursor bundle.
+    /// Scalar cursors may be omitted for multi-worker sources only when this
+    /// digest resolves through the durable certificate.
+    pub source_lineage_sha256: Option<String>,
     pub source_cursor_start: Option<String>,
     pub source_cursor_end: Option<String>,
     pub oos_fold_count: usize,
@@ -900,6 +931,45 @@ mod walk_forward_evidence_contract_tests {
             StrategyWalkForwardValidationStatus::NotValidated
         );
         assert!(legacy.validation_lineage.is_none());
+
+        let legacy_lineage: StrategyWalkForwardValidationLineage =
+            serde_json::from_value(serde_json::json!({
+                "schemaVersion": 1,
+                "sourceCertificateId": "legacy-certificate"
+            }))
+            .unwrap();
+        assert_eq!(legacy_lineage.schema_version, 1);
+        assert!(legacy_lineage.profile_id.is_none());
+        assert!(legacy_lineage.profile_version.is_none());
+
+        let profile_bound_lineage = StrategyWalkForwardValidationLineage {
+            schema_version: 3,
+            profile_id: Some("profile-exact".into()),
+            profile_version: Some(7),
+            market_regime: Some("trend".into()),
+            direction: Some("long".into()),
+            horizon_seconds: Some(300),
+            cost_evidence_class: Some("source_backed_modeled_counterfactual_spot".into()),
+            horizon_scope: Some("fixed_seconds".into()),
+            source_lineage_sha256: Some(format!("sha256:{}", "a".repeat(64))),
+            ..Default::default()
+        };
+        let payload = serde_json::to_value(profile_bound_lineage).unwrap();
+        assert_eq!(payload["schemaVersion"], 3);
+        assert_eq!(payload["profileId"], "profile-exact");
+        assert_eq!(payload["profileVersion"], 7);
+        assert_eq!(payload["marketRegime"], "trend");
+        assert_eq!(payload["direction"], "long");
+        assert_eq!(payload["horizonSeconds"], 300);
+        assert_eq!(
+            payload["costEvidenceClass"],
+            "source_backed_modeled_counterfactual_spot"
+        );
+        assert_eq!(payload["horizonScope"], "fixed_seconds");
+        assert_eq!(
+            payload["sourceLineageSha256"],
+            format!("sha256:{}", "a".repeat(64))
+        );
 
         let versioned = StrategyWalkForwardEvidence {
             evidence_contract_version: 3,

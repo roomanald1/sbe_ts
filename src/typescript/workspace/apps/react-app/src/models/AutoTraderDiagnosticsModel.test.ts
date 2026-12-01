@@ -15,6 +15,7 @@ import {
   boundedFunnelHistory,
   candidateDetailsForReportedStage,
   candidateFunnelRecords,
+  filterCandidateFunnelRecords,
   filterFunnelCycles,
   groupCandidateFunnelRecords,
   projectDownstreamRuntime,
@@ -1214,6 +1215,82 @@ describe('AutoTraderDiagnosticsModel', () => {
     model.stop();
   });
 
+  it('coalesces rapid Scout funnel filter changes into one latest request', async () => {
+    const source = diagnosticsSourceFixture();
+    const scoutSource = diagnosticsScoutSourceFixture();
+    const requests: string[] = [];
+    let resolveFirst: ((response: Response) => void) | undefined;
+    const model = new AutoTraderDiagnosticsModel(
+      source.source,
+      () => 1_800_000_000_000,
+      () => 1 as unknown as ReturnType<typeof setInterval>,
+      () => {},
+      scoutSource.source,
+      async () => new Response(JSON.stringify({ items: [] })),
+      async (path) => {
+        requests.push(path);
+        if (requests.length === 1)
+          return new Promise<Response>((resolve) => {
+            resolveFirst = resolve;
+          });
+        const params = new URLSearchParams(path.split('?')[1]);
+        return new Response(
+          JSON.stringify(
+            scoutFunnelEnvelope(
+              scoutFunnelPayload({
+                window: params.get('window') as 'latest' | '1h' | '24h' | '7d',
+                groupBy: params.get('group_by') as
+                  | 'symbol'
+                  | 'strategy'
+                  | 'pair',
+                detailSource: params.get('detail_source') as
+                  | 'planner_candidates'
+                  | 'instances'
+                  | 'outcomes',
+                page: Number(params.get('page')),
+              }),
+            ),
+          ),
+        );
+      },
+      async () => new Response('{}'),
+      async () => new Response('{}'),
+      async () => new Response(JSON.stringify(evidenceGainsResponse())),
+      async () => new Response(JSON.stringify({ items: [] })),
+    );
+
+    model.start();
+    model.setFunnelSourceMode('scout');
+    assert.equal(requests.length, 1);
+    model.setFunnelTimeRange('24h');
+    model.setFunnelDimension('pair');
+    model.setScoutFunnelDetailSource('outcomes');
+    model.setScoutFunnelPage(2);
+    assert.equal(
+      requests.length,
+      1,
+      'view changes must not start overlapping expensive worker fanouts',
+    );
+
+    resolveFirst?.(
+      new Response(JSON.stringify(scoutFunnelEnvelope(scoutFunnelPayload()))),
+    );
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(requests.length, 2);
+    const latestQuery = new URLSearchParams(requests[1]!.split('?')[1]);
+    assert.equal(latestQuery.get('window'), '24h');
+    assert.equal(latestQuery.get('group_by'), 'pair');
+    assert.equal(latestQuery.get('detail_source'), 'outcomes');
+    assert.equal(latestQuery.get('page'), '2');
+    await new Promise((resolve) => setTimeout(resolve, 0));
+    assert.equal(
+      model.state$.value.scoutDecisionFunnel.data?.byStrategy['scout-a']?.data
+        ?.window,
+      '24h',
+    );
+    model.stop();
+  });
+
   it('loads separate persisted audit windows and pages exact selected group details', async () => {
     const source = diagnosticsSourceFixture();
     const scoutSource = diagnosticsScoutSourceFixture();
@@ -1741,6 +1818,79 @@ describe('AutoTraderDiagnosticsModel', () => {
     );
   });
 
+  it('filters AutoTrader candidate details by exact profile ID and reported policy', () => {
+    const records = candidateFunnelRecords([
+      funnelCycle('c1', 10, [
+        {
+          decisionId: 'strict-profile-a',
+          profileId: 'profile-a',
+          symbol: 'BTC-USDT',
+          strategy: 'trend-50-200',
+          stage: 'selected',
+          observed: {},
+          required: {},
+          checks: {},
+          evidenceContract: null,
+          reasons: [],
+          selectionMode: 'strict',
+          strictEligibility: true,
+          exploratoryEligibility: false,
+        },
+        {
+          decisionId: 'exploratory-profile-a',
+          profileId: 'profile-a',
+          symbol: 'BTC-USDT',
+          strategy: 'trend-50-200',
+          stage: 'selected',
+          observed: {},
+          required: {},
+          checks: {},
+          evidenceContract: null,
+          reasons: [],
+          selectionMode: 'exploratory',
+          strictEligibility: false,
+          exploratoryEligibility: true,
+        },
+        {
+          decisionId: 'unknown-profile-policy',
+          profileId: null,
+          symbol: 'ETH-USDT',
+          strategy: 'range-breakout',
+          stage: 'rejected',
+          observed: {},
+          required: {},
+          checks: {},
+          evidenceContract: null,
+          reasons: [],
+          selectionMode: null,
+          strictEligibility: null,
+          exploratoryEligibility: null,
+        },
+      ]),
+    ]);
+
+    const strictProfile = filterCandidateFunnelRecords(records, {
+      symbolFilter: '',
+      strategyFilter: '',
+      profileIdFilter: 'profile-a',
+      policyFilter: 'strict',
+    });
+    assert.deepEqual(
+      strictProfile.map(({ candidate }) => candidate.decisionId),
+      ['strict-profile-a'],
+    );
+    const unknownPolicy = filterCandidateFunnelRecords(records, {
+      symbolFilter: '',
+      strategyFilter: '',
+      profileIdFilter: '',
+      policyFilter: 'unknown',
+    });
+    assert.deepEqual(
+      unknownPolicy.map(({ candidate }) => candidate.decisionId),
+      ['unknown-profile-policy'],
+    );
+  });
+
   it('keeps unknown mode unclassified in AutoTrader cycles and separates explicit Scout records', () => {
     const cycles = [
       funnelCycle('old', 1_000_000, [
@@ -1927,6 +2077,8 @@ describe('AutoTraderDiagnosticsModel', () => {
     first.setEligibilityMode('exploratoryEligibility');
     first.setSymbolFilter('BTC-USDT');
     first.setStrategyFilter('trend-50-200');
+    first.setProfileIdFilter('profile-v2');
+    first.setPolicyFilter('exploratory');
     first.setCycleFilter('cycle-a');
     assert.deepEqual(first.state$.value.funnelView, {
       tab: 'heatmap',
@@ -1936,6 +2088,8 @@ describe('AutoTraderDiagnosticsModel', () => {
       timeRange: 'latest',
       symbolFilter: 'BTC-USDT',
       strategyFilter: 'trend-50-200',
+      profileIdFilter: 'profile-v2',
+      policyFilter: 'exploratory',
       cycleFilter: 'cycle-a',
       selectedStage: null,
       scoutDetailSource: 'planner_candidates',
@@ -1949,11 +2103,57 @@ describe('AutoTraderDiagnosticsModel', () => {
       timeRange: 'latest',
       symbolFilter: '',
       strategyFilter: '',
+      profileIdFilter: '',
+      policyFilter: 'all',
       cycleFilter: 'all',
       selectedStage: null,
       scoutDetailSource: 'planner_candidates',
       scoutPage: 0,
     });
+  });
+
+  it('preserves all selected AutoTrader Funnel state through heatmap-to-funnel round trips', () => {
+    const model = new AutoTraderDiagnosticsModel(
+      diagnosticsSourceFixture().source,
+    );
+    model.setFunnelSourceMode('auto_trader');
+    model.setFunnelTimeRange('24h');
+    model.setFunnelDimension('pair');
+    model.setEligibilityMode('exploratoryEligibility');
+    model.setSymbolFilter('BTC-USDT');
+    model.setStrategyFilter('live-momentum');
+    model.setProfileIdFilter('profile-v2');
+    model.setPolicyFilter('exploratory');
+    model.setCycleFilter('cycle-42');
+    model.selectFunnelStageForCycle('cycle-42', 'Eligible candidates');
+    model.setFunnelTab('heatmap');
+
+    const heatmapView = { ...model.state$.value.funnelView };
+    assert.deepEqual(heatmapView, {
+      tab: 'heatmap',
+      dimension: 'pair',
+      eligibilityMode: 'exploratoryEligibility',
+      sourceMode: 'auto_trader',
+      timeRange: '24h',
+      symbolFilter: 'BTC-USDT',
+      strategyFilter: 'live-momentum',
+      profileIdFilter: 'profile-v2',
+      policyFilter: 'exploratory',
+      cycleFilter: 'cycle-42',
+      selectedStage: 'Eligible candidates',
+      scoutDetailSource: 'planner_candidates',
+      scoutPage: 0,
+    });
+
+    model.setFunnelTab('funnel');
+    assert.deepEqual(model.state$.value.funnelView, {
+      ...heatmapView,
+      tab: 'funnel',
+    });
+
+    model.setFunnelTab('heatmap');
+    assert.deepEqual(model.state$.value.funnelView, heatmapView);
+    model.stop();
   });
 
   it('owns the freshness clock lifecycle and disposes its interval once', () => {

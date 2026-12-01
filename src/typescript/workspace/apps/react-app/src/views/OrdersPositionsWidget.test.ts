@@ -142,8 +142,9 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
         direction: 'bullish' as const,
         strength: 1,
         openedAt: 1_000,
+        durationLabel: '2h 3m',
+        durationMs: 7_380_000,
         status: 'Open' as const,
-        openNetReturnPercent: 0.4,
         simulated: true,
         takerFeeRate: 0,
       },
@@ -186,6 +187,11 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.match(html, /Open Scout outcomes[\s\S]*?1/);
     assert.match(html, /Resolved Scout outcomes[\s\S]*?1/);
     assert.match(html, /SCOUT-OPEN/);
+    assert.match(html, /Open duration 2h 3m/);
+    assert.match(
+      html,
+      /Current mark and open return were not provided by the Scout outcome producer/,
+    );
     assert.doesNotMatch(
       html,
       /LEAK-AUTO|Exposure|Net unrealised|Protection exceptions|Paper ledger/,
@@ -212,9 +218,38 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
             netReturnPercent: 0.625,
             simulated: true,
             takerFeeRate: 0,
+            durationLabel: '13 minutes',
+            durationMs: 780_000,
             horizonMarkouts: {
-              '1m': { netReturnPercent: 0.5 },
-              '5m': { netReturnPercent: 0.625 },
+              '1m': {
+                horizonSeconds: 60,
+                netReturnPercent: 0.5,
+                grossReturnPercent: 0.7,
+                executionCostPercent: 0.2,
+                bestFavorablePercent: 0.8,
+                worstAdversePercent: -0.1,
+                timeToPositiveNetSeconds: 5,
+                postExitNetReturnPercent: -0.2,
+                observedAt: 1_800,
+                takerFeeRate: 0.001,
+                scoutPathEvidence: {
+                  schema_version: 1,
+                  status: 'complete',
+                  source: 'insights.executable_book_path',
+                  executable_side: 'bid',
+                  sample_count: 12,
+                  maximum_gap_ms: 900,
+                  maximum_favorable_excursion_percent: 0.85,
+                  maximum_adverse_excursion_percent: -0.12,
+                },
+                executablePathComparisonEligible: true,
+                executableMaximumFavorableExcursionPercent: 0.85,
+                executableMaximumAdverseExcursionPercent: -0.12,
+              },
+              '5m': {
+                horizonSeconds: 300,
+                netReturnPercent: 0.625,
+              },
             },
           },
         ],
@@ -234,9 +269,38 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
             netReturnPercent: 0.625,
             simulated: true,
             takerFeeRate: 0,
+            durationLabel: '13 minutes',
+            durationMs: 780_000,
             horizonMarkouts: {
-              '1m': { netReturnPercent: 0.5 },
-              '5m': { netReturnPercent: 0.625 },
+              '1m': {
+                horizonSeconds: 60,
+                netReturnPercent: 0.5,
+                grossReturnPercent: 0.7,
+                executionCostPercent: 0.2,
+                bestFavorablePercent: 0.8,
+                worstAdversePercent: -0.1,
+                timeToPositiveNetSeconds: 5,
+                postExitNetReturnPercent: -0.2,
+                observedAt: 1_800,
+                takerFeeRate: 0.001,
+                scoutPathEvidence: {
+                  schema_version: 1,
+                  status: 'complete',
+                  source: 'insights.executable_book_path',
+                  executable_side: 'bid',
+                  sample_count: 12,
+                  maximum_gap_ms: 900,
+                  maximum_favorable_excursion_percent: 0.85,
+                  maximum_adverse_excursion_percent: -0.12,
+                },
+                executablePathComparisonEligible: true,
+                executableMaximumFavorableExcursionPercent: 0.85,
+                executableMaximumAdverseExcursionPercent: -0.12,
+              },
+              '5m': {
+                horizonSeconds: 300,
+                netReturnPercent: 0.625,
+              },
             },
           },
         ]),
@@ -246,8 +310,72 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.match(html, /SCOUT-BTC/);
     assert.match(html, /strategy/);
     assert.match(html, /0\.625%/);
-    assert.match(html, /1m, 5m/);
+    assert.match(html, /Opened \/ evaluated/);
+    assert.match(html, /1m \(60s\), 5m \(300s\)/);
+    assert.match(html, /0\.5% \/ 0\.7%/);
+    assert.match(html, /Executable path complete/);
+    assert.match(html, /12 samples/);
+    assert.match(html, /executable MFE 0\.85%/);
+    assert.match(html, /executable MAE -0\.12%/);
+    assert.match(html, /Evaluated \/ closed/);
     assert.doesNotMatch(html, /Exposure|Protection exceptions|PM unavailable/);
+  });
+
+  it('labels producer-omitted Scout outcome and path fields as unavailable', () => {
+    const scoutRows = [
+      {
+        decisionId: 'scout-outcome-unavailable',
+        symbol: 'SCOUT-ETH',
+        strategy: 'live-momentum',
+        source: 'Scout' as const,
+        exitScenario: 'strategy' as const,
+        direction: 'unknown' as const,
+        strength: 0,
+        openedAt: 1_000,
+        status: 'Outcome unavailable' as const,
+        takerFeeRate: 0.001,
+      },
+      {
+        decisionId: 'scout-path-omitted',
+        symbol: 'SCOUT-SOL',
+        strategy: 'scout-trend',
+        source: 'Scout' as const,
+        exitScenario: 'strategy' as const,
+        direction: 'bullish' as const,
+        strength: 0.8,
+        openedAt: 2_000,
+        closedAt: 3_000,
+        status: 'Won' as const,
+        netReturnPercent: 0.25,
+        takerFeeRate: 0.001,
+        horizonMarkouts: {
+          '1m': { horizonSeconds: 60, netReturnPercent: 0.25 },
+        },
+      },
+    ];
+    const html = render(
+      {
+        ...emptyState,
+        scoutRows,
+        scoutProjection: projectScoutOutcomes(scoutRows),
+        population: 'scouts',
+      },
+      'closed',
+    );
+
+    assert.match(
+      html,
+      /No return was supplied; a separate expiry timestamp is not included/,
+    );
+    assert.match(html, /Exit price is not included in the Scout outcome row/);
+    assert.match(
+      html,
+      /No markout horizons were returned by the Scout producer/,
+    );
+    assert.match(
+      html,
+      /Executable path evidence was not included by the Scout outcome producer/,
+    );
   });
 
   it('keeps summary totals distinct from the resolved page and exposes page navigation and partial worker errors', () => {
@@ -326,6 +454,77 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.match(
       failedHtml,
       /live-order-book \(503\): connection closed after timeout/,
+    );
+
+    const resolvedPageRetryFailureHtml = render(
+      {
+        ...emptyState,
+        population: 'scouts',
+        scoutStatus: 'closed',
+        scoutCounts: { open: 1, completed: 2 },
+        scoutError:
+          'Resolved Scout rows unavailable after a bounded retry (2 reported): worker timeout',
+        scoutCoverage: {
+          complete: false,
+          status: 'incomplete',
+          targetWorkers: 1,
+          respondedWorkers: 0,
+          failedWorkers: 1,
+        },
+        scoutWorkerErrors: [
+          { strategy: 'live-momentum', status: 503, error: 'timeout' },
+        ],
+      },
+      'closed',
+    );
+    assert.match(
+      resolvedPageRetryFailureHtml,
+      /Resolved Scout outcomes[\s\S]*?2/,
+    );
+    assert.match(
+      resolvedPageRetryFailureHtml,
+      /Scout outcomes unavailable · Resolved Scout rows unavailable after a bounded retry/,
+    );
+    assert.doesNotMatch(
+      resolvedPageRetryFailureHtml,
+      /No resolved Scout outcomes for this source and date range/,
+    );
+  });
+
+  it('does not present empty resolved details as zero when summary coverage is incomplete', () => {
+    const html = render(
+      {
+        ...emptyState,
+        population: 'scouts',
+        scoutStatus: 'closed',
+        scoutCounts: { open: 3, completed: 8 },
+        scoutTotalRows: 0,
+        scoutRows: [],
+        scoutProjection: projectScoutOutcomes([]),
+        scoutCoverage: {
+          complete: false,
+          status: 'incomplete',
+          targetWorkers: 18,
+          respondedWorkers: 18,
+          failedWorkers: 0,
+        },
+        scoutWorkerErrors: [],
+      },
+      'closed',
+    );
+
+    assert.match(html, /Resolved Scout outcomes[\s\S]*?8/);
+    assert.match(
+      html,
+      /Incomplete Scout outcome coverage · 18 of 18 workers responded; The response marks coverage incomplete without per-worker error details\./,
+    );
+    assert.match(
+      html,
+      /No resolved rows returned for this filter; the Scout summary still reports 8 completed or unavailable outcomes\. The empty result does not confirm zero resolved records\./,
+    );
+    assert.doesNotMatch(
+      html,
+      /No resolved Scout outcomes for this source and date range\./,
     );
   });
 
@@ -697,6 +896,10 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.match(html, /MAE/);
     assert.match(html, /Exit/);
     assert.match(html, /Closed \/ evidence/);
+    assert.match(
+      html,
+      /<time class="closed-at" aria-label="Closed at">[^<]+<\/time>/,
+    );
     assert.match(html, /<time>[^<]+<\/time>/);
     assert.match(html, /Net realised/);
     assert.match(html, /aria-sort="descending"/);

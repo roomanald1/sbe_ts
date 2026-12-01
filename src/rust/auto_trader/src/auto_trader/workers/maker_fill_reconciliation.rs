@@ -352,6 +352,46 @@ fn maker_fill_exit_parameter_provenance(
     Some(provenance.clone())
 }
 
+fn maker_fill_effective_exit_parameters(
+    order: &TraderOrder,
+    lifecycle_identity: Option<&CanonicalLifecycleIdentity>,
+) -> Option<(f64, f64)> {
+    let provenance = maker_fill_exit_parameter_provenance(order, lifecycle_identity)?;
+    let recovery = order
+        .revalidation_snapshot
+        .as_ref()?
+        .submission_recovery_context
+        .as_ref()?;
+    let stop_loss = recovery["effective_stop_loss_percent"].as_f64()?;
+    let take_profit = recovery["effective_take_profit_percent"].as_f64()?;
+    let matches = |actual: f64, recorded: Option<f64>| {
+        recorded.is_some_and(|recorded| {
+            recorded.is_finite()
+                && (actual - recorded).abs() <= 1e-12 * actual.abs().max(recorded.abs()).max(1.0)
+        })
+    };
+    if !stop_loss.is_finite()
+        || !(MIN_STOP_LOSS_PERCENT..=MAX_STOP_LOSS_PERCENT).contains(&stop_loss)
+        || !take_profit.is_finite()
+        || !(MIN_TAKE_PROFIT_PERCENT..=MAX_TAKE_PROFIT_PERCENT).contains(&take_profit)
+        || !matches(
+            stop_loss,
+            provenance["stop_loss"]["effective_percent"].as_f64(),
+        )
+        || !matches(
+            stop_loss,
+            provenance["volatility_stop_adjustment"]["effective_percent"].as_f64(),
+        )
+        || !matches(
+            take_profit,
+            provenance["take_profit"]["effective_percent"].as_f64(),
+        )
+    {
+        return None;
+    }
+    Some((stop_loss, take_profit))
+}
+
 fn attach_maker_fill_exit_parameter_provenance(
     position: &mut TraderPosition,
     decision_id: &str,
@@ -477,6 +517,10 @@ async fn reconcile_maker_fills(
             let strategy_decision = maker_fill_strategy_decision(&order);
             let exit_parameter_provenance =
                 maker_fill_exit_parameter_provenance(&order, lifecycle_identity);
+            let (stop_loss_percent, take_profit_percent) =
+                maker_fill_effective_exit_parameters(&order, lifecycle_identity)
+                    .map(|(stop, target)| (Some(stop), Some(target)))
+                    .unwrap_or((None, None));
             let maker_entry_evidence =
                 authoritative_maker_entry_fill_response(&order, &fill, lifecycle_identity);
             let execution_kind = order
@@ -520,8 +564,8 @@ async fn reconcile_maker_fills(
                 order.horizon_take_profit_percent,
                 order.decision_id.as_deref(),
                 strategy_decision.as_ref(),
-                None,
-                None,
+                stop_loss_percent,
+                take_profit_percent,
             );
             if let Some(decision_id) = order.decision_id.as_deref() {
                 if let Some(position) = strategy_positions.get_mut(&order.symbol).and_then(|lots| {
@@ -882,6 +926,8 @@ mod maker_reconciliation_tests {
                 "episode_id": "episode-1",
                 "submission_recovery_context": {
                     "schema_version": 1,
+                    "effective_stop_loss_percent": 0.5,
+                    "effective_take_profit_percent": 0.8,
                     "signal": {
                         "strategy_decision": {
                             "live_worker_event_identity_version": 1,
@@ -897,6 +943,9 @@ mod maker_reconciliation_tests {
                         "profile_version": 2,
                         "selected_parameter_profile_id": "profile-1",
                         "selected_parameter_profile_version": 2,
+                        "stop_loss": {"effective_percent": 0.5},
+                        "volatility_stop_adjustment": {"effective_percent": 0.5},
+                        "take_profit": {"effective_percent": 0.8},
                         "trailing_protection": {"source": "validated_exit_policy"}
                     }
                 }
@@ -918,6 +967,10 @@ mod maker_reconciliation_tests {
         };
         attach_maker_fill_exit_parameter_provenance(&mut position, "decision-1", Some(&provenance));
         assert_eq!(position.exit_parameter_provenance, Some(provenance.clone()));
+        assert_eq!(
+            maker_fill_effective_exit_parameters(&order, Some(&identity)),
+            Some((0.5, 0.8))
+        );
 
         let mut missing = order.clone();
         missing
@@ -966,6 +1019,40 @@ mod maker_reconciliation_tests {
         mismatched_lifecycle.profile_version = Some(3);
         assert!(
             maker_fill_exit_parameter_provenance(&order, Some(&mismatched_lifecycle)).is_none()
+        );
+
+        let mut mismatched_stop = order.clone();
+        mismatched_stop
+            .revalidation_snapshot
+            .as_mut()
+            .unwrap()
+            .submission_recovery_context
+            .as_mut()
+            .unwrap()["effective_stop_loss_percent"] = serde_json::json!(0.6);
+        assert!(maker_fill_effective_exit_parameters(&mismatched_stop, Some(&identity)).is_none());
+
+        let mut missing_take_profit = order.clone();
+        missing_take_profit
+            .revalidation_snapshot
+            .as_mut()
+            .unwrap()
+            .submission_recovery_context
+            .as_mut()
+            .unwrap()["effective_take_profit_percent"] = serde_json::Value::Null;
+        assert!(
+            maker_fill_effective_exit_parameters(&missing_take_profit, Some(&identity)).is_none()
+        );
+
+        let mut out_of_bounds_stop = order;
+        out_of_bounds_stop
+            .revalidation_snapshot
+            .as_mut()
+            .unwrap()
+            .submission_recovery_context
+            .as_mut()
+            .unwrap()["effective_stop_loss_percent"] = serde_json::json!(2.0);
+        assert!(
+            maker_fill_effective_exit_parameters(&out_of_bounds_stop, Some(&identity)).is_none()
         );
     }
 

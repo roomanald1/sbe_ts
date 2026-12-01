@@ -178,6 +178,10 @@ pub enum FinancialEvidencePayload {
         fee_schedule_id: String,
         fee_schedule_version: String,
         symbol: String,
+        #[serde(default)]
+        instrument_class: Option<String>,
+        #[serde(default)]
+        fee_currency_convention: Option<String>,
         effective_from_utc_ms: u64,
         effective_to_utc_ms: Option<u64>,
         maker_rate: f64,
@@ -301,6 +305,8 @@ struct EffectiveFeeScheduleEntry {
     status: &'static str,
     fee_schedule_id: Option<String>,
     fee_schedule_version: Option<String>,
+    instrument_class: Option<String>,
+    fee_currency_convention: Option<String>,
     effective_from_utc_ms: Option<u64>,
     effective_to_utc_ms: Option<u64>,
     maker_rate: Option<f64>,
@@ -673,6 +679,8 @@ fn effective_fee_schedule_snapshot(
                 status: "ambiguous",
                 fee_schedule_id: None,
                 fee_schedule_version: None,
+                instrument_class: None,
+                fee_currency_convention: None,
                 effective_from_utc_ms: None,
                 effective_to_utc_ms: None,
                 maker_rate: None,
@@ -736,6 +744,16 @@ fn effective_fee_schedule_snapshot(
                     status: "matched",
                     fee_schedule_id: Some(id),
                     fee_schedule_version: Some(version),
+                    instrument_class: event
+                        .get("instrument_class")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .filter(|value| !value.trim().is_empty()),
+                    fee_currency_convention: event
+                        .get("fee_currency_convention")
+                        .and_then(serde_json::Value::as_str)
+                        .map(str::to_owned)
+                        .filter(|value| !value.trim().is_empty()),
                     effective_from_utc_ms: Some(u64::try_from(effective_from)?),
                     effective_to_utc_ms: effective_to.map(u64::try_from).transpose()?,
                     maker_rate: Some(maker),
@@ -751,6 +769,8 @@ fn effective_fee_schedule_snapshot(
                     status: "mismatched_source_record",
                     fee_schedule_id: None,
                     fee_schedule_version: None,
+                    instrument_class: None,
+                    fee_currency_convention: None,
                     effective_from_utc_ms: None,
                     effective_to_utc_ms: None,
                     maker_rate: None,
@@ -767,6 +787,8 @@ fn effective_fee_schedule_snapshot(
                 status: "missing",
                 fee_schedule_id: None,
                 fee_schedule_version: None,
+                instrument_class: None,
+                fee_currency_convention: None,
                 effective_from_utc_ms: None,
                 effective_to_utc_ms: None,
                 maker_rate: None,
@@ -1158,6 +1180,7 @@ fn exact_execution_fee_schedule(
                 effective_to_utc_ms,
                 maker_rate,
                 taker_rate,
+                ..
             } => (
                 fee_schedule_id.as_str(),
                 fee_schedule_version.as_str(),
@@ -1263,6 +1286,8 @@ fn validate_financial_evidence(event: &FinancialEvidenceEvent) -> Result<(), Str
             effective_to_utc_ms,
             maker_rate,
             taker_rate,
+            instrument_class,
+            fee_currency_convention,
         } => {
             if !valid_id(fee_schedule_id)
                 || !valid_id(fee_schedule_version)
@@ -1271,6 +1296,12 @@ fn validate_financial_evidence(event: &FinancialEvidenceEvent) -> Result<(), Str
                 || effective_to_utc_ms.is_some_and(|end| end <= *effective_from_utc_ms)
                 || !valid_finite(*maker_rate)
                 || !valid_finite(*taker_rate)
+                || instrument_class
+                    .as_ref()
+                    .is_some_and(|value| !valid_id(value))
+                || fee_currency_convention
+                    .as_ref()
+                    .is_some_and(|value| !valid_id(value))
             {
                 return Err("Invalid authoritative fee schedule evidence".into());
             }
@@ -1527,6 +1558,7 @@ fn insert_financial_evidence_transaction(
         effective_to_utc_ms,
         maker_rate,
         taker_rate,
+        ..
     } = &event.payload
     {
         transaction.execute(
@@ -2293,6 +2325,8 @@ fn ensure_simulator_fee_schedule(
             fee_schedule_id: config.fee_schedule_id.clone(),
             fee_schedule_version: config.fee_schedule_version.clone(),
             symbol: symbol.to_owned(),
+            instrument_class: Some("spot".to_owned()),
+            fee_currency_convention: Some("quote".to_owned()),
             effective_from_utc_ms,
             effective_to_utc_ms: None,
             maker_rate: config.maker_rate,
@@ -2764,6 +2798,8 @@ mod tests {
                 fee_schedule_id: "account-fees".to_owned(),
                 fee_schedule_version: "2026-01".to_owned(),
                 symbol: "BTC-USDT".to_owned(),
+                instrument_class: None,
+                fee_currency_convention: None,
                 effective_from_utc_ms: 1_000,
                 effective_to_utc_ms: Some(10_000),
                 maker_rate: 0.001,
@@ -2784,6 +2820,8 @@ mod tests {
                     fee_schedule_id: "prior-fees".into(),
                     fee_schedule_version: "v1".into(),
                     symbol: "SOL-USDT".into(),
+                    instrument_class: None,
+                    fee_currency_convention: None,
                     effective_from_utc_ms: 1_000,
                     effective_to_utc_ms: None,
                     maker_rate: 0.001,
@@ -2823,6 +2861,8 @@ mod tests {
             matched.schedules[0].source_record_id.as_deref(),
             Some("provider-record-1")
         );
+        assert_eq!(matched.schedules[0].instrument_class, None);
+        assert_eq!(matched.schedules[0].fee_currency_convention, None);
         assert_eq!(matched.schedules[1].status, "missing");
 
         let missing = effective_fee_schedule_snapshot(&path, &["BTC-USDT".into()], 10_000).unwrap();
@@ -2837,6 +2877,8 @@ mod tests {
                     fee_schedule_id: "second-fees".into(),
                     fee_schedule_version: "v2".into(),
                     symbol: "BTC-USDT".into(),
+                    instrument_class: None,
+                    fee_currency_convention: None,
                     effective_from_utc_ms: 1_400,
                     effective_to_utc_ms: None,
                     maker_rate: 0.0,
@@ -3191,10 +3233,36 @@ mod tests {
             &schedule.payload,
             FinancialEvidencePayload::FeeSchedule {
                 fee_schedule_version,
+                instrument_class,
+                fee_currency_convention,
                 taker_rate,
                 ..
-            } if fee_schedule_version == "paper-config-v1" && *taker_rate == 0.002
+            } if fee_schedule_version == "paper-config-v1"
+                && instrument_class.as_deref() == Some("spot")
+                && fee_currency_convention.as_deref() == Some("quote")
+                && *taker_rate == 0.002
         ));
+        let schedule_snapshot = effective_fee_schedule_snapshot(
+            &path,
+            &["BTC-USDT".to_owned()],
+            response.recorded_at_utc_ms.unwrap(),
+        )
+        .unwrap();
+        let schedule_row = &schedule_snapshot.schedules[0];
+        assert_eq!(schedule_row.status, "matched");
+        assert_eq!(
+            schedule_row.fee_schedule_id.as_deref(),
+            Some("paper-configured-fees")
+        );
+        assert_eq!(
+            schedule_row.fee_schedule_version.as_deref(),
+            Some("paper-config-v1")
+        );
+        assert_eq!(schedule_row.instrument_class.as_deref(), Some("spot"));
+        assert_eq!(
+            schedule_row.fee_currency_convention.as_deref(),
+            Some("quote")
+        );
         let page = read_financial_evidence_page(&path, 0, 20, None, None).unwrap();
         assert_eq!(page.events.len(), 3);
         assert_eq!(

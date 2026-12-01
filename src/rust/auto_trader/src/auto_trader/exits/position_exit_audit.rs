@@ -2232,6 +2232,18 @@ mod tests {
         }
 
         assert_eq!(position.price_path.len(), 1_801);
+        let fine_samples = &position.price_path[..1_800];
+        assert!(fine_samples.iter().all(|sample| {
+            sample.source_updated_at_ms == Some(sample.timestamp)
+                && sample.source_fresh == Some(true)
+        }));
+        let maximum_fine_gap_ms = fine_samples
+            .windows(2)
+            .map(|window| window[1].timestamp.saturating_sub(window[0].timestamp))
+            .max()
+            .unwrap();
+        assert_eq!(maximum_fine_gap_ms, TRADE_PRICE_PATH_SAMPLE_INTERVAL_MS);
+        assert!(maximum_fine_gap_ms <= TRADE_PRICE_PATH_MAX_GAP_MS);
         assert_eq!(position.price_path[1_799].timestamp, fine_end_ms);
         assert_eq!(
             position.price_path[1_800].timestamp,

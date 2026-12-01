@@ -777,6 +777,389 @@ pub(super) async fn get_profiles(
     )
 }
 
+pub(super) fn certified_scout_walk_forward_evidence(
+    state: &LearningState,
+    snapshot_now_ms: u64,
+) -> BTreeMap<String, StrategyWalkForwardEvidence> {
+    fn event_ids_digest(value: &serde_json::Value) -> Option<(usize, String)> {
+        let ids = value.as_array()?;
+        let mut unique = ids
+            .iter()
+            .map(serde_json::Value::as_str)
+            .collect::<Option<Vec<_>>>()?
+            .into_iter()
+            .map(str::to_owned)
+            .collect::<BTreeSet<_>>();
+        if unique.len() != ids.len() || unique.iter().any(|id| id.trim().is_empty()) {
+            return None;
+        }
+        let canonical = std::mem::take(&mut unique)
+            .into_iter()
+            .collect::<Vec<_>>()
+            .join("\n");
+        let digest = format!(
+            "sha256:{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(canonical.as_bytes())
+        );
+        Some((ids.len(), digest))
+    }
+
+    let mut published = BTreeMap::new();
+    for run in state.scout_replay_runs.values() {
+        for certificate in run["certificates"].as_array().into_iter().flatten() {
+            if certificate["schemaVersion"] != 3
+                || certificate["status"] != "validated"
+                || certificate["historyCoverage"] != "complete"
+                || certificate["costCoverage"] != "complete"
+                || certificate["costEvidenceClass"] != "source_backed_modeled_counterfactual_spot"
+                || certificate["searchFamilyCoverage"] != "complete"
+                || certificate["finalHoldoutUsedForSelection"] != false
+                || run["runId"] != certificate["sourceRunId"]
+                || run["datasetHash"] != certificate["sourceDatasetHash"]
+            {
+                continue;
+            }
+            let (
+                Some(profile_id),
+                Some(profile_version),
+                Some(regime),
+                Some(direction),
+                Some(horizon_scope),
+            ) = (
+                certificate["profileId"].as_str(),
+                certificate["profileVersion"].as_u64(),
+                certificate["marketRegime"].as_str(),
+                certificate["direction"].as_str(),
+                certificate["horizonScope"].as_str(),
+            )
+            else {
+                continue;
+            };
+            if !matches!(regime, "range" | "trend" | "volatile" | "mixed")
+                || !matches!(direction, "long" | "short")
+                || !matches!(
+                    horizon_scope,
+                    "strategy_exit_unconditioned" | "fixed_seconds"
+                )
+                || (horizon_scope == "strategy_exit_unconditioned"
+                    && !certificate["horizonSeconds"].is_null())
+                || (horizon_scope == "fixed_seconds"
+                    && certificate["horizonSeconds"].as_u64().is_none())
+                || certificate["pointInTimeCutoffTimestampMs"]
+                    .as_u64()
+                    .is_none_or(|cutoff| cutoff > snapshot_now_ms)
+            {
+                continue;
+            }
+            let Some(active_profile) = state.active_profiles.values().find(|profile| {
+                profile.profile_id == profile_id && profile.version == profile_version
+            }) else {
+                continue;
+            };
+            let parameter_digest = format!(
+                "sha256:{:x}",
+                <sha2::Sha256 as sha2::Digest>::digest(
+                    serde_json::to_vec(&active_profile.parameters).unwrap_or_default()
+                )
+            );
+            if certificate["activeProfileParameterDigest"].as_str()
+                != Some(parameter_digest.as_str())
+            {
+                continue;
+            }
+            let Some(lineage) = serde_json::from_value::<
+                strategy::StrategyWalkForwardValidationLineage,
+            >(certificate["lineage"].clone())
+            .ok() else {
+                continue;
+            };
+            let Some(source_lineage_hash) = certificate["sourceLineageSha256"].as_str() else {
+                continue;
+            };
+            let calculated_source_lineage_hash = format!(
+                "sha256:{:x}",
+                <sha2::Sha256 as sha2::Digest>::digest(
+                    serde_json::to_vec(&certificate["sourceLineage"]).unwrap_or_default()
+                )
+            );
+            let expected_composite_epoch = format!("composite:{source_lineage_hash}");
+            if lineage.schema_version != 3
+                || lineage.profile_id.as_deref() != Some(profile_id)
+                || lineage.profile_version != Some(profile_version)
+                || lineage.market_regime.as_deref() != Some(regime)
+                || lineage.direction.as_deref() != Some(direction)
+                || lineage.cost_evidence_class.as_deref()
+                    != Some("source_backed_modeled_counterfactual_spot")
+                || lineage.horizon_scope.as_deref() != Some(horizon_scope)
+                || lineage.horizon_seconds != certificate["horizonSeconds"].as_u64()
+                || lineage.source_certificate_id.as_deref() != certificate["certificateId"].as_str()
+                || lineage.source_lineage_sha256.as_deref() != Some(source_lineage_hash)
+                || source_lineage_hash != calculated_source_lineage_hash
+                || lineage.source_epoch.as_deref() != Some(expected_composite_epoch.as_str())
+            {
+                continue;
+            }
+            let Some(search_entries) = certificate["searchEvidence"].as_array() else {
+                continue;
+            };
+            if search_entries.is_empty()
+                || certificate["searchEvidenceRecordCount"].as_u64()
+                    != Some(search_entries.len() as u64)
+            {
+                continue;
+            }
+            let mut search_source_ids = BTreeSet::new();
+            let mut search_epochs = BTreeSet::new();
+            let mut search_entries_valid = true;
+            for entry in search_entries {
+                let (
+                    Some(search_id),
+                    Some(source_event_id),
+                    Some(worker),
+                    Some(epoch),
+                    Some(cursor),
+                    Some(group),
+                    Some(entry_profile),
+                ) = (
+                    entry["searchId"]
+                        .as_str()
+                        .filter(|value| !value.trim().is_empty()),
+                    entry["sourceEventId"]
+                        .as_str()
+                        .filter(|value| !value.trim().is_empty()),
+                    entry["sourceWorker"]
+                        .as_str()
+                        .filter(|value| !value.trim().is_empty()),
+                    entry["sourceEpoch"]
+                        .as_str()
+                        .filter(|value| !value.trim().is_empty()),
+                    entry["sourceCursor"].as_u64(),
+                    entry["sampleGroupId"]
+                        .as_str()
+                        .filter(|value| !value.trim().is_empty()),
+                    entry["profileId"].as_str(),
+                )
+                else {
+                    search_entries_valid = false;
+                    break;
+                };
+                if entry_profile != profile_id {
+                    search_entries_valid = false;
+                    break;
+                }
+                if source_event_id != format!("{worker}|{epoch}|{cursor}") {
+                    search_entries_valid = false;
+                    break;
+                }
+                let search_lineage = &certificate["sourceLineage"]["searches"];
+                let cursor_matches_lineage =
+                    if let Some(workers) = search_lineage["workers"].as_array() {
+                        workers.iter().any(|source| {
+                            source["strategy"].as_str() == Some(worker)
+                                && source["sourceLineage"]["sourceEpoch"].as_str() == Some(epoch)
+                                && source["sourceLineage"]["sourceCursorStart"]
+                                    .as_u64()
+                                    .zip(source["sourceLineage"]["sourceCursorEnd"].as_u64())
+                                    .is_some_and(|(start, end)| cursor >= start && cursor <= end)
+                        })
+                    } else {
+                        search_lineage["sourceEpoch"].as_str() == Some(epoch)
+                            && search_lineage["sourceCursorStart"]
+                                .as_u64()
+                                .zip(search_lineage["sourceCursorEnd"].as_u64())
+                                .is_some_and(|(start, end)| cursor >= start && cursor <= end)
+                    };
+                if !cursor_matches_lineage {
+                    search_entries_valid = false;
+                    break;
+                }
+                search_source_ids.insert(format!(
+                    "{source_event_id}|{search_id}|{group}|{entry_profile}"
+                ));
+                search_epochs.insert(epoch.to_owned());
+            }
+            let declared_search_epochs = certificate["searchEvidenceSourceEpochs"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(serde_json::Value::as_str)
+                .map(str::to_owned)
+                .collect::<BTreeSet<_>>();
+            if !search_entries_valid
+                || search_source_ids.len() != search_entries.len()
+                || search_epochs != declared_search_epochs
+            {
+                continue;
+            }
+            let search_ids_digest = format!(
+                "sha256:{:x}",
+                <sha2::Sha256 as sha2::Digest>::digest(
+                    search_source_ids
+                        .iter()
+                        .cloned()
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        .as_bytes()
+                )
+            );
+            if certificate["searchEvidenceSourceIdsSha256"].as_str()
+                != Some(search_ids_digest.as_str())
+            {
+                continue;
+            }
+            let Some((oos_count, oos_digest)) = event_ids_digest(&certificate["oosSourceEventIds"])
+            else {
+                continue;
+            };
+            let Some((holdout_count, holdout_digest)) =
+                event_ids_digest(&certificate["finalHoldoutSourceEventIds"])
+            else {
+                continue;
+            };
+            let Some((source_outcome_count, source_outcome_digest)) =
+                event_ids_digest(&certificate["sourceOutcomeIds"])
+            else {
+                continue;
+            };
+            let Some((cost_identity_count, cost_source_digest)) =
+                event_ids_digest(&certificate["costEvidenceSourceIds"])
+            else {
+                continue;
+            };
+            let Some((learning_event_count, learning_event_digest)) =
+                event_ids_digest(&certificate["learningEventIds"])
+            else {
+                continue;
+            };
+            let oos_ids = certificate["oosSourceEventIds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<BTreeSet<_>>();
+            let holdout_ids = certificate["finalHoldoutSourceEventIds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(serde_json::Value::as_str)
+                .collect::<BTreeSet<_>>();
+            if oos_count == 0
+                || holdout_count == 0
+                || source_outcome_count == 0
+                || certificate["sourceOutcomeCount"].as_u64() != Some(source_outcome_count as u64)
+                || certificate["costEvidenceSourceEventCount"].as_u64()
+                    != certificate["sourceOutcomeCount"].as_u64()
+                || certificate["costEvidenceIdentityCount"].as_u64()
+                    != Some(cost_identity_count as u64)
+                || certificate["learningEventIds"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty)
+                || certificate["sourceOutcomeIdsSha256"].as_str()
+                    != Some(source_outcome_digest.as_str())
+                || certificate["costEvidenceSourceIdsSha256"].as_str()
+                    != Some(cost_source_digest.as_str())
+                || certificate["learningEventIdsSha256"].as_str()
+                    != Some(learning_event_digest.as_str())
+                || learning_event_count == 0
+                || oos_digest
+                    != lineage
+                        .oos_source_event_ids_sha256
+                        .as_deref()
+                        .unwrap_or_default()
+                || holdout_digest
+                    != lineage
+                        .final_holdout_source_event_ids_sha256
+                        .as_deref()
+                        .unwrap_or_default()
+                || oos_ids.intersection(&holdout_ids).next().is_some()
+                || lineage.oos_holdout_intersection_count != 0
+                || lineage.oos_fold_count == 0
+                || lineage.oos_holdout_intersection_ids_sha256.as_deref()
+                    != Some(
+                        "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+                    )
+            {
+                continue;
+            }
+            if certificate["oosInference"]["status"] != "available"
+                || certificate["holdoutInference"]["status"] != "available"
+                || certificate["oosFamilySpa"]["status"] != "available"
+                || certificate["oosFamilySpa"]["pValue"]
+                    .as_f64()
+                    .is_none_or(|p| p > 0.05)
+                || certificate["oosInference"]["expectancyLcb95Percent"]
+                    .as_f64()
+                    .is_none_or(|value| value <= 0.0)
+                || certificate["holdoutInference"]["expectancyLcb95Percent"]
+                    .as_f64()
+                    .is_none_or(|value| value <= 0.0)
+                || certificate["oosDistinctEvidenceGroups"]
+                    .as_u64()
+                    .unwrap_or_default()
+                    < 10
+                || certificate["holdoutDistinctEvidenceGroups"]
+                    .as_u64()
+                    .unwrap_or_default()
+                    < 10
+                || !certificate["foldSelections"]
+                    .as_array()
+                    .is_some_and(|folds| {
+                        !folds.is_empty()
+                            && folds.iter().all(|fold| {
+                                fold["selectedCandidateProfileId"].as_str() == Some(profile_id)
+                                    && fold["status"] == "selected_from_training_only"
+                            })
+                    })
+            {
+                continue;
+            }
+            let key = format!(
+                "{profile_id}|regime:{regime}|direction:{direction}|horizon:{horizon_scope}"
+            );
+            published.insert(
+                key,
+                StrategyWalkForwardEvidence {
+                    evidence_contract_version: 3,
+                    estimator: strategy::StrategyWalkForwardEstimator::RollingOriginPortfolio,
+                    history_coverage: strategy::StrategyWalkForwardCoverage::Complete,
+                    cost_coverage: strategy::StrategyWalkForwardCoverage::Complete,
+                    search_family_coverage: strategy::StrategyWalkForwardCoverage::Complete,
+                    point_in_time_cutoff_timestamp_ms: certificate["pointInTimeCutoffTimestampMs"]
+                        .as_u64(),
+                    final_holdout_status: strategy::StrategyWalkForwardValidationStatus::Validated,
+                    validation_lineage: Some(lineage),
+                    independence_status: strategy::StrategyWalkForwardValidationStatus::Validated,
+                    oos_fold_count: certificate["foldSelections"].as_array().map_or(0, Vec::len),
+                    spa_p_value: certificate["oosFamilySpa"]["pValue"].as_f64(),
+                    sample_count: certificate["oosDistinctEvidenceGroups"]
+                        .as_u64()
+                        .unwrap_or_default() as usize,
+                    positive_net_rate: None,
+                    average_net_return_percent: certificate["oosInference"]["meanNetDeltaPercent"]
+                        .as_f64(),
+                    last_sample_timestamp_ms: certificate["pointInTimeCutoffTimestampMs"]
+                        .as_u64()
+                        .unwrap_or_default(),
+                    expectancy_ci_low_percent:
+                        certificate["oosInference"]["expectancyLcb95Percent"].as_f64(),
+                    expectancy_ci_high_percent:
+                        certificate["oosInference"]["expectancyUcb95Percent"].as_f64(),
+                    effective_sample_size: certificate["oosDistinctEvidenceGroups"].as_f64(),
+                    window_count: certificate["oosInference"]["dayClusters"]
+                        .as_u64()
+                        .unwrap_or_default() as usize,
+                    max_drawdown_percent: certificate["oosInference"]["maxDrawdownPercent"]
+                        .as_f64(),
+                    downside_loss_percent: certificate["oosInference"]["downsideLossPercent"]
+                        .as_f64(),
+                    evidence_scope: strategy::StrategyWalkForwardEvidenceScope::ExactProfileRegime,
+                },
+            );
+        }
+    }
+    published
+}
+
 pub(super) async fn get_decision_snapshot(
     State(service): State<ServiceState>,
 ) -> Json<LearningDecisionSnapshotResponse> {
@@ -972,6 +1355,8 @@ pub(super) async fn get_decision_snapshot(
                     point_in_time_cutoff_timestamp_ms: Some(snapshot_now_ms),
                     final_holdout_status:
                         strategy::StrategyWalkForwardValidationStatus::NotValidated,
+                    // This aggregate view has no resolver-backed certificate
+                    // or authoritative version-bound holdout lineage.
                     validation_lineage: None,
                     independence_status:
                         strategy::StrategyWalkForwardValidationStatus::NotValidated,
@@ -992,6 +1377,10 @@ pub(super) async fn get_decision_snapshot(
             );
         }
     }
+    walk_forward_evidence.extend(certified_scout_walk_forward_evidence(
+        &state,
+        snapshot_now_ms,
+    ));
     let cutoff = snapshot_now_ms.saturating_sub(7 * 24 * 60 * 60 * 1_000);
     let mut totals = BTreeMap::<String, Vec<(u64, f64)>>::new();
     let mut recent_profile_context_returns = BTreeMap::<String, Vec<(u64, f64)>>::new();
@@ -1956,6 +2345,175 @@ pub(super) fn scout_parameter_variant_snapshots(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn snapshot_publishes_only_resolver_bound_exact_profile_certificates() {
+        let profile = strategy::StrategyProfile {
+            profile_id: "profile-exact".into(),
+            version: 7,
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            parameters: BTreeMap::from([("lookback".into(), 20.0)]),
+            learning_samples: 0,
+            positive_samples: 0,
+            realized_pnl: 0.0,
+        };
+        let digest_ids = |ids: &[String]| {
+            let canonical = ids
+                .iter()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect::<Vec<_>>()
+                .join("\n");
+            format!(
+                "sha256:{:x}",
+                <sha2::Sha256 as sha2::Digest>::digest(canonical.as_bytes())
+            )
+        };
+        let oos_ids = (0..12).map(|i| format!("oos-{i}")).collect::<Vec<_>>();
+        let holdout_ids = (0..12).map(|i| format!("holdout-{i}")).collect::<Vec<_>>();
+        let source_outcome_ids = (0..12)
+            .map(|i| format!("source-outcome-{i}"))
+            .collect::<Vec<_>>();
+        let cost_source_ids = (0..24)
+            .map(|i| format!("cost-source-{i}"))
+            .collect::<Vec<_>>();
+        let learning_event_ids = (0..12)
+            .map(|i| format!("learning-event-{i}"))
+            .collect::<Vec<_>>();
+        let source_outcome_ids_digest = digest_ids(&source_outcome_ids);
+        let cost_source_ids_digest = digest_ids(&cost_source_ids);
+        let learning_event_ids_digest = digest_ids(&learning_event_ids);
+        let source_lineage = serde_json::json!({
+            "outcomes":{"sourceEpoch":"outcome-epoch","cursorStart":1,"cursorEnd":20},
+            "searches":{"sourceEpoch":"search-epoch","sourceCursorStart":1,"sourceCursorEnd":9},
+            "instances":{"sourceEpoch":"instance-epoch","cursorStart":1,"cursorEnd":12},
+        });
+        let source_lineage_sha256 = format!(
+            "sha256:{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(&source_lineage).unwrap())
+        );
+        let parameter_digest = format!(
+            "sha256:{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(
+                serde_json::to_vec(&profile.parameters).unwrap()
+            )
+        );
+        let search_identity = "worker|search-epoch|3|search-1|group-1|profile-exact";
+        let search_evidence_digest = format!(
+            "sha256:{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(search_identity.as_bytes())
+        );
+        let search_evidence = serde_json::json!([{
+            "searchId":"search-1","sourceEventId":"worker|search-epoch|3",
+            "sourceWorker":"worker",
+            "sourceEpoch":"search-epoch","sourceCursor":3,
+            "asOfTimestampMs":900,"sampleGroupId":"group-1","profileId":"profile-exact"
+        }]);
+        let empty_digest =
+            "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+        let oos_inference = serde_json::json!({
+            "status":"available","meanNetDeltaPercent":0.2,
+            "expectancyLcb95Percent":0.1,"expectancyUcb95Percent":0.3,"dayClusters":28
+        });
+        let holdout_inference =
+            serde_json::json!({"status":"available","expectancyLcb95Percent":0.05});
+        let oos_spa = serde_json::json!({"status":"available","pValue":0.02});
+        let fold_selections = serde_json::json!([
+            {"status":"selected_from_training_only","selectedCandidateProfileId":"profile-exact"}
+        ]);
+        let certificate_lineage = serde_json::json!({
+            "schemaVersion":3,"profileId":"profile-exact","profileVersion":7,
+            "marketRegime":"trend","direction":"long","horizonSeconds":null,
+            "horizonScope":"strategy_exit_unconditioned","sourceCertificateId":"cert-1",
+            "costEvidenceClass":"source_backed_modeled_counterfactual_spot",
+            "sourceEpoch":format!("composite:{source_lineage_sha256}"),"sourceLineageSha256":source_lineage_sha256,
+            "oosFoldCount":1,"oosSourceEventCount":12,"oosSourceEventIdsSha256":digest_ids(&oos_ids),
+            "finalHoldoutSourceEventCount":12,"finalHoldoutSourceEventIdsSha256":digest_ids(&holdout_ids),
+            "oosHoldoutIntersectionCount":0,"oosHoldoutIntersectionIdsSha256":empty_digest
+        });
+        let mut certificate = serde_json::json!({
+            "certificateId":"cert-1",
+            "schemaVersion":3,
+            "status":"validated",
+            "profileId":profile.profile_id,
+            "profileVersion":profile.version,
+            "marketRegime":"trend",
+            "direction":"long",
+            "horizonSeconds":null,
+            "horizonScope":"strategy_exit_unconditioned",
+            "costEvidenceClass":"source_backed_modeled_counterfactual_spot",
+            "pointInTimeCutoffTimestampMs":1_000,
+            "historyCoverage":"complete",
+            "costCoverage":"complete",
+            "searchFamilyCoverage":"complete",
+            "finalHoldoutUsedForSelection":false,
+            "activeProfileParameterDigest":parameter_digest,
+            "sourceLineageSha256":source_lineage_sha256,
+            "sourceLineage":source_lineage,
+            "sourceRunId":"run-1",
+            "sourceDatasetHash":"dataset-1",
+            "lineage":certificate_lineage
+        });
+        let source_evidence = serde_json::json!({
+            "sourceOutcomeCount":12,
+            "sourceOutcomeIds":source_outcome_ids,
+            "sourceOutcomeIdsSha256":source_outcome_ids_digest,
+            "costEvidenceSourceEventCount":12,
+            "costEvidenceIdentityCount":24,
+            "costEvidenceSourceIds":cost_source_ids,
+            "costEvidenceSourceIdsSha256":cost_source_ids_digest,
+            "learningEventIds":learning_event_ids,
+            "learningEventIdsSha256":learning_event_ids_digest,
+            "searchEvidence":search_evidence,
+            "searchEvidenceRecordCount":1,
+            "searchEvidenceSourceIdsSha256":search_evidence_digest,
+            "searchEvidenceSourceEpochs":["search-epoch"],
+        });
+        let memberships = serde_json::json!({
+            "oosSourceEventIds":oos_ids,
+            "finalHoldoutSourceEventIds":holdout_ids,
+        });
+        let inference = serde_json::json!({
+            "oosDistinctEvidenceGroups":12,
+            "holdoutDistinctEvidenceGroups":12,
+            "foldSelections":fold_selections,
+            "oosInference":oos_inference,
+            "holdoutInference":holdout_inference,
+            "oosFamilySpa":oos_spa,
+        });
+        for section in [source_evidence, memberships, inference] {
+            certificate
+                .as_object_mut()
+                .unwrap()
+                .extend(section.as_object().unwrap().clone());
+        }
+        let mut state = LearningState::default();
+        state
+            .active_profiles
+            .insert(key("BTC-USDT", "live-momentum"), profile);
+        state.scout_replay_runs.insert(
+            "run-1".into(),
+            serde_json::json!({"runId":"run-1","datasetHash":"dataset-1","certificates":[certificate]}),
+        );
+        let published = certified_scout_walk_forward_evidence(&state, 2_000);
+        let exact_key =
+            "profile-exact|regime:trend|direction:long|horizon:strategy_exit_unconditioned";
+        assert_eq!(published.len(), 1);
+        assert_eq!(published[exact_key].evidence_contract_version, 3);
+        assert_eq!(
+            published[exact_key].final_holdout_status,
+            strategy::StrategyWalkForwardValidationStatus::Validated
+        );
+
+        state
+            .active_profiles
+            .get_mut("BTC-USDT:live-momentum")
+            .unwrap()
+            .version += 1;
+        assert!(certified_scout_walk_forward_evidence(&state, 2_000).is_empty());
+    }
 
     #[test]
     fn exit_path_refetch_failure_exposes_only_bounded_field_names() {

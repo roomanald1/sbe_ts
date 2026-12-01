@@ -9,6 +9,7 @@ use sha2::Digest;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
+    future::Future,
     pin::Pin,
     sync::{Arc, Mutex as StdMutex, OnceLock},
     time::{Duration, Instant},
@@ -453,11 +454,18 @@ impl ScoutUpdateHub {
     }
 }
 
-fn strategy_profile_snapshot(
+pub(super) fn strategy_profile_snapshot(
     snapshot: &serde_json::Value,
     strategy: Strategy,
 ) -> serde_json::Value {
     let name = strategy.as_str();
+    let exact_profile_ids = snapshot["profiles"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|profile| profile["strategy"].as_str() == Some(name))
+        .filter_map(|profile| profile["profile_id"].as_str().map(str::to_owned))
+        .collect::<BTreeSet<_>>();
     let mut variants = snapshot["scout_parameter_variants"]
         .as_array()
         .into_iter()
@@ -483,8 +491,15 @@ fn strategy_profile_snapshot(
         .as_object()
         .into_iter()
         .flat_map(|evidence| evidence.iter())
-        .filter(|(key, _)| {
-            key.ends_with(&format!("|{name}")) || key.contains(&format!("|{name}|profile:"))
+        .filter(|(key, evidence)| {
+            let Some((profile_id, context)) = key.split_once('|') else {
+                return false;
+            };
+            exact_profile_ids.contains(profile_id)
+                && context.starts_with("regime:")
+                && context.contains("|direction:")
+                && context.contains("|horizon:")
+                && evidence["evidenceContractVersion"].as_u64() == Some(3)
         })
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<BTreeMap<_, _>>();
@@ -2426,7 +2441,13 @@ impl ScoutCoordinator {
         }
         let parallel_route = matches!(
             command.path.split('?').next(),
-            Some("/outcomes" | "/replay/outcomes" | "/replay/searches" | "/decision-funnel")
+            Some(
+                "/outcomes"
+                    | "/replay/outcomes"
+                    | "/replay/searches"
+                    | "/replay/instances"
+                    | "/decision-funnel"
+            )
         );
         if parallel_route {
             let coordinator = self.clone();
@@ -2439,7 +2460,10 @@ impl ScoutCoordinator {
                     )
                     .map_err(|error| anyhow::anyhow!(error))? as u64,
                 )
-            } else if matches!(route_path, Some("/replay/outcomes" | "/replay/searches")) {
+            } else if matches!(
+                route_path,
+                Some("/replay/outcomes" | "/replay/searches" | "/replay/instances")
+            ) {
                 self.replay_worker_timeout
             } else if route_path == Some("/outcomes") {
                 self.outcomes_worker_timeout
@@ -2735,11 +2759,31 @@ impl ScoutCoordinator {
         command: ScoutWorkerRouteCommand,
         timeout: Duration,
     ) -> anyhow::Result<ScoutWorkerRouteResult> {
-        let client = tokio::time::timeout(timeout, pooled_scout_worker_client(endpoint))
+        self.dispatch_route_with_timeout_connection(
+            endpoint,
+            command,
+            timeout,
+            pooled_scout_worker_client(endpoint),
+        )
+        .await
+    }
+
+    async fn dispatch_route_with_timeout_connection(
+        &self,
+        endpoint: &str,
+        command: ScoutWorkerRouteCommand,
+        timeout: Duration,
+        connection: impl Future<Output = anyhow::Result<Arc<Client>>>,
+    ) -> anyhow::Result<ScoutWorkerRouteResult> {
+        // Treat the configured worker timeout as one end-to-end budget. A
+        // fresh timeout for connection setup and request/response would let a
+        // cold connection plus a slow worker consume nearly twice the bound.
+        let deadline = tokio::time::Instant::now() + timeout;
+        let client = tokio::time::timeout_at(deadline, connection)
             .await
             .map_err(|_| anyhow::anyhow!("Scout worker connection timed out"))??;
-        let response = match tokio::time::timeout(
-            timeout,
+        let response = match tokio::time::timeout_at(
+            deadline,
             client.request_response(
                 Payload::builder()
                     .set_data(serde_json::to_vec(&ScoutWorkerRequest::Route(
@@ -2810,6 +2854,7 @@ impl ScoutCoordinator {
         if path == "/outcomes"
             || path == "/replay/outcomes"
             || path == "/replay/searches"
+            || path == "/replay/instances"
             || path == "/decision-funnel"
             || path == "/status"
             || path == "/configuration"
@@ -2837,7 +2882,7 @@ impl ScoutCoordinator {
         Ok(strategies)
     }
 
-    async fn local_route(
+    pub(super) async fn local_route(
         &self,
         command: ScoutCoordinatorRouteCommand,
     ) -> anyhow::Result<ScoutCoordinatorRouteResult> {
@@ -2868,6 +2913,34 @@ impl ScoutCoordinator {
                 request_id: command.request_id,
                 status: 200,
                 body: serde_json::json!({"runs": runs}),
+            });
+        }
+        if path == "/scout-replay/certificate" && command.method == ScoutWorkerHttpMethod::Get {
+            let certificate_id = command.path.split_once('?').and_then(|(_, query)| {
+                query.split('&').find_map(|part| {
+                    let (key, value) = part.split_once('=')?;
+                    (key == "certificate_id").then_some(value)
+                })
+            });
+            let Some(certificate_id) = certificate_id.filter(|value| !value.is_empty()) else {
+                return Ok(ScoutCoordinatorRouteResult {
+                    request_id: command.request_id,
+                    status: 400,
+                    body: serde_json::json!({"error":"certificate_id_required"}),
+                });
+            };
+            let state = self.state.state.lock().await;
+            let certificate = state.scout_replay_runs.values().find_map(|run| {
+                run["certificates"].as_array()?.iter().find(|certificate| {
+                    certificate["certificateId"].as_str() == Some(certificate_id)
+                })
+            });
+            return Ok(ScoutCoordinatorRouteResult {
+                request_id: command.request_id,
+                status: if certificate.is_some() { 200 } else { 404 },
+                body: certificate
+                    .cloned()
+                    .unwrap_or_else(|| serde_json::json!({"error":"certificate_not_found"})),
             });
         }
         let feedback = (path == "/feedback")
@@ -2924,13 +2997,7 @@ impl ScoutCoordinator {
         request_id: &str,
     ) -> anyhow::Result<ScoutCoordinatorRouteResult> {
         let outcomes = self
-            .route_worker_command(ScoutCoordinatorRouteCommand {
-                request_id: format!("{request_id}:outcomes"),
-                strategy: None,
-                method: ScoutWorkerHttpMethod::Get,
-                path: "/replay/outcomes".into(),
-                payload: serde_json::Value::Null,
-            })
+            .fetch_complete_replay_outcomes(&format!("{request_id}:outcomes"))
             .await?;
         if !(200..300).contains(&outcomes.status) {
             return Ok(ScoutCoordinatorRouteResult {
@@ -2955,23 +3022,30 @@ impl ScoutCoordinator {
                 body: searches.body,
             });
         }
+        let source_instances = self
+            .fetch_complete_replay_instances(&format!("{request_id}:instances"))
+            .await?;
         let portfolio_intervals = fetch_position_manager_portfolio_intervals().await;
         let mut replay = crate::scout_replay::build_paired_return_stream_with_portfolio_intervals(
             &outcomes.body,
             &searches.body,
             &portfolio_intervals,
         );
-        let exact_profile_source_coverage = {
+        replay["scoutPortfolioSourceInstances"] = source_instances;
+        let (exact_profile_source_coverage, active_profiles) = {
             let state = self.state.state.lock().await;
-            crate::walk_forward_coverage::derive_walk_forward_source_coverage(
-                &state,
-                &replay,
-                &outcomes.body,
-                &searches.body,
+            (
+                crate::walk_forward_coverage::derive_walk_forward_source_coverage(
+                    &state,
+                    &replay,
+                    &outcomes.body,
+                    &searches.body,
+                ),
+                state.active_profiles.values().cloned().collect::<Vec<_>>(),
             )
         };
-        replay["exactProfileSourceCoverage"] = exact_profile_source_coverage;
-        self.persist_scout_replay_run(&replay).await?;
+        self.finalize_scout_replay(&mut replay, exact_profile_source_coverage, &active_profiles)
+            .await?;
         Ok(ScoutCoordinatorRouteResult {
             request_id: request_id.to_owned(),
             status: 200,
@@ -2979,7 +3053,315 @@ impl ScoutCoordinator {
         })
     }
 
-    async fn persist_scout_replay_run(&self, replay: &serde_json::Value) -> anyhow::Result<()> {
+    pub(super) async fn finalize_scout_replay(
+        &self,
+        replay: &mut serde_json::Value,
+        exact_profile_source_coverage: serde_json::Value,
+        active_profiles: &[StrategyProfile],
+    ) -> anyhow::Result<()> {
+        replay["exactProfileSourceCoverage"] = exact_profile_source_coverage;
+        let arm_portfolios =
+            replay["exactProfileSourceCoverage"]["armScopedPortfolioEvidence"].clone();
+        let portfolio_complete = arm_portfolios["status"] == "complete";
+        replay["coverage"]["armScopedPortfolioEvidenceStatus"] =
+            serde_json::json!(arm_portfolios["status"]);
+        replay["coverage"]["armScopedPortfolioScopes"] =
+            serde_json::json!(arm_portfolios["scopes"].as_array().map_or(0, Vec::len));
+        replay["coverage"]["portfolioReturnEstimatesAvailable"] =
+            serde_json::json!(portfolio_complete);
+        replay["armScopedPortfolioEvidence"] = arm_portfolios;
+        replay["rollingOrigin"]["exactProfileSelections"] =
+            crate::scout_replay::select_rolling_origin_candidate_families(&replay);
+        let certificates = crate::scout_replay::build_rolling_origin_certificates(
+            &replay,
+            &replay["exactProfileSourceCoverage"],
+            active_profiles,
+        );
+        replay["certificates"] = serde_json::json!(certificates);
+        if replay["certificates"]
+            .as_array()
+            .is_some_and(|certificates| {
+                certificates
+                    .iter()
+                    .any(|cert| cert["status"] == "validated")
+            })
+        {
+            replay["selectionAvailable"] = serde_json::json!(true);
+            replay["coverage"]["quantitativeEligibility"] =
+                serde_json::json!("validated_source_backed_rolling_origin");
+        }
+        self.persist_scout_replay_run(replay).await?;
+        Ok(())
+    }
+
+    async fn fetch_complete_replay_outcomes(
+        &self,
+        request_id: &str,
+    ) -> anyhow::Result<ScoutCoordinatorRouteResult> {
+        const PAGE_SIZE: u64 = 100;
+        let mut page = 0_u64;
+        let mut first_coverage = None;
+        let mut source_lineage = None;
+        let mut total_records = None;
+        let mut rows = Vec::new();
+        let mut malformed_records = 0_u64;
+        let mut complete_pages = true;
+        let mut consistent_snapshot = true;
+        let mut page_count = 1_u64;
+        loop {
+            let result = self
+                .route_worker_command(ScoutCoordinatorRouteCommand {
+                    request_id: format!("{request_id}:page:{page}"),
+                    strategy: None,
+                    method: ScoutWorkerHttpMethod::Get,
+                    path: format!("/replay/outcomes?page={page}&page_size={PAGE_SIZE}"),
+                    payload: serde_json::Value::Null,
+                })
+                .await?;
+            if !(200..300).contains(&result.status) {
+                return Ok(result);
+            }
+            let coverage = &result.body["coverage"];
+            if page == 0 {
+                total_records = coverage["totalDurableRecords"].as_u64();
+                source_lineage = coverage.get("sourceLineage").cloned();
+                first_coverage = Some(coverage.clone());
+                if let Some(total) = total_records {
+                    page_count = total.div_ceil(PAGE_SIZE).max(1);
+                }
+            } else if total_records != coverage["totalDurableRecords"].as_u64()
+                || source_lineage.as_ref() != coverage.get("sourceLineage")
+            {
+                consistent_snapshot = false;
+            }
+            complete_pages &= coverage["complete"].as_bool() == Some(true);
+            malformed_records = malformed_records
+                .saturating_add(coverage["malformedRecords"].as_u64().unwrap_or_default());
+            rows.extend(
+                result.body["outcomes"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default(),
+            );
+            if page + 1 >= page_count {
+                break;
+            }
+            if page + 1 >= MAX_REPLAY_TOTAL_PAGES as u64 {
+                complete_pages = false;
+                break;
+            }
+            page += 1;
+        }
+        let mut coverage = first_coverage.unwrap_or_else(|| serde_json::json!({}));
+        let source_records_complete = source_lineage
+            .as_ref()
+            .is_some_and(|lineage| lineage["archiveCoverageComplete"] == true);
+        let counts_match = total_records.is_some_and(|total| total == rows.len() as u64)
+            && source_lineage.as_ref().is_some_and(|lineage| {
+                lineage["sourceRecordCount"].as_u64() == total_records
+                    && lineage["sourceEventCount"].as_u64() == total_records
+            });
+        let complete = complete_pages
+            && consistent_snapshot
+            && source_records_complete
+            && counts_match
+            && malformed_records == 0;
+        coverage["complete"] = serde_json::json!(complete);
+        coverage["status"] = serde_json::json!(if complete { "complete" } else { "incomplete" });
+        coverage["totalDurableRecords"] = serde_json::json!(total_records);
+        coverage["returnedRecords"] = serde_json::json!(rows.len());
+        coverage["page"] = serde_json::json!(0);
+        coverage["pageSize"] = serde_json::json!(PAGE_SIZE);
+        coverage["hasMore"] =
+            serde_json::json!(!complete && rows.len() < total_records.unwrap_or_default() as usize);
+        coverage["malformedRecords"] = serde_json::json!(malformed_records);
+        coverage["sourceLineage"] = source_lineage.unwrap_or(serde_json::Value::Null);
+        Ok(ScoutCoordinatorRouteResult {
+            request_id: request_id.to_owned(),
+            status: 200,
+            body: serde_json::json!({
+                "datasetVersion": 2,
+                "source": "scout_records.outcomes",
+                "ordering": "evaluated_timestamp_ms_asc_then_strategy_then_decision_id",
+                "coverage": coverage,
+                "outcomes": rows,
+            }),
+        })
+    }
+
+    async fn fetch_complete_replay_instances(
+        &self,
+        request_id: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        const PAGE_SIZE: u64 = 100;
+        let mut instances = Vec::new();
+        let mut worker_lineages = Vec::new();
+        let mut malformed_records = 0_u64;
+        let mut returned_records = 0_u64;
+        let mut total_records = 0_u64;
+        let mut complete = !self.worker_endpoints.is_empty();
+        for strategy_name in self.worker_endpoints.keys() {
+            let strategy = Strategy::from_name(strategy_name)
+                .with_context(|| format!("unknown configured Scout strategy {strategy_name}"))?;
+            let mut page = 0_u64;
+            let mut lineage = None;
+            let mut worker_total = None;
+            let mut worker_rows = Vec::new();
+            let mut worker_malformed = 0_u64;
+            let mut worker_complete = true;
+            loop {
+                let result = self
+                    .route_worker_command(ScoutCoordinatorRouteCommand {
+                        request_id: format!("{request_id}:{}:page:{page}", strategy.as_str()),
+                        strategy: Some(strategy),
+                        method: ScoutWorkerHttpMethod::Get,
+                        path: format!("/replay/instances?page={page}&page_size={PAGE_SIZE}"),
+                        payload: serde_json::Value::Null,
+                    })
+                    .await?;
+                if !(200..300).contains(&result.status) {
+                    anyhow::bail!(
+                        "Scout instance history failed for {} with status {}",
+                        strategy.as_str(),
+                        result.status
+                    );
+                }
+                let coverage = &result.body["coverage"];
+                if page == 0 {
+                    worker_total = coverage["totalDurableRecords"].as_u64();
+                    lineage = coverage.get("sourceLineage").cloned();
+                } else if worker_total != coverage["totalDurableRecords"].as_u64()
+                    || lineage.as_ref() != coverage.get("sourceLineage")
+                {
+                    worker_complete = false;
+                }
+                worker_malformed = worker_malformed
+                    .saturating_add(coverage["malformedRecords"].as_u64().unwrap_or_default());
+                worker_rows.extend(
+                    result.body["instances"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default(),
+                );
+                let total = worker_total.unwrap_or_default();
+                let page_count = total.div_ceil(PAGE_SIZE).max(1);
+                worker_complete &= coverage["complete"] == true
+                    && coverage["status"] == "complete"
+                    && coverage["hasMore"].as_bool() == Some(page + 1 < page_count);
+                if page + 1 >= page_count {
+                    break;
+                }
+                if page + 1 >= MAX_REPLAY_TOTAL_PAGES as u64 {
+                    worker_complete = false;
+                    break;
+                }
+                page += 1;
+            }
+            let source_lineage = lineage.unwrap_or(serde_json::Value::Null);
+            worker_complete &= worker_total.is_some_and(|total| total == worker_rows.len() as u64)
+                && worker_malformed == 0
+                && source_lineage["sourceRecordCount"].as_u64() == worker_total
+                && source_lineage["sourceInsertCount"].as_u64() == worker_total
+                && source_lineage["sourceDeletes"].as_u64() == Some(0)
+                && source_lineage["archiveCoverageComplete"] == true;
+            complete &= worker_complete;
+            total_records = total_records.saturating_add(worker_total.unwrap_or_default());
+            returned_records = returned_records.saturating_add(worker_rows.len() as u64);
+            malformed_records = malformed_records.saturating_add(worker_malformed);
+            for mut instance in worker_rows {
+                let epoch = instance["source_epoch"].as_str().unwrap_or_default();
+                let cursor = instance["source_cursor"].as_u64();
+                if epoch.is_empty() || cursor.is_none() {
+                    complete = false;
+                    malformed_records = malformed_records.saturating_add(1);
+                } else {
+                    instance["source_event_id"] = serde_json::json!(format!(
+                        "{}|{epoch}|{}",
+                        strategy.as_str(),
+                        cursor.unwrap()
+                    ));
+                }
+                instances.push(instance);
+            }
+            worker_lineages.push(serde_json::json!({
+                "strategy": strategy.as_str(),
+                "sourceLineage": source_lineage,
+            }));
+        }
+        instances.sort_by(|left, right| {
+            left["source_epoch"]
+                .as_str()
+                .cmp(&right["source_epoch"].as_str())
+                .then_with(|| {
+                    left["source_cursor"]
+                        .as_u64()
+                        .cmp(&right["source_cursor"].as_u64())
+                })
+                .then_with(|| {
+                    left["decision_id"]
+                        .as_str()
+                        .cmp(&right["decision_id"].as_str())
+                })
+        });
+        let workers_complete = !worker_lineages.is_empty()
+            && worker_lineages.iter().all(|worker| {
+                let lineage = &worker["sourceLineage"];
+                lineage["archiveCoverageComplete"] == true
+                    && lineage["sourceRecordCount"].as_u64()
+                        == lineage["sourceInsertCount"].as_u64()
+                    && lineage["sourceDeletes"].as_u64() == Some(0)
+                    && lineage["sourceEpoch"]
+                        .as_str()
+                        .is_some_and(|epoch| !epoch.trim().is_empty())
+                    && lineage["sourceCursorStart"]
+                        .as_u64()
+                        .zip(lineage["sourceCursorEnd"].as_u64())
+                        .is_some_and(|(start, end)| start <= end)
+                    && lineage["sourceCursorSequenceComplete"] == true
+            });
+        let lineage_bytes = serde_json::to_vec(&worker_lineages).unwrap_or_default();
+        let source_lineage = serde_json::json!({
+            "schemaVersion": 1,
+            "status": if workers_complete { "complete" } else { "partial" },
+            "sourceEpoch": (!worker_lineages.is_empty()).then(|| format!("workers-sha256:{:x}", sha2::Sha256::digest(&lineage_bytes))),
+            "sourceCursorStart": null,
+            "sourceCursorEnd": null,
+            "sourceEventCount": worker_lineages.iter().map(|worker| worker["sourceLineage"]["sourceEventCount"].as_u64().unwrap_or_default()).sum::<u64>(),
+            "sourceInsertCount": worker_lineages.iter().map(|worker| worker["sourceLineage"]["sourceInsertCount"].as_u64().unwrap_or_default()).sum::<u64>(),
+            "sourceRecordCount": worker_lineages.iter().map(|worker| worker["sourceLineage"]["sourceRecordCount"].as_u64().unwrap_or_default()).sum::<u64>(),
+            "sourceUpdates": worker_lineages.iter().map(|worker| worker["sourceLineage"]["sourceUpdates"].as_u64().unwrap_or_default()).sum::<u64>(),
+            "sourceDeletes": worker_lineages.iter().map(|worker| worker["sourceLineage"]["sourceDeletes"].as_u64().unwrap_or_default()).sum::<u64>(),
+            "archiveCoverageComplete": workers_complete,
+            "archivedRecordsUnscanned": if workers_complete { serde_json::json!(0) } else { serde_json::Value::Null },
+            "archivedRecordsUnavailable": if workers_complete { serde_json::json!(0) } else { serde_json::Value::Null },
+            "historyStartAtMs": worker_lineages.iter().filter_map(|worker| worker["sourceLineage"]["historyStartAtMs"].as_u64()).max(),
+            "workers": worker_lineages,
+        });
+        complete &= returned_records == total_records
+            && malformed_records == 0
+            && source_lineage["archiveCoverageComplete"] == true
+            && source_lineage["sourceRecordCount"].as_u64() == Some(total_records)
+            && source_lineage["sourceInsertCount"].as_u64() == Some(total_records)
+            && source_lineage["sourceDeletes"].as_u64() == Some(0);
+        Ok(serde_json::json!({
+            "datasetVersion": 1,
+            "source": "scout_records.scout_instances",
+            "coverage": {
+                "status": if complete { "complete" } else { "incomplete" },
+                "complete": complete,
+                "totalDurableRecords": total_records,
+                "returnedRecords": returned_records,
+                "malformedRecords": malformed_records,
+                "sourceLineage": source_lineage,
+            },
+            "instances": instances,
+        }))
+    }
+
+    pub(super) async fn persist_scout_replay_run(
+        &self,
+        replay: &serde_json::Value,
+    ) -> anyhow::Result<()> {
         let Some(run_id) = replay["runId"].as_str() else {
             anyhow::bail!("Scout replay response has no stable run ID");
         };
@@ -2988,8 +3370,27 @@ impl ScoutCoordinator {
         if state.scout_replay_runs.contains_key(run_id) {
             let coverage_changed = {
                 let existing = state.scout_replay_runs.get_mut(run_id).unwrap();
+                let incoming_certificates = replay["certificates"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                let existing_certificates = existing["certificates"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default();
+                if !existing_certificates.is_empty()
+                    && !incoming_certificates.is_empty()
+                    && existing_certificates != incoming_certificates
+                {
+                    anyhow::bail!("immutable Scout certificate content changed for existing run");
+                }
+                let certificate_changed =
+                    existing_certificates.is_empty() && !incoming_certificates.is_empty();
+                if certificate_changed {
+                    existing["certificates"] = serde_json::json!(incoming_certificates);
+                }
                 if existing["exactProfileSourceCoverage"] == replay["exactProfileSourceCoverage"] {
-                    false
+                    certificate_changed
                 } else {
                     existing["exactProfileSourceCoverage"] =
                         replay["exactProfileSourceCoverage"].clone();
@@ -3017,6 +3418,7 @@ impl ScoutCoordinator {
                 "exactProfileSourceCoverage": replay["exactProfileSourceCoverage"],
                 "dependenceAwareInference": replay["dependenceAwareInference"],
                 "rollingOrigin": replay["rollingOrigin"],
+                "certificates": replay["certificates"].as_array().cloned().unwrap_or_default(),
             }),
         );
         const MAX_PERSISTED_SCOUT_REPLAY_RUNS: usize = 32;
@@ -3072,6 +3474,7 @@ fn learning_route_allowed(path: &str, method: ScoutWorkerHttpMethod) -> bool {
             | (ScoutWorkerHttpMethod::Get, "/scout-feedback-ingress")
             | (ScoutWorkerHttpMethod::Get, "/scout-replay/paired-returns")
             | (ScoutWorkerHttpMethod::Get, "/scout-replay/runs")
+            | (ScoutWorkerHttpMethod::Get, "/scout-replay/certificate")
             | (ScoutWorkerHttpMethod::Post, "/profiles")
             | (ScoutWorkerHttpMethod::Post, "/feedback")
             | (ScoutWorkerHttpMethod::Post, "/exit-timing")
@@ -3212,7 +3615,10 @@ fn aggregate_route_results(
         aggregated.body["workerTimings"] = serde_json::Value::Array(worker_timings);
         return aggregated;
     }
-    if matches!(path, "/replay/outcomes" | "/replay/searches") {
+    if matches!(
+        path,
+        "/replay/outcomes" | "/replay/searches" | "/replay/instances"
+    ) {
         let errors = results
             .iter()
             .filter(|result| result.status >= 400)
@@ -3394,6 +3800,7 @@ fn aggregate_route_results_without_replay_failures(
         "/outcomes" => aggregate_outcomes(&bodies, &command.path),
         "/replay/outcomes" => aggregate_replay_outcomes(&bodies),
         "/replay/searches" => aggregate_replay_searches(&bodies),
+        "/replay/instances" => aggregate_replay_instances(&bodies),
         "/status" => aggregate_status(&bodies),
         _ => serde_json::json!({"by_strategy": bodies}),
     };
@@ -3427,8 +3834,15 @@ fn aggregate_replay_outcomes(bodies: &BTreeMap<String, serde_json::Value>) -> se
     let mut page_size = 0_u64;
     let mut first_timestamp_ms: Option<u64> = None;
     let mut last_timestamp_ms: Option<u64> = None;
+    let mut worker_source_lineages = Vec::with_capacity(bodies.len());
     for (strategy, body) in bodies {
         let coverage = &body["coverage"];
+        if coverage["sourceLineage"].is_object() {
+            worker_source_lineages.push(serde_json::json!({
+                "strategy": strategy,
+                "sourceLineage": coverage["sourceLineage"],
+            }));
+        }
         total_durable_records += coverage["totalDurableRecords"].as_u64().unwrap_or_default();
         returned_records += coverage["returnedRecords"].as_u64().unwrap_or_default();
         malformed_records += coverage["malformedRecords"].as_u64().unwrap_or_default();
@@ -3486,6 +3900,13 @@ fn aggregate_replay_outcomes(bodies: &BTreeMap<String, serde_json::Value>) -> se
                 if let Some(outcome_id) = row["outcome_id"].as_str() {
                     row["outcome_id"] = serde_json::json!(format!("{strategy}|{outcome_id}"));
                 }
+                if let (Some(epoch), Some(cursor)) = (
+                    coverage["sourceLineage"]["sourceEpoch"].as_str(),
+                    row["source_cursor"].as_u64(),
+                ) {
+                    row["source_event_id"] =
+                        serde_json::json!(format!("{strategy}|{epoch}|{cursor}"));
+                }
                 (strategy, row)
             }));
         }
@@ -3532,6 +3953,7 @@ fn aggregate_replay_outcomes(bodies: &BTreeMap<String, serde_json::Value>) -> se
         coverage["expiredInstancesWithoutOutcome"] =
             serde_json::json!(expired_instances_without_outcome);
     }
+    coverage["sourceLineage"] = aggregate_source_lineage(worker_source_lineages);
     serde_json::json!({
         "datasetVersion": 2,
         "source": "scout_records.outcomes",
@@ -3548,8 +3970,15 @@ fn aggregate_replay_searches(bodies: &BTreeMap<String, serde_json::Value>) -> se
     let mut malformed_records = 0_u64;
     let mut runtime_cache_limit = 0_u64;
     let mut complete = true;
+    let mut worker_source_lineages = Vec::with_capacity(bodies.len());
     for (strategy, body) in bodies {
         let coverage = &body["coverage"];
+        if coverage["sourceLineage"].is_object() {
+            worker_source_lineages.push(serde_json::json!({
+                "strategy": strategy,
+                "sourceLineage": coverage["sourceLineage"],
+            }));
+        }
         total_durable_records += coverage["totalDurableRecords"].as_u64().unwrap_or_default();
         returned_records += coverage["returnedRecords"].as_u64().unwrap_or_default();
         malformed_records += coverage["malformedRecords"].as_u64().unwrap_or_default();
@@ -3560,6 +3989,13 @@ fn aggregate_replay_searches(bodies: &BTreeMap<String, serde_json::Value>) -> se
             searches.extend(rows.iter().cloned().map(|mut row| {
                 if let Some(search_id) = row["search_id"].as_str() {
                     row["search_id"] = serde_json::json!(format!("{strategy}|{search_id}"));
+                }
+                if let (Some(epoch), Some(cursor)) = (
+                    coverage["sourceLineage"]["sourceEpoch"].as_str(),
+                    row["source_cursor"].as_u64(),
+                ) {
+                    row["source_event_id"] =
+                        serde_json::json!(format!("{strategy}|{epoch}|{cursor}"));
                 }
                 (strategy, row)
             }));
@@ -3588,6 +4024,7 @@ fn aggregate_replay_searches(bodies: &BTreeMap<String, serde_json::Value>) -> se
         .into_iter()
         .map(|(_, search)| search)
         .collect::<Vec<_>>();
+    let source_lineage = aggregate_source_lineage(worker_source_lineages);
     serde_json::json!({
         "datasetVersion": 1,
         "source": "scout_records.scout_search_ledger",
@@ -3601,8 +4038,144 @@ fn aggregate_replay_searches(bodies: &BTreeMap<String, serde_json::Value>) -> se
             "firstAsOfTimestampMs": first_as_of_timestamp_ms,
             "lastAsOfTimestampMs": last_as_of_timestamp_ms,
             "runtimeCacheLimit": runtime_cache_limit,
+            "sourceLineage": source_lineage,
         },
         "searches": searches,
+    })
+}
+
+fn aggregate_replay_instances(bodies: &BTreeMap<String, serde_json::Value>) -> serde_json::Value {
+    let mut instances = Vec::new();
+    let mut worker_lineages = Vec::with_capacity(bodies.len());
+    let mut total_records = 0_u64;
+    let mut returned_records = 0_u64;
+    let mut malformed_records = 0_u64;
+    let mut has_more = false;
+    let mut pages_complete = !bodies.is_empty();
+    let mut page = 0_u64;
+    let mut page_size = 0_u64;
+    for (strategy, body) in bodies {
+        let coverage = &body["coverage"];
+        let lineage = coverage.get("sourceLineage").cloned().unwrap_or_default();
+        let worker_total = coverage["totalDurableRecords"].as_u64().unwrap_or_default();
+        let worker_returned = coverage["returnedRecords"].as_u64().unwrap_or_default();
+        total_records = total_records.saturating_add(worker_total);
+        returned_records = returned_records.saturating_add(worker_returned);
+        malformed_records = malformed_records
+            .saturating_add(coverage["malformedRecords"].as_u64().unwrap_or_default());
+        has_more |= coverage["hasMore"].as_bool().unwrap_or(true);
+        pages_complete &= coverage["complete"] == true
+            && coverage["status"] == "complete"
+            && coverage["sourceLineage"]["archiveCoverageComplete"] == true
+            && lineage["sourceRecordCount"].as_u64() == Some(worker_total)
+            && lineage["sourceInsertCount"].as_u64() == Some(worker_total)
+            && lineage["sourceDeletes"].as_u64() == Some(0);
+        page = coverage["page"].as_u64().unwrap_or(page);
+        page_size = coverage["pageSize"].as_u64().unwrap_or(page_size);
+        worker_lineages.push(serde_json::json!({
+            "strategy": strategy,
+            "sourceLineage": lineage,
+        }));
+        if let Some(rows) = body["instances"].as_array() {
+            instances.extend(rows.iter().cloned().map(|mut instance| {
+                let epoch = instance["source_epoch"].as_str().unwrap_or_default();
+                let cursor = instance["source_cursor"].as_u64();
+                if !epoch.is_empty() && cursor.is_some() {
+                    instance["source_event_id"] =
+                        serde_json::json!(format!("{strategy}|{epoch}|{}", cursor.unwrap()));
+                } else {
+                    malformed_records = malformed_records.saturating_add(1);
+                    pages_complete = false;
+                }
+                instance
+            }));
+        }
+    }
+    instances.sort_by(|left, right| {
+        left["source_epoch"]
+            .as_str()
+            .cmp(&right["source_epoch"].as_str())
+            .then_with(|| {
+                left["source_cursor"]
+                    .as_u64()
+                    .cmp(&right["source_cursor"].as_u64())
+            })
+            .then_with(|| {
+                left["decision_id"]
+                    .as_str()
+                    .cmp(&right["decision_id"].as_str())
+            })
+    });
+    let lineage_bytes = serde_json::to_vec(&worker_lineages).unwrap_or_default();
+    let source_lineage = serde_json::json!({
+        "schemaVersion": 1,
+        "status": if pages_complete { "complete" } else { "partial" },
+        "sourceEpoch": (!worker_lineages.is_empty()).then(|| format!("workers-sha256:{:x}", sha2::Sha256::digest(&lineage_bytes))),
+        "sourceCursorStart": null,
+        "sourceCursorEnd": null,
+        "sourceEventCount": worker_lineages.iter().map(|worker| worker["sourceLineage"]["sourceEventCount"].as_u64().unwrap_or_default()).sum::<u64>(),
+        "sourceInsertCount": worker_lineages.iter().map(|worker| worker["sourceLineage"]["sourceInsertCount"].as_u64().unwrap_or_default()).sum::<u64>(),
+        "sourceRecordCount": worker_lineages.iter().map(|worker| worker["sourceLineage"]["sourceRecordCount"].as_u64().unwrap_or_default()).sum::<u64>(),
+        "sourceUpdates": worker_lineages.iter().map(|worker| worker["sourceLineage"]["sourceUpdates"].as_u64().unwrap_or_default()).sum::<u64>(),
+        "sourceDeletes": worker_lineages.iter().map(|worker| worker["sourceLineage"]["sourceDeletes"].as_u64().unwrap_or_default()).sum::<u64>(),
+        "archiveCoverageComplete": pages_complete,
+        "archivedRecordsUnscanned": if pages_complete { serde_json::json!(0) } else { serde_json::Value::Null },
+        "archivedRecordsUnavailable": if pages_complete { serde_json::json!(0) } else { serde_json::Value::Null },
+        "workers": worker_lineages,
+    });
+    serde_json::json!({
+        "datasetVersion": 1,
+        "source": "scout_records.scout_instances",
+        "coverage": {
+            "status": if pages_complete && malformed_records == 0 { "complete" } else { "incomplete" },
+            "complete": pages_complete && malformed_records == 0,
+            "totalDurableRecords": total_records,
+            "returnedRecords": returned_records,
+            "malformedRecords": malformed_records,
+            "page": page,
+            "pageSize": page_size,
+            "hasMore": has_more,
+            "sourceLineage": source_lineage,
+        },
+        "instances": instances,
+    })
+}
+
+fn aggregate_source_lineage(worker_lineages: Vec<serde_json::Value>) -> serde_json::Value {
+    let complete = !worker_lineages.is_empty()
+        && worker_lineages.iter().all(|worker| {
+            let lineage = &worker["sourceLineage"];
+            lineage["sourceEpoch"]
+                .as_str()
+                .is_some_and(|value| !value.trim().is_empty())
+                && lineage["sourceCursorStart"].as_u64().is_some()
+                && lineage["sourceCursorEnd"].as_u64().is_some()
+                && lineage["sourceCursorStart"].as_u64() <= lineage["sourceCursorEnd"].as_u64()
+                && lineage["historyStartAtMs"]
+                    .as_u64()
+                    .is_some_and(|timestamp| timestamp > 0)
+                && lineage["archiveCoverageComplete"] == true
+                && lineage["archivedRecordsUnscanned"].as_u64() == Some(0)
+                && lineage["archivedRecordsUnavailable"].as_u64() == Some(0)
+                && lineage["sourceEventCount"].as_u64().is_some()
+                && lineage["sourceEventCount"].as_u64() == lineage["sourceRecordCount"].as_u64()
+        });
+    let bytes = serde_json::to_vec(&worker_lineages).unwrap_or_default();
+    let source_epoch = (!worker_lineages.is_empty())
+        .then(|| format!("workers-sha256:{:x}", sha2::Sha256::digest(&bytes)));
+    serde_json::json!({
+        "schemaVersion": 1,
+        "status": if complete { "complete" } else { "partial" },
+        "sourceEpoch": source_epoch,
+        "sourceCursorStart": null,
+        "sourceCursorEnd": null,
+        "archiveCoverageComplete": complete,
+        "archivedRecordsUnscanned": if complete { serde_json::json!(0) } else { serde_json::Value::Null },
+        "archivedRecordsUnavailable": if complete { serde_json::json!(0) } else { serde_json::Value::Null },
+        "sourceEventCount": worker_lineages.iter().map(|worker| worker["sourceLineage"]["sourceEventCount"].as_u64().unwrap_or_default()).sum::<u64>(),
+        "sourceRecordCount": worker_lineages.iter().map(|worker| worker["sourceLineage"]["sourceRecordCount"].as_u64().unwrap_or_default()).sum::<u64>(),
+        "historyStartAtMs": worker_lineages.iter().filter_map(|worker| worker["sourceLineage"]["historyStartAtMs"].as_u64()).max(),
+        "workers": worker_lineages,
     })
 }
 
@@ -4492,6 +5065,51 @@ mod tests {
     use strategy::StrategyProfile;
     use tokio::sync::Mutex;
 
+    #[test]
+    fn replay_instance_aggregation_accepts_revisions_but_rejects_deleted_or_untracked_rows() {
+        let body = |source_deletes| {
+            serde_json::json!({
+                "coverage": {
+                    "status":"complete", "complete":true,
+                    "totalDurableRecords":1, "returnedRecords":1,
+                    "malformedRecords":0, "page":0, "pageSize":100,
+                    "hasMore":false,
+                    "sourceLineage": {
+                        "schemaVersion":1, "status":"complete",
+                        "sourceEpoch":"instance-epoch", "sourceCursorStart":2,
+                        "sourceCursorEnd":4, "sourceCursorSequenceComplete":true,
+                        "historyStartAtMs":100, "archiveCoverageComplete":true,
+                        "archivedRecordsUnscanned":0, "archivedRecordsUnavailable":0,
+                        "sourceEventCount":3, "sourceInsertCount":1,
+                        "sourceRecordCount":1, "sourceUpdates":2,
+                        "sourceDeletes":source_deletes
+                    }
+                },
+                "instances":[{"decision_id":"decision-1", "source_epoch":"instance-epoch", "source_cursor":2, "source_event_id":"instance-epoch|2"}]
+            })
+        };
+        let complete =
+            aggregate_replay_instances(&BTreeMap::from([("live-momentum".to_owned(), body(0))]));
+        assert_eq!(complete["coverage"]["complete"], true);
+        assert_eq!(
+            complete["coverage"]["sourceLineage"]["sourceRecordCount"],
+            1
+        );
+        assert_eq!(complete["coverage"]["sourceLineage"]["sourceEventCount"], 3);
+        assert_eq!(
+            complete["instances"][0]["source_event_id"],
+            "live-momentum|instance-epoch|2"
+        );
+
+        let deleted =
+            aggregate_replay_instances(&BTreeMap::from([("live-momentum".to_owned(), body(1))]));
+        assert_eq!(deleted["coverage"]["complete"], false);
+        assert_eq!(
+            deleted["coverage"]["sourceLineage"]["archiveCoverageComplete"],
+            false
+        );
+    }
+
     fn active_assignment(id: &str) -> ScoutWorkAssignment {
         ScoutWorkAssignment {
             assignment_id: id.into(),
@@ -5130,6 +5748,27 @@ mod tests {
         );
     }
 
+    #[test]
+    fn strategy_snapshot_retains_only_v3_exact_context_profile_certificates() {
+        let key = "profile-1|regime:trend|direction:long|horizon:strategy_exit_unconditioned";
+        let snapshot = serde_json::json!({
+            "profiles":[{"profile_id":"profile-1","strategy":"live-momentum","symbol":"BTC-USDT"}],
+            "walk_forward_evidence":{
+                (key):{"evidenceContractVersion":3,"historyCoverage":"complete"},
+                "profile-1|regime:trend":{"evidenceContractVersion":3},
+                "profile-1|regime:trend|direction:short|horizon:strategy_exit_unconditioned":{"evidenceContractVersion":2},
+                "profile-2|regime:trend|direction:long|horizon:strategy_exit_unconditioned":{"evidenceContractVersion":3}
+            },
+            "scout_parameter_variants":[]
+        });
+        let scoped = strategy_profile_snapshot(&snapshot, Strategy::LiveMomentum);
+        assert_eq!(
+            scoped["walk_forward_evidence"].as_object().unwrap().len(),
+            1
+        );
+        assert!(scoped["walk_forward_evidence"][key].is_object());
+    }
+
     #[tokio::test]
     async fn paired_replay_config_and_fold_assignment_are_persisted_by_run_id() {
         let path = std::env::temp_dir().join(format!(
@@ -5153,6 +5792,7 @@ mod tests {
             "status":"incomplete",
             "coverage":{"matchedPairs":2},
             "rollingOrigin":{"folds":[{"foldIndex":0,"evaluationPairIds":["pair-1"]}]},
+            "certificates":[{"certificateId":"cert-exact-test","status":"validated","profileId":"profile-1"}],
             "exactProfileSourceCoverage":{
                 "schemaVersion":1,
                 "cohorts":[{"profileId":"profile-1","profileVersion":3,"historyCoverage":"partial","costCoverage":"partial","searchFamilyCoverage":"unknown"}]
@@ -5204,6 +5844,18 @@ mod tests {
             listed.body["runs"][0]["exactProfileSourceCoverage"]["cohorts"][0]["historyCoverage"],
             "complete"
         );
+        let resolved = coordinator
+            .local_route(ScoutCoordinatorRouteCommand {
+                request_id: "resolve-replay-certificate".into(),
+                strategy: None,
+                method: ScoutWorkerHttpMethod::Get,
+                path: "/scout-replay/certificate?certificate_id=cert-exact-test".into(),
+                payload: serde_json::Value::Null,
+            })
+            .await
+            .unwrap();
+        assert_eq!(resolved.status, 200);
+        assert_eq!(resolved.body["profileId"], "profile-1");
         let _ = std::fs::remove_file(path);
     }
 
@@ -5346,6 +5998,197 @@ mod tests {
             no_workers.body["coverage"]["reason"],
             "no_configured_workers"
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn decision_funnel_worker_timeout_is_bounded_and_keeps_fast_worker_rows() {
+        struct FunnelWorker {
+            response_delay: Duration,
+        }
+
+        #[rsocket_rust::async_trait]
+        impl RSocket for FunnelWorker {
+            async fn metadata_push(&self, _request: Payload) -> anyhow::Result<()> {
+                bail!("unsupported")
+            }
+
+            async fn fire_and_forget(&self, _request: Payload) -> anyhow::Result<()> {
+                bail!("unsupported")
+            }
+
+            async fn request_response(&self, request: Payload) -> anyhow::Result<Option<Payload>> {
+                let request: ScoutWorkerRequest =
+                    serde_json::from_slice(request.data().context("missing request data")?)?;
+                let ScoutWorkerRequest::Route(request) = request else {
+                    bail!("expected worker route")
+                };
+                tokio::time::sleep(self.response_delay).await;
+                let worker = request.strategy.as_str().to_owned();
+                let response = ScoutWorkerResponse::Route(ScoutWorkerRouteResult {
+                    request_id: request.request_id,
+                    strategy: request.strategy,
+                    status: 200,
+                    body: serde_json::json!({
+                        "populations": {
+                            "planner": {"count": 1, "complete": true},
+                            "simulatedInstances": {"records": 0, "complete": true},
+                            "evaluatedOutcomes": {"records": 0, "complete": true}
+                        },
+                        "groups": [{"key": format!("source:{worker}")}],
+                        "items": [{"candidate_id": format!("{worker}:candidate")}]
+                    }),
+                    elapsed_ms: None,
+                });
+                Ok(Some(
+                    Payload::builder()
+                        .set_data(serde_json::to_vec(&response)?)
+                        .build(),
+                ))
+            }
+
+            fn request_stream(&self, _request: Payload) -> Flux<rsocket_rust::Result<Payload>> {
+                Box::pin(stream::empty())
+            }
+
+            fn request_channel(
+                &self,
+                requests: Flux<rsocket_rust::Result<Payload>>,
+            ) -> Flux<rsocket_rust::Result<Payload>> {
+                requests
+            }
+        }
+
+        struct RestoreDecisionFunnelTimeout(Option<std::ffi::OsString>);
+        impl Drop for RestoreDecisionFunnelTimeout {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.0.take() {
+                        Some(value) => {
+                            std::env::set_var("LEARNING_DECISION_FUNNEL_WORKER_TIMEOUT_MS", value)
+                        }
+                        None => std::env::remove_var("LEARNING_DECISION_FUNNEL_WORKER_TIMEOUT_MS"),
+                    }
+                }
+            }
+        }
+
+        struct FunnelWorkerTask(Option<tokio::task::JoinHandle<()>>);
+        impl FunnelWorkerTask {
+            async fn abort_and_wait(mut self) {
+                if let Some(task) = self.0.take() {
+                    task.abort();
+                    let _ = task.await;
+                }
+            }
+        }
+        impl Drop for FunnelWorkerTask {
+            fn drop(&mut self) {
+                if let Some(task) = self.0.as_ref() {
+                    task.abort();
+                }
+            }
+        }
+
+        const CONFIGURED_TIMEOUT: Duration = Duration::from_millis(250);
+        let previous_timeout = std::env::var_os("LEARNING_DECISION_FUNNEL_WORKER_TIMEOUT_MS");
+        let _restore_timeout = RestoreDecisionFunnelTimeout(previous_timeout);
+        unsafe {
+            std::env::set_var(
+                "LEARNING_DECISION_FUNNEL_WORKER_TIMEOUT_MS",
+                CONFIGURED_TIMEOUT.as_millis().to_string(),
+            );
+        }
+
+        async fn start_worker(response_delay: Duration) -> (String, FunnelWorkerTask) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            drop(listener);
+            let server = RSocketFactory::receive()
+                .transport(WebsocketServerTransport::from(address.to_string()))
+                .acceptor(Box::new(move |_setup, _socket| {
+                    Ok(Box::new(FunnelWorker { response_delay }))
+                }))
+                .serve();
+            let task = tokio::spawn(async move {
+                server
+                    .await
+                    .expect("deterministic funnel worker server runs");
+            });
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            (format!("ws://{address}"), FunnelWorkerTask(Some(task)))
+        }
+
+        let (fast_endpoint, fast_server) = start_worker(Duration::from_millis(10)).await;
+        let (slow_endpoint, slow_server) = start_worker(Duration::from_secs(1)).await;
+        let service = ServiceState {
+            state: Arc::new(Mutex::new(LearningState::default())),
+            path: PathBuf::new(),
+            state_updates: Arc::new(tokio::sync::Notify::new()),
+        };
+        let mut coordinator = ScoutCoordinator::new(
+            service,
+            &format!("live-momentum={fast_endpoint};live-order-book={slow_endpoint}"),
+            Router::new(),
+        )
+        .unwrap();
+        coordinator.enabled = true;
+        let command = ScoutCoordinatorRouteCommand {
+            request_id: "decision-funnel-timeout-test".into(),
+            strategy: None,
+            method: ScoutWorkerHttpMethod::Get,
+            path: "/decision-funnel?window=24h&group_by=pair&page=0&page_size=20".into(),
+            payload: serde_json::Value::Null,
+        };
+
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_secs(1),
+            coordinator.route_worker_command(command),
+        )
+        .await
+        .expect("the Funnel view must not wait for the delayed worker")
+        .unwrap();
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(500),
+            "configured {CONFIGURED_TIMEOUT:?} deadline was exceeded: {elapsed:?}"
+        );
+        assert_eq!(result.status, 200);
+        assert_eq!(result.body["coverage"]["complete"], false);
+        assert_eq!(result.body["coverage"]["targetWorkers"], 2);
+        assert_eq!(result.body["coverage"]["respondedWorkers"], 1);
+        assert_eq!(result.body["coverage"]["failedWorkers"], 1);
+        assert_eq!(
+            result.body["byStrategy"]["live-momentum"]["data"]["items"][0]["candidate_id"],
+            "live-momentum:candidate",
+            "the completed worker population remains visible"
+        );
+        let timeout_worker = result.body["workerErrors"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|worker| worker["strategy"] == "live-order-book")
+            .expect("the delayed worker is attributed in the partial result");
+        assert_eq!(timeout_worker["status"], 503);
+        assert!(
+            timeout_worker["error"]
+                .as_str()
+                .is_some_and(|error| error.contains("timed out"))
+        );
+        assert_eq!(
+            result.body["byStrategy"]["live-order-book"]["data"],
+            serde_json::Value::Null
+        );
+
+        for endpoint in [&fast_endpoint, &slow_endpoint] {
+            scout_worker_client_pool()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .remove(endpoint);
+        }
+        fast_server.abort_and_wait().await;
+        slow_server.abort_and_wait().await;
     }
 
     #[test]
@@ -5868,6 +6711,123 @@ mod tests {
         assert_eq!(all_failed.body["workerTimings"][0]["elapsedMs"], 95);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn outcomes_worker_timeout_is_one_connect_and_response_deadline() {
+        struct DelayedWorker {
+            response_delay: Duration,
+        }
+
+        #[rsocket_rust::async_trait]
+        impl RSocket for DelayedWorker {
+            async fn metadata_push(&self, _request: Payload) -> anyhow::Result<()> {
+                bail!("unsupported")
+            }
+
+            async fn fire_and_forget(&self, _request: Payload) -> anyhow::Result<()> {
+                bail!("unsupported")
+            }
+
+            async fn request_response(&self, request: Payload) -> anyhow::Result<Option<Payload>> {
+                let request: ScoutWorkerRequest =
+                    serde_json::from_slice(request.data().context("missing request data")?)?;
+                let ScoutWorkerRequest::Route(request) = request else {
+                    bail!("expected worker route")
+                };
+                tokio::time::sleep(self.response_delay).await;
+                let response = ScoutWorkerResponse::Route(ScoutWorkerRouteResult {
+                    request_id: request.request_id,
+                    strategy: request.strategy,
+                    status: 200,
+                    body: serde_json::json!({"rows": []}),
+                    elapsed_ms: None,
+                });
+                Ok(Some(
+                    Payload::builder()
+                        .set_data(serde_json::to_vec(&response)?)
+                        .build(),
+                ))
+            }
+
+            fn request_stream(&self, _request: Payload) -> Flux<rsocket_rust::Result<Payload>> {
+                Box::pin(stream::empty())
+            }
+
+            fn request_channel(
+                &self,
+                requests: Flux<rsocket_rust::Result<Payload>>,
+            ) -> Flux<rsocket_rust::Result<Payload>> {
+                requests
+            }
+        }
+
+        const CONNECTION_SETUP_DELAY: Duration = Duration::from_millis(130);
+        const RESPONSE_DELAY: Duration = Duration::from_millis(130);
+        const WORKER_TIMEOUT: Duration = Duration::from_millis(200);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+
+        let server = RSocketFactory::receive()
+            .transport(WebsocketServerTransport::from(address.to_string()))
+            .acceptor(Box::new(move |_setup, _socket| {
+                Ok(Box::new(DelayedWorker {
+                    response_delay: RESPONSE_DELAY,
+                }))
+            }))
+            .serve();
+        let server_task = tokio::spawn(async move { server.await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let service = ServiceState {
+            state: Arc::new(Mutex::new(LearningState::default())),
+            path: PathBuf::new(),
+            state_updates: Arc::new(tokio::sync::Notify::new()),
+        };
+        let coordinator = ScoutCoordinator::new(service, "", Router::new()).unwrap();
+        let endpoint = format!("ws://{address}");
+        let client = pooled_scout_worker_client(&endpoint).await.unwrap();
+        let command = ScoutWorkerRouteCommand {
+            request_id: "outcomes-deadline-test:live-momentum".into(),
+            strategy: Strategy::LiveMomentum,
+            method: ScoutWorkerHttpMethod::Get,
+            path: "/outcomes?source=live&page=0&page_size=100".into(),
+            payload: serde_json::Value::Null,
+        };
+
+        let started = Instant::now();
+        let result = tokio::time::timeout(
+            Duration::from_millis(500),
+            coordinator.dispatch_route_with_timeout_connection(
+                &endpoint,
+                command,
+                WORKER_TIMEOUT,
+                async move {
+                    // Deterministically model a cold connection consuming
+                    // part of the same budget before the local RSocket read.
+                    tokio::time::sleep(CONNECTION_SETUP_DELAY).await;
+                    Ok(client)
+                },
+            ),
+        )
+        .await
+        .expect("worker dispatch must stay within the outer test bound");
+        let elapsed = started.elapsed();
+        assert!(
+            result.is_err(),
+            "connect and response must share one deadline"
+        );
+        assert!(
+            elapsed < Duration::from_millis(240),
+            "configured 200ms timeout was exceeded across setup + response: {elapsed:?}"
+        );
+
+        scout_worker_client_pool()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&endpoint);
+        server_task.abort();
+    }
+
     #[test]
     fn profile_direction_horizons_use_only_exact_canonical_gap_scopes() {
         let profile = StrategyProfile {
@@ -5953,7 +6913,7 @@ mod tests {
                 version: 2,
                 symbol: "BTC-USDT".into(),
                 strategy: "live-momentum".into(),
-                parameters: BTreeMap::from([("minimum_momentum".into(), 0.45)]),
+                parameters: BTreeMap::from([("minimum_momentum".into(), 0.002)]),
                 learning_samples: 0,
                 positive_samples: 0,
                 realized_pnl: 0.0,
@@ -6080,57 +7040,68 @@ mod tests {
         let worker_assignments = Arc::clone(&assignments);
 
         let mut state = LearningState::default();
-        state.active_profiles.insert(
-            "BTC-USDT:live-momentum".into(),
-            StrategyProfile {
-                profile_id: "profile-v2".into(),
-                version: 2,
-                symbol: "BTC-USDT".into(),
-                strategy: "live-momentum".into(),
-                parameters: BTreeMap::from([("minimum_momentum".into(), 0.45)]),
-                learning_samples: 12,
-                positive_samples: 9,
-                realized_pnl: 2.3,
+        let profile = StrategyProfile {
+            profile_id: "profile-v2".into(),
+            version: 2,
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            parameters: BTreeMap::from([("minimum_momentum".into(), 0.45)]),
+            learning_samples: 12,
+            positive_samples: 9,
+            realized_pnl: 2.3,
+        };
+        state
+            .active_profiles
+            .insert("BTC-USDT:live-momentum".into(), profile.clone());
+        // Seed stale, direction-scoped source outcomes to create real gaps.
+        // The production coordinator must discover each gap, schedule its
+        // versioned request, and dispatch the worker without pre-seeded requests.
+        state.variants.insert(
+            variant_key(&profile),
+            RegisteredProfile {
+                profile,
+                specs: Vec::new(),
+                samples: 0,
+                positive: 0,
+                realized_pnl: 0.0,
+                outcomes: [60, 300]
+                    .into_iter()
+                    .map(|horizon| crate::LearningOutcome {
+                        // Stay inside Learning's seven-day retained history
+                        // while exceeding the default 24-hour freshness bound.
+                        observed_at_ms: crate::now_ms().saturating_sub(2 * 24 * 60 * 60 * 1_000),
+                        source_event_id: Some(format!("scout:prior-{horizon}")),
+                        source_insight_event_id: Some("insights-event:prior".into()),
+                        source_profile_id: Some("profile-v2".into()),
+                        source_profile_version: Some(2),
+                        net_return_percent: 0.1,
+                        evidence_group_id: Some(format!("prior-group-{horizon}")),
+                        independence_block_id: Some(1),
+                        candidate_family_id: None,
+                        candidate_family_size: None,
+                        learning_context: Some(format!(
+                            "scout:v1:long:trend:BTC-USDT:live-momentum:trade"
+                        )),
+                        market_regime: Some("trend".into()),
+                        horizon_seconds: Some(horizon),
+                        source: crate::LearningOutcomeSource::Scout,
+                        realized_pnl_usd: Some(0.1),
+                        paired_comparison: false,
+                        tested_parameter_keys: Vec::new(),
+                        baseline_parameters: BTreeMap::new(),
+                        lineage: None,
+                    })
+                    .collect(),
             },
         );
-        for horizon in ["60", "300"] {
-            let request_key = crate::evidence_request_key_for_profile_with_direction(
-                "BTC-USDT",
-                "live-momentum",
-                "profile-v2",
-                2,
-                "trend",
-                horizon,
-                Some("long"),
-            );
-            state.evidence_requests.insert(
-                request_key,
-                crate::EvidenceRequest {
-                    symbol: "BTC-USDT".into(),
-                    strategy: "live-momentum".into(),
-                    profile_id: "profile-v2".into(),
-                    profile_version: Some(2),
-                    source_insight_event_id: Some("insights-event:targeted-batch".into()),
-                    regime: "trend".into(),
-                    horizon: horizon.into(),
-                    direction_scope: Some("long".into()),
-                    status: crate::EvidenceRequestStatus::Pending,
-                    attempts: 0,
-                    attempt_started_at_ms: None,
-                    created_at_ms: 1,
-                    updated_at_ms: 1,
-                    next_attempt_at_ms: 0,
-                    reason: None,
-                    coverage_before_status: Some("missing".into()),
-                    completion_source_event_id: None,
-                    completion_trade_id: None,
-                    completion_episode_id: None,
-                },
-            );
-        }
+        let learning_path = std::env::temp_dir().join(format!(
+            "learning-scout-targeted-gain-{}-{}.sqlite",
+            std::process::id(),
+            crate::now_ms()
+        ));
         let service = ServiceState {
             state: Arc::new(Mutex::new(state)),
-            path: PathBuf::new(),
+            path: learning_path.clone(),
             state_updates: Arc::new(tokio::sync::Notify::new()),
         };
         let endpoint = "live-momentum=ws://127.0.0.1:1";
@@ -6197,7 +7168,6 @@ mod tests {
 
         drop(received);
         result_task.await.unwrap();
-        let mut state = coordinator.state.state.lock().await;
         for result in &response.assignments {
             let horizon = result.candidate["horizon_seconds"].as_u64().unwrap();
             let request_id = crate::evidence_request_key_for_profile_with_direction(
@@ -6209,13 +7179,22 @@ mod tests {
                 &horizon.to_string(),
                 Some("long"),
             );
-            assert_eq!(
-                state.evidence_requests[&request_id].status,
-                crate::EvidenceRequestStatus::Dispatched
+            let state = coordinator.state.state.lock().await;
+            let request = &state.evidence_requests[&request_id];
+            assert_eq!(request.status, crate::EvidenceRequestStatus::Dispatched);
+            assert_eq!(request.attempts, 1);
+            let attempt_started_at_ms = request.attempt_started_at_ms.unwrap();
+            let observed_at_ms = attempt_started_at_ms + 2;
+            assert!(
+                request
+                    .attempt_started_at_ms
+                    .is_some_and(|started| observed_at_ms >= started)
             );
+            drop(state);
+            tokio::time::sleep(Duration::from_millis(3)).await;
             let event = crate::FeedbackEvent::ScoutOutcome {
                 event_id: format!("scout:targeted-batch:horizon-{horizon}"),
-                observed_at_ms: 2_000 + horizon,
+                observed_at_ms,
                 source_insight_event_id: result.candidate["source_insight_event_id"]
                     .as_str()
                     .map(str::to_owned),
@@ -6235,16 +7214,88 @@ mod tests {
                 specs: Vec::new(),
                 net_return_percent: 0.1,
             };
-            assert!(crate::complete_scout_evidence_request(
-                &mut state,
-                &event,
-                3_000 + horizon
-            ));
+            let accepted = crate::accept_learning_feedback(
+                axum::extract::State(coordinator.state.clone()),
+                axum::Json(event),
+            )
+            .await
+            .expect("production Learning feedback route accepts the assigned Scout outcome");
+            assert!(accepted.0.accepted);
+            let state = coordinator.state.state.lock().await;
             assert_eq!(
                 state.evidence_requests[&request_id].status,
                 crate::EvidenceRequestStatus::Completed
             );
         }
+
+        let request_id = crate::evidence_request_key_for_profile_with_direction(
+            "BTC-USDT",
+            "live-momentum",
+            "profile-v2",
+            2,
+            "trend",
+            "60",
+            Some("long"),
+        );
+        let attempt_started_at_ms = coordinator.state.state.lock().await.evidence_requests
+            [&request_id]
+            .attempt_started_at_ms
+            .unwrap();
+        // The reconciled fixture timestamps its receipt 300 ms after the
+        // assignment attempt. Let that deterministic local chronology elapse
+        // before submitting the close through the production feedback route.
+        tokio::time::sleep(Duration::from_millis(350)).await;
+        let mut trade = crate::feedback::tests::reconciled_trade_fixture(
+            "insights-event:targeted-batch",
+            attempt_started_at_ms,
+        );
+        if let crate::FeedbackEvent::TradeOutcome {
+            profile_id,
+            profile_version,
+            entry_profile_id,
+            learning_context,
+            parameters,
+            replay_context: Some(context),
+            ..
+        } = &mut trade
+        {
+            *profile_id = "profile-v2".into();
+            *profile_version = Some(2);
+            *entry_profile_id = Some("profile-v2".into());
+            *learning_context = Some("long:trend:BTC-USDT:live-momentum:trade".into());
+            *parameters = BTreeMap::from([("minimum_momentum".into(), 0.45)]);
+            let lineage = context.lineage.as_mut().unwrap();
+            lineage.profile_version = Some(2);
+            lineage.evidence_gain_correlation = Some(request_id.clone());
+        } else {
+            panic!("reconciliation fixture must be an exploratory TradeOutcome");
+        }
+        let accepted_trade = crate::accept_learning_feedback(
+            axum::extract::State(coordinator.state.clone()),
+            axum::Json(trade),
+        )
+        .await
+        .expect("production Learning feedback route accepts the reconciled close");
+        assert!(accepted_trade.0.accepted);
+        let state = coordinator.state.state.lock().await;
+        let gain = state
+            .evidence_gain_records
+            .values()
+            .find(|record| record.evidence_request_id.as_deref() == Some(request_id.as_str()))
+            .expect("assigned Scout coverage and reconciled trade join one gain record");
+        assert_eq!(gain.eligibility_status, "accepted", "{gain:#?}");
+        assert_eq!(gain.reconciliation_status, "reconciled");
+        assert_eq!(gain.cost_status, "complete");
+        assert_eq!(
+            gain.coverage_attempt_started_at_ms,
+            Some(attempt_started_at_ms)
+        );
+        drop(state);
+
+        drop(coordinator);
+        let _ = std::fs::remove_file(&learning_path);
+        let _ = std::fs::remove_file(learning_path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(learning_path.with_extension("sqlite-shm"));
     }
 
     #[test]
@@ -6351,6 +7402,72 @@ mod tests {
             u64::MAX
         ));
         assert!(!replay_retry_ready(Status::Completed, 0, 0, u64::MAX));
+    }
+
+    #[test]
+    fn replay_source_lineage_keeps_worker_epochs_and_event_ids_resolvable() {
+        let worker_lineage = |epoch: &str, cursor: u64| {
+            serde_json::json!({
+                "schemaVersion": 1,
+                "status": "complete",
+                "sourceEpoch": epoch,
+                "sourceCursorStart": cursor,
+                "sourceCursorEnd": cursor,
+                "historyStartAtMs": 1,
+                "archiveCoverageComplete": true,
+                "archivedRecordsUnscanned": 0,
+                "archivedRecordsUnavailable": 0,
+                "sourceEventCount": 1,
+                "sourceRecordCount": 1
+            })
+        };
+        let body = |epoch: &str, cursor: u64, key: &str| {
+            serde_json::json!({
+                "coverage": {
+                    "complete": true,
+                    "totalDurableRecords": 1,
+                    "returnedRecords": 1,
+                    "page": 0,
+                    "pageSize": 1,
+                    "hasMore": false,
+                    "malformedRecords": 0,
+                    "sourceLineage": worker_lineage(epoch, cursor)
+                },
+                "outcomes": [{
+                    "outcome_id": key,
+                    "source_cursor": cursor,
+                    "evaluated_timestamp_ms": cursor,
+                    "decision_id": key
+                }]
+            })
+        };
+        let bodies = BTreeMap::from([
+            ("strategy-a".to_owned(), body("epoch-a", 4, "outcome-a")),
+            ("strategy-b".to_owned(), body("epoch-b", 9, "outcome-b")),
+        ]);
+        let aggregate = aggregate_replay_outcomes(&bodies);
+        let lineage = &aggregate["coverage"]["sourceLineage"];
+        assert_eq!(lineage["archiveCoverageComplete"], true);
+        assert_eq!(lineage["workers"].as_array().unwrap().len(), 2);
+        let event_ids = aggregate["outcomes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|row| row["source_event_id"].as_str().unwrap())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            event_ids,
+            BTreeSet::from(["strategy-a|epoch-a|4", "strategy-b|epoch-b|9"])
+        );
+
+        let mut incomplete = bodies;
+        incomplete.get_mut("strategy-b").unwrap()["coverage"]["sourceLineage"]["archiveCoverageComplete"] =
+            serde_json::json!(false);
+        let aggregate = aggregate_replay_outcomes(&incomplete);
+        assert_eq!(
+            aggregate["coverage"]["sourceLineage"]["archiveCoverageComplete"],
+            false
+        );
     }
 
     #[tokio::test]

@@ -1,4 +1,5 @@
 use futures_util::StreamExt;
+use sha2::Digest;
 
 #[derive(Clone)]
 struct ServiceState {
@@ -660,6 +661,7 @@ fn router_with_state(state_path: PathBuf, worker_strategy: strategies::Strategy)
         .route("/decision-funnel", get(get_scout_decision_funnel))
         .route("/replay/outcomes", get(get_scout_replay_outcomes))
         .route("/replay/searches", get(get_scout_replay_searches))
+        .route("/replay/instances", get(get_scout_replay_instances))
         .route("/samples", post(finalize_sample))
         .route("/scout-outcome", post(receive_scout_outcome))
         .route("/scout-markout", post(receive_scout_markout))
@@ -4697,6 +4699,24 @@ fn persist_scout_state(
     }
     let mut connection = rusqlite::Connection::open(path)
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let has_scout_records: bool = connection
+        .query_row(
+            "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='scout_records'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let untracked_legacy_records: i64 = if has_scout_records {
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM scout_records WHERE collection IN ('outcomes','scout_search_ledger')",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+    } else {
+        0
+    };
     connection.execute_batch(
         "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;\
          CREATE TABLE IF NOT EXISTS scout_records (collection TEXT NOT NULL, record_key TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(collection, record_key));\
@@ -4704,11 +4724,35 @@ fn persist_scout_state(
          CREATE INDEX IF NOT EXISTS scout_outcomes_by_evaluated_at ON scout_records (CAST(json_extract(payload, '$.evaluated_timestamp_ms') AS INTEGER), record_key) WHERE collection='outcomes';\
          CREATE INDEX IF NOT EXISTS scout_search_ledger_by_as_of ON scout_records (CAST(json_extract(payload, '$.as_of_timestamp_ms') AS INTEGER), record_key) WHERE collection='scout_search_ledger';\
          CREATE TABLE IF NOT EXISTS scout_configuration (id INTEGER PRIMARY KEY CHECK(id=1), strategies TEXT NOT NULL, max_active_samples INTEGER NOT NULL, max_active_positions INTEGER NOT NULL, max_sample_notional REAL NOT NULL, stop_loss_percent REAL NOT NULL, take_profit_percent REAL NOT NULL);\
-         CREATE TABLE IF NOT EXISTS scout_metadata (id INTEGER PRIMARY KEY CHECK(id=1), variant_rotation_cursor INTEGER NOT NULL, lifecycle_updated_at_ms INTEGER NOT NULL);",
+         CREATE TABLE IF NOT EXISTS scout_metadata (id INTEGER PRIMARY KEY CHECK(id=1), variant_rotation_cursor INTEGER NOT NULL, lifecycle_updated_at_ms INTEGER NOT NULL);\
+         CREATE TABLE IF NOT EXISTS scout_source_history_metadata (id INTEGER PRIMARY KEY CHECK(id=1), source_epoch TEXT NOT NULL, initialized_at_ms INTEGER NOT NULL, untracked_legacy_records INTEGER NOT NULL);\
+         CREATE TABLE IF NOT EXISTS scout_source_history_events (source_cursor INTEGER PRIMARY KEY AUTOINCREMENT, collection TEXT NOT NULL, record_key TEXT NOT NULL, operation TEXT NOT NULL, payload TEXT NOT NULL);\
+         CREATE INDEX IF NOT EXISTS scout_source_history_events_by_collection ON scout_source_history_events(collection, source_cursor);\
+         CREATE TRIGGER IF NOT EXISTS scout_source_history_insert AFTER INSERT ON scout_records WHEN NEW.collection IN ('outcomes','scout_search_ledger','scout_instances') BEGIN INSERT INTO scout_source_history_events(collection,record_key,operation,payload) VALUES(NEW.collection,NEW.record_key,'insert',NEW.payload); END;\
+         CREATE TRIGGER IF NOT EXISTS scout_source_history_update AFTER UPDATE ON scout_records WHEN NEW.collection IN ('outcomes','scout_search_ledger','scout_instances') AND OLD.payload IS NOT NEW.payload AND EXISTS(SELECT 1 FROM scout_source_history_events e WHERE e.collection=OLD.collection AND e.record_key=OLD.record_key AND e.operation='insert') BEGIN INSERT INTO scout_source_history_events(collection,record_key,operation,payload) VALUES(NEW.collection,NEW.record_key,'update',NEW.payload); END;\
+         CREATE TRIGGER IF NOT EXISTS scout_source_history_delete AFTER DELETE ON scout_records WHEN OLD.collection IN ('outcomes','scout_search_ledger','scout_instances') AND EXISTS(SELECT 1 FROM scout_source_history_events e WHERE e.collection=OLD.collection AND e.record_key=OLD.record_key AND e.operation='insert') BEGIN INSERT INTO scout_source_history_events(collection,record_key,operation,payload) VALUES(OLD.collection,OLD.record_key,'delete',OLD.payload); END;\
+         CREATE TRIGGER IF NOT EXISTS scout_source_history_events_no_update BEFORE UPDATE ON scout_source_history_events BEGIN SELECT RAISE(ABORT,'Scout source history events are append-only'); END;\
+         CREATE TRIGGER IF NOT EXISTS scout_source_history_events_no_delete BEFORE DELETE ON scout_source_history_events BEGIN SELECT RAISE(ABORT,'Scout source history events are append-only'); END;",
     ).map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     let tx = connection
         .transaction()
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let source_epoch_seed = format!(
+        "{}:{}:{}:{}",
+        path.display(),
+        scout_now_ms(),
+        std::process::id(),
+        std::thread::current().name().unwrap_or("scout")
+    );
+    let source_epoch = format!(
+        "sha256:{:x}",
+        sha2::Sha256::digest(source_epoch_seed.as_bytes())
+    );
+    tx.execute(
+        "INSERT OR IGNORE INTO scout_source_history_metadata(id,source_epoch,initialized_at_ms,untracked_legacy_records) VALUES(1,?1,?2,?3)",
+        rusqlite::params![source_epoch, scout_now_ms() as i64, untracked_legacy_records],
+    )
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     let configuration = scout_state_section(state, "scout_configuration")?;
     sync_configuration(&tx, &configuration)?;
     sync_metadata(&tx, state)?;

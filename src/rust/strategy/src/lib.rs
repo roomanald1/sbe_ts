@@ -1969,6 +1969,138 @@ mod strategy_signal_contract_tests {
     }
 
     #[test]
+    fn typed_entry_gate_measurements_keep_missing_or_nonfinite_sources_unavailable() {
+        let parameters = BTreeMap::from([
+            (
+                StrategyParameterKey::MinimumMomentum.as_str().to_owned(),
+                0.02,
+            ),
+            (
+                StrategyParameterKey::MinimumFlowImbalance
+                    .as_str()
+                    .to_owned(),
+                0.30,
+            ),
+            (
+                StrategyParameterKey::MinimumBookImbalance
+                    .as_str()
+                    .to_owned(),
+                0.25,
+            ),
+            (
+                StrategyParameterKey::MinimumAbsorptionPressure
+                    .as_str()
+                    .to_owned(),
+                0.40,
+            ),
+            (
+                StrategyParameterKey::MinimumVwapDislocationBps
+                    .as_str()
+                    .to_owned(),
+                4.0,
+            ),
+        ]);
+        let signal = |regime: Option<&str>, components: SignalComponents| Signal {
+            range_location: None,
+            symbol: "BTC-USDT".into(),
+            direction: "bullish".into(),
+            strength: 1.0,
+            timestamp: 1,
+            stale: false,
+            score: 1.0,
+            ranging_probability: None,
+            components,
+            strategy_candidate: true,
+            strategy: None,
+            strategy_decision: None,
+            market_regime: regime.map(str::to_owned),
+            market_state: None,
+            news_attribution: None,
+            entry_gate: None,
+        };
+        let measurement = |strategy: Strategy, signal: &Signal, gate_id: &str| {
+            let input = StrategySignal::entry(signal, &parameters);
+            strategy
+                .entry_rejection_gate_measurements(&input)
+                .into_iter()
+                .find(|gate| gate.gate_id == gate_id)
+        };
+
+        let missing_momentum = signal(
+            None,
+            SignalComponents {
+                momentum_10s_percent: Some(f64::NAN),
+                ..Default::default()
+            },
+        );
+        let gate =
+            measurement(Strategy::LiveMomentum, &missing_momentum, "momentum_floor").unwrap();
+        assert_eq!(gate.observed, None);
+        assert_eq!(gate.operator, ">");
+        assert_eq!(gate.required, 0.02);
+        assert_eq!(gate.unit.as_deref(), Some("percent"));
+        assert_eq!(gate.status, "unavailable");
+
+        let range_without_price_confirmation = signal(Some("range"), SignalComponents::default());
+        let input = StrategySignal::entry(&range_without_price_confirmation, &parameters);
+        let flow = Strategy::LiveTradeFlow.entry_rejection_gate_measurements(&input);
+        let flow_floor = flow
+            .iter()
+            .find(|gate| gate.gate_id == "trade_flow_imbalance_floor")
+            .unwrap();
+        assert_eq!(flow_floor.observed, None);
+        assert_eq!(flow_floor.required, 0.30);
+        assert_eq!(flow_floor.unit.as_deref(), Some("ratio"));
+        assert_eq!(flow_floor.status, "unavailable");
+        let confirmation = flow
+            .iter()
+            .find(|gate| gate.gate_id == "trade_flow_price_confirmation")
+            .unwrap();
+        assert_eq!(confirmation.observed, None);
+        assert_eq!(confirmation.operator, ">");
+        assert_eq!(confirmation.required, 0.0);
+        assert_eq!(confirmation.unit.as_deref(), Some("percent"));
+        assert_eq!(confirmation.status, "unavailable");
+
+        for (strategy, gate_id, required, unit) in [
+            (
+                Strategy::LiveOrderBook,
+                "order_book_imbalance_floor",
+                0.25,
+                "ratio",
+            ),
+            (
+                Strategy::LiveAbsorptionPressure,
+                "opposing_absorption_pressure_floor",
+                0.40,
+                "ratio",
+            ),
+            (
+                Strategy::LiveVwapDislocation,
+                "vwap_dislocation_floor",
+                4.0,
+                "bps",
+            ),
+        ] {
+            let gate = measurement(
+                strategy,
+                &signal(None, SignalComponents::default()),
+                gate_id,
+            )
+            .unwrap();
+            assert_eq!(gate.observed, None, "{gate_id}");
+            assert_eq!(gate.required, required, "{gate_id}");
+            assert_eq!(gate.unit.as_deref(), Some(unit), "{gate_id}");
+            assert_eq!(gate.status, "unavailable", "{gate_id}");
+        }
+
+        let no_threshold = Strategy::LiveMomentum.entry_rejection_gate_measurements(
+            &StrategySignal::entry(&signal(None, SignalComponents::default()), &BTreeMap::new()),
+        );
+        assert!(no_threshold.is_empty());
+    }
+
+    #[test]
     fn live_rejection_reports_failed_walk_forward_evidence() {
         let strategy = Strategy::LiveMomentum;
         let now_ms = std::time::SystemTime::now()

@@ -1,10 +1,9 @@
-use crate::{
-    strategy_parameter_value, DatedCarrySettlementSource, Strategy, StrategyDecision,
-    StrategyParameterKey, StrategySignal, StrategySpecificSignal,
-};
 use crate::core::{
-    dated_carry_entry_is_eligible, DatedCarryEntryCandidate,
-    DATED_CARRY_FUTURE_SIGNAL_TOLERANCE_MS,
+    DATED_CARRY_FUTURE_SIGNAL_TOLERANCE_MS, DatedCarryEntryCandidate, dated_carry_entry_is_eligible,
+};
+use crate::{
+    DatedCarrySettlementSource, Strategy, StrategyDecision, StrategyParameterKey, StrategySignal,
+    StrategySpecificSignal, strategy_parameter_value,
 };
 
 pub(crate) fn evaluate(input: &StrategySignal<'_>) -> Result<StrategyDecision, String> {
@@ -54,8 +53,10 @@ pub(crate) fn evaluate(input: &StrategySignal<'_>) -> Result<StrategyDecision, S
                     net_after_budget_percent: candidate.net_after_budget_percent,
                     eligible: candidate.eligible,
                 },
-                *emitted_at_ms, *evaluated_at_ms,
-                minimum_days, cost_gate_percent,
+                *emitted_at_ms,
+                *evaluated_at_ms,
+                minimum_days,
+                cost_gate_percent,
             ) {
                 Ok(StrategyDecision::Enter)
             } else {
@@ -247,10 +248,7 @@ mod tests {
 
         let missing = BTreeMap::from([("carry_minimum_days_to_expiry".to_owned(), 7.0)]);
         let missing_input = input_with(entry(&candidate), false, &missing);
-        assert_eq!(
-            evaluate(&missing_input).unwrap(),
-            StrategyDecision::Reject
-        );
+        assert_eq!(evaluate(&missing_input).unwrap(), StrategyDecision::Reject);
     }
 
     #[test]
@@ -276,6 +274,24 @@ mod tests {
             evaluate(&input(entry(&stale_metric), false)).unwrap(),
             StrategyDecision::Reject
         );
+    }
+
+    #[test]
+    fn configured_minimum_expiry_boundary_is_below_at_above() {
+        for (days, expected) in [
+            (6.99, StrategyDecision::Reject),
+            (7.0, StrategyDecision::Enter),
+            (7.01, StrategyDecision::Enter),
+        ] {
+            let mut candidate = candidate();
+            candidate.days_to_expiry = days;
+            candidate.expiry_ms = NOW_MS + (days * DAY_MS as f64) as u64;
+            assert_eq!(
+                evaluate(&input(entry(&candidate), false)).unwrap(),
+                expected,
+                "days to expiry {days} at configured minimum 7.0"
+            );
+        }
     }
 
     #[test]

@@ -63,7 +63,43 @@ describe('AutoTraderScoutModel', () => {
       return Promise.resolve(
         new Response(
           JSON.stringify({
-            rows: [],
+            rows: [
+              {
+                decisionId: 'resolved-page-0',
+                status: 'Won',
+                openedAt: 1_000,
+                closedAt: 61_000,
+                netReturnPercent: 0.42,
+                horizonMarkouts: {
+                  '1m': {
+                    horizonSeconds: 60,
+                    netReturnPercent: 0.42,
+                    grossReturnPercent: 0.5,
+                    executionCostPercent: 0.08,
+                    bestFavorablePercent: 0.75,
+                    worstAdversePercent: -0.2,
+                    timeToPositiveNetSeconds: 12,
+                    postExitNetReturnPercent: -0.1,
+                    observedAt: 61_000,
+                    takerFeeRate: 0.001,
+                    scoutPathEvidence: {
+                      schema_version: 1,
+                      status: 'incomplete',
+                      reason: null,
+                      completeness_reason: 'maximum_gap_exceeded',
+                      executable_side: 'bid',
+                      sample_count: 6,
+                      maximum_gap_ms: 2_000,
+                      maximum_favorable_excursion_percent: 0.8,
+                      maximum_adverse_excursion_percent: -0.25,
+                    },
+                    executablePathComparisonEligible: false,
+                    executableMaximumFavorableExcursionPercent: null,
+                    executableMaximumAdverseExcursionPercent: null,
+                  },
+                },
+              },
+            ],
             summary: {
               all: {
                 total: 8_034,
@@ -132,6 +168,13 @@ describe('AutoTraderScoutModel', () => {
       assert.equal(model.state$.value.status, 'closed');
       assert.equal(model.state$.value.summary.all.resolved, 6_748);
       assert.equal(model.state$.value.totalRows, 254);
+      assert.equal(model.state$.value.rows[0]?.openedAt, 1_000);
+      assert.equal(model.state$.value.rows[0]?.closedAt, 61_000);
+      assert.equal(
+        model.state$.value.rows[0]?.horizonMarkouts?.['1m']?.scoutPathEvidence
+          ?.completeness_reason,
+        'maximum_gap_exceeded',
+      );
       assert.equal(
         model.state$.value.workerErrors?.[0]?.strategy,
         'live-order-book',
@@ -149,6 +192,270 @@ describe('AutoTraderScoutModel', () => {
       assert.equal(secondPage.get('page'), '1');
       assert.equal(secondPage.get('status'), 'closed');
       assert.equal(secondPage.get('source'), 'all');
+    } finally {
+      model.stop();
+      setScoutWorkerRpcRequesterForTests();
+    }
+  });
+
+  it('retries an open-only closed page with status ordering to reveal resolved outcomes', async () => {
+    const requests: string[] = [];
+    setScoutWorkerRpcRequesterForTests((_method, path) => {
+      requests.push(path);
+      const query = new URL(path, 'http://local').searchParams;
+      const rows =
+        query.get('sort_by') === 'status'
+          ? [{ decisionId: 'resolved-1', status: 'Won' }]
+          : [{ decisionId: 'open-1', status: 'Open' }];
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            rows,
+            summary: {
+              all: {
+                total: 3,
+                open: 1,
+                resolved: 2,
+                wins: 1,
+                losses: 1,
+                flats: 0,
+                unavailable: 0,
+              },
+              live: {
+                total: 0,
+                open: 0,
+                resolved: 0,
+                wins: 0,
+                losses: 0,
+                flats: 0,
+                unavailable: 0,
+              },
+            },
+            learningRows: [],
+            symbols: [],
+            learningSymbol: null,
+            learningOutcomes: [],
+            updatedAt: 1_000,
+            source: 'all',
+            status: 'closed',
+            page: 0,
+            pageNumber: 1,
+            pageSize: 50,
+            pageCount: 1,
+            totalRows: 2,
+            hasPrevious: false,
+            hasNext: false,
+            sortBy: query.get('sort_by') ?? 'openedAt',
+            sortDirection: query.get('sort_direction') ?? 'desc',
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+    });
+
+    const model = new AutoTraderScoutModel();
+    try {
+      model.setFilters({ source: 'all', status: 'closed', page: 0 });
+      await tick();
+      assert.equal(requests.length, 2);
+      const fallbackQuery = new URL(requests[1]!, 'http://local').searchParams;
+      assert.equal(fallbackQuery.get('status'), 'closed');
+      assert.equal(fallbackQuery.get('source'), 'all');
+      assert.equal(fallbackQuery.get('page'), '0');
+      assert.equal(fallbackQuery.get('sort_by'), 'status');
+      assert.deepEqual(
+        model.state$.value.rows.map((row) => row.status),
+        ['Won'],
+      );
+      assert.equal(model.state$.value.status, 'closed');
+      assert.equal(model.state$.value.page, 0);
+    } finally {
+      model.stop();
+      setScoutWorkerRpcRequesterForTests();
+    }
+  });
+
+  it('marks the resolved page incomplete when its bounded retry still returns no closed rows', async () => {
+    const requests: string[] = [];
+    const summary = {
+      all: {
+        total: 3,
+        open: 1,
+        resolved: 2,
+        wins: 1,
+        losses: 1,
+        flats: 0,
+        unavailable: 0,
+      },
+      live: {
+        total: 0,
+        open: 0,
+        resolved: 0,
+        wins: 0,
+        losses: 0,
+        flats: 0,
+        unavailable: 0,
+      },
+    };
+    setScoutWorkerRpcRequesterForTests((_method, path) => {
+      requests.push(path);
+      const isRetry =
+        new URL(path, 'http://local').searchParams.get('sort_by') === 'status';
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            rows: isRetry ? [] : [{ decisionId: 'open-1', status: 'Open' }],
+            summary,
+            learningRows: [],
+            symbols: [],
+            learningSymbol: null,
+            learningOutcomes: [],
+            updatedAt: 1_000,
+            source: 'all',
+            status: 'closed',
+            page: 0,
+            pageNumber: 1,
+            pageSize: 50,
+            pageCount: 1,
+            totalRows: 2,
+            hasPrevious: false,
+            hasNext: false,
+            sortBy: isRetry ? 'status' : 'openedAt',
+            sortDirection: 'desc',
+            coverage: {
+              complete: true,
+              status: 'complete',
+              targetWorkers: 1,
+              respondedWorkers: 1,
+              failedWorkers: 0,
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+    });
+
+    const model = new AutoTraderScoutModel();
+    try {
+      model.setFilters({ source: 'all', status: 'closed', page: 0 });
+      await tick();
+      assert.equal(requests.length, 2);
+      assert.equal(model.state$.value.source, 'all');
+      assert.equal(model.state$.value.status, 'closed');
+      assert.equal(model.state$.value.summary.all.resolved, 2);
+      assert.equal(model.state$.value.rows.length, 0);
+      assert.equal(model.state$.value.coverage?.complete, false);
+      assert.equal(model.state$.value.coverage?.status, 'incomplete');
+      assert.match(
+        model.state$.value.error ?? '',
+        /Resolved Scout rows unavailable after a bounded retry \(2 reported\)/,
+      );
+    } finally {
+      model.stop();
+      setScoutWorkerRpcRequesterForTests();
+    }
+  });
+
+  it('preserves positive resolved summary and marks coverage incomplete when the bounded retry fails', async () => {
+    const requests: string[] = [];
+    const summary = {
+      all: {
+        total: 3,
+        open: 1,
+        resolved: 2,
+        wins: 1,
+        losses: 1,
+        flats: 0,
+        unavailable: 0,
+      },
+      live: {
+        total: 0,
+        open: 0,
+        resolved: 0,
+        wins: 0,
+        losses: 0,
+        flats: 0,
+        unavailable: 0,
+      },
+    };
+    setScoutWorkerRpcRequesterForTests((_method, path) => {
+      requests.push(path);
+      const isRetry =
+        new URL(path, 'http://local').searchParams.get('sort_by') === 'status';
+      if (isRetry) {
+        return Promise.resolve(
+          new Response(
+            JSON.stringify({
+              error: 'resolved page worker failed',
+              coverage: {
+                complete: false,
+                status: 'incomplete',
+                targetWorkers: 1,
+                respondedWorkers: 0,
+                failedWorkers: 1,
+              },
+              workerErrors: [
+                {
+                  strategy: 'live-momentum',
+                  status: 503,
+                  error: 'timeout',
+                },
+              ],
+            }),
+            { status: 503, headers: { 'content-type': 'application/json' } },
+          ),
+        );
+      }
+      return Promise.resolve(
+        new Response(
+          JSON.stringify({
+            rows: [{ decisionId: 'open-1', status: 'Open' }],
+            summary,
+            learningRows: [],
+            symbols: [],
+            learningSymbol: null,
+            learningOutcomes: [],
+            updatedAt: 1_000,
+            source: 'all',
+            status: 'closed',
+            page: 0,
+            pageNumber: 1,
+            pageSize: 50,
+            pageCount: 1,
+            totalRows: 2,
+            hasPrevious: false,
+            hasNext: false,
+            sortBy: 'openedAt',
+            sortDirection: 'desc',
+            coverage: {
+              complete: true,
+              status: 'complete',
+              targetWorkers: 1,
+              respondedWorkers: 1,
+              failedWorkers: 0,
+            },
+          }),
+          { status: 200, headers: { 'content-type': 'application/json' } },
+        ),
+      );
+    });
+
+    const model = new AutoTraderScoutModel();
+    try {
+      model.setFilters({ source: 'all', status: 'closed', page: 0 });
+      await tick();
+      assert.equal(requests.length, 2);
+      assert.equal(model.state$.value.summary.all.resolved, 2);
+      assert.equal(model.state$.value.coverage?.complete, false);
+      assert.equal(model.state$.value.coverage?.status, 'incomplete');
+      assert.equal(
+        model.state$.value.workerErrors?.[0]?.strategy,
+        'live-momentum',
+      );
+      assert.match(
+        model.state$.value.error ?? '',
+        /Resolved Scout rows unavailable after a bounded retry \(2 reported\)/,
+      );
     } finally {
       model.stop();
       setScoutWorkerRpcRequesterForTests();

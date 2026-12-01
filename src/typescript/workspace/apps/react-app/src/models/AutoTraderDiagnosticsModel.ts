@@ -60,12 +60,16 @@ export type DecisionFunnelViewState = {
   timeRange: 'latest' | '1h' | '24h' | '7d';
   symbolFilter: string;
   strategyFilter: string;
+  profileIdFilter: string;
+  policyFilter: FunnelPolicyFilter;
   cycleFilter: string;
   selectedStage: string | null;
   scoutDetailSource?: 'planner_candidates' | 'instances' | 'outcomes';
   scoutPage?: number;
   scoutSelectedStrategy?: string;
 };
+
+export type FunnelPolicyFilter = 'all' | 'strict' | 'exploratory' | 'unknown';
 
 type ScoutPlannerPopulation = {
   requests: number;
@@ -1331,6 +1335,8 @@ const initialDecisionFunnelViewState: DecisionFunnelViewState = {
   timeRange: 'latest',
   symbolFilter: '',
   strategyFilter: '',
+  profileIdFilter: '',
+  policyFilter: 'all',
   cycleFilter: 'all',
   selectedStage: null,
   scoutDetailSource: 'planner_candidates',
@@ -1362,6 +1368,31 @@ export function candidateFunnelRecords(
       candidate,
     })),
   );
+}
+
+export function filterCandidateFunnelRecords(
+  records: readonly CandidateFunnelRecord[],
+  filters: Pick<
+    DecisionFunnelViewState,
+    'symbolFilter' | 'strategyFilter' | 'profileIdFilter' | 'policyFilter'
+  >,
+): CandidateFunnelRecord[] {
+  return records.filter(({ candidate }) => {
+    if (filters.symbolFilter && candidate.symbol !== filters.symbolFilter)
+      return false;
+    if (filters.strategyFilter && candidate.strategy !== filters.strategyFilter)
+      return false;
+    if (
+      filters.profileIdFilter &&
+      candidate.profileId !== filters.profileIdFilter
+    )
+      return false;
+    if (filters.policyFilter === 'all') return true;
+    const mode = candidate.selectionMode;
+    if (filters.policyFilter === 'unknown')
+      return mode !== 'strict' && mode !== 'exploratory';
+    return mode === filters.policyFilter;
+  });
 }
 
 function candidateSourceMode(
@@ -2222,6 +2253,7 @@ export class AutoTraderDiagnosticsModel {
   };
   private scoutFunnelRequestId = 0;
   private scoutFunnelInFlight = false;
+  private scoutFunnelRefreshPending = false;
   private scoutFunnelRunning = false;
   private scoutFunnelTimer?: ReturnType<typeof setInterval>;
   private readonly fetchScoutDecisionFunnel: (
@@ -2381,7 +2413,7 @@ export class AutoTraderDiagnosticsModel {
     this.rejectionAuditTimer = undefined;
     this.rejectionAuditRunning = false;
     this.scoutFunnelRunning = false;
-    this.scoutFunnelInFlight = false;
+    this.scoutFunnelRefreshPending = false;
     this.scoutFunnelRequestId++;
     this.persistedFunnelRunning = false;
     this.persistedFunnelInFlight = false;
@@ -2455,7 +2487,7 @@ export class AutoTraderDiagnosticsModel {
     if (sourceMode === 'scout') void this.refreshScoutDecisionFunnel();
     else {
       this.scoutFunnelRequestId++;
-      this.scoutFunnelInFlight = false;
+      this.scoutFunnelRefreshPending = false;
       if (this.funnelView.timeRange !== 'latest')
         void this.refreshPersistedAutoTraderFunnel();
     }
@@ -2526,6 +2558,14 @@ export class AutoTraderDiagnosticsModel {
 
   setStrategyFilter(strategyFilter: string) {
     this.updateFunnelView({ strategyFilter });
+  }
+
+  setProfileIdFilter(profileIdFilter: string) {
+    this.updateFunnelView({ profileIdFilter });
+  }
+
+  setPolicyFilter(policyFilter: DecisionFunnelViewState['policyFilter']) {
+    this.updateFunnelView({ policyFilter });
   }
 
   setCycleFilter(cycleFilter: string) {
@@ -2978,11 +3018,15 @@ export class AutoTraderDiagnosticsModel {
   }
 
   private async refreshScoutDecisionFunnel(skipWhenInFlight = false) {
-    if (
-      !this.scoutFunnelRunning ||
-      (skipWhenInFlight && this.scoutFunnelInFlight)
-    )
+    if (!this.scoutFunnelRunning) return;
+    if (this.scoutFunnelInFlight) {
+      if (skipWhenInFlight) return;
+      // Filter changes supersede the active query. Keep only one expensive
+      // worker fanout in flight, then issue one request for the latest view.
+      this.scoutFunnelRefreshPending = true;
+      this.scoutFunnelRequestId++;
       return;
+    }
     const requestId = ++this.scoutFunnelRequestId;
     this.scoutFunnelInFlight = true;
     const view = this.funnelView;
@@ -3015,28 +3059,32 @@ export class AutoTraderDiagnosticsModel {
       const data = parseScoutDecisionFunnel(await response.json());
       if (!data)
         throw new Error('Scout funnel response did not match its contract');
-      if (requestId !== this.scoutFunnelRequestId || !this.scoutFunnelRunning)
-        return;
-      this.scoutDecisionFunnel = {
-        status: 'available',
-        data,
-        fetchedAtMs: this.now(),
-      };
+      if (requestId === this.scoutFunnelRequestId && this.scoutFunnelRunning)
+        this.scoutDecisionFunnel = {
+          status: 'available',
+          data,
+          fetchedAtMs: this.now(),
+        };
     } catch (error) {
-      if (requestId !== this.scoutFunnelRequestId || !this.scoutFunnelRunning)
-        return;
-      this.scoutDecisionFunnel = {
-        ...previous,
-        status: previous.data ? 'stale' : 'unavailable',
-        error: error instanceof Error ? error.message : String(error),
-      };
-    }
-    if (requestId === this.scoutFunnelRequestId)
-      this.state$.next(
-        this.project(this.source.state$.value, this.scoutSource.state$.value),
-      );
-    if (requestId === this.scoutFunnelRequestId)
+      if (requestId === this.scoutFunnelRequestId && this.scoutFunnelRunning)
+        this.scoutDecisionFunnel = {
+          ...previous,
+          status: previous.data ? 'stale' : 'unavailable',
+          error: error instanceof Error ? error.message : String(error),
+        };
+    } finally {
       this.scoutFunnelInFlight = false;
+      const refreshPending =
+        this.scoutFunnelRefreshPending &&
+        this.scoutFunnelRunning &&
+        this.funnelView.sourceMode === 'scout';
+      this.scoutFunnelRefreshPending = false;
+      if (requestId === this.scoutFunnelRequestId)
+        this.state$.next(
+          this.project(this.source.state$.value, this.scoutSource.state$.value),
+        );
+      if (refreshPending) void this.refreshScoutDecisionFunnel();
+    }
   }
 
   toggleGroup(symbol: string, direction: string) {

@@ -85,7 +85,79 @@ function stateWithEvidence(): AutoTraderLearningWidgetState {
   return { ...base, evidenceRequests: evidence };
 }
 
+function request(status: string, symbol: string) {
+  return {
+    request: {
+      symbol,
+      strategy: 'live-momentum',
+      profile_id: `${symbol}-profile`,
+      regime: 'trend',
+      horizon: '1h',
+      status,
+      attempts: 1,
+      created_at_ms: 900,
+      updated_at_ms: 950,
+      next_attempt_at_ms: 1_100,
+      reason: null,
+    },
+    as_of_ms: 1_000,
+    coverage_scope: 'symbol_strategy_profile_aggregate',
+    coverage_status: 'missing',
+    gap_reason: 'No samples reported',
+    sample_count: 0,
+    effective_sample_size: 0,
+    last_sample_timestamp_ms: null,
+    last_sample_age_ms: null,
+    regime_horizon_coverage: 'unavailable',
+  };
+}
+
 describe('LearningEvidenceWidgetModel', () => {
+  it('uses authoritative request-status totals beyond the bounded detail page', () => {
+    const state = stateWithEvidence();
+    const evidence = state.evidenceRequests!;
+    evidence.total_count = 120;
+    evidence.omitted_count = 118;
+    evidence.requests = [
+      request('pending', 'BTC-USDT'),
+      request('completed', 'ETH-USDT'),
+    ];
+    evidence.status_counts = {
+      pending: 101,
+      running: 4,
+      dispatched: 10,
+      completed: 3,
+      failed: 2,
+    };
+
+    const view = projectLearningEvidenceWidget(state);
+    assert.deepEqual(view.requestStates, [
+      { status: 'pending', count: 101 },
+      { status: 'running', count: 4 },
+      { status: 'dispatched', count: 10 },
+      { status: 'completed', count: 3 },
+      { status: 'failed', count: 2 },
+    ]);
+    assert.equal(view.requests?.length, 2);
+    assert.equal(view.requestTotal, 120);
+    assert.equal(view.omittedRequests, 118);
+  });
+
+  it('does not infer global request states from an incomplete legacy detail page', () => {
+    const state = stateWithEvidence();
+    const evidence = state.evidenceRequests!;
+    evidence.total_count = 120;
+    evidence.omitted_count = 119;
+    evidence.requests = [request('pending', 'BTC-USDT')];
+    delete evidence.status_counts;
+
+    const view = projectLearningEvidenceWidget(state);
+    assert.equal(view.requestStates, null);
+    assert.equal(view.requests?.length, 1);
+    assert.equal(view.requestTotal, 120);
+    assert.equal(view.omittedRequests, 119);
+  });
+
   it('preserves duplicate source cohort rows with unique projected identities', () => {
     const state = stateWithEvidence();
     const cohort = state.evidenceRequests!.coverage_cohorts[0]!;

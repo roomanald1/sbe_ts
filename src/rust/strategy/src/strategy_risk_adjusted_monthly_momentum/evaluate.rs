@@ -152,6 +152,25 @@ mod tests {
         candidate.strategy_decision.as_mut().unwrap()["primary_level"] = serde_json::Value::Null;
         let missing_primary = StrategySignal::entry(&candidate, &parameters);
         assert!(entry_rejection_gate_measurements(&missing_primary).is_empty());
+
+        candidate.strategy_decision = Some(serde_json::json!({
+            "observed_close":null,
+            "primary_level":1.15,
+            "btc_gate_required":false,
+            "strategy_order_size_multiplier":0.5,
+            "monthly_anchor_close_time_ms":1,
+            "cross_sectional_metric_value":10.0,
+            "cross_sectional_threshold":5.0
+        }));
+        let missing_close = StrategySignal::entry(&candidate, &parameters);
+        let measurement = entry_rejection_gate_measurements(&missing_close)
+            .into_iter()
+            .find(|gate| gate.gate_id == "own_primary_sma")
+            .unwrap();
+        assert_eq!(measurement.observed, None);
+        assert_eq!(measurement.operator, ">");
+        assert_eq!(measurement.required, 1.15);
+        assert_eq!(measurement.status, "unavailable");
     }
 
     #[test]
@@ -209,6 +228,26 @@ mod tests {
             evaluate(&StrategySignal::entry(&no_anchor, &parameters)).unwrap(),
             StrategyDecision::Reject
         );
+    }
+
+    #[test]
+    fn primary_sma_entry_is_strictly_above_at_the_boundary() {
+        let parameters = BTreeMap::new();
+        for (close, expected) in [
+            (99.99, StrategyDecision::Reject),
+            (100.0, StrategyDecision::Reject),
+            (100.01, StrategyDecision::Enter),
+        ] {
+            let mut candidate = signal("risk-adjusted-monthly-momentum", true);
+            let features = candidate.strategy_decision.as_mut().unwrap();
+            features["observed_close"] = serde_json::json!(close);
+            features["primary_level"] = serde_json::json!(100.0);
+            assert_eq!(
+                evaluate(&StrategySignal::entry(&candidate, &parameters)).unwrap(),
+                expected,
+                "close {close} against primary SMA 100.0"
+            );
+        }
     }
 }
 

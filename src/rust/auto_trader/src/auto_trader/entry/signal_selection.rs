@@ -102,6 +102,27 @@ fn validated_strategy_evidence(signal: &Signal) -> bool {
     true
 }
 
+fn strict_strategy_entry_is_valid(signal: &Signal, now_seconds: u64) -> bool {
+    strict_strategy_entry_rejection(signal, now_seconds).is_none()
+}
+
+pub(in crate::auto_trader) fn strict_strategy_entry_rejection(
+    signal: &Signal,
+    now_seconds: u64,
+) -> Option<String> {
+    let Some(strategy) = signal.strategy.as_deref().and_then(Strategy::from_name) else {
+        return Some("walk_forward_strategy_missing".into());
+    };
+    // Dated carry and bearish portfolio reductions use their own specific
+    // execution contract rather than the walk-forward entry certificate.
+    if strategy.is_dated_carry()
+        || (is_portfolio_rebalance_signal(signal, Some(strategy)) && signal.direction == "bearish")
+    {
+        return None;
+    }
+    validated_strategy_entry_edge_at(signal, strategy, now_seconds.saturating_mul(1_000)).err()
+}
+
 fn validated_scout_lower_bound(signal: &Signal) -> f64 {
     signal
         .strategy_decision
@@ -136,13 +157,13 @@ fn select_cycle_signal<'a>(
             signal.strategy_candidate
                 && !is_live_scout_only_signal(signal)
                 && passes_pullback_confirmation(signal)
-                && (signal
+                && signal
                     .strategy
                     .as_deref()
                     .and_then(Strategy::from_name)
                     .is_none_or(|strategy| {
                         !strategy.is_live_insight() || validated_strategy_evidence(signal)
-                    }))
+                    })
                 && signal
                     .strategy_decision
                     .as_ref()
@@ -184,11 +205,16 @@ fn select_cycle_signal<'a>(
         (None, Some(live)) => Some(live),
         (None, None) => None,
     };
-    if let Some(signal) = preferred {
+    if let Some(signal) =
+        preferred.filter(|signal| strict_strategy_entry_is_valid(signal, input.now))
+    {
         return Ok(CycleSignalSelection {
             signal,
             exploratory: false,
-            eligible_candidate_count: eligible_candidates.len(),
+            eligible_candidate_count: eligible_candidates
+                .iter()
+                .filter(|candidate| strict_strategy_entry_is_valid(candidate, input.now))
+                .count(),
         });
     }
     let strength_qualified = fresh_directional
@@ -227,7 +253,7 @@ fn select_cycle_signal<'a>(
         .iter()
         .copied()
         .filter(|signal| {
-            validated_strategy_evidence(signal)
+            strict_strategy_entry_is_valid(signal, input.now)
                 && signal.strength.is_finite()
                 && signal.strength
                     >= VALIDATED_STRATEGY_STRENGTH_FLOOR * risk_floor_scale(risk_appetite)
@@ -254,12 +280,13 @@ fn select_cycle_signal<'a>(
             if is_live_scout_only_signal(signal) {
                 return false;
             }
-            let named_strategy = signal
-                .strategy
-                .as_deref()
-                .and_then(Strategy::from_name)
-                .is_some();
-            (!named_strategy || validated_strategy_evidence(signal))
+            let requires_strict_certificate = signal.strategy_candidate
+                || signal
+                    .strategy
+                    .as_deref()
+                    .and_then(Strategy::from_name)
+                    .is_some();
+            (!requires_strict_certificate || strict_strategy_entry_is_valid(signal, input.now))
                 && (signal.strategy.is_some() || signal.strategy_candidate)
         })
         .collect::<Vec<_>>();
@@ -314,11 +341,11 @@ fn select_cycle_signal<'a>(
                             .is_some_and(|strategy| strategy.is_live_insight())))
         })
         .collect::<Vec<_>>();
-    if let Some(signal) = exploratory_candidates
-        .iter()
-        .copied()
-        .max_by(|a, b| (a.strength * a.score.abs()).total_cmp(&(b.strength * b.score.abs())))
-    {
+    if let Some(signal) = exploratory_candidates.iter().copied().max_by(|a, b| {
+        a.strategy_candidate
+            .cmp(&b.strategy_candidate)
+            .then_with(|| (a.strength * a.score.abs()).total_cmp(&(b.strength * b.score.abs())))
+    }) {
         return Ok(CycleSignalSelection {
             signal,
             exploratory: true,
@@ -407,7 +434,9 @@ mod signal_selection_behavior_tests {
 
     #[test]
     fn daily_strategy_candidates_take_priority_and_pullback_strategies_require_counter_momentum() {
-        let daily = signal(0.2, 0.2, Some("donchian-20-btc200"), true);
+        // This legacy strategy candidate has no full strict certificate, but
+        // it must independently meet the configured exploratory score floor.
+        let daily = signal(0.2, 0.4, Some("donchian-20-btc200"), true);
         let live = signal(0.9, 0.9, None, false);
         let signals = vec![daily.clone(), live.clone()];
         let fresh = vec![&daily, &live];
@@ -416,8 +445,8 @@ mod signal_selection_behavior_tests {
             .unwrap_or_else(|_| panic!("expected signal selection to succeed"));
         assert_eq!(selected.signal.symbol, "BTC-USDT");
         assert!(selected.signal.strategy_candidate);
-        assert!(!selected.exploratory);
-        assert_eq!(selected.eligible_candidate_count, 1);
+        assert!(selected.exploratory);
+        assert_eq!(selected.eligible_candidate_count, 2);
 
         let mut pullback = signal(0.9, 0.9, Some("live-order-book"), false);
         assert!(needs_pullback_confirmation(&pullback));
@@ -450,7 +479,7 @@ mod signal_selection_behavior_tests {
 
         assert_eq!(result.signal.strategy.as_deref(), Some("trend-50-200"));
         assert_eq!(result.eligible_candidate_count, 2);
-        assert!(!result.exploratory);
+        assert!(result.exploratory);
     }
 
     #[test]
@@ -529,7 +558,7 @@ mod signal_selection_behavior_tests {
         let selected = select_cycle_signal(input(&no_evidence, &signals, &fresh, 50.0))
             .unwrap_or_else(|_| panic!("positive mixed evidence should permit exploration"));
         assert_eq!(selected.signal.symbol, mixed.symbol);
-        assert!(!selected.exploratory);
+        assert!(selected.exploratory);
         assert_eq!(selected.eligible_candidate_count, 1);
     }
 
@@ -557,7 +586,7 @@ mod signal_selection_behavior_tests {
         let selected = select_cycle_signal(input(&dashboard, &signals, &fresh, 50.0))
             .unwrap_or_else(|_| panic!("validated strategy should pass its relaxed profile floor"));
         assert_eq!(selected.signal.symbol, candidate.symbol);
-        assert!(!selected.exploratory);
+        assert!(selected.exploratory);
         assert_eq!(selected.eligible_candidate_count, 1);
     }
 }

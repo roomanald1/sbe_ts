@@ -12,6 +12,7 @@ import {
   projectStrategyOutcomeHistory,
   projectScoutOutcomeCounts,
   projectStrategyPerformanceOutcomeWindow,
+  STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS,
   type StrategyPerformanceSources,
   type StrategyPerformanceStorage,
   summarizeStrategyOutcomeEvidence,
@@ -60,6 +61,29 @@ test('empty outcomes remain zero evidence and never imply reconciliation', () =>
     unknownSourceRows: 0,
     independentReconciliation: 'not-provided-by-outcomes-contract',
   });
+});
+
+test('unavailable financial metrics name their missing authoritative evidence', () => {
+  assert.match(
+    STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS.reconciledNetPnl,
+    /independent closed-trade reconciliation.*entry and exit fills and fee schedules/,
+  );
+  assert.match(
+    STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS.winRate,
+    /reconciled net outcome classifications/,
+  );
+  assert.match(
+    STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS.profitFactor,
+    /reconciled net profit and loss totals with execution costs/,
+  );
+  assert.match(
+    STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS.expectancyR,
+    /source-backed initial risk denominator/,
+  );
+  assert.match(
+    STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS.effectiveSampleSize,
+    /independence and correlation validation certificate/,
+  );
 });
 
 test('performance time windows use close timestamps and expose omitted timestamp rows', () => {

@@ -767,13 +767,16 @@ async fn get_scout_outcomes(
         query.sort_by.as_deref().unwrap_or(""),
         query.sort_direction.as_deref().unwrap_or(""),
     );
-    let mut cache = service.scout_outcomes_cache.lock().await;
-    let cache_ttl = std::time::Duration::from_secs(30);
-    cache.retain(|_, (created, _)| created.elapsed() < cache_ttl);
-    if let Some((_, bytes)) = cache.get(&cache_key) {
+    let cached = cached_scout_outcomes_response(
+        &service.scout_outcomes_cache,
+        &cache_key,
+        std::time::Duration::from_secs(30),
+    )
+    .await;
+    if let Some(bytes) = cached {
         return axum::response::Response::builder()
             .header(axum::http::header::CONTENT_TYPE, "application/json")
-            .body(axum::body::Body::from(bytes.clone()))
+            .body(axum::body::Body::from(bytes))
             .expect("valid cached Scout outcomes response");
     }
     let now = scout_now_ms();
@@ -966,6 +969,10 @@ async fn get_scout_outcomes(
     let body = serde_json::to_vec(&json!({"rows":page_rows,"summary":{"all":all_summary,"live":live_summary},"learningRows":visible_learning_rows,"learningOutcomes":learning_outcomes,"pendingParameterProbes":pending_parameter_probes,"symbols":symbols,"learningSymbol":requested_symbol,"updatedAt":now,"source":source,"status":status.unwrap_or("all"),"sortBy":sort_by,"sortDirection":if descending {"desc"} else {"asc"},"page":page,"pageSize":page_size,"pageCount":page_count,"totalRows":total,"pageNumber":page+1,"hasPrevious":page>0,"hasNext":page+1<page_count}))
         .unwrap_or_default();
     let bytes = axum::body::Bytes::from(body);
+    // SQLite report construction is intentionally outside the shared cache
+    // lock. Concurrent pages/filters must not queue behind a full durable
+    // Scout scan just to check or populate unrelated cache entries.
+    let mut cache = service.scout_outcomes_cache.lock().await;
     cache_scout_outcomes_response(&mut cache, cache_key, bytes.clone());
     axum::response::Response::builder()
         .header(axum::http::header::CONTENT_TYPE, "application/json")
@@ -1626,6 +1633,11 @@ async fn get_scout_replay_outcomes(
                 error.to_string(),
             )
         })?;
+    let mut source_lineage = scout_source_lineage(&service.scout.path, "outcomes");
+    let source_history_complete = source_lineage["archiveCoverageComplete"] == true
+        && source_lineage["sourceEventCount"].as_u64() == Some(total_records as u64)
+        && source_lineage["sourceRecordCount"].as_u64() == Some(total_records as u64);
+    let outcome_cursors = source_lineage["recordCursors"].clone();
     let decision_ids = outcomes
         .iter()
         .map(|(_, outcome)| outcome.decision_id.as_str())
@@ -1638,7 +1650,7 @@ async fn get_scout_replay_outcomes(
             )
         })?;
     let page_start = page.saturating_mul(page_size).min(total_records);
-    let replay_outcomes = outcomes
+    let mut replay_outcomes = outcomes
         .iter()
         .take(page_size)
         .map(|(record_key, outcome)| {
@@ -1650,6 +1662,13 @@ async fn get_scout_replay_outcomes(
             )
         })
         .collect::<Vec<_>>();
+    for outcome in &mut replay_outcomes {
+        let key = outcome["outcome_id"].as_str().unwrap_or_default();
+        outcome["source_cursor"] = outcome_cursors[key].clone();
+    }
+    source_lineage
+        .as_object_mut()
+        .map(|lineage| lineage.remove("recordCursors"));
     let before_origin_records = query.origin_at_ms.map(|origin| {
         outcomes
             .iter()
@@ -1683,8 +1702,8 @@ async fn get_scout_replay_outcomes(
         "source": "scout_records.outcomes",
         "ordering": "evaluated_timestamp_ms_asc_then_record_key_asc",
         "coverage": {
-            "status": if malformed_records == 0 && page == 0 && replay_outcomes.len() == total_records { "complete" } else { "incomplete" },
-            "complete": malformed_records == 0 && page == 0 && replay_outcomes.len() == total_records,
+            "status": if malformed_records == 0 && source_history_complete { "complete" } else { "incomplete" },
+            "complete": malformed_records == 0 && source_history_complete,
             "totalDurableRecords": total_records,
             "returnedRecords": replay_outcomes.len(),
             "page": page,
@@ -1701,6 +1720,7 @@ async fn get_scout_replay_outcomes(
             "feeRateAndNetReturnReportedRecords": fee_rate_and_net_return_records,
             "explicitCostBreakdownRecords": explicit_cost_breakdown_records,
             "explicitCostBreakdown": explicit_cost_breakdown_records == replay_outcomes.len(),
+            "sourceLineage": source_lineage,
         },
         "outcomes": replay_outcomes,
     })))
@@ -1716,6 +1736,8 @@ async fn get_scout_replay_searches(
                 error.to_string(),
             )
         })?;
+    let mut source_lineage = scout_source_lineage(&service.scout.path, "scout_search_ledger");
+    let search_cursors = source_lineage["recordCursors"].clone();
     let complete = malformed_records == 0 && searches.len() == total_records;
     let first_as_of_timestamp_ms = searches
         .first()
@@ -1726,9 +1748,13 @@ async fn get_scout_replay_searches(
         .map(|(record_key, search)| {
             let mut value = serde_json::to_value(search).unwrap_or(Value::Null);
             value["search_id"] = json!(record_key);
+            value["source_cursor"] = search_cursors[record_key.as_str()].clone();
             value
         })
         .collect::<Vec<_>>();
+    source_lineage
+        .as_object_mut()
+        .map(|lineage| lineage.remove("recordCursors"));
     Ok(axum::Json(json!({
         "datasetVersion": 1,
         "source": "scout_records.scout_search_ledger",
@@ -1742,8 +1768,127 @@ async fn get_scout_replay_searches(
             "firstAsOfTimestampMs": first_as_of_timestamp_ms,
             "lastAsOfTimestampMs": last_as_of_timestamp_ms,
             "runtimeCacheLimit": MAX_CACHED_SCOUT_SEARCH_LEDGER,
+            "sourceLineage": source_lineage,
         },
         "searches": searches,
+    })))
+}
+
+async fn get_scout_replay_instances(
+    State(service): State<ServiceState>,
+    query: axum::extract::Query<ScoutReplayQuery>,
+) -> Result<axum::Json<Value>, (axum::http::StatusCode, String)> {
+    const DEFAULT_PAGE_SIZE: usize = 25;
+    const MAX_PAGE_SIZE: usize = 100;
+    let page = query.page.unwrap_or_default();
+    let page_size = query
+        .page_size
+        .unwrap_or(DEFAULT_PAGE_SIZE)
+        .clamp(1, MAX_PAGE_SIZE);
+    let source_lineage = scout_source_lineage(&service.scout.path, "scout_instances");
+    let connection = open_scout_read_connection(&service.scout.path).map_err(|error| {
+        (
+            axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+            error.to_string(),
+        )
+    })?;
+    let total_records: usize = connection
+        .query_row(
+            "SELECT COUNT(*) FROM scout_records r WHERE r.collection='scout_instances' AND EXISTS (SELECT 1 FROM scout_source_history_events e WHERE e.collection=r.collection AND e.record_key=r.record_key AND e.operation='insert')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .map_err(|error| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                error.to_string(),
+            )
+        })?
+        .max(0) as usize;
+    let mut statement = connection
+        .prepare(
+            "SELECT r.record_key,r.payload,(SELECT MIN(e.source_cursor) FROM scout_source_history_events e WHERE e.collection=r.collection AND e.record_key=r.record_key AND e.operation='insert'),(SELECT COUNT(*) FROM scout_source_history_events e WHERE e.collection=r.collection AND e.record_key=r.record_key) FROM scout_records r WHERE r.collection='scout_instances' AND EXISTS (SELECT 1 FROM scout_source_history_events e WHERE e.collection=r.collection AND e.record_key=r.record_key AND e.operation='insert') ORDER BY r.record_key LIMIT ?1 OFFSET ?2",
+        )
+        .map_err(|error| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                error.to_string(),
+            )
+        })?;
+    let offset = page.saturating_mul(page_size).min(i64::MAX as usize) as i64;
+    let page_rows = statement
+        .query_map(rusqlite::params![page_size as i64, offset], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, Option<i64>>(2)?,
+                row.get::<_, i64>(3)?,
+            ))
+        })
+        .map_err(|error| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                error.to_string(),
+            )
+        })?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|error| {
+            (
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                error.to_string(),
+            )
+        })?;
+    let source_epoch = source_lineage["sourceEpoch"].as_str().unwrap_or_default();
+    let mut malformed_records = 0usize;
+    let instances = page_rows
+        .into_iter()
+        .filter_map(|(record_key, payload, source_cursor, revision_count)| {
+            let mut instance: Value = match serde_json::from_str::<Value>(&payload) {
+                Ok(value) if value.is_object() => compact_scout_instance(&value),
+                _ => {
+                    malformed_records += 1;
+                    return None;
+                }
+            };
+            if source_epoch.is_empty() || source_cursor.is_none() || revision_count == 0 {
+                malformed_records += 1;
+                return None;
+            }
+            if let Some(fields) = instance.as_object_mut() {
+                // Each outcome owns the exact quote-path observations used to
+                // compute its modeled return. The instance census carries only
+                // decision, source, profile, and capital identity so pagination
+                // stays bounded and does not duplicate every quote path.
+                fields.remove("scout_markout_observations");
+            }
+            let source_cursor = source_cursor.unwrap_or_default().max(0) as u64;
+            instance["decision_id"] = json!(record_key);
+            instance["source_epoch"] = json!(source_epoch);
+            instance["source_cursor"] = json!(source_cursor);
+            instance["source_event_id"] = json!(format!("{source_epoch}|{source_cursor}"));
+            instance["source_revision_count"] = json!(revision_count);
+            Some(instance)
+        })
+        .collect::<Vec<_>>();
+    let complete = source_lineage["archiveCoverageComplete"] == true
+        && source_lineage["sourceRecordCount"].as_u64() == Some(total_records as u64)
+        && malformed_records == 0;
+    Ok(axum::Json(json!({
+        "datasetVersion": 1,
+        "source": "scout_records.scout_instances",
+        "ordering": "record_key_ascending",
+        "coverage": {
+            "status": if complete { "complete" } else { "incomplete" },
+            "complete": complete,
+            "totalDurableRecords": total_records,
+            "returnedRecords": instances.len(),
+            "page": page,
+            "pageSize": page_size,
+            "hasMore": offset.saturating_add(page_size as i64) < total_records as i64,
+            "malformedRecords": malformed_records,
+            "sourceLineage": source_lineage,
+        },
+        "instances": instances,
     })))
 }
 
@@ -1761,18 +1906,18 @@ fn load_scout_replay_outcome_page(
     let connection = open_scout_read_connection(path)?;
     let total_records: usize = connection
         .query_row(
-            "SELECT COUNT(*) FROM scout_records WHERE collection='outcomes'",
+            "SELECT COUNT(*) FROM scout_records r WHERE r.collection='outcomes' AND EXISTS (SELECT 1 FROM scout_source_history_events e WHERE e.collection=r.collection AND e.record_key=r.record_key AND e.operation='insert')",
             [],
             |row| row.get::<_, i64>(0),
         )?
         .max(0) as usize;
     let (first_timestamp_ms, last_timestamp_ms): (Option<i64>, Option<i64>) = connection.query_row(
-        "SELECT MIN(CASE WHEN json_valid(payload) THEN CAST(json_extract(payload, '$.evaluated_timestamp_ms') AS INTEGER) END), MAX(CASE WHEN json_valid(payload) THEN CAST(json_extract(payload, '$.evaluated_timestamp_ms') AS INTEGER) END) FROM scout_records WHERE collection='outcomes'",
+        "SELECT MIN(CASE WHEN json_valid(r.payload) THEN CAST(json_extract(r.payload, '$.evaluated_timestamp_ms') AS INTEGER) END), MAX(CASE WHEN json_valid(r.payload) THEN CAST(json_extract(r.payload, '$.evaluated_timestamp_ms') AS INTEGER) END) FROM scout_records r WHERE r.collection='outcomes' AND EXISTS (SELECT 1 FROM scout_source_history_events e WHERE e.collection=r.collection AND e.record_key=r.record_key AND e.operation='insert')",
         [],
         |row| Ok((row.get(0)?, row.get(1)?)),
     )?;
     let mut statement = connection.prepare(
-        "SELECT record_key, payload FROM scout_records WHERE collection='outcomes' ORDER BY CASE WHEN json_valid(payload) THEN CAST(json_extract(payload, '$.evaluated_timestamp_ms') AS INTEGER) ELSE 0 END, record_key LIMIT ?1 OFFSET ?2",
+        "SELECT r.record_key, r.payload FROM scout_records r WHERE r.collection='outcomes' AND EXISTS (SELECT 1 FROM scout_source_history_events e WHERE e.collection=r.collection AND e.record_key=r.record_key AND e.operation='insert') ORDER BY CASE WHEN json_valid(r.payload) THEN CAST(json_extract(r.payload, '$.evaluated_timestamp_ms') AS INTEGER) ELSE 0 END, r.record_key LIMIT ?1 OFFSET ?2",
     )?;
     let offset = page.saturating_mul(page_size).min(i64::MAX as usize) as i64;
     let rows = statement.query_map(rusqlite::params![page_size as i64, offset], |row| {
@@ -1831,13 +1976,13 @@ fn load_all_scout_searches(
     let connection = open_scout_read_connection(path)?;
     let total_records: usize = connection
         .query_row(
-            "SELECT COUNT(*) FROM scout_records WHERE collection='scout_search_ledger'",
+            "SELECT COUNT(*) FROM scout_records r WHERE r.collection='scout_search_ledger' AND EXISTS (SELECT 1 FROM scout_source_history_events e WHERE e.collection=r.collection AND e.record_key=r.record_key AND e.operation='insert')",
             [],
             |row| row.get::<_, i64>(0),
         )?
         .max(0) as usize;
     let mut statement = connection.prepare(
-        "SELECT record_key, payload FROM scout_records WHERE collection='scout_search_ledger' ORDER BY CASE WHEN json_valid(payload) THEN CAST(json_extract(payload, '$.as_of_timestamp_ms') AS INTEGER) ELSE 0 END, record_key",
+        "SELECT r.record_key, r.payload FROM scout_records r WHERE r.collection='scout_search_ledger' AND EXISTS (SELECT 1 FROM scout_source_history_events e WHERE e.collection=r.collection AND e.record_key=r.record_key AND e.operation='insert') ORDER BY CASE WHEN json_valid(r.payload) THEN CAST(json_extract(r.payload, '$.as_of_timestamp_ms') AS INTEGER) ELSE 0 END, r.record_key",
     )?;
     let rows = statement.query_map([], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
@@ -1861,6 +2006,165 @@ fn load_all_scout_searches(
         }
     }
     Ok((searches, total_records, malformed_records))
+}
+
+/// Read the append-only per-worker Scout source ledger. A legacy database that
+/// predates the ledger, a mutated/deleted source row, or an event sequence gap
+/// cannot claim a complete archive census.
+fn scout_source_lineage(path: &std::path::Path, collection: &str) -> Value {
+    let unavailable = || {
+        json!({
+            "schemaVersion": 1,
+            "status": "unavailable",
+            "sourceEpoch": null,
+            "sourceCursorStart": null,
+            "sourceCursorEnd": null,
+            "archiveCoverageComplete": false,
+            "archivedRecordsUnscanned": null,
+            "archivedRecordsUnavailable": null,
+            "reason": "source_epoch_cursor_archive_ledger_unavailable",
+            "recordCursors": {},
+        })
+    };
+    if !matches!(
+        collection,
+        "outcomes" | "scout_search_ledger" | "scout_instances"
+    ) {
+        return unavailable();
+    }
+    let Ok(connection) = open_scout_read_connection(path) else {
+        return unavailable();
+    };
+    let metadata = connection.query_row(
+        "SELECT source_epoch, initialized_at_ms, untracked_legacy_records FROM scout_source_history_metadata WHERE id=1",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, i64>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        },
+    );
+    let (source_epoch, history_start_at_ms, legacy_records) = match metadata {
+        Ok(value) => value,
+        Err(_) => return unavailable(),
+    };
+    let event_stats = connection.query_row(
+        "SELECT MIN(source_cursor), MAX(source_cursor), COUNT(*), SUM(operation='insert'), SUM(operation='update'), SUM(operation='delete'), COUNT(DISTINCT CASE WHEN operation='insert' THEN record_key END) FROM scout_source_history_events WHERE collection=?1",
+        [collection],
+        |row| {
+            Ok((
+                row.get::<_, Option<i64>>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, Option<i64>>(3)?.unwrap_or_default(),
+                row.get::<_, Option<i64>>(4)?.unwrap_or_default(),
+                row.get::<_, Option<i64>>(5)?.unwrap_or_default(),
+                row.get::<_, i64>(6)?,
+            ))
+        },
+    );
+    let Ok((
+        source_cursor_start,
+        source_cursor_end,
+        event_count,
+        insert_count,
+        update_count,
+        delete_count,
+        unique_insert_records,
+    )) = event_stats
+    else {
+        return unavailable();
+    };
+    let current_records = connection.query_row(
+        "SELECT COUNT(*) FROM scout_records r WHERE r.collection=?1 AND EXISTS (SELECT 1 FROM scout_source_history_events e WHERE e.collection=r.collection AND e.record_key=r.record_key AND e.operation='insert')",
+        [collection],
+        |row| row.get::<_, i64>(0),
+    );
+    let Ok(current_records) = current_records else {
+        return unavailable();
+    };
+    let cursor_stats = connection.query_row(
+        "SELECT MIN(source_cursor), MAX(source_cursor), COUNT(*) FROM scout_source_history_events",
+        [],
+        |row| {
+            Ok((
+                row.get::<_, Option<i64>>(0)?,
+                row.get::<_, Option<i64>>(1)?,
+                row.get::<_, i64>(2)?,
+            ))
+        },
+    );
+    let Ok((all_start, all_end, all_count)) = cursor_stats else {
+        return unavailable();
+    };
+    let sequence_watermark = connection.query_row(
+        "SELECT seq FROM sqlite_sequence WHERE name='scout_source_history_events'",
+        [],
+        |row| row.get::<_, i64>(0),
+    );
+    let sequence_watermark = sequence_watermark.ok();
+    let source_cursor_sequence_complete = if all_count == 0 {
+        sequence_watermark.unwrap_or_default() == 0
+    } else {
+        all_start == Some(1)
+            && all_end == sequence_watermark
+            && all_start
+                .zip(all_end)
+                .is_some_and(|(start, end)| end - start + 1 == all_count)
+    };
+    let updates_are_source_versions = collection == "scout_instances";
+    let collection_records_complete = (updates_are_source_versions || update_count == 0)
+        && delete_count == 0
+        && insert_count == current_records
+        && unique_insert_records == current_records;
+    let archive_complete = source_cursor_sequence_complete && collection_records_complete;
+    let record_cursors = connection
+        .prepare(
+            "SELECT record_key, MIN(source_cursor) FROM scout_source_history_events WHERE collection=?1 AND operation='insert' GROUP BY record_key",
+        )
+        .and_then(|mut statement| {
+            let rows = statement.query_map([collection], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })?;
+            rows.collect::<Result<Vec<_>, rusqlite::Error>>()
+        })
+        .map(|pairs| {
+            pairs
+                .into_iter()
+                .map(|(key, value)| (key, json!(value)))
+                .collect::<serde_json::Map<_, _>>()
+        })
+        .unwrap_or_default();
+    let known_unavailable = legacy_records.max(0) + update_count.max(0) + delete_count.max(0);
+    let archived_records_unavailable = if archive_complete {
+        json!(0)
+    } else if known_unavailable > 0 {
+        json!(known_unavailable as u64)
+    } else {
+        Value::Null
+    };
+    json!({
+        "schemaVersion": 1,
+        "status": if archive_complete { "complete" } else { "partial" },
+        "sourceEpoch": source_epoch,
+        "sourceCursorStart": source_cursor_start,
+        "sourceCursorEnd": source_cursor_end,
+        "snapshotMaxCursor": all_end,
+        "archiveCoverageComplete": archive_complete,
+        "archivedRecordsUnscanned": if archive_complete { json!(0) } else { Value::Null },
+        "archivedRecordsUnavailable": archived_records_unavailable,
+        "sourceEventCount": event_count,
+        "sourceInsertCount": insert_count,
+        "sourceRecordCount": current_records,
+        "sourceUpdates": update_count,
+        "sourceDeletes": delete_count,
+        "historyStartAtMs": history_start_at_ms,
+        "legacyRecordsExcluded": legacy_records,
+        "sourceCursorSequenceComplete": source_cursor_sequence_complete,
+        "recordCursors": record_cursors,
+    })
 }
 
 fn replay_outcome_payload(
@@ -1956,6 +2260,24 @@ fn replay_outcome_payload(
         })
         .into();
     payload["cost_breakdown"] = cost_breakdown.clone().unwrap_or(Value::Null);
+    payload["scout_portfolio_configuration"] = instance
+        .and_then(validated_scout_portfolio_configuration)
+        .unwrap_or(Value::Null);
+    if cost_breakdown.as_ref().is_some_and(|cost| {
+        cost["includesAllExecutionCosts"] == true
+            && cost["modeledNetReturnPercent"].as_f64().is_some()
+    }) {
+        payload["markoutSimulatedNetPnlUsd"] = payload["simulated_net_pnl_usd"].clone();
+        payload["simulated_net_pnl_usd"] = Value::Null;
+        payload["net_return_percent"] = cost_breakdown
+            .as_ref()
+            .map(|cost| cost["modeledNetReturnPercent"].clone())
+            .unwrap_or(Value::Null);
+        payload["return_currency"] = cost_breakdown
+            .as_ref()
+            .map(|cost| cost["feeCurrency"].clone())
+            .unwrap_or(Value::Null);
+    }
     payload["eligibility"] = json!({
         "status": eligibility_status,
         "eligibleBeforeOrigin": eligible_before_origin,
@@ -1970,11 +2292,40 @@ fn replay_outcome_payload(
     payload
 }
 
+fn validated_scout_portfolio_configuration(instance: &Value) -> Option<Value> {
+    let configuration = instance.get("scout_portfolio_configuration")?;
+    let capital_usd = configuration["capitalUsd"].as_f64()?;
+    let max_active_positions = configuration["maxActivePositions"].as_u64()?;
+    let max_sample_notional_usd = configuration["maxSampleNotionalUsd"].as_f64()?;
+    let declared_config = &configuration["configuration"];
+    let hash = configuration["configHash"].as_str()?;
+    let serialized_config = serde_json::to_vec(declared_config).ok()?;
+    let expected_hash = format!(
+        "sha256:{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(&serialized_config)
+    );
+    let expected_capital = max_active_positions as f64 * max_sample_notional_usd;
+    (configuration["schemaVersion"] == 1
+        && configuration["status"] == "complete"
+        && configuration["capitalModel"] == "max_active_positions_x_max_sample_notional_usd_v1"
+        && hash == expected_hash
+        && max_active_positions > 0
+        && max_sample_notional_usd.is_finite()
+        && max_sample_notional_usd > 0.0
+        && capital_usd.is_finite()
+        && capital_usd > 0.0
+        && capital_usd == expected_capital
+        && declared_config["max_active_positions"].as_u64() == Some(max_active_positions)
+        && declared_config["max_sample_notional"].as_f64() == Some(max_sample_notional_usd))
+    .then(|| configuration.clone())
+}
+
 fn scout_replay_cost_breakdown(
     outcome: &ScoutOutcomeRequest,
     instance: Option<&Value>,
 ) -> Option<Value> {
-    let observations = instance?.get("scout_markout_observations")?.as_array()?;
+    let instance = instance?;
+    let observations = instance.get("scout_markout_observations")?.as_array()?;
     let observation = if let Some(horizon) = outcome
         .exit_scenario
         .strip_prefix("horizon-")
@@ -1989,36 +2340,222 @@ fn scout_replay_cost_breakdown(
             .iter()
             .find(|observation| observation["kind"] == "strategy_exit")?
     };
-    let (gross_return_percent, net_return_percent) = match instance?["direction"].as_str()? {
-        "bullish" => (
-            observation["long_gross_percent"].as_f64(),
-            observation["long_net_percent"].as_f64(),
-        ),
-        "bearish" => (
-            observation["short_gross_percent"].as_f64(),
-            observation["short_net_percent"].as_f64(),
-        ),
+    let net_return_percent = match instance["direction"].as_str()? {
+        "bullish" => observation["long_net_percent"].as_f64(),
+        "bearish" => observation["short_net_percent"].as_f64(),
+        _ => return None,
+    };
+    let markout_gross_return_percent = match instance["direction"].as_str()? {
+        "bullish" => observation["long_gross_percent"].as_f64(),
+        "bearish" => observation["short_gross_percent"].as_f64(),
         _ => return None,
     };
     let scout_path_evidence = observation.get("scout_path_evidence").cloned().unwrap_or_else(|| json!({"schema_version":1,"status":"unknown","reason":"legacy_markout_missing_path_evidence","maximum_favorable_excursion_percent":null,"maximum_adverse_excursion_percent":null}));
-    let executable_path_complete = scout_path_evidence["schema_version"] == 1
-        && scout_path_evidence["status"] == "complete"
-        && scout_path_evidence["complete"] == true;
+    let quote_path = &observation["sourceQuotePath"];
+    let entry_quote = &quote_path["entryQuote"];
+    let exit_quote = &quote_path["exitQuote"];
+    let quote_fx_path = &observation["quoteFxPath"];
+    let entry_fx_quote = &quote_fx_path["entryQuote"];
+    let exit_fx_quote = &quote_fx_path["exitQuote"];
+    let quote_event_complete = |quote: &Value| {
+        quote["sourceSystem"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+            && quote["sourceEpoch"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+            && quote["sourceCursor"]
+                .as_u64()
+                .is_some_and(|cursor| cursor > 0)
+            && quote["sourceRecordId"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+            && quote["timestampMs"].as_u64().is_some()
+            && quote["bid"]
+                .as_f64()
+                .is_some_and(|value| value.is_finite() && value > 0.0)
+            && quote["ask"].as_f64().is_some_and(|value| {
+                value.is_finite() && value >= quote["bid"].as_f64().unwrap_or_default()
+            })
+    };
+    let source_path_complete = quote_path["schemaVersion"] == 1
+        && quote_path["status"] == "complete"
+        && quote_path["symbol"] == outcome.symbol
+        && quote_path["sourceSystem"] == "paper_exchange.market_mark_evidence"
+        && quote_event_complete(entry_quote)
+        && quote_event_complete(exit_quote)
+        && entry_quote["sourceEpoch"] == exit_quote["sourceEpoch"]
+        && entry_quote["timestampMs"]
+            .as_u64()
+            .zip(exit_quote["timestampMs"].as_u64())
+            .is_some_and(|(entry, exit)| entry <= exit)
+        && quote_path["coverage"]["sourceEpoch"] == entry_quote["sourceEpoch"]
+        && quote_path["coverage"]["sourceCursorStart"]
+            .as_u64()
+            .zip(quote_path["coverage"]["sourceCursorEnd"].as_u64())
+            .is_some_and(|(start, end)| start <= end)
+        && quote_path["coverage"]["eventCount"]
+            .as_u64()
+            .is_some_and(|count| count > 0)
+        && quote_path["coverage"]["maximumGapMs"]
+            .as_u64()
+            .zip(
+                quote_path["coverage"]["sampleIntervalMs"]
+                    .as_u64()
+                    .zip(quote_path["coverage"]["freshnessMaxAgeMs"].as_u64()),
+            )
+            .is_some_and(|(gap, (interval, freshness))| gap <= interval.saturating_add(freshness))
+        && quote_path["coverage"]["sourceEventIdsSha256"]
+            .as_str()
+            .is_some_and(|digest| digest.starts_with("sha256:") && digest.len() == 71);
+    let quote_currency = outcome.symbol.split_once('-').map(|(_, quote)| quote);
+    let quote_fx_complete = match quote_currency {
+        Some("USD") => quote_fx_path["status"] == "not_required",
+        Some(currency) => {
+            quote_fx_path["status"] == "complete"
+                && quote_fx_path["sourceSystem"] == "paper_exchange.market_mark_evidence"
+                && quote_fx_path["symbol"] == format!("{currency}-USD")
+                && quote_event_complete(entry_fx_quote)
+                && quote_event_complete(exit_fx_quote)
+                && entry_fx_quote["sourceEpoch"] == exit_fx_quote["sourceEpoch"]
+                && quote_fx_path["coverage"]["sourceEpoch"] == entry_fx_quote["sourceEpoch"]
+                && entry_fx_quote["timestampMs"]
+                    .as_u64()
+                    .zip(exit_fx_quote["timestampMs"].as_u64())
+                    .is_some_and(|(entry, exit)| entry <= exit)
+                && quote_fx_path["coverage"]["sourceCursorStart"]
+                    .as_u64()
+                    .zip(quote_fx_path["coverage"]["sourceCursorEnd"].as_u64())
+                    .is_some_and(|(start, end)| start <= end)
+                && quote_fx_path["coverage"]["eventCount"]
+                    .as_u64()
+                    .is_some_and(|count| count > 0)
+                && quote_fx_path["coverage"]["sourceEventIdsSha256"]
+                    .as_str()
+                    .is_some_and(|digest| digest.starts_with("sha256:") && digest.len() == 71)
+        }
+        None => false,
+    };
+    let executable_path_complete = source_path_complete && quote_fx_complete;
+    let modeled_fee_evidence = &observation["modeledExecutionCostEvidence"];
+    let entry_schedule = &modeled_fee_evidence["entry"]["schedule"];
+    let exit_schedule = &modeled_fee_evidence["exit"]["schedule"];
+    let entry_fee_rate = entry_schedule["taker_rate"].as_f64();
+    let exit_fee_rate = exit_schedule["taker_rate"].as_f64();
+    let source_schedules_complete = modeled_fee_evidence["schemaVersion"] == 1
+        && modeled_fee_evidence["entry"]["status"] == "matched"
+        && modeled_fee_evidence["exit"]["status"] == "matched"
+        && entry_schedule["instrument_class"] == "spot"
+        && exit_schedule["instrument_class"] == "spot"
+        && entry_schedule["fee_currency_convention"] == "quote"
+        && exit_schedule["fee_currency_convention"] == "quote"
+        && entry_schedule["source_epoch"].as_str().is_some()
+        && entry_schedule["source_epoch"] == exit_schedule["source_epoch"]
+        && entry_schedule["source_cursor"].as_u64().is_some()
+        && exit_schedule["source_cursor"].as_u64().is_some()
+        && entry_schedule["source_record_id"].as_str().is_some()
+        && exit_schedule["source_record_id"].as_str().is_some()
+        && entry_schedule["fee_schedule_id"].as_str().is_some()
+        && exit_schedule["fee_schedule_id"].as_str().is_some()
+        && entry_schedule["fee_schedule_version"].as_str().is_some()
+        && exit_schedule["fee_schedule_version"].as_str().is_some()
+        && entry_fee_rate.is_some_and(|rate| rate.is_finite() && rate >= 0.0)
+        && exit_fee_rate.is_some_and(|rate| rate.is_finite() && rate >= 0.0)
+        && quote_currency.is_some()
+        && instance["direction"] == "bullish";
+    let entry_execution_price = match instance["direction"].as_str() {
+        Some("bullish") => entry_quote["ask"].as_f64(),
+        Some("bearish") => entry_quote["bid"].as_f64(),
+        _ => None,
+    };
+    let exit_execution_price = match instance["direction"].as_str() {
+        Some("bullish") => exit_quote["bid"].as_f64(),
+        Some("bearish") => exit_quote["ask"].as_f64(),
+        _ => None,
+    };
+    let entry_quote_to_usd = match quote_currency {
+        Some("USD") => Some(1.0),
+        _ => entry_fx_quote["ask"].as_f64(),
+    };
+    let exit_quote_to_usd = match quote_currency {
+        Some("USD") => Some(1.0),
+        _ => exit_fx_quote["bid"].as_f64(),
+    };
+    let entry_fee_percent = entry_fee_rate.map(|rate| rate * 100.0);
+    let exit_fee_percent = exit_fee_rate
+        .zip(
+            entry_execution_price
+                .zip(exit_execution_price)
+                .zip(entry_quote_to_usd.zip(exit_quote_to_usd)),
+        )
+        .filter(|(_, ((entry, exit), (entry_fx, exit_fx)))| {
+            *entry > 0.0 && *exit > 0.0 && *entry_fx > 0.0 && *exit_fx > 0.0
+        })
+        .map(|(rate, ((entry, exit), (entry_fx, exit_fx)))| {
+            rate * exit * exit_fx / (entry * entry_fx) * 100.0
+        });
+    let execution_cost_percent = entry_fee_percent
+        .zip(exit_fee_percent)
+        .map(|(entry, exit)| entry + exit);
+    let source_gross_return_percent = entry_execution_price
+        .zip(exit_execution_price)
+        .zip(entry_quote_to_usd.zip(exit_quote_to_usd))
+        .and_then(
+            |((entry, exit), (entry_fx, exit_fx))| match instance["direction"].as_str() {
+                Some("bullish") if entry > 0.0 && entry_fx > 0.0 => {
+                    Some((exit * exit_fx / (entry * entry_fx) - 1.0) * 100.0)
+                }
+                Some("bearish") if entry > 0.0 && entry_fx > 0.0 => {
+                    Some((entry * entry_fx - exit * exit_fx) / (entry * entry_fx) * 100.0)
+                }
+                _ => None,
+            },
+        )
+        .filter(|value| value.is_finite() && executable_path_complete);
+    let modeled_net_return_percent = source_gross_return_percent
+        .zip(execution_cost_percent)
+        .map(|(gross, costs)| gross - costs);
+    let mut missing_cost_components = Vec::new();
+    if !source_schedules_complete {
+        missing_cost_components.push("exact_spot_schedule_fee_currency_and_direction_policy");
+    }
+    if !executable_path_complete {
+        missing_cost_components.push("complete_executable_quote_path");
+    }
+    if instance["direction"] == "bearish" {
+        missing_cost_components.push("borrow_cost_applicability_or_rate");
+    }
     Some(json!({
-        "coverageStatus": "partial",
-        "includesAllExecutionCosts": false,
-        "missingCostComponents": ["itemized_entry_fee", "itemized_exit_fee", "funding", "borrow", "carry", "historical_portfolio_valuation"],
+        "coverageStatus": if source_schedules_complete && executable_path_complete { "complete_modeled_spot_long_execution_costs" } else { "partial" },
+        "includesAllExecutionCosts": source_schedules_complete && executable_path_complete,
+        "costModel": "paper_exchange_spot_taker_quote_path_v1",
+        "missingCostComponents": missing_cost_components,
+        "entryFeePercent": entry_fee_percent,
+        "exitFeePercent": exit_fee_percent,
+        "modeledNetReturnPercent": modeled_net_return_percent,
+        "feeCurrency": quote_currency,
+        "returnCurrency": "USD",
+        "quoteCurrencyFxEvidence": quote_fx_path,
+        "feeCurrencyConvention": if source_schedules_complete { "quote" } else { "unavailable" },
+        "fundingCostApplicability": if source_schedules_complete { "not_applicable_source_declared_spot_cash_position" } else { "unknown" },
+        "borrowCostApplicability": if source_schedules_complete { "not_applicable_source_declared_spot_long_position" } else { "unknown" },
+        "carryCostApplicability": if source_schedules_complete { "not_applicable_source_declared_spot_cash_position" } else { "unknown" },
+        "entryFeeScheduleEvidence": modeled_fee_evidence["entry"],
+        "exitFeeScheduleEvidence": modeled_fee_evidence["exit"],
         "takerFeeRate": observation["taker_fee_rate"],
-        "grossReturnPercent": gross_return_percent,
+        "markoutGrossReturnPercent": markout_gross_return_percent,
+        "grossReturnPercent": source_gross_return_percent,
+        "sourceQuotePathEvidence": quote_path,
         "markoutNetReturnPercent": net_return_percent,
         "outcomeNetReturnPercent": outcome.net_return_percent,
-        "executionCostPercent": gross_return_percent.zip(net_return_percent).map(|(gross, net)| gross - net),
-        "referenceEntryPrice": observation["reference_entry_price"],
-        "referenceExitPrice": observation["reference_exit_price"],
-        "entryBid": observation["entry_bid"],
-        "entryAsk": observation["entry_ask"],
-        "exitBid": observation["exit_bid"],
-        "exitAsk": observation["exit_ask"],
+        "executionCostPercent": execution_cost_percent,
+        "markoutImpliedCostPercent": markout_gross_return_percent.zip(net_return_percent).map(|(gross, net)| gross - net),
+        "referenceEntryPrice": entry_execution_price,
+        "referenceExitPrice": exit_execution_price,
+        "entryBid": entry_quote["bid"],
+        "entryAsk": entry_quote["ask"],
+        "exitBid": exit_quote["bid"],
+        "exitAsk": exit_quote["ask"],
         "scoutPathEvidence": scout_path_evidence,
         "executablePathComparisonEligible": executable_path_complete,
         "executableMaximumFavorableExcursionPercent": if executable_path_complete { scout_path_evidence["maximum_favorable_excursion_percent"].as_f64() } else { None },
@@ -2054,13 +2591,102 @@ fn cache_scout_outcomes_response(
     }
 }
 
+async fn cached_scout_outcomes_response(
+    cache: &Mutex<BTreeMap<String, (std::time::Instant, axum::body::Bytes)>>,
+    key: &str,
+    ttl: std::time::Duration,
+) -> Option<axum::body::Bytes> {
+    let mut cache = cache.lock().await;
+    cache.retain(|_, (created, _)| created.elapsed() < ttl);
+    cache.get(key).map(|(_, bytes)| bytes.clone())
+}
+
 #[cfg(test)]
 mod scout_report_tests {
     use super::*;
     use http_body_util::BodyExt;
 
+    #[test]
+    fn replay_outcome_keeps_only_hash_bound_modeled_capital_configuration() {
+        let configuration = json!({
+            "max_active_positions": 4,
+            "max_sample_notional": 250.0,
+            "other_config": "included in the exact hash"
+        });
+        let serialized = serde_json::to_vec(&configuration).unwrap();
+        let config_hash = format!(
+            "sha256:{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(&serialized)
+        );
+        let instance = json!({
+            "scout_portfolio_configuration": {
+                "schemaVersion": 1,
+                "status": "complete",
+                "capitalModel": "max_active_positions_x_max_sample_notional_usd_v1",
+                "capitalUsd": 1000.0,
+                "maxActivePositions": 4,
+                "maxSampleNotionalUsd": 250.0,
+                "configHash": config_hash,
+                "configuration": configuration
+            }
+        });
+        assert_eq!(
+            validated_scout_portfolio_configuration(&instance).unwrap()["capitalUsd"],
+            1000.0
+        );
+
+        let mut drifted_capital = instance.clone();
+        drifted_capital["scout_portfolio_configuration"]["capitalUsd"] = json!(1001.0);
+        assert!(validated_scout_portfolio_configuration(&drifted_capital).is_none());
+
+        let mut drifted_config = instance;
+        drifted_config["scout_portfolio_configuration"]["configuration"]["other_config"] =
+            json!("changed after hashing");
+        assert!(validated_scout_portfolio_configuration(&drifted_config).is_none());
+    }
+
     fn audit() -> Value {
         json!({"decision_id":"sample-1","symbol":"BTC-USDT","strategy":"live-trade-flow","direction":"bullish","timestamp":1000,"strength":0.8,"scout_entry_price":100.0,"scout_exit_scenario":"strategy","scout":true})
+    }
+
+    fn report_service(path: &std::path::Path, state: PersistedState) -> ServiceState {
+        ServiceState {
+            learning_rsocket_url: String::new(),
+            insights_rsocket_url: String::new(),
+            strategy_outcomes_by_profile: Arc::clone(&state.strategy_outcomes_by_profile),
+            portfolio_instances_by_group: Arc::clone(&state.portfolio_instances_by_group),
+            strategy_outcome_profile_index_ready: Arc::new(std::sync::atomic::AtomicBool::new(
+                true,
+            )),
+            live_scout_maximum_duration_ms: Arc::new(std::sync::RwLock::new(BTreeMap::new())),
+            live_profile_snapshot_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            scout_outcomes_cache: Arc::new(Mutex::new(BTreeMap::new())),
+            scout: ScoutState {
+                data: Arc::new(Mutex::new(state)),
+                path: path.to_path_buf(),
+                flush_lock: Arc::new(Mutex::new(())),
+                // Keep report fixtures isolated from background Learning I/O.
+                flush_scheduled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            },
+        }
+    }
+
+    fn closed_scout_outcome(now: u64) -> ScoutOutcomeRequest {
+        serde_json::from_value(json!({
+            "decision_id":"sample-1",
+            "learning_context":"scout:live-trade-flow:BTC-USDT:bullish:strategy",
+            "simulated_net_pnl_usd":-0.25,
+            "net_return_percent":-0.25,
+            "signal_timestamp_ms":now - 1_000,
+            "evaluated_timestamp_ms":now,
+            "market_regime":"trend",
+            "taker_fee_rate":0.001,
+            "symbol":"BTC-USDT",
+            "strategy":"live-trade-flow",
+            "strategy_parameters":{},
+            "exit_scenario":"strategy"
+        }))
+        .unwrap()
     }
 
     #[test]
@@ -2145,12 +2771,13 @@ mod scout_report_tests {
         assert_eq!(replay["portfolio_weight"], 0.5);
         assert_eq!(replay["label_window_start_timestamp_ms"], 100);
         assert_eq!(replay["label_window_end_timestamp_ms"], 200);
-        assert_eq!(replay["cost_breakdown"]["grossReturnPercent"], 1.0);
+        assert!(replay["cost_breakdown"]["grossReturnPercent"].is_null());
+        assert_eq!(replay["cost_breakdown"]["markoutGrossReturnPercent"], 1.0);
         assert_eq!(replay["cost_breakdown"]["markoutNetReturnPercent"], 0.8);
         assert_eq!(replay["cost_breakdown"]["coverageStatus"], "partial");
         assert_eq!(replay["cost_breakdown"]["includesAllExecutionCosts"], false);
         assert!(
-            (replay["cost_breakdown"]["executionCostPercent"]
+            (replay["cost_breakdown"]["markoutImpliedCostPercent"]
                 .as_f64()
                 .unwrap()
                 - 0.2)
@@ -2161,6 +2788,173 @@ mod scout_report_tests {
             replay["eligibility"]["costBreakdown"],
             "recorded_on_scout_markout"
         );
+    }
+
+    #[test]
+    fn replay_models_complete_spot_long_costs_only_from_resolvable_source_events() {
+        let outcome: ScoutOutcomeRequest = serde_json::from_value(json!({
+            "decision_id":"decision-cost-source",
+            "learning_context":"scout:trend",
+            "simulated_net_pnl_usd":0.0,
+            "net_return_percent":0.0,
+            "signal_timestamp_ms":100,
+            "evaluated_timestamp_ms":200,
+            "taker_fee_rate":0.001,
+            "symbol":"BTC-USDT",
+            "strategy":"live-momentum",
+            "strategy_parameters":{},
+            "exit_scenario":"strategy"
+        }))
+        .unwrap();
+        let schedule = |cursor: u64| {
+            json!({
+                "status":"matched",
+                "requestedAtUtcMs":if cursor == 1 { 100 } else { 200 },
+                "snapshot": {
+                    "schema_version":"v1",
+                    "captured_at_utc_ms":if cursor == 1 { 100 } else { 200 },
+                    "ledger_epoch":"fee-epoch",
+                    "observed_max_cursor":2,
+                    "schedules":[{
+                        "symbol":"BTC-USDT",
+                        "fee_schedule_id":"spot-fees",
+                        "fee_schedule_version":"v1",
+                        "source_epoch":"fee-epoch",
+                        "source_cursor":cursor,
+                        "source_record_id":format!("fee-schedule:{cursor}")
+                    }]
+                },
+                "schedule": {
+                    "symbol":"BTC-USDT",
+                    "status":"matched",
+                    "instrument_class":"spot",
+                    "fee_currency_convention":"quote",
+                    "fee_schedule_id":"spot-fees",
+                    "fee_schedule_version":"v1",
+                    "effective_from_utc_ms":1,
+                    "effective_to_utc_ms":null,
+                    "taker_rate":0.001,
+                    "source_epoch":"fee-epoch",
+                    "source_cursor":cursor,
+                    "source_record_id":format!("fee-schedule:{cursor}"),
+                    "source_timestamp_utc_ms":if cursor == 1 { 50 } else { 150 }
+                }
+            })
+        };
+        let instance = json!({
+            "direction":"bullish",
+            "scout_markout_observations":[{
+                "kind":"strategy_exit",
+                "taker_fee_rate":0.001,
+                "long_gross_percent":1.0,
+                "long_net_percent":0.8,
+                "sourceQuotePath": {
+                    "schemaVersion":1,
+                    "status":"complete",
+                    "symbol":"BTC-USDT",
+                    "sourceSystem":"paper_exchange.market_mark_evidence",
+                    "sourceEpoch":"market-epoch",
+                    "entryQuote": {
+                        "sourceSystem":"paper_exchange.market_mark_evidence",
+                        "sourceEpoch":"market-epoch",
+                        "sourceCursor":10,
+                        "sourceRecordId":"paper-book:v1:market-epoch:BTC-USDT:10",
+                        "timestampMs":100,
+                        "bid":100.0,
+                        "ask":100.2
+                    },
+                    "exitQuote": {
+                        "sourceSystem":"paper_exchange.market_mark_evidence",
+                        "sourceEpoch":"market-epoch",
+                        "sourceCursor":20,
+                        "sourceRecordId":"paper-book:v1:market-epoch:BTC-USDT:20",
+                        "timestampMs":200,
+                        "bid":101.2,
+                        "ask":101.4
+                    },
+                    "coverage": {
+                        "sourceEpoch":"market-epoch",
+                        "sourceCursorStart":10,
+                        "sourceCursorEnd":20,
+                        "eventCount":2,
+                        "sourceEventIdsSha256":format!("sha256:{}", "a".repeat(64)),
+                        "maximumGapMs":100,
+                        "sampleIntervalMs":100,
+                        "freshnessMaxAgeMs":10,
+                        "sourceEpochSetSize":1,
+                        "pagesComplete":true
+                    }
+                },
+                "quoteFxPath": {
+                    "schemaVersion":1,
+                    "status":"complete",
+                    "symbol":"USDT-USD",
+                    "sourceSystem":"paper_exchange.market_mark_evidence",
+                    "entryQuote": {
+                        "sourceSystem":"paper_exchange.market_mark_evidence",
+                        "sourceEpoch":"fx-epoch",
+                        "sourceCursor":30,
+                        "sourceRecordId":"paper-book:v1:fx-epoch:USDT-USD:30",
+                        "timestampMs":100,
+                        "bid":0.9999,
+                        "ask":1.0001
+                    },
+                    "exitQuote": {
+                        "sourceSystem":"paper_exchange.market_mark_evidence",
+                        "sourceEpoch":"fx-epoch",
+                        "sourceCursor":40,
+                        "sourceRecordId":"paper-book:v1:fx-epoch:USDT-USD:40",
+                        "timestampMs":200,
+                        "bid":0.9999,
+                        "ask":1.0001
+                    },
+                    "coverage": {
+                        "sourceEpoch":"fx-epoch",
+                        "sourceCursorStart":30,
+                        "sourceCursorEnd":40,
+                        "eventCount":2,
+                        "sourceEventIdsSha256":format!("sha256:{}", "b".repeat(64)),
+                        "maximumGapMs":100,
+                        "sampleIntervalMs":100,
+                        "freshnessMaxAgeMs":10,
+                        "sourceEpochSetSize":1,
+                        "pagesComplete":true
+                    }
+                },
+                "modeledExecutionCostEvidence": {
+                    "schemaVersion":1,
+                    "entry":schedule(1),
+                    "exit":schedule(2)
+                }
+            }]
+        });
+        let cost = scout_replay_cost_breakdown(&outcome, Some(&instance)).unwrap();
+        assert_eq!(
+            cost["coverageStatus"],
+            "complete_modeled_spot_long_execution_costs"
+        );
+        assert_eq!(cost["includesAllExecutionCosts"], true);
+        assert_eq!(cost["feeCurrency"], "USDT");
+        assert_eq!(cost["entryFeePercent"], 0.1);
+        let gross = (101.2_f64 * 0.9999_f64 / (100.2_f64 * 1.0001_f64) - 1.0) * 100.0;
+        let exit_fee = 0.001 * 101.2 * 0.9999 / (100.2 * 1.0001) * 100.0;
+        assert!((cost["exitFeePercent"].as_f64().unwrap() - exit_fee).abs() < 1e-12);
+        assert!((cost["grossReturnPercent"].as_f64().unwrap() - gross).abs() < 1e-12);
+        assert!(
+            (cost["modeledNetReturnPercent"].as_f64().unwrap() - (gross - 0.1 - exit_fee)).abs()
+                < 1e-12
+        );
+        assert_eq!(
+            cost["sourceQuotePathEvidence"]["entryQuote"]["sourceRecordId"],
+            "paper-book:v1:market-epoch:BTC-USDT:10"
+        );
+
+        let mut incomplete = instance;
+        incomplete["scout_markout_observations"][0]["sourceQuotePath"]["entryQuote"]["sourceRecordId"] =
+            Value::Null;
+        let cost = scout_replay_cost_breakdown(&outcome, Some(&incomplete)).unwrap();
+        assert_eq!(cost["includesAllExecutionCosts"], false);
+        assert_eq!(cost["modeledNetReturnPercent"].is_number(), false);
     }
 
     #[test]
@@ -2778,6 +3572,27 @@ mod scout_report_tests {
     }
 
     #[test]
+    fn open_instance_omits_row_deadline_when_only_multiple_markout_horizons_exist() {
+        let mut audit = audit();
+        audit["scout_markout_observations"] = json!([
+            {"kind":"horizon", "horizon_seconds":60, "long_net_percent":0.1},
+            {"kind":"horizon", "horizon_seconds":300, "long_net_percent":0.2}
+        ]);
+        assert!(audit.get("evaluation_horizon_seconds").is_none());
+
+        let row = instance_row(&audit, 2_000).unwrap();
+        assert_eq!(row["status"], "Open");
+        assert_eq!(row["openedAt"], 1_000);
+        assert!(row["horizonMarkouts"].get("60").is_some());
+        assert!(row["horizonMarkouts"].get("300").is_some());
+
+        let serialized = serde_json::to_string(&row).unwrap();
+        let response: Value = serde_json::from_str(&serialized).unwrap();
+        assert!(response.get("evaluationHorizonSeconds").is_none());
+        assert!(response.get("evaluationDeadlineAt").is_none());
+    }
+
+    #[test]
     fn scout_outcomes_response_cache_is_bounded_by_bytes_and_entry_count() {
         let mut cache = BTreeMap::new();
         let cached_size = 3 * 1024 * 1024;
@@ -2805,6 +3620,28 @@ mod scout_report_tests {
         );
         assert!(!cache.contains_key("oversized"));
         assert_eq!(cache.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn scout_outcomes_cache_miss_releases_lock_before_durable_scan() {
+        let cache = Arc::new(Mutex::new(BTreeMap::new()));
+        assert!(
+            cached_scout_outcomes_response(
+                &cache,
+                "status=closed&page=0",
+                std::time::Duration::from_secs(30),
+            )
+            .await
+            .is_none()
+        );
+
+        // The handler performs SQLite loads and row projection after a miss.
+        // Another page/filter can check its independent key while that work
+        // runs, rather than queueing behind the full report construction.
+        let _scan_in_progress =
+            tokio::time::timeout(std::time::Duration::from_millis(10), cache.lock())
+                .await
+                .expect("cache lookup must release the shared lock before report work");
     }
 
     #[tokio::test]
@@ -2864,6 +3701,247 @@ mod scout_report_tests {
         assert_eq!(report["rows"][0]["symbol"], "BTC-USDT");
         assert_eq!(report["rows"][0]["status"], "Open");
         let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn durable_scout_outcome_closes_cached_open_report_without_duplicate_row() {
+        let path = std::env::temp_dir().join(format!(
+            "scout-outcome-report-transition-{}-{}.sqlite",
+            std::process::id(),
+            scout_now_ms()
+        ));
+        let now = scout_now_ms();
+        let mut initial = PersistedState::default();
+        let mut open_instance = audit();
+        open_instance["timestamp"] = json!(now - 1_000);
+        open_instance["scout_learning_context"] =
+            json!("scout:live-trade-flow:BTC-USDT:bullish:strategy");
+        initial
+            .scout_instances
+            .insert("sample-1".into(), open_instance);
+        persist_scout_state(&path, &initial, &["scout_instances"]).unwrap();
+
+        let restarted = load_scout_state(&path).unwrap();
+        assert!(restarted.scout_instances.is_empty());
+        let service = report_service(&path, restarted);
+        let query = || {
+            axum::extract::Query(ScoutOutcomesQuery {
+                since_ms: Some(0),
+                page: Some(0),
+                page_size: Some(50),
+                source: Some("all".into()),
+                status: None,
+                learning_symbol: None,
+                sort_by: None,
+                sort_direction: None,
+            })
+        };
+        let open_response = get_scout_outcomes(State(service.clone()), query()).await;
+        let open_bytes = open_response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let open_report: Value = serde_json::from_slice(&open_bytes).unwrap();
+        assert_eq!(open_report["totalRows"], 1);
+        assert_eq!(open_report["rows"][0]["decisionId"], "sample-1");
+        assert_eq!(open_report["rows"][0]["status"], "Open");
+        assert_eq!(open_report["summary"]["all"]["open"], 1);
+        assert_eq!(service.scout_outcomes_cache.lock().await.len(), 1);
+
+        let outcome = closed_scout_outcome(now);
+        let acknowledgement =
+            receive_scout_outcome(State(service.clone()), axum::Json(outcome.clone()))
+                .await
+                .unwrap();
+        assert_eq!(acknowledgement, axum::http::StatusCode::NO_CONTENT);
+        assert!(service.scout_outcomes_cache.lock().await.is_empty());
+
+        let closed_response = get_scout_outcomes(State(service.clone()), query()).await;
+        let closed_bytes = closed_response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let closed_report: Value = serde_json::from_slice(&closed_bytes).unwrap();
+        assert_eq!(closed_report["totalRows"], 1);
+        assert_eq!(closed_report["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(closed_report["rows"][0]["status"], "Lost");
+        assert_eq!(closed_report["rows"][0]["closedAt"], now);
+        assert_eq!(closed_report["summary"]["all"]["open"], 0);
+        assert_eq!(closed_report["summary"]["all"]["resolved"], 1);
+
+        // The persisted idempotency key and source instance must prevent a
+        // retry from creating another resolved row or outcome record.
+        receive_scout_outcome(State(service.clone()), axum::Json(outcome))
+            .await
+            .unwrap();
+        let retry_response = get_scout_outcomes(State(service.clone()), query()).await;
+        let retry_bytes = retry_response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let retry_report: Value = serde_json::from_slice(&retry_bytes).unwrap();
+        assert_eq!(retry_report["totalRows"], 1);
+        assert_eq!(retry_report["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(retry_report["rows"][0]["status"], "Lost");
+        let connection = open_scout_read_connection(&path).unwrap();
+        let instance_count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM scout_records WHERE collection='scout_instances' AND record_key='sample-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let outcome_count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM scout_records WHERE collection='outcomes'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(instance_count, 1);
+        assert_eq!(outcome_count, 1);
+        drop(connection);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[tokio::test]
+    async fn failed_scout_outcome_persistence_keeps_cached_and_durable_instance_open() {
+        let path = std::env::temp_dir().join(format!(
+            "scout-outcome-report-write-failure-{}-{}.sqlite",
+            std::process::id(),
+            scout_now_ms()
+        ));
+        let now = scout_now_ms();
+        let mut initial = PersistedState::default();
+        let mut open_instance = audit();
+        open_instance["timestamp"] = json!(now - 1_000);
+        initial
+            .scout_instances
+            .insert("sample-1".into(), open_instance);
+        persist_scout_state(&path, &initial, &["scout_instances"]).unwrap();
+        let service = report_service(&path, load_scout_state(&path).unwrap());
+        let query = || {
+            axum::extract::Query(ScoutOutcomesQuery {
+                since_ms: Some(0),
+                page: Some(0),
+                page_size: Some(50),
+                source: Some("all".into()),
+                status: None,
+                learning_symbol: None,
+                sort_by: None,
+                sort_direction: None,
+            })
+        };
+        let open_response = get_scout_outcomes(State(service.clone()), query()).await;
+        let open_bytes = open_response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let open_report: Value = serde_json::from_slice(&open_bytes).unwrap();
+        assert_eq!(open_report["rows"][0]["status"], "Open");
+        assert_eq!(service.scout_outcomes_cache.lock().await.len(), 1);
+
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TRIGGER reject_scout_instance_update
+                 BEFORE UPDATE ON scout_records
+                 WHEN OLD.collection = 'scout_instances'
+                 BEGIN SELECT RAISE(ABORT, 'injected Scout persistence failure'); END;",
+            )
+            .unwrap();
+        drop(connection);
+        let outcome = closed_scout_outcome(now);
+        let outcome_key = scout_outcome_idempotency_key(&outcome);
+        let result =
+            receive_scout_outcome(State(service.clone()), axum::Json(outcome.clone())).await;
+        assert!(
+            result.is_err(),
+            "failed durable update must be returned to caller"
+        );
+        assert_eq!(service.scout_outcomes_cache.lock().await.len(), 1);
+        {
+            let state = service.scout.data.lock().await;
+            assert!(!state.seen.contains(&outcome_key));
+            assert!(!state.outcomes.contains_key(&outcome_key));
+            assert!(state.scout_instances.is_empty());
+        }
+
+        let still_open_response = get_scout_outcomes(State(service.clone()), query()).await;
+        let still_open_bytes = still_open_response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let still_open_report: Value = serde_json::from_slice(&still_open_bytes).unwrap();
+        assert_eq!(still_open_report["rows"][0]["status"], "Open");
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let outcome_count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM scout_records WHERE collection='outcomes'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let instance_payload: String = connection
+            .query_row(
+                "SELECT payload FROM scout_records WHERE collection='scout_instances' AND record_key='sample-1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            outcome_count, 0,
+            "transaction rollback prevents a partial close"
+        );
+        let persisted_instance: Value = serde_json::from_str(&instance_payload).unwrap();
+        assert!(persisted_instance.get("scout_net_return_percent").is_none());
+        drop(connection);
+
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch("DROP TRIGGER reject_scout_instance_update;")
+            .unwrap();
+        drop(connection);
+        receive_scout_outcome(State(service.clone()), axum::Json(outcome))
+            .await
+            .expect("same outcome retries after the source writer recovers");
+        assert!(service.scout_outcomes_cache.lock().await.is_empty());
+        let retried_response = get_scout_outcomes(State(service.clone()), query()).await;
+        let retried_bytes = retried_response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let retried_report: Value = serde_json::from_slice(&retried_bytes).unwrap();
+        assert_eq!(retried_report["totalRows"], 1);
+        assert_eq!(retried_report["rows"].as_array().unwrap().len(), 1);
+        assert_eq!(retried_report["rows"][0]["status"], "Lost");
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let outcome_count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM scout_records WHERE collection='outcomes'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(outcome_count, 1);
+        drop(connection);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
     #[test]
@@ -2987,5 +4065,87 @@ mod scout_report_tests {
             .collect::<Vec<_>>();
         assert_eq!(rows.len(), 5_002);
         assert_eq!(count_rows(&rows, true).total, 5_002);
+    }
+
+    #[test]
+    fn scout_source_lineage_persists_epoch_and_marks_mutated_rows_partial() {
+        let path = std::env::temp_dir().join(format!(
+            "scout-source-lineage-{}-{}.sqlite",
+            std::process::id(),
+            scout_now_ms()
+        ));
+        let mut state = PersistedState::default();
+        let mut outcome = closed_scout_outcome(10_000);
+        outcome.decision_id = "source-lineage-outcome".into();
+        state
+            .outcomes
+            .insert("source-lineage-outcome".into(), outcome.clone());
+        persist_scout_state(&path, &state, &["outcomes@source-lineage-outcome"])
+            .expect("persist source-backed Scout outcome");
+
+        let complete = scout_source_lineage(&path, "outcomes");
+        assert_eq!(complete["status"], "complete");
+        assert_eq!(complete["sourceEpoch"].as_str().is_some(), true);
+        assert_eq!(complete["sourceCursorStart"], 1);
+        assert_eq!(complete["sourceCursorEnd"], 1);
+        assert_eq!(complete["archiveCoverageComplete"], true);
+        assert_eq!(complete["recordCursors"]["source-lineage-outcome"], 1);
+
+        outcome.net_return_percent += 1.0;
+        state
+            .outcomes
+            .insert("source-lineage-outcome".into(), outcome);
+        persist_scout_state(&path, &state, &["outcomes@source-lineage-outcome"])
+            .expect("persist source row update");
+        let mutated = scout_source_lineage(&path, "outcomes");
+        assert_eq!(mutated["status"], "partial");
+        assert_eq!(mutated["archiveCoverageComplete"], false);
+        assert_eq!(mutated["sourceUpdates"], 1);
+        assert_eq!(mutated["archivedRecordsUnavailable"], 1);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn scout_source_epoch_excludes_legacy_rows_and_covers_new_rows_after_migration() {
+        let path = std::env::temp_dir().join(format!(
+            "scout-source-epoch-migration-{}-{}.sqlite",
+            std::process::id(),
+            scout_now_ms()
+        ));
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE scout_records (collection TEXT NOT NULL, record_key TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(collection, record_key));\
+                 INSERT INTO scout_records(collection,record_key,payload) VALUES('outcomes','legacy-outcome','{}');",
+            )
+            .unwrap();
+        drop(connection);
+        persist_scout_state(&path, &PersistedState::default(), &["scout_configuration"])
+            .expect("initialize a versioned source epoch over legacy storage");
+
+        let mut state = PersistedState::default();
+        let mut outcome = closed_scout_outcome(scout_now_ms());
+        outcome.decision_id = "post-epoch-outcome".into();
+        state.outcomes.insert("post-epoch-outcome".into(), outcome);
+        persist_scout_state(&path, &state, &["outcomes@post-epoch-outcome"])
+            .expect("persist a new source-epoch outcome");
+
+        let lineage = scout_source_lineage(&path, "outcomes");
+        assert_eq!(lineage["archiveCoverageComplete"], true);
+        assert_eq!(lineage["legacyRecordsExcluded"], 1);
+        assert_eq!(lineage["sourceRecordCount"], 1);
+        assert_eq!(lineage["sourceEventCount"], 1);
+        let (outcomes, count, malformed, _, _) =
+            load_scout_replay_outcome_page(&path, 0, 10).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(malformed, 0);
+        assert_eq!(outcomes[0].0, "post-epoch-outcome");
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 }

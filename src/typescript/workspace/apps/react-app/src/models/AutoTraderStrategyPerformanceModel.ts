@@ -122,6 +122,29 @@ export type StrategyPerformanceOutcomeWindow = {
   missingCloseTimestampRows: number;
 };
 
+export const STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS = {
+  rawScoutOutcomes:
+    'Raw Scout observations are research outcomes, not AutoTrader trade records.',
+  closedAuditRows:
+    'Audit records count lifecycle rows; they do not establish independent closed trades.',
+  reconciledNetPnl:
+    'Missing an independent closed-trade reconciliation bound to exact entry and exit fills and fee schedules.',
+  winRate:
+    'Missing reconciled net outcome classifications; a closed audit status alone is not a win or loss.',
+  profitFactor:
+    'Missing complete reconciled net profit and loss totals with execution costs.',
+  expectancyR:
+    'Missing reconciled net outcomes and a source-backed initial risk denominator for each trade.',
+  effectiveSampleSize:
+    'Missing a source-bound independence and correlation validation certificate.',
+  acceptedScoutGain:
+    'Accepted Scout gains are not exposed by the current Scout outcomes summary.',
+  scoutEffectiveSampleSize:
+    'The Scout summary exposes raw counts, not independent effective sample size.',
+  paperNetPnl:
+    'Scout observations are simulations, not Paper executed and reconciled trades.',
+} as const;
+
 export function projectStrategyPerformanceOutcomeWindow(
   rows: readonly AutoTraderOutcome[],
   timeRange: StrategyPerformanceTimeRange,

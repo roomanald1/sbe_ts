@@ -38,4 +38,21 @@ describe('Strategy Performance dashboard title', () => {
     assert.match(html, /Refreshing outcomes|closed audit rows|Scout outcomes/);
     assert.doesNotMatch(html, /<strong>Strategy Performance<\/strong>/);
   });
+
+  it('explains which independent evidence each unavailable metric requires', () => {
+    const html = renderToStaticMarkup(
+      createElement(StrategyPerformanceWidget, {
+        widgetId: 'strategy-performance-unavailable-reasons',
+      }),
+    );
+
+    assert.match(html, /independent closed-trade reconciliation/);
+    assert.match(html, /reconciled net outcome classifications/);
+    assert.match(
+      html,
+      /reconciled net profit and loss totals with execution costs/,
+    );
+    assert.match(html, /source-backed initial risk denominator/);
+    assert.match(html, /closed audit rows/);
+  });
 });

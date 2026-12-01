@@ -12,12 +12,14 @@ import type {
   ScoutDecisionFunnelState,
   LearningEvidenceGainState,
   PersistedDecisionAuditLossWatermarkState,
+  DecisionFunnelViewState,
 } from '../models/AutoTraderDiagnosticsModel';
 import { projectDownstreamRuntime } from '../models/AutoTraderDiagnosticsModel';
 
 let viteServer: ViteDevServer;
 let DecisionFunnelPanel: typeof import('./AutoTraderDiagnostics').DecisionFunnelPanel;
 let BtcRegimeSourceLabel: typeof import('./AutoTraderDiagnostics').BtcRegimeSourceLabel;
+let drillCandidateHeatmapCell: typeof import('./AutoTraderDiagnostics').drillCandidateHeatmapCell;
 
 before(async () => {
   viteServer = await createServer({
@@ -32,6 +34,8 @@ before(async () => {
     module.DecisionFunnelPanel as typeof DecisionFunnelPanel;
   BtcRegimeSourceLabel =
     module.BtcRegimeSourceLabel as typeof BtcRegimeSourceLabel;
+  drillCandidateHeatmapCell =
+    module.drillCandidateHeatmapCell as typeof drillCandidateHeatmapCell;
 });
 
 after(async () => {
@@ -511,6 +515,162 @@ function persistedFunnelState(
 }
 
 describe('DecisionFunnelPanel', () => {
+  it('shows source-specific unavailable filter dimensions in cycle, persisted and Scout modes', () => {
+    const viewState = (
+      sourceMode: DecisionFunnelViewState['sourceMode'],
+      timeRange: DecisionFunnelViewState['timeRange'],
+    ): DecisionFunnelViewState => ({
+      tab: 'funnel',
+      dimension: 'symbol',
+      eligibilityMode: 'strictEligibility',
+      sourceMode,
+      timeRange,
+      symbolFilter: '',
+      strategyFilter: '',
+      profileIdFilter: '',
+      policyFilter: 'all',
+      cycleFilter: 'all',
+      selectedStage: null,
+      scoutDetailSource: 'planner_candidates',
+      scoutPage: 0,
+    });
+    const render = (
+      sourceMode: DecisionFunnelViewState['sourceMode'],
+      timeRange: DecisionFunnelViewState['timeRange'],
+    ) =>
+      renderToStaticMarkup(
+        createElement(DecisionFunnelPanel, {
+          nowMs: 1_800_000_000_000,
+          cycles: [cycle([])],
+          viewState: viewState(sourceMode, timeRange),
+          ...(sourceMode === 'auto_trader' && timeRange !== 'latest'
+            ? { persistedAutoTraderFunnel: persistedFunnelState() }
+            : {}),
+          ...(sourceMode === 'scout'
+            ? { scoutDecisionFunnel: scoutFunnelState() }
+            : {}),
+        }),
+      );
+
+    const cycleMarkup = render('auto_trader', 'latest');
+    assert.match(
+      cycleMarkup,
+      /Exchange, profile version, direction and horizon are not present in this cycle detail source/,
+    );
+    assert.match(
+      cycleMarkup,
+      /stage populations may be non-monotonic and the source contract establishes no shared denominator/,
+    );
+    const persistedMarkup = render('auto_trader', '24h');
+    assert.match(
+      persistedMarkup,
+      /Persisted Insights provides symbol and strategy groups only; exchange, profile\/version, direction, horizon and policy filters are unavailable from this source/,
+    );
+    assert.match(
+      persistedMarkup,
+      /Stage families are independent and may be non-monotonic; the producer defines no shared denominator/,
+    );
+    const scoutMarkup = render('scout', 'latest');
+    assert.match(
+      scoutMarkup,
+      /The typed Scout response supports symbol and strategy grouping; exchange, profile\/version, direction, horizon and policy filters are unavailable from this contract/,
+    );
+    assert.match(
+      scoutMarkup,
+      /Worker populations may be non-monotonic and are not reconciled to one common denominator/,
+    );
+    assert.match(
+      scoutMarkup,
+      /Planner, instance and outcome populations are independent producer record sets; they may be non-monotonic and define no shared denominator/,
+    );
+  });
+
+  it('keeps stale, truncated, measured-zero, missing and unavailable states distinct by source', () => {
+    const viewState = (
+      sourceMode: DecisionFunnelViewState['sourceMode'],
+      timeRange: DecisionFunnelViewState['timeRange'],
+    ): DecisionFunnelViewState => ({
+      tab: 'funnel',
+      dimension: 'strategy',
+      eligibilityMode: 'strictEligibility',
+      sourceMode,
+      timeRange,
+      symbolFilter: '',
+      strategyFilter: '',
+      profileIdFilter: '',
+      policyFilter: 'all',
+      cycleFilter: 'all',
+      selectedStage: null,
+      scoutDetailSource: 'planner_candidates',
+      scoutPage: 0,
+    });
+
+    const staleCycle = cycle([]);
+    const autoTraderMarkup = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [staleCycle],
+        nowMs: staleCycle.timestampMs + 24 * 60 * 60 * 1_000,
+        viewState: viewState('auto_trader', 'latest'),
+      }),
+    );
+    assert.match(autoTraderMarkup, /Stale · last update/);
+    assert.match(
+      autoTraderMarkup,
+      /partial; 2 retained of 3 observed; truncated/,
+    );
+    assert.match(
+      autoTraderMarkup,
+      /No candidate detail rows for these filters\. This does not mean zero signals were generated/,
+    );
+
+    const persisted = persistedFunnelState('stale');
+    const persistedWindow = persisted.data!.windows.find(
+      (window) => window.window === '24h',
+    )!;
+    persistedWindow.captureStatus = 'partial';
+    persistedWindow.stageCounts = [
+      { ...persistedWindow.stageCounts[0]!, count: 0 },
+    ];
+    const persistedMarkup = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [],
+        viewState: viewState('auto_trader', '24h'),
+        persistedAutoTraderFunnel: persisted,
+      }),
+    );
+    assert.match(persistedMarkup, /Stale persisted Insights summary/);
+    assert.match(persistedMarkup, /Stored-source coverage[\s\S]*?Partial/);
+    assert.match(persistedMarkup, /strategy_rejection[\s\S]*?<td>0<\/td>/);
+    assert.match(persistedMarkup, /No stored row · partial window/);
+
+    const scout = scoutFunnelState();
+    scout.status = 'stale';
+    scout.error = 'worker refresh failed';
+    const scoutMarkup = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [],
+        scoutDecisionFunnel: scout,
+        viewState: viewState('scout', 'latest'),
+      }),
+    );
+    assert.match(scoutMarkup, /Scout source stale/);
+    assert.match(scoutMarkup, /Stale coordinator snapshot/);
+    assert.match(scoutMarkup, /lower bound \/ incomplete/);
+    assert.match(scoutMarkup, /scan cap reached/);
+
+    const unavailableScoutMarkup = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [],
+        viewState: viewState('scout', 'latest'),
+      }),
+    );
+    assert.match(unavailableScoutMarkup, /Scout durable source unavailable/);
+    assert.doesNotMatch(
+      unavailableScoutMarkup,
+      /0 planner_candidates source records in this query window/,
+    );
+  });
+
   it('labels retained Learning evidence-gain summaries complete or retention-overflowed and keeps them outside the Scout funnel', () => {
     const completeHtml = renderToStaticMarkup(
       createElement(DecisionFunnelPanel, {
@@ -571,6 +731,8 @@ describe('DecisionFunnelPanel', () => {
           timeRange: '24h',
           symbolFilter: '',
           strategyFilter: '',
+          profileIdFilter: '',
+          policyFilter: 'all',
           cycleFilter: 'all',
           selectedStage: null,
         },
@@ -643,6 +805,8 @@ describe('DecisionFunnelPanel', () => {
           timeRange: '24h',
           symbolFilter: '',
           strategyFilter: '',
+          profileIdFilter: '',
+          policyFilter: 'all',
           cycleFilter: 'all',
           selectedStage: null,
         },
@@ -681,6 +845,8 @@ describe('DecisionFunnelPanel', () => {
           timeRange: '24h',
           symbolFilter: '',
           strategyFilter: '',
+          profileIdFilter: '',
+          policyFilter: 'all',
           cycleFilter: 'all',
           selectedStage: null,
         },
@@ -703,6 +869,8 @@ describe('DecisionFunnelPanel', () => {
           timeRange: '1h',
           symbolFilter: '',
           strategyFilter: '',
+          profileIdFilter: '',
+          policyFilter: 'all',
           cycleFilter: 'all',
           selectedStage: null,
         },
@@ -997,6 +1165,14 @@ describe('DecisionFunnelPanel', () => {
     assert.match(markup, /Reported reasons \(unordered\)/);
     assert.match(markup, /Decision funnel time range/);
     assert.match(markup, /Group candidates by/);
+    assert.match(markup, /aria-label="Filter by profile ID"/);
+    assert.match(markup, /<option value="profile-v2">profile-v2<\/option>/);
+    assert.match(markup, /aria-label="Filter by selection policy"/);
+    assert.match(markup, /Unknown \/ unclassified/);
+    assert.match(
+      markup,
+      /Exchange, profile version, direction and horizon are not present in this cycle detail source/,
+    );
     assert.match(markup, /Failed measurement · net_edge/);
     assert.match(markup, /One candidate may contribute multiple records/);
     assert.match(markup, /aria-label="Drill into Strategy candidates"/);
@@ -1127,6 +1303,8 @@ describe('DecisionFunnelPanel', () => {
           timeRange: 'latest',
           symbolFilter: '',
           strategyFilter: '',
+          profileIdFilter: '',
+          policyFilter: 'all',
           cycleFilter: 'all',
           selectedStage: null,
         },
@@ -1204,6 +1382,8 @@ describe('DecisionFunnelPanel', () => {
           timeRange: 'latest',
           symbolFilter: '',
           strategyFilter: '',
+          profileIdFilter: '',
+          policyFilter: 'all',
           cycleFilter: 'all',
           selectedStage: null,
         },
@@ -1220,6 +1400,8 @@ describe('DecisionFunnelPanel', () => {
           timeRange: 'latest',
           symbolFilter: '',
           strategyFilter: '',
+          profileIdFilter: '',
+          policyFilter: 'all',
           cycleFilter: 'all',
           selectedStage: null,
         },
@@ -1261,6 +1443,8 @@ describe('DecisionFunnelPanel', () => {
           timeRange: '24h',
           symbolFilter: '',
           strategyFilter: '',
+          profileIdFilter: '',
+          policyFilter: 'all',
           cycleFilter: 'all',
           selectedStage: null,
         },
@@ -1306,6 +1490,8 @@ describe('DecisionFunnelPanel', () => {
           timeRange: 'latest',
           symbolFilter: '',
           strategyFilter: '',
+          profileIdFilter: '',
+          policyFilter: 'all',
           cycleFilter: candidateCycle.cycleId,
           selectedStage: 'Strategy candidates',
         },
@@ -1375,6 +1561,8 @@ describe('DecisionFunnelPanel', () => {
           timeRange: 'latest',
           symbolFilter: '',
           strategyFilter: '',
+          profileIdFilter: '',
+          policyFilter: 'all',
           cycleFilter: 'all',
           selectedStage: null,
         },
@@ -1453,6 +1641,8 @@ describe('DecisionFunnelPanel', () => {
           timeRange: 'latest',
           symbolFilter: '',
           strategyFilter: '',
+          profileIdFilter: '',
+          policyFilter: 'all',
           cycleFilter: 'all',
           selectedStage: null,
         },
@@ -1733,6 +1923,254 @@ describe('DecisionFunnelPanel', () => {
     assert.match(markup, /Unknown classifications are excluded/);
     assert.match(markup, /Exploratory/);
     assert.doesNotMatch(markup, /100% · 1\/1/);
+  });
+
+  it('renders exact candidate drill cells for every heatmap dimension and disables unknown populations', () => {
+    const candidates: NonNullable<FunnelCycle['candidateDetails']> = [
+      {
+        decisionId: 'kept-btc-momentum',
+        profileId: 'profile-kept',
+        symbol: 'BTC-USDT',
+        strategy: 'live-momentum',
+        stage: 'strategy_candidate',
+        observed: {},
+        required: {},
+        checks: {},
+        evidenceContract: null,
+        reasons: [],
+        selectionMode: 'strict',
+        strictEligibility: true,
+        exploratoryEligibility: false,
+      },
+      {
+        decisionId: 'wrong-profile-btc-momentum',
+        profileId: 'profile-other',
+        symbol: 'BTC-USDT',
+        strategy: 'live-momentum',
+        stage: 'strategy_candidate',
+        observed: {},
+        required: {},
+        checks: {},
+        evidenceContract: null,
+        reasons: [],
+        selectionMode: 'strict',
+        strictEligibility: true,
+        exploratoryEligibility: false,
+      },
+      {
+        decisionId: 'wrong-policy-btc-momentum',
+        profileId: 'profile-kept',
+        symbol: 'BTC-USDT',
+        strategy: 'live-momentum',
+        stage: 'strategy_candidate',
+        observed: {},
+        required: {},
+        checks: {},
+        evidenceContract: null,
+        reasons: [],
+        selectionMode: 'exploratory',
+        strictEligibility: false,
+        exploratoryEligibility: true,
+      },
+      {
+        decisionId: 'kept-eth-momentum',
+        profileId: 'profile-kept',
+        symbol: 'ETH-USDT',
+        strategy: 'live-momentum',
+        stage: 'strategy_candidate',
+        observed: {},
+        required: {},
+        checks: {},
+        evidenceContract: null,
+        reasons: [],
+        selectionMode: 'strict',
+        strictEligibility: true,
+        exploratoryEligibility: false,
+      },
+      {
+        decisionId: 'kept-btc-book',
+        profileId: 'profile-kept',
+        symbol: 'BTC-USDT',
+        strategy: 'live-order-book',
+        stage: 'strategy_candidate',
+        observed: {},
+        required: {},
+        checks: {},
+        evidenceContract: null,
+        reasons: [],
+        selectionMode: 'strict',
+        strictEligibility: true,
+        exploratoryEligibility: false,
+      },
+      {
+        decisionId: 'unknown-symbol-momentum',
+        profileId: 'profile-kept',
+        symbol: '',
+        strategy: 'live-momentum',
+        stage: 'strategy_candidate',
+        observed: {},
+        required: {},
+        checks: {},
+        evidenceContract: null,
+        reasons: [],
+        selectionMode: 'strict',
+        strictEligibility: true,
+        exploratoryEligibility: false,
+      },
+      {
+        decisionId: 'btc-unknown-strategy',
+        profileId: 'profile-kept',
+        symbol: 'BTC-USDT',
+        strategy: null,
+        stage: 'strategy_candidate',
+        observed: {},
+        required: {},
+        checks: {},
+        evidenceContract: null,
+        reasons: [],
+        selectionMode: 'strict',
+        strictEligibility: true,
+        exploratoryEligibility: false,
+      },
+    ];
+    const olderCycle = {
+      ...cycle([
+        {
+          ...candidates[0],
+          decisionId: 'older-cycle-btc-momentum',
+        },
+      ]),
+      cycleId: 'cycle-older',
+      timestampMs: 1_799_999_000_000,
+    };
+    const selectedCycle = cycle(candidates);
+    const commonViewState: DecisionFunnelViewState = {
+      tab: 'heatmap',
+      dimension: 'symbol',
+      eligibilityMode: 'strictEligibility',
+      sourceMode: 'auto_trader',
+      timeRange: '24h',
+      symbolFilter: '',
+      strategyFilter: '',
+      profileIdFilter: 'profile-kept',
+      policyFilter: 'strict',
+      cycleFilter: selectedCycle.cycleId,
+      selectedStage: 'Eligible candidates',
+    };
+
+    for (const dimension of ['symbol', 'strategy', 'pair'] as const) {
+      const markup = renderToStaticMarkup(
+        createElement(DecisionFunnelPanel, {
+          cycles: [olderCycle, selectedCycle],
+          nowMs: selectedCycle.timestampMs,
+          viewState: { ...commonViewState, dimension },
+          onSetSymbolFilter: () => {},
+          onSetStrategyFilter: () => {},
+          onSetTab: () => {},
+        }),
+      );
+      assert.match(
+        markup,
+        /data-drill-symbol="BTC-USDT" data-drill-strategy="live-momentum"/,
+        `${dimension} heatmap should expose the exact observed pair`,
+      );
+      assert.match(markup, /100% · 1\/1/);
+      assert.match(markup, /aria-disabled="true"/);
+      assert.match(markup, /unknown symbol or strategy key and cannot drill/i);
+      assert.doesNotMatch(markup, /data-drill-symbol="Unknown symbol"/);
+      assert.doesNotMatch(markup, /wrong-profile-btc-momentum/);
+      assert.doesNotMatch(markup, /wrong-policy-btc-momentum/);
+      assert.doesNotMatch(markup, /older-cycle-btc-momentum/);
+    }
+  });
+
+  it('drills only exact source-backed keys and preserves unrelated funnel filters', () => {
+    const selected: DecisionFunnelViewState = {
+      tab: 'heatmap',
+      dimension: 'pair',
+      eligibilityMode: 'exploratoryEligibility',
+      sourceMode: 'auto_trader',
+      timeRange: '7d',
+      symbolFilter: 'previous-symbol',
+      strategyFilter: 'previous-strategy',
+      profileIdFilter: 'profile-kept',
+      policyFilter: 'strict',
+      cycleFilter: 'cycle-42',
+      selectedStage: 'Eligible candidates',
+    };
+    const calls: string[] = [];
+    const actions = {
+      onSetSymbolFilter: (symbol: string) => {
+        selected.symbolFilter = symbol;
+        calls.push(`symbol:${symbol}`);
+      },
+      onSetStrategyFilter: (strategy: string) => {
+        selected.strategyFilter = strategy;
+        calls.push(`strategy:${strategy}`);
+      },
+      onSetTab: (tab: DecisionFunnelViewState['tab']) => {
+        selected.tab = tab;
+        calls.push(`tab:${tab}`);
+      },
+    };
+
+    assert.equal(
+      drillCandidateHeatmapCell(
+        {
+          symbol: 'BTC-USDT',
+          strategy: 'live-momentum',
+          sourceBacked: true,
+        },
+        actions,
+      ),
+      true,
+    );
+    assert.deepEqual(calls, [
+      'symbol:BTC-USDT',
+      'strategy:live-momentum',
+      'tab:funnel',
+    ]);
+    assert.deepEqual(selected, {
+      tab: 'funnel',
+      dimension: 'pair',
+      eligibilityMode: 'exploratoryEligibility',
+      sourceMode: 'auto_trader',
+      timeRange: '7d',
+      symbolFilter: 'BTC-USDT',
+      strategyFilter: 'live-momentum',
+      profileIdFilter: 'profile-kept',
+      policyFilter: 'strict',
+      cycleFilter: 'cycle-42',
+      selectedStage: 'Eligible candidates',
+    });
+
+    const previousCalls = [...calls];
+    assert.equal(
+      drillCandidateHeatmapCell(
+        { symbol: null, strategy: 'live-momentum', sourceBacked: true },
+        actions,
+      ),
+      false,
+    );
+    assert.equal(
+      drillCandidateHeatmapCell(
+        { symbol: 'BTC-USDT', strategy: null, sourceBacked: true },
+        actions,
+      ),
+      false,
+    );
+    assert.equal(
+      drillCandidateHeatmapCell(
+        {
+          symbol: 'BTC-USDT',
+          strategy: 'live-momentum',
+          sourceBacked: false,
+        },
+        actions,
+      ),
+      false,
+    );
+    assert.deepEqual(calls, previousCalls);
   });
 
   it('keeps repeated worker-event candidate rows renderable without duplicate React keys', () => {

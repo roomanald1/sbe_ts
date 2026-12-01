@@ -552,6 +552,14 @@
   white-space: nowrap;
 }
 
+.orders-positions-redesign .closed-at {
+  display: block;
+  margin-top: 2px;
+  color: var(--vscode-descriptionForeground, #9aa7b5);
+  font-size: 0.9em;
+  white-space: nowrap;
+}
+
 @container orders-positions (max-width: 560px) {
   .orders-positions-redesign .operator-compact-table {
     font-size: 10px;

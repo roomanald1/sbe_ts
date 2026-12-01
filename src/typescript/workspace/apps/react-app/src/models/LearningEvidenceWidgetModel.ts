@@ -1,6 +1,7 @@
 import { BehaviorSubject, type Subscription } from 'rxjs';
 import {
   AutoTraderLearningWidgetModel,
+  type EvidenceRequestsResponse,
   type AutoTraderLearningWidgetState,
 } from './AutoTraderLearningWidgetModel';
 
@@ -102,9 +103,60 @@ const KNOWN_REQUEST_STATES = new Set([
   'completed',
   'failed',
 ]);
+const AGGREGATE_REQUEST_STATES = [
+  'pending',
+  'running',
+  'dispatched',
+  'completed',
+  'failed',
+] as const;
 
 function finiteNumber(value: unknown): number | null {
   return typeof value === 'number' && Number.isFinite(value) ? value : null;
+}
+
+function evidenceRequestStateCounts(
+  evidence: EvidenceRequestsResponse | null,
+): Array<{ status: string; count: number }> | null {
+  if (!evidence) return null;
+  const sourceCounts: unknown = evidence.status_counts;
+  if (sourceCounts !== undefined) {
+    if (sourceCounts === null || typeof sourceCounts !== 'object') return null;
+    const counts = sourceCounts as Record<string, unknown>;
+    const values = AGGREGATE_REQUEST_STATES.map((status) => counts[status]);
+    if (
+      values.some(
+        (count) =>
+          typeof count !== 'number' ||
+          !Number.isSafeInteger(count) ||
+          count < 0,
+      )
+    )
+      return null;
+    return AGGREGATE_REQUEST_STATES.map((status) => ({
+      status,
+      count: counts[status] as number,
+    }));
+  }
+
+  const { total_count: total, omitted_count: omitted, requests } = evidence;
+  if (
+    !Number.isSafeInteger(total) ||
+    total < 0 ||
+    !Number.isSafeInteger(omitted) ||
+    omitted < 0 ||
+    total !== requests.length + omitted ||
+    omitted > 0
+  )
+    return null;
+  const counts = new Map<string, number>();
+  for (const { request } of requests) {
+    const status = KNOWN_REQUEST_STATES.has(request.status)
+      ? request.status
+      : 'other_reported_state';
+    counts.set(status, (counts.get(status) ?? 0) + 1);
+  }
+  return [...counts.entries()].map(([status, count]) => ({ status, count }));
 }
 
 export function projectLearningEvidenceWidget(
@@ -169,14 +221,6 @@ export function projectLearningEvidenceWidget(
       };
     }) ?? null;
 
-  const stateCounts = new Map<string, number>();
-  for (const request of evidence?.requests ?? []) {
-    const status = KNOWN_REQUEST_STATES.has(request.request.status)
-      ? request.request.status
-      : 'other_reported_state';
-    stateCounts.set(status, (stateCounts.get(status) ?? 0) + 1);
-  }
-
   return {
     profilesMonitored: profiles ? profiles.length : null,
     strategiesMonitored: profiles
@@ -196,9 +240,7 @@ export function projectLearningEvidenceWidget(
     cohorts,
     cohortTotal: evidence?.total_coverage_cohorts ?? null,
     omittedCohorts: evidence?.omitted_coverage_cohorts ?? null,
-    requestStates: evidence
-      ? [...stateCounts.entries()].map(([status, count]) => ({ status, count }))
-      : null,
+    requestStates: evidenceRequestStateCounts(evidence),
     scoutEvidence:
       state.summary?.flatMap((summary) =>
         typeof summary.scout_outcome_samples === 'number'

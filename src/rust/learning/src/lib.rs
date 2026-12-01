@@ -867,6 +867,140 @@ mod evidence_request_tests {
         );
     }
 
+    #[tokio::test]
+    async fn evidence_request_status_totals_survive_restart_and_respect_filters_before_cap() {
+        let path = std::env::temp_dir().join(format!(
+            "learning-evidence-request-filtered-statuses-{}-{}.sqlite",
+            std::process::id(),
+            now_ms()
+        ));
+        let mut state = LearningState::default();
+        let make_request = |symbol: &str,
+                            strategy: &str,
+                            profile_id: &str,
+                            status: EvidenceRequestStatus,
+                            updated_at_ms: u64| EvidenceRequest {
+            symbol: symbol.into(),
+            strategy: strategy.into(),
+            profile_id: profile_id.into(),
+            profile_version: None,
+            source_insight_event_id: None,
+            regime: "trend".into(),
+            horizon: "300".into(),
+            direction_scope: None,
+            status,
+            attempts: 0,
+            attempt_started_at_ms: None,
+            created_at_ms: updated_at_ms,
+            updated_at_ms,
+            next_attempt_at_ms: 0,
+            reason: None,
+            coverage_before_status: None,
+            completion_source_event_id: None,
+            completion_trade_id: None,
+            completion_episode_id: None,
+        };
+        let filtered_statuses = std::iter::repeat(EvidenceRequestStatus::Pending)
+            .take(101)
+            .chain(std::iter::repeat(EvidenceRequestStatus::Dispatched).take(2))
+            .chain(std::iter::once(EvidenceRequestStatus::Completed))
+            .chain(std::iter::once(EvidenceRequestStatus::Failed))
+            .collect::<Vec<_>>();
+        for (index, status) in filtered_statuses.into_iter().enumerate() {
+            state.evidence_requests.insert(
+                format!("filtered-{index}"),
+                make_request(
+                    "ETH-USDT",
+                    "live-trade-flow",
+                    "profile-eth",
+                    status,
+                    index as u64 + 1,
+                ),
+            );
+        }
+        for (index, status) in [
+            EvidenceRequestStatus::Pending,
+            EvidenceRequestStatus::Completed,
+            EvidenceRequestStatus::Failed,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            state.evidence_requests.insert(
+                format!("unrelated-{index}"),
+                make_request(
+                    "BTC-USDT",
+                    "live-momentum",
+                    "profile-btc",
+                    status,
+                    1_000 + index as u64,
+                ),
+            );
+        }
+
+        let connection = open_state_db(&path).unwrap();
+        persist_normalized(&connection, &state).unwrap();
+        drop(connection);
+        let service = service_state(path.clone()).unwrap();
+
+        let global = get_evidence_requests(
+            State(service.clone()),
+            Query(EvidenceRequestsQuery::default()),
+        )
+        .await
+        .0;
+        assert_eq!(global.total_count, 108);
+        assert_eq!(global.omitted_count, 8);
+        assert_eq!(global.requests.len(), 100);
+        assert_eq!(
+            global.status_counts,
+            EvidenceRequestStatusCounts {
+                pending: 102,
+                running: 0,
+                dispatched: 2,
+                completed: 2,
+                failed: 2,
+            }
+        );
+
+        let filtered = get_evidence_requests(
+            State(service),
+            Query(EvidenceRequestsQuery {
+                symbol: Some("ETH-USDT".into()),
+                strategy: Some("live-trade-flow".into()),
+                profile_id: Some("profile-eth".into()),
+            }),
+        )
+        .await
+        .0;
+        assert_eq!(filtered.total_count, 105);
+        assert_eq!(filtered.omitted_count, 5);
+        assert_eq!(filtered.requests.len(), 100);
+        assert!(filtered.requests.iter().all(|view| {
+            view.request.symbol == "ETH-USDT"
+                && view.request.strategy == "live-trade-flow"
+                && view.request.profile_id == "profile-eth"
+        }));
+        assert!(
+            filtered.requests.windows(2).all(|window| {
+                window[0].request.updated_at_ms >= window[1].request.updated_at_ms
+            })
+        );
+        assert_eq!(
+            filtered.status_counts,
+            EvidenceRequestStatusCounts {
+                pending: 101,
+                running: 0,
+                dispatched: 2,
+                completed: 1,
+                failed: 1,
+            }
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
     #[test]
     fn scout_feedback_ingress_counts_only_forward_observed_permanent_rejections() {
         let mut counts = ScoutFeedbackIngressCounts::default();

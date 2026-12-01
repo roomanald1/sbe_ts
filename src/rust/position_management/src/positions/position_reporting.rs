@@ -1479,6 +1479,27 @@ fn closed_trade_reconciliation_receipt_fits_learning_budget(receipt: &serde_json
         .is_ok_and(|encoded| encoded.len() <= MAX_CLOSED_TRADE_RECONCILIATION_RECEIPT_BYTES)
 }
 
+fn closed_trade_reconciliation_failure_status(reason: &str) -> &'static str {
+    if reason.contains("mismatch") {
+        "mismatch"
+    } else {
+        "partial"
+    }
+}
+
+fn settlement_timestamp_precedes_pm_fill(
+    settlement_timestamp_ms: Option<u64>,
+    pm_fill_timestamp_ms: u64,
+    reconciled_at_ms: u64,
+) -> bool {
+    settlement_timestamp_ms.is_some_and(|settlement_timestamp| {
+        settlement_timestamp > 0
+            && pm_fill_timestamp_ms > 0
+            && settlement_timestamp <= pm_fill_timestamp_ms
+            && pm_fill_timestamp_ms <= reconciled_at_ms
+    })
+}
+
 async fn get_closed_trade_reconciliation(
     State(store): State<Arc<PositionStore>>,
     Query(query): Query<ClosedTradeReconciliationQuery>,
@@ -1546,11 +1567,7 @@ async fn get_closed_trade_reconciliation(
     Ok(Json(match receipt {
         Some(receipt) => serde_json::json!({"status":"reconciled","receipt":receipt}),
         None => {
-            let status = if reason.contains("mismatch") {
-                "mismatch"
-            } else {
-                "partial"
-            };
+            let status = closed_trade_reconciliation_failure_status(reason);
             serde_json::json!({"status":status,"reason":reason,"receipt":null})
         }
     }))
@@ -1748,49 +1765,121 @@ fn closed_trade_reconciliation_receipt(
                     && right.is_finite()
                     && (left - right).abs() <= 1e-9 * left.abs().max(right.abs()).max(1.0)
             };
-            if !exact_settled_entry_execution_valid(trade, symbol, quote_currency, Some(lookup))
-                || !active_entry_fee_evidence_valid(
+            macro_rules! require_settlement_match {
+                ($condition:expr, $reason:literal) => {
+                    if !$condition {
+                        return fail($reason);
+                    }
+                };
+            }
+            require_settlement_match!(
+                exact_settled_entry_execution_valid(trade, symbol, quote_currency, Some(lookup)),
+                "paper_exchange_exact_settled_execution_mismatch"
+            );
+            require_settlement_match!(
+                active_entry_fee_evidence_valid(
                     trade,
                     symbol,
                     quote_currency,
                     trade.timestamp,
                     Some(lookup),
-                )
-                || pex_event_order != Some(parent_order_id)
-                || parent_order_id != client_order_id
-                || settlement_event
+                ),
+                "paper_exchange_fee_evidence_mismatch"
+            );
+            require_settlement_match!(
+                pex_event_order == Some(parent_order_id),
+                "paper_exchange_order_id_mismatch"
+            );
+            require_settlement_match!(
+                parent_order_id == client_order_id,
+                "pm_parent_client_order_id_mismatch"
+            );
+            require_settlement_match!(
+                settlement_event
                     .get("client_order_id")
-                    .is_some_and(|value| value.as_str() != Some(client_order_id))
-                || !pex_fee.is_some_and(|fee| approximately_equal(fee, -trade.fee.abs()))
-                || schedule_id.is_none_or(str::is_empty)
-                || schedule_version.is_none_or(str::is_empty)
-                || !match_epoch.is_some_and(|epoch| !epoch.trim().is_empty())
-                || !financial_epoch.is_some_and(|epoch| !epoch.trim().is_empty())
-                || !observed_cursor.is_some_and(|cursor| cursor > 0)
-                || !settlement_local_cursor.is_some_and(|cursor| {
+                    .is_none_or(|value| value.as_str() == Some(client_order_id)),
+                "paper_exchange_client_order_id_mismatch"
+            );
+            require_settlement_match!(
+                pex_fee.is_some_and(|fee| approximately_equal(fee, -trade.fee.abs())),
+                "paper_exchange_fee_amount_mismatch"
+            );
+            require_settlement_match!(
+                schedule_id.is_some_and(|value| !value.is_empty()),
+                "paper_exchange_fee_schedule_id_missing_mismatch"
+            );
+            require_settlement_match!(
+                schedule_version.is_some_and(|value| !value.is_empty()),
+                "paper_exchange_fee_schedule_version_missing_mismatch"
+            );
+            require_settlement_match!(
+                match_epoch.is_some_and(|epoch| !epoch.trim().is_empty()),
+                "paper_exchange_match_ledger_epoch_missing_mismatch"
+            );
+            require_settlement_match!(
+                financial_epoch.is_some_and(|epoch| !epoch.trim().is_empty()),
+                "paper_exchange_financial_evidence_epoch_missing_mismatch"
+            );
+            require_settlement_match!(
+                observed_cursor.is_some_and(|cursor| cursor > 0),
+                "paper_exchange_observed_cursor_missing_mismatch"
+            );
+            require_settlement_match!(
+                settlement_local_cursor.is_some_and(|cursor| {
                     cursor > 0 && cursor <= observed_cursor.unwrap_or_default()
-                })
-                || !settlement_provider_cursor.is_some_and(|cursor| {
+                }),
+                "paper_exchange_settlement_local_cursor_invalid_mismatch"
+            );
+            require_settlement_match!(
+                settlement_provider_cursor.is_some_and(|cursor| {
                     cursor > 0 && cursor <= observed_cursor.unwrap_or_default()
-                })
-                || settlement_epoch != match_epoch
-                || settlement_record_id != Some(execution_id)
-                || settlement_event_id.is_none_or(str::is_empty)
-                || settlement_provider_cursor != trade.paper_exchange_source_cursor
-                || !settlement_timestamp.is_some_and(|timestamp| {
-                    timestamp >= trade.timestamp && timestamp <= reconciled_at_ms
-                })
-                || !pex_fee_currency.is_some_and(|currency| currency == quote_currency)
-                || common_match_epoch
+                }),
+                "paper_exchange_settlement_provider_cursor_invalid_mismatch"
+            );
+            require_settlement_match!(
+                settlement_epoch == match_epoch,
+                "paper_exchange_settlement_epoch_mismatch"
+            );
+            require_settlement_match!(
+                settlement_record_id == Some(execution_id),
+                "paper_exchange_settlement_record_id_mismatch"
+            );
+            require_settlement_match!(
+                settlement_event_id.is_some_and(|value| !value.is_empty()),
+                "paper_exchange_settlement_event_id_missing_mismatch"
+            );
+            require_settlement_match!(
+                settlement_provider_cursor == trade.paper_exchange_source_cursor,
+                "pm_paper_exchange_source_cursor_mismatch"
+            );
+            require_settlement_match!(
+                settlement_timestamp_precedes_pm_fill(
+                    settlement_timestamp,
+                    trade.timestamp,
+                    reconciled_at_ms,
+                ),
+                "paper_exchange_settlement_timestamp_invalid_mismatch"
+            );
+            require_settlement_match!(
+                pex_fee_currency.is_some_and(|currency| currency == quote_currency),
+                "paper_exchange_fee_currency_mismatch"
+            );
+            require_settlement_match!(
+                common_match_epoch
                     .as_deref()
-                    .is_some_and(|epoch| Some(epoch) != match_epoch)
-                || common_financial_epoch
+                    .is_none_or(|epoch| Some(epoch) == match_epoch),
+                "paper_exchange_match_ledger_epoch_inconsistent_across_fills_mismatch"
+            );
+            require_settlement_match!(
+                common_financial_epoch
                     .as_deref()
-                    .is_some_and(|epoch| Some(epoch) != financial_epoch)
-                || common_observed_cursor.is_some_and(|cursor| Some(cursor) != observed_cursor)
-            {
-                return fail("paper_exchange_settlement_or_fee_evidence_mismatch");
-            }
+                    .is_none_or(|epoch| Some(epoch) == financial_epoch),
+                "paper_exchange_financial_evidence_epoch_inconsistent_across_fills_mismatch"
+            );
+            require_settlement_match!(
+                common_observed_cursor.is_none_or(|cursor| Some(cursor) == observed_cursor),
+                "paper_exchange_observed_cursor_inconsistent_across_fills_mismatch"
+            );
             common_match_epoch.get_or_insert_with(|| match_epoch.unwrap_or_default().to_owned());
             common_financial_epoch
                 .get_or_insert_with(|| financial_epoch.unwrap_or_default().to_owned());
@@ -2489,6 +2578,45 @@ mod financial_snapshot_tests {
         assert!(!closed_trade_reconciliation_receipt_fits_learning_budget(
             &receipt
         ));
+    }
+
+    #[test]
+    fn detailed_reconciliation_reasons_preserve_mismatch_vs_partial_disposition() {
+        assert_eq!(
+            closed_trade_reconciliation_failure_status(
+                "paper_exchange_fee_schedule_id_missing_mismatch"
+            ),
+            "mismatch",
+            "missing source identity in the former mismatch group remains a mismatch"
+        );
+        assert_eq!(
+            closed_trade_reconciliation_failure_status(
+                "paper_exchange_settlement_timestamp_invalid_mismatch"
+            ),
+            "mismatch",
+            "invalid settlement evidence in the former mismatch group remains a mismatch"
+        );
+        assert_eq!(
+            closed_trade_reconciliation_failure_status("paper_exchange_order_id_mismatch"),
+            "mismatch"
+        );
+        assert_eq!(
+            closed_trade_reconciliation_failure_status(
+                "paper_exchange_fee_schedule_source_lineage_incomplete"
+            ),
+            "partial",
+            "the separate incomplete schedule lineage condition remains partial"
+        );
+    }
+
+    #[test]
+    fn settlement_execution_precedes_pm_ingestion_and_reconciliation_boundaries() {
+        assert!(settlement_timestamp_precedes_pm_fill(Some(100), 100, 100));
+        assert!(settlement_timestamp_precedes_pm_fill(Some(99), 100, 101));
+        assert!(!settlement_timestamp_precedes_pm_fill(Some(101), 100, 102));
+        assert!(!settlement_timestamp_precedes_pm_fill(Some(100), 101, 100));
+        assert!(!settlement_timestamp_precedes_pm_fill(Some(0), 100, 101));
+        assert!(!settlement_timestamp_precedes_pm_fill(None, 100, 101));
     }
 
     fn test_store() -> PositionStore {

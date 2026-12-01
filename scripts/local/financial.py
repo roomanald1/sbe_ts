@@ -18,6 +18,12 @@ PORTFOLIO_FX_MAX_AGE_MS = 120_000
 # Match the existing bounded collector limit for the complete multi-page
 # independent evidence bundle. Each page is still separately bounded.
 MAX_RECONCILIATION_SOURCE_BYTES = 64_000_000
+MAX_PORTFOLIO_INTERVAL_PAGES = 200
+MAX_PORTFOLIO_INTERVAL_PAGE_SIZE = 500
+MAX_PORTFOLIO_INTERVAL_ROWS = MAX_PORTFOLIO_INTERVAL_PAGES * MAX_PORTFOLIO_INTERVAL_PAGE_SIZE
+MAX_PORTFOLIO_INTERVAL_PAGE_BYTES = 32_000_000
+# Keep the reconciled detail output bounded independently of source page size.
+MAX_RECONCILED_INTERVAL_RESULT_BYTES = 48_000_000
 
 def dec(value):
     if isinstance(value, bool) or not isinstance(
@@ -925,7 +931,11 @@ def reconstruct_portfolio_intervals_from_paper_exchange(page, pm_intervals, pm_t
     projected = project_paper_exchange_financial_evidence_page(page)
     if projected is None or projected.get("complete") is not True:
         return None
-    if not isinstance(pm_intervals, list) or not pm_intervals or not isinstance(pm_trades, list):
+    if (
+        not isinstance(pm_intervals, (list, PortfolioIntervalPageSource))
+        or not pm_intervals
+        or not isinstance(pm_trades, list)
+    ):
         return None
     opening_events = projected["opening_capital_events"]
     if len(opening_events) != 1:
@@ -969,7 +979,24 @@ def reconstruct_portfolio_intervals_from_paper_exchange(page, pm_intervals, pm_t
             return None
 
     intervals = []
-    ordered_pm = sorted(pm_intervals, key=lambda row: row.get("interval_end_utc_ms", -1))
+    interval_result_bytes = 0
+    if isinstance(pm_intervals, PortfolioIntervalPageSource):
+        pm_iterator = iter(pm_intervals.iter_period_rows())
+        try:
+            first_pm = next(pm_iterator)
+        except StopIteration:
+            return None
+
+        def ordered_page_intervals():
+            yield first_pm
+            yield from pm_iterator
+
+        ordered_pm = ordered_page_intervals()
+    else:
+        ordered_pm = sorted(
+            pm_intervals, key=lambda row: row.get("interval_end_utc_ms", -1)
+        )
+        first_pm = ordered_pm[0]
     event_movements = []
     for event in all_fills:
         quote_pair = event.get("symbol", "").rsplit("-", 1)
@@ -991,7 +1018,7 @@ def reconstruct_portfolio_intervals_from_paper_exchange(page, pm_intervals, pm_t
     event_movements.sort(key=lambda row: (row[0], row[1]))
     contribution_rows.sort(key=lambda row: (row[0]["source_timestamp_utc_ms"], row[0]["source_cursor"]))
 
-    first_boundary = ordered_pm[0].get("interval_start_utc_ms")
+    first_boundary = first_pm.get("interval_start_utc_ms")
     if not isinstance(first_boundary, int) or opening_stored["source_timestamp_utc_ms"] > first_boundary:
         return None
     # Event history before the first reported PM interval must be fully represented;
@@ -1122,7 +1149,7 @@ def reconstruct_portfolio_intervals_from_paper_exchange(page, pm_intervals, pm_t
             for row in independent_contributions:
                 contribution_totals[row["currency"]] += dec(row["amount"])
             contributions_usd = sum((dec(row["value_usd"]) for row in independent_contributions), ZERO)
-            intervals.append({
+            independent_interval = {
                 "interval_id": f"paper_exchange_reconstruction:{page_epoch}:{pm.get('evidence_id')}",
                 "complete": True,
                 **{key: pm.get(key) for key in ("portfolio_id", "execution_mode", "ledger_epoch",
@@ -1148,8 +1175,20 @@ def reconstruct_portfolio_intervals_from_paper_exchange(page, pm_intervals, pm_t
                 "known_fee_fills": len(interval_fills), "unknown_fee_fills": 0,
                 "fee_schedules": projected["fee_schedules"], "fills": interval_fills,
                 "fx_marks": fx_marks,
-            })
+            }
+            interval_result_bytes += len(
+                json.dumps(independent_interval, separators=(",", ":"), allow_nan=False).encode()
+            )
+            if interval_result_bytes > MAX_RECONCILIATION_SOURCE_BYTES:
+                return None
+            intervals.append(independent_interval)
     except (ValueError, TypeError, KeyError, StopIteration):
+        return None
+
+    try:
+        if len(intervals) != len(pm_intervals):
+            return None
+    except (TypeError, ValueError):
         return None
 
     return {
@@ -1160,7 +1199,7 @@ def reconstruct_portfolio_intervals_from_paper_exchange(page, pm_intervals, pm_t
         "independent_source": True,
         "complete": True,
         "snapshot_id": f"paper-exchange-reconstructed:{page_epoch}:{page.get('max_cursor')}",
-        "baseline_evidence_id": ordered_pm[0].get("baseline_evidence_id"),
+        "baseline_evidence_id": first_pm.get("baseline_evidence_id"),
         "fixture_only": False,
         "intervals": intervals,
         "source_attribution_status": page.get("source_attribution_status"),
@@ -1189,14 +1228,26 @@ def reconcile_interval_position_marks(
         parts = symbol.split("-")
         return len(parts) == 2 and all(part.isalnum() for part in parts)
 
-    if not isinstance(position_intervals, list) or not position_intervals:
+    try:
+        interval_count = len(position_intervals)
+    except (TypeError, ValueError):
+        interval_count = 0
+    if interval_count <= 0:
         result["blockers"].append("Position interval rows are unavailable for mark validation")
         return result
-    result["interval_count"] = len(position_intervals)
+    result["interval_count"] = interval_count
     valid_rows = 0
     errors = []
     normalized_marks = {}
-    for interval in position_intervals:
+    interval_iter = iter(position_intervals)
+    while True:
+        try:
+            interval = next(interval_iter)
+        except StopIteration:
+            break
+        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError) as error:
+            errors.append(f"PM interval page source is incomplete: {str(error)[:1_024]}")
+            break
         if not isinstance(interval, dict):
             errors.append("PM portfolio interval row is invalid")
             continue
@@ -1312,7 +1363,7 @@ def reconcile_interval_position_marks(
         result["blockers"].extend(errors[:100])
         result["status"] = "MISMATCH"
         return result
-    result["pm_mark_rows_valid"] = valid_rows == len(position_intervals)
+    result["pm_mark_rows_valid"] = valid_rows == interval_count
     if not result["pm_mark_rows_valid"]:
         result["blockers"].append("One or more PM intervals failed position mark validation")
         return result
@@ -1957,7 +2008,7 @@ def reconcile_independent_portfolio_intervals(
         and interval_source_coverage.get("baseline_verified") is True
         and isinstance(interval_source_coverage.get("baseline_evidence_id"), str)
         and bool(interval_source_coverage.get("baseline_evidence_id"))
-        and isinstance(position_intervals, list)
+        and isinstance(position_intervals, (list, PortfolioIntervalPageSource))
         and bool(position_intervals)
         and interval_source_coverage.get("returned_intervals") == len(position_intervals)
     )
@@ -2008,46 +2059,96 @@ def reconcile_independent_portfolio_intervals(
             by_identity[identity] = interval
         return by_identity
 
-    try:
-        pm_by_identity = order_intervals(position_intervals, "PM")
-        source_by_identity = order_intervals(independent_contract["intervals"], "Independent")
-    except ValueError as error:
-        block(str(error))
-        return result
-    if set(pm_by_identity) != set(source_by_identity):
-        block("Shared portfolio, epoch, interval, or cursor bounds do not match")
-        return result
-
-    ordered_identities = sorted(
-        pm_by_identity, key=lambda item: (item[4], item[3], item[5], item[6])
-    )
-    for previous_identity, current_identity in zip(
-        ordered_identities, ordered_identities[1:]
-    ):
-        if (
-            previous_identity[0:3] != current_identity[0:3]
-            or previous_identity[4] != current_identity[3]
-            or previous_identity[6] != current_identity[5]
-            or previous_identity[9] != current_identity[8]
-        ):
-            block("PM and independent interval series has a time, epoch, fill, or top-up cursor gap")
-            return result
-
     reconciled_intervals = []
     mismatches = []
-    for identity in ordered_identities:
+    interval_result_bytes = 0
+
+    def reconcile_pair(pm, external, identity):
+        nonlocal interval_result_bytes
         try:
             interval_result = validate_flat_interval(
-                pm_by_identity[identity], source_by_identity[identity], identity
+                pm, external, identity
             )
         except (KeyError, TypeError, ValueError, ArithmeticError) as error:
             mismatches.append({
-                "evidence_id": pm_by_identity[identity].get("evidence_id"),
-                "independent_interval_id": source_by_identity[identity].get("interval_id"),
-                "reason": str(error),
+                "evidence_id": pm.get("evidence_id"),
+                "independent_interval_id": external.get("interval_id"),
+                "reason": str(error)[:1_024],
             })
-            continue
+            return True
+        interval_result_bytes += len(
+            json.dumps(interval_result, separators=(",", ":"), allow_nan=False).encode()
+        )
+        if interval_result_bytes > MAX_RECONCILED_INTERVAL_RESULT_BYTES:
+            block("Reconciled interval detail output exceeds its fixed bounded result size")
+            return False
         reconciled_intervals.append(interval_result)
+
+        return True
+
+    try:
+        if isinstance(position_intervals, PortfolioIntervalPageSource):
+            source_intervals = independent_contract["intervals"]
+            seen_pm_identities = set()
+            seen_source_identities = set()
+            previous_identity = None
+            for index, pm in enumerate(position_intervals):
+                external = source_intervals[index]
+                pm_identity = interval_identity(pm)
+                source_identity = interval_identity(external)
+                if pm_identity in seen_pm_identities or source_identity in seen_source_identities:
+                    raise ValueError("PM or independent interval identity is duplicated")
+                seen_pm_identities.add(pm_identity)
+                seen_source_identities.add(source_identity)
+                if pm_identity != source_identity:
+                    raise ValueError("Shared portfolio, epoch, interval, or cursor bounds do not match")
+                if previous_identity is not None and (
+                    previous_identity[0:3] != pm_identity[0:3]
+                    or previous_identity[4] != pm_identity[3]
+                    or previous_identity[6] != pm_identity[5]
+                    or previous_identity[9] != pm_identity[8]
+                ):
+                    raise ValueError(
+                        "PM and independent interval series has a time, epoch, fill, or top-up cursor gap"
+                    )
+                if not reconcile_pair(pm, external, pm_identity):
+                    return result
+                previous_identity = pm_identity
+        else:
+            pm_by_identity = order_intervals(position_intervals, "PM")
+            source_by_identity = order_intervals(independent_contract["intervals"], "Independent")
+            if set(pm_by_identity) != set(source_by_identity):
+                block("Shared portfolio, epoch, interval, or cursor bounds do not match")
+                return result
+            ordered_identities = sorted(
+                pm_by_identity, key=lambda item: (item[4], item[3], item[5], item[6])
+            )
+            for previous_identity, current_identity in zip(
+                ordered_identities, ordered_identities[1:]
+            ):
+                if (
+                    previous_identity[0:3] != current_identity[0:3]
+                    or previous_identity[4] != current_identity[3]
+                    or previous_identity[6] != current_identity[5]
+                    or previous_identity[9] != current_identity[8]
+                ):
+                    block("PM and independent interval series has a time, epoch, fill, or top-up cursor gap")
+                    return result
+            for identity in ordered_identities:
+                if not reconcile_pair(
+                    pm_by_identity[identity], source_by_identity[identity], identity
+                ):
+                    return result
+    except (KeyError, TypeError, ValueError, ArithmeticError, IndexError) as error:
+        block(f"PM or independent interval page source is incomplete: {str(error)[:1_024]}")
+        for interval in reconciled_intervals:
+            interval["status"] = "WITHHELD"
+            interval["reconciled_flat_cash_period_net_pnl_usd"] = None
+            interval["reconciled_flat_cash_period_return_percent"] = None
+            interval["return_fields_withheld_reason"] = "portfolio interval source is incomplete"
+        result["intervals"] = reconciled_intervals
+        result["status"] = "BLOCKED"
+        return result
     result["matched_interval_count"] = len(reconciled_intervals)
     result["mismatch_count"] = len(mismatches)
     result["intervals"] = reconciled_intervals + mismatches
@@ -2290,6 +2391,274 @@ def load_snapshot_manifest(filename):
     )
 
 
+class PortfolioIntervalPageSource:
+    """Bounded, re-readable view over retained PM portfolio interval pages."""
+
+    def __init__(self, cache, manifest):
+        self.cache = Path(cache).resolve()
+        self.manifest = manifest
+        self.summary = None
+
+    def _page_rows(self):
+        manifest = self.manifest
+        pages = manifest.get("pages") if isinstance(manifest, dict) else None
+        if (
+            type(manifest.get("schema_version")) is not int
+            or manifest.get("schema_version") != 1
+            or type(manifest.get("source_schema_version")) is not int
+            or not isinstance(pages, list)
+            or not pages
+            or len(pages) > MAX_PORTFOLIO_INTERVAL_PAGES
+            or type(manifest.get("page_count")) is not int
+            or manifest.get("page_count") != len(pages)
+            or not isinstance(manifest.get("interval_count"), int)
+            or isinstance(manifest.get("interval_count"), bool)
+            or not 0 <= manifest.get("interval_count") <= MAX_PORTFOLIO_INTERVAL_ROWS
+        ):
+            raise ValueError("PM interval page-reference manifest is malformed or unbounded")
+
+        cursor = 0
+        total_rows = 0
+        seen_evidence_ids = set()
+        rows_complete = True
+        last_populated_page_untruncated = None
+        terminal_page_seen = False
+        for page_index, reference in enumerate(pages):
+            if not isinstance(reference, dict):
+                raise ValueError("PM interval page reference is malformed")
+            after_cursor = reference.get("after_cursor")
+            next_cursor = reference.get("next_cursor")
+            row_count = reference.get("row_count")
+            page_bytes = reference.get("bytes")
+            if (
+                type(after_cursor) is not int
+                or after_cursor != cursor
+                or type(row_count) is not int
+                or row_count < 0
+                or row_count > MAX_PORTFOLIO_INTERVAL_PAGE_SIZE
+                or type(page_bytes) is not int
+                or page_bytes < 0
+                or page_bytes > MAX_PORTFOLIO_INTERVAL_PAGE_BYTES
+                or type(reference.get("schema_version")) is not int
+                or reference.get("source_total_intervals")
+                != manifest.get("source_total_intervals")
+                or reference.get("schema_version") != manifest["source_schema_version"]
+                or not isinstance(reference.get("evidence_sha256"), str)
+                or len(reference["evidence_sha256"]) != 64
+            ):
+                raise ValueError("PM interval page cursor, schema, or bound is invalid")
+            path = Path(reference.get("evidence", "")).resolve()
+            if (
+                path.parent != self.cache
+                or not path.name.startswith("positions-portfolio-evidence-intervals-page-")
+                or not path.is_file()
+                or path.stat().st_size > MAX_RECONCILIATION_SOURCE_BYTES
+            ):
+                raise ValueError("PM interval source page is missing or outside its cache bound")
+            payload = json.loads(path.read_bytes())
+            if not isinstance(payload, dict):
+                raise ValueError("PM interval page evidence envelope is not an object")
+            digest = hashlib.sha256(
+                json.dumps(payload, sort_keys=True, separators=(",", ":"), allow_nan=False).encode()
+            ).hexdigest()
+            if (
+                digest != reference["evidence_sha256"]
+                or payload.get("service") != "positions"
+                or not isinstance(payload.get("route"), str)
+                or payload["route"].split("?", 1)[0]
+                != "/positions/portfolio-evidence/intervals"
+                or reference.get("route") != payload.get("route")
+                or payload.get("application_status") != 200
+                or payload.get("bytes") != page_bytes
+                or not isinstance(payload.get("body"), dict)
+            ):
+                raise ValueError("PM interval page evidence identity or content digest is invalid")
+            page = payload["body"]
+            rows = page.get("intervals")
+            if (
+                not isinstance(rows, list)
+                or len(rows) != row_count
+                or type(page.get("schema_version")) is not int
+                or page.get("schema_version") != manifest["source_schema_version"]
+                or page.get("truncated") is not reference.get("truncated")
+                or page.get("next_cursor") != next_cursor
+                or page.get("coverage") != reference.get("coverage")
+            ):
+                raise ValueError("PM interval page rows or pagination metadata changed")
+            if rows:
+                last_populated_page_untruncated = page.get("truncated") is False
+            first_id = None
+            last_id = None
+            for row in rows:
+                if not isinstance(row, dict):
+                    raise ValueError("PM portfolio interval row is malformed")
+                evidence_id = row.get("evidence_id")
+                if not isinstance(evidence_id, str) or not evidence_id or len(evidence_id) > 512:
+                    raise ValueError("PM portfolio interval evidence identity is invalid")
+                if evidence_id in seen_evidence_ids:
+                    raise ValueError("PM portfolio interval evidence ID is duplicated")
+                seen_evidence_ids.add(evidence_id)
+                if len(seen_evidence_ids) > MAX_PORTFOLIO_INTERVAL_ROWS:
+                    raise ValueError("PM portfolio interval identity set exceeds its fixed bound")
+                first_id = first_id or evidence_id
+                last_id = evidence_id
+                if type(row.get("complete")) is not bool:
+                    raise ValueError("PM portfolio interval row completeness flag is malformed")
+                rows_complete = rows_complete and row["complete"] is True
+                valuations = row.get("position_valuations", [])
+                if not isinstance(valuations, list):
+                    raise ValueError("PM portfolio interval valuations are malformed")
+            if (
+                first_id != reference.get("first_evidence_id")
+                or last_id != reference.get("last_evidence_id")
+            ):
+                raise ValueError("PM interval page first/last row identity changed")
+            if next_cursor is None:
+                if page_index != len(pages) - 1 or page.get("truncated") is not False:
+                    raise ValueError("PM interval terminal page is missing, early, or truncated")
+                terminal_page_seen = True
+            else:
+                if type(next_cursor) is not int or next_cursor <= cursor:
+                    raise ValueError("PM interval cursor does not advance")
+                if page.get("truncated") is True and row_count == 0:
+                    raise ValueError("PM truncated interval page is empty")
+                cursor = next_cursor
+            total_rows += row_count
+            yield from rows
+
+        source_total = manifest.get("source_total_intervals")
+        if (
+            not terminal_page_seen
+            or pages[-1].get("next_cursor") is not None
+            or pages[-1].get("truncated") is not False
+            or (
+                source_total is not None
+                and (type(source_total) is not int or source_total < 0)
+            )
+        ):
+            raise ValueError("PM interval page manifest has no complete terminal page")
+        if total_rows != manifest["interval_count"] or (
+            source_total is not None and source_total != total_rows
+        ):
+            raise ValueError("PM interval page rows do not match the declared source total")
+        pages_complete = (
+            terminal_page_seen and last_populated_page_untruncated is not False
+        )
+        if manifest.get("truncated") is not (not pages_complete):
+            raise ValueError("PM interval truncation summary does not match its source pages")
+        expected_complete = (
+            pages_complete
+            and rows_complete
+            and total_rows > 0
+            and manifest.get("coverage") == "pm_internal_complete"
+        )
+        if manifest.get("complete") is not expected_complete:
+            raise ValueError("PM interval manifest completeness does not match its pages")
+
+    def validate(self):
+        baseline = None
+        previous = None
+        baseline_valid = False
+        chain_valid = True
+        period_count = 0
+        for row in self._page_rows():
+            if row.get("is_baseline") is True:
+                baseline = row
+                previous = row
+                period_count = 0
+                baseline_valid = (
+                    row.get("complete") is True
+                    and isinstance(row.get("evidence_id"), str)
+                    and bool(row.get("evidence_id"))
+                    and isinstance(row.get("portfolio_id"), str)
+                    and bool(row.get("portfolio_id"))
+                    and row.get("execution_mode") == "paper"
+                    and isinstance(row.get("ledger_epoch"), str)
+                    and bool(row.get("ledger_epoch"))
+                    and type(row.get("interval_end_utc_ms")) is int
+                )
+                chain_valid = True
+                continue
+            if baseline is None:
+                continue
+            if type(row.get("interval_end_utc_ms")) is not int:
+                chain_valid = False
+                continue
+            if row["interval_end_utc_ms"] <= baseline["interval_end_utc_ms"]:
+                continue
+            period_count += 1
+            chain_valid = chain_valid and row.get("complete") is True and (
+                row.get("is_baseline") is False
+                and row.get("baseline_evidence_id") == baseline.get("evidence_id")
+                and row.get("portfolio_id") == previous.get("portfolio_id")
+                and row.get("execution_mode") == previous.get("execution_mode")
+                and row.get("ledger_epoch") == previous.get("ledger_epoch")
+                and row.get("interval_start_utc_ms") == previous.get("interval_end_utc_ms")
+                and row.get("fill_cursor_start") == previous.get("fill_cursor_end")
+                and row.get("topup_cursor_start") == previous.get("topup_cursor_end")
+                and row.get("opening_cash_balances_by_currency")
+                == previous.get("cash_balances_by_currency")
+                and row.get("opening_cash_value_usd_by_currency")
+                == previous.get("closing_cash_value_usd_by_currency")
+                and row.get("opening_fx_rates_usd_by_currency")
+                == previous.get("closing_fx_rates_usd_by_currency")
+                and row.get("opening_fx_rates_updated_at_by_currency")
+                == previous.get("closing_fx_rates_updated_at_by_currency")
+            )
+            previous = row
+        self.period_count = period_count
+        self.baseline_end_ms = baseline.get("interval_end_utc_ms") if baseline else None
+        self.baseline_evidence_id = baseline.get("evidence_id") if baseline else None
+        self.baseline_verified = bool(
+            baseline_valid and chain_valid and period_count > 0
+        )
+        manifest_complete = (
+            self.manifest.get("complete") is True
+            and self.manifest.get("truncated") is False
+            and self.manifest.get("coverage") == "pm_internal_complete"
+        )
+        summary = {
+            "schema_version": self.manifest.get("source_schema_version"),
+            "coverage": (
+                "pm_internal_complete"
+                if self.baseline_verified and manifest_complete
+                else self.manifest.get("coverage")
+            ),
+            "truncated": self.manifest.get("truncated"),
+            "returned_intervals": period_count,
+            "total_intervals": self.manifest.get("interval_count"),
+            "next_cursor": None,
+            "baseline_verified": self.baseline_verified,
+            "baseline_evidence_id": self.baseline_evidence_id,
+        }
+        self.summary = summary
+        return summary
+
+    def iter_period_rows(self):
+        if self.summary is None:
+            self.summary = self.validate()
+        baseline_end = self.baseline_end_ms
+        for row in self._page_rows():
+            if (
+                row.get("is_baseline") is False
+                and isinstance(baseline_end, int)
+                and isinstance(row.get("interval_end_utc_ms"), int)
+                and row["interval_end_utc_ms"] > baseline_end
+            ):
+                yield row
+
+    def __iter__(self):
+        return self.iter_period_rows()
+
+    def __len__(self):
+        if self.summary is None:
+            self.summary = self.validate()
+        return self.period_count
+
+    def __bool__(self):
+        return len(self) > 0
+
+
 def load_execution_reconciliation_inputs(sources, cache):
     """Load optional PM fills and separate Paper Exchange evidence sources."""
     if not isinstance(sources, list) or len(sources) not in (2, 3, 4, 5, 6):
@@ -2354,6 +2723,23 @@ def load_execution_reconciliation_inputs(sources, cache):
         return None
     interval_coverage = None
     pm_portfolio_intervals = None
+    interval_page_manifest = (
+        interval_body.get("page_reference_manifest")
+        if isinstance(interval_body, dict) else None
+    )
+    if (
+        isinstance(interval_body, dict)
+        and "page_reference_manifest" in interval_body
+        and not isinstance(interval_page_manifest, dict)
+    ):
+        return None
+    if interval_body is not None and interval_page_manifest is not None:
+        try:
+            pm_portfolio_intervals = PortfolioIntervalPageSource(cache, interval_page_manifest)
+            interval_coverage = pm_portfolio_intervals.validate()
+        except (OSError, KeyError, TypeError, ValueError, json.JSONDecodeError):
+            return None
+        interval_body = None
     if interval_body is not None:
         raw_intervals = interval_body.get("intervals")
         baseline_rows = [
