@@ -215,6 +215,61 @@ mod account_snapshot_tests {
     }
 
     #[test]
+    fn same_symbol_round_trip_preserves_open_lifecycle_cost_basis_and_equity() {
+        let store = store();
+        let now = now_ms().unwrap();
+        store.market_marks.write().unwrap().insert(
+            "BTC-USDT".to_owned(),
+            MarketMark {
+                symbol: Some("BTC-USDT".to_owned()),
+                bid: Some(210.0),
+                ask: Some(211.0),
+                mid: Some(210.5),
+                worst_ask: None,
+                updated_at_ms: now,
+                source_system: Some("test".to_owned()),
+                source_epoch: Some("epoch-1".to_owned()),
+                source_cursor: Some(1),
+                source_record_id: Some("mark-1".to_owned()),
+                source_evidence_checked: true,
+                source_evidence_verified: true,
+            },
+        );
+        let ledger = Ledger {
+            initial_cash: 1_000.0,
+            trades: serde_json::from_value(serde_json::json!([
+                {"id":"active-open","symbol":"BTC-USDT","side":"buy","quantity":1.0,"execution_price":200.0,"timestamp":1,"fee":0.0,"fee_currency":"USDT","fee_known":true,"lifecycle":{"schema_version":1,"opportunity_id":"open-opportunity","episode_id":"open-episode","trade_id":"open-trade","execution_mode":"paper","entry_policy":"limit","source":"strategy"}},
+                {"id":"closed-open","symbol":"BTC-USDT","side":"buy","quantity":1.0,"execution_price":100.0,"timestamp":2,"fee":0.0,"fee_currency":"USDT","fee_known":true,"lifecycle":{"schema_version":1,"opportunity_id":"closed-opportunity","episode_id":"closed-episode","trade_id":"closed-trade","execution_mode":"paper","entry_policy":"limit","source":"strategy"}},
+                {"id":"closed-exit","symbol":"BTC-USDT","side":"sell","quantity":1.0,"execution_price":120.0,"timestamp":3,"fee":0.0,"fee_currency":"USDT","fee_known":true,"lifecycle":{"schema_version":1,"opportunity_id":"closed-opportunity","episode_id":"closed-episode","trade_id":"closed-trade","execution_mode":"paper","entry_policy":"limit","source":"strategy"}}
+            ]))
+            .unwrap(),
+            ..Ledger::default()
+        };
+        let rates = BTreeMap::from([("USDT".to_owned(), 1.0)]);
+
+        let account = account_snapshot_with_rates(&store, &ledger, &rates).unwrap();
+
+        assert!(account.equity_available);
+        assert_eq!(account.cash, 820.0);
+        assert_eq!(account.realized_pnl, 20.0);
+        assert_eq!(account.unrealized_pnl, 10.0 - account.estimated_exit_fees);
+        assert_eq!(account.equity, 1_030.0);
+        assert_eq!(
+            account.equity - account.initial_cash,
+            account.realized_pnl + account.unrealized_pnl + account.estimated_exit_fees
+        );
+
+        let aggregate = summarize_positions_from(ledger.trades.iter()).positions;
+        let open = aggregate
+            .iter()
+            .find(|position| position.quantity != 0.0)
+            .unwrap();
+        assert_eq!(open.quantity, 1.0);
+        assert_eq!(open.average_entry_price, 200.0);
+        assert_eq!(open.realized_pnl, 20.0);
+    }
+
+    #[test]
     fn missing_quote_rate_marks_equity_unavailable() {
         let store = store();
         let ledger = Ledger {

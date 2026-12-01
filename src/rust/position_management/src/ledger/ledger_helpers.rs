@@ -22,29 +22,93 @@ fn summarize_positions(trades: &[PositionTrade]) -> PositionsResponse {
 fn summarize_positions_from<'a>(
     trades: impl Iterator<Item = &'a PositionTrade>,
 ) -> PositionsResponse {
-    let mut positions = BTreeMap::<String, Position>::new();
+    // Keep canonically attributed fills scoped to their trade lifecycle while
+    // replaying P&L. Combining two lifecycles before replay can assign the
+    // closing fill from a completed trade the open basis of another trade in
+    // the same symbol. Legacy rows retain their historical symbol-level
+    // fallback because no reliable lifecycle key exists.
+    let mut lifecycle_positions = BTreeMap::<(String, String, String), Position>::new();
     let mut trade_count = 0;
     for trade in trades {
         trade_count += 1;
-        let position = positions.entry(trade.symbol.clone()).or_insert(Position {
-            symbol: trade.symbol.clone(),
-            quantity: 0.0,
-            average_entry_price: 0.0,
-            realized_pnl: 0.0,
-            entry_fees: 0.0,
-            fees_paid: 0.0,
-            known_fee_fills: 0,
-            unknown_fee_fills: 0,
-            estimated_exit_fee_rate: 0.0,
-            last_trade_timestamp: trade.timestamp,
-        });
+        let lifecycle = position_lifecycle_key(trade);
+        let position = lifecycle_positions
+            .entry((trade.symbol.clone(), trade.source.clone(), lifecycle))
+            .or_insert(Position {
+                symbol: trade.symbol.clone(),
+                quantity: 0.0,
+                average_entry_price: 0.0,
+                realized_pnl: 0.0,
+                entry_fees: 0.0,
+                fees_paid: 0.0,
+                known_fee_fills: 0,
+                unknown_fee_fills: 0,
+                estimated_exit_fee_rate: 0.0,
+                last_trade_timestamp: trade.timestamp,
+            });
         apply_trade(position, trade);
-        position.last_trade_timestamp = trade.timestamp;
+        position.last_trade_timestamp = position.last_trade_timestamp.max(trade.timestamp);
+    }
+    let mut positions = BTreeMap::<String, Position>::new();
+    for (_, position) in lifecycle_positions {
+        let aggregate = positions
+            .entry(position.symbol.clone())
+            .or_insert(Position {
+                symbol: position.symbol.clone(),
+                quantity: 0.0,
+                average_entry_price: 0.0,
+                realized_pnl: 0.0,
+                entry_fees: 0.0,
+                fees_paid: 0.0,
+                known_fee_fills: 0,
+                unknown_fee_fills: 0,
+                estimated_exit_fee_rate: 0.0,
+                last_trade_timestamp: position.last_trade_timestamp,
+            });
+        merge_lifecycle_position(aggregate, &position);
     }
     PositionsResponse {
         positions: positions.into_values().collect(),
         trade_count,
     }
+}
+
+fn position_lifecycle_key(trade: &PositionTrade) -> String {
+    trade
+        .lifecycle
+        .as_ref()
+        .filter(|link| link.schema_version > 0 && !link.trade_id.trim().is_empty())
+        .map(|link| format!("lifecycle:{}", link.trade_id))
+        .unwrap_or_else(|| "legacy_or_unattributed".to_owned())
+}
+
+fn merge_lifecycle_position(aggregate: &mut Position, position: &Position) {
+    let previous_quantity = aggregate.quantity;
+    let next_quantity = previous_quantity + position.quantity;
+    if previous_quantity == 0.0 {
+        aggregate.average_entry_price = position.average_entry_price;
+    } else if position.quantity == 0.0 {
+        // A closed lifecycle has no remaining cost basis to contribute.
+    } else if previous_quantity.signum() == position.quantity.signum() {
+        aggregate.average_entry_price = (previous_quantity.abs() * aggregate.average_entry_price
+            + position.quantity.abs() * position.average_entry_price)
+            / next_quantity.abs();
+    } else {
+        // One symbol mark cannot safely value simultaneous long and short lots.
+        aggregate.average_entry_price = f64::NAN;
+    }
+    aggregate.quantity = next_quantity;
+    aggregate.realized_pnl += position.realized_pnl;
+    aggregate.entry_fees += position.entry_fees;
+    aggregate.fees_paid += position.fees_paid;
+    aggregate.known_fee_fills += position.known_fee_fills;
+    aggregate.unknown_fee_fills += position.unknown_fee_fills;
+    aggregate.estimated_exit_fee_rate = aggregate
+        .estimated_exit_fee_rate
+        .max(position.estimated_exit_fee_rate);
+    aggregate.last_trade_timestamp = aggregate
+        .last_trade_timestamp
+        .max(position.last_trade_timestamp);
 }
 fn signed_fee_cashflow(fee: f64) -> f64 {
     // Paper trading has fees but no rebates. Normalize historical rows too:

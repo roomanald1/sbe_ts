@@ -13,7 +13,8 @@ import type {
 const usd = new Intl.NumberFormat(undefined, {
   style: 'currency',
   currency: 'USD',
-  maximumFractionDigits: 2,
+  minimumFractionDigits: 3,
+  maximumFractionDigits: 3,
 });
 
 function amount(value: number | null | undefined): string {

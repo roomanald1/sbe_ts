@@ -881,6 +881,12 @@ struct TraderPosition {
     #[serde(default)]
     price_path_gross_mae_percent: Option<f64>,
     #[serde(default)]
+    price_path_gross_mfe_at_ms: Option<u64>,
+    #[serde(default)]
+    price_path_gross_mae_at_ms: Option<u64>,
+    #[serde(default)]
+    price_path_lifetime_evidence: Option<serde_json::Value>,
+    #[serde(default)]
     price_path_event_sample_count: u64,
     #[serde(default)]
     price_path_event_metrics_complete: bool,
@@ -927,6 +933,18 @@ struct PositionEntryFillLink {
     /// Authoritative Position Management fill timestamp; absent on legacy rows.
     #[serde(default)]
     timestamp_ms: Option<u64>,
+    /// Point-in-time PM execution-quality reference captured with this fill.
+    #[serde(default)]
+    decision_timestamp_ms: Option<u64>,
+    #[serde(default)]
+    decision_price: Option<f64>,
+    #[serde(default)]
+    decision_mid_price: Option<f64>,
+    /// Favorable-positive per-unit slippage reported by Position Management.
+    #[serde(default)]
+    slippage: Option<f64>,
+    #[serde(default)]
+    slippage_bps: Option<f64>,
     fee_known: bool,
     fee_amount: Option<f64>,
     fee_currency: Option<String>,
@@ -993,6 +1011,22 @@ struct TradePriceSample {
     /// this quote time. Missing evidence is retained as gross-only coverage.
     #[serde(default)]
     fee_schedule_reference: Option<serde_json::Value>,
+    /// Timestamp-aligned Paper market evidence converting this quote currency
+    /// to USD. Missing evidence remains unavailable; stablecoin parity is not assumed.
+    #[serde(default)]
+    quote_currency_fx: Option<serde_json::Value>,
+    /// Position accounting snapshot at this quote observation. Required for
+    /// size-aware counterfactual net excursion; legacy samples remain unknown.
+    #[serde(default)]
+    signed_quantity: Option<f64>,
+    #[serde(default)]
+    average_entry_price: Option<f64>,
+    #[serde(default)]
+    remaining_entry_fees: Option<f64>,
+    #[serde(default)]
+    realized_pnl_before_close: Option<f64>,
+    #[serde(default)]
+    initial_entry_notional: Option<f64>,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct ProtectiveStop {

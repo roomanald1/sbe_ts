@@ -6,7 +6,11 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
 import type { AutoTraderOutcome } from '../models/AutoTraderOutcomesModel';
 import type { OrdersPositionsState } from '../models/OrdersPositionsWidgetModel';
-import { projectScoutOutcomes } from '../models/OrdersPositionsWidgetModel';
+import {
+  projectOpenPositionBreakevenMove,
+  projectOpenPositionPnlMarkers,
+  projectScoutOutcomes,
+} from '../models/OrdersPositionsWidgetModel';
 
 let viteServer: ViteDevServer;
 let Panel: typeof import('./OrdersPositionsWidget').OrdersPositionsPanel;
@@ -548,13 +552,13 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.match(html, /Entry value/);
     assert.match(html, /Mode/);
     assert.match(html, /Explore/);
-    assert.doesNotMatch(html, /—\s*<small> entry<\/small>/);
+    assert.doesNotMatch(html, /—\s*<small> entry notional<\/small>/);
     assert.match(html, /class="operator-net-pnl"/);
     assert.match(html, /net return unavailable/);
     assert.match(html, /Break-even price unavailable/);
     assert.match(html, /Net unrealised/);
     assert.match(html, /Protection exceptions/);
-    assert.match(html, /<summary>Details<\/summary>/);
+    assert.match(html, /<summary>Expand \/ copy<\/summary>/);
     assert.match(html, /Entry notional/);
     assert.match(
       html,
@@ -574,6 +578,19 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
       selectedTakeProfitPercent: 0.9,
       selectedStopLossSource: 'validated_exit_policy',
       selectedTakeProfitSource: 'validated_exit_policy',
+      currentEffectiveStopLossPercent: 0.4,
+      currentEffectiveTakeProfitPercent: 0.9,
+      currentThresholdCompatibility: false,
+      exitParameterProvenance: {
+        profit_protection: {
+          source: 'validated_exit_policy',
+          activation_percent: 0.15,
+          activation_price: 100.2874,
+          activation_price_basis: 'net_return_after_entry_and_profit_exit_fees',
+          giveback_percent: 0.1,
+          minimum_lock_percent: 0.02,
+        },
+      },
       entryPrice: 100,
       entryProfileId: 'profile-a',
       entryProfileVersion: 4,
@@ -605,6 +622,8 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
         quote_currency: 'USDT',
         entry_value_usd: 35,
         entry_value_quote: 35,
+        entry_fees_quote: -0.02,
+        projected_exit_fee_rate: 0.001,
         breakeven_price: 100.16,
         executable_close_side: 'bid',
         executable_mark: 100.32,
@@ -639,12 +658,26 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
       },
     });
     const html = render({ ...emptyState, positions: [row] });
-    assert.match(html, /\$35\.00<small> entry<\/small>/);
+    assert.match(html, /\$35\.000<small> entry notional<\/small>/);
     assert.match(html, /PM trailing-stop/);
-    assert.match(html, /Close now \+0\.32% · \+\$0\.08/);
+    assert.match(html, /operator-net-pnl__marker is-entry/);
+    assert.match(html, /Entry<\/span>/);
+    assert.match(html, /Current entry-price move \+0\.32%/);
+    assert.match(html, /background-color:#fff/);
+    assert.match(html, /width:3px;height:14px;background-color:#fff/);
+    assert.match(html, /width:1px;height:14px;background-color:#fff/);
+    assert.match(html, /style="color:#fff;font-weight:700"/);
+    assert.match(html, /Close now \+0\.32% · \+\$0\.080/);
     assert.match(html, /operator-net-pnl__fill is-positive/);
     assert.match(html, /background-color:#35c49a/);
+    assert.match(html, /TP \+1\.06% · net target \+0\.90%/);
+    assert.match(
+      html,
+      /PP activation level \+0\.29% · net activation \+0\.15%/,
+    );
     assert.match(html, /Break-even 100\.16 USDT/);
+    assert.match(html, /background-color:#4da3ff/);
+    assert.match(html, /operator-net-pnl__breakeven-dot/);
     assert.match(
       html,
       /Executable mark[\s\S]*?bid 100\.32 USDT · 250 ms old · mark-123/,
@@ -655,7 +688,7 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     );
     assert.match(
       html,
-      /Gross \/ net unrealised[\s\S]*?0\.112 USDT \/ 0\.08 USDT \(\$0\.08\)/,
+      /Gross \/ net unrealised[\s\S]*?0\.112 USDT \/ 0\.08 USDT \(\$0\.080\)/,
     );
     assert.match(html, /Protection exception[\s\S]*?active/);
     const negativeHtml = render({
@@ -678,6 +711,130 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
       /Exit fee schedule evidence[\s\S]*?ledger pex-ledger-4 through 812 · pex-fees-epoch-7 \/ 799 \/ fee-schedule-record-22/,
     );
     assert.match(html, /barrier-a · armed · trigger 99\.58/);
+
+    const withoutTriggerPrice = render({
+      ...emptyState,
+      positions: [
+        {
+          ...row,
+          exitParameterProvenance: {
+            profit_protection: {
+              source: 'validated_exit_policy',
+              activation_percent: 0.15,
+              giveback_percent: 0.1,
+              minimum_lock_percent: 0.02,
+            },
+          },
+        },
+      ],
+    });
+    assert.doesNotMatch(withoutTriggerPrice, /PP activation level/);
+  });
+
+  it('keeps stop adverse and target and profit-protection activation favorable for short positions', () => {
+    const row = position({
+      side: 'sell',
+      direction: 'bearish',
+      signedQuantity: -0.35,
+      quantity: 0.35,
+      currentEffectiveStopLossPercent: 0.4,
+      currentEffectiveTakeProfitPercent: 0.9,
+      currentThresholdCompatibility: false,
+      exitParameterProvenance: {
+        profit_protection: {
+          source: 'validated_exit_policy',
+          activation_percent: 0.15,
+          activation_price: 99.679,
+          activation_price_basis: 'net_return_after_entry_and_profit_exit_fees',
+          giveback_percent: 0.1,
+          minimum_lock_percent: 0.02,
+        },
+      },
+      entryPrice: 100,
+      operationalPosition: {
+        symbol: 'BTC-USDT',
+        quantity: -0.35,
+        average_entry_price: 100,
+        realized_pnl: 0,
+        entry_fees: 0.02,
+        fees_paid: 0.02,
+        estimated_exit_fee_rate: 0.001,
+        last_trade_timestamp: 1_000,
+        canonical_trade_ids: ['trade-btc-short'],
+        quote_currency: 'USDT',
+        entry_value_usd: 35,
+        entry_value_quote: 35,
+        entry_fees_quote: -0.02,
+        projected_exit_fee_rate: 0.001,
+        breakeven_price: 99.84,
+        executable_close_side: 'ask',
+        executable_mark: 99.68,
+        mark_age_ms: 250,
+        gross_unrealized_quote: 0.112,
+        net_unrealized_quote: 0.08,
+        net_unrealized_usd: 0.08,
+        gross_exposure_usd: 35.112,
+        signed_exposure_usd: -35.112,
+        net_edge_vs_breakeven_percent: 0.32,
+        valuation_status: 'complete',
+        protection_status: 'active',
+        protection_exception: false,
+        protection_markers: [],
+      },
+    });
+    const html = render({ ...emptyState, positions: [row] });
+    assert.match(html, /SL -0\.24% · net stop -0\.40%/);
+    assert.match(html, /TP \+1\.06% · net target \+0\.90%/);
+    assert.match(
+      html,
+      /PP activation level \+0\.32% · net activation \+0\.15%/,
+    );
+  });
+
+  it('plots a short net take-profit beyond its fee-adjusted break-even price', () => {
+    const row = position({
+      side: 'sell',
+      direction: 'bearish',
+      signedQuantity: -1.5434995492766257,
+      quantity: 1.5434995492766257,
+      entryPolicy: 'exploratory',
+      currentEffectiveTakeProfitPercent: 0.05,
+      currentThresholdCompatibility: false,
+      exitControlMode: 'protective_stop_and_target',
+      operationalPosition: {
+        symbol: 'TRX-USDT',
+        quantity: -1.5434995492766257,
+        average_entry_price: 0.29024,
+        realized_pnl: 0,
+        entry_fees: 0.0003583882473456383,
+        fees_paid: 0.0003583882473456383,
+        estimated_exit_fee_rate: 0.0008,
+        last_trade_timestamp: 1_000,
+        canonical_trade_ids: ['trade-trx-short'],
+        quote_currency: 'USDT',
+        entry_value_quote: 0.4479853091820478,
+        entry_value_usd: 0.44747908578267215,
+        entry_fees_quote: -0.0003583882473456383,
+        projected_exit_fee_rate: 0.001,
+        breakeven_price: 0.2897180899100899,
+        executable_close_side: 'ask',
+        executable_mark: 0.28986,
+        net_edge_vs_breakeven_percent: -0.0489429437706755,
+        protection_markers: [],
+      } as NonNullable<AutoTraderOutcome['operationalPosition']>,
+    });
+    const breakevenMove = projectOpenPositionBreakevenMove(row)!;
+    const takeProfit = projectOpenPositionPnlMarkers(row).find(
+      (marker) => marker.kind === 'target',
+    )!;
+
+    assert.ok(breakevenMove > 0);
+    assert.ok(takeProfit.value > breakevenMove);
+    assert.match(takeProfit.detail ?? '', /net target \+0\.05%/);
+    const html = render({ ...emptyState, positions: [row] });
+    assert.match(html, /Break-even 0\.289718 USDT · \+0\.18% from entry/);
+    assert.match(html, /TP \+0\.21% · net target \+0\.05%/);
+    assert.match(html, /entry notional/);
   });
 
   it('renders the live operational DTO entry value while withholding invalid mark and fee-derived outputs', () => {
@@ -770,7 +927,7 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
       },
     });
 
-    assert.match(html, /\$3\.50<small> entry<\/small>/);
+    assert.match(html, /\$3\.501<small> entry notional<\/small>/);
     assert.match(html, /Executable mark unavailable · net return unavailable/);
     assert.match(html, /Break-even price unavailable/);
     assert.doesNotMatch(html, /Retry Position Management/);
@@ -830,12 +987,48 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
         valuationReasons: [],
       },
     });
-    assert.match(html, /Exposure[\s\S]*?\$35\.11/);
-    assert.match(html, /Net unrealised[\s\S]*?\$0\.08/);
+    assert.match(html, /Exposure[\s\S]*?\$35\.112/);
+    assert.match(html, /Net unrealised[\s\S]*?\$0\.080/);
+    assert.match(
+      html,
+      /<div class="operator-metric" data-tone="positive"><dt class="operator-metric__label">Net unrealised/,
+    );
     assert.match(html, /Protection exceptions[\s\S]*?>1<\/dd>/);
     assert.match(
       html,
       /Paper execution · PM operational valuation complete\. Protection status is shown per position\./,
+    );
+
+    const negativeHtml = render({
+      ...emptyState,
+      operationalSummary: {
+        capturedAtMs: 2_000,
+        grossExposureUsd: 35.112,
+        netUnrealizedUsd: -0.05,
+        protectionExceptionCount: 1,
+        valuationStatus: 'complete',
+        valuationReasons: [],
+      },
+    });
+    assert.match(
+      negativeHtml,
+      /<div class="operator-metric" data-tone="negative"><dt class="operator-metric__label">Net unrealised/,
+    );
+
+    const zeroHtml = render({
+      ...emptyState,
+      operationalSummary: {
+        capturedAtMs: 2_000,
+        grossExposureUsd: 35.112,
+        netUnrealizedUsd: 0,
+        protectionExceptionCount: 0,
+        valuationStatus: 'complete',
+        valuationReasons: [],
+      },
+    });
+    assert.match(
+      zeroHtml,
+      /<div class="operator-metric" data-tone="neutral"><dt class="operator-metric__label">Net unrealised/,
     );
 
     const unavailableHtml = render({
@@ -893,12 +1086,47 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
         opportunityId: 'opp-1',
         episodeId: 'episode-1',
         netPnlUsd: 1.25,
+        feesUsd: 0.03,
         totalFees: 0.03,
         entryNotionalUsd: 100,
         executablePricePathEvidence: {
           complete: false,
           retainedSampleCount: 2,
           totalSampleCount: 4,
+        },
+        extendedMfePercent: 0.92,
+        extendedMaePercent: -0.18,
+        extendedExcursionEvidence: {
+          potential_missed_profit_percent: 0.71,
+          avoided_loss_percent: 0.12,
+        },
+        extendedObservation: {
+          status: 'collecting',
+          sampleCount: 12,
+          elapsedMs: 12_000,
+          targetHorizonMs: 60_000,
+          progressPercent: 20,
+          complete: false,
+          missingReasons: [],
+        },
+        learningIngestion: {
+          status: 'acknowledged',
+          eventId: 'exit-timing:trade-1',
+        },
+        continuousPricePath: {
+          entryPrice: 100,
+          entryTimestampMs: 1_000,
+          exitPrice: 100.2,
+          exitTimestampMs: 1_500,
+          direction: 1,
+          originalMfeAtMs: 1_200,
+          originalMaeAtMs: 1_100,
+          extendedMfeAtMs: 1_800,
+          extendedMaeAtMs: 1_900,
+          quotes: [
+            { timestamp: 1_200, bid: 100.65, ask: 100.66 },
+            { timestamp: 1_900, bid: 99.82, ask: 99.83 },
+          ],
         },
       }),
       fillDetails: [],
@@ -907,12 +1135,29 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.doesNotMatch(html, /<h2[^>]*>Orders &amp; positions · closed<\/h2>/);
     assert.match(html, /Closed positions/);
     assert.match(html, /Net P&amp;L/);
-    assert.match(html, /\$1\.25/);
+    assert.match(html, /\$1\.250/);
     assert.match(html, /0\.03 USDT/);
     assert.match(html, /Net %/);
     assert.match(html, /R/);
     assert.match(html, /MFE/);
     assert.match(html, /MAE/);
+    assert.match(html, /Ext\. MFE/);
+    assert.match(html, /Ext\. MAE/);
+    assert.match(html, /0\.92%/);
+    assert.match(html, /-0\.18%/);
+    assert.match(html, /12s elapsed \/ 1m target · 20% · collecting/);
+    assert.match(html, /Learning ingestion/);
+    assert.match(html, /acknowledged/);
+    assert.match(html, /Entry through exit and extended path/);
+    assert.match(html, /Ext\. MFE/);
+    assert.match(html, /potential missed profit 0\.71%/);
+    assert.match(html, /avoided loss 0\.12%/);
+    assert.match(
+      html,
+      /role="img" aria-label="Gross executable return percentage over time from entry to latest observation"/,
+    );
+    assert.match(html, /Ext\. MFE/);
+    assert.match(html, /Ext\. MAE/);
     assert.match(html, /Exit/);
     assert.match(html, /Closed \/ evidence/);
     assert.match(
@@ -921,8 +1166,10 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     );
     assert.match(html, /<time>[^<]+<\/time>/);
     assert.match(html, /Net realised/);
+    assert.match(html, /Net realised[\s\S]*?\$1\.250[\s\S]*?1\/1 rows/);
+    assert.match(html, /Fees[\s\S]*?\$0\.030[\s\S]*?1\/1 rows/);
     assert.match(html, /aria-sort="descending"/);
-    assert.match(html, /<summary>Details<\/summary>/);
+    assert.match(html, /aria-label="Close position details"/);
     assert.ok(
       html.includes(`<time>${new Date(1_500).toLocaleString()}</time>`),
     );
@@ -940,6 +1187,24 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     );
     assert.match(html, /trade-1/);
     assert.match(html, /Incomplete executable path/);
+  });
+
+  it('keeps small nonzero USD P&L and fee values visible to three decimals', () => {
+    const closed = {
+      ...position({
+        rowId: 'ledger-summary:small-trade',
+        status: 'Closed',
+        closedAt: 1_500,
+        tradeId: 'small-trade',
+        netPnlUsd: -0.004,
+        feesUsd: 0.008,
+      }),
+      fillDetails: [],
+    };
+    const html = render({ ...emptyState, closedPositions: [closed] }, 'closed');
+    assert.match(html, /Net realised[\s\S]*?-\$0\.004/);
+    assert.match(html, /Fees[\s\S]*?\$0\.008/);
+    assert.match(html, /Net P&amp;L[\s\S]*?-\$0\.004/);
   });
 
   it('shows complete gross executable excursion and risk eligibility only from complete sourced evidence', () => {

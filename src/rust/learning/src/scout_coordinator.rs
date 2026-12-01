@@ -848,6 +848,48 @@ pub struct ScoutCoordinator {
     candidate_batch_gates: Arc<AsyncMutex<HashMap<String, std::sync::Weak<AsyncMutex<()>>>>>,
 }
 
+fn spawn_scout_replay_scheduler(
+    coordinator: ScoutCoordinator,
+    startup_delay: Duration,
+    coalesce_delay: Duration,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        let mut initial_refresh = true;
+        loop {
+            if initial_refresh {
+                initial_refresh = false;
+                // One startup reconciliation discovers already-retained
+                // source history; subsequent refreshes are source-event driven.
+                tokio::time::sleep(startup_delay).await;
+            } else {
+                coordinator.scout_replay_updates.notified().await;
+                // Coalesce a burst of durable Scout outcomes into one bounded
+                // certificate-producer pipeline.
+                tokio::time::sleep(coalesce_delay).await;
+            }
+            if !coordinator.enabled {
+                continue;
+            }
+            if coordinator.worker_endpoints.is_empty() {
+                eprintln!("Skipping autonomous Scout replay: no worker endpoints configured");
+                continue;
+            }
+            let request_id = format!("scout-replay-source-update:{}", crate::now_ms());
+            match coordinator.scout_paired_return_stream(&request_id).await {
+                Ok(result) => eprintln!(
+                    "Learning Scout replay refreshed after accepted outcome: status={} selection_available={} certificate_count={}",
+                    result.status,
+                    result.body["selectionAvailable"].as_bool().unwrap_or(false),
+                    result.body["certificates"].as_array().map_or(0, Vec::len),
+                ),
+                Err(error) => eprintln!(
+                    "Learning Scout replay refresh failed after accepted outcome: {error:#}"
+                ),
+            }
+        }
+    })
+}
+
 impl ScoutCoordinator {
     pub fn scout_update_queue_sender(&self) -> broadcast::Sender<ScoutStreamEnvelope> {
         self.scout_updates.sender.clone()
@@ -1011,48 +1053,11 @@ impl ScoutCoordinator {
                 last_publish_at = Some(tokio::time::Instant::now());
             }
         });
-        tokio::spawn(async move {
-            let mut initial_refresh = true;
-            loop {
-                if initial_refresh {
-                    initial_refresh = false;
-                    // One startup reconciliation discovers already-retained
-                    // source history; subsequent refreshes are source-event
-                    // driven rather than periodic polls.
-                    tokio::time::sleep(Duration::from_secs(15)).await;
-                } else {
-                    paired_replay_coordinator
-                        .scout_replay_updates
-                        .notified()
-                        .await;
-                    // Coalesce a burst of durable Scout outcomes into one
-                    // bounded source replay.
-                    tokio::time::sleep(Duration::from_secs(10)).await;
-                }
-                if !paired_replay_coordinator.enabled {
-                    continue;
-                }
-                if paired_replay_coordinator.worker_endpoints.is_empty() {
-                    eprintln!("Skipping autonomous Scout replay: no worker endpoints configured");
-                    continue;
-                }
-                let request_id = format!("scout-replay-source-update:{}", crate::now_ms());
-                match paired_replay_coordinator
-                    .scout_paired_return_stream(&request_id)
-                    .await
-                {
-                    Ok(result) => eprintln!(
-                        "Learning Scout replay refreshed after accepted outcome: status={} selection_available={} certificate_count={}",
-                        result.status,
-                        result.body["selectionAvailable"].as_bool().unwrap_or(false),
-                        result.body["certificates"].as_array().map_or(0, Vec::len),
-                    ),
-                    Err(error) => eprintln!(
-                        "Learning Scout replay refresh failed after accepted outcome: {error:#}"
-                    ),
-                }
-            }
-        });
+        spawn_scout_replay_scheduler(
+            paired_replay_coordinator,
+            Duration::from_secs(15),
+            Duration::from_secs(10),
+        );
         let configuration_publisher = responder.0.clone();
         tokio::spawn(async move {
             loop {
@@ -5269,6 +5274,244 @@ mod tests {
         );
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn automatic_scout_replay_scheduler_runs_and_persists_full_producer_pipeline() {
+        #[derive(Clone)]
+        struct ReplayPipelineWorker {
+            outcome_reads: Arc<std::sync::atomic::AtomicUsize>,
+            search_reads: Arc<std::sync::atomic::AtomicUsize>,
+            instance_reads: Arc<std::sync::atomic::AtomicUsize>,
+        }
+
+        fn complete_empty_lineage() -> serde_json::Value {
+            serde_json::json!({
+                "sourceEpoch":"fixture-epoch",
+                "sourceCursorStart":1,
+                "sourceCursorEnd":1,
+                "sourceCursorSequenceComplete":true,
+                "historyStartAtMs":1,
+                "archiveCoverageComplete":true,
+                "archivedRecordsUnscanned":0,
+                "archivedRecordsUnavailable":0,
+                "sourceEventCount":0,
+                "sourceInsertCount":0,
+                "sourceRecordCount":0,
+                "sourceUpdates":0,
+                "sourceDeletes":0
+            })
+        }
+
+        #[rsocket_rust::async_trait]
+        impl RSocket for ReplayPipelineWorker {
+            async fn metadata_push(&self, _request: Payload) -> anyhow::Result<()> {
+                bail!("unsupported")
+            }
+
+            async fn fire_and_forget(&self, _request: Payload) -> anyhow::Result<()> {
+                bail!("unsupported")
+            }
+
+            async fn request_response(&self, request: Payload) -> anyhow::Result<Option<Payload>> {
+                let request: ScoutWorkerRequest =
+                    serde_json::from_slice(request.data().context("missing request data")?)?;
+                let ScoutWorkerRequest::Route(request) = request else {
+                    bail!("expected replay route")
+                };
+                let path = request.path.split('?').next().unwrap_or_default();
+                let body = match path {
+                    "/replay/outcomes" => {
+                        self.outcome_reads.fetch_add(1, Ordering::Relaxed);
+                        serde_json::json!({
+                            "coverage": {
+                                "status":"complete", "complete":true,
+                                "totalDurableRecords":0, "returnedRecords":0,
+                                "page":0, "pageSize":100, "hasMore":false,
+                                "malformedRecords":0, "sourceLineage":complete_empty_lineage()
+                            },
+                            "outcomes":[]
+                        })
+                    }
+                    "/replay/searches" => {
+                        self.search_reads.fetch_add(1, Ordering::Relaxed);
+                        serde_json::json!({
+                            "coverage": {
+                                "status":"complete", "complete":true,
+                                "totalDurableRecords":0, "returnedRecords":0,
+                                "malformedRecords":0, "sourceLineage":complete_empty_lineage()
+                            },
+                            "searches":[]
+                        })
+                    }
+                    "/replay/instances" => {
+                        self.instance_reads.fetch_add(1, Ordering::Relaxed);
+                        serde_json::json!({
+                            "coverage": {
+                                "status":"complete", "complete":true,
+                                "totalDurableRecords":0, "returnedRecords":0,
+                                "page":0, "pageSize":100, "hasMore":false,
+                                "malformedRecords":0,
+                                "sourceLineage":{
+                                    "sourceEpoch":"instance-epoch",
+                                    "sourceCursorStart":1, "sourceCursorEnd":1,
+                                    "sourceCursorSequenceComplete":true,
+                                    "historyStartAtMs":1, "archiveCoverageComplete":true,
+                                    "archivedRecordsUnscanned":0, "archivedRecordsUnavailable":0,
+                                    "sourceEventCount":0, "sourceInsertCount":0,
+                                    "sourceRecordCount":0, "sourceUpdates":0, "sourceDeletes":0
+                                }
+                            },
+                            "instances":[]
+                        })
+                    }
+                    _ => bail!("unexpected scheduler route: {path}"),
+                };
+                let response = ScoutWorkerResponse::Route(ScoutWorkerRouteResult {
+                    request_id: request.request_id,
+                    strategy: request.strategy,
+                    status: 200,
+                    body,
+                    elapsed_ms: None,
+                });
+                Ok(Some(
+                    Payload::builder()
+                        .set_data(serde_json::to_vec(&response)?)
+                        .build(),
+                ))
+            }
+
+            fn request_stream(&self, _request: Payload) -> Flux<rsocket_rust::Result<Payload>> {
+                Box::pin(stream::empty())
+            }
+
+            fn request_channel(
+                &self,
+                requests: Flux<rsocket_rust::Result<Payload>>,
+            ) -> Flux<rsocket_rust::Result<Payload>> {
+                requests
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let outcome_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let search_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let instance_reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let worker = ReplayPipelineWorker {
+            outcome_reads: Arc::clone(&outcome_reads),
+            search_reads: Arc::clone(&search_reads),
+            instance_reads: Arc::clone(&instance_reads),
+        };
+        let server = RSocketFactory::receive()
+            .transport(WebsocketServerTransport::from(address.to_string()))
+            .acceptor(Box::new(move |_setup, _socket| {
+                Ok(Box::new(worker.clone()))
+            }))
+            .serve();
+        let server_task = tokio::spawn(async move {
+            server
+                .await
+                .expect("fixture replay worker remains available");
+        });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let state_path = std::env::temp_dir().join(format!(
+            "learning-scout-scheduler-{}-{}.sqlite",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        let _ = std::fs::remove_file(&state_path);
+        let service = ServiceState {
+            state: Arc::new(Mutex::new(LearningState::default())),
+            path: state_path.clone(),
+            state_updates: Arc::new(tokio::sync::Notify::new()),
+        };
+        let coordinator = ScoutCoordinator::new(
+            service.clone(),
+            &format!("live-momentum=ws://{address}"),
+            crate::service_router(service.clone()),
+        )
+        .unwrap();
+        let scheduler = spawn_scout_replay_scheduler(
+            coordinator.clone(),
+            Duration::from_millis(1),
+            Duration::from_millis(1),
+        );
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while outcome_reads.load(Ordering::Relaxed) < 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("startup scheduler runs the complete-source pipeline");
+
+        let event = strategy::FeedbackEvent::ScoutOutcome {
+            event_id: "scout-scheduler-pipeline-event".into(),
+            observed_at_ms: crate::now_ms(),
+            source_insight_event_id: Some("insights-event:scheduler-pipeline".into()),
+            learning_context: Some("scout:v1:long:trend:BTC-USDT:live-momentum:trade".into()),
+            market_regime: Some("trend".into()),
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            source_profile_id: Some("source-profile".into()),
+            source_profile_version: Some(1),
+            horizon_seconds: Some(60),
+            profile_id: "candidate-profile".into(),
+            parameters: BTreeMap::new(),
+            baseline_parameters: BTreeMap::new(),
+            comparison: strategy::ScoutComparisonMetadata::Independent,
+            specs: Vec::new(),
+            net_return_percent: 0.1,
+        };
+        let feedback = coordinator
+            .local_route(ScoutCoordinatorRouteCommand {
+                request_id: "scheduled-full-replay-trigger".into(),
+                strategy: None,
+                method: ScoutWorkerHttpMethod::Post,
+                path: "/feedback".into(),
+                payload: serde_json::to_value(event).unwrap(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(feedback.status, 200);
+        assert_eq!(feedback.body["accepted"], true);
+        assert_eq!(feedback.body["duplicate"], false);
+
+        tokio::time::timeout(Duration::from_secs(3), async {
+            while outcome_reads.load(Ordering::Relaxed) < 2
+                || search_reads.load(Ordering::Relaxed) < 2
+                || instance_reads.load(Ordering::Relaxed) < 2
+            {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("accepted feedback schedules all replay source populations");
+        let persisted = service.state.lock().await;
+        assert_eq!(persisted.scout_replay_runs.len(), 1);
+        let run = persisted.scout_replay_runs.values().next().unwrap();
+        let run_id = run["runId"].as_str().unwrap().to_owned();
+        assert!(run["exactProfileSourceCoverage"].is_object());
+        assert!(run["exactProfileSourceCoverage"]["armScopedPortfolioEvidence"].is_object());
+        assert!(run["coverage"]["armScopedPortfolioEvidenceStatus"].is_string());
+        assert!(run["rollingOrigin"].is_object());
+        assert!(run["rollingOrigin"]["exactProfileSelections"].is_array());
+        assert!(run["certificates"].is_array());
+        drop(persisted);
+        let recovered = crate::load_state(&state_path).expect("scheduler replay survives reload");
+        assert!(recovered.scout_replay_runs.contains_key(&run_id));
+        assert!(recovered.scout_replay_runs[&run_id]["certificates"].is_array());
+
+        scheduler.abort();
+        let _ = scheduler.await;
+        server_task.abort();
+        let _ = server_task.await;
+        let _ = std::fs::remove_file(&state_path);
+        let _ = std::fs::remove_file(state_path.with_extension("sqlite-shm"));
+        let _ = std::fs::remove_file(state_path.with_extension("sqlite-wal"));
+    }
+
     #[test]
     fn replay_instance_aggregation_accepts_revisions_but_rejects_deleted_or_untracked_rows() {
         let body = |source_deletes| {
@@ -7239,7 +7482,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn learning_stream_delivers_typed_assignment_and_correlates_worker_result() {
+    async fn learning_stream_retries_recovered_running_request_and_correlates_worker_result() {
         let assignments = Arc::new(StdMutex::new(Vec::new()));
         let worker_assignments = Arc::clone(&assignments);
 
@@ -7303,11 +7546,56 @@ mod tests {
             std::process::id(),
             crate::now_ms()
         ));
-        let service = ServiceState {
-            state: Arc::new(Mutex::new(state)),
-            path: learning_path.clone(),
-            state_updates: Arc::new(tokio::sync::Notify::new()),
+        let recovered_request_id = crate::evidence_request_key_for_profile_with_direction(
+            "BTC-USDT",
+            "live-momentum",
+            "profile-v2",
+            2,
+            "trend",
+            "60",
+            Some("long"),
+        );
+        let attempt_started_at_ms = crate::now_ms().saturating_sub(1_000);
+        state.evidence_requests.insert(
+            recovered_request_id.clone(),
+            crate::EvidenceRequest {
+                symbol: "BTC-USDT".into(),
+                strategy: "live-momentum".into(),
+                profile_id: "profile-v2".into(),
+                profile_version: Some(2),
+                source_insight_event_id: Some("insights-event:interrupted".into()),
+                regime: "trend".into(),
+                horizon: "60".into(),
+                direction_scope: Some("long".into()),
+                status: crate::EvidenceRequestStatus::Running,
+                attempts: 1,
+                attempt_started_at_ms: Some(attempt_started_at_ms),
+                created_at_ms: attempt_started_at_ms,
+                updated_at_ms: attempt_started_at_ms,
+                next_attempt_at_ms: attempt_started_at_ms,
+                reason: None,
+                coverage_before_status: Some("stale".into()),
+                completion_source_event_id: None,
+                completion_trade_id: None,
+                completion_episode_id: None,
+            },
+        );
+        crate::persist(&learning_path, &state).unwrap();
+        let service = crate::service_state(learning_path.clone()).unwrap();
+        let retry_at_ms = {
+            let state = service.state.lock().await;
+            let recovered = &state.evidence_requests[&recovered_request_id];
+            assert_eq!(recovered.status, crate::EvidenceRequestStatus::Pending);
+            assert_eq!(recovered.attempts, 1);
+            assert!(recovered.attempt_started_at_ms.is_none());
+            recovered.next_attempt_at_ms
         };
+        tokio::time::sleep(Duration::from_millis(
+            retry_at_ms
+                .saturating_sub(crate::now_ms())
+                .saturating_add(1),
+        ))
+        .await;
         let endpoint = "live-momentum=ws://127.0.0.1:1";
         let coordinator = ScoutCoordinator::new(service, &endpoint, Router::new()).unwrap();
         let hub = Arc::clone(&coordinator.scout_updates);
@@ -7358,15 +7646,35 @@ mod tests {
                 && assignment.parameters["minimum_momentum"] == 0.45
                 && assignment.symbol == "BTC-USDT"
         }));
-        assert_eq!(received[0].candidate["horizon_seconds"], 60);
-        assert_eq!(received[1].candidate["horizon_seconds"], 300);
-        assert!(received[0].assignment_id.ends_with(":v2:bullish:60"));
-        assert!(received[1].assignment_id.ends_with(":v2:bullish:300"));
-        assert_ne!(received[0].assignment_id, received[1].assignment_id);
+        let recovered_assignment = received
+            .iter()
+            .find(|assignment| assignment.candidate["horizon_seconds"] == 60)
+            .expect("recovered 60-second request is dispatched through the coordinator");
+        let new_assignment = received
+            .iter()
+            .find(|assignment| assignment.candidate["horizon_seconds"] == 300)
+            .expect("new 300-second gap is also dispatched");
+        assert_eq!(recovered_assignment.candidate["horizon_seconds"], 60);
+        assert_eq!(new_assignment.candidate["horizon_seconds"], 300);
+        let current_profile_id = recovered_assignment.candidate["learning_profile_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let current_profile_version = recovered_assignment.candidate["learning_profile_version"]
+            .as_u64()
+            .unwrap();
+        assert!(
+            current_profile_version > 2,
+            "coordinator dispatch uses the post-reconciliation active profile version"
+        );
+        assert_ne!(
+            recovered_assignment.assignment_id,
+            new_assignment.assignment_id
+        );
         assert!(received.iter().all(|assignment| {
             assignment.candidate["source_insight_event_id"] == "insights-event:targeted-batch"
-                && assignment.candidate["learning_profile_id"] == "profile-v2"
-                && assignment.candidate["learning_profile_version"] == 2
+                && assignment.candidate["learning_profile_id"] == current_profile_id
+                && assignment.candidate["learning_profile_version"] == current_profile_version
                 && assignment.candidate["learning_profile_parameters"]["minimum_momentum"] == 0.45
         }));
 
@@ -7377,8 +7685,8 @@ mod tests {
             let request_id = crate::evidence_request_key_for_profile_with_direction(
                 "BTC-USDT",
                 "live-momentum",
-                "profile-v2",
-                2,
+                &current_profile_id,
+                current_profile_version,
                 "trend",
                 &horizon.to_string(),
                 Some("long"),
@@ -7386,7 +7694,14 @@ mod tests {
             let state = coordinator.state.state.lock().await;
             let request = &state.evidence_requests[&request_id];
             assert_eq!(request.status, crate::EvidenceRequestStatus::Dispatched);
-            assert_eq!(request.attempts, 1);
+            assert_eq!(
+                request.attempts,
+                if request_id == recovered_request_id {
+                    2
+                } else {
+                    1
+                }
+            );
             let attempt_started_at_ms = request.attempt_started_at_ms.unwrap();
             let observed_at_ms = attempt_started_at_ms + 2;
             assert!(
@@ -7411,7 +7726,7 @@ mod tests {
                     .map(str::to_owned),
                 source_profile_version: result.candidate["learning_profile_version"].as_u64(),
                 horizon_seconds: Some(horizon),
-                profile_id: "profile-v2".into(),
+                profile_id: current_profile_id.clone(),
                 parameters: BTreeMap::from([("minimum_momentum".into(), 0.45)]),
                 baseline_parameters: BTreeMap::new(),
                 comparison: strategy::ScoutComparisonMetadata::Independent,
@@ -7431,12 +7746,11 @@ mod tests {
                 crate::EvidenceRequestStatus::Completed
             );
         }
-
         let request_id = crate::evidence_request_key_for_profile_with_direction(
             "BTC-USDT",
             "live-momentum",
-            "profile-v2",
-            2,
+            &current_profile_id,
+            current_profile_version,
             "trend",
             "60",
             Some("long"),
@@ -7463,13 +7777,13 @@ mod tests {
             ..
         } = &mut trade
         {
-            *profile_id = "profile-v2".into();
-            *profile_version = Some(2);
-            *entry_profile_id = Some("profile-v2".into());
+            *profile_id = current_profile_id.clone();
+            *profile_version = Some(current_profile_version);
+            *entry_profile_id = Some(current_profile_id.clone());
             *learning_context = Some("long:trend:BTC-USDT:live-momentum:trade".into());
             *parameters = BTreeMap::from([("minimum_momentum".into(), 0.45)]);
             let lineage = context.lineage.as_mut().unwrap();
-            lineage.profile_version = Some(2);
+            lineage.profile_version = Some(current_profile_version);
             lineage.evidence_gain_correlation = Some(request_id.clone());
         } else {
             panic!("reconciliation fixture must be an exploratory TradeOutcome");

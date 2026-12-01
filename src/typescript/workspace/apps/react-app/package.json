@@ -12,15 +12,16 @@
     "coverage": "c8 --all --include 'src/**/*.ts' --include 'src/**/*.tsx' --exclude 'src/**/*.test.ts' --reporter=text --reporter=html --report-dir=public/coverage/typescript node --import ./test-loader.mjs --test src/**/*.test.ts"
   },
   "dependencies": {
-    "@workspace/ui-platform": "*",
     "@tanstack/react-query": "^5.104.1",
     "@types/rsocket-core": "^0.0.11",
     "@types/rsocket-websocket-client": "^0.0.7",
+    "@workspace/ui-platform": "*",
     "ag-grid-community": "^36.2.0",
     "ag-grid-react": "^36.2.0",
     "observable": "^2.1.4",
     "react": "^19.2.8",
     "react-dom": "^19.2.8",
+    "recharts": "^3.11.3",
     "rsocket-core": "^0.0.29-alpha.0",
     "rsocket-websocket-client": "^0.0.29-alpha.0",
     "rxjs": "^7.8.2"

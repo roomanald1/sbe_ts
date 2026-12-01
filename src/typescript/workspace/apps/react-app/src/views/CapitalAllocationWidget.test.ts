@@ -123,10 +123,10 @@ describe('Capital Allocation dashboard widget', () => {
       markup,
       /role="img" aria-label="Shared capital pool composition/,
     );
-    assert.match(markup, /<dt[^>]*>Pool<\/dt><dd[^>]*>\$500\.00<\/dd>/);
-    assert.match(markup, /<dt[^>]*>Deployed<\/dt><dd[^>]*>\$75\.00<\/dd>/);
-    assert.match(markup, /<dt[^>]*>Reserved<\/dt><dd[^>]*>\$25\.00<\/dd>/);
-    assert.match(markup, /<dt[^>]*>Available<\/dt><dd[^>]*>\$400\.00<\/dd>/);
+    assert.match(markup, /<dt[^>]*>Pool<\/dt><dd[^>]*>\$500\.000<\/dd>/);
+    assert.match(markup, /<dt[^>]*>Deployed<\/dt><dd[^>]*>\$75\.000<\/dd>/);
+    assert.match(markup, /<dt[^>]*>Reserved<\/dt><dd[^>]*>\$25\.000<\/dd>/);
+    assert.match(markup, /<dt[^>]*>Available<\/dt><dd[^>]*>\$400\.000<\/dd>/);
     assert.match(markup, /<dt[^>]*>Utilisation<\/dt><dd[^>]*>20\.00%<\/dd>/);
     assert.match(markup, /dated-futures-carry/);
     assert.match(markup, /committed_carry/);
@@ -185,7 +185,7 @@ describe('Capital Allocation dashboard widget', () => {
         }),
       ),
     );
-    assert.match(coldStart, /\$0\.00/);
+    assert.match(coldStart, /\$0\.000/);
     assert.match(coldStart, /Unknown/);
     assert.match(coldStart, /cold_start/);
 
@@ -229,8 +229,8 @@ describe('Capital Allocation dashboard widget', () => {
         }),
       ),
     );
-    assert.match(markup, /<dt[^>]*>Reserved<\/dt><dd[^>]*>\$0\.00<\/dd>/);
-    assert.match(markup, /\$0\.00/);
+    assert.match(markup, /<dt[^>]*>Reserved<\/dt><dd[^>]*>\$0\.000<\/dd>/);
+    assert.match(markup, /\$0\.000/);
     assert.doesNotMatch(markup, /-0\.00/);
   });
 
@@ -243,9 +243,9 @@ describe('Capital Allocation dashboard widget', () => {
       panel(state({ capitalAllocation: mismatch })),
     );
     assert.match(markup, /do not sum to the pool limit/);
-    assert.match(markup, /\$399\.00/);
-    assert.match(markup, /\$75\.00/);
-    assert.match(markup, /\$25\.00/);
+    assert.match(markup, /\$399\.000/);
+    assert.match(markup, /\$75\.000/);
+    assert.match(markup, /\$25\.000/);
   });
 
   it('keeps unavailable history explicit rather than treating current rows as a historical series', () => {

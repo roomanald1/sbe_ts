@@ -200,6 +200,114 @@ export type StrategyOutcomeCoverageRow = {
   latestClosedAt: number | null;
 };
 
+export type AuditPerformanceMetrics = {
+  outcomeCount: number;
+  missingNetPnlCount: number;
+  netPnlUsd: number | null;
+  wins: number;
+  losses: number;
+  breakeven: number;
+  decisiveCount: number;
+  winRate: number | null;
+  profitFactor: number | null;
+  payoff: number | null;
+  averageR: number | null;
+  riskSampleCount: number;
+};
+
+/** Descriptive metrics from audit-derived net outcomes; these are not an
+ * independent reconciliation or a promotion-quality performance certificate. */
+export function projectAuditPerformanceMetrics(
+  rows: readonly AutoTraderOutcome[],
+): AuditPerformanceMetrics {
+  const closed = rows.filter((row) => row.status === 'Closed');
+  const values = closed
+    .map((row) => row.netPnlUsd)
+    .filter(
+      (value): value is number =>
+        typeof value === 'number' && Number.isFinite(value),
+    );
+  const wins = values.filter((value) => value > 0);
+  const losses = values.filter((value) => value < 0);
+  const breakeven = values.length - wins.length - losses.length;
+  const decisiveCount = wins.length + losses.length;
+  const grossProfit = wins.reduce((sum, value) => sum + value, 0);
+  const grossLoss = -losses.reduce((sum, value) => sum + value, 0);
+  const rValues = closed.flatMap((row) => {
+    const risk = row.initialRiskEvidence;
+    if (
+      typeof row.netPnlUsd !== 'number' ||
+      !Number.isFinite(row.netPnlUsd) ||
+      risk?.eligibleForRMultiple !== true ||
+      typeof risk.quoteAmount !== 'number' ||
+      !Number.isFinite(risk.quoteAmount) ||
+      risk.quoteAmount <= 0 ||
+      !risk.quoteCurrency ||
+      risk.quoteCurrency.toUpperCase() !==
+        row.pnlQuoteCurrency?.toUpperCase() ||
+      typeof row.quoteUsdRate !== 'number' ||
+      !Number.isFinite(row.quoteUsdRate) ||
+      row.quoteUsdRate <= 0
+    )
+      return [];
+    const riskUsd = risk.quoteAmount * row.quoteUsdRate;
+    return Number.isFinite(riskUsd) && riskUsd > 0
+      ? [row.netPnlUsd / riskUsd]
+      : [];
+  });
+  return {
+    outcomeCount: values.length,
+    missingNetPnlCount: closed.length - values.length,
+    netPnlUsd: values.length
+      ? values.reduce((sum, value) => sum + value, 0)
+      : null,
+    wins: wins.length,
+    losses: losses.length,
+    breakeven,
+    decisiveCount,
+    winRate: decisiveCount ? wins.length / decisiveCount : null,
+    profitFactor: grossLoss > 0 ? grossProfit / grossLoss : null,
+    payoff:
+      losses.length > 0 && wins.length === 0
+        ? 0
+        : wins.length > 0 && losses.length > 0
+          ? grossProfit / wins.length / (grossLoss / losses.length)
+          : null,
+    averageR: rValues.length
+      ? rValues.reduce((sum, value) => sum + value, 0) / rValues.length
+      : null,
+    riskSampleCount: rValues.length,
+  };
+}
+
+export function projectAuditPerformanceByStrategy(
+  rows: readonly AutoTraderOutcome[],
+  strategyUniverse: readonly string[] = [],
+): Array<{
+  strategy: string;
+  closedAuditRows: number;
+  metrics: AuditPerformanceMetrics;
+}> {
+  const grouped = new Map<string, AutoTraderOutcome[]>();
+  for (const row of rows) {
+    if (row.status !== 'Closed') continue;
+    const strategy = row.strategy || 'Unattributed';
+    const cohort = grouped.get(strategy) ?? [];
+    cohort.push(row);
+    grouped.set(strategy, cohort);
+  }
+  return [...new Set([...strategyUniverse, ...grouped.keys()])]
+    .map((strategy) => {
+      const cohort = grouped.get(strategy) ?? [];
+      return {
+        strategy,
+        closedAuditRows: cohort.length,
+        metrics: projectAuditPerformanceMetrics(cohort),
+      };
+    })
+    .sort((a, b) => a.strategy.localeCompare(b.strategy));
+}
+
 export type StrategyCoverageHeatmap = {
   symbols: string[];
   rows: Array<{

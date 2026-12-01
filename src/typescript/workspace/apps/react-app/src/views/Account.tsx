@@ -3,8 +3,8 @@ import { AccountModel } from '../models/AccountModel';
 import { useBehaviorSnapshot } from '@workspace/ui-platform';
 import { FeedToolbar } from './FeedToolbar';
 const money = new Intl.NumberFormat(undefined, {
-  minimumFractionDigits: 2,
-  maximumFractionDigits: 2,
+  minimumFractionDigits: 3,
+  maximumFractionDigits: 3,
 });
 export function Account() {
   const model = useMemo(() => new AccountModel(), []);

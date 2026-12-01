@@ -29,8 +29,8 @@ ModuleRegistry.registerModules([
   TextFilterModule,
 ]);
 const money = new Intl.NumberFormat(undefined, {
-  minimumFractionDigits: 2,
-  maximumFractionDigits: 2,
+  minimumFractionDigits: 3,
+  maximumFractionDigits: 3,
 });
 const gridTheme = themeQuartz.withParams({
   accentColor: '#8296ad',

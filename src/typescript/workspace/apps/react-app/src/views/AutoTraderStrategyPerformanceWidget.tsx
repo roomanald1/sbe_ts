@@ -26,6 +26,8 @@ import {
   AutoTraderStrategyPerformanceModel,
   STRATEGY_PERFORMANCE_COLUMN_GROUPS,
   projectExitProfileSnapshot,
+  projectAuditPerformanceByStrategy,
+  projectAuditPerformanceMetrics,
   projectStrategyCoverageByStrategy,
   projectStrategyCoverageHeatmap,
   projectStrategyOutcomeCoverage,
@@ -146,6 +148,14 @@ const usd = new Intl.NumberFormat(undefined, {
   minimumFractionDigits: 3,
   maximumFractionDigits: 3,
 });
+const signedUsd = (value: number) =>
+  `${value > 0 ? '+' : ''}${usd.format(value)}`;
+const outcomeTone = (value: number | null) =>
+  value === null || value === 0
+    ? 'neutral'
+    : value > 0
+      ? 'positive'
+      : 'negative';
 const signed = {
   'pnl-positive': (p: { value: unknown }) =>
     typeof p.value === 'number' && p.value > 0,
@@ -279,25 +289,6 @@ const STRATEGY_COLUMN_GROUPS = STRATEGY_PERFORMANCE_COLUMN_GROUPS.map(
     )[group.id],
   }),
 );
-function scrollPageFromStrategyGrid(event: globalThis.WheelEvent) {
-  if (!event.deltaY) return;
-  let pageScroller: HTMLElement | null = (event.currentTarget as HTMLElement)
-    .parentElement;
-  while (pageScroller) {
-    const { overflowY } = window.getComputedStyle(pageScroller);
-    if (
-      (overflowY === 'auto' || overflowY === 'scroll') &&
-      pageScroller.scrollHeight > pageScroller.clientHeight
-    )
-      break;
-    pageScroller = pageScroller.parentElement;
-  }
-  const target = pageScroller ?? document.scrollingElement;
-  if (!target) return;
-  event.preventDefault();
-  target.scrollTop += event.deltaY;
-}
-
 export function AutoTraderStrategyPerformanceWidget({
   widgetId = 'auto-trader-strategy-performance',
 }: {
@@ -336,20 +327,10 @@ export function AutoTraderStrategyPerformanceWidget({
   const saveStrategyGridState = (api: GridApi<StrategyWinRateRow>) => {
     model.saveGridColumnState(JSON.stringify(api.getColumnState()));
   };
-  const strategyGridWrapper = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     model.start();
     return () => model.stop();
   }, [model]);
-  useEffect(() => {
-    const wrapper = strategyGridWrapper.current;
-    if (!wrapper) return;
-    wrapper.addEventListener('wheel', scrollPageFromStrategyGrid, {
-      passive: false,
-    });
-    return () =>
-      wrapper.removeEventListener('wheel', scrollPageFromStrategyGrid);
-  }, []);
   const hideDisabledStrategies = viewState.hideDisabledStrategies;
   const visibleColumnGroups = viewState.visibleColumnGroups;
   const updateColumnGroupVisibility = (
@@ -385,6 +366,14 @@ export function AutoTraderStrategyPerformanceWidget({
   const coverageByStrategy = useMemo(
     () => projectStrategyCoverageByStrategy(coverageRows),
     [coverageRows],
+  );
+  const auditPerformance = useMemo(
+    () => projectAuditPerformanceMetrics(closedRows),
+    [closedRows],
+  );
+  const auditPerformanceByStrategy = useMemo(
+    () => projectAuditPerformanceByStrategy(closedRows, allStrategies),
+    [closedRows],
   );
   const coverageHeatmap = useMemo(
     () => projectStrategyCoverageHeatmap(coverageRows),
@@ -1345,6 +1334,17 @@ export function AutoTraderStrategyPerformanceWidget({
         </div>
       )}
       <OperatorTabBar
+        label="Strategy performance views"
+        selectedId={viewState.view}
+        onSelect={(id) => model.setView(id as typeof viewState.view)}
+        tabs={[
+          { id: 'performance', label: 'Performance' },
+          { id: 'heatmap', label: 'Heatmap' },
+          { id: 'history', label: 'History' },
+          { id: 'exit-policies', label: 'Learned exit policies' },
+        ]}
+      />
+      <OperatorTabBar
         label="Performance evidence source"
         selectedId={viewState.sourceView}
         onSelect={(id) =>
@@ -1398,39 +1398,51 @@ export function AutoTraderStrategyPerformanceWidget({
                     STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS.closedAuditRows,
                 },
                 {
-                  label: 'Reconciled net P&L',
-                  value: 'Unavailable',
-                  detail:
-                    STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS.reconciledNetPnl,
+                  label: 'Audit net P&L',
+                  value:
+                    auditPerformance.netPnlUsd === null
+                      ? 'Unavailable'
+                      : signedUsd(auditPerformance.netPnlUsd),
+                  detail: `Sum of ${auditPerformance.outcomeCount} closed audit outcomes with a finite netPnlUsd value. ${auditPerformance.missingNetPnlCount} closed row(s) lack that value. This is descriptive audit evidence, not an independent reconciliation.`,
+                  tone: outcomeTone(auditPerformance.netPnlUsd),
                 },
                 {
                   label: 'Win rate',
-                  value: 'Unavailable',
-                  detail: STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS.winRate,
+                  value:
+                    auditPerformance.winRate === null
+                      ? 'Unavailable'
+                      : `${(auditPerformance.winRate * 100).toFixed(1)}%`,
+                  detail: `${auditPerformance.wins} wins ÷ ${auditPerformance.decisiveCount} non-breakeven outcomes (${auditPerformance.losses} losses; ${auditPerformance.breakeven} breakeven excluded).`,
+                  tone:
+                    auditPerformance.winRate === null
+                      ? 'neutral'
+                      : auditPerformance.winRate > 0
+                        ? 'positive'
+                        : 'negative',
                 },
                 {
                   label: 'Profit factor',
-                  value: 'Unavailable',
-                  detail: STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS.profitFactor,
+                  value:
+                    auditPerformance.profitFactor === null
+                      ? 'Unavailable'
+                      : auditPerformance.profitFactor.toFixed(2),
+                  detail:
+                    'Gross positive audit net outcomes divided by gross negative audit net outcomes; shown only when the cohort contains losses.',
                 },
                 {
-                  label: 'Expectancy (R)',
-                  value: 'Unavailable',
-                  detail: STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS.expectancyR,
+                  label: 'Avg R',
+                  value:
+                    auditPerformance.averageR === null
+                      ? 'Unavailable'
+                      : `${auditPerformance.averageR > 0 ? '+' : ''}${auditPerformance.averageR.toFixed(2)}R`,
+                  detail:
+                    auditPerformance.averageR === null
+                      ? STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS.expectancyR
+                      : `Mean net R across ${auditPerformance.riskSampleCount} outcomes with eligible, complete initial-risk evidence.`,
+                  tone: outcomeTone(auditPerformance.averageR),
                 },
               ]
         }
-      />
-      <OperatorTabBar
-        label="Strategy performance views"
-        selectedId={viewState.view}
-        onSelect={(id) => model.setView(id as typeof viewState.view)}
-        tabs={[
-          { id: 'performance', label: 'Performance' },
-          { id: 'heatmap', label: 'Heatmap' },
-          { id: 'history', label: 'History' },
-          { id: 'exit-policies', label: 'Learned exit policies' },
-        ]}
       />
       {viewState.view === 'performance' &&
         (viewState.sourceView === 'scouts' ? (
@@ -1491,18 +1503,51 @@ export function AutoTraderStrategyPerformanceWidget({
                 </tr>
               </thead>
               <tbody>
-                {coverageByStrategy.map(({ strategy, closedAuditRows }) => (
-                  <tr key={strategy}>
-                    <th scope="row">{strategyLabel(strategy as Strategy)}</th>
-                    <td>{closedAuditRows.toLocaleString()}</td>
-                    <td>Unavailable</td>
-                    <td>Unavailable</td>
-                    <td>Unavailable</td>
-                    <td>Unavailable</td>
-                    <td>Unavailable</td>
-                    <td>Unavailable</td>
-                  </tr>
-                ))}
+                {auditPerformanceByStrategy.map(
+                  ({ strategy, closedAuditRows, metrics }) => (
+                    <tr key={strategy}>
+                      <th scope="row">{strategyLabel(strategy as Strategy)}</th>
+                      <td>{closedAuditRows.toLocaleString()}</td>
+                      <td data-tone={outcomeTone(metrics.netPnlUsd)}>
+                        {metrics.netPnlUsd === null
+                          ? 'Unavailable'
+                          : signedUsd(metrics.netPnlUsd)}
+                      </td>
+                      <td
+                        data-tone={
+                          metrics.winRate === null
+                            ? 'neutral'
+                            : metrics.winRate > 0
+                              ? 'positive'
+                              : 'negative'
+                        }
+                      >
+                        {metrics.winRate === null
+                          ? 'Unavailable'
+                          : `${(metrics.winRate * 100).toFixed(1)}% (${metrics.wins}/${metrics.decisiveCount})`}
+                      </td>
+                      <td data-tone={outcomeTone(metrics.profitFactor)}>
+                        {metrics.profitFactor === null
+                          ? 'Unavailable'
+                          : metrics.profitFactor.toFixed(2)}
+                      </td>
+                      <td data-tone={outcomeTone(metrics.payoff)}>
+                        {metrics.payoff === null
+                          ? 'Unavailable'
+                          : metrics.payoff.toFixed(2)}
+                      </td>
+                      <td
+                        data-tone={outcomeTone(metrics.averageR)}
+                        title={`${metrics.riskSampleCount} eligible risk-backed outcome(s)`}
+                      >
+                        {metrics.averageR === null
+                          ? 'Unavailable'
+                          : `${metrics.averageR > 0 ? '+' : ''}${metrics.averageR.toFixed(2)}R`}
+                      </td>
+                      <td>Unavailable</td>
+                    </tr>
+                  ),
+                )}
                 {coverageByStrategy.length === 0 && (
                   <tr>
                     <td colSpan={8}>No closed audit outcome rows.</td>
@@ -1525,23 +1570,28 @@ export function AutoTraderStrategyPerformanceWidget({
               <section aria-label="Winner and loser analysis">
                 <strong>Net winners / losers</strong>
                 <p>
-                  Unavailable · no independently reconciled cost-complete
-                  outcome distribution is exposed.
+                  {auditPerformance.outcomeCount === 0
+                    ? 'Unavailable · no finite audit net outcomes are exposed.'
+                    : `${auditPerformance.wins} positive · ${auditPerformance.losses} negative · ${auditPerformance.breakeven} breakeven audit outcome(s).`}
                 </p>
               </section>
               <section aria-label="Cumulative net profit and loss">
-                <strong>Cumulative net P&amp;L</strong>
+                <strong>Audit net P&amp;L total</strong>
                 <p>
-                  Unavailable · no continuous independently reconciled strategy
-                  series is exposed.
+                  {auditPerformance.netPnlUsd === null
+                    ? 'Unavailable · no finite audit net outcomes are exposed.'
+                    : `${signedUsd(auditPerformance.netPnlUsd)} across ${auditPerformance.outcomeCount} outcome(s); not a complete time series.`}
                 </p>
               </section>
             </div>
             <p className="auto-trader-strategy-winrate-note" role="status">
-              Closed rows are audit-derived source records, not verified
-              independent trades. Financial metrics, effective sample size, and
-              performance ranking remain unavailable until authoritative
-              cost-complete reconciliation is connected.
+              P&amp;L, win rate, profit factor and payoff are descriptive
+              summaries of finite audit net outcomes (
+              {auditPerformance.outcomeCount} rows;{' '}
+              {auditPerformance.missingNetPnlCount} missing net values), not
+              independently reconciled results. Avg R uses only eligible
+              complete risk references; effective sample size and performance
+              ranking remain unavailable without their independence certificate.
             </p>
           </>
         ))}
@@ -1597,94 +1647,108 @@ export function AutoTraderStrategyPerformanceWidget({
         ))}
       {viewState.view === 'history' &&
         (viewState.sourceView === 'scouts' ? (
-          <p className="auto-trader-strategy-winrate-note">
-            Row-level Scout history is unavailable in the current aggregate
-            Learning summary contract.
-          </p>
+          <div className="v35-strategy-performance__history">
+            <button type="button" onClick={() => model.setView('performance')}>
+              Back to performance
+            </button>
+            <p className="auto-trader-strategy-winrate-note">
+              Row-level Scout history is unavailable in the current aggregate
+              Learning summary contract.
+            </p>
+          </div>
         ) : (
-          <CompactTable label="Recent closed audit outcome history">
+          <div className="v35-strategy-performance__history">
+            <button type="button" onClick={() => model.setView('performance')}>
+              Back to performance
+            </button>
+            <CompactTable label="Recent closed audit outcome history">
+              <thead>
+                <tr>
+                  <th scope="col">Closed</th>
+                  <th scope="col">Symbol</th>
+                  <th scope="col">Strategy</th>
+                  <th scope="col">Source</th>
+                  <th scope="col">Profile</th>
+                  <th scope="col">Financial result</th>
+                </tr>
+              </thead>
+              <tbody>
+                {closedHistory.map((row) => (
+                  <tr key={row.rowId}>
+                    <td>
+                      {row.closedAt
+                        ? new Date(row.closedAt).toLocaleString()
+                        : 'Unavailable'}
+                    </td>
+                    <td>{row.symbol}</td>
+                    <td>{strategyLabel(row.strategy as Strategy)}</td>
+                    <td>{row.source}</td>
+                    <td>
+                      {row.entryProfileId
+                        ? `${row.entryProfileId}${row.entryProfileVersion === null ? '' : ` · v${row.entryProfileVersion}`}`
+                        : 'Unavailable'}
+                    </td>
+                    <td>Unavailable pending independent reconciliation</td>
+                  </tr>
+                ))}
+                {closedHistory.length === 0 && (
+                  <tr>
+                    <td colSpan={6}>No closed audit history.</td>
+                  </tr>
+                )}
+              </tbody>
+            </CompactTable>
+          </div>
+        ))}
+      {viewState.view === 'exit-policies' && (
+        <div className="v35-strategy-performance__exit-policies">
+          <CompactTable label="Strategy profile exit parameters and validation provenance">
             <thead>
               <tr>
-                <th scope="col">Closed</th>
                 <th scope="col">Symbol</th>
                 <th scope="col">Strategy</th>
-                <th scope="col">Source</th>
                 <th scope="col">Profile</th>
-                <th scope="col">Financial result</th>
+                <th scope="col">Exit parameters reported by profile</th>
+                <th scope="col">Effective N</th>
+                <th scope="col">Validation</th>
               </tr>
             </thead>
             <tbody>
-              {closedHistory.map((row) => (
-                <tr key={row.rowId}>
+              {profileRows.map((profile) => (
+                <tr key={`${profile.symbol}:${profile.strategy}`}>
+                  <td>{profile.symbol}</td>
+                  <td>{strategyLabel(profile.strategy as Strategy)}</td>
+                  <td>{profile.profile ?? 'Unavailable'}</td>
                   <td>
-                    {row.closedAt
-                      ? new Date(row.closedAt).toLocaleString()
-                      : 'Unavailable'}
+                    {profile.parameters.length
+                      ? profile.parameters
+                          .map(
+                            (parameter) =>
+                              `${parameter.label}: ${parameter.value === null ? 'Unavailable' : `${parameter.value} ${parameter.unit}`}`,
+                          )
+                          .join(' · ')
+                      : 'No exit parameters reported'}
                   </td>
-                  <td>{row.symbol}</td>
-                  <td>{strategyLabel(row.strategy as Strategy)}</td>
-                  <td>{row.source}</td>
+                  <td>{profile.effectiveSamples ?? 'Unavailable'}</td>
                   <td>
-                    {row.entryProfileId
-                      ? `${row.entryProfileId}${row.entryProfileVersion === null ? '' : ` · v${row.entryProfileVersion}`}`
-                      : 'Unavailable'}
+                    {profile.validation === 'validated'
+                      ? 'Validated by complete returned evidence'
+                      : profile.validation === 'not-validated'
+                        ? 'Not validated / incomplete evidence'
+                        : 'Unavailable'}
                   </td>
-                  <td>Unavailable pending independent reconciliation</td>
                 </tr>
               ))}
-              {closedHistory.length === 0 && (
+              {profileRows.length === 0 && (
                 <tr>
-                  <td colSpan={6}>No closed audit history.</td>
+                  <td colSpan={6}>
+                    No strategy profile snapshot is available.
+                  </td>
                 </tr>
               )}
             </tbody>
           </CompactTable>
-        ))}
-      {viewState.view === 'exit-policies' && (
-        <CompactTable label="Strategy profile exit parameters and validation provenance">
-          <thead>
-            <tr>
-              <th scope="col">Symbol</th>
-              <th scope="col">Strategy</th>
-              <th scope="col">Profile</th>
-              <th scope="col">Exit parameters reported by profile</th>
-              <th scope="col">Effective N</th>
-              <th scope="col">Validation</th>
-            </tr>
-          </thead>
-          <tbody>
-            {profileRows.map((profile) => (
-              <tr key={`${profile.symbol}:${profile.strategy}`}>
-                <td>{profile.symbol}</td>
-                <td>{strategyLabel(profile.strategy as Strategy)}</td>
-                <td>{profile.profile ?? 'Unavailable'}</td>
-                <td>
-                  {profile.parameters.length
-                    ? profile.parameters
-                        .map(
-                          (parameter) =>
-                            `${parameter.label}: ${parameter.value === null ? 'Unavailable' : `${parameter.value} ${parameter.unit}`}`,
-                        )
-                        .join(' · ')
-                    : 'No exit parameters reported'}
-                </td>
-                <td>{profile.effectiveSamples ?? 'Unavailable'}</td>
-                <td>
-                  {profile.validation === 'validated'
-                    ? 'Validated by complete returned evidence'
-                    : profile.validation === 'not-validated'
-                      ? 'Not validated / incomplete evidence'
-                      : 'Unavailable'}
-                </td>
-              </tr>
-            ))}
-            {profileRows.length === 0 && (
-              <tr>
-                <td colSpan={6}>No strategy profile snapshot is available.</td>
-              </tr>
-            )}
-          </tbody>
-        </CompactTable>
+        </div>
       )}
       <details className="v35-strategy-performance__diagnostics">
         <summary>Entry, status and Learning diagnostics</summary>
@@ -1747,10 +1811,7 @@ export function AutoTraderStrategyPerformanceWidget({
           include only closed audit-derived outcomes. Strict, exploratory,
           Scout, carry, and unknown source classifications are shown separately.
         </p>
-        <div
-          ref={strategyGridWrapper}
-          className="data-grid-wrap signal-info-grid auto-trader-strategy-winrate-grid"
-        >
+        <div className="data-grid-wrap signal-info-grid auto-trader-strategy-winrate-grid">
           <AgGridReact<StrategyWinRateRow>
             rowData={strategyGridRows}
             columnDefs={strategyColumns}
@@ -1826,6 +1887,7 @@ export function AutoTraderStrategyPerformanceWidget({
             maintainColumnOrder
             theme={theme}
             domLayout="normal"
+            alwaysShowVerticalScroll
             rowHeight={26}
             headerHeight={28}
           />

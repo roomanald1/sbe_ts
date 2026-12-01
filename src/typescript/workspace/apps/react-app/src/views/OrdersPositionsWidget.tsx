@@ -1,4 +1,21 @@
-import { useEffect, useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Area,
+  Bar,
+  BarChart,
+  Brush,
+  CartesianGrid,
+  Cell,
+  LabelList,
+  Line,
+  LineChart,
+  ReferenceLine,
+  ReferenceDot,
+  ResponsiveContainer,
+  Tooltip,
+  XAxis,
+  YAxis,
+} from 'recharts';
 import {
   CompactTable,
   ExpandableDetails,
@@ -12,6 +29,9 @@ import {
   barriersForPosition,
   buildActivityOnlyTerminalOrders,
   linkActivityOrder,
+  projectOpenPositionBreakevenMove,
+  projectOpenPositionCurrentMove,
+  projectOpenPositionPnlMarkers,
   terminalPathForOrder,
   OrdersPositionsWidgetModel,
   sortClosedPositions,
@@ -22,8 +42,12 @@ import {
   type LifecycleOrder,
   type OrdersPositionsState,
   type PositionSort,
+  type OpenPositionPnlMarker,
 } from '../models/OrdersPositionsWidgetModel';
-import type { AutoTraderOutcome } from '../models/AutoTraderOutcomesModel';
+import type {
+  AutoTraderOutcome,
+  ContinuousExcursionPath,
+} from '../models/AutoTraderOutcomesModel';
 import type { AutoTraderScoutPosition } from '../models/AutoTraderScoutModel';
 
 type Tab = 'positions' | 'active' | 'protection' | 'history' | 'closed';
@@ -46,6 +70,21 @@ function value(value: unknown): string {
 function finite(value: unknown): value is number {
   return typeof value === 'number' && Number.isFinite(value);
 }
+function tradeDirectionOf(
+  position: Pick<AutoTraderOutcome, 'direction' | 'continuousPricePath'>,
+): 'Long' | 'Short' | null {
+  const direction = position.direction.toLowerCase();
+  if (['bullish', 'long', 'buy'].includes(direction)) return 'Long';
+  if (['bearish', 'short', 'sell'].includes(direction)) return 'Short';
+  if (finite(position.continuousPricePath?.direction)) {
+    if (position.continuousPricePath.direction > 0) return 'Long';
+    if (position.continuousPricePath.direction < 0) return 'Short';
+  }
+  const side = position.continuousPricePath?.side?.toLowerCase();
+  if (side && ['buy', 'long', 'bullish'].includes(side)) return 'Long';
+  if (side && ['sell', 'short', 'bearish'].includes(side)) return 'Short';
+  return null;
+}
 function number(value: unknown, digits = 3): string {
   return finite(value)
     ? new Intl.NumberFormat(undefined, {
@@ -60,7 +99,8 @@ function money(value: unknown, currency = 'USD'): string {
     style: 'currency',
     currency,
     notation: Math.abs(value) >= 10_000 ? 'compact' : 'standard',
-    maximumFractionDigits: Math.abs(value) >= 100 ? 0 : 2,
+    minimumFractionDigits: 3,
+    maximumFractionDigits: 3,
   }).format(value);
 }
 function signedMoney(value: unknown): string {
@@ -74,6 +114,11 @@ function duration(from: unknown, to: number): string {
     : seconds >= 60
       ? `${Math.floor(seconds / 60)}m`
       : `${seconds}s`;
+}
+function elapsedDuration(milliseconds: unknown): string {
+  return finite(milliseconds) && milliseconds >= 0
+    ? duration(1, milliseconds + 1)
+    : unavailable;
 }
 function underlyingQuantity(position: AutoTraderOutcome): string {
   const quantity =
@@ -142,23 +187,19 @@ function usesSignalManagedExits(position: AutoTraderOutcome): boolean {
   );
 }
 
-type PositionPnlMarker = {
-  label: string;
-  value: number;
-  kind: 'stop' | 'target' | 'dynamic' | 'current';
-};
-
 function PositionNetPnlBar({
   markers,
   currentValue,
+  currentToneValue,
   min,
   max,
   currentLabel,
   breakevenAt,
   breakevenLabel,
 }: {
-  markers: readonly PositionPnlMarker[];
+  markers: readonly OpenPositionPnlMarker[];
   currentValue?: number;
+  currentToneValue?: number;
   min: number;
   max: number;
   currentLabel: string;
@@ -167,14 +208,19 @@ function PositionNetPnlBar({
 }) {
   const position = (value: number) =>
     `${Math.max(0, Math.min(100, ((value - min) / (max - min)) * 100))}%`;
-  const markerColor = (kind: PositionPnlMarker['kind']) =>
+  const toneValue = currentToneValue ?? currentValue;
+  const markerColor = (kind: OpenPositionPnlMarker['kind']) =>
     kind === 'stop'
       ? '#ef7180'
       : kind === 'target'
         ? '#35c49a'
         : kind === 'dynamic'
           ? '#e8aa35'
-          : '#fff';
+          : kind === 'entry'
+            ? '#fff'
+            : kind === 'current'
+              ? '#fff'
+              : '#fff';
   return (
     <div className="operator-net-pnl" aria-label={currentLabel}>
       <div className="operator-net-pnl__labels">
@@ -183,21 +229,40 @@ function PositionNetPnlBar({
             color:
               currentValue === undefined
                 ? '#e5a53a'
-                : currentValue >= 0
+                : toneValue !== undefined && toneValue >= 0
                   ? '#35c49a'
                   : '#ef7180',
           }}
         >
           {currentLabel}
         </span>
-        <span>{breakevenLabel}</span>
+        <span className="operator-net-pnl__breakeven-label">
+          {finite(breakevenAt) && (
+            <i
+              className="operator-net-pnl__breakeven-dot"
+              aria-hidden="true"
+              style={{
+                display: 'inline-block',
+                width: 6,
+                height: 6,
+                marginRight: 4,
+                backgroundColor: '#4da3ff',
+                borderRadius: '50%',
+              }}
+            />
+          )}
+          {breakevenLabel}
+        </span>
       </div>
       <div
         className="operator-net-pnl__track"
         role="img"
         aria-label={
           markers
-            .map((marker) => `${marker.label} ${marker.value.toFixed(2)}%`)
+            .map(
+              (marker) =>
+                `${marker.label} ${marker.value.toFixed(2)}%${marker.detail ? ` (${marker.detail})` : ''}`,
+            )
             .join(', ') || 'No sourced protection markers'
         }
         style={{
@@ -210,7 +275,7 @@ function PositionNetPnlBar({
       >
         {finite(currentValue) && (
           <i
-            className={`operator-net-pnl__fill ${currentValue >= 0 ? 'is-positive' : 'is-negative'}`}
+            className={`operator-net-pnl__fill ${(toneValue ?? 0) >= 0 ? 'is-positive' : 'is-negative'}`}
             style={{
               left: position(Math.min(0, currentValue)),
               width: `${Math.abs(currentValue / (max - min)) * 100}%`,
@@ -218,7 +283,7 @@ function PositionNetPnlBar({
               top: 0,
               height: '100%',
               borderRadius: 8,
-              backgroundColor: currentValue >= 0 ? '#35c49a' : '#ef7180',
+              backgroundColor: (toneValue ?? 0) >= 0 ? '#35c49a' : '#ef7180',
               opacity: 0.9,
               zIndex: 0,
             }}
@@ -234,7 +299,7 @@ function PositionNetPnlBar({
               top: -3,
               width: 2,
               height: 14,
-              backgroundColor: '#9dbce1',
+              backgroundColor: '#4da3ff',
               zIndex: 2,
             }}
             title="Net breakeven"
@@ -248,12 +313,18 @@ function PositionNetPnlBar({
               left: position(marker.value),
               position: 'absolute',
               top: -3,
-              width: 2,
+              width:
+                marker.kind === 'entry' ? 3 : marker.kind === 'current' ? 1 : 2,
               height: 14,
               backgroundColor: markerColor(marker.kind),
-              zIndex: 2,
+              zIndex: marker.kind === 'current' ? 3 : 2,
             }}
-            title={`${marker.label} entry-price move ${marker.value >= 0 ? '+' : ''}${marker.value.toFixed(2)}%`}
+            title={
+              marker.kind === 'entry'
+                ? 'Entry price (0.00%)'
+                : (marker.tooltip ??
+                  `${marker.label} entry-price move ${marker.value >= 0 ? '+' : ''}${marker.value.toFixed(2)}%${marker.detail ? ` · ${marker.detail}` : ''}`)
+            }
           />
         ))}
       </div>
@@ -262,10 +333,18 @@ function PositionNetPnlBar({
           <span
             key={`${marker.kind}:${marker.label}`}
             className={`is-${marker.kind}`}
+            style={
+              marker.kind === 'entry'
+                ? { color: '#fff', fontWeight: 700 }
+                : marker.kind === 'current'
+                  ? { color: '#fff' }
+                  : undefined
+            }
           >
             <i style={{ backgroundColor: markerColor(marker.kind) }} />
-            {marker.label} {marker.value >= 0 ? '+' : ''}
-            {marker.value.toFixed(2)}%
+            {marker.kind === 'entry'
+              ? marker.label
+              : `${marker.label} ${marker.value >= 0 ? '+' : ''}${marker.value.toFixed(2)}%${marker.detail ? ` · ${marker.detail}` : ''}`}
           </span>
         ))}
       </div>
@@ -276,30 +355,14 @@ function PositionNetPnlBar({
 function netBar(position: AutoTraderOutcome, stale = false) {
   const operational = position.operationalPosition;
   const returnPercent = operational?.net_edge_vs_breakeven_percent;
-  const protectionMarkers = (operational?.protection_markers ?? []).flatMap(
-    (marker, index) => {
-      const value = marker.projected_net_return_percent;
-      if (!finite(value)) return [];
-      const orderKind = (marker.order_kind ?? '').toLowerCase();
-      const kind = /stop|loss/.test(orderKind)
-        ? 'stop'
-        : /take|profit/.test(orderKind)
-          ? 'target'
-          : 'dynamic';
-      return [
-        {
-          label: `PM ${marker.order_kind ?? `trigger ${index + 1}`}`,
-          value,
-          kind: kind as 'stop' | 'target' | 'dynamic',
-        },
-      ];
-    },
-  );
+  const currentMove = projectOpenPositionCurrentMove(position);
+  const breakevenMove = projectOpenPositionBreakevenMove(position);
   const markers = [
-    ...(finite(returnPercent)
-      ? [{ label: 'Close now', value: returnPercent, kind: 'current' as const }]
+    { label: 'Entry', value: 0, kind: 'entry' as const },
+    ...(finite(currentMove)
+      ? [{ label: 'Current', value: currentMove, kind: 'current' as const }]
       : []),
-    ...protectionMarkers,
+    ...projectOpenPositionPnlMarkers(position),
   ];
   const maxAbs =
     Math.max(1, ...markers.map((marker) => Math.abs(marker.value))) * 1.15;
@@ -317,17 +380,173 @@ function netBar(position: AutoTraderOutcome, stale = false) {
       <PositionNetPnlBar
         min={-maxAbs}
         max={maxAbs}
-        currentValue={finite(returnPercent) ? returnPercent : undefined}
+        currentValue={finite(currentMove) ? currentMove : undefined}
+        currentToneValue={finite(returnPercent) ? returnPercent : undefined}
         currentLabel={stale ? `${currentLabel} · stale snapshot` : currentLabel}
-        breakevenAt={finite(returnPercent) ? 0 : undefined}
+        breakevenAt={projectOpenPositionBreakevenMove(position)}
         breakevenLabel={
           finite(operational?.breakeven_price)
-            ? `Break-even ${number(operational.breakeven_price, 6)} ${operational?.quote_currency ?? position.pnlQuoteCurrency}`
+            ? `Break-even ${number(operational.breakeven_price, 6)} ${operational?.quote_currency ?? position.pnlQuoteCurrency}${finite(breakevenMove) ? ` · ${breakevenMove >= 0 ? '+' : ''}${breakevenMove.toFixed(2)}% from entry` : ''}`
             : 'Break-even price unavailable'
         }
         markers={[...markers]}
       />
     </div>
+  );
+}
+
+function OpenPositionMfeMaeChart({
+  position,
+}: {
+  position: AutoTraderOutcome;
+}) {
+  const progress = position.openPathAcquisitionProgress;
+  const evidence = position.executablePricePathEvidence;
+  const mfe = [
+    progress?.lifetimeEventMfePercent,
+    evidence?.grossExecutableMfePercent,
+    position.grossMfePercent,
+  ].find((candidate): candidate is number => finite(candidate));
+  const mae = [
+    progress?.lifetimeEventMaePercent,
+    evidence?.grossExecutableMaePercent,
+    position.grossMaePercent,
+  ].find((candidate): candidate is number => finite(candidate));
+  const metrics = [
+    finite(mfe)
+      ? { label: 'MFE', value: Math.max(0, mfe), color: '#36b765' }
+      : undefined,
+    finite(mae)
+      ? { label: 'MAE', value: Math.min(0, mae), color: '#df5c5c' }
+      : undefined,
+  ].filter(
+    (metric): metric is { label: string; value: number; color: string } =>
+      metric !== undefined,
+  );
+  const samples =
+    progress?.lifetimeEventSampleCount ??
+    evidence?.retainedSampleCount ??
+    evidence?.totalSampleCount;
+  const missingReasons =
+    progress?.missingReasons ?? evidence?.missingCoverage ?? [];
+  const eventCoverage =
+    progress?.lifetimeEventComplete === true
+      ? 'event coverage complete to latest durable read'
+      : 'event coverage partial or unavailable';
+
+  if (!metrics.length) {
+    return (
+      <p className="open-position-mfe-mae-unavailable">
+        No canonical open-path MFE / MAE values are available.
+      </p>
+    );
+  }
+
+  const minimum = Math.min(0, ...metrics.map((metric) => metric.value));
+  const maximum = Math.max(0, ...metrics.map((metric) => metric.value));
+  const padding = Math.max(0.05, (maximum - minimum) * 0.12);
+  return (
+    <figure className="open-position-mfe-mae-chart">
+      <div
+        className="open-position-mfe-mae-chart__plot"
+        role="img"
+        aria-label={`Open executable excursion range: ${metrics.map(({ label, value }) => `${label} ${value >= 0 ? '+' : ''}${value.toFixed(3)}%`).join(', ')}`}
+      >
+        <ResponsiveContainer width="100%" height={116}>
+          <BarChart
+            data={metrics}
+            layout="vertical"
+            margin={{ top: 4, right: 12, bottom: 2, left: 0 }}
+          >
+            <CartesianGrid
+              horizontal={false}
+              stroke="#294761"
+              strokeDasharray="3 4"
+            />
+            <XAxis
+              type="number"
+              dataKey="value"
+              domain={[minimum - padding, maximum + padding]}
+              tickFormatter={(value: number) => `${value.toFixed(2)}%`}
+              tick={{ fill: '#b5cce2', fontSize: 10 }}
+              axisLine={{ stroke: '#426482' }}
+              tickLine={{ stroke: '#426482' }}
+            />
+            <YAxis
+              type="category"
+              dataKey="label"
+              width={42}
+              tick={{ fill: '#b5cce2', fontSize: 10 }}
+              axisLine={false}
+              tickLine={false}
+            />
+            <Tooltip
+              formatter={(value) => [
+                `${Number(value).toFixed(3)}%`,
+                'Gross excursion',
+              ]}
+              contentStyle={{
+                border: '1px solid #315b7e',
+                borderRadius: 4,
+                color: '#dcecff',
+                background: '#0c2032',
+                fontSize: 11,
+              }}
+            />
+            <ReferenceLine x={0} stroke="#b7cee4" strokeDasharray="4 4" />
+            <Bar dataKey="value" barSize={13} radius={2}>
+              <LabelList
+                dataKey="value"
+                position="right"
+                formatter={(value) => `${Number(value).toFixed(2)}%`}
+                fill="#d4e7f8"
+                fontSize={9}
+              />
+              {metrics.map((metric) => (
+                <Cell key={metric.label} fill={metric.color} />
+              ))}
+            </Bar>
+          </BarChart>
+        </ResponsiveContainer>
+      </div>
+      <div
+        className="open-position-mfe-mae-values"
+        aria-label="Open MFE and MAE values"
+      >
+        {metrics.map(({ label, value, color }) => (
+          <span key={label}>
+            <i style={{ backgroundColor: color }} />
+            {label} {value >= 0 ? '+' : ''}
+            {number(value, 3)}%
+          </span>
+        ))}
+      </div>
+      <figcaption>
+        Gross executable excursion range. Values can extend while this position
+        remains open.
+      </figcaption>
+      <details className="open-position-mfe-mae-coverage">
+        <summary>
+          Path coverage ·{' '}
+          {finite(samples) ? `${samples} samples` : 'count unavailable'} ·{' '}
+          {eventCoverage}
+        </summary>
+        <p>
+          History{' '}
+          {progress?.historyComplete === true
+            ? 'complete'
+            : 'partial or unavailable'}{' '}
+          to durable read {stamp(progress?.durableReadAtMs)}.
+        </p>
+        {missingReasons.length > 0 && (
+          <ul>
+            {missingReasons.map((reason) => (
+              <li key={reason}>{reason}</li>
+            ))}
+          </ul>
+        )}
+      </details>
+    </figure>
   );
 }
 
@@ -340,6 +559,7 @@ function OpenRowDetails({
   state: OrdersPositionsState;
   nowMs: number;
 }) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
   const barriers = barriersForPosition(
     position,
     state.history.activeBarrierOrders,
@@ -350,379 +570,431 @@ function OpenRowDetails({
   const protection = position.currentPmBarrier;
   const operational = position.operationalPosition;
   const signalManagedExits = usesSignalManagedExits(position);
+  const tradeDirection = tradeDirectionOf(position) ?? 'Direction unavailable';
   return (
-    <ExpandableDetails label="Details">
-      <dl className="operator-details-grid">
-        <div>
-          <dt>Symbol / strategy</dt>
-          <dd>
-            {position.symbol} / {position.strategy}
-          </dd>
-        </div>
-        <div>
-          <dt>Profile / version / selection</dt>
-          <dd>
-            {value(profileId(position))} /{' '}
-            {value(position.entryProfileVersion ?? position.exitProfileVersion)}{' '}
-            / {position.entryPolicy ?? value(position.source)}
-          </dd>
-        </div>
-        <div>
-          <dt>Selected stop / target</dt>
-          <dd>
-            {signalManagedExits
-              ? 'Inactive · signal-managed exit contract'
-              : finite(position.selectedStopLossPercent)
-                ? `${number(position.selectedStopLossPercent, 3)}% · ${value(position.selectedStopLossSource)}`
-                : unavailable}{' '}
-            /{' '}
-            {signalManagedExits
-              ? 'Inactive · signal-managed exit contract'
-              : finite(position.selectedTakeProfitPercent)
-                ? `${number(position.selectedTakeProfitPercent, 3)}% · ${value(position.selectedTakeProfitSource)}`
-                : unavailable}
-          </dd>
-        </div>
-        <div>
-          <dt>
-            {signalManagedExits
-              ? 'Active stop / target'
-              : 'Effective stop / target'}
-          </dt>
-          <dd>
-            {signalManagedExits
-              ? 'None · signal-managed exit contract'
-              : `${
-                  finite(position.currentEffectiveStopLossPercent)
-                    ? `${number(position.currentEffectiveStopLossPercent, 3)}%`
-                    : unavailable
-                } / ${
-                  finite(position.currentEffectiveTakeProfitPercent)
-                    ? `${number(position.currentEffectiveTakeProfitPercent, 3)}%`
-                    : unavailable
-                }`}
-          </dd>
-        </div>
-        {signalManagedExits && (
+    <div className="position-details-control">
+      <button
+        type="button"
+        className="position-details-trigger"
+        aria-haspopup="dialog"
+        onClick={() => dialogRef.current?.showModal()}
+      >
+        View details
+      </button>
+      <dialog
+        ref={dialogRef}
+        className="position-details-dialog"
+        aria-labelledby={`open-position-title-${position.rowId}`}
+      >
+        <header className="position-details-header">
           <div>
-            <dt>Configured fallback stop / target · inactive</dt>
+            <h2 id={`open-position-title-${position.rowId}`}>
+              {position.symbol} open position
+              <span
+                className="position-direction"
+                aria-label={`Trade direction: ${tradeDirection}`}
+              >
+                {tradeDirection === 'Long'
+                  ? '↑ LONG'
+                  : tradeDirection === 'Short'
+                    ? '↓ SHORT'
+                    : tradeDirection}
+              </span>
+            </h2>
+            <p>
+              {position.strategy} · opened {stamp(position.openedAt)} · held{' '}
+              {duration(position.openedAt, nowMs)}
+            </p>
+          </div>
+          <form method="dialog">
+            <button type="submit" aria-label="Close position details">
+              ×
+            </button>
+          </form>
+        </header>
+        <dl className="operator-details-grid position-details-grid">
+          <div>
+            <dt>Symbol / strategy</dt>
             <dd>
-              {finite(position.fallbackStopLossPercent)
-                ? `${number(position.fallbackStopLossPercent, 3)}% · inactive fallback`
-                : 'Unavailable'}{' '}
-              /{' '}
-              {finite(position.fallbackTakeProfitPercent)
-                ? `${number(position.fallbackTakeProfitPercent, 3)}% · inactive fallback`
-                : 'Unavailable'}
+              {position.symbol} / {position.strategy}
             </dd>
           </div>
-        )}
-        <div>
-          <dt>Profit protection at entry</dt>
-          <dd>
-            {provenance?.profit_protection
-              ? `${number(provenance.profit_protection.activation_percent, 3)}% activation · ${number(provenance.profit_protection.giveback_percent, 3)}% giveback · ${value(provenance.profit_protection.source)}`
-              : unavailable}
-          </dd>
-        </div>
-        <div>
-          <dt>Durable barrier</dt>
-          <dd>
-            {protection?.id
-              ? `${value(protection.id)} · ${value(protection.status)} · trigger ${number(protection.trigger_price, 6)}`
-              : barriers.length
-                ? barriers
+          <div>
+            <dt>Profile / version / selection</dt>
+            <dd>
+              {value(profileId(position))} /{' '}
+              {value(
+                position.entryProfileVersion ?? position.exitProfileVersion,
+              )}{' '}
+              / {position.entryPolicy ?? value(position.source)}
+            </dd>
+          </div>
+          <div>
+            <dt>Selected stop / target</dt>
+            <dd>
+              {signalManagedExits
+                ? 'Inactive · signal-managed exit contract'
+                : finite(position.selectedStopLossPercent)
+                  ? `${number(position.selectedStopLossPercent, 3)}% · ${value(position.selectedStopLossSource)}`
+                  : unavailable}{' '}
+              /{' '}
+              {signalManagedExits
+                ? 'Inactive · signal-managed exit contract'
+                : finite(position.selectedTakeProfitPercent)
+                  ? `${number(position.selectedTakeProfitPercent, 3)}% · ${value(position.selectedTakeProfitSource)}`
+                  : unavailable}
+            </dd>
+          </div>
+          <div>
+            <dt>
+              {signalManagedExits
+                ? 'Active stop / target'
+                : 'Effective stop / target'}
+            </dt>
+            <dd>
+              {signalManagedExits
+                ? 'None · signal-managed exit contract'
+                : `${
+                    finite(position.currentEffectiveStopLossPercent)
+                      ? `${number(position.currentEffectiveStopLossPercent, 3)}%`
+                      : unavailable
+                  } / ${
+                    finite(position.currentEffectiveTakeProfitPercent)
+                      ? `${number(position.currentEffectiveTakeProfitPercent, 3)}%`
+                      : unavailable
+                  }`}
+            </dd>
+          </div>
+          {signalManagedExits && (
+            <div>
+              <dt>Configured fallback stop / target · inactive</dt>
+              <dd>
+                {finite(position.fallbackStopLossPercent)
+                  ? `${number(position.fallbackStopLossPercent, 3)}% · inactive fallback`
+                  : 'Unavailable'}{' '}
+                /{' '}
+                {finite(position.fallbackTakeProfitPercent)
+                  ? `${number(position.fallbackTakeProfitPercent, 3)}% · inactive fallback`
+                  : 'Unavailable'}
+              </dd>
+            </div>
+          )}
+          <div>
+            <dt>Profit protection net activation</dt>
+            <dd>
+              {provenance?.profit_protection
+                ? `${number(provenance.profit_protection.activation_percent, 3)}% net activation · ${number(provenance.profit_protection.giveback_percent, 3)}% giveback · ${number(provenance.profit_protection.minimum_lock_percent, 3)}% minimum net lock · ${value(provenance.profit_protection.source)}`
+                : unavailable}
+            </dd>
+          </div>
+          <div>
+            <dt>Durable barrier</dt>
+            <dd>
+              {protection?.id
+                ? `${value(protection.id)} · ${value(protection.status)} · trigger ${number(protection.trigger_price, 6)}`
+                : barriers.length
+                  ? barriers
+                      .map(
+                        (barrier) =>
+                          `${value(barrier.id)} · ${value(barrier.status)}`,
+                      )
+                      .join(', ')
+                  : signalManagedExits
+                    ? 'Not applicable · signal-managed exit contract'
+                    : 'No stable-linked barrier record'}
+            </dd>
+          </div>
+          <div>
+            <dt>Protection adjustments</dt>
+            <dd>
+              {protection?.trigger_adjustments?.length
+                ? protection.trigger_adjustments
                     .map(
-                      (barrier) =>
-                        `${value(barrier.id)} · ${value(barrier.status)}`,
+                      (row) =>
+                        `${value(row.reason)} ${number(row.expected_trigger_price, 6)} → ${number(row.new_trigger_price, 6)} · ${stamp(row.adjusted_at_ms)}`,
                     )
-                    .join(', ')
-                : signalManagedExits
-                  ? 'Not applicable · signal-managed exit contract'
-                  : 'No stable-linked barrier record'}
-          </dd>
-        </div>
-        <div>
-          <dt>Protection adjustments</dt>
-          <dd>
-            {protection?.trigger_adjustments?.length
-              ? protection.trigger_adjustments
-                  .map(
-                    (row) =>
-                      `${value(row.reason)} ${number(row.expected_trigger_price, 6)} → ${number(row.new_trigger_price, 6)} · ${stamp(row.adjusted_at_ms)}`,
-                  )
-                  .join('; ')
-              : unavailable}
-          </dd>
-        </div>
-        <div>
-          <dt>Decision / opportunity / episode / trade</dt>
-          <dd>
-            <details className="orders-position-id-details">
-              <summary>IDs…</summary>
-              <span
-                title={[
-                  position.decisionId,
-                  position.opportunityId ?? lifecycle?.opportunity_id,
-                  position.episodeId ?? lifecycle?.episode_id,
-                  position.tradeId ?? lifecycle?.trade_id,
-                  operational?.position_identity,
-                ]
-                  .filter(Boolean)
-                  .join('\n')}
-              >
-                {[
-                  position.decisionId,
-                  position.opportunityId ?? lifecycle?.opportunity_id,
-                  position.episodeId ?? lifecycle?.episode_id,
-                  position.tradeId ?? lifecycle?.trade_id,
-                  operational?.position_identity,
-                ]
-                  .filter(
-                    (id): id is string =>
-                      typeof id === 'string' && id.length > 0,
-                  )
-                  .map((id) => id.slice(0, 10) + '…')
-                  .join(' · ') || unavailable}
-              </span>
-              <button
-                type="button"
-                aria-label="Copy full position IDs"
-                title="Copy full IDs"
-                onClick={() => {
-                  const ids = [
+                    .join('; ')
+                : unavailable}
+            </dd>
+          </div>
+          <div>
+            <dt>Decision / opportunity / episode / trade</dt>
+            <dd>
+              <details className="orders-position-id-details">
+                <summary>IDs…</summary>
+                <span
+                  title={[
                     position.decisionId,
                     position.opportunityId ?? lifecycle?.opportunity_id,
                     position.episodeId ?? lifecycle?.episode_id,
                     position.tradeId ?? lifecycle?.trade_id,
                     operational?.position_identity,
-                  ].filter(
-                    (id): id is string =>
-                      typeof id === 'string' && id.length > 0,
-                  );
-                  void navigator.clipboard?.writeText(ids.join('\n'));
-                }}
-              >
-                Copy
-              </button>
-            </details>
-          </dd>
-        </div>
-        <div>
-          <dt>Operational position identity</dt>
-          <dd>
-            {typeof operational?.position_identity === 'string'
-              ? `${operational.position_identity.slice(0, 12)}…`
-              : unavailable}{' '}
-            {operational
-              ? `${state.operationalSummary?.stale ? 'Stale · ' : ''}Captured ${stamp(state.operationalSummary?.capturedAtMs)}`
-              : 'No exact Position Management trade identity linked; symbol-only match withheld'}
-          </dd>
-        </div>
-        <div>
-          <dt>Entry notional</dt>
-          <dd>
-            {finite(operational?.entry_value_usd)
-              ? money(operational.entry_value_usd)
-              : finite(operational?.entry_value_quote)
+                  ]
+                    .filter(Boolean)
+                    .join('\n')}
+                >
+                  {[
+                    position.decisionId,
+                    position.opportunityId ?? lifecycle?.opportunity_id,
+                    position.episodeId ?? lifecycle?.episode_id,
+                    position.tradeId ?? lifecycle?.trade_id,
+                    operational?.position_identity,
+                  ]
+                    .filter(
+                      (id): id is string =>
+                        typeof id === 'string' && id.length > 0,
+                    )
+                    .map((id) => id.slice(0, 10) + '…')
+                    .join(' · ') || unavailable}
+                </span>
+                <button
+                  type="button"
+                  aria-label="Copy full position IDs"
+                  title="Copy full IDs"
+                  onClick={() => {
+                    const ids = [
+                      position.decisionId,
+                      position.opportunityId ?? lifecycle?.opportunity_id,
+                      position.episodeId ?? lifecycle?.episode_id,
+                      position.tradeId ?? lifecycle?.trade_id,
+                      operational?.position_identity,
+                    ].filter(
+                      (id): id is string =>
+                        typeof id === 'string' && id.length > 0,
+                    );
+                    void navigator.clipboard?.writeText(ids.join('\n'));
+                  }}
+                >
+                  Copy
+                </button>
+              </details>
+            </dd>
+          </div>
+          <div>
+            <dt>Operational position identity</dt>
+            <dd>
+              {typeof operational?.position_identity === 'string'
+                ? `${operational.position_identity.slice(0, 12)}…`
+                : unavailable}{' '}
+              {operational
+                ? `${state.operationalSummary?.stale ? 'Stale · ' : ''}Captured ${stamp(state.operationalSummary?.capturedAtMs)}`
+                : 'No exact Position Management trade identity linked; symbol-only match withheld'}
+            </dd>
+          </div>
+          <div>
+            <dt>Entry notional</dt>
+            <dd>
+              {finite(operational?.entry_value_usd)
+                ? money(operational.entry_value_usd)
+                : finite(operational?.entry_value_quote)
+                  ? money(
+                      operational.entry_value_quote,
+                      operational.quote_currency ?? position.pnlQuoteCurrency,
+                    )
+                  : money(position.entryNotionalUsd)}
+            </dd>
+          </div>
+          <div>
+            <dt>Executable mark</dt>
+            <dd>
+              {finite(operational?.executable_mark)
+                ? `${value(operational.executable_close_side)} ${number(operational.executable_mark, 6)} ${value(operational.quote_currency)} · ${number(operational.mark_age_ms, 0)} ms old · ${value(operational.mark_source_record_id)}`
+                : unavailable}
+            </dd>
+          </div>
+          <div>
+            <dt>Gross / net unrealised</dt>
+            <dd>
+              {finite(operational?.gross_unrealized_quote)
                 ? money(
-                    operational.entry_value_quote,
+                    operational.gross_unrealized_quote,
                     operational.quote_currency ?? position.pnlQuoteCurrency,
                   )
-                : money(position.entryNotionalUsd)}
-          </dd>
-        </div>
-        <div>
-          <dt>Executable mark</dt>
-          <dd>
-            {finite(operational?.executable_mark)
-              ? `${value(operational.executable_close_side)} ${number(operational.executable_mark, 6)} ${value(operational.quote_currency)} · ${number(operational.mark_age_ms, 0)} ms old · ${value(operational.mark_source_record_id)}`
-              : unavailable}
-          </dd>
-        </div>
-        <div>
-          <dt>Gross / net unrealised</dt>
-          <dd>
-            {finite(operational?.gross_unrealized_quote)
-              ? money(
-                  operational.gross_unrealized_quote,
-                  operational.quote_currency ?? position.pnlQuoteCurrency,
-                )
-              : unavailable}{' '}
-            /{' '}
-            {finite(operational?.net_unrealized_quote)
-              ? money(
-                  operational.net_unrealized_quote,
-                  operational.quote_currency ?? position.pnlQuoteCurrency,
-                )
-              : unavailable}{' '}
-            ({money(operational?.net_unrealized_usd)})
-          </dd>
-        </div>
-        <div>
-          <dt>Signed / gross exposure</dt>
-          <dd>
-            {finite(operational?.signed_exposure_usd)
-              ? money(operational.signed_exposure_usd)
-              : unavailable}{' '}
-            /{' '}
-            {finite(operational?.gross_exposure_usd)
-              ? money(operational.gross_exposure_usd)
-              : unavailable}
-          </dd>
-        </div>
-        <div>
-          <dt>Valuation evidence</dt>
-          <dd>
-            {value(operational?.valuation_status)} ·{' '}
-            {operational?.valuation_reasons?.join(', ') ||
-              value(operational?.net_pnl_cost_scope)}
-          </dd>
-        </div>
-        <div>
-          <dt>Executable source</dt>
-          <dd>
-            {value(operational?.mark_source_system)} /{' '}
-            {value(operational?.mark_source_epoch)} /{' '}
-            {number(operational?.mark_source_cursor, 0)} /{' '}
-            {value(operational?.mark_source_record_id)} ·{' '}
-            {stamp(operational?.mark_updated_at_ms)}
-          </dd>
-        </div>
-        <div>
-          <dt>Quote FX evidence</dt>
-          <dd>
-            {number(operational?.quote_fx_rate, 8)} ·{' '}
-            {stamp(operational?.quote_fx_updated_at_ms)} ·{' '}
-            {value(operational?.quote_fx_source_record_id)}
-          </dd>
-        </div>
-        <div>
-          <dt>Net P&amp;L cost scope</dt>
-          <dd>{value(operational?.net_pnl_cost_scope)}</dd>
-        </div>
-        <div>
-          <dt>Fee evidence</dt>
-          <dd>
-            {number(operational?.entry_fees_quote, 6)}{' '}
-            {value(operational?.quote_currency)} entry fees · close rate{' '}
-            {number(operational?.projected_exit_fee_rate, 6)} ·{' '}
-            {value(operational?.fee_schedule_status)} ·{' '}
-            {number(operational?.known_fee_fills, 0)} known /{' '}
-            {number(operational?.unknown_fee_fills, 0)} unknown fills
-          </dd>
-        </div>
-        <div>
-          <dt>Exit fee schedule evidence</dt>
-          <dd>
-            {value(operational?.exit_fee_schedule_id)} v
-            {value(operational?.exit_fee_schedule_version)} · ledger{' '}
-            {value(operational?.exit_fee_schedule_ledger_epoch)} through{' '}
-            {number(operational?.exit_fee_schedule_ledger_high_water_cursor, 0)}{' '}
-            · {value(operational?.exit_fee_schedule_source_epoch)} /{' '}
-            {number(operational?.exit_fee_schedule_source_cursor, 0)} /{' '}
-            {value(operational?.exit_fee_schedule_source_record_id)} ·{' '}
-            {stamp(operational?.exit_fee_schedule_source_timestamp_ms)}
-          </dd>
-        </div>
-        <div>
-          <dt>Protection exception</dt>
-          <dd>
-            {operational?.protection_exception === true
-              ? `Exception · ${
-                  operational.protection_status
-                    ? value(operational.protection_status)
-                    : 'Status unavailable'
-                }`
-              : signalManagedExits
-                ? 'Signal managed · no hard barrier'
-                : operational?.protection_exception === false
-                  ? operational.protection_status
-                    ? `No exception · ${value(operational.protection_status)}`
-                    : 'No exception · protection status unavailable'
-                  : operational === undefined
-                    ? unavailable
-                    : `Unknown · ${
-                        operational.protection_status
-                          ? value(operational.protection_status)
-                          : 'protection status unavailable'
-                      }`}
-          </dd>
-        </div>
-        <div>
-          <dt>Protection orders</dt>
-          <dd>
-            {operational?.protection_orders?.length
-              ? operational.protection_orders
-                  .map(
-                    (order) =>
-                      `${value(order.id)} · ${value(order.order_kind)} · ${value(order.status)}${order.error ? ` · ${order.error}` : ''}`,
+                : unavailable}{' '}
+              /{' '}
+              {finite(operational?.net_unrealized_quote)
+                ? money(
+                    operational.net_unrealized_quote,
+                    operational.quote_currency ?? position.pnlQuoteCurrency,
                   )
-                  .join('; ')
-              : signalManagedExits
-                ? 'No hard barrier configured · signal-managed exits'
-                : value(operational?.protection_status)}
-          </dd>
-        </div>
-        <div>
-          <dt>Entry fees / initial risk</dt>
-          <dd>
-            {finite(position.entryFees)
-              ? money(position.entryFees, position.pnlQuoteCurrency)
-              : unavailable}{' '}
-            /{' '}
-            {position.initialRiskEvidence?.eligibleForRMultiple &&
-            finite(position.initialRiskEvidence.quoteAmount)
-              ? `${money(position.initialRiskEvidence.quoteAmount, position.initialRiskEvidence.quoteCurrency ?? position.pnlQuoteCurrency)} · eligible`
-              : value(position.initialRiskEvidence?.eligibilityStatus)}
-          </dd>
-        </div>
-        <div>
-          <dt>Holding duration</dt>
-          <dd>{duration(position.openedAt, nowMs)}</dd>
-        </div>
-        <div>
-          <dt>Entry / quantity / quote</dt>
-          <dd>
-            {number(position.entryPrice, 6)} /{' '}
-            {number(position.remainingQuantity ?? position.quantity, 6)} /{' '}
-            {value(position.pnlQuoteCurrency)}
-          </dd>
-        </div>
-        <div>
-          <dt>Entry timestamp / execution mode</dt>
-          <dd>
-            {stamp(position.openedAt)} / {value(position.executionMode)}
-          </dd>
-        </div>
-        <div>
-          <dt>Technical IDs</dt>
-          <dd>
-            <details className="operator-row-details">
-              <summary>Expand / copy</summary>
-              <div className="orders-positions-ids">
-                <code>Position {position.rowId}</code>
-                <code>Decision {position.decisionId}</code>
-                {position.tradeId && <code>Trade {position.tradeId}</code>}
-                {position.opportunityId && (
-                  <code>Opportunity {position.opportunityId}</code>
-                )}
-                {position.episodeId && (
-                  <code>Episode {position.episodeId}</code>
-                )}
-              </div>
-            </details>
-          </dd>
-        </div>
-      </dl>
-      {position.exitControlMode === 'signal_managed' && (
-        <p>
-          Signal-managed exits · no hard downside stop is active. Downside
-          mitigation depends on AutoTrader availability during outages, and
-          displayed fallback percentages are not active barriers.
-        </p>
-      )}
-    </ExpandableDetails>
+                : unavailable}{' '}
+              ({money(operational?.net_unrealized_usd)})
+            </dd>
+          </div>
+          <div>
+            <dt>Signed / gross exposure</dt>
+            <dd>
+              {finite(operational?.signed_exposure_usd)
+                ? money(operational.signed_exposure_usd)
+                : unavailable}{' '}
+              /{' '}
+              {finite(operational?.gross_exposure_usd)
+                ? money(operational.gross_exposure_usd)
+                : unavailable}
+            </dd>
+          </div>
+          <div>
+            <dt>Valuation evidence</dt>
+            <dd>
+              {value(operational?.valuation_status)} ·{' '}
+              {operational?.valuation_reasons?.join(', ') ||
+                value(operational?.net_pnl_cost_scope)}
+            </dd>
+          </div>
+          <div>
+            <dt>Executable source</dt>
+            <dd>
+              {value(operational?.mark_source_system)} /{' '}
+              {value(operational?.mark_source_epoch)} /{' '}
+              {number(operational?.mark_source_cursor, 0)} /{' '}
+              {value(operational?.mark_source_record_id)} ·{' '}
+              {stamp(operational?.mark_updated_at_ms)}
+            </dd>
+          </div>
+          <div>
+            <dt>Quote FX evidence</dt>
+            <dd>
+              {number(operational?.quote_fx_rate, 8)} ·{' '}
+              {stamp(operational?.quote_fx_updated_at_ms)} ·{' '}
+              {value(operational?.quote_fx_source_record_id)}
+            </dd>
+          </div>
+          <div>
+            <dt>Net P&amp;L cost scope</dt>
+            <dd>{value(operational?.net_pnl_cost_scope)}</dd>
+          </div>
+          <div>
+            <dt>Fee evidence</dt>
+            <dd>
+              {number(operational?.entry_fees_quote, 6)}{' '}
+              {value(operational?.quote_currency)} entry fees · close rate{' '}
+              {number(operational?.projected_exit_fee_rate, 6)} ·{' '}
+              {value(operational?.fee_schedule_status)} ·{' '}
+              {number(operational?.known_fee_fills, 0)} known /{' '}
+              {number(operational?.unknown_fee_fills, 0)} unknown fills
+            </dd>
+          </div>
+          <div>
+            <dt>Exit fee schedule evidence</dt>
+            <dd>
+              {value(operational?.exit_fee_schedule_id)} v
+              {value(operational?.exit_fee_schedule_version)} · ledger{' '}
+              {value(operational?.exit_fee_schedule_ledger_epoch)} through{' '}
+              {number(
+                operational?.exit_fee_schedule_ledger_high_water_cursor,
+                0,
+              )}{' '}
+              · {value(operational?.exit_fee_schedule_source_epoch)} /{' '}
+              {number(operational?.exit_fee_schedule_source_cursor, 0)} /{' '}
+              {value(operational?.exit_fee_schedule_source_record_id)} ·{' '}
+              {stamp(operational?.exit_fee_schedule_source_timestamp_ms)}
+            </dd>
+          </div>
+          <div>
+            <dt>Protection exception</dt>
+            <dd>
+              {operational?.protection_exception === true
+                ? `Exception · ${
+                    operational.protection_status
+                      ? value(operational.protection_status)
+                      : 'Status unavailable'
+                  }`
+                : signalManagedExits
+                  ? 'Signal managed · no hard barrier'
+                  : operational?.protection_exception === false
+                    ? operational.protection_status
+                      ? `No exception · ${value(operational.protection_status)}`
+                      : 'No exception · protection status unavailable'
+                    : operational === undefined
+                      ? unavailable
+                      : `Unknown · ${
+                          operational.protection_status
+                            ? value(operational.protection_status)
+                            : 'protection status unavailable'
+                        }`}
+            </dd>
+          </div>
+          <div>
+            <dt>Protection orders</dt>
+            <dd>
+              {operational?.protection_orders?.length
+                ? operational.protection_orders
+                    .map(
+                      (order) =>
+                        `${value(order.id)} · ${value(order.order_kind)} · ${value(order.status)}${order.error ? ` · ${order.error}` : ''}`,
+                    )
+                    .join('; ')
+                : signalManagedExits
+                  ? 'No hard barrier configured · signal-managed exits'
+                  : value(operational?.protection_status)}
+            </dd>
+          </div>
+          <div>
+            <dt>Entry fees / initial risk</dt>
+            <dd>
+              {finite(position.entryFees)
+                ? money(position.entryFees, position.pnlQuoteCurrency)
+                : unavailable}{' '}
+              /{' '}
+              {position.initialRiskEvidence?.eligibleForRMultiple &&
+              finite(position.initialRiskEvidence.quoteAmount)
+                ? `${money(position.initialRiskEvidence.quoteAmount, position.initialRiskEvidence.quoteCurrency ?? position.pnlQuoteCurrency)} · eligible`
+                : value(position.initialRiskEvidence?.eligibilityStatus)}
+            </dd>
+          </div>
+          <div>
+            <dt>Holding duration</dt>
+            <dd>{duration(position.openedAt, nowMs)}</dd>
+          </div>
+          <div className="open-position-mfe-mae-cell">
+            <dt>Open MFE / MAE</dt>
+            <dd>
+              <OpenPositionMfeMaeChart position={position} />
+            </dd>
+          </div>
+          <div>
+            <dt>Entry / quantity / quote</dt>
+            <dd>
+              {number(position.entryPrice, 6)} /{' '}
+              {number(position.remainingQuantity ?? position.quantity, 6)} /{' '}
+              {value(position.pnlQuoteCurrency)}
+            </dd>
+          </div>
+          <div>
+            <dt>Entry timestamp / execution mode</dt>
+            <dd>
+              {stamp(position.openedAt)} / {value(position.executionMode)}
+            </dd>
+          </div>
+          <div>
+            <dt>Technical IDs</dt>
+            <dd>
+              <details className="operator-row-details">
+                <summary>Expand / copy</summary>
+                <div className="orders-positions-ids">
+                  <code>Position {position.rowId}</code>
+                  <code>Decision {position.decisionId}</code>
+                  {position.tradeId && <code>Trade {position.tradeId}</code>}
+                  {position.opportunityId && (
+                    <code>Opportunity {position.opportunityId}</code>
+                  )}
+                  {position.episodeId && (
+                    <code>Episode {position.episodeId}</code>
+                  )}
+                </div>
+              </details>
+            </dd>
+          </div>
+        </dl>
+        {position.exitControlMode === 'signal_managed' && (
+          <p className="position-details-note">
+            Signal-managed exits · no hard downside stop is active. Downside
+            mitigation depends on AutoTrader availability during outages, and
+            displayed fallback percentages are not active barriers.
+          </p>
+        )}
+      </dialog>
+    </div>
   );
 }
 
@@ -829,7 +1101,7 @@ function OpenPositionsTable({
               {finite(position.operationalPosition?.entry_value_usd) ? (
                 <>
                   {money(position.operationalPosition.entry_value_usd)}
-                  <small> entry</small>
+                  <small> entry notional</small>
                   <br />
                   <small>
                     {underlyingQuantity(position)}{' '}
@@ -843,7 +1115,7 @@ function OpenPositionsTable({
                     position.operationalPosition.quote_currency ??
                       position.pnlQuoteCurrency,
                   )}
-                  <small> entry</small>
+                  <small> entry notional</small>
                   <br />
                   <small>
                     {underlyingQuantity(position)}{' '}
@@ -853,7 +1125,7 @@ function OpenPositionsTable({
               ) : finite(position.entryNotionalUsd) ? (
                 <>
                   {money(position.entryNotionalUsd)}
-                  <small> entry</small>
+                  <small> entry notional</small>
                   <br />
                   <small>
                     {underlyingQuantity(position)}{' '}
@@ -879,107 +1151,392 @@ function ClosedRowDetails({
 }: {
   position: OrdersPositionsState['closedPositions'][number];
 }) {
+  const dialogRef = useRef<HTMLDialogElement>(null);
   const lifecycle = identity(position.ledgerTrade?.lifecycle);
   const risk = position.initialRiskEvidence;
+  const extended = position.extendedObservation;
+  const extendedPath = position.continuousPricePath;
+  const tradeDirection = tradeDirectionOf(position) ?? 'Direction unavailable';
+  const identifiers = [
+    { label: 'Trade ID', value: position.tradeId ?? lifecycle?.trade_id },
+    { label: 'Decision ID', value: position.decisionId },
+    {
+      label: 'Opportunity ID',
+      value: position.opportunityId ?? lifecycle?.opportunity_id,
+    },
+    { label: 'Episode ID', value: position.episodeId ?? lifecycle?.episode_id },
+  ].filter(
+    (entry): entry is { label: string; value: string } =>
+      typeof entry.value === 'string' && entry.value.length > 0,
+  );
   return (
-    <ExpandableDetails label="Details">
-      <dl className="operator-details-grid">
-        <div>
-          <dt>Symbol / strategy</dt>
-          <dd>
-            {position.symbol} / {position.strategy}
-          </dd>
-        </div>
-        <div>
-          <dt>Trade / decision / opportunity / episode</dt>
-          <dd>
-            {value(position.tradeId ?? lifecycle?.trade_id)} /{' '}
-            {value(position.decisionId)} /{' '}
-            {value(position.opportunityId ?? lifecycle?.opportunity_id)} /{' '}
-            {value(position.episodeId ?? lifecycle?.episode_id)}
-          </dd>
-        </div>
-        <div>
-          <dt>Profile / version / mode</dt>
-          <dd>
-            {value(lifecycle?.profile_id)} / {value(lifecycle?.profile_version)}{' '}
-            / {value(lifecycle?.entry_policy ?? position.source)}
-          </dd>
-        </div>
-        <div>
-          <dt>Entry / exit</dt>
-          <dd>
-            {number(position.entryPrice, 6)} /{' '}
-            {number(position.ledgerTrade?.execution_price, 6)}
-          </dd>
-        </div>
-        <div>
-          <dt>Opened / closed</dt>
-          <dd>
-            {stamp(position.openedAt)} / {stamp(position.closedAt)}
-          </dd>
-        </div>
-        <div>
-          <dt>Reported P&amp;L / fees</dt>
-          <dd>
-            {money(position.pnl, position.pnlQuoteCurrency)} /{' '}
-            {finite(position.totalFees)
-              ? `${number(position.totalFees, 6)} ${position.pnlQuoteCurrency}`
-              : unavailable}
-          </dd>
-        </div>
-        <div>
-          <dt>Independent reconciliation</dt>
-          <dd>Unavailable in this position contract</dd>
-        </div>
-        <div>
-          <dt>Net return</dt>
-          <dd>Unavailable in this position contract</dd>
-        </div>
-        <div>
-          <dt>Realised R multiple</dt>
-          <dd>
-            {risk?.eligibleForRMultiple
-              ? 'Initial risk is eligible; realised R remains unavailable'
-              : value(risk?.eligibilityStatus)}
-          </dd>
-        </div>
-        <div>
-          <dt>Initial risk</dt>
-          <dd>
-            {finite(risk?.quoteAmount)
-              ? `${money(risk.quoteAmount, risk.quoteCurrency ?? position.pnlQuoteCurrency)} · ${value(risk.eligibilityStatus)}`
-              : unavailable}
-          </dd>
-        </div>
-        <div>
-          <dt>Learning eligibility</dt>
-          <dd>Unavailable in this position contract</dd>
-        </div>
-        <div>
-          <dt>Executable path evidence</dt>
-          <dd>
-            {position.executablePricePathEvidence?.complete
-              ? `${position.executablePricePathEvidence.retainedSampleCount} / ${position.executablePricePathEvidence.totalSampleCount} complete samples`
-              : position.executablePricePathEvidence
-                ? `${position.executablePricePathEvidence.retainedSampleCount} / ${position.executablePricePathEvidence.totalSampleCount} samples · incomplete`
-                : 'Unavailable'}
-          </dd>
-        </div>
-        <div>
-          <dt>MFE / MAE</dt>
-          <dd>
-            {position.executablePricePathEvidence?.complete
-              ? `${number(position.executablePricePathEvidence.grossExecutableMfePercent, 3)}% / ${number(position.executablePricePathEvidence.grossExecutableMaePercent, 3)}% gross executable`
-              : 'Incomplete executable path · not eligible as complete MFE/MAE evidence'}
-          </dd>
-        </div>
-        <div>
-          <dt>Fill records</dt>
-          <dd>{position.fillDetails.length}</dd>
-        </div>
-      </dl>
-    </ExpandableDetails>
+    <div className="position-details-control">
+      <button
+        type="button"
+        className="position-details-trigger"
+        aria-haspopup="dialog"
+        onClick={() => dialogRef.current?.showModal()}
+      >
+        View details
+      </button>
+      <dialog
+        ref={dialogRef}
+        className="position-details-dialog"
+        aria-labelledby={`closed-position-title-${position.rowId}`}
+      >
+        <header className="position-details-header">
+          <div>
+            <h2 id={`closed-position-title-${position.rowId}`}>
+              {position.symbol} closed position
+              <span
+                className="position-direction"
+                aria-label={`Trade direction: ${tradeDirection}`}
+              >
+                {tradeDirection === 'Long'
+                  ? '↑ LONG'
+                  : tradeDirection === 'Short'
+                    ? '↓ SHORT'
+                    : tradeDirection}
+              </span>
+            </h2>
+            <p>
+              {position.strategy} · closed {stamp(position.closedAt)}
+            </p>
+          </div>
+          <form method="dialog">
+            <button type="submit" aria-label="Close position details">
+              ×
+            </button>
+          </form>
+        </header>
+        <dl className="operator-details-grid position-details-grid">
+          <div>
+            <dt>Symbol / strategy</dt>
+            <dd>
+              {position.symbol} / {position.strategy}
+            </dd>
+          </div>
+          <div className="closed-position-identifiers-card">
+            <dt>Trade identifiers</dt>
+            <dd>
+              {identifiers.length ? (
+                <details className="closed-position-identifiers">
+                  <summary>Show {identifiers.length} full IDs</summary>
+                  <dl>
+                    {identifiers.map(({ label, value: id }) => (
+                      <div key={label}>
+                        <dt>{label}</dt>
+                        <dd>
+                          <code>{id}</code>
+                        </dd>
+                      </div>
+                    ))}
+                  </dl>
+                </details>
+              ) : (
+                unavailable
+              )}
+            </dd>
+          </div>
+          <div>
+            <dt>Profile / version / mode</dt>
+            <dd>
+              {value(lifecycle?.profile_id)} /{' '}
+              {value(lifecycle?.profile_version)} /{' '}
+              {value(lifecycle?.entry_policy ?? position.source)}
+            </dd>
+          </div>
+          <div>
+            <dt>Entry / exit</dt>
+            <dd>
+              {number(position.entryPrice, 6)} /{' '}
+              {number(position.ledgerTrade?.execution_price, 6)}
+            </dd>
+          </div>
+          <div>
+            <dt>Opened / closed</dt>
+            <dd>
+              {stamp(position.openedAt)} / {stamp(position.closedAt)}
+            </dd>
+          </div>
+          <div>
+            <dt>Reported P&amp;L / fees</dt>
+            <dd>
+              {money(position.pnl, position.pnlQuoteCurrency)} /{' '}
+              {finite(position.totalFees)
+                ? `${number(position.totalFees, 6)} ${position.pnlQuoteCurrency}`
+                : unavailable}
+            </dd>
+          </div>
+          <div>
+            <dt>Independent reconciliation</dt>
+            <dd>Unavailable in this position contract</dd>
+          </div>
+          <div>
+            <dt>Net return</dt>
+            <dd>Unavailable in this position contract</dd>
+          </div>
+          <div>
+            <dt>Realised R multiple</dt>
+            <dd>
+              {risk?.eligibleForRMultiple
+                ? 'Initial risk is eligible; realised R remains unavailable'
+                : value(risk?.eligibilityStatus)}
+            </dd>
+          </div>
+          <div>
+            <dt>Initial risk</dt>
+            <dd>
+              {finite(risk?.quoteAmount)
+                ? `${money(risk.quoteAmount, risk.quoteCurrency ?? position.pnlQuoteCurrency)} · ${value(risk.eligibilityStatus)}`
+                : unavailable}
+            </dd>
+          </div>
+          <div>
+            <dt>Learning eligibility</dt>
+            <dd>Unavailable in this position contract</dd>
+          </div>
+          <div>
+            <dt>Executable path evidence / fills</dt>
+            <dd>
+              {position.executablePricePathEvidence?.complete
+                ? `${position.executablePricePathEvidence.retainedSampleCount} / ${position.executablePricePathEvidence.totalSampleCount} complete samples`
+                : position.executablePricePathEvidence
+                  ? `${position.executablePricePathEvidence.retainedSampleCount} / ${position.executablePricePathEvidence.totalSampleCount} samples · incomplete`
+                  : 'Unavailable'}{' '}
+              · {position.fillDetails.length} fills
+            </dd>
+          </div>
+          <div>
+            <dt>MFE / MAE</dt>
+            <dd>
+              {position.executablePricePathEvidence?.complete
+                ? `${number(position.executablePricePathEvidence.grossExecutableMfePercent, 3)}% / ${number(position.executablePricePathEvidence.grossExecutableMaePercent, 3)}% gross executable`
+                : 'Incomplete executable path · not eligible as complete MFE/MAE evidence'}
+            </dd>
+          </div>
+          <div>
+            <dt>Extended MFE / MAE</dt>
+            <dd>
+              {finite(position.extendedMfePercent) &&
+              finite(position.extendedMaePercent)
+                ? `${number(position.extendedMfePercent, 3)}% / ${number(position.extendedMaePercent, 3)}% net · potential missed profit ${number(position.extendedExcursionEvidence?.potential_missed_profit_percent, 3)}% · avoided loss ${number(position.extendedExcursionEvidence?.avoided_loss_percent, 3)}%`
+                : (extended?.netMissingReason ?? unavailable)}
+            </dd>
+          </div>
+          <div>
+            <dt>Extended observation</dt>
+            <dd>
+              {extended
+                ? `${elapsedDuration(extended.elapsedMs)} elapsed / ${elapsedDuration(extended.targetHorizonMs)} target · ${number(extended.progressPercent, 1)}% · ${extended.status}${extended.missingReasons.length ? ` · ${extended.missingReasons.join(', ')}` : ''}`
+                : unavailable}
+            </dd>
+          </div>
+          <div>
+            <dt>Learning ingestion</dt>
+            <dd>
+              {position.learningIngestion?.status ?? unavailable}
+              {position.learningIngestion?.missingReason
+                ? ` · ${position.learningIngestion.missingReason}`
+                : ''}
+            </dd>
+          </div>
+          {extendedPath && (
+            <div className="closed-excursion-path-cell">
+              <dt>Entry through exit and extended path</dt>
+              <dd>
+                <ClosedExcursionPath path={position.continuousPricePath} />
+              </dd>
+            </div>
+          )}
+        </dl>
+      </dialog>
+    </div>
+  );
+}
+
+export function ClosedExcursionPath({
+  path,
+}: {
+  path?: ContinuousExcursionPath;
+}) {
+  const [chartResetKey, setChartResetKey] = useState(0);
+  if (!path || !finite(path.entryPrice) || path.entryPrice <= 0) return null;
+  // `side` is the closing order side in the activity contract: selling closes
+  // a long and buying closes a short. Prefer the persisted exposure direction.
+  const direction = path.direction ?? (path.side === 'sell' ? 1 : -1);
+  const quotes = path.quotes.flatMap((quote) => {
+    if (!finite(quote.timestamp)) return [];
+    const price = direction > 0 ? quote.bid : quote.ask;
+    if (!finite(price) || price <= 0) return [];
+    const gross = (price / path.entryPrice! - 1) * direction * 100;
+    return [{ timestamp: quote.timestamp, value: gross }];
+  });
+  if (finite(path.entryTimestampMs)) {
+    quotes.push({ timestamp: path.entryTimestampMs, value: 0 });
+  }
+  if (
+    finite(path.exitTimestampMs) &&
+    finite(path.exitPrice) &&
+    path.exitPrice > 0
+  ) {
+    quotes.push({
+      timestamp: path.exitTimestampMs,
+      value: (path.exitPrice / path.entryPrice - 1) * direction * 100,
+    });
+  }
+  quotes.sort((left, right) => left.timestamp - right.timestamp);
+  if (quotes.length < 2) return <span>{unavailable} · no path samples</span>;
+  const minTime = quotes[0].timestamp;
+  const valueAt = (timestamp: number) => {
+    const nearest = quotes.reduce((best, candidate) =>
+      Math.abs(candidate.timestamp - timestamp) <
+      Math.abs(best.timestamp - timestamp)
+        ? candidate
+        : best,
+    );
+    return nearest.value;
+  };
+  const marks = [
+    ['Entry', path.entryTimestampMs, '#9aa7b8'],
+    ['Exit', path.exitTimestampMs, '#f2a93b'],
+    ['MFE', path.originalMfeAtMs, '#36b765'],
+    ['MAE', path.originalMaeAtMs, '#df5c5c'],
+    ['Ext. MFE', path.extendedMfeAtMs, '#36b765'],
+    ['Ext. MAE', path.extendedMaeAtMs, '#df5c5c'],
+  ] as const;
+  const eventPoints = marks.flatMap(([label, timestamp, color]) =>
+    finite(timestamp)
+      ? [{ label, timestamp, value: valueAt(timestamp), color }]
+      : [],
+  );
+  const entryTime = finite(path.entryTimestampMs)
+    ? path.entryTimestampMs
+    : minTime;
+  const formatElapsed = (timestamp: number) => {
+    const elapsed = elapsedDuration(timestamp - entryTime);
+    return elapsed === unavailable ? elapsed : `+${elapsed}`;
+  };
+  return (
+    <figure className="closed-excursion-path">
+      <div
+        className="closed-excursion-chart"
+        role="img"
+        aria-label="Gross executable return percentage over time from entry to latest observation"
+      >
+        <ResponsiveContainer width="100%" height={190}>
+          <LineChart
+            key={chartResetKey}
+            data={quotes}
+            margin={{ top: 10, right: 12, bottom: 4, left: 4 }}
+          >
+            <CartesianGrid
+              vertical={false}
+              stroke="#294761"
+              strokeDasharray="3 4"
+            />
+            <XAxis
+              type="number"
+              dataKey="timestamp"
+              domain={['dataMin', 'dataMax']}
+              tickFormatter={formatElapsed}
+              tick={{ fill: '#b5cce2', fontSize: 10 }}
+              minTickGap={28}
+              axisLine={{ stroke: '#426482' }}
+              tickLine={{ stroke: '#426482' }}
+            />
+            <YAxis
+              type="number"
+              dataKey="value"
+              domain={['auto', 'auto']}
+              tickFormatter={(value: number) => `${value.toFixed(2)}%`}
+              tick={{ fill: '#b5cce2', fontSize: 10 }}
+              width={64}
+              axisLine={false}
+              tickLine={false}
+            />
+            <Tooltip
+              formatter={(value) => [
+                `${Number(value).toFixed(3)}%`,
+                'Gross return',
+              ]}
+              labelFormatter={(timestamp) => formatElapsed(Number(timestamp))}
+              contentStyle={{
+                border: '1px solid #315b7e',
+                borderRadius: 4,
+                color: '#dcecff',
+                background: '#0c2032',
+                fontSize: 11,
+              }}
+            />
+            <ReferenceLine y={0} stroke="#b7cee4" strokeDasharray="4 4" />
+            {finite(path.exitTimestampMs) && (
+              <ReferenceLine
+                x={path.exitTimestampMs}
+                stroke="#f2a93b"
+                strokeDasharray="5 4"
+              />
+            )}
+            {eventPoints.map((event) => (
+              <ReferenceDot
+                key={event.label}
+                x={event.timestamp}
+                y={event.value}
+                r={4}
+                fill={event.color}
+                stroke="#0b1c2c"
+                strokeWidth={1}
+              />
+            ))}
+            <Line
+              type="linear"
+              dataKey="value"
+              stroke="#5da9f6"
+              strokeWidth={2.5}
+              dot={false}
+              activeDot={{ r: 4 }}
+              isAnimationActive={false}
+            />
+            <Brush
+              dataKey="timestamp"
+              startIndex={0}
+              endIndex={quotes.length - 1}
+              height={20}
+              travellerWidth={8}
+              ariaLabel="Path graph zoom and pan range"
+              fill="#0b2134"
+              stroke="#5da9f6"
+              tickFormatter={(timestamp) => formatElapsed(Number(timestamp))}
+            >
+              <Area dataKey="value" stroke="#5da9f6" fill="#214f76" />
+            </Brush>
+          </LineChart>
+        </ResponsiveContainer>
+      </div>
+      <div className="closed-excursion-chart-controls">
+        <span>Drag either handle to zoom; drag the selected range to pan.</span>
+        <button
+          type="button"
+          onClick={() => setChartResetKey((key) => key + 1)}
+        >
+          Reset zoom
+        </button>
+      </div>
+      <div className="closed-excursion-markers" aria-label="Path event markers">
+        {eventPoints.map(({ label, color }) => (
+          <span key={label}>
+            <i style={{ backgroundColor: color }} />
+            {label}
+          </span>
+        ))}
+      </div>
+      <figcaption>
+        Curve values show gross executable return from entry (0% baseline). The
+        dashed line marks exit; dots mark the source timestamps of original and
+        extended extrema. Fee-aware extended MFE/MAE percentages are shown
+        separately in the table.
+      </figcaption>
+    </figure>
   );
 }
 
@@ -1028,6 +1585,8 @@ function ClosedPositionsTable({
           <th scope="col">R</th>
           <th scope="col">MFE</th>
           <th scope="col">MAE</th>
+          <th scope="col">Ext. MFE</th>
+          <th scope="col">Ext. MAE</th>
           <th scope="col">Exit</th>
           <SortableHeader
             label="Closed / evidence"
@@ -1059,13 +1618,7 @@ function ClosedPositionsTable({
                   {position.strategy}
                 </span>
               </td>
-              <td>
-                {position.direction === 'bullish'
-                  ? 'Long'
-                  : position.direction === 'bearish'
-                    ? 'Short'
-                    : unavailable}
-              </td>
+              <td>{tradeDirectionOf(position) ?? unavailable}</td>
               <td
                 className={
                   finite(net)
@@ -1090,6 +1643,16 @@ function ClosedPositionsTable({
                   : unavailable}
               </td>
               <td>
+                {finite(position.extendedMfePercent)
+                  ? `${number(position.extendedMfePercent, 2)}%`
+                  : unavailable}
+              </td>
+              <td>
+                {finite(position.extendedMaePercent)
+                  ? `${number(position.extendedMaePercent, 2)}%`
+                  : unavailable}
+              </td>
+              <td>
                 <span
                   className="closed-exit-text"
                   title={value(position.exitReason)}
@@ -1110,6 +1673,26 @@ function ClosedPositionsTable({
                   {path?.complete ? 'Path complete' : 'Path incomplete'}
                   {risk?.eligibleForRMultiple ? ' · R eligible' : ''}
                 </span>
+                {position.extendedObservation && (
+                  <div
+                    className="closed-extended-progress"
+                    title={`${position.extendedObservation.missingReasons.join(', ')}`}
+                  >
+                    <small>
+                      {elapsedDuration(position.extendedObservation.elapsedMs)}{' '}
+                      /{' '}
+                      {elapsedDuration(
+                        position.extendedObservation.targetHorizonMs,
+                      )}{' '}
+                      · {position.extendedObservation.status}
+                    </small>
+                    <progress
+                      max="100"
+                      value={position.extendedObservation.progressPercent ?? 0}
+                      aria-label="Extended observation progress"
+                    />
+                  </div>
+                )}
               </td>
             </tr>
           );
@@ -1557,6 +2140,20 @@ export function OrdersPositionsPanel({
     ),
     state.closedSort ?? { key: 'closedAt', direction: 'desc' },
   );
+  const closedNetValues = closedRows.map((row) => row.netPnlUsd);
+  const closedFeeValues = closedRows.map((row) => row.feesUsd);
+  const closedNetComplete =
+    closedNetValues.length > 0 && closedNetValues.every(finite);
+  const closedFeesComplete =
+    closedFeeValues.length > 0 && closedFeeValues.every(finite);
+  const closedNetUsd = closedNetComplete
+    ? closedNetValues.reduce((sum, row) => sum + row, 0)
+    : undefined;
+  const closedFeesUsd = closedFeesComplete
+    ? closedFeeValues.reduce((sum, row) => sum + row, 0)
+    : undefined;
+  const closedNetCoverage = `${closedNetValues.filter(finite).length}/${closedRows.length} rows`;
+  const closedFeesCoverage = `${closedFeeValues.filter(finite).length}/${closedRows.length} rows`;
   const activityOnly = buildActivityOnlyTerminalOrders(state.activityOrders, [
     ...state.history.orders,
     ...state.history.activeOrders,
@@ -1584,8 +2181,22 @@ export function OrdersPositionsPanel({
       : tab === 'closed'
         ? [
             { label: 'Closed', value: closedRows.length },
-            { label: 'Net realised', value: unavailable },
-            { label: 'Fees', value: unavailable },
+            {
+              label: 'Net realised',
+              value: closedNetComplete ? money(closedNetUsd) : unavailable,
+              detail: closedNetCoverage,
+              tone:
+                finite(closedNetUsd) && closedNetUsd > 0
+                  ? ('positive' as const)
+                  : finite(closedNetUsd) && closedNetUsd < 0
+                    ? ('negative' as const)
+                    : ('neutral' as const),
+            },
+            {
+              label: 'Fees',
+              value: closedFeesComplete ? money(closedFeesUsd) : unavailable,
+              detail: closedFeesCoverage,
+            },
             { label: 'Reconciled', value: unavailable },
           ]
         : [
@@ -1613,6 +2224,14 @@ export function OrdersPositionsPanel({
                 state.operationalSummary?.error ??
                 state.operationalSummary?.valuationReasons?.join(', ') ??
                 'Operational valuation unavailable',
+              tone:
+                finite(state.operationalSummary?.netUnrealizedUsd) &&
+                state.operationalSummary.netUnrealizedUsd > 0
+                  ? ('positive' as const)
+                  : finite(state.operationalSummary?.netUnrealizedUsd) &&
+                      state.operationalSummary.netUnrealizedUsd < 0
+                    ? ('negative' as const)
+                    : ('neutral' as const),
             },
             {
               label: 'Protection exceptions',

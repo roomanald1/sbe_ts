@@ -71,15 +71,15 @@ async fn request_with_recovery(
                 if attempt == attempts {
                     crate::service_log!(
                         "ERROR",
-                        "AutoTrader monitoring metrics RSocket request failed after {attempt} attempts: {error:#}"
+                        "AutoTrader RSocket request failed after {attempt} attempts: {error:#}"
                     );
                     return Err(error).with_context(|| {
-                        format!("monitoring metrics request failed after {attempt} attempts")
+                        format!("RSocket request failed after {attempt} attempts")
                     });
                 }
                 crate::service_log!(
                     "WARN",
-                    "AutoTrader monitoring metrics RSocket attempt {attempt}/{attempts} failed; retrying with a fresh pooled connection: {error:#}"
+                    "AutoTrader RSocket attempt {attempt}/{attempts} failed; retrying with a fresh pooled connection: {error:#}"
                 );
                 last_error = Some(error);
             }
@@ -316,15 +316,36 @@ pub async fn position_get(path: &str) -> anyhow::Result<Value> {
 pub async fn execution_get(path: &str) -> anyhow::Result<Value> {
     let endpoint = std::env::var("PAPER_EXCHANGE_RSOCKET_URL")
         .context("PAPER_EXCHANGE_RSOCKET_URL is required")?;
-    let response = request(
+    execution_get_at(
         &endpoint,
+        path,
+        Duration::from_secs(5),
+        Duration::from_secs(10),
+        2,
+    )
+    .await
+}
+
+async fn execution_get_at(
+    endpoint: &str,
+    path: &str,
+    connect_timeout: Duration,
+    response_timeout: Duration,
+    attempts: usize,
+) -> anyhow::Result<Value> {
+    let response = request_with_recovery(
+        endpoint,
         &RpcRequest {
             method: "GET".into(),
             path: path.into(),
             body: None,
         },
+        connect_timeout,
+        response_timeout,
+        attempts,
     )
-    .await?;
+    .await
+    .context("Paper Exchange market-data RSocket request failed")?;
     anyhow::ensure!(
         (200..300).contains(&response.status),
         "Paper Exchange returned status {}: {}",
@@ -732,33 +753,29 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(20)).await;
 
         let endpoint = format!("ws://{address}");
-        let request = RpcRequest {
-            method: "GET".into(),
-            path: "/internal/monitoring-metrics".into(),
-            body: None,
-        };
-        let failed = request_with_recovery(
+        let failed = execution_get_at(
             &endpoint,
-            &request,
+            "/internal/market-mark?symbol=TRX-USDT",
             Duration::from_secs(1),
             Duration::from_millis(50),
             2,
         )
         .await
         .unwrap_err();
-        assert!(failed.to_string().contains("failed after 2 attempts"));
+        assert!(format!("{failed:#}").contains("failed after 2 attempts"));
         assert!(format!("{failed:#}").contains("timed out"));
         assert_eq!(connections.load(Ordering::Relaxed), 2);
 
-        let recovered = request_with_timeouts(
+        let recovered = execution_get_at(
             &endpoint,
-            &request,
+            "/internal/market-mark?symbol=TRX-USDT",
             Duration::from_secs(1),
             Duration::from_secs(1),
+            2,
         )
         .await
         .unwrap();
-        assert_eq!(recovered.status, 204);
+        assert_eq!(recovered, Value::Null);
         assert_eq!(connections.load(Ordering::Relaxed), 3);
         server_task.abort();
     }

@@ -82,6 +82,7 @@ pub(crate) struct ReplayObservation {
     initial_risk_quote: Option<f64>,
     initial_risk_currency: Option<String>,
     quote_currency: Option<String>,
+    fx_path: Option<BTreeMap<u64, FxQuote>>,
     market_regime: Option<String>,
     entry_timestamp_ms: Option<u64>,
     maximum_holding_duration_days: Option<f64>,
@@ -127,6 +128,14 @@ struct Quote {
     timestamp_ms: u64,
     bid: f64,
     ask: f64,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FxQuote {
+    timestamp_ms: u64,
+    bid: f64,
+    ask: f64,
+    freshness_max_age_ms: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -2221,6 +2230,14 @@ fn parse_observation(
         entry_fill_timing(entry, Some(quote_currency_str))
             .map(|(notional, fills)| (Some(notional), Some(fills)))
             .unwrap_or((None, None));
+    let measured_slippage_quote = measured_slippage_from_fill_lineage(value, quote_currency_str);
+    let measured_slippage_currency = measured_slippage_quote.map(|_| quote_currency_str.to_owned());
+    let fx_path = parse_timestamped_quote_currency_fx_path(
+        &value["fx_path"],
+        symbol,
+        quote_currency_str,
+        &path,
+    );
     Some(ReplayObservation {
         event_id: event_id.to_owned(),
         exit_timestamp_ms,
@@ -2232,6 +2249,7 @@ fn parse_observation(
         initial_risk_quote,
         initial_risk_currency,
         quote_currency,
+        fx_path,
         market_regime: value["market_regime"]
             .as_str()
             .or_else(|| value["strategy_decision"]["market_regime"].as_str())
@@ -2250,8 +2268,8 @@ fn parse_observation(
         gross_executable_mae_percent,
         net_executable_mfe_percent,
         net_executable_mae_percent,
-        measured_slippage_quote: None,
-        measured_slippage_currency: None,
+        measured_slippage_quote,
+        measured_slippage_currency,
         independent_reconciliation_complete,
         stop_loss_percent,
         take_profit_percent,
@@ -3283,6 +3301,139 @@ fn entry_fill_timing(
     Some((initial_notional, fills))
 }
 
+fn measured_slippage_from_fill_lineage(observation: &Value, quote_currency: &str) -> Option<f64> {
+    let entry_fills = observation["entry_context"]["entry_fill_links"].as_array()?;
+    let exit_fills = observation["exit_fill_evidence"]["fills"].as_array()?;
+    if entry_fills.is_empty()
+        || exit_fills.is_empty()
+        || observation["exit_fill_evidence"]["fees_complete"].as_bool() != Some(true)
+    {
+        return None;
+    }
+    let mut measured_cost_quote = 0.0;
+    for (fill, timestamp_key, decision_timestamp_key) in entry_fills
+        .iter()
+        .map(|fill| (fill, "timestamp_ms", "decision_timestamp_ms"))
+        .chain(
+            exit_fills
+                .iter()
+                .map(|fill| (fill, "timestamp_ms", "decision_timestamp_ms")),
+        )
+    {
+        let side = fill["side"].as_str()?;
+        let quantity = fill["quantity"].as_f64()?;
+        let execution_price = fill["execution_price"].as_f64()?;
+        let decision_price = fill["decision_price"].as_f64()?;
+        let timestamp = fill[timestamp_key].as_u64()?;
+        let decision_timestamp = fill[decision_timestamp_key].as_u64()?;
+        let slippage = fill["slippage"].as_f64()?;
+        let slippage_bps = fill["slippage_bps"].as_f64()?;
+        if !matches!(side, "buy" | "sell")
+            || !quantity.is_finite()
+            || quantity <= 0.0
+            || !execution_price.is_finite()
+            || execution_price <= 0.0
+            || !decision_price.is_finite()
+            || decision_price <= 0.0
+            || decision_timestamp == 0
+            || decision_timestamp > timestamp
+            || !slippage.is_finite()
+            || !slippage_bps.is_finite()
+            || fill["fee_currency"].as_str() != Some(quote_currency)
+        {
+            return None;
+        }
+        let expected_favorable_slippage = if side == "sell" {
+            execution_price - decision_price
+        } else {
+            decision_price - execution_price
+        };
+        let expected_bps = expected_favorable_slippage / decision_price * 10_000.0;
+        let tolerance = 1e-9 * expected_favorable_slippage.abs().max(1e-12);
+        if (slippage - expected_favorable_slippage).abs() > tolerance
+            || (slippage_bps - expected_bps).abs() > 1e-7_f64.max(expected_bps.abs() * 1e-7)
+        {
+            return None;
+        }
+        measured_cost_quote += -slippage * quantity;
+    }
+    measured_cost_quote
+        .is_finite()
+        .then_some(measured_cost_quote)
+}
+
+fn parse_timestamped_quote_currency_fx_path(
+    evidence: &Value,
+    symbol: &str,
+    quote_currency: &str,
+    path: &[Quote],
+) -> Option<BTreeMap<u64, FxQuote>> {
+    if quote_currency == "USD" {
+        return (evidence["status"].as_str() == Some("not_required")).then(BTreeMap::new);
+    }
+    let expected_fx_symbol = format!("{quote_currency}-USD");
+    if evidence["schema_version"].as_u64() != Some(1)
+        || evidence["status"].as_str() != Some("complete")
+        || evidence["currency"].as_str() != Some(quote_currency)
+        || evidence["symbol"].as_str() != Some(expected_fx_symbol.as_str())
+        || evidence["source_system"].as_str().is_none_or(str::is_empty)
+        || evidence["quotes"].as_array()?.len() != path.len()
+        || evidence["coverage"]["quote_count"].as_u64() != Some(path.len() as u64)
+        || evidence["coverage"]["missing_count"].as_u64() != Some(0)
+        || symbol.rsplit_once('-').map(|(_, quote)| quote) != Some(quote_currency)
+    {
+        return None;
+    }
+    let rows = evidence["quotes"].as_array()?;
+    let mut rates = BTreeMap::new();
+    let mut previous_cursor = None;
+    let mut previous_fx_timestamp = None;
+    let mut previous_quote_timestamp = None;
+    let mut source_epoch = None;
+    for (quote, fx) in path.iter().zip(rows) {
+        let quote_timestamp_ms = fx["quote_timestamp_ms"].as_u64()?;
+        let timestamp_ms = fx["timestamp_ms"].as_u64()?;
+        let bid = fx["bid"].as_f64()?;
+        let ask = fx["ask"].as_f64()?;
+        let freshness_max_age_ms = fx["freshness_max_age_ms"].as_u64()?;
+        let cursor = fx["source_cursor"].as_u64()?;
+        let epoch = fx["source_epoch"].as_str()?;
+        if quote_timestamp_ms != quote.timestamp_ms
+            || timestamp_ms > quote_timestamp_ms
+            || quote_timestamp_ms.saturating_sub(timestamp_ms) > freshness_max_age_ms
+            || freshness_max_age_ms == 0
+            || !bid.is_finite()
+            || bid <= 0.0
+            || !ask.is_finite()
+            || ask < bid
+            || cursor == 0
+            || epoch.trim().is_empty()
+            || fx["source_system"].as_str() != evidence["source_system"].as_str()
+            || fx["source_record_id"].as_str().is_none_or(str::is_empty)
+            || source_epoch.is_some_and(|previous| previous != epoch)
+            || previous_cursor.is_some_and(|previous| cursor < previous)
+            || previous_fx_timestamp.is_some_and(|previous| timestamp_ms < previous)
+            || previous_quote_timestamp.is_some_and(|previous| quote_timestamp_ms <= previous)
+        {
+            return None;
+        }
+        rates.insert(
+            quote_timestamp_ms,
+            FxQuote {
+                timestamp_ms,
+                bid,
+                ask,
+                freshness_max_age_ms,
+            },
+        );
+        source_epoch = Some(epoch);
+        previous_cursor = Some(cursor);
+        previous_fx_timestamp = Some(timestamp_ms);
+        previous_quote_timestamp = Some(quote_timestamp_ms);
+    }
+    Some(rates)
+}
+
 fn capital_efficiency_sample(
     sample: &ReplayObservation,
     outcome: ReplayOutcome,
@@ -3526,6 +3677,49 @@ fn add_metric(
         report.values.insert(key.to_owned(), value);
     }
     report.coverage.insert(key.to_owned(), coverage);
+}
+
+fn quote_currency_fx_rate_at(
+    sample: &ReplayObservation,
+    timestamp_ms: u64,
+    receive_quote_currency: bool,
+) -> Option<f64> {
+    if sample.quote_currency.as_deref() == Some("USD") {
+        return Some(1.0);
+    }
+    let path = sample.fx_path.as_ref()?;
+    let quote = path
+        .values()
+        .filter(|quote| {
+            quote.timestamp_ms <= timestamp_ms
+                && timestamp_ms.saturating_sub(quote.timestamp_ms) <= quote.freshness_max_age_ms
+        })
+        .max_by_key(|quote| quote.timestamp_ms)?;
+    let rate = if receive_quote_currency {
+        quote.ask
+    } else {
+        quote.bid
+    };
+    (rate.is_finite() && rate > 0.0).then_some(rate)
+}
+
+fn replay_account_currency_return(
+    sample: &ReplayObservation,
+    outcome: ReplayOutcome,
+) -> Option<f64> {
+    let quote_currency = sample.quote_currency.as_deref()?;
+    if quote_currency == "USD" {
+        return Some(outcome.net_return_percent);
+    }
+    let entry_timestamp_ms = sample.entry_timestamp_ms?;
+    let entry_notional = sample.entry_price * sample.quantity;
+    let entry_fx_ask = quote_currency_fx_rate_at(sample, entry_timestamp_ms, true)?;
+    let quote_pnl = outcome.net_return_percent / 100.0 * entry_notional;
+    let exit_fx = quote_currency_fx_rate_at(sample, outcome.exit_timestamp_ms, quote_pnl < 0.0)?;
+    let initial_notional_usd = entry_notional * entry_fx_ask;
+    let net_pnl_usd = quote_pnl * exit_fx;
+    (initial_notional_usd.is_finite() && initial_notional_usd > 0.0 && net_pnl_usd.is_finite())
+        .then_some(net_pnl_usd / initial_notional_usd * 100.0)
 }
 
 fn exit_policy_metrics(
@@ -4031,16 +4225,32 @@ fn exit_policy_metrics(
             ),
         ),
     );
+    let account_currency_returns = paired
+        .iter()
+        .filter_map(|row| replay_account_currency_return(row.0, row.3))
+        .collect::<Vec<_>>();
+    let account_currency_expectancy = (account_currency_returns.len() == count && count > 0)
+        .then(|| account_currency_returns.iter().sum::<f64>() / count as f64);
     add_metric(
         &mut report,
         "account_currency_expectancy_percent",
-        None,
+        account_currency_expectancy,
         metric_coverage(
-            Unavailable,
-            0,
-            &["timestamped_fx_rate"],
-            Some(
-                "sourced timestamp-aligned FX conversion is not present in the exit replay contract",
+            if account_currency_returns.is_empty() {
+                Unavailable
+            } else if account_currency_returns.len() == count {
+                Complete
+            } else {
+                Partial
+            },
+            account_currency_returns.len(),
+            &[
+                "fx_path.entry_quote.ask",
+                "fx_path.candidate_exit_quote.bid_or_ask_by_net_pnl_sign",
+                "timestamped_fx_source_identity",
+            ],
+            (account_currency_returns.len() != count).then_some(
+                "each entry and candidate exit needs a fresh timestamped quote-currency FX observation",
             ),
         ),
     );
@@ -4488,8 +4698,10 @@ fn candidate_values(min: f64, max: f64, step: f64) -> Vec<f64> {
         .collect()
 }
 
-#[cfg(test)]
-mod tests {
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) mod tests {
+    #![cfg_attr(not(test), allow(dead_code))]
+
     use super::*;
 
     fn quote_currency_fee_attribution(
@@ -4723,6 +4935,7 @@ mod tests {
         values.iter().sum::<f64>() / values.len() as f64
     }
 
+    #[cfg(test)]
     #[test]
     fn capital_efficiency_uses_candidate_exit_and_time_weighted_fill_notionals() {
         let day_ms = MS_PER_DAY as u64;
@@ -4737,6 +4950,7 @@ mod tests {
             initial_risk_quote: None,
             initial_risk_currency: None,
             quote_currency: Some("USDT".into()),
+            fx_path: None,
             market_regime: None,
             entry_timestamp_ms: Some(1),
             maximum_holding_duration_days: None,
@@ -4820,7 +5034,7 @@ mod tests {
     }
 
     #[derive(Clone, Copy)]
-    enum PathCase {
+    pub(crate) enum PathCase {
         TrainingAndHoldoutImprove,
         HoldoutReverses,
         HoldoutFlat,
@@ -5048,6 +5262,75 @@ mod tests {
         });
     }
 
+    fn add_synthetic_slippage_and_fx_evidence(observation: &mut Value) {
+        let exit_timestamp = observation["exit_timestamp_ms"].as_u64().unwrap();
+        let entry_timestamp = exit_timestamp - 1;
+        let exit_side = observation["side"].clone();
+        observation["entry_context"]["timestamp_ms"] = serde_json::json!(entry_timestamp);
+        let entry_fill = &mut observation["entry_context"]["entry_fill_links"][0];
+        entry_fill["timestamp_ms"] = serde_json::json!(entry_timestamp);
+        entry_fill["side"] = serde_json::json!(if exit_side == "sell" { "buy" } else { "sell" });
+        entry_fill["decision_timestamp_ms"] = serde_json::json!(entry_timestamp.saturating_sub(1));
+        entry_fill["decision_price"] = serde_json::json!(100.0);
+        entry_fill["decision_mid_price"] = serde_json::json!(100.0);
+        entry_fill["slippage"] = serde_json::json!(0.0);
+        entry_fill["slippage_bps"] = serde_json::json!(0.0);
+        let exit_fills = observation["exit_fill_evidence"]["fills"]
+            .as_array_mut()
+            .unwrap();
+        for fill in exit_fills {
+            fill["timestamp_ms"] = serde_json::json!(exit_timestamp);
+            fill["side"] = exit_side.clone();
+            fill["quantity"] = serde_json::json!(1.0);
+            fill["execution_price"] = serde_json::json!(100.0);
+            fill["decision_timestamp_ms"] = serde_json::json!(exit_timestamp.saturating_sub(1));
+            fill["decision_price"] = serde_json::json!(100.0);
+            fill["decision_mid_price"] = serde_json::json!(100.0);
+            fill["slippage"] = serde_json::json!(0.0);
+            fill["slippage_bps"] = serde_json::json!(0.0);
+        }
+        let mut quote_timestamps = observation["pre_exit_price_path"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(observation["price_path"].as_array().unwrap())
+            .map(|quote| quote["timestamp"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        quote_timestamps.sort_unstable();
+        quote_timestamps.dedup();
+        let quotes = quote_timestamps
+            .iter()
+            .enumerate()
+            .map(|(index, timestamp)| {
+                serde_json::json!({
+                    "quote_timestamp_ms":timestamp,
+                    "timestamp_ms":timestamp.saturating_sub(1),
+                    "bid":0.999,"ask":1.001,"freshness_max_age_ms":5_000,
+                    "source_system":"paper_exchange.market_data_cache",
+                    "source_epoch":"fixture-fx-epoch","source_cursor":index+1,
+                    "source_record_id":format!("fixture-fx-{index}")
+                })
+            })
+            .collect::<Vec<_>>();
+        observation["fx_path"] = serde_json::json!({
+            "schema_version":1,"status":"complete","currency":"USDT","symbol":"USDT-USD",
+            "source_system":"paper_exchange.market_data_cache","quotes":quotes,
+            "coverage":{"quote_count":quote_timestamps.len(),"missing_count":0}
+        });
+    }
+
+    pub(crate) fn promotion_ready_synthetic_observations() -> Vec<Value> {
+        promotion_ready_synthetic_observations_for(PathCase::TrainingAndHoldoutImprove)
+    }
+
+    pub(crate) fn promotion_ready_synthetic_observations_for(case: PathCase) -> Vec<Value> {
+        let mut observations = synthetic_observations(case);
+        for observation in &mut observations {
+            add_synthetic_slippage_and_fx_evidence(observation);
+        }
+        observations
+    }
+
     fn durable_what_if_fixture() -> (Value, Value, Vec<Value>, ProfitProtectionParameters) {
         let mut observation = synthetic_observations(PathCase::TrainingAndHoldoutImprove).remove(0);
         let exit_timestamp = observation["exit_timestamp_ms"].as_u64().unwrap();
@@ -5175,6 +5458,7 @@ mod tests {
         replay.finish()
     }
 
+    #[cfg(test)]
     #[test]
     fn durable_what_if_replay_is_deterministic_and_fails_closed_on_missing_lineage() {
         let (context, metadata, samples, candidate) = durable_what_if_fixture();
@@ -5275,6 +5559,7 @@ mod tests {
         );
     }
 
+    #[cfg(test)]
     #[test]
     fn durable_what_if_gap_boundary_is_one_second_pre_exit_and_120_seconds_post_exit() {
         let (base_context, base_metadata, fixture_samples, candidate) = durable_what_if_fixture();
@@ -5391,6 +5676,7 @@ mod tests {
         );
     }
 
+    #[cfg(test)]
     #[test]
     fn durable_what_if_maximum_hold_uses_captured_bounds_and_preserves_baseline() {
         let (context, metadata, samples, candidate) = durable_what_if_fixture();
@@ -5552,6 +5838,7 @@ mod tests {
         );
     }
 
+    #[cfg(test)]
     #[test]
     fn durable_what_if_streams_paths_longer_than_the_memory_window() {
         let (context, mut metadata, mut samples, candidate) = durable_what_if_fixture();
@@ -5576,6 +5863,7 @@ mod tests {
         assert_eq!(result["learning_eligible"], false);
     }
 
+    #[cfg(test)]
     #[test]
     fn versioned_fee_schedule_produces_gross_and_net_executable_excursions() {
         let mut observation = synthetic_observations(PathCase::TrainingAndHoldoutImprove).remove(0);
@@ -5640,6 +5928,7 @@ mod tests {
         assert!((replay_quote_return(&sample, excursion_quote).unwrap() - 0.4894).abs() < 1e-8);
     }
 
+    #[cfg(test)]
     #[test]
     fn paper_exchange_fee_amount_requires_signed_negative_magnitude_match() {
         let mut observation = synthetic_observations(PathCase::TrainingAndHoldoutImprove).remove(0);
@@ -5677,6 +5966,7 @@ mod tests {
         );
     }
 
+    #[cfg(test)]
     #[test]
     fn raw_fee_source_coverage_accepts_signed_fees_and_compacted_paths() {
         let mut observation = synthetic_observations(PathCase::TrainingAndHoldoutImprove).remove(0);
@@ -5740,6 +6030,7 @@ mod tests {
         );
     }
 
+    #[cfg(test)]
     #[test]
     fn producer_fee_attribution_shape_counts_compacted_raw_source_coverage() {
         let schedule = serde_json::json!({
@@ -5849,6 +6140,7 @@ mod tests {
         );
     }
 
+    #[cfg(test)]
     #[test]
     fn versioned_currency_conversion_is_required_and_applied_at_each_quote_time() {
         let mut observation = synthetic_observations(PathCase::TrainingAndHoldoutImprove).remove(0);
@@ -5908,6 +6200,7 @@ mod tests {
         );
     }
 
+    #[cfg(test)]
     #[test]
     fn replay_attributes_each_quote_to_one_effective_fee_schedule_version() {
         let mut observation = synthetic_observations(PathCase::TrainingAndHoldoutImprove).remove(0);
@@ -5975,6 +6268,7 @@ mod tests {
         assert!(parse_observation(&overlap, "BTC-USDT", "live-momentum", u64::MAX).is_none());
     }
 
+    #[cfg(test)]
     #[test]
     fn missing_mismatched_expired_or_unconverted_fees_keep_gross_only_and_block_replay() {
         let mut base = synthetic_observations(PathCase::TrainingAndHoldoutImprove).remove(0);
@@ -6069,6 +6363,7 @@ mod tests {
             .collect()
     }
 
+    #[cfg(test)]
     #[test]
     fn uses_executable_side_and_charges_both_fees() {
         let sample = ReplayObservation {
@@ -6082,6 +6377,7 @@ mod tests {
             initial_risk_quote: None,
             initial_risk_currency: None,
             quote_currency: None,
+            fx_path: None,
             market_regime: None,
             entry_timestamp_ms: None,
             maximum_holding_duration_days: None,
@@ -6129,6 +6425,7 @@ mod tests {
         assert!((result - 0.799).abs() < 1e-9);
     }
 
+    #[cfg(test)]
     #[test]
     fn profile_scoped_trailing_and_breakeven_candidates_use_executable_paths() {
         let mut sample = parsed_synthetic(PathCase::TrainingAndHoldoutImprove).remove(0);
@@ -6254,6 +6551,7 @@ mod tests {
         ));
     }
 
+    #[cfg(test)]
     #[test]
     fn exit_policy_candidates_follow_authoritative_strategy_bounds_and_steps() {
         let strategy = strategy::Strategy::from_name("live-momentum").unwrap();
@@ -6345,6 +6643,7 @@ mod tests {
         ));
     }
 
+    #[cfg(test)]
     #[test]
     fn scout_exit_axes_have_learning_grid_and_replay_support() {
         let strategy = strategy::Strategy::from_name("live-momentum").unwrap();
@@ -6549,6 +6848,7 @@ mod tests {
         );
     }
 
+    #[cfg(test)]
     #[test]
     fn strategies_without_stop_or_target_specs_keep_baselines_but_do_not_search_them() {
         let strategy = strategy::Strategy::from_name("dated-futures-carry").unwrap();
@@ -6583,6 +6883,7 @@ mod tests {
         ));
     }
 
+    #[cfg(test)]
     #[test]
     fn zero_optional_exit_parameters_are_treated_as_disabled_in_captured_baselines() {
         let mut observation = synthetic_observations(PathCase::TrainingAndHoldoutImprove).remove(0);
@@ -6600,6 +6901,7 @@ mod tests {
         assert_eq!(sample.baseline.breakeven_activation_percent, None);
     }
 
+    #[cfg(test)]
     #[test]
     fn short_replay_exits_at_ask() {
         let sample = ReplayObservation {
@@ -6613,6 +6915,7 @@ mod tests {
             initial_risk_quote: None,
             initial_risk_currency: None,
             quote_currency: None,
+            fx_path: None,
             market_regime: None,
             entry_timestamp_ms: None,
             maximum_holding_duration_days: None,
@@ -6653,6 +6956,7 @@ mod tests {
         assert!((result - 0.801).abs() < 1e-9);
     }
 
+    #[cfg(test)]
     #[test]
     fn stop_loss_threshold_includes_entry_and_exit_fees() {
         let sample = ReplayObservation {
@@ -6666,6 +6970,7 @@ mod tests {
             initial_risk_quote: None,
             initial_risk_currency: None,
             quote_currency: None,
+            fx_path: None,
             market_regime: None,
             entry_timestamp_ms: None,
             maximum_holding_duration_days: None,
@@ -6715,6 +7020,7 @@ mod tests {
         assert!((result + 0.7994).abs() < 1e-9);
     }
 
+    #[cfg(test)]
     #[test]
     fn take_profit_threshold_includes_entry_and_exit_fees() {
         let sample = ReplayObservation {
@@ -6728,6 +7034,7 @@ mod tests {
             initial_risk_quote: None,
             initial_risk_currency: None,
             quote_currency: None,
+            fx_path: None,
             market_regime: None,
             entry_timestamp_ms: None,
             maximum_holding_duration_days: None,
@@ -6777,6 +7084,7 @@ mod tests {
         assert!((result - 0.5992).abs() < 1e-9);
     }
 
+    #[cfg(test)]
     #[test]
     fn rejects_future_evidence_and_missing_baseline_parameters() {
         let value = serde_json::json!({"symbol":"BTC-USDT", "strategy":"live-momentum", "exit_timestamp_ms":10, "observed_at_ms":30});
@@ -6784,6 +7092,7 @@ mod tests {
         assert!(parse_observation(&value, "BTC-USDT", "live-momentum", 30).is_none());
     }
 
+    #[cfg(test)]
     #[test]
     fn policy_controlled_close_reasons_enter_replay_and_operator_closes_stay_excluded() {
         let mut observations = synthetic_observations(PathCase::TrainingAndHoldoutImprove);
@@ -6816,6 +7125,7 @@ mod tests {
         }
     }
 
+    #[cfg(test)]
     #[test]
     fn missing_quote_fee_identity_or_complete_path_is_not_imputed() {
         let mut observations = synthetic_observations(PathCase::TrainingAndHoldoutImprove);
@@ -6831,6 +7141,112 @@ mod tests {
         );
     }
 
+    #[cfg(test)]
+    #[test]
+    fn measured_slippage_requires_complete_timestamped_entry_and_exit_fill_lineage() {
+        let mut observation = synthetic_observations(PathCase::TrainingAndHoldoutImprove).remove(0);
+        observation["entry_context"]["entry_fill_links"][0]["side"] = Value::String("buy".into());
+        observation["entry_context"]["entry_fill_links"][0]["decision_timestamp_ms"] = Value::from(
+            observation["entry_context"]["timestamp_ms"]
+                .as_u64()
+                .unwrap()
+                - 1,
+        );
+        observation["entry_context"]["entry_fill_links"][0]["decision_price"] = Value::from(100.0);
+        observation["entry_context"]["entry_fill_links"][0]["slippage"] = Value::from(0.0);
+        observation["entry_context"]["entry_fill_links"][0]["slippage_bps"] = Value::from(0.0);
+        let exit_timestamp = observation["exit_timestamp_ms"].as_u64().unwrap();
+        for fill in observation["exit_fill_evidence"]["fills"]
+            .as_array_mut()
+            .expect("synthetic fixture includes fee-lineaged exit fills")
+        {
+            fill["side"] = Value::String("sell".into());
+            fill["quantity"] = Value::from(1.0);
+            fill["execution_price"] = Value::from(100.0);
+            fill["timestamp_ms"] = Value::from(exit_timestamp);
+            fill["decision_timestamp_ms"] = Value::from(exit_timestamp - 1);
+            fill["decision_price"] = Value::from(100.0);
+            fill["slippage"] = Value::from(0.0);
+            fill["slippage_bps"] = Value::from(0.0);
+        }
+        let parsed = parse_observation(&observation, "BTC-USDT", "live-momentum", u64::MAX)
+            .expect("complete timestamped source fill references remain replay eligible");
+        assert_eq!(parsed.measured_slippage_quote, Some(0.0));
+        assert_eq!(parsed.measured_slippage_currency.as_deref(), Some("USDT"));
+
+        observation["exit_fill_evidence"]["fills"][0]["slippage"] = Value::Null;
+        assert_eq!(
+            measured_slippage_from_fill_lineage(&observation, "USDT"),
+            None,
+            "missing per-fill measured slippage must not be replaced with modeled costs"
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn timestamped_fx_path_enables_account_currency_counterfactual_metrics() {
+        let mut observation = synthetic_observations(PathCase::TrainingAndHoldoutImprove).remove(0);
+        let exit_timestamp_ms = observation["exit_timestamp_ms"].as_u64().unwrap();
+        let entry_timestamp_ms = exit_timestamp_ms - 2;
+        observation["entry_context"]["timestamp_ms"] = Value::from(entry_timestamp_ms);
+        observation["entry_context"]["entry_fill_links"][0]["timestamp_ms"] =
+            Value::from(entry_timestamp_ms);
+        let mut path_quotes = observation["pre_exit_price_path"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(observation["price_path"].as_array().unwrap())
+            .map(|quote| quote["timestamp"].as_u64().unwrap())
+            .collect::<Vec<_>>();
+        path_quotes.sort_unstable();
+        path_quotes.dedup();
+        let fx_quotes = path_quotes
+            .iter()
+            .enumerate()
+            .map(|(index, timestamp)| {
+                serde_json::json!({
+                    "quote_timestamp_ms":timestamp,
+                    "timestamp_ms":timestamp.saturating_sub(1),
+                    "bid":0.999,"ask":1.001,"freshness_max_age_ms":5_000,
+                    "source_system":"paper_exchange.market_data_cache",
+                    "source_epoch":"fx-test-epoch","source_cursor":index+1,
+                    "source_record_id":format!("fx-record-{index}")
+                })
+            })
+            .collect::<Vec<_>>();
+        observation["fx_path"] = serde_json::json!({
+            "schema_version":1,"status":"complete","currency":"USDT","symbol":"USDT-USD",
+            "source_system":"paper_exchange.market_data_cache","quotes":fx_quotes,
+            "coverage":{"quote_count":path_quotes.len(),"missing_count":0}
+        });
+
+        let sample = parse_observation(&observation, "BTC-USDT", "live-momentum", u64::MAX)
+            .expect("fee-complete exit evidence remains replay eligible with FX lineage");
+        let outcome = replay_outcome(&sample, sample.baseline).unwrap();
+        let account_return = replay_account_currency_return(&sample, outcome)
+            .expect("timestamp-aligned FX converts the executable counterfactual return");
+        assert!(account_return.is_finite());
+        let paired = [(&sample, 0.0, outcome.net_return_percent, outcome)];
+        let metrics = exit_policy_metrics(&paired, "live-momentum", None);
+        assert_eq!(
+            metrics.coverage["account_currency_expectancy_percent"].status,
+            strategy::ExitPolicyMetricCoverageStatus::Complete
+        );
+        assert!(metrics.values["account_currency_expectancy_percent"].is_finite());
+
+        observation["fx_path"]["status"] = Value::String("unavailable".into());
+        let without_fx =
+            parse_observation(&observation, "BTC-USDT", "live-momentum", u64::MAX).unwrap();
+        assert!(
+            replay_account_currency_return(
+                &without_fx,
+                replay_outcome(&without_fx, without_fx.baseline).unwrap()
+            )
+            .is_none()
+        );
+    }
+
+    #[cfg(test)]
     #[test]
     fn uses_bounded_candidate_grid() {
         assert_eq!(
@@ -6840,6 +7256,7 @@ mod tests {
         assert_eq!(candidate_values(f64::NAN, 1.0, 0.1).len(), 0);
     }
 
+    #[cfg(test)]
     #[test]
     fn rejects_invalid_fees_exit_thresholds_and_protection_baselines() {
         let baseline = ProfitProtectionParameters {
@@ -6884,6 +7301,7 @@ mod tests {
         ));
     }
 
+    #[cfg(test)]
     #[test]
     fn paired_downside_gate_rejects_mean_winners_with_damaging_tail_losses() {
         assert!(passes_downside_gate(0.4, -0.1, -0.2));
@@ -6897,6 +7315,7 @@ mod tests {
         assert_eq!(nearest_rank_percentile(&differences, 0.50), Some(0.2));
     }
 
+    #[cfg(test)]
     #[test]
     fn chronological_replay_assesses_bounded_policy_when_later_net_holdout_improves() {
         let observations = synthetic_observations(PathCase::TrainingAndHoldoutImprove);
@@ -7032,6 +7451,7 @@ mod tests {
         }
     }
 
+    #[cfg(test)]
     #[test]
     fn candidate_training_score_uses_net_quote_path_risk_adjustment() {
         let samples = parsed_synthetic(PathCase::TrainingAndHoldoutImprove);
@@ -7088,6 +7508,7 @@ mod tests {
         );
     }
 
+    #[cfg(test)]
     #[test]
     fn incomplete_risk_cost_or_regime_evidence_reports_blockers_without_promotion() {
         let mut observations = synthetic_observations(PathCase::TrainingAndHoldoutImprove);
@@ -7149,6 +7570,7 @@ mod tests {
         );
     }
 
+    #[cfg(test)]
     #[test]
     fn chronological_replay_reports_candidates_rejected_by_holdout_gates() {
         for case in [PathCase::HoldoutReverses, PathCase::HoldoutFlat] {
@@ -7167,6 +7589,50 @@ mod tests {
         }
     }
 
+    #[cfg(test)]
+    #[test]
+    fn source_complete_fee_slippage_and_fx_evidence_can_validate_policy_promotion() {
+        let mut observations = synthetic_observations(PathCase::TrainingAndHoldoutImprove);
+        for observation in &mut observations {
+            add_synthetic_slippage_and_fx_evidence(observation);
+        }
+        let evidence =
+            select_exit_policy(observations.iter(), "BTC-USDT", "live-momentum", u64::MAX)
+                .expect("40 chronological source-complete observations are assessed");
+        assert_eq!(evidence.sample_count, 40);
+        assert_eq!(
+            evidence.metrics.coverage["account_currency_expectancy_percent"].status,
+            strategy::ExitPolicyMetricCoverageStatus::Complete
+        );
+        assert_eq!(
+            evidence.metrics.coverage["measured_slippage_percent_of_notional"].status,
+            strategy::ExitPolicyMetricCoverageStatus::Complete
+        );
+        assert!(
+            evidence.metrics.promotion_eligible,
+            "all source/cost/FX and chronological holdout gates pass: {:?}",
+            evidence.metrics.promotion_blockers
+        );
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn overlapping_horizon_revisions_do_not_inflate_effective_sample_count() {
+        let mut observations = synthetic_observations(PathCase::TrainingAndHoldoutImprove);
+        let mut longer_revision = observations[0].clone();
+        longer_revision["observed_at_ms"] =
+            Value::from(observations[0]["observed_at_ms"].as_u64().unwrap() + 24 * 60 * 60_000);
+        longer_revision["horizon_ms"] = Value::from(24 * 60 * 60_000);
+        observations.push(longer_revision);
+
+        let evidence =
+            select_exit_policy(observations.iter(), "BTC-USDT", "live-momentum", u64::MAX)
+                .expect("duplicate horizon revision does not invalidate the remaining cohort");
+        assert_eq!(evidence.sample_count, 40);
+        assert_eq!(evidence.training_count + evidence.validation_count, 40);
+    }
+
+    #[cfg(test)]
     #[test]
     fn chronological_replay_requires_adequate_post_exit_path_coverage() {
         let mut observations = synthetic_observations(PathCase::TrainingAndHoldoutImprove);
@@ -7209,6 +7675,7 @@ mod tests {
         );
     }
 
+    #[cfg(test)]
     #[test]
     fn horizon_coverage_rejects_sparse_or_truncated_paths() {
         let complete = (0..=30)
@@ -7230,6 +7697,7 @@ mod tests {
         assert!(!has_horizon_coverage(&large_gap, 0, 30 * 60_000));
     }
 
+    #[cfg(test)]
     #[test]
     fn maximum_hold_candidates_require_captured_duration_and_stay_inside_profile_bounds() {
         let mut samples = parsed_synthetic(PathCase::TrainingAndHoldoutImprove);
@@ -7254,6 +7722,7 @@ mod tests {
         );
     }
 
+    #[cfg(test)]
     #[test]
     fn profile_replay_requires_exact_consistent_identity_and_version() {
         let mut observation = serde_json::json!({

@@ -10,6 +10,8 @@ import {
   projectStrategyCoverageHeatmap,
   projectStrategyOutcomeCoverage,
   projectStrategyOutcomeHistory,
+  projectAuditPerformanceMetrics,
+  projectAuditPerformanceByStrategy,
   projectScoutOutcomeCounts,
   projectStrategyPerformanceOutcomeWindow,
   STRATEGY_PERFORMANCE_UNAVAILABLE_REASONS,
@@ -61,6 +63,79 @@ test('empty outcomes remain zero evidence and never imply reconciliation', () =>
     unknownSourceRows: 0,
     independentReconciliation: 'not-provided-by-outcomes-contract',
   });
+});
+
+test('audit performance uses only finite net outcomes and keeps missing evidence visible', () => {
+  const rows = [
+    {
+      ...closedAuditOutcome('win'),
+      strategy: 'momentum',
+      netPnlUsd: 12,
+      pnlQuoteCurrency: 'USD',
+      quoteUsdRate: 1,
+      initialRiskEvidence: {
+        eligibleForRMultiple: true,
+        quoteAmount: 20,
+        quoteCurrency: 'USD',
+      },
+    },
+    {
+      ...closedAuditOutcome('loss'),
+      strategy: 'momentum',
+      netPnlUsd: -4,
+      pnlQuoteCurrency: 'USD',
+      quoteUsdRate: 1,
+      initialRiskEvidence: {
+        eligibleForRMultiple: true,
+        quoteAmount: 20,
+        quoteCurrency: 'USD',
+      },
+    },
+    { ...closedAuditOutcome('flat'), strategy: 'momentum', netPnlUsd: 0 },
+    { ...closedAuditOutcome('missing'), strategy: 'momentum' },
+    {
+      ...closedAuditOutcome('open', undefined, 'Open'),
+      strategy: 'momentum',
+      netPnlUsd: 99,
+    },
+  ] as AutoTraderOutcome[];
+  const metrics = projectAuditPerformanceMetrics(rows);
+  assert.deepEqual(
+    { ...metrics, averageR: null },
+    {
+      outcomeCount: 3,
+      missingNetPnlCount: 1,
+      netPnlUsd: 8,
+      wins: 1,
+      losses: 1,
+      breakeven: 1,
+      decisiveCount: 2,
+      winRate: 1 / 2,
+      profitFactor: 3,
+      payoff: 3,
+      averageR: null,
+      riskSampleCount: 2,
+    },
+  );
+  assert.ok(Math.abs((metrics.averageR ?? 0) - 0.2) < 1e-12);
+  assert.deepEqual(
+    projectAuditPerformanceByStrategy(rows).map((row) => ({
+      strategy: row.strategy,
+      closedAuditRows: row.closedAuditRows,
+      netPnlUsd: row.metrics.netPnlUsd,
+    })),
+    [{ strategy: 'momentum', closedAuditRows: 4, netPnlUsd: 8 }],
+  );
+});
+
+test('loss-only cohorts report zero win rate and zero payoff instead of a blank', () => {
+  const metrics = projectAuditPerformanceMetrics([
+    { ...closedAuditOutcome('loss-a'), netPnlUsd: -2 },
+    { ...closedAuditOutcome('loss-b'), netPnlUsd: -1 },
+  ] as AutoTraderOutcome[]);
+  assert.equal(metrics.winRate, 0);
+  assert.equal(metrics.profitFactor, 0);
+  assert.equal(metrics.payoff, 0);
 });
 
 test('unavailable financial metrics name their missing authoritative evidence', () => {

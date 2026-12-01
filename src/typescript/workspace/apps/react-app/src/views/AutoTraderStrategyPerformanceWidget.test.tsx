@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { createElement } from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { createServer, type ViteDevServer } from 'vite';
+import { projectAuditPerformanceByStrategy } from '../models/AutoTraderStrategyPerformanceModel';
 
 let viteServer: ViteDevServer;
 let StrategyPerformanceWidget: typeof import('./AutoTraderStrategyPerformanceWidget').AutoTraderStrategyPerformanceWidget;
@@ -25,6 +26,43 @@ after(async () => {
 });
 
 describe('Strategy Performance dashboard title', () => {
+  it('renders view navigation before the summary and table content', () => {
+    const html = renderToStaticMarkup(
+      createElement(StrategyPerformanceWidget, {
+        widgetId: 'strategy-performance-navigation-fixture',
+      }),
+    );
+    const navigationIndex = html.indexOf(
+      'aria-label="Strategy performance views"',
+    );
+    const summaryIndex = html.indexOf(
+      'aria-label="Strategy performance summary"',
+    );
+
+    assert.notEqual(navigationIndex, -1);
+    assert.ok(navigationIndex < summaryIndex);
+    assert.match(html, />History<\/button>/);
+    assert.match(html, />Heatmap<\/button>/);
+    assert.match(html, />Learned exit policies<\/button>/);
+  });
+
+  it('keeps configured daily strategies visible without returned outcomes', () => {
+    const rows = projectAuditPerformanceByStrategy(
+      [],
+      ['live-momentum', 'donchian-55-btc200', 'donchian-20-btc200-hold3'],
+    );
+
+    assert.deepEqual(
+      rows.map((row) => [row.strategy, row.closedAuditRows]),
+      [
+        ['donchian-20-btc200-hold3', 0],
+        ['donchian-55-btc200', 0],
+        ['live-momentum', 0],
+      ],
+    );
+    assert.equal(rows[0].metrics.netPnlUsd, null);
+  });
+
   it('keeps the source status while leaving the dashboard frame as the title', () => {
     const html = renderToStaticMarkup(
       createElement(StrategyPerformanceWidget, {
@@ -39,19 +77,19 @@ describe('Strategy Performance dashboard title', () => {
     assert.doesNotMatch(html, /<strong>Strategy Performance<\/strong>/);
   });
 
-  it('explains which independent evidence each unavailable metric requires', () => {
+  it('shows descriptive audit metrics and keeps certificate-only metrics unavailable', () => {
     const html = renderToStaticMarkup(
       createElement(StrategyPerformanceWidget, {
         widgetId: 'strategy-performance-unavailable-reasons',
       }),
     );
 
-    assert.match(html, /independent closed-trade reconciliation/);
-    assert.match(html, /reconciled net outcome classifications/);
+    assert.match(html, /Audit net P&amp;L/);
     assert.match(
       html,
-      /reconciled net profit and loss totals with execution costs/,
+      /descriptive audit evidence, not an independent reconciliation/,
     );
+    assert.match(html, /performance ranking remain unavailable/);
     assert.match(html, /source-backed initial risk denominator/);
     assert.match(html, /closed audit rows/);
   });

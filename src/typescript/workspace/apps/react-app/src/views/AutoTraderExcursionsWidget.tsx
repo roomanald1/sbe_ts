@@ -17,6 +17,7 @@ import {
   type WhatIfParameterName,
 } from '../models/AutoTraderExcursionsModel';
 import { AutoTraderOutcomesModel } from '../models/AutoTraderOutcomesModel';
+import { ClosedExcursionPath } from './OrdersPositionsWidget';
 
 const outcomes = new AutoTraderOutcomesModel();
 const tabs: { id: ExcursionView; label: string }[] = [
@@ -743,6 +744,65 @@ export function AutoTraderExcursionsPanel({
                     ).length > 0
                       ? `${selectedPath.horizonCoverage.filter((horizon) => horizon.sampleCount === null).length} records lack entry timestamps, so their per-horizon sample counts are unavailable and cannot be reconciled to the loaded/stored path totals.`
                       : 'Per-horizon sample counts are reported by the source and remain separate from the loaded/stored path totals.'}
+                  </p>
+                ) : null}
+                {selected?.trade.extendedObservation ? (
+                  <p aria-label="Extended observation progress">
+                    Extended observation:{' '}
+                    {selected.trade.extendedObservation.status ?? 'unavailable'}
+                    {' · elapsed '}
+                    {selected.trade.extendedObservation.elapsedMs === undefined
+                      ? 'Unavailable'
+                      : `${(selected.trade.extendedObservation.elapsedMs / 60_000).toFixed(1)} min`}
+                    {' / target '}
+                    {selected.trade.extendedObservation.targetHorizonMs ===
+                    undefined
+                      ? 'Unavailable'
+                      : `${(selected.trade.extendedObservation.targetHorizonMs / 60_000).toFixed(1)} min`}
+                    {' · progress '}
+                    {selected.trade.extendedObservation.progressPercent ===
+                    undefined
+                      ? 'Unavailable'
+                      : `${selected.trade.extendedObservation.progressPercent.toFixed(1)}%`}
+                    {selected.trade.extendedPathMissingReasons?.length
+                      ? ` · ${selected.trade.extendedPathMissingReasons.join(', ')}`
+                      : ''}
+                  </p>
+                ) : null}
+                {selected?.trade.continuousPricePath ? (
+                  <section aria-label="Continuous entry-through-extended path">
+                    <h4>Entry through exit and extended observations</h4>
+                    <ClosedExcursionPath
+                      path={selected.trade.continuousPricePath}
+                    />
+                  </section>
+                ) : (
+                  <p role="status">
+                    Continuous entry-through-extended path unavailable from the
+                    current source record.
+                  </p>
+                )}
+                {selected?.trade.extendedExcursionEvidence ? (
+                  <p aria-label="Post-exit movement relative to actual exit">
+                    Relative to actual exit — additional favourable movement /
+                    potential missed profit:{' '}
+                    {format(
+                      selected.trade.extendedExcursionEvidence
+                        .potential_missed_profit_percent,
+                      '%',
+                    )}
+                    {' · additional adverse movement: '}
+                    {format(
+                      selected.trade.extendedExcursionEvidence
+                        .additional_adverse_movement_percent,
+                      '%',
+                    )}
+                    {' · avoided loss: '}
+                    {format(
+                      selected.trade.extendedExcursionEvidence
+                        .avoided_loss_percent,
+                      '%',
+                    )}
                   </p>
                 ) : null}
                 <p className="muted">

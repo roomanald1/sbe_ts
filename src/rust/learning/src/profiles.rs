@@ -2529,6 +2529,86 @@ mod tests {
         );
     }
 
+    #[tokio::test]
+    async fn eligible_fee_and_fx_complete_excursions_publish_a_validated_exit_policy() {
+        let symbol = "BTC-USDT";
+        let strategy_name = "live-momentum";
+        let profile_id = "synthetic-profile-v1";
+        let parameters = strategy::Strategy::LiveMomentum
+            .parameter_specs()
+            .into_iter()
+            .map(|spec| (spec.key.as_str().to_owned(), spec.default))
+            .collect::<BTreeMap<_, _>>();
+        let profile = StrategyProfile {
+            profile_id: profile_id.to_owned(),
+            version: 1,
+            symbol: symbol.to_owned(),
+            strategy: strategy_name.to_owned(),
+            parameters,
+            learning_samples: 40,
+            positive_samples: 24,
+            realized_pnl: 1.0,
+        };
+        let observations = crate::exit_policy::tests::promotion_ready_synthetic_observations();
+        let mut learning_state = LearningState::default();
+        learning_state
+            .active_profiles
+            .insert(key(symbol, strategy_name), profile);
+        learning_state.exit_timing_observations = observations
+            .into_iter()
+            .map(|observation| {
+                (
+                    observation["event_id"].as_str().unwrap().to_owned(),
+                    observation,
+                )
+            })
+            .collect();
+        let service = ServiceState {
+            state: Arc::new(tokio::sync::Mutex::new(learning_state)),
+            path: std::env::temp_dir().join(format!(
+                "learning-exit-policy-snapshot-{}-{}.sqlite",
+                std::process::id(),
+                now_ms()
+            )),
+            state_updates: Arc::new(tokio::sync::Notify::new()),
+        };
+
+        let Json(snapshot) = get_decision_snapshot(State(service)).await;
+
+        let assessment = snapshot
+            .snapshot
+            .exit_policy_assessments
+            .iter()
+            .find(|assessment| {
+                assessment.symbol == symbol
+                    && assessment.strategy == strategy_name
+                    && assessment.profile_id.as_deref() == Some(profile_id)
+            })
+            .expect("the exact active profile receives an optimizer assessment");
+        assert_eq!(assessment.status, "promotion_eligible");
+        assert_eq!(assessment.sample_count, 40);
+        assert_eq!(assessment.training_count, 30);
+        assert_eq!(assessment.validation_count, 10);
+        assert!(assessment.metrics.promotion_eligible);
+        let policy = snapshot
+            .snapshot
+            .exit_protection_policies
+            .iter()
+            .find(|policy| policy.profile_id.as_deref() == Some(profile_id))
+            .expect("validated evidence is published as the active profile policy");
+        assert!(
+            policy.stop_loss_percent != Some(0.5)
+                || policy.take_profit_percent != Some(0.8)
+                || policy.activation_percent != 0.15
+                || policy.giveback_percent != 0.10
+                || policy.minimum_lock_percent != 0.05
+                || policy.trailing_activation_percent.is_some()
+                || policy.breakeven_activation_percent.is_some(),
+            "validated optimizer output differs from the captured baseline policy"
+        );
+        assert_eq!(policy.sample_count, 40);
+    }
+
     #[test]
     fn missing_fee_attribution_is_reported_as_bounded_replay_gap() {
         assert_eq!(

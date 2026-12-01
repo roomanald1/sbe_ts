@@ -213,6 +213,195 @@ export type ClosedPositionRecord = AutoTraderOutcome & {
   fillDetails: AutoTraderOutcome[];
 };
 
+export type OpenPositionPnlMarker = {
+  label: string;
+  value: number;
+  kind: 'stop' | 'target' | 'dynamic' | 'current' | 'entry';
+  detail?: string;
+  tooltip?: string;
+};
+
+function finiteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function entryRelativePriceMove(
+  position: AutoTraderOutcome,
+  price: number | null | undefined,
+): number | undefined {
+  const operational = position.operationalPosition;
+  const entry = operational?.average_entry_price;
+  const quantity = operational?.quantity;
+  if (
+    !finiteNumber(price) ||
+    price <= 0 ||
+    !finiteNumber(entry) ||
+    entry <= 0 ||
+    !finiteNumber(quantity) ||
+    Math.abs(quantity) <= 1e-12
+  )
+    return undefined;
+  return (price / entry - 1) * Math.sign(quantity) * 100;
+}
+
+/** Converts an AutoTrader net-return threshold into its executable price move. */
+function netReturnThresholdMove(
+  position: AutoTraderOutcome,
+  netReturnPercent: number,
+  exitFeeRate: number | null | undefined,
+): number | undefined {
+  const operational = position.operationalPosition;
+  const quantity = operational?.quantity;
+  const entry = operational?.average_entry_price;
+  const entryFeeCashflow = operational?.entry_fees_quote;
+  if (
+    !finiteNumber(quantity) ||
+    Math.abs(quantity) <= 1e-12 ||
+    !finiteNumber(entry) ||
+    entry <= 0 ||
+    !finiteNumber(entryFeeCashflow) ||
+    entryFeeCashflow > 0 ||
+    !finiteNumber(netReturnPercent) ||
+    !finiteNumber(exitFeeRate) ||
+    exitFeeRate < 0 ||
+    exitFeeRate >= 1
+  ) {
+    return undefined;
+  }
+
+  const absoluteQuantity = Math.abs(quantity);
+  const denominator = quantity - absoluteQuantity * exitFeeRate;
+  if (!Number.isFinite(denominator) || Math.abs(denominator) <= 1e-12)
+    return undefined;
+  const targetNetQuote = absoluteQuantity * entry * (netReturnPercent / 100);
+  const targetPrice =
+    (targetNetQuote + quantity * entry - entryFeeCashflow) / denominator;
+  return entryRelativePriceMove(position, targetPrice);
+}
+
+/** Positions the current mark, break-even and protection against entry price. */
+export function projectOpenPositionCurrentMove(
+  position: AutoTraderOutcome,
+): number | undefined {
+  return entryRelativePriceMove(
+    position,
+    position.operationalPosition?.executable_mark,
+  );
+}
+
+export function projectOpenPositionBreakevenMove(
+  position: AutoTraderOutcome,
+): number | undefined {
+  return entryRelativePriceMove(
+    position,
+    position.operationalPosition?.breakeven_price,
+  );
+}
+
+/** Projects entry-relative policy thresholds onto the open-position bar axis. */
+export function projectOpenPositionPnlMarkers(
+  position: AutoTraderOutcome,
+): OpenPositionPnlMarker[] {
+  const operational = position.operationalPosition;
+  const markers: OpenPositionPnlMarker[] = [];
+  for (const [index, marker] of (
+    operational?.protection_markers ?? []
+  ).entries()) {
+    const value = entryRelativePriceMove(position, marker.trigger_price);
+    if (value === undefined) continue;
+    const orderKind = (marker.order_kind ?? '').toLowerCase();
+    const kind = /stop|loss/.test(orderKind)
+      ? 'stop'
+      : /take|profit/.test(orderKind)
+        ? 'target'
+        : 'dynamic';
+    markers.push({
+      label: `PM ${marker.order_kind ?? `trigger ${index + 1}`}`,
+      value,
+      kind,
+      detail: finiteNumber(marker.projected_net_return_percent)
+        ? `net ${marker.projected_net_return_percent >= 0 ? '+' : ''}${marker.projected_net_return_percent.toFixed(2)}%`
+        : undefined,
+    });
+  }
+
+  const hasExactEffectiveThresholds =
+    position.currentThresholdCompatibility === false &&
+    position.exitControlMode !== 'signal_managed' &&
+    !(position.stopLossActive === false && position.takeProfitActive === false);
+  if (
+    hasExactEffectiveThresholds &&
+    position.stopLossActive !== false &&
+    !markers.some((marker) => marker.kind === 'stop') &&
+    finiteNumber(position.currentEffectiveStopLossPercent) &&
+    position.currentEffectiveStopLossPercent > 0
+  ) {
+    const value = netReturnThresholdMove(
+      position,
+      -Math.abs(position.currentEffectiveStopLossPercent),
+      operational?.projected_exit_fee_rate,
+    );
+    if (value !== undefined) {
+      markers.push({
+        label: 'SL',
+        value,
+        kind: 'stop',
+        detail: `net stop -${Math.abs(position.currentEffectiveStopLossPercent).toFixed(2)}%`,
+      });
+    }
+  }
+  if (
+    hasExactEffectiveThresholds &&
+    position.takeProfitActive !== false &&
+    !markers.some((marker) => marker.kind === 'target') &&
+    finiteNumber(position.currentEffectiveTakeProfitPercent) &&
+    position.currentEffectiveTakeProfitPercent > 0
+  ) {
+    const profitExitFeeRate =
+      position.entryPolicy === 'exploratory'
+        ? operational?.estimated_exit_fee_rate
+        : operational?.projected_exit_fee_rate;
+    const value = netReturnThresholdMove(
+      position,
+      Math.abs(position.currentEffectiveTakeProfitPercent),
+      profitExitFeeRate,
+    );
+    if (value !== undefined) {
+      markers.push({
+        label: 'TP',
+        value,
+        kind: 'target',
+        detail: `net target +${Math.abs(position.currentEffectiveTakeProfitPercent).toFixed(2)}%`,
+      });
+    }
+  }
+
+  const profitProtection = position.exitParameterProvenance?.profit_protection;
+  const activationPrice = profitProtection?.activation_price;
+  if (
+    typeof profitProtection?.source === 'string' &&
+    profitProtection.source.trim() &&
+    profitProtection.activation_price_basis ===
+      'net_return_after_entry_and_profit_exit_fees' &&
+    finiteNumber(activationPrice) &&
+    activationPrice > 0 &&
+    finiteNumber(profitProtection.activation_percent) &&
+    profitProtection.activation_percent > 0
+  ) {
+    const activationMove = entryRelativePriceMove(position, activationPrice);
+    if (activationMove === undefined) return markers;
+    markers.push({
+      label: 'PP activation level',
+      value: activationMove,
+      kind: 'dynamic',
+      detail: `net activation +${profitProtection.activation_percent.toFixed(2)}%`,
+      tooltip:
+        'Modeled PP peak activation level. PP exits only after a giveback reaches its minimum net lock; this is not an armed Position Management stop.',
+    });
+  }
+  return markers;
+}
+
 function stableOutcomeTradeId(outcome: AutoTraderOutcome): string | null {
   const value =
     outcome.tradeId ?? outcome.ledgerTrade?.lifecycle?.trade_id ?? null;

@@ -581,4 +581,93 @@ describe('Excursions What-if presentation', () => {
     );
     noSpecModel.stop();
   });
+
+  it('renders the shared continuous entry-to-exit-and-beyond chart with extrema and live progress', () => {
+    const pathTrade = trade('trade-btc', {
+      continuousPricePath: {
+        side: 'sell',
+        entryPrice: 100,
+        entryTimestampMs: 1_000,
+        exitPrice: 100.2,
+        exitTimestampMs: 2_000,
+        direction: 1,
+        originalMfeAtMs: 1_500,
+        originalMaeAtMs: 1_250,
+        extendedMfeAtMs: 3_000,
+        extendedMaeAtMs: 4_000,
+        quotes: [
+          { timestamp: 1_000, bid: 100, ask: 100.02 },
+          { timestamp: 1_250, bid: 99.9, ask: 99.92 },
+          { timestamp: 1_500, bid: 100.1, ask: 100.12 },
+          { timestamp: 2_000, bid: 100.2, ask: 100.22 },
+          { timestamp: 3_000, bid: 100.4, ask: 100.42 },
+          { timestamp: 4_000, bid: 99.8, ask: 99.82 },
+        ],
+      },
+      extendedObservation: {
+        status: 'collecting',
+        elapsedMs: 2_000,
+        targetHorizonMs: 60_000,
+        progressPercent: 3.3,
+        complete: false,
+        missingReasons: [],
+      },
+      extendedExcursionEvidence: {
+        potential_missed_profit_percent: 0.4,
+        additional_adverse_movement_percent: 0.2,
+        avoided_loss_percent: 0.1,
+      },
+    });
+    const state$ = new BehaviorSubject({
+      loading: false,
+      rows: [pathTrade],
+      closedLedgerRows: [] as AutoTraderOutcome[],
+    });
+    const model = new AutoTraderExcursionsModel(
+      {
+        state$,
+        start() {},
+        stop() {},
+      } as unknown as AutoTraderOutcomesModel,
+      async () => new Response('{}'),
+      async () => new Response('{}'),
+    );
+    model.start();
+    model.selectTrade('trade-btc');
+    model.state$.next({
+      ...model.state$.value,
+      pathTradeId: 'trade-btc',
+      pathPage: {
+        tradeId: 'trade-btc',
+        coverageStatus: 'collecting',
+        historyComplete: false,
+        totalSampleCount: 6,
+        samples: [],
+        segments: [],
+        missingReasons: [],
+        hasMore: false,
+      },
+    });
+    model.setView('replay');
+    const markup = renderToStaticMarkup(
+      createElement(ExcursionsPanel, { model, state: model.state$.value }),
+    );
+    assert.match(markup, /Continuous entry-through-extended path/);
+    assert.match(markup, /Curve values show gross executable return/);
+    for (const marker of [
+      'Entry',
+      'Exit',
+      'MFE',
+      'MAE',
+      'Ext. MFE',
+      'Ext. MAE',
+    ])
+      assert.match(markup, new RegExp(marker.replace('.', '\\.')));
+    assert.match(markup, /elapsed 0\.0 min \/ target 1\.0 min/);
+    assert.match(markup, /progress 3\.3%/);
+    assert.match(markup, /potential missed profit: 0\.400%/);
+    assert.match(markup, /additional adverse movement: 0\.200%/);
+    assert.match(markup, /avoided loss: 0\.100%/);
+    model.stop();
+  });
 });

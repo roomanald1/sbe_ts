@@ -29,6 +29,10 @@ const numberFormatter = new Intl.NumberFormat(undefined, {
   minimumFractionDigits: 2,
   maximumFractionDigits: 2,
 });
+const usdFeeFormatter = new Intl.NumberFormat(undefined, {
+  minimumFractionDigits: 3,
+  maximumFractionDigits: 3,
+});
 const timeFormatter = new Intl.DateTimeFormat(undefined, {
   dateStyle: 'short',
   timeStyle: 'short',
@@ -128,7 +132,10 @@ function FillsComponent({ paused = false }: { paused?: boolean }) {
         valueFormatter: ({ value, data }) =>
           value == null
             ? 'N/A'
-            : numberFormatter.format(value) +
+            : ((data?.fee_currency || data?.quote) === 'USD'
+                ? usdFeeFormatter
+                : numberFormatter
+              ).format(value) +
               ' ' +
               (data?.fee_currency || data?.quote || ''),
       },
@@ -210,10 +217,10 @@ function FillsComponent({ paused = false }: { paused?: boolean }) {
         valueFormatter: ({ value, data }) =>
           value == null
             ? ''
-            : value.toLocaleString(undefined, {
-                minimumFractionDigits: 2,
-                maximumFractionDigits: 2,
-              }) +
+            : (data?.quote === 'USD'
+                ? usdFeeFormatter
+                : numberFormatter
+              ).format(value) +
               ' ' +
               (data?.quote ?? ''),
       },

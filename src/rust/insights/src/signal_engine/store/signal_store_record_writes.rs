@@ -447,19 +447,22 @@ mod scout_path_persistence_tests {
         let restarted_store = test_store(path.clone());
         let (restored, truncated, complete, freshness, sample_count, restored_entry_quote) =
             restarted_store
-            .register_scout_path(
-                "scout-1".into(),
-                "BTC-USDT".into(),
-                path_timestamp,
-                "bullish".into(),
-                100.0,
-                None,
-            )
-            .await
-            .unwrap();
+                .register_scout_path(
+                    "scout-1".into(),
+                    "BTC-USDT".into(),
+                    path_timestamp,
+                    "bullish".into(),
+                    100.0,
+                    None,
+                )
+                .await
+                .unwrap();
         assert_eq!(restored.len(), 4_096);
         assert!(truncated);
-        assert!(complete);
+        assert!(
+            !complete,
+            "restart cannot claim continuity when the in-memory path accumulator was lost"
+        );
         assert_eq!(sample_count, 4_100);
         assert_eq!(freshness, Some(2));
         assert_eq!(restored_entry_quote, entry_quote);

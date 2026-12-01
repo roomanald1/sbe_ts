@@ -7,6 +7,7 @@ use axum::{
     http::StatusCode,
     routing::{get, post},
 };
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -33,9 +34,9 @@ mod profiles;
 mod retention;
 mod scout_coordinator;
 mod scout_replay;
+mod scout_replay_config;
 #[cfg(feature = "test-support")]
 pub mod test_support;
-mod scout_replay_config;
 mod thresholds;
 pub(crate) mod walk_forward_coverage;
 mod walk_forward_statistics;
@@ -619,6 +620,10 @@ mod evidence_request_tests {
             EvidenceRequestStatus::Pending
         );
         assert_eq!(recovered_state.evidence_requests[&id].attempts, 1);
+        assert!(
+            recovered_state.evidence_requests[&id].next_attempt_at_ms
+                >= recovered_state.evidence_requests[&id].updated_at_ms + 5_000
+        );
         assert_eq!(
             recovered_state.evidence_requests[&id].reason.as_deref(),
             Some("resumed after Learning restarted")
@@ -632,7 +637,35 @@ mod evidence_request_tests {
         drop(recovered_state);
         {
             let mut recovered_state = recovered.state.lock().await;
-            let retry_at_ms = now_ms();
+            let recovered_request = &recovered_state.evidence_requests[&id];
+            let identity = (
+                recovered_request.symbol.clone(),
+                recovered_request.strategy.clone(),
+                recovered_request.profile_id.clone(),
+                recovered_request.profile_version,
+                recovered_request.source_insight_event_id.clone(),
+                recovered_request.regime.clone(),
+                recovered_request.horizon.clone(),
+                recovered_request.direction_scope.clone(),
+            );
+            let recovery_deadline = recovered_request.next_attempt_at_ms;
+            assert!(
+                schedule_evidence_request_for_profile_with_direction(
+                    &mut recovered_state,
+                    "BTC-USDT",
+                    "live-momentum",
+                    "profile-1",
+                    Some(1),
+                    Some("insights-event:restart-source"),
+                    "trend",
+                    "300",
+                    Some("long"),
+                    "missing",
+                    recovery_deadline - 1,
+                )
+                .is_none()
+            );
+            let retry_at_ms = recovery_deadline;
             let retry_id = schedule_evidence_request_for_profile_with_direction(
                 &mut recovered_state,
                 "BTC-USDT",
@@ -647,6 +680,20 @@ mod evidence_request_tests {
                 retry_at_ms,
             );
             assert_eq!(retry_id.as_deref(), Some(id.as_str()));
+            let recovered_request = &recovered_state.evidence_requests[&id];
+            assert_eq!(
+                (
+                    recovered_request.symbol.clone(),
+                    recovered_request.strategy.clone(),
+                    recovered_request.profile_id.clone(),
+                    recovered_request.profile_version,
+                    recovered_request.source_insight_event_id.clone(),
+                    recovered_request.regime.clone(),
+                    recovered_request.horizon.clone(),
+                    recovered_request.direction_scope.clone(),
+                ),
+                identity
+            );
             assert!(start_evidence_request(
                 &mut recovered_state,
                 &id,
@@ -694,6 +741,129 @@ mod evidence_request_tests {
         std::fs::remove_file(&path).unwrap();
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn abandoned_running_recovery_is_idempotent_and_respects_attempt_limit() {
+        let mut state = LearningState::default();
+        let retry_id = schedule_evidence_request(
+            &mut state, "BTC-USDT", "strategy", "profile", "trend", "300", "missing", 10,
+        )
+        .unwrap();
+        assert!(start_evidence_request(&mut state, &retry_id, 10));
+        let capped_id = schedule_evidence_request(
+            &mut state, "ETH-USDT", "strategy", "profile", "trend", "300", "missing", 10,
+        )
+        .unwrap();
+        assert!(start_evidence_request(&mut state, &capped_id, 10));
+        state
+            .evidence_requests
+            .get_mut(&capped_id)
+            .unwrap()
+            .attempts = EVIDENCE_REQUEST_MAX_ATTEMPTS;
+
+        recover_abandoned_evidence_requests(&mut state, 20_000);
+        let first_recovery = state.evidence_requests.clone();
+        recover_abandoned_evidence_requests(&mut state, 30_000);
+        assert_eq!(state.evidence_requests, first_recovery);
+        assert_eq!(
+            state.evidence_requests[&retry_id].status,
+            EvidenceRequestStatus::Pending
+        );
+        assert_eq!(
+            state.evidence_requests[&retry_id].next_attempt_at_ms,
+            25_000
+        );
+        assert_eq!(state.evidence_requests[&retry_id].attempts, 1);
+        assert_eq!(
+            state.evidence_requests[&capped_id].status,
+            EvidenceRequestStatus::Failed
+        );
+        assert_eq!(
+            state.evidence_requests[&capped_id].attempts,
+            EVIDENCE_REQUEST_MAX_ATTEMPTS
+        );
+    }
+
+    #[test]
+    fn restart_fails_running_request_from_stale_profile_version() {
+        let path = std::env::temp_dir().join(format!(
+            "learning-stale-request-{}-{}.sqlite",
+            std::process::id(),
+            now_ms()
+        ));
+        let mut state = LearningState::default();
+        state.active_profiles.insert(
+            key("BTC-USDT", "live-momentum"),
+            StrategyProfile {
+                profile_id: "profile-v2".into(),
+                version: 2,
+                symbol: "BTC-USDT".into(),
+                strategy: "live-momentum".into(),
+                parameters: BTreeMap::new(),
+                learning_samples: 0,
+                positive_samples: 0,
+                realized_pnl: 0.0,
+            },
+        );
+        let request_id = schedule_evidence_request_for_profile_with_direction(
+            &mut state,
+            "BTC-USDT",
+            "live-momentum",
+            "profile-v2",
+            Some(1),
+            Some("insights-event:stale-profile"),
+            "trend",
+            "300",
+            Some("long"),
+            "missing",
+            10,
+        )
+        .unwrap();
+        assert!(start_evidence_request(&mut state, &request_id, 10));
+        persist(&path, &state).unwrap();
+
+        let recovered = service_state(path.clone()).unwrap();
+        let state = recovered.state.blocking_lock();
+        let request = &state.evidence_requests[&request_id];
+        assert_eq!(request.status, EvidenceRequestStatus::Failed);
+        assert_eq!(request.profile_id, "profile-v2");
+        assert_eq!(request.profile_version, Some(1));
+        assert_eq!(request.attempts, 1);
+        assert!(request.attempt_started_at_ms.is_none());
+        assert_eq!(
+            request.reason.as_deref(),
+            Some("profile changed while Learning was restarted")
+        );
+        drop(state);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn stale_worker_completion_cannot_overwrite_recovered_or_dispatched_request() {
+        let mut state = LearningState::default();
+        let id = schedule_evidence_request(
+            &mut state, "BTC-USDT", "strategy", "profile", "trend", "300", "missing", 10,
+        )
+        .unwrap();
+        assert!(start_evidence_request(&mut state, &id, 10));
+        recover_abandoned_evidence_requests(&mut state, 20_000);
+        finish_evidence_request(&mut state, &id, 20_001, Ok(()));
+        assert_eq!(
+            state.evidence_requests[&id].status,
+            EvidenceRequestStatus::Pending
+        );
+        assert!(start_evidence_request(&mut state, &id, 25_000));
+        finish_evidence_request(&mut state, &id, 25_001, Ok(()));
+        let dispatched = state.evidence_requests[&id].clone();
+        finish_evidence_request(&mut state, &id, 25_002, Err("late duplicate".into()));
+        assert_eq!(
+            state.evidence_requests[&id].status,
+            EvidenceRequestStatus::Dispatched
+        );
+        assert_eq!(state.evidence_requests[&id].reason, dispatched.reason);
     }
 
     #[test]
@@ -1282,6 +1452,40 @@ fn evidence_request_retry_delay_ms(attempts: u32) -> u64 {
         .min(EVIDENCE_REQUEST_RETRY_MAX_MS)
 }
 
+fn recover_abandoned_evidence_requests(state: &mut LearningState, now_ms: u64) {
+    for request in state.evidence_requests.values_mut() {
+        if request.status != EvidenceRequestStatus::Running {
+            continue;
+        }
+        request.updated_at_ms = now_ms;
+        request.attempt_started_at_ms = None;
+        let profile_key = key(&request.symbol, &request.strategy);
+        let stale_profile = state
+            .active_profiles
+            .get(&profile_key)
+            .is_some_and(|active| {
+                active.profile_id != request.profile_id
+                    || request
+                        .profile_version
+                        .is_some_and(|version| active.version != version)
+            });
+        if stale_profile {
+            request.status = EvidenceRequestStatus::Failed;
+            request.next_attempt_at_ms = now_ms;
+            request.reason = Some("profile changed while Learning was restarted".into());
+        } else if request.attempts >= EVIDENCE_REQUEST_MAX_ATTEMPTS {
+            request.status = EvidenceRequestStatus::Failed;
+            request.next_attempt_at_ms = now_ms;
+            request.reason = Some("attempt limit reached after Learning restarted".into());
+        } else {
+            request.status = EvidenceRequestStatus::Pending;
+            request.next_attempt_at_ms =
+                now_ms.saturating_add(evidence_request_retry_delay_ms(request.attempts.max(1)));
+            request.reason = Some("resumed after Learning restarted".into());
+        }
+    }
+}
+
 #[cfg(test)]
 fn schedule_evidence_request(
     state: &mut LearningState,
@@ -1465,7 +1669,10 @@ fn start_evidence_request(state: &mut LearningState, id: &str, now_ms: u64) -> b
     let Some(request) = state.evidence_requests.get_mut(id) else {
         return false;
     };
-    if request.status != EvidenceRequestStatus::Pending || now_ms < request.next_attempt_at_ms {
+    if request.status != EvidenceRequestStatus::Pending
+        || request.attempts >= EVIDENCE_REQUEST_MAX_ATTEMPTS
+        || now_ms < request.next_attempt_at_ms
+    {
         return false;
     }
     request.status = EvidenceRequestStatus::Running;
@@ -1484,7 +1691,7 @@ fn finish_evidence_request(
     let Some(request) = state.evidence_requests.get_mut(id) else {
         return;
     };
-    if request.status == EvidenceRequestStatus::Completed {
+    if request.status != EvidenceRequestStatus::Running {
         return;
     }
     request.updated_at_ms = now_ms;
@@ -1894,15 +2101,8 @@ fn service_state(path: PathBuf) -> Result<ServiceState, String> {
             );
         }
     }
-    for request in stored.evidence_requests.values_mut() {
-        if request.status == EvidenceRequestStatus::Running {
-            request.status = EvidenceRequestStatus::Pending;
-            request.updated_at_ms = now_ms();
-            request.next_attempt_at_ms = request.updated_at_ms;
-            request.reason = Some("resumed after Learning restarted".into());
-        }
-    }
     feedback::reconcile_scout_profiles(&mut stored);
+    recover_abandoned_evidence_requests(&mut stored, now_ms());
     if !stored.outcome_history_truncated {
         rebuild_trade_profile_metrics(&mut stored, now_ms());
     }
@@ -2041,15 +2241,19 @@ fn durable_event_id_exists(path: &Path, table: &str, event_id: &str) -> Result<b
         .map_err(|error| format!("could not check durable Learning event ID: {error}"))
 }
 
-fn durable_exit_timing_observation_exists(path: &Path, event_id: &str) -> Result<bool, String> {
+fn durable_exit_timing_observation_payload(
+    path: &Path,
+    event_id: &str,
+) -> Result<Option<String>, String> {
     let connection = open_state_db(path)?;
     connection
         .query_row(
-            "SELECT EXISTS(SELECT 1 FROM learning_exit_timing_observations WHERE id = ?1)",
+            "SELECT payload FROM learning_exit_timing_observations WHERE id = ?1",
             [event_id],
-            |row| row.get::<_, bool>(0),
+            |row| row.get(0),
         )
-        .map_err(|error| format!("could not check durable exit-timing event ID: {error}"))
+        .optional()
+        .map_err(|error| format!("could not load durable exit-timing event: {error}"))
 }
 
 fn backfill_variant_recency(connection: &rusqlite::Connection) -> Result<(), String> {
@@ -2220,11 +2424,38 @@ async fn accept_exit_timing_observation(
             "symbol is outside the AutoTrader allowlist".into(),
         ));
     }
-    let duplicate = durable_exit_timing_observation_exists(&service.path, &event_id)
+    let existing_payload = durable_exit_timing_observation_payload(&service.path, &event_id)
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
-    if duplicate {
-        return Ok(Json(
-            serde_json::json!({"accepted": true, "duplicate": true}),
+    let incoming_revision = observation["observation_revision"].as_u64().unwrap_or(1);
+    if let Some(existing_payload) = existing_payload.as_deref() {
+        let existing: serde_json::Value =
+            serde_json::from_str(existing_payload).map_err(|error| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("stored exit-timing event is invalid: {error}"),
+                )
+            })?;
+        let existing_revision = existing["observation_revision"].as_u64().unwrap_or(1);
+        if incoming_revision <= existing_revision {
+            return Ok(Json(serde_json::json!({"accepted":true,"duplicate":true})));
+        }
+        if incoming_revision != existing_revision.saturating_add(1)
+            || observation["trade_id"] != existing["trade_id"]
+            || observation["exit_timestamp_ms"] != existing["exit_timestamp_ms"]
+            || observation["canonical_lifecycle_identity"]
+                != existing["canonical_lifecycle_identity"]
+            || observation["horizon_ms"].as_u64().unwrap_or_default()
+                <= existing["horizon_ms"].as_u64().unwrap_or_default()
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "exit-timing update is not the next monotonic horizon revision".into(),
+            ));
+        }
+    } else if !matches!(incoming_revision, 1 | 2) {
+        return Err((
+            StatusCode::CONFLICT,
+            "unsupported exit-timing observation revision".into(),
         ));
     }
     if serde_json::to_vec(&observation).map_or(true, |encoded| encoded.len() > 16 * 1024) {
@@ -2240,7 +2471,21 @@ async fn accept_exit_timing_observation(
             "hydrated exit-timing observation exceeds the 16 MiB limit".into(),
         ));
     }
-    let duplicate = persist_exit_timing_observation(&service.path, &event_id, &observation)?;
+    let duplicate = if let Some(previous_payload) = existing_payload.as_deref() {
+        let previous_revision = serde_json::from_str::<serde_json::Value>(previous_payload)
+            .ok()
+            .and_then(|payload| payload["observation_revision"].as_u64())
+            .unwrap_or(1);
+        let revision_duplicate = persist_exit_timing_observation_revision(
+            &service.path,
+            &event_id,
+            &observation,
+            previous_revision,
+        )?;
+        revision_duplicate
+    } else {
+        persist_exit_timing_observation(&service.path, &event_id, &observation)?
+    };
     let mut state = service.state.lock().await;
     if !duplicate {
         state
@@ -2300,6 +2545,71 @@ fn persist_exit_timing_observation(
         )
     })?;
     Ok(inserted == 0)
+}
+
+fn persist_exit_timing_observation_revision(
+    path: &Path,
+    event_id: &str,
+    observation: &serde_json::Value,
+    expected_previous_revision: u64,
+) -> Result<bool, (StatusCode, String)> {
+    let mut connection =
+        open_state_db(path).map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    let transaction = connection
+        .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let current_payload: String = transaction
+        .query_row(
+            "SELECT payload FROM learning_exit_timing_observations WHERE id=?1",
+            [event_id],
+            |row| row.get(0),
+        )
+        .map_err(|error| (StatusCode::CONFLICT, error.to_string()))?;
+    let current_revision = serde_json::from_str::<serde_json::Value>(&current_payload)
+        .ok()
+        .and_then(|payload| payload["observation_revision"].as_u64())
+        .unwrap_or(1);
+    let incoming_revision = observation["observation_revision"].as_u64().unwrap_or(1);
+    if current_revision >= incoming_revision {
+        transaction
+            .commit()
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        return Ok(true);
+    }
+    if current_revision != expected_previous_revision {
+        return Err((
+            StatusCode::CONFLICT,
+            format!(
+                "exit-timing observation revision changed: expected {expected_previous_revision}, found {current_revision}"
+            ),
+        ));
+    }
+    let payload = serde_json::to_string(observation)
+        .map_err(|error| (StatusCode::BAD_REQUEST, error.to_string()))?;
+    let updated = transaction
+        .execute(
+            "UPDATE learning_exit_timing_observations SET payload=?1 WHERE id=?2",
+            rusqlite::params![payload, event_id],
+        )
+        .map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("could not durably update exit-timing observation revision: {error}"),
+            )
+        })?;
+    if updated != 1 {
+        return Err((
+            StatusCode::CONFLICT,
+            format!("exit-timing revision update affected {updated} durable row(s)"),
+        ));
+    }
+    transaction.commit().map_err(|error| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("could not commit exit-timing observation revision: {error}"),
+        )
+    })?;
+    Ok(false)
 }
 
 async fn get_strategy_replays(State(service): State<ServiceState>) -> Json<Vec<StrategyReplayJob>> {
@@ -4067,6 +4377,8 @@ mod tests {
         let event_id = "exit-timing-durable-retry-event";
         let observation = serde_json::json!({
             "event_id": event_id,
+            "observation_revision": 1,
+            "horizon_ms": 60 * 60 * 1_000,
             "symbol": "BTC-USDT",
             "strategy": "live-momentum",
             "exit_return_percent": 0.2,
@@ -4099,6 +4411,25 @@ mod tests {
             .unwrap();
 
         assert!(!persist_exit_timing_observation(&path, event_id, &observation).unwrap());
+
+        let mut longer_horizon_revision = observation.clone();
+        longer_horizon_revision["observation_revision"] = serde_json::json!(2);
+        longer_horizon_revision["horizon_ms"] = serde_json::json!(2 * 86_400_000_u64);
+        persist_exit_timing_observation_revision(&path, event_id, &longer_horizon_revision, 1)
+            .unwrap();
+        let connection = open_state_db(&path).unwrap();
+        let (row_count, persisted_revision): (i64, i64) = connection
+            .query_row(
+                "SELECT COUNT(*),MAX(CAST(json_extract(payload,'$.observation_revision') AS INTEGER)) FROM learning_exit_timing_observations WHERE id=?1",
+                [event_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            row_count, 1,
+            "horizon revisions retain one effective event ID"
+        );
+        assert_eq!(persisted_revision, 2);
 
         let old_id = "older-exit-timing-event-outside-working-set";
         let connection = open_state_db(&path).unwrap();

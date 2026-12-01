@@ -42,6 +42,29 @@ fn provenance_selected_percent(position: &TraderPosition, parameter: &str) -> Op
         .filter(|value| value.is_finite())
 }
 
+fn activity_exit_parameter_provenance(position: &TraderPosition) -> Option<serde_json::Value> {
+    let mut provenance = position.exit_parameter_provenance.clone()?;
+    if let Some(profit_protection) = provenance
+        .get_mut("profit_protection")
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        if let Some(activation_price) = profit_protection_activation_price(position) {
+            profit_protection.insert(
+                "activation_price".into(),
+                serde_json::json!(activation_price),
+            );
+            profit_protection.insert(
+                "activation_price_basis".into(),
+                serde_json::json!("net_return_after_entry_and_profit_exit_fees"),
+            );
+        } else {
+            profit_protection.remove("activation_price");
+            profit_protection.remove("activation_price_basis");
+        }
+    }
+    Some(provenance)
+}
+
 fn initial_risk_evidence_status(position: &TraderPosition, symbol: &str) -> &'static str {
     let Some(reference) = position.initial_risk_reference.as_ref() else {
         return "unavailable";
@@ -436,9 +459,489 @@ fn build_closed_ledger_rows(
     rows
 }
 
+fn attach_closed_excursion_summaries(
+    rows: &mut [serde_json::Value],
+    summaries: &BTreeMap<String, serde_json::Value>,
+    pending_observations: &BTreeMap<String, u64>,
+) {
+    for row in rows.iter_mut().filter(|row| row["status"] == "Closed") {
+        let trade_id = row["provenance"]["tradeId"].as_str().map(str::to_owned);
+        let Some(trade_id) = trade_id.filter(|trade_id| !trade_id.trim().is_empty()) else {
+            row["grossMfePercent"] = serde_json::Value::Null;
+            row["grossMaePercent"] = serde_json::Value::Null;
+            row["lifetimeExcursionEvidence"] = serde_json::json!({
+                "complete":false,
+                "missing_reasons":["canonical_trade_id_missing"]
+            });
+            row["extendedObservation"] = serde_json::json!({
+                "status":"unavailable",
+                "sampleCount":0,
+                "complete":false,
+                "missingReasons":["canonical_trade_id_missing"]
+            });
+            continue;
+        };
+        let Some(summary) = summaries.get(&trade_id) else {
+            row["grossMfePercent"] = serde_json::Value::Null;
+            row["grossMaePercent"] = serde_json::Value::Null;
+            row["lifetimeExcursionEvidence"] = serde_json::json!({
+                "complete":false,
+                "missing_reasons":["lifetime_excursion_summary_not_persisted"]
+            });
+            row["extendedObservation"] = serde_json::json!({
+                "status":"unavailable",
+                "sampleCount":0,
+                "complete":false,
+                "missingReasons":["lifetime_excursion_summary_not_persisted"]
+            });
+            continue;
+        };
+        let evidence = &summary["lifetime_excursion_evidence"];
+        row["grossMfePercent"] = evidence["gross_mfe_percent"].clone();
+        row["grossMaePercent"] = evidence["gross_mae_percent"].clone();
+        row["lifetimeExcursionEvidence"] = evidence.clone();
+        let stored_status = summary["extended_observation"]["status"]
+            .as_str()
+            .unwrap_or("unavailable");
+        let pending_count = pending_observations.get(&trade_id).copied();
+        let (status, missing_reason) = match (stored_status, pending_count) {
+            ("complete", _) => ("complete", None),
+            (_, Some(count)) if count > 0 => ("collecting", Some("post_exit_observation_pending")),
+            (_, Some(_)) => ("pending", Some("post_exit_observation_pending")),
+            ("interrupted", _) => ("interrupted", Some("post_exit_observation_interrupted")),
+            ("collecting", _) => ("interrupted", Some("post_exit_observation_not_rescheduled")),
+            _ => ("unavailable", Some("post_exit_observation_unavailable")),
+        };
+        let mut missing_reasons = summary["extended_observation"]["missing_reasons"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        if let Some(reason) = missing_reason {
+            if !missing_reasons.iter().any(|item| item == reason) {
+                missing_reasons.push(serde_json::json!(reason));
+            }
+        }
+        row["extendedObservation"] = serde_json::json!({
+            "status":status,
+            "sampleCount":summary["extended_observation"]["sample_count"],
+            "complete":status == "complete",
+            "missingReasons":missing_reasons
+        });
+    }
+}
+
+fn attach_live_extended_observations(
+    rows: &mut [serde_json::Value],
+    observations: &BTreeMap<String, serde_json::Value>,
+) {
+    for row in rows.iter_mut().filter(|row| row["status"] == "Closed") {
+        row["learningIngestion"] = serde_json::json!({
+            "status":"unavailable",
+            "missingReason":"no_post_exit_observation_record"
+        });
+        let Some(trade_id) = row["provenance"]["tradeId"].as_str() else {
+            continue;
+        };
+        let Some(observation) = observations.get(trade_id) else {
+            continue;
+        };
+        let metrics = &observation["extended_excursion"];
+        let mut path = observation["pre_exit_price_path"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        path.extend(
+            observation["price_path"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default(),
+        );
+        path.sort_by_key(|sample| sample["timestamp"].as_u64().unwrap_or_default());
+        path.dedup_by(|left, right| left["timestamp"] == right["timestamp"]);
+        let required_timestamps = [
+            observation["exit_timestamp_ms"].as_u64(),
+            row["lifetimeExcursionEvidence"]["gross_mfe_at_ms"].as_u64(),
+            row["lifetimeExcursionEvidence"]["gross_mae_at_ms"].as_u64(),
+            metrics["gross_mfe_at_ms"].as_u64(),
+            metrics["gross_mae_at_ms"].as_u64(),
+            metrics["net_mfe_at_ms"].as_u64(),
+            metrics["net_mae_at_ms"].as_u64(),
+        ];
+        const MAX_PATH_POINTS: usize = 240;
+        let stride = path.len().div_ceil(MAX_PATH_POINTS).max(1);
+        let sampled = path
+            .iter()
+            .enumerate()
+            .filter(|(index, sample)| {
+                index % stride == 0
+                    || *index + 1 == path.len()
+                    || required_timestamps
+                        .iter()
+                        .flatten()
+                        .any(|timestamp| sample["timestamp"].as_u64() == Some(*timestamp))
+            })
+            .map(|(_, sample)| sample.clone())
+            .collect::<Vec<_>>();
+        let exit_timestamp_ms = observation["exit_timestamp_ms"].as_u64();
+        let status = observation["collection_status"]
+            .as_str()
+            .unwrap_or_else(|| {
+                if observation["price_path_evidence"]["complete"].as_bool() == Some(true) {
+                    "complete"
+                } else if observation["observed_at_ms"].as_u64().is_some() {
+                    "interrupted"
+                } else {
+                    "collecting"
+                }
+            });
+        row["extendedMfePercent"] = metrics["net_mfe_percent"].clone();
+        row["extendedMaePercent"] = metrics["net_mae_percent"].clone();
+        row["extendedGrossMfePercent"] = metrics["gross_mfe_percent"].clone();
+        row["extendedGrossMaePercent"] = metrics["gross_mae_percent"].clone();
+        row["extendedExcursionEvidence"] = metrics.clone();
+        row["continuousPricePath"] = serde_json::json!({
+            "side":observation["side"],
+            "entryPrice":observation["entry_context"]["average_price"],
+            "entryTimestampMs":observation["entry_context"]["timestamp_ms"],
+            "exitPrice":observation["exit_price"],
+            "exitTimestampMs":exit_timestamp_ms,
+            "direction":observation["direction"],
+            "quotes":sampled,
+            "originalMfeAtMs":row["lifetimeExcursionEvidence"]["gross_mfe_at_ms"],
+            "originalMaeAtMs":row["lifetimeExcursionEvidence"]["gross_mae_at_ms"],
+            "extendedMfeAtMs":metrics["net_mfe_at_ms"],
+            "extendedMaeAtMs":metrics["net_mae_at_ms"],
+            "resolution":"sampled_executable_side"
+        });
+        row["extendedObservation"] = serde_json::json!({
+            "status":status,
+            "sampleCount":metrics["sample_count"],
+            "elapsedMs":observation["elapsed_observation_ms"],
+            "targetHorizonMs":observation["target_horizon_ms"].as_u64()
+                .or_else(|| observation["horizon_ms"].as_u64()),
+            "progressPercent":observation["collection_progress_percent"],
+            "complete":status == "complete",
+            "missingReasons":observation["price_path_evidence"]["missing_reasons"]
+                .as_array().cloned().unwrap_or_default(),
+            "netStatus":metrics["net_status"],
+            "netMissingReason":metrics["net_missing_reason"]
+        });
+        let delivery_status = observation["delivery_status"].as_str().unwrap_or_else(|| {
+            if status == "complete" { "pending" } else { "not_ready" }
+        });
+        row["learningIngestion"] = serde_json::json!({
+            "status":delivery_status,
+            "eventId":observation["event_id"],
+            "missingReason":if delivery_status == "unavailable" {
+                observation["learning_delivery_missing_reason"].clone()
+            } else {
+                serde_json::Value::Null
+            }
+        });
+    }
+}
+
+/// Reconciles excursion and Learning coverage over position summaries only.
+/// Fill-detail rows are intentionally excluded: they are components of a
+/// position, not additional closed positions.
+fn closed_population_excursion_coverage(
+    rows: &[serde_json::Value],
+    as_of_ms: u64,
+) -> serde_json::Value {
+    let mut population = BTreeMap::<String, &serde_json::Value>::new();
+    for row in rows.iter().filter(|row| {
+        row["status"] == "Closed"
+            && row["closedAt"]
+                .as_u64()
+                .is_none_or(|closed_at_ms| closed_at_ms <= as_of_ms)
+            && row["rowId"]
+                .as_str()
+                .is_some_and(|row_id| row_id.starts_with("ledger-summary:"))
+    }) {
+        let identity = row["provenance"]["tradeId"]
+            .as_str()
+            .filter(|trade_id| !trade_id.trim().is_empty())
+            .map(|trade_id| format!("trade:{trade_id}"))
+            .or_else(|| {
+                row["rowId"]
+                    .as_str()
+                    .filter(|row_id| !row_id.trim().is_empty())
+                    .map(|row_id| format!("row:{row_id}"))
+            });
+        if let Some(identity) = identity {
+            population.entry(identity).or_insert(row);
+        }
+    }
+
+    let mut eligible = 0_u64;
+    let mut ineligible = 0_u64;
+    let mut missing_closed_timestamp = 0_u64;
+    let mut lifetime_complete = 0_u64;
+    let mut extended_complete = 0_u64;
+    let mut learning = BTreeMap::<String, u64>::from([
+        ("pending".to_owned(), 0),
+        ("acknowledged".to_owned(), 0),
+        ("rejected".to_owned(), 0),
+        ("unavailable".to_owned(), 0),
+    ]);
+    let mut missing_reasons = BTreeMap::<String, u64>::new();
+    let mut overflow_missing_reason_count = 0_u64;
+    let mut source_coverage = BTreeMap::<String, u64>::new();
+
+    for row in population.values() {
+        if row["closedAt"].as_u64().is_none() {
+            missing_closed_timestamp += 1;
+        }
+        let trade_id_present = row["provenance"]["tradeId"]
+            .as_str()
+            .is_some_and(|trade_id| !trade_id.trim().is_empty());
+        let lifetime = &row["lifetimeExcursionEvidence"];
+        let lifetime_valid = lifetime["complete"].as_bool() == Some(true)
+            && lifetime["gross_mfe_percent"].as_f64().is_some_and(f64::is_finite)
+            && lifetime["gross_mae_percent"].as_f64().is_some_and(f64::is_finite)
+            && lifetime["gross_mfe_at_ms"].as_u64().is_some()
+            && lifetime["gross_mae_at_ms"].as_u64().is_some();
+        if lifetime_valid {
+            eligible += 1;
+            lifetime_complete += 1;
+        } else {
+            ineligible += 1;
+        }
+
+        let extended = &row["extendedObservation"];
+        if extended["complete"].as_bool() == Some(true) {
+            extended_complete += 1;
+        }
+        let learning_status = row["learningIngestion"]["status"]
+            .as_str()
+            .unwrap_or("unavailable");
+        let bucket = match learning_status {
+            "acknowledged" | "acked" | "delivered" => "acknowledged",
+            "rejected" | "permanent_rejection" => "rejected",
+            "pending" | "queued" | "retrying" => "pending",
+            _ => "unavailable",
+        };
+        *learning.entry(bucket.to_owned()).or_default() += 1;
+
+        let mut reasons = BTreeSet::new();
+        if !trade_id_present {
+            reasons.insert("canonical_trade_id_missing".to_owned());
+        }
+        if row["closedAt"].as_u64().is_none() {
+            reasons.insert("closed_timestamp_missing".to_owned());
+        }
+        if !lifetime_valid {
+            if let Some(items) = lifetime["missing_reasons"].as_array() {
+                reasons.extend(items.iter().filter_map(|item| item.as_str().map(str::to_owned)));
+            }
+            if reasons.is_empty() {
+                reasons.insert("lifetime_excursion_incomplete_or_invalid".to_owned());
+            }
+        }
+        if extended["complete"].as_bool() != Some(true) {
+            if let Some(items) = extended["missingReasons"].as_array() {
+                reasons.extend(items.iter().filter_map(|item| item.as_str().map(str::to_owned)));
+            }
+        }
+        if bucket == "unavailable" {
+            let reason = row["learningIngestion"]["missingReason"]
+                .as_str()
+                .filter(|reason| !reason.trim().is_empty())
+                .unwrap_or("learning_ingestion_status_unavailable");
+            reasons.insert(reason.to_owned());
+        }
+        for reason in reasons {
+            let reason = if reason.len() > 96 {
+                format!("{}…", reason.chars().take(96).collect::<String>())
+            } else {
+                reason
+            };
+            if missing_reasons.contains_key(&reason) || missing_reasons.len() < 64 {
+                *missing_reasons.entry(reason).or_default() += 1;
+            } else {
+                overflow_missing_reason_count += 1;
+            }
+        }
+
+        let source = if !trade_id_present {
+            "legacy_without_canonical_trade_id"
+        } else if lifetime_valid {
+            "persisted_complete_lifetime_excursion"
+        } else {
+            "canonical_trade_without_complete_excursion"
+        };
+        *source_coverage.entry(source.to_owned()).or_default() += 1;
+    }
+
+    let total = population.len() as u64;
+    serde_json::json!({
+        "schemaVersion":1,
+        "asOfMs":as_of_ms,
+        "freshness":{"state":"fresh","generatedAtMs":as_of_ms,"ageMs":0},
+        "cutoff":{
+            "population":"closed ledger summary rows in this activity snapshot",
+            "closedAtBeforeOrAtMs":as_of_ms,
+            "futureClosedAtRows":"excluded",
+            "missingClosedAtRows":"included_and_counted_as_missing",
+            "denominator":"unique canonical trade IDs, with row ID fallback for legacy positions"
+        },
+        "population":{
+            "totalClosed":total,
+            "eligible":eligible,
+            "ineligible":ineligible,
+            "closedTimestampMissing":missing_closed_timestamp,
+            "eligibilityBasis":"complete finite gross MFE/MAE with authoritative extrema timestamps",
+            "reconciles":eligible + ineligible == total
+        },
+        "excursion":{
+            "lifetimeComplete":lifetime_complete,
+            "extendedComplete":extended_complete,
+            "missingReasonCounts":missing_reasons,
+            "overflowMissingReasonCount":overflow_missing_reason_count
+        },
+        "learningIngestion":learning,
+        "sourceCoverage":source_coverage
+    })
+}
+
 #[cfg(test)]
 mod closed_ledger_rows_tests {
     use super::*;
+
+    #[test]
+    fn closed_population_excursion_coverage_reconciles_unique_positions_and_learning_states() {
+        let rows = vec![
+            serde_json::json!({
+                "rowId":"ledger-summary:position-a",
+                "status":"Closed",
+                "provenance":{"tradeId":"trade-a"},
+                "lifetimeExcursionEvidence":{
+                    "complete":true,"gross_mfe_percent":0.8,"gross_mae_percent":-0.3,
+                    "gross_mfe_at_ms":110,"gross_mae_at_ms":120
+                },
+                "extendedObservation":{"complete":true,"missingReasons":[]},
+                "learningIngestion":{"status":"acknowledged"}
+            }),
+            // Fill rows must never inflate the denominator.
+            serde_json::json!({
+                "rowId":"ledger-trade:fill-a",
+                "status":"Closed",
+                "provenance":{"tradeId":"trade-a"}
+            }),
+            // Duplicate summaries for one canonical trade count once.
+            serde_json::json!({
+                "rowId":"ledger-summary:duplicate-a",
+                "status":"Closed",
+                "provenance":{"tradeId":"trade-a"}
+            }),
+            serde_json::json!({
+                "rowId":"ledger-summary:position-b",
+                "status":"Closed",
+                "provenance":{"tradeId":"trade-b"},
+                "lifetimeExcursionEvidence":{
+                    "complete":false,"missing_reasons":["authoritative_path_missing"]
+                },
+                "extendedObservation":{"complete":false,"missingReasons":["post_exit_not_recorded"]},
+                "learningIngestion":{"status":"pending"}
+            }),
+            serde_json::json!({
+                "rowId":"ledger-summary:legacy",
+                "status":"Closed",
+                "provenance":{"tradeId":null},
+                "lifetimeExcursionEvidence":{
+                    "complete":false,"missing_reasons":["canonical_trade_id_missing"]
+                },
+                "extendedObservation":{"complete":false,"missingReasons":[]},
+                "learningIngestion":{"status":"unavailable","missingReason":"no_learning_record"}
+            }),
+        ];
+
+        let summary = closed_population_excursion_coverage(&rows, 2_000);
+        assert_eq!(summary["asOfMs"], 2_000);
+        assert_eq!(summary["freshness"]["state"], "fresh");
+        assert_eq!(summary["population"]["totalClosed"], 3);
+        assert_eq!(summary["population"]["eligible"], 1);
+        assert_eq!(summary["population"]["ineligible"], 2);
+        assert_eq!(summary["population"]["reconciles"], true);
+        assert_eq!(summary["excursion"]["lifetimeComplete"], 1);
+        assert_eq!(summary["excursion"]["extendedComplete"], 1);
+        assert_eq!(summary["learningIngestion"]["acknowledged"], 1);
+        assert_eq!(summary["learningIngestion"]["pending"], 1);
+        assert_eq!(summary["learningIngestion"]["unavailable"], 1);
+        assert_eq!(summary["learningIngestion"]["rejected"], 0);
+        assert_eq!(summary["excursion"]["missingReasonCounts"]["authoritative_path_missing"], 1);
+        assert_eq!(summary["excursion"]["missingReasonCounts"]["no_learning_record"], 1);
+    }
+
+    #[test]
+    fn live_extended_excursion_updates_do_not_mutate_original_closed_excursions() {
+        let mut rows = vec![serde_json::json!({
+            "status":"Closed",
+            "grossMfePercent":0.65,
+            "grossMaePercent":-0.12,
+                "lifetimeExcursionEvidence":{"gross_mfe_at_ms":1201,"gross_mae_at_ms":1203},
+            "provenance":{"tradeId":"trade-live"}
+        })];
+        let observations = BTreeMap::from([(
+            "trade-live".to_owned(),
+            serde_json::json!({
+                "collection_status":"collecting",
+                "delivery_status":"acknowledged",
+                "event_id":"exit-timing:trade-live",
+                "elapsed_observation_ms":12_000,
+                "target_horizon_ms":60_000,
+                "collection_progress_percent":20.0,
+                "exit_timestamp_ms":1500,
+                "exit_price":100.2,
+                "side":"sell",
+                "direction":1.0,
+                "entry_context":{"average_price":100.0,"timestamp_ms":1000},
+                "extended_excursion":{
+                    "net_mfe_percent":0.92,"net_mae_percent":-0.18,
+                    "net_mfe_at_ms":1800,"net_mae_at_ms":1900,
+                    "potential_missed_profit_percent":0.71,"avoided_loss_percent":0.12,
+                    "net_status":"source_costed","sample_count":12
+                },
+                "pre_exit_price_path":(0..300).map(|index| serde_json::json!({
+                    "timestamp":1000 + index,
+                    "bid":100.0 + index as f64 / 100.0,
+                    "ask":100.01 + index as f64 / 100.0
+                })).collect::<Vec<_>>(),
+                "price_path":[{"timestamp":1800,"bid":100.92,"ask":100.93}],
+                "price_path_evidence":{"missing_reasons":[]}
+            }),
+        )]);
+        attach_live_extended_observations(&mut rows, &observations);
+        assert_eq!(rows[0]["grossMfePercent"], 0.65);
+        assert_eq!(rows[0]["grossMaePercent"], -0.12);
+        let quotes = rows[0]["continuousPricePath"]["quotes"].as_array().unwrap();
+        assert!(quotes.iter().any(|quote| quote["timestamp"] == 1201));
+        assert!(quotes.iter().any(|quote| quote["timestamp"] == 1203));
+        assert_eq!(rows[0]["continuousPricePath"]["originalMfeAtMs"], 1201);
+        assert_eq!(rows[0]["continuousPricePath"]["originalMaeAtMs"], 1203);
+        assert_eq!(rows[0]["extendedMfePercent"], 0.92);
+        assert_eq!(rows[0]["extendedMaePercent"], -0.18);
+        assert_eq!(rows[0]["extendedObservation"]["status"], "collecting");
+        assert_eq!(rows[0]["extendedObservation"]["progressPercent"], 20.0);
+        assert_eq!(rows[0]["learningIngestion"]["status"], "acknowledged");
+        assert!(quotes.len() <= 240);
+        assert_eq!(rows[0]["continuousPricePath"]["originalMfeAtMs"], 1201);
+        assert_eq!(rows[0]["continuousPricePath"]["extendedMfeAtMs"], 1800);
+    }
+
+    #[test]
+    fn closed_row_without_learning_record_has_explicit_ingestion_gap() {
+        let mut rows = vec![serde_json::json!({
+            "status":"Closed",
+            "provenance":{"tradeId":"historical-no-learning-record"}
+        })];
+        attach_live_extended_observations(&mut rows, &BTreeMap::new());
+        assert_eq!(rows[0]["learningIngestion"]["status"], "unavailable");
+        assert_eq!(
+            rows[0]["learningIngestion"]["missingReason"],
+            "no_post_exit_observation_record"
+        );
+    }
 
     #[test]
     fn open_strategy_position_exposes_only_its_persisted_lifecycle_identity() {
@@ -496,6 +999,40 @@ mod closed_ledger_rows_tests {
         settings.canonical_lifecycle_links.clear();
         let legacy = snapshot_activity_positions(&settings, 0);
         assert!(legacy.strategy_positions[0].lifecycle.is_none());
+    }
+
+    #[test]
+    fn activity_provenance_exposes_fee_aware_profit_protection_activation_price() {
+        let mut position: TraderPosition = serde_json::from_value(serde_json::json!({
+            "quantity": 1.0,
+            "average_entry_price": 100.0,
+            "entry_fees": 0.10,
+            "realized_pnl": 0.0,
+            "exploratory": true,
+            "strategy_decision": {
+                "strategy_parameters": {
+                    "profit_protection_activation_percent": 0.15
+                }
+            },
+            "exit_parameter_provenance": {
+                "profit_protection": {
+                    "source": "validated_exit_policy",
+                    "activation_percent": 0.15
+                }
+            }
+        }))
+        .unwrap();
+        position.exploratory = true;
+
+        let expected = profit_protection_activation_price(&position).unwrap();
+        let provenance = activity_exit_parameter_provenance(&position).unwrap();
+        let protection = &provenance["profit_protection"];
+
+        assert_eq!(protection["activation_price"].as_f64(), Some(expected));
+        assert_eq!(
+            protection["activation_price_basis"],
+            "net_return_after_entry_and_profit_exit_fees"
+        );
     }
 
     #[test]
@@ -748,10 +1285,11 @@ mod closed_ledger_rows_tests {
         assert!((summary["pnl"].as_f64().unwrap() - 0.8).abs() < 1e-12);
         assert!((summary["totalFees"].as_f64().unwrap() - 0.2).abs() < 1e-12);
         assert_eq!(summary["pnlQuoteCurrency"], "USDT");
-        assert!(rows
-            .iter()
-            .filter(|row| row["ledgerTrade"].is_object())
-            .all(|row| row["provenance"] == *provenance));
+        assert!(
+            rows.iter()
+                .filter(|row| row["ledgerTrade"].is_object())
+                .all(|row| row["provenance"] == *provenance)
+        );
         let entry_fill = rows
             .iter()
             .find(|row| row["rowId"] == "ledger-trade:fill-1")
@@ -851,6 +1389,63 @@ mod closed_ledger_rows_tests {
             external_close_order_for_trade(&wrong_side, &orders, &[7.0]),
             None
         );
+    }
+
+    #[test]
+    fn closed_ledger_rows_expose_persisted_excursions_and_post_exit_state() {
+        let mut rows = vec![serde_json::json!({
+            "status":"Closed",
+            "provenance":{"tradeId":"trade-1"}
+        })];
+        let summaries = BTreeMap::from([(
+            "trade-1".to_owned(),
+            serde_json::json!({
+                "lifetime_excursion_evidence": {
+                    "gross_mfe_percent": 2.5,
+                    "gross_mae_percent": -1.25,
+                    "complete": true,
+                    "missing_reasons": []
+                },
+                "extended_observation": {
+                    "status":"not_recorded",
+                    "sample_count":0,
+                    "complete":false,
+                    "missing_reasons":["post_exit_observations_not_persisted"]
+                }
+            }),
+        )]);
+        attach_closed_excursion_summaries(&mut rows, &summaries, &BTreeMap::new());
+        assert_eq!(rows[0]["grossMfePercent"], 2.5);
+        assert_eq!(rows[0]["grossMaePercent"], -1.25);
+        assert_eq!(rows[0]["lifetimeExcursionEvidence"]["complete"], true);
+        assert_eq!(rows[0]["extendedObservation"]["status"], "unavailable");
+        assert_eq!(
+            rows[0]["extendedObservation"]["missingReasons"][0],
+            "post_exit_observations_not_persisted"
+        );
+    }
+
+    #[test]
+    fn closed_ledger_rows_report_pending_or_collecting_post_exit_observation() {
+        let mut rows = vec![serde_json::json!({
+            "status":"Closed",
+            "provenance":{"tradeId":"trade-2"}
+        })];
+        let summaries = BTreeMap::from([(
+            "trade-2".to_owned(),
+            serde_json::json!({
+                "lifetime_excursion_evidence":{"gross_mfe_percent":null,"gross_mae_percent":null},
+                "extended_observation":{"status":"not_recorded","sample_count":0,"complete":false,"missing_reasons":[]}
+            }),
+        )]);
+        attach_closed_excursion_summaries(
+            &mut rows,
+            &summaries,
+            &BTreeMap::from([("trade-2".to_owned(), 3)]),
+        );
+        assert_eq!(rows[0]["extendedObservation"]["status"], "collecting");
+        assert_eq!(rows[0]["extendedObservation"]["sampleCount"], 0);
+        assert_eq!(rows[0]["extendedObservation"]["complete"], false);
     }
 }
 
@@ -984,12 +1579,14 @@ fn snapshot_activity_positions(settings: &Settings, today_start: u64) -> Activit
                         entry_order_types: if position.entry_order_types.is_empty()
                             && !position.entry_order_type.is_empty()
                         {
-                            vec![position
-                                .entry_order_type
-                                .split(" · ")
-                                .next()
-                                .unwrap_or(&position.entry_order_type)
-                                .to_owned()]
+                            vec![
+                                position
+                                    .entry_order_type
+                                    .split(" · ")
+                                    .next()
+                                    .unwrap_or(&position.entry_order_type)
+                                    .to_owned(),
+                            ]
                         } else {
                             position.entry_order_types.clone()
                         },
@@ -1038,7 +1635,7 @@ fn snapshot_activity_positions(settings: &Settings, today_start: u64) -> Activit
                             .as_ref()
                             .and_then(|provenance| provenance.get("exit_policy_as_of_ms"))
                             .and_then(serde_json::Value::as_u64),
-                        exit_parameter_provenance: position.exit_parameter_provenance.clone(),
+                        exit_parameter_provenance: activity_exit_parameter_provenance(position),
                         protective_barrier: None,
                         protective_barrier_ids: position
                             .protective_stops

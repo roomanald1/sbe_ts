@@ -967,6 +967,127 @@ async fn learning_json_request(
     (status, value)
 }
 
+#[tokio::test]
+async fn fee_complete_learning_optimizer_snapshot_changes_autotrader_decision_parameters() {
+    let snapshot_json = learning::test_support::fee_complete_exit_policy_decision_snapshot().await;
+    let snapshot: strategy::LearnedProfileSnapshot = serde_json::from_value(snapshot_json.clone())
+        .expect("Learning returns the production snapshot DTO");
+    let policy = snapshot
+        .exit_protection_policies
+        .iter()
+        .find(|policy| {
+            policy.symbol == "BTC-USDT"
+                && policy.strategy == "live-momentum"
+                && policy.profile_id.as_deref() == Some("synthetic-profile-v1")
+        })
+        .cloned()
+        .unwrap_or_else(|| {
+            panic!("fee-complete evidence has no published policy; snapshot={snapshot_json}")
+        });
+    assert_eq!(policy.sample_count, 40);
+    assert!(policy.stop_loss_percent.is_some() || policy.take_profit_percent.is_some());
+    assert!(
+        valid_exit_protection_policy(&policy, current_time_ms()),
+        "Learning-generated policy must satisfy the unchanged AutoTrader validation gates: {policy:?}"
+    );
+
+    let state = benchmark_precomputed_ingress_state("learning-excursion-policy-handoff");
+    let api = AutoTraderSocketApi::for_test_state(state.clone());
+    api.apply_learning_snapshot(snapshot).await;
+    let settings = state.settings.lock().await.clone();
+    let stored = settings
+        .learned_exit_protection_policies
+        .get(&exit_protection_policy_key(
+            "BTC-USDT",
+            "live-momentum",
+            "synthetic-profile-v1",
+            1,
+        ))
+        .expect("AutoTrader's production snapshot consumer stores the validated policy");
+    assert_eq!(stored.sample_count, 40);
+    assert_eq!(stored.stop_loss_percent, policy.stop_loss_percent);
+    assert_eq!(stored.take_profit_percent, policy.take_profit_percent);
+    persist_settings_snapshot(&state.settings_path, &settings)
+        .expect("validated Learning policy is persisted with AutoTrader settings");
+    let restored = read_settings_database(&state.settings_path)
+        .expect("AutoTrader policy database can be reopened")
+        .expect("persisted settings exist");
+    let restored_policy = restored
+        .learned_exit_protection_policies
+        .get(&exit_protection_policy_key(
+            "BTC-USDT",
+            "live-momentum",
+            "synthetic-profile-v1",
+            1,
+        ))
+        .expect("recovered settings preserve the optimizer output");
+    assert_eq!(restored_policy.sample_count, 40);
+    assert_eq!(restored_policy.stop_loss_percent, policy.stop_loss_percent);
+    let _ = std::fs::remove_file(&state.settings_path);
+    let _ = std::fs::remove_file(state.settings_path.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(state.settings_path.with_extension("sqlite-shm"));
+
+    let mut signal = profile_exit_signal("BTC-USDT", "live-momentum", current_time_ms());
+    inject_learned_parameters(&restored, &mut signal);
+    let decision = signal
+        .strategy_decision
+        .as_ref()
+        .expect("decision metadata is present");
+    assert_eq!(decision["exit_policy_profile_id"], "synthetic-profile-v1");
+    assert_eq!(decision["exit_policy_profile_version"], 1);
+    let parameters = signal_strategy_parameters(&signal);
+    if let Some(stop) = policy.stop_loss_percent {
+        assert_eq!(parameters["stop_loss_percent"], stop);
+    }
+    if let Some(target) = policy.take_profit_percent {
+        assert_eq!(parameters["take_profit_percent"], target);
+    }
+
+    let negative_json =
+        learning::test_support::fee_complete_negative_exit_policy_decision_snapshot().await;
+    let negative: strategy::LearnedProfileSnapshot =
+        serde_json::from_value(negative_json).expect("negative Learning snapshot is typed");
+    assert!(negative.exit_protection_policies.is_empty());
+    assert!(negative.exit_policy_assessments.iter().any(|assessment| {
+        assessment.profile_id.as_deref() == Some("synthetic-profile-v1")
+            && assessment.status == "candidate_rejected"
+            && !assessment.metrics.promotion_eligible
+    }));
+    let negative_profile = negative
+        .profiles
+        .iter()
+        .find(|profile| profile.profile_id == "synthetic-profile-v1")
+        .expect("the baseline profile remains in the Learning snapshot")
+        .clone();
+    let negative_state = benchmark_precomputed_ingress_state("learning-excursion-negative-handoff");
+    let negative_api = AutoTraderSocketApi::for_test_state(negative_state.clone());
+    negative_api.apply_learning_snapshot(negative).await;
+    let negative_settings = negative_state.settings.lock().await.clone();
+    assert!(
+        negative_settings
+            .learned_exit_protection_policies
+            .is_empty()
+    );
+    let mut negative_signal = profile_exit_signal("BTC-USDT", "live-momentum", current_time_ms());
+    inject_learned_parameters(&negative_settings, &mut negative_signal);
+    let rejected_parameters = signal_strategy_parameters(&negative_signal);
+    assert_eq!(
+        rejected_parameters["stop_loss_percent"],
+        negative_profile.parameters["stop_loss_percent"]
+    );
+    assert_eq!(
+        rejected_parameters["take_profit_percent"],
+        negative_profile.parameters["take_profit_percent"]
+    );
+    assert!(
+        negative_signal
+            .strategy_decision
+            .as_ref()
+            .is_none_or(|decision| decision.get("exit_policy_profile_id").is_none()),
+        "negative holdout evidence must not change a subsequent AutoTrader decision"
+    );
+}
+
 struct AutoTraderEndpointRestore(Option<std::ffi::OsString>);
 
 impl Drop for AutoTraderEndpointRestore {
@@ -3149,7 +3270,10 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
 
     let account_wait_diagnostic = Arc::new(StdMutex::new((None, None)));
     let diagnostic_for_poll = Arc::clone(&account_wait_diagnostic);
-    let account_before_exit = tokio::time::timeout(Duration::from_secs(5), async {
+    // Allow the asynchronous PM market-mark poller multiple source cycles to
+    // refresh after the maker fill. The valuation itself remains gated by the
+    // production 5s executable-mark freshness check in Position Management.
+    let account_before_exit = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
             match crate::service_rpc::position_get("/positions/account").await {
                 Ok(account) => {
@@ -3197,6 +3321,16 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         }
     };
     assert_eq!(account_before_exit["equity_available"], true);
+
+    run_trade_price_path_sampling(&state)
+        .await
+        .expect("the production active-position sampler captures a fresh executable observation");
+    assert!(
+        state.settings.lock().await.strategy_positions["BTC-USDT"]["live-momentum"]
+            .price_path_event_sample_count
+            > 0,
+        "a newly opened strict position begins accumulating source-identified excursion observations"
+    );
 
     let protected_hold = maybe_exit_auto_position(&state).await.unwrap();
     assert!(
@@ -3613,6 +3747,15 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         (tracker_exit_at_ms..=tracker_observe_at_ms).contains(&tracker_next_sample_at_ms),
         "post-exit sampling stays within the closed trade horizon: exit={tracker_exit_at_ms}, next={tracker_next_sample_at_ms}, deadline={tracker_observe_at_ms}"
     );
+    assert_eq!(
+        tracker_next_sample_at_ms,
+        tracker_exit_at_ms + 100,
+        "every terminal exit schedules the first 100ms post-close observation"
+    );
+    assert_eq!(
+        post_exit_tracker["required_checkpoint_offsets_ms"],
+        serde_json::json!([100, 500, 1_000, 5_000])
+    );
     let mut last_post_exit_mark_error = None;
     let sampled_mark = tokio::time::timeout(Duration::from_secs(8), async {
         loop {
@@ -3783,6 +3926,40 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     assert_eq!(
         restarted_tracker["observe_at_ms"], tracker_observe_at_ms,
         "restart preserves the original observation horizon instead of restarting the clock"
+    );
+
+    let closed_excursion_summary = {
+        let database_path = settings_database_path(&sqlite_path);
+        persist_durable_settings_snapshot(&database_path, &durable_sampled_settings)
+            .expect("the production settings database path persists the closed excursion summary");
+        read_closed_trade_excursion_summaries(&database_path, &[identity.trade_id.clone()])
+            .expect("closed trade excursion summaries read from the exact AutoTrader SQLite store")
+    };
+    let mut closed_activity_row = vec![serde_json::json!({
+        "status":"Closed",
+        "provenance":{"tradeId":identity.trade_id}
+    })];
+    attach_closed_excursion_summaries(
+        &mut closed_activity_row,
+        &closed_excursion_summary,
+        &BTreeMap::from([(identity.trade_id.clone(), 1_u64)]),
+    );
+    assert!(closed_activity_row[0]["lifetimeExcursionEvidence"].is_object());
+    assert!(
+        closed_activity_row[0]["grossMfePercent"].is_number(),
+        "persisted trade excursion summary: {closed_excursion_summary:#?}"
+    );
+    assert!(
+        closed_activity_row[0]["grossMaePercent"].is_number(),
+        "persisted trade excursion summary: {closed_excursion_summary:#?}"
+    );
+    assert_eq!(
+        closed_activity_row[0]["extendedObservation"]["status"],
+        "collecting"
+    );
+    assert_eq!(
+        closed_activity_row[0]["extendedObservation"]["sampleCount"], 1,
+        "the Closed Positions projection reads the actual persisted post-exit source sample"
     );
 
     let trades_response = crate::service_rpc::position_request("GET", "/positions/trades", None)
@@ -4741,7 +4918,24 @@ async fn executable_path_restart_and_learning_gate_exclude_interrupted_trade_evi
                 quote_source_epoch: Some("fixture-market-epoch".into()),
                 quote_source_cursor: Some(timestamp),
                 quote_source_record_id: Some(format!("fixture-book-{timestamp}")),
-                fee_schedule_reference: None,
+                fee_schedule_reference: Some(serde_json::json!({
+                    "status":"matched",
+                    "quote_timestamp_ms":timestamp,
+                    "symbol":symbol,
+                    "fee_schedule_id":"fixture-fee-schedule",
+                    "fee_schedule_version":"v1",
+                    "exit_order_class":"taker",
+                    "applied_rate":0.0001,
+                    "fee_currency":"USDT",
+                    "fee_currency_conversion":null,
+                    "schedule_event":fee_schedule.clone()
+                })),
+                quote_currency_fx: None,
+                signed_quantity: Some(1.0),
+                average_entry_price: Some(100.0),
+                remaining_entry_fees: Some(0.01),
+                realized_pnl_before_close: Some(0.0),
+                initial_entry_notional: Some(100.0),
             }
         })
         .collect::<Vec<_>>();
@@ -4920,9 +5114,22 @@ async fn executable_path_restart_and_learning_gate_exclude_interrupted_trade_evi
             < 1e-9
     );
     assert_eq!(
-        complete_audit["price_path_evidence"]["fee_adjusted_mfe_mae_status"],
-        "not_computed_without_path_level_execution_costs",
-        "fixture does not claim unmeasured path-level costs"
+        complete_audit["price_path_evidence"]["net_excursion_status"],
+        "complete_for_source_costed_samples"
+    );
+    assert_eq!(
+        complete_audit["price_path_evidence"]["net_excursion_complete"],
+        true
+    );
+    assert!(
+        complete_audit["price_path_evidence"]["net_executable_mfe_percent"]
+            .as_f64()
+            .is_some()
+    );
+    assert!(
+        complete_audit["price_path_evidence"]["net_executable_mae_percent"]
+            .as_f64()
+            .is_some()
     );
     assert_eq!(complete_audit["realized_r_evidence"]["status"], "complete");
     assert!(

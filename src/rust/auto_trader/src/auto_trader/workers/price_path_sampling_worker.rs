@@ -7,6 +7,70 @@ fn price_path_quote_timestamp_ms(
     source_updated_at_ms.filter(|timestamp| *timestamp > 0 && *timestamp <= observed_at_ms)
 }
 
+fn quote_currency_fx_reference_from_mark(
+    market: &serde_json::Value,
+    currency: &str,
+    quote_timestamp_ms: u64,
+) -> Option<serde_json::Value> {
+    if currency == "USD" {
+        return Some(serde_json::json!({
+            "schema_version":1,
+            "status":"not_required",
+            "currency":"USD",
+            "timestamp_ms":quote_timestamp_ms,
+            "bid":1.0,
+            "ask":1.0,
+            "source_system":"account_currency_identity",
+            "source_epoch":"USD",
+            "source_cursor":1,
+            "source_record_id":"account-currency:USD"
+        }));
+    }
+    let expected_symbol = format!("{currency}-USD");
+    let freshness = &market["symbol_freshness"];
+    let timestamp = market["updated_at_ms"].as_u64()?;
+    let max_age = freshness["max_age_ms"].as_u64()?;
+    let bid = market["bid"].as_f64()?;
+    let ask = market["ask"].as_f64()?;
+    let source_system = market["source_system"].as_str()?;
+    let source_epoch = market["source_epoch"].as_str()?;
+    let source_cursor = market["source_cursor"].as_u64()?;
+    let source_record_id = market["source_record_id"].as_str()?;
+    if market["symbol"].as_str() != Some(expected_symbol.as_str())
+        || freshness["contract_version"].as_u64() != Some(1)
+        || freshness["scope"].as_str() != Some("symbol")
+        || freshness["state"].as_str() != Some("fresh")
+        || timestamp > quote_timestamp_ms
+        || quote_timestamp_ms.saturating_sub(timestamp) > max_age
+        || !bid.is_finite()
+        || bid <= 0.0
+        || !ask.is_finite()
+        || ask < bid
+        || source_system.trim().is_empty()
+        || source_epoch.trim().is_empty()
+        || source_cursor == 0
+        || source_record_id.trim().is_empty()
+    {
+        return None;
+    }
+    Some(serde_json::json!({
+        "schema_version":1,
+        "status":"source_backed",
+        "currency":currency,
+        "symbol":expected_symbol,
+        "timestamp_ms":timestamp,
+        "bid":bid,
+        "ask":ask,
+        "source_updated_at_ms":timestamp,
+        "freshness_max_age_ms":max_age,
+        "source_fresh":true,
+        "source_system":source_system,
+        "source_epoch":source_epoch,
+        "source_cursor":source_cursor,
+        "source_record_id":source_record_id
+    }))
+}
+
 fn fee_schedule_reference_from_snapshot(
     snapshot: &serde_json::Value,
     symbol: &str,
@@ -202,10 +266,17 @@ async fn run_trade_price_path_sampling(
         return Ok(());
     }
 
-    let symbols = positions
+    let mut symbols = positions
         .iter()
         .map(|(symbol, _, _)| symbol.clone())
         .collect::<BTreeSet<_>>();
+    let fx_symbols = positions
+        .iter()
+        .filter_map(|(symbol, _, _)| symbol.rsplit_once('-').map(|(_, quote)| quote))
+        .filter(|quote| *quote != "USD")
+        .map(|quote| format!("{quote}-USD"))
+        .collect::<BTreeSet<_>>();
+    symbols.extend(fx_symbols);
     let mut input_tasks = JoinSet::new();
     for symbol in symbols {
         input_tasks.spawn(async move {
@@ -257,6 +328,17 @@ async fn run_trade_price_path_sampling(
             mark_price_path_source_incomplete(state, &symbol, &strategy_key, &position).await?;
             continue;
         };
+        let quote_currency_fx = symbol
+            .rsplit_once('-')
+            .and_then(|(_, quote)| {
+                if quote == "USD" {
+                    quote_currency_fx_reference_from_mark(&serde_json::Value::Null, quote, quote_timestamp_ms)
+                } else {
+                    marks
+                        .get(&format!("{quote}-USD"))
+                        .and_then(|fx_mark| quote_currency_fx_reference_from_mark(fx_mark, quote, quote_timestamp_ms))
+                }
+            });
         let freshness_contract_version = mark["symbol_freshness"]["contract_version"]
             .as_u64()
             .and_then(|version| u16::try_from(version).ok());
@@ -372,7 +454,22 @@ async fn run_trade_price_path_sampling(
             quote_source_record_id.as_deref(),
             fee_schedule_reference,
         );
-        let mut changed = update.changed || identity_aligned;
+        let mut fx_sample_changed = false;
+        if sample_due {
+            if let Some(sample) = current.price_path.iter_mut().rev().find(|sample| {
+                sample.timestamp == quote_timestamp_ms
+                    && sample.quote_source_system == quote_source_system
+                    && sample.quote_source_epoch == quote_source_epoch
+                    && sample.quote_source_cursor == quote_source_cursor
+                    && sample.quote_source_record_id == quote_source_record_id
+            }) {
+                if sample.quote_currency_fx != quote_currency_fx {
+                    sample.quote_currency_fx = quote_currency_fx;
+                    fx_sample_changed = true;
+                }
+            }
+        }
+        let mut changed = update.changed || identity_aligned || fx_sample_changed;
         if source_fresh != Some(true) && current.price_path_event_metrics_complete {
             current.price_path_event_metrics_complete = false;
             changed = true;
@@ -509,6 +606,29 @@ mod price_path_sampling_identity_tests {
                 None
             );
         }
+    }
+
+    #[test]
+    fn usd_conversion_requires_a_fresh_source_identified_currency_pair_quote() {
+        let mark = serde_json::json!({
+            "symbol":"USDT-USD","bid":0.9998,"ask":1.0002,"updated_at_ms":1_500,
+            "source_system":"paper_exchange.market_data_cache","source_epoch":"fx-epoch",
+            "source_cursor":7,"source_record_id":"fx-quote-7",
+            "symbol_freshness":{"contract_version":1,"scope":"symbol","state":"fresh","max_age_ms":500}
+        });
+        let fx = quote_currency_fx_reference_from_mark(&mark, "USDT", 1_750).unwrap();
+        assert_eq!(fx["status"], "source_backed");
+        assert_eq!(fx["symbol"], "USDT-USD");
+        assert_eq!(fx["timestamp_ms"], 1_500);
+        assert_eq!(fx["bid"], 0.9998);
+        assert_eq!(fx["ask"], 1.0002);
+        assert!(quote_currency_fx_reference_from_mark(&mark, "USDT", 2_001).is_none());
+        assert!(quote_currency_fx_reference_from_mark(&mark, "USDC", 1_750).is_none());
+        assert_eq!(
+            quote_currency_fx_reference_from_mark(&serde_json::Value::Null, "USD", 1_750)
+                .unwrap()["status"],
+            "not_required"
+        );
     }
 
     fn effective_schedule_snapshot(timestamp: u64) -> serde_json::Value {

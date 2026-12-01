@@ -1116,6 +1116,72 @@ function AutoTraderOutcomesComponent({
               : '—',
         minWidth: 150,
       },
+      {
+        headerName: 'Gross MFE',
+        colId: 'gross-mfe',
+        valueGetter: ({ data }) =>
+          data?.executablePricePathEvidence?.grossExecutableMfePercent,
+        valueFormatter: ({ value }) => pct(value),
+        minWidth: 90,
+      },
+      {
+        headerName: 'Gross MAE',
+        colId: 'gross-mae',
+        valueGetter: ({ data }) =>
+          data?.executablePricePathEvidence?.grossExecutableMaePercent,
+        valueFormatter: ({ value }) => pct(value),
+        minWidth: 90,
+      },
+      {
+        headerName: 'Net MFE',
+        colId: 'net-mfe',
+        valueGetter: ({ data }) =>
+          data?.executablePricePathEvidence?.netExecutableMfePercent,
+        valueFormatter: ({ value, data }) =>
+          typeof value === 'number' && Number.isFinite(value)
+            ? pct(value)
+            : (data?.executablePricePathEvidence?.feeAdjustedMfeMaeStatus ??
+              '—'),
+        minWidth: 115,
+      },
+      {
+        headerName: 'Net MAE',
+        colId: 'net-mae',
+        valueGetter: ({ data }) =>
+          data?.executablePricePathEvidence?.netExecutableMaePercent,
+        valueFormatter: ({ value, data }) =>
+          typeof value === 'number' && Number.isFinite(value)
+            ? pct(value)
+            : (data?.executablePricePathEvidence?.feeAdjustedMfeMaeStatus ??
+              '—'),
+        minWidth: 115,
+      },
+      {
+        headerName: 'Extended path',
+        colId: 'extended-path-status',
+        valueGetter: ({ data }) => data?.extendedPathStatus ?? 'unavailable',
+        cellRenderer: ({ data }: { data?: OutcomeGridRow }) => {
+          const status = data?.extendedPathStatus ?? 'unavailable';
+          const reasons = data?.extendedPathMissingReasons ?? [];
+          const label = status[0].toUpperCase() + status.slice(1);
+          const title = reasons.length ? reasons.join('; ') : label;
+          return <span title={title}>{label}</span>;
+        },
+        minWidth: 105,
+      },
+      {
+        headerName: 'Excursion source',
+        colId: 'excursion-source',
+        valueGetter: ({ data }) =>
+          data?.executablePricePathEvidence?.source ?? 'unavailable',
+        valueFormatter: ({ value }) =>
+          value === 'persisted_canonical_summary'
+            ? 'Persisted trade summary'
+            : value === 'exit_audit_fallback'
+              ? 'Exit audit fallback'
+              : 'Unavailable',
+        minWidth: 130,
+      },
       { field: 'symbol', headerName: 'Symbol', minWidth: 100 },
       {
         headerName: 'Live gates',
@@ -1849,6 +1915,12 @@ function AutoTraderOutcomesComponent({
                     'Side',
                     'Quantity',
                     'Entry',
+                    'Gross MFE',
+                    'Gross MAE',
+                    'Net MFE',
+                    'Net MAE',
+                    'Extended path',
+                    'Excursion source',
                     'Pre-fee P&L (USD)',
                     'Fees (USD)',
                     'Net USD',

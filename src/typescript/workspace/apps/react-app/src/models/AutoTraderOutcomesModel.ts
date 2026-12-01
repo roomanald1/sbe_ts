@@ -67,6 +67,9 @@ type RawPricePathEvidence = {
   complete?: boolean;
   gross_executable_mfe_percent?: number | null;
   gross_executable_mae_percent?: number | null;
+  net_executable_mfe_percent?: number | null;
+  net_executable_mae_percent?: number | null;
+  fee_adjusted_mfe_mae_status?: string | null;
   retained_sample_count?: number | null;
   total_sample_count?: number | null;
   source_fresh_sample_count?: number | null;
@@ -119,6 +122,8 @@ export type ExitParameterProvenance = {
   profit_protection?: {
     source?: string | null;
     activation_percent?: number | null;
+    activation_price?: number | null;
+    activation_price_basis?: string | null;
     giveback_percent?: number | null;
     minimum_lock_percent?: number | null;
   } | null;
@@ -169,9 +174,14 @@ export type InitialRiskEvidence = {
 };
 
 export type ExecutablePricePathEvidence = {
+  source?: 'persisted_canonical_summary' | 'exit_audit_fallback';
+  sourceStatus?: string;
   complete?: boolean;
   grossExecutableMfePercent?: number;
   grossExecutableMaePercent?: number;
+  netExecutableMfePercent?: number;
+  netExecutableMaePercent?: number;
+  feeAdjustedMfeMaeStatus?: string;
   retainedSampleCount?: number;
   totalSampleCount?: number;
   freshSampleCount?: number;
@@ -196,6 +206,98 @@ export type OpenPathAcquisitionProgress = {
   lifetimeEventMaePercent?: number;
   replayEligibilityStatus?: string;
   replayEligibilityReason?: string;
+};
+
+export type LifetimeExcursionEvidence = {
+  complete?: boolean;
+  sampleCount?: number;
+  maximumGapMs?: number;
+  grossMfeAtMs?: number;
+  grossMaeAtMs?: number;
+  eventMetricsComplete?: boolean;
+  netStatus?: string;
+  thresholdCrossings?: ExecutableThresholdCrossing[];
+  missingReasons?: string[];
+};
+
+export type ExtendedObservationEvidence = {
+  status: 'pending' | 'collecting' | 'complete' | 'interrupted' | 'unavailable';
+  sampleCount?: number;
+  elapsedMs?: number;
+  targetHorizonMs?: number;
+  progressPercent?: number;
+  complete?: boolean;
+  missingReasons: string[];
+  netStatus?: string;
+  netMissingReason?: string;
+};
+
+export type ContinuousExcursionPath = {
+  side?: string;
+  entryPrice?: number;
+  entryTimestampMs?: number;
+  exitPrice?: number;
+  exitTimestampMs?: number;
+  direction?: number;
+  originalMfeAtMs?: number;
+  originalMaeAtMs?: number;
+  extendedMfeAtMs?: number;
+  extendedMaeAtMs?: number;
+  resolution?: string;
+  quotes: Array<{ timestamp?: number; bid?: number; ask?: number }>;
+};
+
+type RawClosedLedgerRow = Omit<
+  AutoTraderOutcome,
+  | 'lifetimeExcursionEvidence'
+  | 'extendedObservation'
+  | 'executablePricePathEvidence'
+> & {
+  grossMfePercent?: number | null;
+  grossMaePercent?: number | null;
+  lifetimeExcursionEvidence?: {
+    gross_mfe_percent?: number | null;
+    gross_mae_percent?: number | null;
+    net_mfe_percent?: number | null;
+    net_mae_percent?: number | null;
+    net_excursion_status?: string | null;
+    complete?: boolean;
+    event_sample_count?: number;
+    event_maximum_gap_ms?: number | null;
+    gross_mfe_at_ms?: number | null;
+    gross_mae_at_ms?: number | null;
+    event_metrics_complete?: boolean;
+    threshold_crossings?: unknown[];
+    missing_reasons?: string[];
+  };
+  extendedObservation?: {
+    status?: string;
+    sampleCount?: number;
+    elapsedMs?: number;
+    targetHorizonMs?: number;
+    progressPercent?: number;
+    complete?: boolean;
+    missingReasons?: string[];
+    netStatus?: string;
+    netMissingReason?: string;
+  };
+  learningIngestion?: {
+    status?: string;
+    eventId?: string;
+    missingReason?: string | null;
+  };
+  extendedMfePercent?: number | null;
+  extendedMaePercent?: number | null;
+  extendedGrossMfePercent?: number | null;
+  extendedGrossMaePercent?: number | null;
+  extendedExcursionEvidence?: {
+    potential_missed_profit_percent?: number | null;
+    additional_adverse_movement_percent?: number | null;
+    avoided_loss_percent?: number | null;
+    net_missing_reason?: string | null;
+  };
+  continuousPricePath?: ContinuousExcursionPath;
+  executablePricePathEvidence?: ExecutablePricePathEvidence;
 };
 
 export type ExecutableThresholdCrossing = {
@@ -350,6 +452,33 @@ export type AutoTraderOutcome = {
   currentThresholdCompatibility?: boolean;
   initialRiskEvidence?: InitialRiskEvidence;
   executablePricePathEvidence?: ExecutablePricePathEvidence;
+  grossMfePercent?: number | null;
+  grossMaePercent?: number | null;
+  lifetimeExcursionEvidence?: LifetimeExcursionEvidence;
+  extendedObservation?: ExtendedObservationEvidence;
+  learningIngestion?: {
+    status?: string;
+    eventId?: string;
+    missingReason?: string | null;
+  };
+  extendedMfePercent?: number | null;
+  extendedMaePercent?: number | null;
+  extendedGrossMfePercent?: number | null;
+  extendedGrossMaePercent?: number | null;
+  extendedExcursionEvidence?: {
+    potential_missed_profit_percent?: number | null;
+    additional_adverse_movement_percent?: number | null;
+    avoided_loss_percent?: number | null;
+    net_missing_reason?: string | null;
+  };
+  continuousPricePath?: ContinuousExcursionPath;
+  extendedPathStatus?:
+    | 'pending'
+    | 'collecting'
+    | 'complete'
+    | 'interrupted'
+    | 'unavailable';
+  extendedPathMissingReasons?: string[];
   openPathAcquisitionProgress?: OpenPathAcquisitionProgress;
   marketRegime?: string;
   entryNotionalUsd?: number;
@@ -597,6 +726,10 @@ type AuditRecord = {
     total_fees_paid?: number;
   };
   post_exit_observation?: {
+    observation_status?: string;
+    coverage_status?: string;
+    missing_reasons?: string[];
+    price_path_evidence?: RawPricePathEvidence;
     missed_return_percent?: number;
     missed_pnl_quote?: number;
     best_post_exit_return_percent?: number;
@@ -655,7 +788,7 @@ function initialRiskFromAudit(audit?: AuditRecord): InitialRiskEvidence {
   );
 }
 
-function executablePathFromAudit(
+export function executablePathFromAudit(
   audit?: AuditRecord,
 ): ExecutablePricePathEvidence | undefined {
   const evidence =
@@ -669,6 +802,16 @@ function executablePathFromAudit(
     grossExecutableMaePercent: finiteAuditNumber(
       evidence.gross_executable_mae_percent,
     ),
+    netExecutableMfePercent: finiteAuditNumber(
+      evidence.net_executable_mfe_percent,
+    ),
+    netExecutableMaePercent: finiteAuditNumber(
+      evidence.net_executable_mae_percent,
+    ),
+    feeAdjustedMfeMaeStatus:
+      typeof evidence.fee_adjusted_mfe_mae_status === 'string'
+        ? evidence.fee_adjusted_mfe_mae_status
+        : undefined,
     retainedSampleCount: finiteAuditNumber(evidence.retained_sample_count),
     totalSampleCount: finiteAuditNumber(evidence.total_sample_count),
     freshSampleCount: finiteAuditNumber(evidence.source_fresh_sample_count),
@@ -682,6 +825,159 @@ function executablePathFromAudit(
     thresholdCrossings: projectExecutableThresholdCrossings(
       evidence.threshold_crossings,
     ),
+  };
+}
+
+export function projectExtendedPathStatus(
+  observation?: Partial<NonNullable<AuditRecord['post_exit_observation']>> & {
+    status?: string;
+    sampleCount?: number;
+    missingReasons?: string[];
+  },
+): {
+  status: NonNullable<AutoTraderOutcome['extendedPathStatus']>;
+  missingReasons: string[];
+} {
+  const rawStatus =
+    observation?.status ??
+    observation?.observation_status ??
+    observation?.coverage_status;
+  const accepted = [
+    'pending',
+    'collecting',
+    'complete',
+    'interrupted',
+    'unavailable',
+  ] as const;
+  const status = accepted.find((candidate) => candidate === rawStatus);
+  const evidence = observation?.price_path_evidence;
+  const resolvedStatus =
+    status ??
+    (evidence?.complete === true
+      ? 'complete'
+      : evidence
+        ? 'interrupted'
+        : 'unavailable');
+  const reasons = [
+    ...(('missingReasons' in (observation ?? {})
+      ? observation?.missingReasons
+      : []) ?? []),
+    ...(('missing_reasons' in (observation ?? {})
+      ? observation?.missing_reasons
+      : []) ?? []),
+    ...(evidence?.missing_coverage ?? []),
+  ].filter((reason): reason is string => typeof reason === 'string');
+  if (!observation && resolvedStatus === 'unavailable')
+    reasons.push('post_exit_observation_not_present_in_activity_response');
+  return {
+    status: resolvedStatus,
+    missingReasons: [...new Set(reasons)],
+  };
+}
+
+export function projectClosedExcursionEvidence(
+  row: RawClosedLedgerRow,
+  exitAudit?: AuditRecord,
+  postExitObservation?: AuditRecord['post_exit_observation'],
+): AutoTraderOutcome {
+  const hasCanonicalSummary =
+    row.grossMfePercent !== undefined ||
+    row.grossMaePercent !== undefined ||
+    row.lifetimeExcursionEvidence !== undefined;
+  const lifetime = row.lifetimeExcursionEvidence;
+  const auditFallback =
+    !hasCanonicalSummary && !row.executablePricePathEvidence
+      ? executablePathFromAudit(exitAudit)
+      : undefined;
+  const executablePricePathEvidence: ExecutablePricePathEvidence | undefined =
+    hasCanonicalSummary
+      ? {
+          source: 'persisted_canonical_summary',
+          sourceStatus:
+            lifetime?.complete === true
+              ? 'complete'
+              : (lifetime?.missing_reasons?.[0] ?? 'incomplete'),
+          complete: lifetime?.complete,
+          grossExecutableMfePercent: finiteAuditNumber(
+            row.grossMfePercent ?? lifetime?.gross_mfe_percent,
+          ),
+          grossExecutableMaePercent: finiteAuditNumber(
+            row.grossMaePercent ?? lifetime?.gross_mae_percent,
+          ),
+          netExecutableMfePercent: finiteAuditNumber(lifetime?.net_mfe_percent),
+          netExecutableMaePercent: finiteAuditNumber(lifetime?.net_mae_percent),
+          feeAdjustedMfeMaeStatus:
+            typeof lifetime?.net_excursion_status === 'string'
+              ? lifetime.net_excursion_status
+              : undefined,
+          retainedSampleCount: finiteAuditNumber(lifetime?.event_sample_count),
+          missingCoverage: lifetime?.missing_reasons?.filter(
+            (reason): reason is string => typeof reason === 'string',
+          ),
+        }
+      : row.executablePricePathEvidence
+        ? {
+            ...row.executablePricePathEvidence,
+            source:
+              row.executablePricePathEvidence.source ?? 'exit_audit_fallback',
+            sourceStatus:
+              row.executablePricePathEvidence.sourceStatus ??
+              'canonical_lifetime_summary_unavailable',
+          }
+        : auditFallback
+          ? {
+              ...auditFallback,
+              source: 'exit_audit_fallback',
+              sourceStatus: 'canonical_lifetime_summary_unavailable',
+            }
+          : undefined;
+  const extendedPath = projectExtendedPathStatus(
+    row.extendedObservation ??
+      postExitObservation ??
+      exitAudit?.post_exit_observation,
+  );
+  return {
+    ...row,
+    executablePricePathEvidence,
+    lifetimeExcursionEvidence: hasCanonicalSummary
+      ? {
+          complete: lifetime?.complete,
+          sampleCount: finiteAuditNumber(lifetime?.event_sample_count),
+          maximumGapMs: finiteAuditNumber(lifetime?.event_maximum_gap_ms),
+          grossMfeAtMs: finiteAuditNumber(lifetime?.gross_mfe_at_ms),
+          grossMaeAtMs: finiteAuditNumber(lifetime?.gross_mae_at_ms),
+          eventMetricsComplete: lifetime?.event_metrics_complete,
+          netStatus:
+            typeof lifetime?.net_excursion_status === 'string'
+              ? lifetime.net_excursion_status
+              : undefined,
+          thresholdCrossings: projectExecutableThresholdCrossings(
+            lifetime?.threshold_crossings,
+          ),
+          missingReasons: lifetime?.missing_reasons?.filter(
+            (reason): reason is string => typeof reason === 'string',
+          ),
+        }
+      : undefined,
+    extendedObservation: row.extendedObservation
+      ? {
+          status: extendedPath.status,
+          sampleCount: finiteAuditNumber(row.extendedObservation.sampleCount),
+          elapsedMs: finiteAuditNumber(row.extendedObservation.elapsedMs),
+          targetHorizonMs: finiteAuditNumber(
+            row.extendedObservation.targetHorizonMs,
+          ),
+          progressPercent: finiteAuditNumber(
+            row.extendedObservation.progressPercent,
+          ),
+          complete: row.extendedObservation.complete,
+          missingReasons: extendedPath.missingReasons,
+          netStatus: row.extendedObservation.netStatus,
+          netMissingReason: row.extendedObservation.netMissingReason,
+        }
+      : undefined,
+    extendedPathStatus: extendedPath.status,
+    extendedPathMissingReasons: extendedPath.missingReasons,
   };
 }
 
@@ -895,6 +1191,7 @@ type DecisionParametersResponse = {
   }>;
 };
 export type OperationalPosition = Position & {
+  trade_id?: string | null;
   position_identity?: string | null;
   canonical_trade_ids?: string[];
   quote_currency?: string | null;
@@ -905,6 +1202,8 @@ export type OperationalPosition = Position & {
   quote_fx_source_record_id?: string | null;
   executable_close_side?: string | null;
   executable_mark?: number | null;
+  executable_bid?: number | null;
+  executable_ask?: number | null;
   mark_age_ms?: number | null;
   mark_source_system?: string | null;
   mark_source_epoch?: string | null;
@@ -964,9 +1263,10 @@ export type OperationalPositionsSummary = {
   valuationReasons?: string[];
   error?: string;
 };
-type PositionsResponse = {
+export type PositionsResponse = {
   schema_version?: number;
   positions?: OperationalPosition[];
+  trade_positions?: OperationalPosition[];
   trade_count?: number;
   captured_at_ms?: number;
   gross_exposure_usd?: number | null;
@@ -975,6 +1275,52 @@ type PositionsResponse = {
   aggregate_valuation_status?: string;
   aggregate_valuation_reasons?: string[];
 };
+
+const OPERATIONAL_MARK_RETRY_DELAY_MS = 1_100;
+
+function hasActiveMarkGap(snapshot: PositionsResponse): boolean {
+  return (snapshot.positions ?? []).some(
+    (position) =>
+      Math.abs(position.quantity) > 1e-12 &&
+      (!Number.isFinite(position.executable_mark) ||
+        (position.executable_mark ?? 0) <= 0),
+  );
+}
+
+function activeMarkCount(snapshot: PositionsResponse): number {
+  return (snapshot.positions ?? []).filter(
+    (position) =>
+      Math.abs(position.quantity) > 1e-12 &&
+      Number.isFinite(position.executable_mark) &&
+      (position.executable_mark ?? 0) > 0,
+  ).length;
+}
+
+/** Re-read PM once when a quote fell just outside its strict freshness window. */
+export async function retryIncompleteOperationalMarkSnapshot(
+  fetchSnapshot: () => Promise<PositionsResponse | undefined>,
+  wait: (milliseconds: number) => Promise<void> = (milliseconds) =>
+    new Promise((resolve) => setTimeout(resolve, milliseconds)),
+): Promise<PositionsResponse | undefined> {
+  const first = await fetchSnapshot();
+  if (!first || !hasActiveMarkGap(first)) return first;
+
+  await wait(OPERATIONAL_MARK_RETRY_DELAY_MS);
+  const retry = await fetchSnapshot();
+  if (!retry) return first;
+  const firstMarks = activeMarkCount(first);
+  const retryMarks = activeMarkCount(retry);
+  if (retryMarks > firstMarks) return retry;
+  if (
+    retryMarks === firstMarks &&
+    Number.isFinite(retry.captured_at_ms) &&
+    (!Number.isFinite(first.captured_at_ms) ||
+      (retry.captured_at_ms ?? 0) >= (first.captured_at_ms ?? 0))
+  ) {
+    return retry;
+  }
+  return first;
+}
 
 /** Join an operational PM row only through one unambiguous canonical trade ID. */
 export function operationalPositionForTrade(
@@ -990,6 +1336,43 @@ export function operationalPositionForTrade(
       position.canonical_trade_ids[0] === tradeId,
   );
   return matches.length === 1 ? matches[0] : undefined;
+}
+
+/** Prefer a trade-scoped row; fall back only to an unambiguous exact-ID aggregate. */
+export function operationalPositionForTradeFromSnapshots(
+  tradePositions: readonly OperationalPosition[],
+  aggregatePositions: readonly OperationalPosition[],
+  tradeId: string | undefined,
+  tradeIdOccurrenceCount = 1,
+): OperationalPosition | undefined {
+  const tradePosition = operationalPositionForTrade(
+    tradePositions,
+    tradeId,
+    tradeIdOccurrenceCount,
+  );
+  const aggregatePosition = operationalPositionForTrade(
+    aggregatePositions,
+    tradeId,
+    tradeIdOccurrenceCount,
+  );
+  if (!tradePosition) return aggregatePosition;
+
+  // A symbol aggregate is safe here only when it contains this one exact
+  // trade. It can fill a transiently missing mark from the scoped projection.
+  const tradeMark = tradePosition.executable_mark;
+  const aggregateMark = aggregatePosition?.executable_mark;
+  if (
+    aggregatePosition !== undefined &&
+    (typeof tradeMark !== 'number' ||
+      !Number.isFinite(tradeMark) ||
+      tradeMark <= 0) &&
+    typeof aggregateMark === 'number' &&
+    Number.isFinite(aggregateMark) &&
+    aggregateMark > 0
+  ) {
+    return aggregatePosition;
+  }
+  return tradePosition;
 }
 type TradesResponse = {
   trades?: PositionTrade[];
@@ -1411,7 +1794,7 @@ type AutoTraderLearningResponse = {
   intraday_strategy_budgets?: StrategyLearning[];
 };
 type ActivityResponse = {
-  closed_ledger_rows?: AutoTraderOutcome[];
+  closed_ledger_rows?: RawClosedLedgerRow[];
   orders?: StrategyOrder[];
   pnl_breakdown?: Array<{
     symbol: string;
@@ -1769,12 +2152,13 @@ export class AutoTraderOutcomesModel {
       const refreshRecentTrades =
         !this.recentLedgerLoaded ||
         Date.now() - this.recentLedgerLoadedAt >= 30_000;
+      let operationalHttpStatus: number | undefined;
       const [
         activityResponse,
         learningResponse,
         learningSummaryResponse,
         datedCarryResponse,
-        positionsResponse,
+        operationalSnapshot,
         tradesResponse,
         parametersResponse,
         usdRatesResponse,
@@ -1801,7 +2185,21 @@ export class AutoTraderOutcomesModel {
         // The stream can lag the activity snapshot after a new AutoTrader
         // entry. Fetch the HTTP snapshot as well so a symbol missing from the
         // stream is not dropped from the live positions view.
-        sharedGet('/positions/operational?source=auto').catch(() => undefined),
+        retryIncompleteOperationalMarkSnapshot(async () => {
+          const response = await sharedGet(
+            '/positions/operational?source=auto',
+          ).catch(() => undefined);
+          operationalHttpStatus = response?.status;
+          if (!response?.ok) return undefined;
+          const payload = (await response.json()) as PositionsResponse;
+          if (
+            payload.schema_version !== 1 ||
+            !Array.isArray(payload.positions)
+          ) {
+            throw new Error('PM operational positions contract unavailable');
+          }
+          return payload;
+        }),
         // Fills remain useful for open position slippage; closed rows come
         // from the backend activity contract.
         refreshRecentTrades
@@ -1818,20 +2216,12 @@ export class AutoTraderOutcomesModel {
             ),
         sharedGet('/positions/usd-rates', 30_000).catch(() => undefined),
       ]);
-      if (!streamSnapshot && !positionsResponse?.ok)
+      if (!streamSnapshot && !operationalSnapshot)
         throw new Error('AutoTrader positions unavailable');
       const strategyEvaluationRecords =
         this.strategyEvaluationAuditCache.records;
       const streamedPositions = streamSnapshot?.auto_positions.positions ?? [];
-      const operationalPayload = positionsResponse?.ok
-        ? ((await positionsResponse.json()) as PositionsResponse)
-        : {};
-      if (
-        positionsResponse?.ok &&
-        (operationalPayload.schema_version !== 1 ||
-          !Array.isArray(operationalPayload.positions))
-      )
-        throw new Error('PM operational positions contract unavailable');
+      const operationalPayload = operationalSnapshot ?? {};
       const httpPositions = operationalPayload.positions ?? [];
       const positionsBySymbol = new Map(
         httpPositions.map((position) => [position.symbol, position]),
@@ -2452,32 +2842,37 @@ export class AutoTraderOutcomesModel {
       ];
       void this.loadMissingEntryAudits(missingAuditDecisionIds);
       const closedLedgerRows = closedLedgerSource.map((sourceRow) => {
-        const row = projectLedgerLifecycleIdentity(sourceRow);
+        const latestExit = this.auditRows
+          .filter(
+            (record) =>
+              record.decision_id === sourceRow.decisionId &&
+              record.stage?.startsWith('exit') &&
+              !record.stage.startsWith('exit:post:'),
+          )
+          .sort(
+            (left, right) => (right.timestamp ?? 0) - (left.timestamp ?? 0),
+          )[0];
+        const postExit = this.auditRows
+          .filter(
+            (record) =>
+              record.decision_id === sourceRow.decisionId &&
+              record.stage?.startsWith('exit:post:'),
+          )
+          .sort(
+            (left, right) => (right.timestamp ?? 0) - (left.timestamp ?? 0),
+          )[0]?.post_exit_observation;
+        const excursion = projectClosedExcursionEvidence(
+          sourceRow,
+          latestExit,
+          postExit,
+        );
+        const row = projectLedgerLifecycleIdentity(excursion);
         const entryAudit = this.auditRows.find(
           (record) =>
             record.decision_id === row.decisionId && record.stage === 'entry',
         );
         if (entryAudit) {
           const components = componentsWithEffectiveEntryThresholds(entryAudit);
-          const latestExit = this.auditRows
-            .filter(
-              (record) =>
-                record.decision_id === row.decisionId &&
-                record.stage?.startsWith('exit') &&
-                !record.stage.startsWith('exit:post:'),
-            )
-            .sort(
-              (left, right) => (right.timestamp ?? 0) - (left.timestamp ?? 0),
-            )[0];
-          const postExit = this.auditRows
-            .filter(
-              (record) =>
-                record.decision_id === row.decisionId &&
-                record.stage?.startsWith('exit:post:'),
-            )
-            .sort(
-              (left, right) => (right.timestamp ?? 0) - (left.timestamp ?? 0),
-            )[0]?.post_exit_observation;
           const source: AutoTraderOutcome['source'] =
             entryAudit.scout === true
               ? 'scout'
@@ -2515,7 +2910,6 @@ export class AutoTraderOutcomesModel {
                 ? 'entry audit effective_take_profit_percent'
                 : undefined,
             initialRiskEvidence: initialRiskFromAudit(latestExit),
-            executablePricePathEvidence: executablePathFromAudit(latestExit),
             entryStrategyDecision: entryAudit.strategy_decision,
             explorationRisk: explorationRiskFromAudit(entryAudit),
             latestStrategyEvaluation: latestStrategyEvaluation(
@@ -2623,7 +3017,8 @@ export class AutoTraderOutcomesModel {
             initial_risk_evidence_status: position.initial_risk_evidence_status,
             carry_details: position.carry_details,
             price_path_evidence: position.price_path_evidence,
-            operational_position: operationalPositionForTrade(
+            operational_position: operationalPositionForTradeFromSnapshots(
+              positionsData.trade_positions ?? [],
               positionsData.positions ?? [],
               position.lifecycle?.trade_id ?? undefined,
               strategyTradeIdCounts.get(position.lifecycle?.trade_id ?? '') ??
@@ -2906,10 +3301,10 @@ export class AutoTraderOutcomesModel {
         rows,
         closedLedgerRows: this.ledgerRowsCache,
         operationalSummary: {
-          error: positionsResponse?.ok
+          error: operationalSnapshot
             ? undefined
-            : positionsResponse
-              ? `PM operational positions unavailable (HTTP ${positionsResponse.status})`
+            : operationalHttpStatus !== undefined
+              ? `PM operational positions unavailable (HTTP ${operationalHttpStatus})`
               : 'PM operational positions route unavailable',
           capturedAtMs:
             typeof positionsData.captured_at_ms === 'number'

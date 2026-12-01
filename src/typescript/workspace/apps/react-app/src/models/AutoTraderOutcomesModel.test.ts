@@ -5,10 +5,15 @@ import {
   AutoTraderOutcomesModel,
   mergeLatestStrategyDecisions,
   operationalPositionForTrade,
+  operationalPositionForTradeFromSnapshots,
+  retryIncompleteOperationalMarkSnapshot,
   projectExecutableThresholdCrossings,
   parseLearningSummary,
   projectInitialRiskEvidence,
   projectOpenPathAcquisitionProgress,
+  executablePathFromAudit,
+  projectClosedExcursionEvidence,
+  projectExtendedPathStatus,
   projectOpenPositionLifecycleIdentity,
   projectLedgerLifecycleIdentity,
   projectCurrentEffectiveThresholds,
@@ -22,6 +27,141 @@ import { buildLegacyLedgerOutcomes } from './legacy_ledger_outcomes';
 import type { PositionTrade } from './PositionTypes';
 
 describe('AutoTraderOutcomesModel', () => {
+  it('projects persisted gross and net excursion values without calculating missing values', () => {
+    const path = executablePathFromAudit({
+      price_path_evidence: {
+        complete: true,
+        gross_executable_mfe_percent: 1.25,
+        gross_executable_mae_percent: -0.75,
+        net_executable_mfe_percent: null,
+        net_executable_mae_percent: null,
+        fee_adjusted_mfe_mae_status:
+          'not_computed_without_path_level_execution_costs',
+      },
+    });
+    assert.equal(path?.grossExecutableMfePercent, 1.25);
+    assert.equal(path?.grossExecutableMaePercent, -0.75);
+    assert.equal(path?.netExecutableMfePercent, undefined);
+    assert.equal(path?.netExecutableMaePercent, undefined);
+    assert.equal(
+      path?.feeAdjustedMfeMaeStatus,
+      'not_computed_without_path_level_execution_costs',
+    );
+  });
+
+  it('uses only explicit extended-path lifecycle state and exposes missing coverage', () => {
+    assert.deepEqual(
+      projectExtendedPathStatus({
+        coverage_status: 'interrupted',
+        missing_reasons: ['extended_path_gap'],
+      }),
+      { status: 'interrupted', missingReasons: ['extended_path_gap'] },
+    );
+    assert.deepEqual(projectExtendedPathStatus(undefined), {
+      status: 'unavailable',
+      missingReasons: [
+        'post_exit_observation_not_present_in_activity_response',
+      ],
+    });
+    assert.equal(
+      projectExtendedPathStatus({ coverage_status: 'collecting' }).status,
+      'collecting',
+    );
+  });
+
+  it('prefers canonical closed-trade excursion summaries and maps extended state', () => {
+    const row = {
+      rowId: 'ledger-summary:trade-1',
+      status: 'Closed',
+      grossMfePercent: 2.5,
+      grossMaePercent: -1.25,
+      lifetimeExcursionEvidence: {
+        gross_mfe_percent: 2.5,
+        gross_mae_percent: -1.25,
+        net_mfe_percent: null,
+        net_mae_percent: null,
+        net_excursion_status:
+          'unavailable_until_sample_size_and_partial_fill_costs_are_attributed',
+        complete: true,
+        event_sample_count: 40,
+        event_maximum_gap_ms: 800,
+        gross_mfe_at_ms: 1_200,
+        gross_mae_at_ms: 1_300,
+        event_metrics_complete: true,
+        missing_reasons: [],
+      },
+      extendedObservation: {
+        status: 'collecting',
+        sampleCount: 7,
+        complete: false,
+        missingReasons: ['post_exit_observation_pending'],
+      },
+    } as unknown as Parameters<typeof projectClosedExcursionEvidence>[0];
+    const projected = projectClosedExcursionEvidence(row, {
+      price_path_evidence: {
+        gross_executable_mfe_percent: 9.9,
+        gross_executable_mae_percent: -8.8,
+      },
+    });
+    assert.equal(
+      projected.executablePricePathEvidence?.source,
+      'persisted_canonical_summary',
+    );
+    assert.equal(
+      projected.executablePricePathEvidence?.grossExecutableMfePercent,
+      2.5,
+    );
+    assert.equal(
+      projected.executablePricePathEvidence?.grossExecutableMaePercent,
+      -1.25,
+    );
+    assert.equal(
+      projected.executablePricePathEvidence?.netExecutableMfePercent,
+      undefined,
+    );
+    assert.equal(
+      projected.executablePricePathEvidence?.feeAdjustedMfeMaeStatus,
+      'unavailable_until_sample_size_and_partial_fill_costs_are_attributed',
+    );
+    assert.equal(projected.lifetimeExcursionEvidence?.sampleCount, 40);
+    assert.equal(projected.lifetimeExcursionEvidence?.grossMfeAtMs, 1_200);
+    assert.equal(projected.extendedPathStatus, 'collecting');
+    assert.deepEqual(projected.extendedPathMissingReasons, [
+      'post_exit_observation_pending',
+    ]);
+  });
+
+  it('labels audit excursion fallback only when canonical summary is absent', () => {
+    const row = {
+      rowId: 'ledger-summary:legacy-trade',
+      status: 'Closed',
+    } as Parameters<typeof projectClosedExcursionEvidence>[0];
+    const projected = projectClosedExcursionEvidence(row, {
+      price_path_evidence: {
+        gross_executable_mfe_percent: 0.7,
+        gross_executable_mae_percent: -0.4,
+        fee_adjusted_mfe_mae_status:
+          'not_computed_without_path_level_execution_costs',
+      },
+    });
+    assert.equal(
+      projected.executablePricePathEvidence?.source,
+      'exit_audit_fallback',
+    );
+    assert.equal(
+      projected.executablePricePathEvidence?.sourceStatus,
+      'canonical_lifetime_summary_unavailable',
+    );
+    assert.equal(
+      projected.executablePricePathEvidence?.grossExecutableMfePercent,
+      0.7,
+    );
+    assert.equal(
+      projected.executablePricePathEvidence?.netExecutableMaePercent,
+      undefined,
+    );
+  });
+
   it('projects source-backed threshold crossing provenance without fee validation claims', () => {
     const crossings = projectExecutableThresholdCrossings([
       {
@@ -80,6 +220,145 @@ describe('AutoTraderOutcomesModel', () => {
       ),
       undefined,
     );
+    const tradeScoped = {
+      ...exact,
+      trade_id: 'trade-1',
+      canonical_trade_ids: ['trade-1'],
+      quantity: 0.25,
+      net_unrealized_usd: 0.05,
+    };
+    assert.equal(
+      operationalPositionForTrade([tradeScoped], tradeScoped.trade_id, 1),
+      tradeScoped,
+    );
+  });
+
+  it('falls back from missing trade-scoped rows only to an exact unambiguous aggregate trade', () => {
+    const scopedOtherTrade = {
+      symbol: 'ETH-USDT',
+      trade_id: 'trade-other',
+      quantity: 0.2,
+      average_entry_price: 100,
+      realized_pnl: 0,
+      entry_fees: 0,
+      fees_paid: 0,
+      estimated_exit_fee_rate: 0,
+      last_trade_timestamp: 10,
+      canonical_trade_ids: ['trade-other'],
+    } as OperationalPosition;
+    const exactAggregate = {
+      ...scopedOtherTrade,
+      quantity: 0.5,
+      canonical_trade_ids: ['trade-target'],
+      executable_mark: 101,
+    } as OperationalPosition;
+    const scopedWithoutMark = {
+      ...exactAggregate,
+      trade_id: 'trade-target',
+      executable_mark: null,
+    } as OperationalPosition;
+
+    assert.equal(
+      operationalPositionForTradeFromSnapshots(
+        [scopedOtherTrade],
+        [exactAggregate],
+        'trade-target',
+      ),
+      exactAggregate,
+    );
+    assert.equal(
+      operationalPositionForTradeFromSnapshots(
+        [scopedWithoutMark],
+        [exactAggregate],
+        'trade-target',
+      ),
+      exactAggregate,
+    );
+    assert.equal(
+      operationalPositionForTradeFromSnapshots(
+        [scopedOtherTrade],
+        [
+          {
+            ...exactAggregate,
+            canonical_trade_ids: ['trade-target', 'trade-other'],
+          },
+        ],
+        'trade-target',
+      ),
+      undefined,
+    );
+  });
+
+  it('uses the exact short trade break-even instead of a symbol aggregate', () => {
+    const shortTrade = {
+      symbol: 'TRX-USDT',
+      trade_id: 'trade-short',
+      quantity: -1.5435,
+      average_entry_price: 0.448,
+      realized_pnl: 0,
+      entry_fees: -0.0007,
+      fees_paid: -0.0007,
+      estimated_exit_fee_rate: 0.001,
+      last_trade_timestamp: 10,
+      canonical_trade_ids: ['trade-short'],
+      breakeven_price: 0.4485,
+      executable_mark: 0.4475,
+    } as OperationalPosition;
+    const symbolAggregate = {
+      ...shortTrade,
+      trade_id: null,
+      quantity: -3.087,
+      canonical_trade_ids: ['trade-short', 'trade-other'],
+      breakeven_price: 0.289718,
+    } as OperationalPosition;
+
+    assert.equal(
+      operationalPositionForTradeFromSnapshots(
+        [shortTrade],
+        [symbolAggregate],
+        'trade-short',
+      ),
+      shortTrade,
+    );
+  });
+
+  it('retries one incomplete PM mark snapshot and selects the recovered fresh mark', async () => {
+    const incomplete = {
+      schema_version: 1,
+      captured_at_ms: 1_000,
+      positions: [
+        {
+          symbol: 'LINK-USDT',
+          quantity: -0.25,
+          executable_mark: null,
+        } as OperationalPosition,
+      ],
+    };
+    const recovered = {
+      schema_version: 1,
+      captured_at_ms: 2_100,
+      positions: [
+        {
+          ...incomplete.positions[0],
+          executable_mark: 9.29,
+          valuation_status: 'complete',
+        },
+      ],
+    };
+    const snapshots = [incomplete, recovered];
+    let calls = 0;
+    let waitedMs = 0;
+
+    const selected = await retryIncompleteOperationalMarkSnapshot(
+      async () => snapshots[calls++],
+      async (milliseconds) => {
+        waitedMs = milliseconds;
+      },
+    );
+
+    assert.equal(calls, 2);
+    assert.equal(waitedMs, 1_100);
+    assert.equal(selected, recovered);
   });
 
   it('uses selected thresholds and source from the explicit position contract', () => {

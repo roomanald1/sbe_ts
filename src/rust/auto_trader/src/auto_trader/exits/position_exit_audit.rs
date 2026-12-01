@@ -118,16 +118,20 @@ fn record_event_driven_gross_excursion(
     }
     let quote_identity_complete = quote_identity.is_some();
     if let Some(value) = return_percent.filter(|value| value.is_finite()) {
-        position.price_path_gross_mfe_percent = Some(
-            position
-                .price_path_gross_mfe_percent
-                .map_or(value, |prior| prior.max(value)),
-        );
-        position.price_path_gross_mae_percent = Some(
-            position
-                .price_path_gross_mae_percent
-                .map_or(value, |prior| prior.min(value)),
-        );
+        if position
+            .price_path_gross_mfe_percent
+            .is_none_or(|prior| value > prior)
+        {
+            position.price_path_gross_mfe_percent = Some(value);
+            position.price_path_gross_mfe_at_ms = Some(observed_at_ms);
+        }
+        if position
+            .price_path_gross_mae_percent
+            .is_none_or(|prior| value < prior)
+        {
+            position.price_path_gross_mae_percent = Some(value);
+            position.price_path_gross_mae_at_ms = Some(observed_at_ms);
+        }
     }
     let Some((system, epoch, cursor, record_id)) = quote_identity else {
         position.price_path_event_metrics_complete = false;
@@ -292,6 +296,12 @@ fn record_executable_price_path_observation(
             quote_source_cursor,
             quote_source_record_id: quote_source_record_id.map(str::to_owned),
             fee_schedule_reference: None,
+            quote_currency_fx: None,
+            signed_quantity: Some(position.quantity),
+            average_entry_price: Some(position.average_entry_price),
+            remaining_entry_fees: Some(position.entry_fees),
+            realized_pnl_before_close: Some(position.realized_pnl),
+            initial_entry_notional: Some(position.initial_entry_notional),
         });
         position.price_path_total_samples = sequence;
         if position.price_path.len() > 4_096 {
@@ -778,6 +788,146 @@ fn counterfactual_exit_fee_attribution(
     }))
 }
 
+fn size_aware_net_excursion_metrics(
+    position: &TraderPosition,
+    quotes: &[serde_json::Value],
+    fee_attribution: &serde_json::Value,
+    realized_net_pnl_at_close: f64,
+) -> serde_json::Value {
+    let unavailable = |reason: &str| {
+        serde_json::json!({
+            "net_executable_mfe_percent":null,
+            "net_executable_mae_percent":null,
+            "net_mfe_quote_amount":null,
+            "net_mae_quote_amount":null,
+            "net_excursion_status":"unavailable",
+            "net_excursion_missing_reason":reason
+        })
+    };
+    if fee_attribution["quote_observations"].as_array().is_none()
+        || fee_attribution["quote_observations"]
+            .as_array()
+            .is_some_and(Vec::is_empty)
+    {
+        return unavailable("source_backed_path_fee_schedule_attribution_incomplete");
+    }
+    let quote_fee_rates = fee_attribution["quote_observations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|observation| Some((observation[0].as_u64()?, observation[4].as_f64()?)))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    if quote_fee_rates.len()
+        != fee_attribution["quote_observations"]
+            .as_array()
+            .unwrap()
+            .len()
+        || quotes.is_empty()
+    {
+        return unavailable("path_quote_fee_schedule_identity_incomplete");
+    }
+    let mut net_observations = Vec::with_capacity(quotes.len());
+    for quote in quotes {
+        let Some(timestamp) = quote["timestamp"].as_u64() else {
+            return unavailable("path_sample_timestamp_missing");
+        };
+        let (
+            Some(quantity),
+            Some(entry_price),
+            Some(remaining_entry_fees),
+            Some(realized_pnl),
+            Some(entry_notional),
+        ) = (
+            quote["signed_quantity"].as_f64(),
+            quote["average_entry_price"].as_f64(),
+            quote["remaining_entry_fees"].as_f64(),
+            quote["realized_pnl_before_close"].as_f64(),
+            quote["initial_entry_notional"].as_f64(),
+        )
+        else {
+            return unavailable("sample_position_size_or_cost_basis_missing");
+        };
+        let Some(exit_fee_rate) = quote_fee_rates.get(&timestamp).copied() else {
+            return unavailable("sample_fee_schedule_not_source_resolved");
+        };
+        let executable_price = if quantity > 0.0 {
+            quote["bid"].as_f64()
+        } else {
+            quote["ask"].as_f64()
+        };
+        let Some(executable_price) = executable_price else {
+            return unavailable("sample_executable_close_side_missing");
+        };
+        if !quantity.is_finite()
+            || quantity.abs() <= 1e-12
+            || !entry_price.is_finite()
+            || entry_price <= 0.0
+            || !remaining_entry_fees.is_finite()
+            || remaining_entry_fees < 0.0
+            || !realized_pnl.is_finite()
+            || !entry_notional.is_finite()
+            || entry_notional <= 0.0
+            || !executable_price.is_finite()
+            || executable_price <= 0.0
+            || !exit_fee_rate.is_finite()
+            || exit_fee_rate < 0.0
+        {
+            return unavailable("sample_position_or_cost_values_invalid");
+        }
+        let open_gross_pnl = (executable_price - entry_price) * quantity;
+        let counterfactual_exit_fee = quantity.abs() * executable_price * exit_fee_rate;
+        let net_pnl =
+            realized_pnl + open_gross_pnl - remaining_entry_fees - counterfactual_exit_fee;
+        let net_return_percent = net_pnl / entry_notional * 100.0;
+        if !net_pnl.is_finite() || !net_return_percent.is_finite() {
+            return unavailable("sample_net_excursion_non_finite");
+        }
+        net_observations.push((timestamp, net_pnl, net_return_percent));
+    }
+    let Some(best) = net_observations.iter().copied().reduce(|best, candidate| {
+        if candidate.2 > best.2 {
+            candidate
+        } else {
+            best
+        }
+    }) else {
+        return unavailable("no_costed_position_samples");
+    };
+    let worst = net_observations
+        .iter()
+        .copied()
+        .reduce(|worst, candidate| {
+            if candidate.2 < worst.2 {
+                candidate
+            } else {
+                worst
+            }
+        })
+        .unwrap();
+    let entry_timestamp = position.entry_timestamp_ms;
+    let realized_return_percent = (position.initial_entry_notional.is_finite()
+        && position.initial_entry_notional > 0.0)
+        .then_some(realized_net_pnl_at_close / position.initial_entry_notional * 100.0);
+    let profit_capture_percent = (best.1 > 0.0 && realized_net_pnl_at_close.is_finite())
+        .then_some(realized_net_pnl_at_close / best.1 * 100.0);
+    serde_json::json!({
+        "net_executable_mfe_percent":best.2,
+        "net_executable_mae_percent":worst.2,
+        "net_mfe_quote_amount":best.1,
+        "net_mae_quote_amount":worst.1,
+        "net_mfe_at_ms":best.0,
+        "net_mae_at_ms":worst.0,
+        "time_to_net_mfe_ms":(best.0 >= entry_timestamp).then_some(best.0 - entry_timestamp),
+        "time_to_net_mae_ms":(worst.0 >= entry_timestamp).then_some(worst.0 - entry_timestamp),
+        "realized_net_pnl_quote":realized_net_pnl_at_close,
+        "realized_net_return_percent":realized_return_percent,
+        "profit_capture_percent":profit_capture_percent,
+        "profit_giveback_quote":best.1 - realized_net_pnl_at_close,
+        "net_excursion_status":"complete_for_source_costed_samples",
+        "net_excursion_resolution":"sampled_executable_bid_ask_and_source_fee_schedule"
+    })
+}
+
 fn entry_fill_identity_complete(position: &TraderPosition) -> bool {
     let unique_ids = position
         .entry_fill_ids
@@ -848,6 +998,28 @@ fn price_path_excursion_evidence(
         serde_json::json!(position.price_path_gross_mfe_percent);
     evidence["event_driven_gross_mae_percent"] =
         serde_json::json!(position.price_path_gross_mae_percent);
+    let gross_mfe_at_ms = position
+        .price_path_gross_mfe_at_ms
+        .or_else(|| evidence["gross_mfe_at_ms"].as_u64());
+    let gross_mae_at_ms = position
+        .price_path_gross_mae_at_ms
+        .or_else(|| evidence["gross_mae_at_ms"].as_u64());
+    evidence["gross_mfe_at_ms"] = serde_json::json!(gross_mfe_at_ms);
+    evidence["gross_mae_at_ms"] = serde_json::json!(gross_mae_at_ms);
+    evidence["time_to_gross_mfe_ms"] = serde_json::json!(
+        gross_mfe_at_ms
+            .filter(|timestamp| *timestamp >= position.entry_timestamp_ms)
+            .map(|timestamp| timestamp - position.entry_timestamp_ms)
+    );
+    evidence["time_to_gross_mae_ms"] = serde_json::json!(
+        gross_mae_at_ms
+            .filter(|timestamp| *timestamp >= position.entry_timestamp_ms)
+            .map(|timestamp| timestamp - position.entry_timestamp_ms)
+    );
+    evidence["net_mfe_percent"] = serde_json::Value::Null;
+    evidence["net_mae_percent"] = serde_json::Value::Null;
+    evidence["net_excursion_status"] =
+        serde_json::json!("unavailable_until_sample_size_and_partial_fill_costs_are_attributed");
     evidence["event_driven_sample_count"] =
         serde_json::json!(position.price_path_event_sample_count);
     evidence["event_driven_maximum_gap_ms"] =
@@ -1038,7 +1210,7 @@ fn price_path_excursion_evidence_for_samples(
             (entry_price / executable_price - 1.0) * 100.0
         };
         if signed_return_percent.is_finite() {
-            excursions.push(signed_return_percent);
+            excursions.push((signed_return_percent, sample.timestamp));
         } else {
             invalid_quote_samples += 1;
         }
@@ -1093,8 +1265,24 @@ fn price_path_excursion_evidence_for_samples(
         missing.push("last_sample_to_exit_gap_exceeds_bound");
     }
 
-    let mfe = excursions.iter().copied().reduce(f64::max);
-    let mae = excursions.iter().copied().reduce(f64::min);
+    let gross_mfe = excursions.iter().copied().reduce(|best, candidate| {
+        if candidate.0 > best.0 {
+            candidate
+        } else {
+            best
+        }
+    });
+    let gross_mae = excursions.iter().copied().reduce(|worst, candidate| {
+        if candidate.0 < worst.0 {
+            candidate
+        } else {
+            worst
+        }
+    });
+    let first_positive_at_ms = excursions
+        .iter()
+        .find(|(return_percent, _)| *return_percent > 0.0)
+        .map(|(_, timestamp)| *timestamp);
     serde_json::json!({
         "schema_version": 1,
         "sampling_interval_ms": TRADE_PRICE_PATH_SAMPLE_INTERVAL_MS,
@@ -1112,8 +1300,23 @@ fn price_path_excursion_evidence_for_samples(
         "path_epochs": path_epochs,
         "first_sample_at_ms": first_timestamp,
         "last_sample_at_ms": last_timestamp,
-        "gross_executable_mfe_percent": mfe,
-        "gross_executable_mae_percent": mae,
+        "gross_executable_mfe_percent": gross_mfe.map(|(value, _)| value),
+        "gross_executable_mae_percent": gross_mae.map(|(value, _)| value),
+        "gross_mfe_at_ms": gross_mfe.map(|(_, timestamp)| timestamp),
+        "gross_mae_at_ms": gross_mae.map(|(_, timestamp)| timestamp),
+        "time_to_gross_mfe_ms": gross_mfe
+            .filter(|(_, timestamp)| *timestamp >= entry_timestamp_ms)
+            .map(|(_, timestamp)| timestamp - entry_timestamp_ms),
+        "time_to_gross_mae_ms": gross_mae
+            .filter(|(_, timestamp)| *timestamp >= entry_timestamp_ms)
+            .map(|(_, timestamp)| timestamp - entry_timestamp_ms),
+        "first_positive_executable_return_at_ms": first_positive_at_ms,
+        "time_to_first_positive_executable_return_ms": first_positive_at_ms
+            .filter(|timestamp| *timestamp >= entry_timestamp_ms)
+            .map(|timestamp| timestamp - entry_timestamp_ms),
+        "net_executable_mfe_percent": null,
+        "net_executable_mae_percent": null,
+        "net_excursion_status": "unavailable_until_sample_size_and_partial_fill_costs_are_attributed",
         "fee_adjusted_mfe_mae_status": "not_computed_without_path_level_execution_costs",
         "complete": missing.is_empty(),
         "missing_coverage": missing,
@@ -1362,6 +1565,12 @@ fn exit_fill_lineage_evidence(
             "order_link_status": if order_link_valid && market_identity_valid { "linked" } else { "mismatched" },
             "quantity": quantity,
             "execution_price": execution_price,
+            "timestamp_ms": fill["timestamp"],
+            "decision_timestamp_ms": fill["decision_timestamp"],
+            "decision_price": fill["decision_price"],
+            "decision_mid_price": fill["decision_mid_price"],
+            "slippage": fill["slippage"],
+            "slippage_bps": fill["slippage_bps"],
             "fee_known": fee_known,
             "fee_amount": fee_known.then_some(raw_fee).flatten(),
             "fee_currency": fee_currency,
@@ -1575,6 +1784,12 @@ fn position_exit_audit_payload(
                     "quote_source_epoch": sample.quote_source_epoch,
                     "quote_source_cursor": sample.quote_source_cursor,
                     "quote_source_record_id": sample.quote_source_record_id,
+                    "fee_schedule_reference": sample.fee_schedule_reference,
+                    "signed_quantity": sample.signed_quantity,
+                    "average_entry_price": sample.average_entry_price,
+                    "remaining_entry_fees": sample.remaining_entry_fees,
+                    "realized_pnl_before_close": sample.realized_pnl_before_close,
+                    "initial_entry_notional": sample.initial_entry_notional,
                 })
             })
             .collect::<Vec<_>>()
@@ -1593,6 +1808,39 @@ fn position_exit_audit_payload(
         &executable_quotes,
     )
     .unwrap_or(serde_json::Value::Null);
+    let realized_net_pnl_at_close = position.realized_pnl + realized_pnl;
+    let net_excursion = size_aware_net_excursion_metrics(
+        position,
+        &executable_quotes,
+        &payload["counterfactual_exit_fee_attribution"],
+        realized_net_pnl_at_close,
+    );
+    if let (Some(target), Some(source)) = (
+        payload["price_path_evidence"].as_object_mut(),
+        net_excursion.as_object(),
+    ) {
+        target.extend(
+            source
+                .iter()
+                .map(|(key, value)| (key.clone(), value.clone())),
+        );
+    }
+    let actual_entry_notional = position.initial_entry_notional;
+    payload["realized_net_pnl_quote"] = serde_json::json!(realized_net_pnl_at_close);
+    payload["realized_net_return_percent"] = serde_json::json!(
+        (actual_entry_notional.is_finite() && actual_entry_notional > 0.0)
+            .then_some(realized_net_pnl_at_close / actual_entry_notional * 100.0)
+    );
+    payload["price_path_evidence"]["net_excursion_complete"] = serde_json::json!(
+        net_excursion["net_excursion_status"] == "complete_for_source_costed_samples"
+            && payload["price_path_evidence"]["complete"] == true
+    );
+    if payload["price_path_evidence"]["net_excursion_complete"] != true
+        && payload["price_path_evidence"]["net_excursion_missing_reason"].is_null()
+    {
+        payload["price_path_evidence"]["net_excursion_missing_reason"] =
+            serde_json::json!("source_price_path_incomplete");
+    }
     payload["entry_context"] = serde_json::json!({
         "trade_id": trade_id,
         "strategy_decision": position.strategy_decision,
@@ -1649,17 +1897,10 @@ fn queue_post_exit_observation(
     now: u64,
 ) -> Option<String> {
     let reason = payload["reason"].as_str().unwrap_or_default();
-    if !matches!(
-        reason,
-        "take-profit"
-            | "stop-loss"
-            | "profit-protection"
-            | "trailing-stop"
-            | "breakeven-protection"
-            | "maximum-hold"
-            | "thesis-failure"
-    ) || payload["trade_closed"].as_bool() != Some(true)
-    {
+    // Every terminal exit starts the same independent post-exit observation
+    // lifecycle, including manual and strategy-managed reasons. Partial fills
+    // remain open positions and therefore do not enqueue a closed-path job.
+    if payload["trade_closed"].as_bool() != Some(true) {
         return None;
     }
     let Some(exit_price) = payload["exit_average_price"]
@@ -1693,6 +1934,16 @@ fn queue_post_exit_observation(
     } else {
         -1.0
     };
+    let strategy_horizon_ms = payload["exit_parameter_provenance"]["maximum_holding_duration"]
+        ["effective_ms"]
+        .as_u64()
+        .zip(payload["entry_context"]["timestamp_ms"].as_u64())
+        .map(|(maximum_hold_ms, entry_at_ms)| {
+            maximum_hold_ms.saturating_sub(now.saturating_sub(entry_at_ms))
+        })
+        .unwrap_or(0);
+    let target_horizon_ms = POST_EXIT_OBSERVATION_HORIZON_MS.max(strategy_horizon_ms)
+        .min(30 * 24 * 60 * 60 * 1_000);
     let event_id = format!("exit-timing:{trade_id}");
     if settings
         .post_exit_observations
@@ -1727,9 +1978,20 @@ fn queue_post_exit_observation(
         "lineage_status": payload["lineage_status"],
         "independent_reconciliation": payload["independent_reconciliation"],
         "exit_timestamp_ms": now,
-        "observe_at_ms": now.saturating_add(POST_EXIT_OBSERVATION_HORIZON_MS),
-        "next_sample_at_ms": now,
+        "observe_at_ms": now.saturating_add(target_horizon_ms),
+        "horizon_source": if target_horizon_ms > POST_EXIT_OBSERVATION_HORIZON_MS { "remaining_strategy_holding_horizon" } else { "minimum_sixty_minute_horizon" },
+        "original_entry_notional": payload["entry_context"]["initial_entry_notional"],
+        "realized_net_pnl_at_close": payload["realized_net_pnl_quote"],
+        "realized_gross_pnl_at_close": payload["realized_net_pnl_quote"].as_f64()
+            .zip(payload["entry_context"]["total_fees_paid"].as_f64())
+            .map(|(net, fees)| net + fees),
+        "total_fees_at_close": payload["entry_context"]["total_fees_paid"],
+        "required_checkpoint_offsets_ms": POST_EXIT_INITIAL_CHECKPOINTS_MS,
+        "observed_checkpoint_offsets_ms": [],
+        "missed_checkpoint_offsets_ms": [],
+        "next_sample_at_ms": now.saturating_add(POST_EXIT_INITIAL_CHECKPOINTS_MS[0]),
         "price_path": [],
+        "price_path_bytes": 0,
         "entry_context": payload["entry_context"],
         "strategy_decision": payload["entry_context"]["strategy_decision"],
         "learning_context": payload["entry_context"]["learning_context"]
@@ -1956,6 +2218,8 @@ mod tests {
         ));
         assert_eq!(position.price_path_gross_mfe_percent, Some(1.0));
         assert_eq!(position.price_path_gross_mae_percent, Some(-2.0));
+        assert_eq!(position.price_path_gross_mfe_at_ms, Some(2_000));
+        assert_eq!(position.price_path_gross_mae_at_ms, Some(3_000));
         assert_eq!(position.price_path_event_sample_count, 3);
         assert_eq!(position.price_path_event_maximum_gap_ms, 2_000);
         assert!(!position.price_path_event_metrics_complete);
@@ -2502,6 +2766,67 @@ mod tests {
     }
 
     #[test]
+    fn size_aware_net_excursions_use_partial_fill_state_and_executable_side() {
+        let position = TraderPosition {
+            entry_timestamp_ms: 1_000,
+            initial_entry_notional: 200.0,
+            ..TraderPosition::default()
+        };
+        let quotes = vec![
+            serde_json::json!({
+                "timestamp":1_000,"bid":102.0,"ask":102.1,
+                "signed_quantity":2.0,"average_entry_price":100.0,
+                "remaining_entry_fees":0.4,"realized_pnl_before_close":0.0,
+                "initial_entry_notional":200.0
+            }),
+            serde_json::json!({
+                "timestamp":2_000,"bid":99.0,"ask":99.1,
+                "signed_quantity":1.0,"average_entry_price":100.0,
+                "remaining_entry_fees":0.2,"realized_pnl_before_close":0.5,
+                "initial_entry_notional":200.0
+            }),
+        ];
+        let attribution = serde_json::json!({
+            "quote_observations":[[1_000,"fees","v1","taker",0.001,"USD"],
+                                  [2_000,"fees","v1","taker",0.001,"USD"]]
+        });
+        let evidence = size_aware_net_excursion_metrics(&position, &quotes, &attribution, 0.25);
+        let first_net = (4.0_f64 - 0.4 - 2.0 * 102.0 * 0.001) / 200.0 * 100.0;
+        let second_net = (0.5 - 1.0 - 0.2 - 1.0 * 99.0 * 0.001) / 200.0 * 100.0;
+        assert!(
+            (evidence["net_executable_mfe_percent"].as_f64().unwrap() - first_net).abs() < 1e-12
+        );
+        assert!(
+            (evidence["net_executable_mae_percent"].as_f64().unwrap() - second_net).abs() < 1e-12
+        );
+        assert!((evidence["net_mfe_quote_amount"].as_f64().unwrap() - 3.396).abs() < 1e-12);
+        assert!((evidence["net_mae_quote_amount"].as_f64().unwrap() + 0.799).abs() < 1e-12);
+        assert_eq!(evidence["net_mfe_at_ms"], 1_000);
+        assert_eq!(evidence["net_mae_at_ms"], 2_000);
+        assert_eq!(evidence["realized_net_pnl_quote"], 0.25);
+        assert!((evidence["profit_giveback_quote"].as_f64().unwrap() - 3.146).abs() < 1e-12);
+        assert_eq!(
+            evidence["net_excursion_status"],
+            "complete_for_source_costed_samples"
+        );
+
+        let legacy = size_aware_net_excursion_metrics(
+            &position,
+            &[serde_json::json!({"timestamp":1_000,"bid":102.0,"ask":102.1})],
+            &attribution,
+            0.25,
+        );
+        assert_eq!(
+            legacy["net_executable_mfe_percent"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            legacy["net_excursion_missing_reason"],
+            "sample_position_size_or_cost_basis_missing"
+        );
+    }
+
+    #[test]
     fn position_exit_audit_includes_execution_and_entry_context() {
         let position = TraderPosition {
             quantity: 2.0,
@@ -2944,7 +3269,8 @@ mod tests {
             "decision_id": "decision-early-exit",
             "symbol": "BTC-USDT",
             "strategy": "live-momentum",
-            "side": "sell",
+            // This fixture is a short position, so its closing order buys.
+            "side": "buy",
             "exit_fees": 0.1,
             "exit_filled_quantity": 1.0,
             "effective_stop_loss_percent": 0.5,
@@ -2973,6 +3299,7 @@ mod tests {
             "thesis-failure"
         );
         let observation = &settings.post_exit_observations[0];
+        assert_eq!(observation["direction"], -1.0);
         assert_eq!(observation["entry_context"]["average_price"], 100.0);
         assert_eq!(observation["entry_context"]["fees"], 0.1);
         assert_eq!(observation["exit_fees"], 0.1);
@@ -3027,7 +3354,7 @@ mod tests {
             );
         }
 
-        let ignored = serde_json::json!({
+        let operator_closed = serde_json::json!({
             "reason":"strategy-disabled",
             "trade_closed":true,
             "exit_average_price":99.5,
@@ -3035,8 +3362,35 @@ mod tests {
             "canonical_identity_status":"complete",
             "canonical_lifecycle_identity":{"schema_version":1,"trade_id":"operator-disabled-trade"}
         });
-        assert!(queue_post_exit_observation(&mut settings, &ignored, 2_000).is_none());
-        assert_eq!(settings.post_exit_observations.len(), policy_reasons.len());
+        assert_eq!(
+            queue_post_exit_observation(&mut settings, &operator_closed, 2_000).as_deref(),
+            Some("exit-timing:operator-disabled-trade")
+        );
+        let manual_closed = serde_json::json!({
+            "reason":"manual-close",
+            "trade_closed":true,
+            "exit_average_price":99.5,
+            "trade_id":"manual-trade",
+            "canonical_identity_status":"complete",
+            "canonical_lifecycle_identity":{"schema_version":1,"trade_id":"manual-trade"}
+        });
+        assert_eq!(
+            queue_post_exit_observation(&mut settings, &manual_closed, 3_000).as_deref(),
+            Some("exit-timing:manual-trade")
+        );
+        let still_open_partial_fill = serde_json::json!({
+            "reason":"manual-close",
+            "trade_closed":false,
+            "exit_average_price":99.5,
+            "trade_id":"partial-trade"
+        });
+        assert!(
+            queue_post_exit_observation(&mut settings, &still_open_partial_fill, 4_000).is_none()
+        );
+        assert_eq!(
+            settings.post_exit_observations.len(),
+            policy_reasons.len() + 2
+        );
     }
 
     #[test]
@@ -3065,5 +3419,49 @@ mod tests {
         );
 
         assert_eq!(settings.post_exit_observations.len(), 1);
+    }
+
+    #[test]
+    fn post_exit_queue_extends_to_remaining_strategy_holding_horizon() {
+        let mut settings = Settings::default();
+        let exit_at = 10 * 86_400_000_u64;
+        let payload = serde_json::json!({
+            "reason":"maximum-hold",
+            "trade_closed":true,
+            "exit_average_price":99.5,
+            "trade_id":"long-horizon-trade",
+            "canonical_identity_status":"complete",
+            "canonical_lifecycle_identity":{"schema_version":1,"trade_id":"long-horizon-trade"},
+            "symbol":"BTC-USDT",
+            "strategy":"live-momentum",
+            "side":"sell",
+            "entry_context":{"timestamp_ms":0,"initial_entry_notional":100.0},
+            "exit_parameter_provenance":{"maximum_holding_duration":{"effective_ms":3 * 86_400_000_u64}}
+        });
+
+        queue_post_exit_observation(&mut settings, &payload, exit_at);
+
+        let observation = &settings.post_exit_observations[0];
+        assert_eq!(observation["observe_at_ms"], exit_at + POST_EXIT_OBSERVATION_HORIZON_MS);
+        assert_eq!(observation["horizon_source"], "minimum_sixty_minute_horizon");
+
+        let mut longer_settings = Settings::default();
+        let longer_payload = serde_json::json!({
+            "reason":"stop-loss",
+            "trade_closed":true,
+            "exit_average_price":99.5,
+            "trade_id":"remaining-horizon-trade",
+            "canonical_identity_status":"complete",
+            "canonical_lifecycle_identity":{"schema_version":1,"trade_id":"remaining-horizon-trade"},
+            "symbol":"BTC-USDT",
+            "strategy":"live-momentum",
+            "side":"sell",
+            "entry_context":{"timestamp_ms":exit_at - 86_400_000,"initial_entry_notional":100.0},
+            "exit_parameter_provenance":{"maximum_holding_duration":{"effective_ms":3 * 86_400_000_u64}}
+        });
+        queue_post_exit_observation(&mut longer_settings, &longer_payload, exit_at);
+        let longer = &longer_settings.post_exit_observations[0];
+        assert_eq!(longer["observe_at_ms"], exit_at + 2 * 86_400_000_u64);
+        assert_eq!(longer["horizon_source"], "remaining_strategy_holding_horizon");
     }
 }

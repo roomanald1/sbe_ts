@@ -88,6 +88,12 @@ fn decode_trade_price_sample(
             quote_source_cursor,
             quote_source_record_id,
             fee_schedule_reference: None,
+            quote_currency_fx: None,
+            signed_quantity: None,
+            average_entry_price: None,
+            remaining_entry_fees: None,
+            realized_pnl_before_close: None,
+            initial_entry_notional: None,
         });
     }
     let (version, sample): (u8, TradePriceSample) = rmp_serde::from_slice(payload)?;
@@ -951,11 +957,51 @@ fn read_trade_price_path_event_summary(
             "missing_reasons":["lifetime_event_summary_unavailable"]
         }));
     }
+    let has_mfe_timestamp: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('trade_price_path_event_summary') WHERE name='gross_mfe_at_ms')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(settings_persistence_error)?;
+    let has_mae_timestamp: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('trade_price_path_event_summary') WHERE name='gross_mae_at_ms')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(settings_persistence_error)?;
+    let has_lifetime_json: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('trade_price_path_event_summary') WHERE name='lifetime_excursion_evidence_json')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(settings_persistence_error)?;
+    let mfe_timestamp_column = if has_mfe_timestamp {
+        "gross_mfe_at_ms"
+    } else {
+        "NULL"
+    };
+    let mae_timestamp_column = if has_mae_timestamp {
+        "gross_mae_at_ms"
+    } else {
+        "NULL"
+    };
+    let lifetime_json_column = if has_lifetime_json {
+        "lifetime_excursion_evidence_json"
+    } else {
+        "NULL"
+    };
     let summary = connection
         .query_row(
-            "SELECT gross_mfe_percent,gross_mae_percent,event_sample_count,
-                    event_maximum_gap_ms,event_metrics_complete,restart_interrupted,threshold_crossings_json
-             FROM trade_price_path_event_summary WHERE trade_id=?1",
+            &format!(
+                "SELECT gross_mfe_percent,gross_mae_percent,event_sample_count,
+                    event_maximum_gap_ms,event_metrics_complete,restart_interrupted,
+                    threshold_crossings_json,{mfe_timestamp_column},{mae_timestamp_column},
+                    {lifetime_json_column}
+             FROM trade_price_path_event_summary WHERE trade_id=?1"
+            ),
             [trade_id],
             |row| {
                 let crossings_json: String = row.get(6)?;
@@ -970,27 +1016,224 @@ fn read_trade_price_path_event_summary(
                 } else {
                     Vec::<&str>::new()
                 };
-                Ok(serde_json::json!({
-                    "gross_mfe_percent":row.get::<_,Option<f64>>(0)?,
-                    "gross_mae_percent":row.get::<_,Option<f64>>(1)?,
-                    "event_sample_count":row.get::<_,i64>(2)?.max(0),
-                    "event_maximum_gap_ms":row.get::<_,i64>(3)?.max(0),
-                    "complete":event_metrics_complete && !restart_interrupted,
-                    "missing_reasons":missing_reasons,
-                    "threshold_crossings":crossings
-                }))
+                let mut evidence = row
+                    .get::<_, Option<String>>(9)?
+                    .and_then(|payload| serde_json::from_str::<serde_json::Value>(&payload).ok())
+                    .filter(serde_json::Value::is_object)
+                    .unwrap_or_else(|| serde_json::json!({}));
+                let gross_mfe_percent = row
+                    .get::<_, Option<f64>>(0)?
+                    .or_else(|| evidence["gross_executable_mfe_percent"].as_f64());
+                let gross_mae_percent = row
+                    .get::<_, Option<f64>>(1)?
+                    .or_else(|| evidence["gross_executable_mae_percent"].as_f64());
+                let gross_mfe_at_ms = row
+                    .get::<_, Option<i64>>(7)?
+                    .map(|value| value.max(0) as u64)
+                    .or_else(|| evidence["gross_mfe_at_ms"].as_u64());
+                let gross_mae_at_ms = row
+                    .get::<_, Option<i64>>(8)?
+                    .map(|value| value.max(0) as u64)
+                    .or_else(|| evidence["gross_mae_at_ms"].as_u64());
+                if let Some(object) = evidence.as_object_mut() {
+                    object.insert(
+                        "gross_mfe_percent".into(),
+                        serde_json::json!(gross_mfe_percent),
+                    );
+                    object.insert(
+                        "gross_mae_percent".into(),
+                        serde_json::json!(gross_mae_percent),
+                    );
+                    object.insert(
+                        "event_sample_count".into(),
+                        serde_json::json!(row.get::<_, i64>(2)?.max(0)),
+                    );
+                    object.insert(
+                        "event_maximum_gap_ms".into(),
+                        serde_json::json!(row.get::<_, i64>(3)?.max(0)),
+                    );
+                    object.insert(
+                        "complete".into(),
+                        serde_json::json!(event_metrics_complete && !restart_interrupted),
+                    );
+                    object.insert("missing_reasons".into(), serde_json::json!(missing_reasons));
+                    object.insert("threshold_crossings".into(), serde_json::json!(crossings));
+                    object.insert("gross_mfe_at_ms".into(), serde_json::json!(gross_mfe_at_ms));
+                    object.insert("gross_mae_at_ms".into(), serde_json::json!(gross_mae_at_ms));
+                }
+                Ok(evidence)
             },
         )
         .optional()
         .map_err(settings_persistence_error)?;
-    Ok(summary.unwrap_or_else(|| {
-        serde_json::json!({
-            "gross_mfe_percent":null,"gross_mae_percent":null,
-            "event_sample_count":0,"event_maximum_gap_ms":null,
-            "complete":false,"threshold_crossings":[],
-            "missing_reasons":["lifetime_event_summary_not_persisted"]
-        })
+    if let Some(summary) = summary {
+        return Ok(summary);
+    }
+    let backfill_table_exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='trade_price_path_historical_backfill_status')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(settings_persistence_error)?;
+    let backfill_status = if backfill_table_exists {
+        connection
+            .query_row(
+                "SELECT status,reason,provenance_json FROM trade_price_path_historical_backfill_status WHERE trade_id=?1",
+                [trade_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                },
+            )
+            .optional()
+            .map_err(settings_persistence_error)?
+    } else {
+        None
+    };
+    let mut missing_reasons = vec!["lifetime_event_summary_not_persisted"];
+    if let Some((status, Some(reason), _)) = backfill_status.as_ref() {
+        if status == "unavailable" {
+            missing_reasons.extend(reason.split(',').filter(|reason| !reason.is_empty()));
+        }
+    }
+    Ok(serde_json::json!({
+        "gross_mfe_percent":null,"gross_mae_percent":null,
+        "event_sample_count":0,"event_maximum_gap_ms":null,
+        "complete":false,"threshold_crossings":[],
+        "historical_backfill":backfill_status.clone().map(|(status,reason,provenance)| {
+            serde_json::json!({
+                "status":status,
+                "reason":reason,
+                "provenance":serde_json::from_str::<serde_json::Value>(&provenance).unwrap_or(serde_json::Value::Null)
+            })
+        }),
+        "missing_reasons":missing_reasons
     }))
+}
+
+fn read_closed_trade_excursion_summary(
+    connection: &rusqlite::Connection,
+    trade_id: &str,
+) -> Result<serde_json::Value, (StatusCode, String)> {
+    let lifetime_excursion_evidence = read_trade_price_path_event_summary(connection, trade_id)?;
+    let table_exists: bool = connection
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='trade_price_path_post_exit_segments')",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(settings_persistence_error)?;
+    if !table_exists {
+        return Ok(serde_json::json!({
+            "lifetime_excursion_evidence": lifetime_excursion_evidence,
+            "extended_observation": {
+                "status":"unavailable",
+                "sample_count":0,
+                "complete":false,
+                "missing_reasons":["post_exit_path_storage_unavailable"]
+            }
+        }));
+    }
+    let mut statement = connection
+        .prepare(
+            "SELECT sample_count,complete,missing_reasons_json
+             FROM trade_price_path_post_exit_segments WHERE trade_id=?1",
+        )
+        .map_err(settings_persistence_error)?;
+    let mut sample_count = 0_u64;
+    let mut segment_count = 0_u64;
+    let mut all_segments_complete = true;
+    let mut missing_reasons = std::collections::BTreeSet::new();
+    let segments = statement
+        .query_map([trade_id], |row| {
+            Ok((
+                row.get::<_, i64>(0)?.max(0) as u64,
+                row.get::<_, i64>(1)? != 0,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(settings_persistence_error)?;
+    for segment in segments {
+        let (count, complete, reasons_json) = segment.map_err(settings_persistence_error)?;
+        segment_count = segment_count.saturating_add(1);
+        sample_count = sample_count.saturating_add(count);
+        all_segments_complete &= complete;
+        for reason in serde_json::from_str::<Vec<String>>(&reasons_json).unwrap_or_default() {
+            missing_reasons.insert(reason);
+        }
+    }
+    let stored_sample_count = connection
+        .query_row(
+            "SELECT COUNT(*) FROM trade_price_path_post_exit_samples WHERE trade_id=?1",
+            [trade_id],
+            |row| row.get::<_, i64>(0).map(|count| count.max(0) as u64),
+        )
+        .map_err(settings_persistence_error)?;
+    let complete =
+        segment_count > 0 && all_segments_complete && sample_count == stored_sample_count;
+    let interrupted = lifetime_excursion_evidence["missing_reasons"]
+        .as_array()
+        .is_some_and(|reasons| {
+            reasons.iter().any(|reason| {
+                matches!(
+                    reason.as_str(),
+                    Some("process_restart_interrupted" | "path_restart_interrupted")
+                )
+            })
+        });
+    let status = if complete {
+        "complete"
+    } else if interrupted {
+        "interrupted"
+    } else if segment_count > 0 {
+        "collecting"
+    } else {
+        "not_recorded"
+    };
+    if !complete && segment_count == 0 {
+        missing_reasons.insert("post_exit_observations_not_persisted".to_owned());
+    }
+    if sample_count != stored_sample_count {
+        missing_reasons.insert("post_exit_segment_sample_count_mismatch".to_owned());
+    }
+    Ok(serde_json::json!({
+        "lifetime_excursion_evidence": lifetime_excursion_evidence,
+        "extended_observation": {
+            "status":status,
+            "sample_count":stored_sample_count,
+            "complete":complete,
+            "missing_reasons":missing_reasons
+        }
+    }))
+}
+
+fn read_closed_trade_excursion_summaries(
+    database_path: &PathBuf,
+    trade_ids: &[String],
+) -> Result<std::collections::BTreeMap<String, serde_json::Value>, (StatusCode, String)> {
+    if !database_path.exists() || trade_ids.is_empty() {
+        return Ok(std::collections::BTreeMap::new());
+    }
+    let connection = rusqlite::Connection::open_with_flags(
+        database_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .map_err(settings_persistence_error)?;
+    let mut summaries = std::collections::BTreeMap::new();
+    for trade_id in trade_ids
+        .iter()
+        .filter(|trade_id| !trade_id.trim().is_empty())
+    {
+        summaries.insert(
+            trade_id.clone(),
+            read_closed_trade_excursion_summary(&connection, trade_id)?,
+        );
+    }
+    Ok(summaries)
 }
 
 fn read_trade_price_path_horizon_coverage(
@@ -1647,7 +1890,7 @@ fn read_trade_price_path_page(
             "status":"eligible",
             "pre_exit_required_maximum_gap_ms":TRADE_PRICE_PATH_MAX_GAP_MS,
             "pre_exit_maximum_observed_gap_ms":maximum_observed_gap_ms,
-            "post_exit_sampling_interval_ms":POST_EXIT_SAMPLE_INTERVAL_MS,
+            "post_exit_sampling_interval_ms":post_exit_coverage["segments"][0]["sampling_interval_ms"],
             "post_exit_maximum_allowed_gap_ms":POST_EXIT_PATH_MAX_GAP_MS,
             "post_exit_maximum_observed_gap_ms":post_exit_coverage["segments"][0]["maximum_observed_gap_ms"],
             "reason":null
@@ -1657,7 +1900,7 @@ fn read_trade_price_path_page(
             "status":"incomplete_post_exit",
             "pre_exit_required_maximum_gap_ms":TRADE_PRICE_PATH_MAX_GAP_MS,
             "pre_exit_maximum_observed_gap_ms":maximum_observed_gap_ms,
-            "post_exit_sampling_interval_ms":POST_EXIT_SAMPLE_INTERVAL_MS,
+            "post_exit_sampling_interval_ms":post_exit_coverage["segments"][0]["sampling_interval_ms"],
             "post_exit_maximum_allowed_gap_ms":POST_EXIT_PATH_MAX_GAP_MS,
             "post_exit_missing_reasons":post_exit_coverage["missing_reasons"],
             "reason":"post_exit_path_incomplete_or_not_recorded"
@@ -1694,6 +1937,9 @@ fn read_trade_price_path_post_exit_page(
     event_id: &str,
     after_timestamp_ms: Option<u64>,
     after_cursor: Option<i64>,
+    horizon_end_ms: Option<u64>,
+    exit_timestamp_ms: Option<u64>,
+    horizon_evidence_complete: bool,
     limit: usize,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
     if after_timestamp_ms.is_some() != after_cursor.is_some() {
@@ -1727,13 +1973,23 @@ fn read_trade_price_path_post_exit_page(
         }));
     }
 
-    let total_sample_count: u64 = connection
-        .query_row(
-            "SELECT COUNT(*) FROM trade_price_path_post_exit_samples WHERE trade_id=?1 AND event_id=?2",
-            rusqlite::params![trade_id, event_id],
-            |row| row.get::<_, i64>(0).map(|count| count.max(0) as u64),
-        )
-        .map_err(settings_persistence_error)?;
+    let total_sample_count: u64 = if let Some(horizon_end_ms) = horizon_end_ms {
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM trade_price_path_post_exit_samples WHERE trade_id=?1 AND event_id=?2 AND timestamp_ms<=?3",
+                rusqlite::params![trade_id, event_id, i64::try_from(horizon_end_ms).map_err(settings_persistence_error)?],
+                |row| row.get::<_, i64>(0).map(|count| count.max(0) as u64),
+            )
+            .map_err(settings_persistence_error)?
+    } else {
+        connection
+            .query_row(
+                "SELECT COUNT(*) FROM trade_price_path_post_exit_samples WHERE trade_id=?1 AND event_id=?2",
+                rusqlite::params![trade_id, event_id],
+                |row| row.get::<_, i64>(0).map(|count| count.max(0) as u64),
+            )
+            .map_err(settings_persistence_error)?
+    };
     let segments_table_exists: bool = connection
         .query_row(
             "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='trade_price_path_post_exit_segments')",
@@ -1801,55 +2057,145 @@ fn read_trade_price_path_post_exit_page(
     if segment_sample_count != total_sample_count {
         missing_reasons.insert("post_exit_segment_sample_count_mismatch".to_owned());
     }
-    let coverage = serde_json::json!({
+    let mut coverage = serde_json::json!({
         "status":if complete {"complete"} else if segments.is_empty() {"not_recorded"} else {"incomplete"},
         "complete":complete,
         "sample_count":total_sample_count,
         "segments":segments,
         "missing_reasons":missing_reasons
     });
-
-    let limit = limit.clamp(1, MAX_POST_EXIT_PATH_PAGE_SIZE);
-    let query_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
-    let sql = if after_timestamp_ms.is_some() {
-        "SELECT sample_cursor,path_epoch,sequence,timestamp_ms,sample_json
-         FROM trade_price_path_post_exit_samples WHERE trade_id=?1 AND event_id=?2
-           AND (timestamp_ms>?3 OR (timestamp_ms=?3 AND sample_cursor>?4))
-         ORDER BY timestamp_ms,sample_cursor LIMIT ?5"
-    } else {
-        "SELECT sample_cursor,path_epoch,sequence,timestamp_ms,sample_json
-         FROM trade_price_path_post_exit_samples WHERE trade_id=?1 AND event_id=?2
-         ORDER BY timestamp_ms,sample_cursor LIMIT ?3"
-    };
-    let mut statement = connection
-        .prepare(sql)
-        .map_err(settings_persistence_error)?;
-    let rows = if let (Some(timestamp), Some(cursor)) = (after_timestamp_ms, after_cursor) {
-        statement
+    if let (Some(horizon_end_ms), Some(exit_timestamp_ms)) = (horizon_end_ms, exit_timestamp_ms) {
+        let window_rows = connection
+            .prepare(
+                "SELECT path_epoch,sequence,timestamp_ms,sample_json
+                 FROM trade_price_path_post_exit_samples
+                 WHERE trade_id=?1 AND event_id=?2 AND timestamp_ms<=?3
+                 ORDER BY timestamp_ms,sample_cursor",
+            )
+            .map_err(settings_persistence_error)?
             .query_map(
                 rusqlite::params![
                     trade_id,
                     event_id,
-                    i64::try_from(timestamp).map_err(settings_persistence_error)?,
-                    cursor,
-                    query_limit
+                    i64::try_from(horizon_end_ms).map_err(settings_persistence_error)?
                 ],
                 |row| {
                     Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(1)?,
                         row.get::<_, i64>(2)?,
-                        row.get::<_, i64>(3)?,
-                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(3)?,
                     ))
                 },
             )
             .map_err(settings_persistence_error)?
             .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(settings_persistence_error)?
-    } else {
-        statement
-            .query_map(rusqlite::params![trade_id, event_id, query_limit], |row| {
+            .map_err(settings_persistence_error)?;
+        let mut timestamps = Vec::with_capacity(window_rows.len());
+        let mut valid_identity = !window_rows.is_empty() && segments.len() == 1;
+        let mut previous_source: Option<(String, String, u64, u64)> = None;
+        for (path_epoch, sequence, timestamp, serialized) in &window_rows {
+            let sample: serde_json::Value =
+                serde_json::from_str(serialized).map_err(settings_persistence_error)?;
+            let (Some(timestamp), Some(sequence)) =
+                (u64::try_from(*timestamp).ok(), u64::try_from(*sequence).ok())
+            else {
+                valid_identity = false;
+                continue;
+            };
+            if sample["epoch"].as_str() != Some(path_epoch.as_str())
+                || !post_exit_sample_has_valid_freshness(&sample)
+                || sample["sequence"].as_u64() != Some(sequence)
+            {
+                valid_identity = false;
+            }
+            if let Some((source_system, source_epoch, cursor, previous_sequence)) = &previous_source
+                && (sample["quote_source_system"].as_str() != Some(source_system.as_str())
+                    || sample["quote_source_epoch"].as_str() != Some(source_epoch.as_str())
+                    || sample["quote_source_cursor"].as_u64().is_none_or(|current| current <= *cursor)
+                    || sequence != previous_sequence.saturating_add(1))
+            {
+                valid_identity = false;
+            }
+            previous_source = Some((
+                sample["quote_source_system"].as_str().unwrap_or_default().to_owned(),
+                sample["quote_source_epoch"].as_str().unwrap_or_default().to_owned(),
+                sample["quote_source_cursor"].as_u64().unwrap_or_default(),
+                sequence,
+            ));
+            timestamps.push((timestamp, sequence));
+        }
+        let maximum_gap_ms = timestamps
+            .windows(2)
+            .map(|pair| pair[1].0.saturating_sub(pair[0].0))
+            .max()
+            .unwrap_or_default();
+        let first_at = timestamps.first().map(|value| value.0).unwrap_or_default();
+        let last_at = timestamps.last().map(|value| value.0).unwrap_or_default();
+        let window_complete = horizon_evidence_complete
+            && valid_identity
+            && first_at >= exit_timestamp_ms
+            && first_at.saturating_sub(exit_timestamp_ms) <= POST_EXIT_PATH_MAX_GAP_MS
+            && last_at >= horizon_end_ms.saturating_sub(POST_EXIT_PATH_MAX_GAP_MS)
+            && maximum_gap_ms <= POST_EXIT_PATH_MAX_GAP_MS;
+        let window_reasons = if window_complete {
+            Vec::<String>::new()
+        } else {
+            vec!["requested_post_exit_horizon_window_incomplete".to_owned()]
+        };
+        let segment_seed = coverage["segments"]
+            .as_array()
+            .and_then(|segments| segments.first())
+            .cloned()
+            .unwrap_or_else(|| serde_json::json!({}));
+        let sampling_interval = segment_seed["sampling_interval_ms"].clone();
+        let segment = serde_json::json!({
+            "path_epoch":segment_seed["path_epoch"],
+            "sample_count":timestamps.len(),
+            "first_sequence":timestamps.first().map(|value|value.1),
+            "last_sequence":timestamps.last().map(|value|value.1),
+            "first_timestamp_ms":first_at,
+            "last_timestamp_ms":last_at,
+            "maximum_observed_gap_ms":maximum_gap_ms,
+            "sampling_interval_ms":sampling_interval,
+            "complete":window_complete,
+            "missing_reasons":window_reasons
+        });
+        coverage["status"] = serde_json::json!(if timestamps.is_empty() { "not_recorded" } else if window_complete { "complete" } else { "incomplete" });
+        coverage["complete"] = serde_json::json!(window_complete);
+        coverage["sample_count"] = serde_json::json!(timestamps.len());
+        coverage["segments"] = serde_json::json!([segment]);
+        coverage["missing_reasons"] = serde_json::json!(if window_complete { Vec::<String>::new() } else { window_reasons });
+    }
+
+    let limit = limit.clamp(1, MAX_POST_EXIT_PATH_PAGE_SIZE);
+    let query_limit = i64::try_from(limit.saturating_add(1)).unwrap_or(i64::MAX);
+    let mut statement = connection
+        .prepare(
+            "SELECT sample_cursor,path_epoch,sequence,timestamp_ms,sample_json
+             FROM trade_price_path_post_exit_samples WHERE trade_id=?1 AND event_id=?2
+               AND (?3 IS NULL OR timestamp_ms<=?3)
+               AND (?4 IS NULL OR timestamp_ms>?4 OR (timestamp_ms=?4 AND sample_cursor>?5))
+             ORDER BY timestamp_ms,sample_cursor LIMIT ?6",
+        )
+        .map_err(settings_persistence_error)?;
+    let rows = statement
+        .query_map(
+            rusqlite::params![
+                trade_id,
+                event_id,
+                horizon_end_ms
+                    .map(i64::try_from)
+                    .transpose()
+                    .map_err(settings_persistence_error)?,
+                after_timestamp_ms
+                    .map(i64::try_from)
+                    .transpose()
+                    .map_err(settings_persistence_error)?,
+                after_cursor,
+                query_limit
+            ],
+            |row| {
                 Ok((
                     row.get::<_, i64>(0)?,
                     row.get::<_, String>(1)?,
@@ -1857,11 +2203,11 @@ fn read_trade_price_path_post_exit_page(
                     row.get::<_, i64>(3)?,
                     row.get::<_, String>(4)?,
                 ))
-            })
-            .map_err(settings_persistence_error)?
-            .collect::<rusqlite::Result<Vec<_>>>()
-            .map_err(settings_persistence_error)?
-    };
+            },
+        )
+        .map_err(settings_persistence_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(settings_persistence_error)?;
 
     let row_limit_more = rows.len() > limit;
     let mut samples = Vec::with_capacity(rows.len().min(limit));
@@ -1959,6 +2305,7 @@ struct TradePricePathQuery {
     after_timestamp_ms: Option<u64>,
     after_cursor: Option<i64>,
     limit: Option<usize>,
+    horizon_ms: Option<u64>,
 }
 
 fn unique_open_path_decision_alias(
@@ -2073,6 +2420,7 @@ async fn get_trade_price_path(
     State(state): State<AutoTraderState>,
     axum::extract::Query(query): axum::extract::Query<TradePricePathQuery>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    let requested_horizon_ms = query.horizon_ms;
     if query.trade_id.trim().is_empty()
         || query.trade_id.len() > 256
         || query.trade_id.chars().any(char::is_control)
@@ -2090,6 +2438,14 @@ async fn get_trade_price_path(
         ));
     }
     let is_post_exit = scope == "post_exit";
+    if requested_horizon_ms.is_some_and(|horizon| {
+        !is_post_exit || horizon == 0 || horizon > 30 * 24 * 60 * 60 * 1_000
+    }) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "horizon_ms is only valid for post_exit and must be at most 30 days".into(),
+        ));
+    }
     let event_id = match (scope.as_str(), query.event_id.as_deref()) {
         ("post_exit", Some(event_id))
             if !event_id.trim().is_empty()
@@ -2112,7 +2468,7 @@ async fn get_trade_price_path(
         }
         _ => None,
     };
-    let limit = query.limit.unwrap_or(250).clamp(1, 1_000);
+    let requested_limit = query.limit.unwrap_or(250).clamp(1, 1_000);
     let trade_id = query.trade_id;
     let after_timestamp = query.after_timestamp_ms;
     let after_cursor = query.after_cursor;
@@ -2133,60 +2489,110 @@ async fn get_trade_price_path(
         .post_exit_observations
         .iter()
         .any(|observation| observation["trade_id"].as_str() == Some(trade_id.as_str()));
+    let post_exit_exit_timestamp_ms = event_id.as_ref().and_then(|event_id| {
+        settings
+            .post_exit_observations
+            .iter()
+            .chain(settings.post_exit_adaptation_history.iter())
+            .find(|observation| observation["event_id"].as_str() == Some(event_id.as_str()))
+            .and_then(|observation| observation["exit_timestamp_ms"].as_u64())
+    });
+    let horizon_evidence_complete = requested_horizon_ms
+        .zip(event_id.as_deref())
+        .is_some_and(|(horizon, event_id)| {
+            settings
+                .post_exit_adaptation_history
+                .iter()
+                .find(|observation| observation["event_id"].as_str() == Some(event_id))
+                .is_some_and(|observation| {
+                    observation["horizon_ms"].as_u64().unwrap_or_default() >= horizon
+                        && observation["price_path_evidence"]["complete"].as_bool()
+                            == Some(true)
+                })
+        });
+    let horizon_end_ms = requested_horizon_ms
+        .zip(post_exit_exit_timestamp_ms)
+        .map(|(horizon, exit_at)| exit_at.saturating_add(horizon));
+    if requested_horizon_ms.is_some() && horizon_end_ms.is_none() {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "post-exit horizon has no retained canonical observation".into(),
+        ));
+    }
     drop(settings);
     let path = settings_database_path(&state.settings_path);
-    let lookup_trade_id = trade_id.clone();
-    let lookup_decision_alias = decision_alias.clone();
-    let (mut page, storage_trade_id) = tokio::task::spawn_blocking(move || {
+    let mut page_limit = requested_limit.min(MAX_POST_EXIT_PATH_PAGE_SIZE);
+    loop {
+        let lookup_trade_id = trade_id.clone();
+        let lookup_decision_alias = decision_alias.clone();
+        let event_id_for_read = event_id.clone();
+        let path_for_read = path.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            if is_post_exit {
+                let page = read_trade_price_path_post_exit_page(
+                    &path_for_read,
+                    &lookup_trade_id,
+                    event_id_for_read.as_deref().unwrap_or_default(),
+                    after_timestamp,
+                    after_cursor,
+                    horizon_end_ms,
+                    post_exit_exit_timestamp_ms,
+                    horizon_evidence_complete,
+                    page_limit,
+                )?;
+                Ok((page, lookup_trade_id))
+            } else {
+                read_trade_price_path_page_for_lifecycle(
+                    &path_for_read,
+                    &lookup_trade_id,
+                    lookup_decision_alias.as_deref(),
+                    after_timestamp,
+                    after_cursor,
+                    page_limit,
+                )
+            }
+        })
+        .await
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))??;
+        let (mut page, storage_trade_id) = result;
+        page["scope"] = serde_json::json!(scope.as_str());
         if is_post_exit {
-            let page = read_trade_price_path_post_exit_page(
-                &path,
-                &lookup_trade_id,
-                event_id.as_deref().unwrap_or_default(),
-                after_timestamp,
-                after_cursor,
-                limit.min(MAX_POST_EXIT_PATH_PAGE_SIZE),
-            )?;
-            Ok((page, lookup_trade_id))
+            page["storage_trade_id"] = serde_json::json!(storage_trade_id);
+            page["storage_identity_status"] = serde_json::json!("canonical");
+            page["acquisition_classification"] = serde_json::json!(if post_exit_pending {
+                "ongoing_post_exit_continuation"
+            } else if page["coverage"]["complete"].as_bool() == Some(true) {
+                "complete_post_exit_evidence"
+            } else {
+                "permanently_unrecoverable_historical_gap"
+            });
+            page["acquisition_classification_basis"] =
+                serde_json::json!("exact_trade_event_post_exit_segments_and_pending_queue");
         } else {
-            let page = read_trade_price_path_page_for_lifecycle(
-                &path,
-                &lookup_trade_id,
-                lookup_decision_alias.as_deref(),
-                after_timestamp,
-                after_cursor,
-                limit,
-            )?;
-            Ok(page)
+            page = label_trade_path_storage_identity(page, &trade_id, &storage_trade_id);
+            let classification = trade_path_acquisition_classification(
+                position_open,
+                post_exit_pending,
+                page["history_complete"].as_bool() == Some(true),
+            );
+            page["acquisition_classification"] = serde_json::json!(classification);
+            page["acquisition_classification_basis"] =
+                serde_json::json!("current_open_position_or_post_exit_queue_and_durable_path_segments");
         }
-    })
-    .await
-    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))??;
-    page["scope"] = serde_json::json!(scope.as_str());
-    if is_post_exit {
-        page["storage_trade_id"] = serde_json::json!(storage_trade_id);
-        page["storage_identity_status"] = serde_json::json!("canonical");
-        page["acquisition_classification"] = serde_json::json!(if post_exit_pending {
-            "ongoing_post_exit_continuation"
-        } else if page["coverage"]["complete"].as_bool() == Some(true) {
-            "complete_post_exit_evidence"
-        } else {
-            "permanently_unrecoverable_historical_gap"
-        });
-        page["acquisition_classification_basis"] =
-            serde_json::json!("exact_trade_event_post_exit_segments_and_pending_queue");
-        return Ok(Json(page));
+        let encoded_len = serde_json::to_vec(&page)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
+            .len();
+        if encoded_len <= MAX_TRADE_PRICE_PATH_PAGE_BYTES {
+            return Ok(Json(page));
+        }
+        if page_limit == 1 {
+            return Err((
+                StatusCode::PAYLOAD_TOO_LARGE,
+                "A single durable market-path observation exceeds the 512 KiB page bound".into(),
+            ));
+        }
+        page_limit = (page_limit / 2).max(1);
     }
-    let mut page = label_trade_path_storage_identity(page, &trade_id, &storage_trade_id);
-    let classification = trade_path_acquisition_classification(
-        position_open,
-        post_exit_pending,
-        page["history_complete"].as_bool() == Some(true),
-    );
-    page["acquisition_classification"] = serde_json::json!(classification);
-    page["acquisition_classification_basis"] =
-        serde_json::json!("current_open_position_or_post_exit_queue_and_durable_path_segments");
-    Ok(Json(page))
 }
 
 #[derive(serde::Deserialize)]
@@ -2414,7 +2820,7 @@ fn replay_trade_price_path_what_if(
     }
     let post_exit_segment = connection
         .query_row(
-            "SELECT path_epoch,sample_count,complete,missing_reasons_json,maximum_gap_ms
+            "SELECT path_epoch,sample_count,complete,missing_reasons_json,maximum_gap_ms,sample_interval_ms
              FROM trade_price_path_post_exit_segments WHERE trade_id=?1 AND event_id=?2
              ORDER BY first_timestamp_ms,path_epoch",
             rusqlite::params![trade_id, event_id],
@@ -2425,6 +2831,7 @@ fn replay_trade_price_path_what_if(
                     row.get::<_, i64>(2)?,
                     row.get::<_, String>(3)?,
                     row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
                 ))
             },
         )
@@ -2450,6 +2857,7 @@ fn replay_trade_price_path_what_if(
         post_exit_complete,
         post_exit_missing_json,
         post_exit_maximum_gap_ms,
+        post_exit_sample_interval_ms,
     )) = post_exit_segment
     else {
         return Ok(serde_json::json!({
@@ -2475,9 +2883,9 @@ fn replay_trade_price_path_what_if(
     if post_exit_maximum_gap_ms > POST_EXIT_PATH_MAX_GAP_MS as i64 {
         return Ok(serde_json::json!({
             "schema_version":1,"status":"unavailable","learning_eligible":false,
-            "trade_id":trade_id,"reason":"post_exit_resolution_exceeds_declared_60s_policy",
+            "trade_id":trade_id,"reason":"post_exit_resolution_exceeds_declared_120s_policy",
             "post_exit_maximum_observed_gap_ms":post_exit_maximum_gap_ms,
-            "post_exit_sampling_interval_ms":POST_EXIT_SAMPLE_INTERVAL_MS,
+            "post_exit_sampling_interval_ms":post_exit_sample_interval_ms,
             "post_exit_maximum_allowed_gap_ms":POST_EXIT_PATH_MAX_GAP_MS
         }));
     }
@@ -2505,7 +2913,7 @@ fn replay_trade_price_path_what_if(
         "sample_count":sample_count.saturating_add(post_exit_sample_count),
         "pre_exit_sample_count":sample_count,
         "post_exit_sample_count":post_exit_sample_count,
-        "post_exit_sampling_interval_ms":POST_EXIT_SAMPLE_INTERVAL_MS,
+        "post_exit_sampling_interval_ms":post_exit_sample_interval_ms,
         "post_exit_maximum_observed_gap_ms":post_exit_maximum_gap_ms
     });
     let Some(mut replay) = learning::DurableTradeWhatIfReplay::new_with_maximum_holding_duration(
@@ -2584,7 +2992,7 @@ fn replay_trade_price_path_what_if(
     };
     result["path_resolution"] = serde_json::json!({
         "pre_exit_maximum_gap_ms":TRADE_PRICE_PATH_MAX_GAP_MS,
-        "post_exit_sampling_interval_ms":POST_EXIT_SAMPLE_INTERVAL_MS,
+        "post_exit_sampling_interval_ms":post_exit_sample_interval_ms,
         "post_exit_maximum_observed_gap_ms":post_exit_maximum_gap_ms,
         "post_exit_maximum_allowed_gap_ms":POST_EXIT_PATH_MAX_GAP_MS,
         "post_exit_policy":"declared_coarse_continuation"
@@ -2632,6 +3040,7 @@ fn persist_settings_snapshot(
         .unchecked_transaction()
         .map_err(settings_persistence_error)?;
     persist_trade_price_path_samples(&transaction, settings)?;
+    backfill_historical_excursion_summaries(&transaction)?;
     for (field, value) in object {
         if committed.as_ref().and_then(|snapshot| snapshot.get(field)) == Some(value) {
             continue;
@@ -2724,7 +3133,20 @@ fn persist_trade_price_path_samples(
              event_metrics_complete INTEGER NOT NULL,
              restart_interrupted INTEGER NOT NULL,
              threshold_crossings_json TEXT NOT NULL,
+             gross_mfe_at_ms INTEGER,
+             gross_mae_at_ms INTEGER,
+             lifetime_excursion_evidence_json TEXT NOT NULL DEFAULT '{}',
              finalized INTEGER NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS trade_price_path_historical_backfill_status (
+             trade_id TEXT PRIMARY KEY,
+             event_id TEXT NOT NULL,
+             status TEXT NOT NULL,
+             reason TEXT,
+             source_path_epoch TEXT,
+             source_sample_count INTEGER NOT NULL DEFAULT 0,
+             provenance_json TEXT NOT NULL,
+             evidence_exit_at_ms INTEGER NOT NULL DEFAULT 0
          );
          CREATE TABLE IF NOT EXISTS trade_price_path_post_exit_samples (
              sample_cursor INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2755,6 +3177,30 @@ fn persist_trade_price_path_samples(
          );",
         )
         .map_err(settings_persistence_error)?;
+
+    for (column, declaration) in [
+        ("gross_mfe_at_ms", "INTEGER"),
+        ("gross_mae_at_ms", "INTEGER"),
+        (
+            "lifetime_excursion_evidence_json",
+            "TEXT NOT NULL DEFAULT '{}'",
+        ),
+    ] {
+        let exists: bool = transaction
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('trade_price_path_event_summary') WHERE name=?1)",
+                [column],
+                |row| row.get(0),
+            )
+            .map_err(settings_persistence_error)?;
+        if !exists {
+            transaction
+                .execute_batch(&format!(
+                    "ALTER TABLE trade_price_path_event_summary ADD COLUMN {column} {declaration}"
+                ))
+                .map_err(settings_persistence_error)?;
+        }
+    }
 
     for position in settings
         .strategy_positions
@@ -3016,14 +3462,43 @@ fn persist_trade_price_path_samples(
             }
         }
         persist_trade_price_path_post_exit_samples(transaction, settings, observation)?;
-        if samples.is_empty() {
-            continue;
-        }
         let path_epoch = observation["pre_exit_price_path_evidence"]["active_path_epoch"]
             .as_str()
             .filter(|epoch| !epoch.trim().is_empty())
             .or_else(|| samples.iter().find_map(|sample| sample.epoch.as_deref()));
-        let Some(path_epoch) = path_epoch else {
+        let Some(path_epoch) = path_epoch.filter(|_| !samples.is_empty()) else {
+            let mut incomplete = TraderPosition::default();
+            incomplete.trade_id = Some(trade_id.to_owned());
+            incomplete.entry_timestamp_ms = observation["entry_context"]["timestamp_ms"]
+                .as_u64()
+                .unwrap_or_default();
+            incomplete.price_path_lifetime_evidence =
+                Some(observation["pre_exit_price_path_evidence"].clone());
+            incomplete.price_path_gross_mfe_percent =
+                observation["pre_exit_price_path_evidence"]["event_driven_gross_mfe_percent"]
+                    .as_f64();
+            incomplete.price_path_gross_mae_percent =
+                observation["pre_exit_price_path_evidence"]["event_driven_gross_mae_percent"]
+                    .as_f64();
+            incomplete.price_path_gross_mfe_at_ms =
+                observation["pre_exit_price_path_evidence"]["gross_mfe_at_ms"].as_u64();
+            incomplete.price_path_gross_mae_at_ms =
+                observation["pre_exit_price_path_evidence"]["gross_mae_at_ms"].as_u64();
+            incomplete.price_path_restart_interrupted =
+                observation["path_restart_interrupted"].as_bool() == Some(true);
+            incomplete.price_path_event_metrics_complete =
+                observation["pre_exit_price_path_evidence"]["event_driven_metrics_complete"]
+                    .as_bool()
+                    == Some(true);
+            incomplete.price_path_event_sample_count = observation["pre_exit_price_path_evidence"]
+                ["event_driven_sample_count"]
+                .as_u64()
+                .unwrap_or_default();
+            incomplete.price_path_event_maximum_gap_ms =
+                observation["pre_exit_price_path_evidence"]["event_driven_maximum_gap_ms"]
+                    .as_u64()
+                    .unwrap_or_default();
+            persist_trade_price_path_event_summary(transaction, trade_id, &incomplete)?;
             continue;
         };
         let mut pending = Settings::default();
@@ -3053,6 +3528,12 @@ fn persist_trade_price_path_samples(
             observation["pre_exit_price_path_evidence"]["event_driven_gross_mfe_percent"].as_f64();
         position.price_path_gross_mae_percent =
             observation["pre_exit_price_path_evidence"]["event_driven_gross_mae_percent"].as_f64();
+        position.price_path_gross_mfe_at_ms =
+            observation["pre_exit_price_path_evidence"]["gross_mfe_at_ms"].as_u64();
+        position.price_path_gross_mae_at_ms =
+            observation["pre_exit_price_path_evidence"]["gross_mae_at_ms"].as_u64();
+        position.price_path_lifetime_evidence =
+            Some(observation["pre_exit_price_path_evidence"].clone());
         position.price_path_event_sample_count =
             observation["pre_exit_price_path_evidence"]["event_driven_sample_count"]
                 .as_u64()
@@ -3369,7 +3850,14 @@ fn persist_trade_price_path_post_exit_samples(
                 i64::try_from(first_timestamp).map_err(settings_persistence_error)?,
                 i64::try_from(last_timestamp).map_err(settings_persistence_error)?,
                 i64::try_from(maximum_gap).map_err(settings_persistence_error)?,
-                i64::try_from(POST_EXIT_SAMPLE_INTERVAL_MS).map_err(settings_persistence_error)?,
+                i64::try_from(if observe_at.saturating_sub(exit_timestamp)
+                    > POST_EXIT_OBSERVATION_HORIZON_MS
+                {
+                    POST_EXIT_EXTENDED_SAMPLE_INTERVAL_MS
+                } else {
+                    POST_EXIT_SAMPLE_INTERVAL_MS
+                })
+                .map_err(settings_persistence_error)?,
                 if complete { 1_i64 } else { 0_i64 },
                 serde_json::to_string(&reasons.into_iter().collect::<Vec<_>>())
                     .map_err(settings_persistence_error)?
@@ -3386,13 +3874,39 @@ fn persist_trade_price_path_event_summary(
 ) -> Result<(), (StatusCode, String)> {
     let threshold_crossings = serde_json::to_string(&position.price_path_threshold_crossings)
         .map_err(settings_persistence_error)?;
+    let lifetime_excursion_evidence = position
+        .price_path_lifetime_evidence
+        .clone()
+        .unwrap_or_else(|| {
+            price_path_excursion_evidence(
+                position,
+                position
+                    .price_path
+                    .last()
+                    .map(|sample| sample.timestamp)
+                    .unwrap_or(position.entry_timestamp_ms),
+            )
+        });
+    let lifetime_excursion_evidence_json =
+        serde_json::to_string(&lifetime_excursion_evidence).map_err(settings_persistence_error)?;
+    let gross_mfe_at_ms = position
+        .price_path_gross_mfe_at_ms
+        .map(i64::try_from)
+        .transpose()
+        .map_err(settings_persistence_error)?;
+    let gross_mae_at_ms = position
+        .price_path_gross_mae_at_ms
+        .map(i64::try_from)
+        .transpose()
+        .map_err(settings_persistence_error)?;
     transaction
         .execute(
             "INSERT INTO trade_price_path_event_summary(
                 trade_id,entry_timestamp_ms,gross_mfe_percent,gross_mae_percent,
                 event_sample_count,event_maximum_gap_ms,event_metrics_complete,
-                restart_interrupted,threshold_crossings_json,finalized
-             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)
+                restart_interrupted,threshold_crossings_json,gross_mfe_at_ms,
+                gross_mae_at_ms,lifetime_excursion_evidence_json,finalized
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)
              ON CONFLICT(trade_id) DO UPDATE SET
                 entry_timestamp_ms=excluded.entry_timestamp_ms,
                 gross_mfe_percent=excluded.gross_mfe_percent,
@@ -3402,6 +3916,9 @@ fn persist_trade_price_path_event_summary(
                 event_metrics_complete=excluded.event_metrics_complete,
                 restart_interrupted=excluded.restart_interrupted,
                 threshold_crossings_json=excluded.threshold_crossings_json,
+                gross_mfe_at_ms=excluded.gross_mfe_at_ms,
+                gross_mae_at_ms=excluded.gross_mae_at_ms,
+                lifetime_excursion_evidence_json=excluded.lifetime_excursion_evidence_json,
                 finalized=excluded.finalized",
             rusqlite::params![
                 trade_id,
@@ -3423,6 +3940,9 @@ fn persist_trade_price_path_event_summary(
                     0_i64
                 },
                 threshold_crossings,
+                gross_mfe_at_ms,
+                gross_mae_at_ms,
+                lifetime_excursion_evidence_json,
                 if position.price_path_finalized {
                     1_i64
                 } else {
@@ -3432,6 +3952,319 @@ fn persist_trade_price_path_event_summary(
         )
         .map_err(settings_persistence_error)?;
     Ok(())
+}
+
+/// Reconstruct only the missing event-summary projection for already-complete
+/// historical records. The immutable replay context carries the original
+/// point-in-time fee/FX and identity evaluation; raw samples are checked again
+/// against the exact recorded epoch and closed-position interval. No quotes,
+/// gaps, costs, or identity fields are inferred here.
+fn backfill_historical_excursion_summaries(
+    transaction: &rusqlite::Transaction<'_>,
+) -> Result<(), (StatusCode, String)> {
+    const BATCH_LIMIT: i64 = 32;
+    const MAX_SAMPLES_PER_TRADE: i64 = 32_768;
+    let mut statement = transaction
+        .prepare(
+            "SELECT c.trade_id,c.event_id,c.payload
+             FROM trade_price_path_replay_context c
+             LEFT JOIN trade_price_path_event_summary s ON s.trade_id=c.trade_id
+             LEFT JOIN trade_price_path_historical_backfill_status b ON b.trade_id=c.trade_id
+             WHERE s.trade_id IS NULL AND b.trade_id IS NULL
+             ORDER BY c.rowid LIMIT ?1",
+        )
+        .map_err(settings_persistence_error)?;
+    let candidates = statement
+        .query_map([BATCH_LIMIT], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+            ))
+        })
+        .map_err(settings_persistence_error)?
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .map_err(settings_persistence_error)?;
+    drop(statement);
+
+    for (trade_id, event_id, serialized_context) in candidates {
+        let context = serde_json::from_str::<serde_json::Value>(&serialized_context)
+            .unwrap_or(serde_json::Value::Null);
+        let evidence = &context["pre_exit_price_path_evidence"];
+        let path_epoch = evidence["active_path_epoch"]
+            .as_str()
+            .filter(|value| !value.trim().is_empty());
+        let entry_ms = context["entry_context"]["timestamp_ms"].as_u64();
+        let exit_ms = context["exit_timestamp_ms"].as_u64();
+        let identity_matches = context["entry_context"]["trade_id"].as_str()
+            == Some(trade_id.as_str())
+            && context["entry_context"]["lifecycle_identity"]["trade_id"].as_str()
+                == Some(trade_id.as_str())
+            && context["canonical_lifecycle_identity"]["trade_id"].as_str()
+                == Some(trade_id.as_str())
+            && context["canonical_identity_status"].as_str() == Some("complete")
+            && context["lineage_status"].as_str() == Some("complete")
+            && context["entry_context"]["entry_fill_ids"]
+                .as_array()
+                .is_some_and(|ids| !ids.is_empty())
+            && context["entry_context"]["entry_fill_links"]
+                .as_array()
+                .is_some_and(|links| {
+                    links.len()
+                        == context["entry_context"]["entry_fill_ids"]
+                            .as_array()
+                            .map_or(0, Vec::len)
+                })
+            && context["exit_fill_evidence"]["complete"].as_bool() == Some(true)
+            && context["exit_fill_evidence"]["fees_complete"].as_bool() == Some(true)
+            && context["exit_fill_evidence"]["exit_fill_ids"]
+                .as_array()
+                .is_some_and(|ids| !ids.is_empty())
+            && evidence["trade_id"].as_str() == Some(trade_id.as_str())
+            && context["durable_context_schema_version"].as_u64() == Some(1)
+            && context["event_id"].as_str() == Some(event_id.as_str());
+        let fee_complete = context["entry_context"]["entry_fill_costs_complete"].as_bool()
+            == Some(true)
+            && evidence["net_excursion_complete"].as_bool() == Some(true)
+            && evidence["net_excursion_status"].as_str()
+                == Some("complete_for_source_costed_samples")
+            && evidence["net_executable_mfe_percent"].as_f64().is_some()
+            && evidence["net_executable_mae_percent"].as_f64().is_some();
+        let metrics_complete = evidence["complete"].as_bool() == Some(true)
+            && evidence["continuity_complete"].as_bool() == Some(true)
+            && evidence["identity_complete"].as_bool() == Some(true)
+            && evidence["event_driven_metrics_complete"].as_bool() == Some(true)
+            && evidence["event_driven_sample_count"].as_u64().is_some();
+
+        let mut reasons = Vec::new();
+        if path_epoch.is_none() {
+            reasons.push("active_path_epoch_missing");
+        }
+        if entry_ms.is_none() || exit_ms.is_none() || entry_ms >= exit_ms {
+            reasons.push("entry_or_exit_timestamp_missing_or_invalid");
+        }
+        if !identity_matches {
+            reasons.push("durable_trade_or_event_identity_missing_or_mismatched");
+        }
+        if !metrics_complete {
+            reasons.push("authoritative_complete_price_path_evidence_unavailable");
+        }
+        if !fee_complete {
+            reasons.push("source_cost_complete_excursion_evidence_unavailable");
+        }
+
+        let (sample_count, segment_valid) = if let (Some(epoch), Some(entry), Some(exit)) =
+            (path_epoch, entry_ms, exit_ms)
+        {
+            transaction
+                .query_row(
+                    "SELECT COUNT(*),EXISTS(
+                        SELECT 1 FROM trade_price_path_segments p
+                        WHERE p.trade_id=?1 AND p.path_epoch=?2 AND p.complete=1
+                          AND p.first_timestamp_ms>=?3 AND p.last_timestamp_ms<=?4
+                          AND p.sample_count=(SELECT COUNT(*) FROM trade_price_path_samples q
+                              WHERE q.trade_id=?1 AND q.path_epoch=?2
+                                AND q.timestamp_ms>=?3 AND q.timestamp_ms<=?4)
+                    ) FROM trade_price_path_samples
+                    WHERE trade_id=?1 AND path_epoch=?2 AND timestamp_ms>=?3 AND timestamp_ms<=?4",
+                    rusqlite::params![trade_id, epoch, entry as i64, exit as i64],
+                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? != 0)),
+                )
+                .map_err(settings_persistence_error)?
+        } else {
+            (0, false)
+        };
+        if sample_count <= 0 || !segment_valid {
+            reasons.push("authoritative_persisted_path_segment_missing_or_incomplete");
+        }
+        if sample_count > MAX_SAMPLES_PER_TRADE {
+            reasons.push("authoritative_path_exceeds_backfill_sample_bound");
+        }
+        if sample_count > 0 && sample_count <= MAX_SAMPLES_PER_TRADE {
+            let symbol = context["symbol"].as_str().unwrap_or_default();
+            let mut path_statement = transaction
+                .prepare(
+                    "SELECT sample_json FROM trade_price_path_samples
+                     WHERE trade_id=?1 AND path_epoch=?2 AND timestamp_ms>=?3 AND timestamp_ms<=?4
+                     ORDER BY timestamp_ms,sample_cursor LIMIT ?5",
+                )
+                .map_err(settings_persistence_error)?;
+            let mut path_rows = path_statement
+                .query(rusqlite::params![
+                    trade_id,
+                    path_epoch.unwrap_or_default(),
+                    entry_ms.unwrap_or_default() as i64,
+                    exit_ms.unwrap_or_default() as i64,
+                    MAX_SAMPLES_PER_TRADE + 1
+                ])
+                .map_err(settings_persistence_error)?;
+            let mut valid_quote_costs = true;
+            let mut validated_count = 0_i64;
+            while let Some(row) = path_rows.next().map_err(settings_persistence_error)? {
+                let sample = decode_trade_price_sample_column(row, 0)
+                    .map_err(settings_persistence_error)?;
+                validated_count += 1;
+                valid_quote_costs &= historical_sample_cost_lineage_complete(&sample, symbol);
+            }
+            drop(path_rows);
+            drop(path_statement);
+            if validated_count != sample_count {
+                reasons.push("authoritative_path_sample_count_changed_during_validation");
+            }
+            if !valid_quote_costs {
+                reasons.push("per_quote_fee_or_fx_source_lineage_missing_or_invalid");
+            }
+            if evidence["total_sample_count"].as_i64()
+                .is_some_and(|expected| expected != sample_count)
+                || evidence["total_sample_count"].as_u64()
+                    .is_some_and(|expected| expected != sample_count as u64)
+            {
+                reasons.push("immutable_evidence_sample_count_mismatch");
+            }
+        }
+
+        let provenance = serde_json::json!({
+            "schema_version":1,
+            "source":"trade_price_path_replay_context_and_trade_price_path_samples",
+            "event_id":event_id,
+            "path_epoch":path_epoch,
+            "sample_count":sample_count.max(0),
+            "entry_timestamp_ms":entry_ms,
+            "exit_timestamp_ms":exit_ms,
+            "metrics_source":"immutable_pre_exit_price_path_evidence",
+            "fee_and_fx_source":"persisted_point_in_time_counterfactual_exit_fee_attribution",
+            "identity_source":"entry_context.lifecycle_identity",
+            "recovered":reasons.is_empty()
+        });
+        if reasons.is_empty() {
+            let crossings = context["pre_exit_price_path_evidence"]["threshold_crossings"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            let mut recovered_evidence = evidence.clone();
+            recovered_evidence["historical_backfill_provenance"] = provenance.clone();
+            recovered_evidence["historical_backfill_status"] = serde_json::json!("recovered");
+            transaction
+                .execute(
+                    "INSERT OR IGNORE INTO trade_price_path_event_summary(
+                        trade_id,entry_timestamp_ms,gross_mfe_percent,gross_mae_percent,
+                        event_sample_count,event_maximum_gap_ms,event_metrics_complete,
+                        restart_interrupted,threshold_crossings_json,gross_mfe_at_ms,
+                        gross_mae_at_ms,lifetime_excursion_evidence_json,finalized
+                     ) VALUES(?1,?2,?3,?4,?5,?6,1,0,?7,?8,?9,?10,1)",
+                    rusqlite::params![
+                        trade_id,
+                        entry_ms.unwrap() as i64,
+                        evidence["gross_executable_mfe_percent"].as_f64(),
+                        evidence["gross_executable_mae_percent"].as_f64(),
+                        evidence["event_driven_sample_count"].as_u64().unwrap_or_default() as i64,
+                        evidence["event_driven_maximum_gap_ms"].as_u64().unwrap_or_default() as i64,
+                        serde_json::to_string(&crossings).map_err(settings_persistence_error)?,
+                        evidence["gross_mfe_at_ms"].as_u64().map(|value| value as i64),
+                        evidence["gross_mae_at_ms"].as_u64().map(|value| value as i64),
+                        serde_json::to_string(&recovered_evidence).map_err(settings_persistence_error)?
+                    ],
+                )
+                .map_err(settings_persistence_error)?;
+        }
+        transaction
+            .execute(
+                "INSERT OR IGNORE INTO trade_price_path_historical_backfill_status(
+                    trade_id,event_id,status,reason,source_path_epoch,source_sample_count,
+                    provenance_json,evidence_exit_at_ms
+                 ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
+                rusqlite::params![
+                    trade_id,
+                    event_id,
+                    if reasons.is_empty() { "recovered" } else { "unavailable" },
+                    (!reasons.is_empty()).then(|| reasons.join(",")),
+                    path_epoch,
+                    sample_count.max(0),
+                    serde_json::to_string(&provenance).map_err(settings_persistence_error)?,
+                    exit_ms.unwrap_or_default() as i64
+                ],
+            )
+            .map_err(settings_persistence_error)?;
+    }
+    Ok(())
+}
+
+fn historical_sample_cost_lineage_complete(sample: &TradePriceSample, symbol: &str) -> bool {
+    let Some((_, quote_currency)) = symbol.rsplit_once('-') else {
+        return false;
+    };
+    let timestamp = sample.timestamp;
+    let fresh_quote = sample.source_fresh == Some(true)
+        && sample.freshness_contract_version == Some(1)
+        && sample
+            .source_updated_at_ms
+            .is_some_and(|updated| updated <= timestamp)
+        && sample
+            .freshness_max_age_ms
+            .zip(sample.source_updated_at_ms)
+            .is_some_and(|(maximum_age, updated)| timestamp.saturating_sub(updated) <= maximum_age)
+        && sample
+            .quote_source_system
+            .as_deref()
+            .is_some_and(|source| !source.trim().is_empty())
+        && sample
+            .quote_source_epoch
+            .as_deref()
+            .is_some_and(|epoch| !epoch.trim().is_empty())
+        && sample.quote_source_cursor.is_some_and(|cursor| cursor > 0)
+        && sample
+            .quote_source_record_id
+            .as_deref()
+            .is_some_and(|record| !record.trim().is_empty());
+    let fee = sample.fee_schedule_reference.as_ref();
+    let fee_complete = fee.is_some_and(|fee| {
+        fee["status"].as_str() == Some("matched")
+            && fee["quote_timestamp_ms"].as_u64() == Some(timestamp)
+            && fee["symbol"].as_str() == Some(symbol)
+            && fee["exit_order_class"].as_str() == Some("taker")
+            && fee["applied_rate"]
+                .as_f64()
+                .is_some_and(|rate| rate.is_finite() && rate >= 0.0)
+            && fee["fee_currency"].as_str() == Some(quote_currency)
+            && fee["schedule_event"]["schema_version"].as_str()
+                == Some("paper_exchange_financial_evidence:v1")
+            && fee["schedule_event"]["source_epoch"]
+                .as_str()
+                .is_some_and(|value| !value.trim().is_empty())
+            && fee["schedule_event"]["source_cursor"]
+                .as_u64()
+                .is_some_and(|value| value > 0)
+            && fee["schedule_event"]["source_record_id"]
+                .as_str()
+                .is_some_and(|value| !value.trim().is_empty())
+    });
+    let fx_complete = sample.quote_currency_fx.as_ref().is_some_and(|fx| {
+        fx["currency"].as_str() == Some(quote_currency)
+            && fx["timestamp_ms"].as_u64().is_some_and(|fx_timestamp| {
+                fx_timestamp <= timestamp
+                    && (quote_currency == "USD"
+                        || fx["freshness_max_age_ms"].as_u64().is_some_and(|max_age| {
+                            timestamp.saturating_sub(fx_timestamp) <= max_age
+                        }))
+            })
+            && fx["bid"].as_f64().is_some_and(|bid| bid.is_finite() && bid > 0.0)
+            && fx["ask"].as_f64().is_some_and(|ask| ask.is_finite() && ask > 0.0)
+            && fx["source_system"]
+                .as_str()
+                .is_some_and(|value| !value.trim().is_empty())
+            && fx["source_epoch"]
+                .as_str()
+                .is_some_and(|value| !value.trim().is_empty())
+            && fx["source_cursor"].as_u64().is_some_and(|value| value > 0)
+            && fx["source_record_id"]
+                .as_str()
+                .is_some_and(|value| !value.trim().is_empty())
+            && (quote_currency == "USD"
+                || (fx["status"].as_str() == Some("source_backed")
+                    && fx["symbol"].as_str() == Some(format!("{quote_currency}-USD").as_str())
+                    && fx["source_fresh"].as_bool() == Some(true)))
+    });
+    fresh_quote && fee_complete && fx_complete
 }
 
 fn prune_durable_entry_reservations(
@@ -3970,6 +4803,11 @@ mod sqlite_state_tests {
             "observe_at_ms":1_810_000,
             "next_sample_at_ms":10_000,
             "path_restart_interrupted":false,
+            "elapsed_observation_ms":5000,
+            "target_horizon_ms":1_800_000,
+            "collection_progress_percent":0.2777,
+            "collection_status":"collecting",
+            "extended_excursion":{"net_mfe_percent":0.42,"net_mae_percent":-0.11,"net_status":"source_costed"},
             "price_path":[]
         }));
         persist_durable_settings_snapshot(&path, &settings).unwrap();
@@ -3982,6 +4820,9 @@ mod sqlite_state_tests {
         assert_eq!(tracker["next_sample_at_ms"], 10_000);
         assert_eq!(tracker["observe_at_ms"], 1_810_000);
         assert_eq!(tracker["path_restart_interrupted"], true);
+        assert_eq!(tracker["elapsed_observation_ms"], 5000);
+        assert_eq!(tracker["collection_progress_percent"], 0.2777);
+        assert_eq!(tracker["extended_excursion"]["net_mfe_percent"], 0.42);
         assert!(tracker["price_path"].as_array().unwrap().is_empty());
 
         let _ = std::fs::remove_file(&path);
@@ -5401,6 +6242,16 @@ mod trade_price_path_persistence_tests {
             .unwrap();
         position.trade_id = Some(decision_id.to_owned());
         position.entry_decision_id = Some(decision_id.to_owned());
+        position.price_path_gross_mfe_percent = Some(1.25);
+        position.price_path_gross_mae_percent = Some(-0.75);
+        position.price_path_gross_mfe_at_ms = Some(2_000);
+        position.price_path_gross_mae_at_ms = Some(3_000);
+        position.price_path_lifetime_evidence = Some(serde_json::json!({
+            "net_executable_mfe_percent":1.0,
+            "net_executable_mae_percent":-0.5,
+            "net_excursion_status":"complete_for_source_costed_samples",
+            "time_to_net_mfe_ms":1_000
+        }));
         settings.canonical_lifecycle_links.insert(
             decision_id.to_owned(),
             CanonicalLifecycleIdentity {
@@ -5417,6 +6268,36 @@ mod trade_price_path_persistence_tests {
             },
         );
         append_snapshot(&connection, &settings);
+
+        let closed_summary = read_closed_trade_excursion_summary(&connection, decision_id).unwrap();
+        assert_eq!(
+            closed_summary["lifetime_excursion_evidence"]["gross_mfe_percent"],
+            1.25
+        );
+        assert_eq!(
+            closed_summary["lifetime_excursion_evidence"]["gross_mae_percent"],
+            -0.75
+        );
+        assert_eq!(
+            closed_summary["lifetime_excursion_evidence"]["gross_mfe_at_ms"],
+            2_000
+        );
+        assert_eq!(
+            closed_summary["lifetime_excursion_evidence"]["gross_mae_at_ms"],
+            3_000
+        );
+        assert_eq!(
+            closed_summary["lifetime_excursion_evidence"]["net_executable_mfe_percent"],
+            1.0
+        );
+        assert_eq!(
+            closed_summary["lifetime_excursion_evidence"]["net_excursion_status"],
+            "complete_for_source_costed_samples"
+        );
+        assert_eq!(
+            closed_summary["extended_observation"]["status"],
+            "not_recorded"
+        );
 
         assert_eq!(
             unique_open_path_decision_alias(&settings, canonical_trade_id),
@@ -5527,6 +6408,12 @@ mod trade_price_path_persistence_tests {
             quote_source_cursor: Some(sequence),
             quote_source_record_id: Some(format!("quote-{sequence}")),
             fee_schedule_reference: None,
+            quote_currency_fx: None,
+            signed_quantity: None,
+            average_entry_price: None,
+            remaining_entry_fees: None,
+            realized_pnl_before_close: None,
+            initial_entry_notional: None,
         }
     }
 
@@ -5551,6 +6438,196 @@ mod trade_price_path_persistence_tests {
         let transaction = connection.unchecked_transaction().unwrap();
         persist_trade_price_path_samples(&transaction, settings).unwrap();
         transaction.commit().unwrap();
+    }
+
+    fn historical_backfill_context(
+        trade_id: &str,
+        event_id: &str,
+        epoch: &str,
+        entry_ms: u64,
+        exit_ms: u64,
+        fee_complete: bool,
+    ) -> serde_json::Value {
+        serde_json::json!({
+            "durable_context_schema_version":1,
+            "event_id":event_id,
+            "symbol":"BTC-USDT",
+            "exit_timestamp_ms":exit_ms,
+            "entry_context":{
+                "trade_id":trade_id,
+                "timestamp_ms":entry_ms,
+                "entry_fill_costs_complete":true,
+                "entry_fill_ids":["entry-fill-id"],
+                "entry_fill_links":[{"fill_id":"entry-fill-id"}],
+                "lifecycle_identity":{"trade_id":trade_id}
+            },
+            "canonical_lifecycle_identity":{"trade_id":trade_id},
+            "canonical_identity_status":"complete",
+            "lineage_status":"complete",
+            "exit_fill_evidence":{
+                "complete":true,"fees_complete":true,"exit_fill_ids":["exit-fill-id"]
+            },
+            "pre_exit_price_path_evidence":{
+                "active_path_epoch":epoch,
+                "trade_id":trade_id,
+                "complete":true,
+                "continuity_complete":true,
+                "identity_complete":true,
+                "event_driven_metrics_complete":true,
+                "event_driven_sample_count":2,
+                "event_driven_maximum_gap_ms":1000,
+                "total_sample_count":2,
+                "gross_executable_mfe_percent":0.2,
+                "gross_executable_mae_percent":-0.1,
+                "gross_mfe_at_ms":2000,
+                "gross_mae_at_ms":1000,
+                "net_excursion_complete":fee_complete,
+                "net_excursion_status":if fee_complete { "complete_for_source_costed_samples" } else { "unavailable" },
+                "net_executable_mfe_percent":if fee_complete { serde_json::json!(0.15) } else { serde_json::Value::Null },
+                "net_executable_mae_percent":if fee_complete { serde_json::json!(-0.15) } else { serde_json::Value::Null },
+                "threshold_crossings":[]
+            }
+        })
+    }
+
+    #[test]
+    fn historical_excursion_backfill_is_bounded_idempotent_and_provenance_preserving() {
+        let path = temporary_database_path();
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let trade_id = "trade-history-recoverable";
+        let event_id = "event-history-recoverable";
+        let epoch = "history-epoch";
+        let mut first = sample(1, 1_000, epoch);
+        let mut second = sample(2, 2_000, epoch);
+        for path_sample in [&mut first, &mut second] {
+            path_sample.fee_schedule_reference = Some(serde_json::json!({
+                "status":"matched","quote_timestamp_ms":path_sample.timestamp,
+                "symbol":"BTC-USDT","exit_order_class":"taker","applied_rate":0.001,
+                "fee_currency":"USDT","schedule_event":{
+                    "schema_version":"paper_exchange_financial_evidence:v1",
+                    "source_epoch":"fee-epoch","source_cursor":1,"source_record_id":"fee-record"
+                }
+            }));
+            path_sample.quote_currency_fx = Some(serde_json::json!({
+                "status":"source_backed","currency":"USDT","symbol":"USDT-USD",
+                "timestamp_ms":path_sample.timestamp,"freshness_max_age_ms":5000,
+                "bid":0.999,"ask":1.001,"source_fresh":true,
+                "source_system":"paper_exchange","source_epoch":"fx-epoch",
+                "source_cursor":path_sample.sequence,"source_record_id":"fx-record"
+            }));
+        }
+        let mut settings = position_with_samples(vec![first, second], true);
+        let position = settings
+            .strategy_positions
+            .get_mut("BTC-USDT")
+            .unwrap()
+            .get_mut("live-momentum")
+            .unwrap();
+        position.trade_id = Some(trade_id.into());
+        position.price_path_epoch = Some(epoch.into());
+        position.entry_timestamp_ms = 1_000;
+        append_snapshot(&connection, &settings);
+        connection
+            .execute(
+                "DELETE FROM trade_price_path_event_summary WHERE trade_id=?1",
+                [trade_id],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO trade_price_path_replay_context(trade_id,event_id,payload) VALUES(?1,?2,?3)",
+                rusqlite::params![
+                    trade_id,
+                    event_id,
+                    historical_backfill_context(trade_id, event_id, epoch, 1_000, 2_000, true).to_string()
+                ],
+            )
+            .unwrap();
+        let transaction = connection.unchecked_transaction().unwrap();
+        backfill_historical_excursion_summaries(&transaction).unwrap();
+        transaction.commit().unwrap();
+
+        let summary = read_trade_price_path_event_summary(&connection, trade_id).unwrap();
+        assert_eq!(summary["gross_mfe_percent"], 0.2);
+        assert_eq!(summary["gross_mae_percent"], -0.1);
+        assert_eq!(summary["complete"], true);
+        assert_eq!(summary["net_executable_mfe_percent"], 0.15);
+        assert_eq!(summary["historical_backfill_provenance"]["source"], "trade_price_path_replay_context_and_trade_price_path_samples");
+        assert_eq!(summary["historical_backfill_provenance"]["sample_count"], 2);
+
+        let transaction = connection.unchecked_transaction().unwrap();
+        backfill_historical_excursion_summaries(&transaction).unwrap();
+        transaction.commit().unwrap();
+        let row_count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM trade_price_path_event_summary WHERE trade_id=?1",
+                [trade_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(row_count, 1, "re-running backfill must not duplicate summaries");
+
+        drop(connection);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn historical_excursion_backfill_classifies_missing_costs_without_inventing_net_values() {
+        let path = temporary_database_path();
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let trade_id = "trade-history-no-costs";
+        let event_id = "event-history-no-costs";
+        let epoch = "history-no-costs-epoch";
+        let mut settings = position_with_samples(
+            vec![sample(1, 1_000, epoch), sample(2, 2_000, epoch)],
+            true,
+        );
+        let position = settings
+            .strategy_positions
+            .get_mut("BTC-USDT")
+            .unwrap()
+            .get_mut("live-momentum")
+            .unwrap();
+        position.trade_id = Some(trade_id.into());
+        position.price_path_epoch = Some(epoch.into());
+        position.entry_timestamp_ms = 1_000;
+        append_snapshot(&connection, &settings);
+        connection
+            .execute(
+                "DELETE FROM trade_price_path_event_summary WHERE trade_id=?1",
+                [trade_id],
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO trade_price_path_replay_context(trade_id,event_id,payload) VALUES(?1,?2,?3)",
+                rusqlite::params![
+                    trade_id,
+                    event_id,
+                    historical_backfill_context(trade_id, event_id, epoch, 1_000, 2_000, false).to_string()
+                ],
+            )
+            .unwrap();
+        let transaction = connection.unchecked_transaction().unwrap();
+        backfill_historical_excursion_summaries(&transaction).unwrap();
+        transaction.commit().unwrap();
+
+        let summary = read_trade_price_path_event_summary(&connection, trade_id).unwrap();
+        assert_eq!(summary["net_executable_mfe_percent"], serde_json::Value::Null);
+        assert_eq!(summary["net_executable_mae_percent"], serde_json::Value::Null);
+        assert_eq!(summary["complete"], false);
+        assert!(summary["missing_reasons"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|reason| reason == "source_cost_complete_excursion_evidence_unavailable"));
+
+        drop(connection);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
     #[test]
@@ -6304,7 +7381,7 @@ mod trade_price_path_persistence_tests {
         assert_eq!(pre_exit_count, 2);
         assert_eq!(post_exit_count, 30);
         let first_page =
-            read_trade_price_path_post_exit_page(&path, trade_id, event_id, None, None, 10)
+            read_trade_price_path_post_exit_page(&path, trade_id, event_id, None, None, None, None, false, 10)
                 .unwrap();
         assert_eq!(first_page["scope"], "post_exit");
         assert_eq!(first_page["trade_id"], trade_id);
@@ -6349,6 +7426,9 @@ mod trade_price_path_persistence_tests {
             event_id,
             first_page["next_timestamp_ms"].as_u64(),
             first_page["next_cursor"].as_i64(),
+            None,
+            None,
+            false,
             10,
         )
         .unwrap();
@@ -6361,6 +7441,9 @@ mod trade_price_path_persistence_tests {
             event_id,
             second_page["next_timestamp_ms"].as_u64(),
             second_page["next_cursor"].as_i64(),
+            None,
+            None,
+            false,
             10,
         )
         .unwrap();
@@ -6386,6 +7469,9 @@ mod trade_price_path_persistence_tests {
             "exit-timing:another-trade",
             None,
             None,
+            None,
+            None,
+            false,
             10,
         )
         .unwrap();
@@ -6398,6 +7484,9 @@ mod trade_price_path_persistence_tests {
                 event_id,
                 Some(exit_timestamp_ms),
                 None,
+                None,
+                None,
+                false,
                 10,
             )
             .unwrap_err()
@@ -6405,7 +7494,7 @@ mod trade_price_path_persistence_tests {
             StatusCode::BAD_REQUEST
         );
         let wrong_trade_page =
-            read_trade_price_path_post_exit_page(&path, "another-trade", event_id, None, None, 10)
+            read_trade_price_path_post_exit_page(&path, "another-trade", event_id, None, None, None, None, false, 10)
                 .unwrap();
         assert_eq!(wrong_trade_page["samples"].as_array().unwrap().len(), 0);
         assert_eq!(wrong_trade_page["total_sample_count"], 0);
@@ -6496,6 +7585,9 @@ mod trade_price_path_persistence_tests {
             event_id,
             None,
             None,
+            None,
+            None,
+            false,
             MAX_POST_EXIT_PATH_PAGE_SIZE,
         )
         .unwrap_err();
@@ -6869,7 +7961,7 @@ mod trade_price_path_persistence_tests {
         assert_eq!(pre_exit["total_sample_count"], pre_exit_samples.len());
         assert_eq!(pre_exit["replay_eligibility"]["status"], "eligible");
         let post_exit =
-            read_trade_price_path_post_exit_page(&path, trade_id, event_id, None, None, 100)
+            read_trade_price_path_post_exit_page(&path, trade_id, event_id, None, None, None, None, false, 100)
                 .unwrap();
         assert_eq!(post_exit["coverage"]["complete"], true);
         assert_eq!(post_exit["total_sample_count"], post_exit_samples.len());

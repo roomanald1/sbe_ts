@@ -437,6 +437,107 @@ async fn attach_durable_trade_path_progress(
 
 async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResponse, String> {
     let today_start = utc_day_start_ms();
+    let (position_snapshot, pending_post_exit_counts, extended_observations) = {
+        let settings = state.settings.lock().await;
+        let pending = settings
+            .post_exit_observations
+            .iter()
+            .filter_map(|observation| {
+                let trade_id = observation["trade_id"].as_str()?;
+                Some((
+                    trade_id.to_owned(),
+                    observation["price_path"]
+                        .as_array()
+                        .map_or(0, |path| path.len() as u64),
+                ))
+            })
+            .collect::<BTreeMap<_, _>>();
+        let mut extended = settings
+            .post_exit_adaptation_history
+            .iter()
+            .filter_map(|observation| {
+                Some((
+                    observation["trade_id"].as_str()?.to_owned(),
+                    observation.clone(),
+                ))
+            })
+            .collect::<BTreeMap<_, _>>();
+        for observation in &settings.post_exit_observations {
+            let Some(trade_id) = observation["trade_id"].as_str() else {
+                continue;
+            };
+            let mut live = observation.clone();
+            let elapsed = current_time_ms().saturating_sub(
+                observation["exit_timestamp_ms"]
+                    .as_u64()
+                    .unwrap_or_default(),
+            );
+            let horizon = observation["target_horizon_ms"]
+                .as_u64()
+                .unwrap_or_else(|| {
+                    observation["observe_at_ms"]
+                        .as_u64()
+                        .unwrap_or_default()
+                        .saturating_sub(
+                            observation["exit_timestamp_ms"]
+                                .as_u64()
+                                .unwrap_or_default(),
+                        )
+                });
+            live["elapsed_observation_ms"] = serde_json::json!(elapsed);
+            live["target_horizon_ms"] = serde_json::json!(horizon);
+            live["collection_progress_percent"] = serde_json::json!(if horizon > 0 {
+                (elapsed as f64 / horizon as f64 * 100.0).clamp(0.0, 100.0)
+            } else {
+                0.0
+            });
+            live["collection_status"] = serde_json::json!(
+                if observation["path_restart_interrupted"].as_bool() == Some(true) {
+                    "interrupted"
+                } else if observation["path_resource_limit_exceeded"].as_bool() == Some(true) {
+                    "interrupted"
+                } else if observation["price_path"]
+                    .as_array()
+                    .is_none_or(Vec::is_empty)
+                {
+                    "pending"
+                } else {
+                    "collecting"
+                }
+            );
+            let mut live_missing_reasons = Vec::new();
+            if observation["missed_checkpoint_offsets_ms"]
+                .as_array()
+                .is_some_and(|offsets| !offsets.is_empty())
+            {
+                live_missing_reasons
+                    .push(serde_json::json!("required_immediate_checkpoint_missed"));
+            }
+            if observation["path_restart_interrupted"].as_bool() == Some(true) {
+                live_missing_reasons.push(serde_json::json!("process_restart_interrupted"));
+            }
+            if observation["path_resource_limit_exceeded"].as_bool() == Some(true) {
+                live_missing_reasons.push(serde_json::json!(
+                    observation["last_collection_status"].as_str().unwrap_or("post_exit_path_resource_limit_exceeded")
+                ));
+            }
+            if let Some(collection_status) = observation["last_collection_status"].as_str()
+                && !matches!(collection_status, "sampled" | "completion_pending_durable")
+            {
+                live_missing_reasons.push(serde_json::json!(collection_status));
+            }
+            live["price_path_evidence"] = serde_json::json!({
+                "missing_reasons":live_missing_reasons,
+                "restart_interrupted":observation["path_restart_interrupted"]
+            });
+            extended.insert(trade_id.to_owned(), live);
+        }
+        (
+            snapshot_activity_positions(&settings, today_start),
+            pending,
+            extended,
+        )
+    };
     let ActivityPositionSnapshot {
         mut orders,
         lifecycle_links,
@@ -444,10 +545,7 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
         mut strategy_positions,
         open_position_symbols,
         position_exit_policies,
-    } = {
-        let settings = state.settings.lock().await;
-        snapshot_activity_positions(&settings, today_start)
-    };
+    } = position_snapshot;
     attach_durable_trade_path_progress(state, &mut strategy_positions).await;
     attach_activity_protective_barriers(&mut strategy_positions).await;
     let carry_positions = state.dated_carry.lock().await.positions.clone();
@@ -525,7 +623,7 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
     // Closed-position ledger rows are supplied by the backend activity contract
     // so the client does not have to infer strategy ownership from fill history.
     let realized_by_parent = realized_by_parent.as_ref();
-    let closed_ledger_rows = build_closed_ledger_rows(
+    let mut closed_ledger_rows = build_closed_ledger_rows(
         &orders,
         &lifecycle_links,
         &strategy_positions,
@@ -533,6 +631,27 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
         &ledger_trades,
         realized_by_parent,
     );
+    let closed_trade_ids = closed_ledger_rows
+        .iter()
+        .filter_map(|row| row["provenance"]["tradeId"].as_str().map(str::to_owned))
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .collect::<Vec<_>>();
+    let database_path = settings_database_path(&state.settings_path);
+    let excursion_summaries = tokio::task::spawn_blocking(move || {
+        read_closed_trade_excursion_summaries(&database_path, &closed_trade_ids)
+    })
+    .await
+    .map_err(|error| format!("closed excursion summary query task failed: {error}"))?
+    .map_err(|(_, error)| format!("reading closed excursion summaries: {error}"))?;
+    attach_closed_excursion_summaries(
+        &mut closed_ledger_rows,
+        &excursion_summaries,
+        &pending_post_exit_counts,
+    );
+    attach_live_extended_observations(&mut closed_ledger_rows, &extended_observations);
+    let excursion_coverage =
+        closed_population_excursion_coverage(&closed_ledger_rows, current_time_ms());
     for position in carry_positions.iter().filter(|position| {
         position.status.starts_with("closed")
             && position
@@ -630,6 +749,7 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
         position_exit_policies,
         pnl_breakdown,
         closed_ledger_rows,
+        excursion_coverage,
         realized_pnl,
         realized_pnl_by_quote,
         unrealized_pnl,

@@ -26,10 +26,12 @@ const theme = themeQuartz.withParams({
 const number = (value: unknown, digits = 4) =>
   typeof value === 'number' && Number.isFinite(value)
     ? value.toLocaleString(undefined, {
-        minimumFractionDigits: 0,
+        minimumFractionDigits: digits === 3 ? 3 : 0,
         maximumFractionDigits: digits,
       })
     : '—';
+const currencyDigits = (currency: string | undefined, normalDigits: number) =>
+  currency === 'USD' ? 3 : normalDigits;
 const dateTime = new Intl.DateTimeFormat(undefined, {
   dateStyle: 'medium',
   timeStyle: 'short',
@@ -61,14 +63,18 @@ export const ExecutionFees = memo(function ExecutionFees() {
         field: 'traded_notional',
         headerName: 'Traded notional',
         valueFormatter: ({ value, data }) =>
-          number(value, 2) + ' ' + (data?.fee_currency ?? ''),
+          number(value, currencyDigits(data?.fee_currency, 2)) +
+          ' ' +
+          (data?.fee_currency ?? ''),
         minWidth: 145,
       },
       {
         field: 'fees_paid',
         headerName: 'Fees paid',
         valueFormatter: ({ value, data }) =>
-          number(value, 6) + ' ' + (data?.fee_currency ?? ''),
+          number(value, currencyDigits(data?.fee_currency, 6)) +
+          ' ' +
+          (data?.fee_currency ?? ''),
         minWidth: 130,
       },
       {

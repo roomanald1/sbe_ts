@@ -19,7 +19,8 @@ function amount(value: unknown, currency: string | null): string {
     ? new Intl.NumberFormat(undefined, {
         style: 'currency',
         currency,
-        maximumFractionDigits: 2,
+        minimumFractionDigits: currency === 'USD' ? 3 : undefined,
+        maximumFractionDigits: currency === 'USD' ? 3 : 2,
       }).format(value)
     : 'Unavailable';
 }

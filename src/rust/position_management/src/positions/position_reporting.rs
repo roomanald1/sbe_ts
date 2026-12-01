@@ -858,6 +858,79 @@ fn active_position_fill_identities(
     }
 }
 
+struct ActiveTradePosition {
+    trade_id: String,
+    position: Position,
+    identity: ActivePositionIdentity,
+}
+
+/// Rebuild per-trade live positions from exact lifecycle flows, then verify
+/// their net quantity against the symbol aggregate. Unattributed open fills
+/// keep the scoped projection unavailable.
+fn active_trade_positions(
+    trades: &[PositionTrade],
+    aggregate: &Position,
+    source: Option<&str>,
+) -> Option<Vec<ActiveTradePosition>> {
+    let mut trades_by_id = BTreeMap::<String, Vec<PositionTrade>>::new();
+    let relevant_trades = trades.iter().filter(|trade| {
+        trade.symbol == aggregate.symbol && source.is_none_or(|source| trade.source == source)
+    });
+    let mut unattributed_trades = Vec::new();
+    for trade in relevant_trades {
+        if let Some(trade_id) = trade
+            .lifecycle
+            .as_ref()
+            .map(|lifecycle| lifecycle.trade_id.as_str())
+        {
+            trades_by_id
+                .entry(trade_id.to_owned())
+                .or_default()
+                .push(trade.clone());
+        } else {
+            unattributed_trades.push(trade.clone());
+        }
+    }
+    if summarize_positions_from(unattributed_trades.iter())
+        .positions
+        .iter()
+        .any(|position| position.quantity.abs() > EPSILON)
+    {
+        return None;
+    }
+    let mut active = Vec::new();
+    for (trade_id, scoped_trades) in &trades_by_id {
+        let scoped_identity =
+            active_position_fill_identities(scoped_trades, &aggregate.symbol, source);
+        let scoped_position = summarize_positions_from(scoped_trades.iter())
+            .positions
+            .into_iter()
+            .find(|position| position.symbol == aggregate.symbol)?;
+        if !scoped_position.quantity.is_finite() {
+            return None;
+        }
+        if scoped_position.quantity.abs() <= EPSILON {
+            continue;
+        }
+        if scoped_identity.canonical_trade_ids != [trade_id.clone()]
+            || scoped_identity.position_identity.is_none()
+        {
+            return None;
+        }
+        active.push(ActiveTradePosition {
+            trade_id: trade_id.clone(),
+            position: scoped_position,
+            identity: scoped_identity,
+        });
+    }
+    if active.is_empty() {
+        return None;
+    }
+    let quantity = active.iter().map(|row| row.position.quantity).sum::<f64>();
+    let tolerance = EPSILON * aggregate.quantity.abs().max(1.0);
+    ((quantity - aggregate.quantity).abs() <= tolerance).then_some(active)
+}
+
 #[derive(Clone)]
 struct OperationalFeeSchedule {
     symbol: String,
@@ -2189,8 +2262,10 @@ async fn current_operational_fee_schedules(
     result
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct OperationalPositionResponse {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    trade_id: Option<String>,
     position_identity: Option<String>,
     canonical_trade_ids: Vec<String>,
     symbol: String,
@@ -2208,6 +2283,8 @@ struct OperationalPositionResponse {
     quote_fx_source_record_id: Option<String>,
     executable_close_side: Option<String>,
     executable_mark: Option<f64>,
+    executable_bid: Option<f64>,
+    executable_ask: Option<f64>,
     mark_age_ms: Option<u64>,
     mark_source_system: Option<String>,
     mark_source_epoch: Option<String>,
@@ -2247,7 +2324,7 @@ struct OperationalPositionResponse {
     protection_markers: Vec<OperationalProtectionMarker>,
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 struct OperationalProtectionMarker {
     barrier_id: String,
     order_kind: String,
@@ -2267,6 +2344,8 @@ struct OperationalPositionsResponse {
     aggregate_valuation_status: &'static str,
     aggregate_valuation_reasons: Vec<&'static str>,
     positions: Vec<OperationalPositionResponse>,
+    /// Additive exact-lifecycle projections; aggregate rows above remain unchanged.
+    trade_positions: Vec<OperationalPositionResponse>,
 }
 
 async fn get_operational_positions(
@@ -2463,6 +2542,7 @@ async fn get_operational_positions(
         let protection_exception = if protection_orders.is_empty() { None } else { Some(protection_exception) };
         let complete = reasons.is_empty() && net.is_some() && exposure_usd.is_some();
         OperationalPositionResponse {
+            trade_id: None,
             position_identity, canonical_trade_ids,
             symbol: position.symbol, quantity: position.quantity, average_entry_price: position.average_entry_price,
             realized_pnl: position.realized_pnl, entry_fees: position.entry_fees,
@@ -2472,6 +2552,8 @@ async fn get_operational_positions(
             quote_fx_source_record_id: fx_id.filter(|_| fx_valid).cloned(),
             executable_close_side: mark_is_valid.then(|| close_side.to_owned()),
             executable_mark: mark_is_valid.then_some(close_mark.unwrap()), mark_age_ms,
+            executable_bid: mark.filter(|_| mark_is_valid).and_then(|mark| mark.bid),
+            executable_ask: mark.filter(|_| mark_is_valid).and_then(|mark| mark.ask),
             mark_source_system: mark.and_then(|mark| mark.source_system.clone()),
             mark_source_epoch: mark.and_then(|mark| mark.source_epoch.clone()),
             mark_source_cursor: mark.and_then(|mark| mark.source_cursor),
@@ -2500,6 +2582,261 @@ async fn get_operational_positions(
             valuation_reasons: reasons, protection_status, protection_exception, protection_orders, protection_markers,
         }
     }).collect();
+    let mut trade_positions = Vec::new();
+    for aggregate in &positions {
+        let aggregate_state = Position {
+            symbol: aggregate.symbol.clone(),
+            quantity: aggregate.quantity,
+            average_entry_price: aggregate.average_entry_price,
+            realized_pnl: aggregate.realized_pnl,
+            entry_fees: aggregate.entry_fees,
+            fees_paid: aggregate.fees_paid,
+            known_fee_fills: aggregate.known_fee_fills,
+            unknown_fee_fills: aggregate.unknown_fee_fills,
+            estimated_exit_fee_rate: aggregate.estimated_exit_fee_rate,
+            last_trade_timestamp: aggregate.last_trade_timestamp,
+        };
+        let Some(active_trade_rows) =
+            active_trade_positions(&trades, &aggregate_state, query.source.as_deref())
+        else {
+            continue;
+        };
+        for active_trade in active_trade_rows {
+            let position = active_trade.position;
+            let identity = active_trade.identity;
+            let quote = aggregate.quote_currency.as_deref();
+            let active_fill_ids = identity
+                .entry_fill_ids
+                .iter()
+                .cloned()
+                .collect::<std::collections::BTreeSet<_>>();
+            let active_fills = trades
+                .iter()
+                .filter(|trade| {
+                    trade
+                        .fill_id
+                        .as_ref()
+                        .is_some_and(|id| active_fill_ids.contains(id))
+                })
+                .collect::<Vec<_>>();
+            let entry_fee_evidence_valid = quote.is_some()
+                && identity.position_identity.is_some()
+                && identity.all_entry_fills_known
+                && identity.entry_fee_currency_is_quote
+                && !active_fills.is_empty()
+                && active_fills.len() == identity.entry_fill_ids.len()
+                && active_fills.iter().all(|trade| {
+                    let exact_evidence = trade
+                        .paper_exchange_execution_id
+                        .as_ref()
+                        .and_then(|execution_id| entry_execution_evidence.get(execution_id));
+                    let execution_timestamp_ms = exact_evidence
+                        .and_then(|evidence| evidence.get("entry"))
+                        .and_then(|entry| entry.get("settlement"))
+                        .and_then(|settlement| settlement.get("source_timestamp_utc_ms"))
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(trade.timestamp);
+                    active_entry_fee_evidence_valid(
+                        trade,
+                        &position.symbol,
+                        quote.unwrap(),
+                        execution_timestamp_ms,
+                        exact_evidence,
+                    ) && exact_evidence.is_some_and(|evidence| {
+                        exact_settled_entry_execution_valid(
+                            trade,
+                            &position.symbol,
+                            quote.unwrap(),
+                            Some(evidence),
+                        )
+                    })
+                });
+            let close_side = if position.quantity > 0.0 {
+                "bid"
+            } else {
+                "ask"
+            };
+            let close_mark = if position.quantity > 0.0 {
+                aggregate.executable_bid
+            } else {
+                aggregate.executable_ask
+            };
+            let valid_quantity = position.quantity.is_finite() && position.quantity.abs() > EPSILON;
+            let entry_value_quote = (valid_quantity
+                && position.average_entry_price.is_finite()
+                && position.average_entry_price > 0.0)
+                .then_some(position.quantity.abs() * position.average_entry_price);
+            let valid_fx = quote == Some("USD") || aggregate.quote_fx_rate.is_some();
+            let exit_fee_rate = aggregate.projected_exit_fee_rate;
+            let exit_fee_rate_valid =
+                exit_fee_rate.is_some_and(|rate| rate.is_finite() && (0.0..1.0).contains(&rate));
+            let fee_schedule_valid = aggregate.fee_schedule_status
+                == "authoritative_versioned_taker_schedule"
+                && exit_fee_rate_valid;
+            let mark_is_valid = close_mark.is_some() && aggregate.executable_mark.is_some();
+            let gross = (mark_is_valid && position.average_entry_price.is_finite())
+                .then(|| position.quantity * (close_mark.unwrap() - position.average_entry_price));
+            let exit_fee = (mark_is_valid && exit_fee_rate_valid)
+                .then(|| position.quantity.abs() * close_mark.unwrap() * exit_fee_rate.unwrap());
+            let fees_complete = entry_fee_evidence_valid && fee_schedule_valid;
+            let net = net_unrealized_quote(gross, position.entry_fees, exit_fee, fees_complete);
+            let breakeven = executable_breakeven_price(
+                position.quantity,
+                position.average_entry_price,
+                position.entry_fees,
+                exit_fee_rate.unwrap_or_default(),
+                fees_complete,
+            );
+            let entry_value_usd = entry_value_quote
+                .zip(aggregate.quote_fx_rate)
+                .map(|(value, rate)| value * rate);
+            let net_usd = net
+                .zip(aggregate.quote_fx_rate)
+                .map(|(value, rate)| value * rate);
+            let exposure_quote = mark_is_valid.then(|| position.quantity * close_mark.unwrap());
+            let exposure_usd = exposure_quote
+                .zip(aggregate.quote_fx_rate)
+                .map(|(value, rate)| value * rate);
+            let mut reasons = Vec::new();
+            if !valid_quantity {
+                reasons.push("position_quantity_invalid_or_flat");
+            }
+            if entry_value_quote.is_none() {
+                reasons.push("entry_value_unavailable");
+            }
+            if !mark_is_valid {
+                reasons.push("executable_mark_stale_or_unproven");
+            }
+            if !valid_fx {
+                reasons.push("quote_fx_missing_stale_or_unproven");
+            }
+            if !identity.all_entry_fills_known {
+                reasons.push("active_entry_fee_unknown_or_identity_missing");
+            }
+            if !identity.entry_fee_currency_is_quote {
+                reasons.push("fee_currency_not_proven_in_quote_currency");
+            }
+            if !entry_fee_evidence_valid {
+                reasons.push("active_entry_fee_source_evidence_missing_or_mismatched");
+            }
+            if !fee_schedule_valid {
+                reasons.push("authoritative_exit_fee_schedule_missing_ambiguous_or_stale");
+            }
+            let protection_orders = barrier_ledger
+                .iter()
+                .filter(|barrier| {
+                    barrier_matches_active_position(
+                        &barrier.symbol,
+                        &barrier.source,
+                        barrier
+                            .lifecycle
+                            .as_ref()
+                            .map(|lifecycle| lifecycle.trade_id.as_str()),
+                        barrier.parent_order_id.as_deref(),
+                        &position.symbol,
+                        query.source.as_deref(),
+                        &identity,
+                    ) && matches!(
+                        barrier.status.as_str(),
+                        "armed" | "triggering" | "interrupted" | "failed" | "rejected" | "error"
+                    )
+                })
+                .cloned()
+                .collect::<Vec<_>>();
+            let protection_markers = protection_orders
+                .iter()
+                .map(|barrier| {
+                    let projected_net_return_percent = if fees_complete
+                        && exit_fee_rate_valid
+                        && barrier.trigger_price.is_finite()
+                        && barrier.trigger_price > 0.0
+                    {
+                        entry_value_quote
+                            .filter(|value| value.is_finite() && *value > 0.0)
+                            .and_then(|entry_value| {
+                                let gross = position.quantity
+                                    * (barrier.trigger_price - position.average_entry_price);
+                                let close_fee = position.quantity.abs()
+                                    * barrier.trigger_price
+                                    * exit_fee_rate.unwrap();
+                                net_unrealized_quote(
+                                    Some(gross),
+                                    position.entry_fees,
+                                    Some(close_fee),
+                                    fees_complete,
+                                )
+                                .map(|net| net / entry_value * 100.0)
+                            })
+                            .filter(|value| value.is_finite())
+                    } else {
+                        None
+                    };
+                    OperationalProtectionMarker {
+                        barrier_id: barrier.id.clone(),
+                        order_kind: barrier.order_kind.clone(),
+                        status: barrier.status.clone(),
+                        trigger_price: barrier.trigger_price,
+                        projected_net_return_percent,
+                    }
+                })
+                .collect::<Vec<_>>();
+            let protection_exception = protection_orders.iter().any(|barrier| {
+                matches!(
+                    barrier.status.as_str(),
+                    "interrupted" | "failed" | "rejected" | "error"
+                )
+            });
+            let protection_status = if protection_exception {
+                "exception"
+            } else if protection_orders
+                .iter()
+                .any(|barrier| barrier.status == "armed" || barrier.status == "triggering")
+            {
+                "active"
+            } else {
+                "unknown_no_exact_barrier_link"
+            };
+            let protection_exception =
+                (!protection_orders.is_empty()).then_some(protection_exception);
+            let complete = reasons.is_empty() && net.is_some() && exposure_usd.is_some();
+            let mut scoped = aggregate.clone();
+            scoped.trade_id = Some(active_trade.trade_id);
+            scoped.position_identity = identity.position_identity;
+            scoped.canonical_trade_ids = identity.canonical_trade_ids;
+            scoped.quantity = position.quantity;
+            scoped.average_entry_price = position.average_entry_price;
+            scoped.realized_pnl = position.realized_pnl;
+            scoped.entry_fees = position.entry_fees;
+            scoped.fees_paid = position.fees_paid;
+            scoped.last_trade_timestamp = position.last_trade_timestamp;
+            scoped.executable_close_side = mark_is_valid.then(|| close_side.to_owned());
+            scoped.executable_mark = close_mark.filter(|_| mark_is_valid);
+            scoped.entry_value_quote = entry_value_quote;
+            scoped.entry_value_usd = entry_value_usd;
+            scoped.gross_unrealized_quote = gross;
+            scoped.net_unrealized_quote = net;
+            scoped.net_unrealized_usd = net_usd;
+            scoped.entry_fees_quote = entry_fee_evidence_valid.then_some(position.entry_fees);
+            scoped.known_fee_fills = position.known_fee_fills;
+            scoped.unknown_fee_fills = position.unknown_fee_fills;
+            scoped.signed_exposure_quote = exposure_quote;
+            scoped.gross_exposure_quote = exposure_quote.map(f64::abs);
+            scoped.signed_exposure_usd = exposure_usd;
+            scoped.gross_exposure_usd = exposure_usd.map(f64::abs);
+            scoped.breakeven_price = breakeven;
+            scoped.net_edge_vs_breakeven_quote = net;
+            scoped.net_edge_vs_breakeven_percent = net
+                .zip(entry_value_quote)
+                .map(|(value, entry_value)| value / entry_value * 100.0);
+            scoped.valuation_status = if complete { "complete" } else { "incomplete" };
+            scoped.valuation_reasons = reasons;
+            scoped.protection_status = protection_status;
+            scoped.protection_exception = protection_exception;
+            scoped.protection_orders = protection_orders;
+            scoped.protection_markers = protection_markers;
+            trade_positions.push(scoped);
+        }
+    }
     let aggregate_valuation_reasons = positions
         .iter()
         .flat_map(|position| position.valuation_reasons.iter().copied())
@@ -2538,6 +2875,7 @@ async fn get_operational_positions(
         },
         aggregate_valuation_reasons,
         positions,
+        trade_positions,
     }))
 }
 
@@ -2658,6 +2996,7 @@ mod financial_snapshot_tests {
             executable_breakeven_price(2.0, 100.0, -2.0, 0.01, false),
             None
         );
+
     }
 
     fn trade(
@@ -2753,6 +3092,111 @@ mod financial_snapshot_tests {
         assert!(
             identity.canonical_trade_ids.is_empty(),
             "missing canonical lifecycle IDs must remain explicit"
+        );
+    }
+
+    #[test]
+    fn active_trade_positions_split_same_symbol_lots_and_fail_closed_on_unlinked_close() {
+        let mut first = trade(
+            "trade-one-open",
+            TradeSide::Buy,
+            2.0,
+            100.0,
+            1,
+            0.2,
+            true,
+            Some("parent-one"),
+        );
+        first.fill_id = Some("fill-one".into());
+        first.lifecycle = Some(CanonicalLifecycleLink {
+            trade_id: "trade-one".into(),
+            ..complete_lifecycle_link()
+        });
+        let mut second = trade(
+            "trade-two-open",
+            TradeSide::Buy,
+            1.0,
+            110.0,
+            2,
+            0.1,
+            true,
+            Some("parent-two"),
+        );
+        second.fill_id = Some("fill-two".into());
+        second.lifecycle = Some(CanonicalLifecycleLink {
+            trade_id: "trade-two".into(),
+            ..complete_lifecycle_link()
+        });
+        let mut partial_close = trade(
+            "trade-one-close",
+            TradeSide::Sell,
+            0.5,
+            120.0,
+            3,
+            0.05,
+            true,
+            Some("parent-one-close"),
+        );
+        partial_close.fill_id = Some("fill-one-close".into());
+        partial_close.lifecycle = Some(CanonicalLifecycleLink {
+            trade_id: "trade-one".into(),
+            ..complete_lifecycle_link()
+        });
+        let trades = vec![first, second, partial_close];
+        let aggregate = summarize_positions_from(trades.iter()).positions.remove(0);
+        let active = active_trade_positions(&trades, &aggregate, Some("auto")).unwrap();
+        assert_eq!(active.len(), 2);
+        assert_eq!(active[0].trade_id, "trade-one");
+        assert_eq!(active[0].position.quantity, 1.5);
+        assert_eq!(active[0].position.average_entry_price, 100.0);
+        assert_eq!(active[0].identity.entry_fill_ids, vec!["fill-one"]);
+        assert_eq!(active[1].trade_id, "trade-two");
+        assert_eq!(active[1].position.quantity, 1.0);
+        assert_eq!(active[1].position.average_entry_price, 110.0);
+        assert_eq!(active[1].identity.entry_fill_ids, vec!["fill-two"]);
+
+        let mut second_close = trade(
+            "trade-two-close",
+            TradeSide::Sell,
+            1.0,
+            111.0,
+            4,
+            0.1,
+            true,
+            Some("parent-two-close"),
+        );
+        second_close.fill_id = Some("fill-two-close".into());
+        second_close.lifecycle = Some(CanonicalLifecycleLink {
+            trade_id: "trade-two".into(),
+            ..complete_lifecycle_link()
+        });
+        let trades_with_lifecycle_close = [trades.clone(), vec![second_close]].concat();
+        let aggregate = summarize_positions_from(trades_with_lifecycle_close.iter())
+            .positions
+            .remove(0);
+        let active =
+            active_trade_positions(&trades_with_lifecycle_close, &aggregate, Some("auto")).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].trade_id, "trade-one");
+        assert_eq!(active[0].position.quantity, 1.5);
+
+        let mut unlinked_close = trade(
+            "unlinked-close",
+            TradeSide::Sell,
+            0.25,
+            120.0,
+            4,
+            0.025,
+            true,
+            Some("legacy-close"),
+        );
+        unlinked_close.fill_id = Some("legacy-close-fill".into());
+        let trades_with_unlinked_close = [trades, vec![unlinked_close]].concat();
+        let aggregate = summarize_positions_from(trades_with_unlinked_close.iter())
+            .positions
+            .remove(0);
+        assert!(
+            active_trade_positions(&trades_with_unlinked_close, &aggregate, Some("auto")).is_none()
         );
     }
 
@@ -3211,6 +3655,17 @@ mod financial_snapshot_tests {
         .0;
         assert_eq!(response.schema_version, 1);
         assert_eq!(response.positions.len(), 1);
+        assert_eq!(response.trade_positions.len(), 1);
+        assert_eq!(
+            response.trade_positions[0].trade_id.as_deref(),
+            Some("trade-1")
+        );
+        assert_eq!(
+            response.trade_positions[0].canonical_trade_ids,
+            vec!["trade-1"]
+        );
+        assert_eq!(response.trade_positions[0].quantity, 2.0);
+        assert_eq!(response.trade_positions[0].entry_value_quote, Some(200.0));
         assert_eq!(response.gross_exposure_usd, Some(208.0));
         assert_eq!(response.protection_exception_count, None);
         assert_eq!(response.aggregate_valuation_status, "incomplete");
@@ -3234,6 +3689,82 @@ mod financial_snapshot_tests {
         assert_eq!(position.protection_status, "unknown_no_exact_barrier_link");
         assert_eq!(position.protection_exception, None);
         assert_eq!(position.exit_fee_schedule_id.as_deref(), Some("spot-fees"));
+        let trade_position = &response.trade_positions[0];
+        assert_eq!(trade_position.trade_id.as_deref(), Some("trade-1"));
+        assert_eq!(trade_position.quantity, 2.0);
+        assert_eq!(trade_position.executable_close_side.as_deref(), Some("bid"));
+        assert_eq!(
+            trade_position.mark_source_record_id.as_deref(),
+            Some("pex-mark:9")
+        );
+
+        let short_store = Arc::new(test_store());
+        let mut short = trade(
+            "short-open",
+            TradeSide::Sell,
+            1.0,
+            110.0,
+            2,
+            -0.1,
+            true,
+            Some("short-open"),
+        );
+        short.symbol = "BTC-USD".into();
+        short.fill_id = Some("pm-fill:v1:epoch:short".into());
+        short.lifecycle = Some(CanonicalLifecycleLink {
+            trade_id: "trade-short".into(),
+            ..complete_lifecycle_link()
+        });
+        short.fee_currency = "USD".into();
+        short_store.ledger.lock().await.trades.push(short);
+        short_store.market_marks.write().unwrap().insert(
+            "BTC-USD".into(),
+            MarketMark {
+                symbol: Some("BTC-USD".into()),
+                bid: Some(104.0),
+                ask: Some(105.0),
+                mid: Some(104.5),
+                worst_ask: None,
+                updated_at_ms: mark_time,
+                source_system: Some("paper_exchange.market_data_cache".into()),
+                source_epoch: Some("pex-epoch".into()),
+                source_cursor: Some(10),
+                source_record_id: Some("pex-mark:10".into()),
+                source_evidence_checked: false,
+                source_evidence_verified: false,
+            },
+        );
+        let short_response = get_operational_positions(
+            State(short_store),
+            Query(PositionSourceQuery {
+                source: Some("auto".into()),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(short_response.trade_positions.len(), 1);
+        assert_eq!(
+            short_response.trade_positions[0].trade_id.as_deref(),
+            Some("trade-short")
+        );
+        assert_eq!(short_response.trade_positions[0].quantity, -1.0);
+        assert_eq!(
+            short_response.trade_positions[0]
+                .executable_close_side
+                .as_deref(),
+            Some("ask")
+        );
+        assert_eq!(
+            short_response.trade_positions[0].executable_mark,
+            Some(105.0)
+        );
+        assert_eq!(
+            short_response.trade_positions[0]
+                .mark_source_record_id
+                .as_deref(),
+            Some("pex-mark:10")
+        );
     }
 
     fn complete_lifecycle_link() -> CanonicalLifecycleLink {

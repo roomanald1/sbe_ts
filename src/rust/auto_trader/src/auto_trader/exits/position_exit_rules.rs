@@ -436,6 +436,53 @@ fn position_exit_fee_rate(position: &TraderPosition, profit_exit: bool) -> f64 {
     }
 }
 
+/// Projects the net-return PP activation threshold to an executable price.
+/// Keep the same maker/taker fee basis used by `profit_protection_state`.
+fn profit_protection_activation_price(position: &TraderPosition) -> Option<f64> {
+    let protection = position
+        .exit_parameter_provenance
+        .as_ref()?
+        .get("profit_protection")?;
+    let source = protection.get("source")?.as_str()?;
+    if source.trim().is_empty() {
+        return None;
+    }
+    let sourced_activation = protection.get("activation_percent")?.as_f64()?;
+    if !sourced_activation.is_finite() || sourced_activation <= 0.0 {
+        return None;
+    }
+
+    let activation_percent = profit_protection_parameters(position).activation_percent;
+    if (activation_percent - sourced_activation).abs() > 1e-9 {
+        return None;
+    }
+    let quantity = position.quantity.abs();
+    let direction = position.quantity.signum();
+    let entry_price = position.average_entry_price;
+    let entry_notional = quantity * entry_price;
+    let exit_fee_rate = position_exit_fee_rate(position, true);
+    let denominator = quantity * (direction - exit_fee_rate);
+    if !quantity.is_finite()
+        || quantity <= 0.0
+        || !direction.is_finite()
+        || !entry_price.is_finite()
+        || entry_price <= 0.0
+        || !entry_notional.is_finite()
+        || !position.entry_fees.is_finite()
+        || !exit_fee_rate.is_finite()
+        || exit_fee_rate < 0.0
+        || exit_fee_rate >= 1.0
+        || !denominator.is_finite()
+        || denominator.abs() <= f64::EPSILON
+    {
+        return None;
+    }
+    let target_net_return = entry_notional * activation_percent / 100.0;
+    let price = (target_net_return + position.entry_fees + direction * quantity * entry_price)
+        / denominator;
+    (price.is_finite() && price > 0.0).then_some(price)
+}
+
 fn net_exit_return_fraction(position: &TraderPosition, exit_price: f64, exit_fee_rate: f64) -> f64 {
     let entry_notional = position.quantity.abs() * position.average_entry_price;
     if !entry_notional.is_finite() || entry_notional <= 0.0 {
@@ -1568,6 +1615,47 @@ mod position_exit_profit_protection_tests {
                 .0
                 .is_some()
         );
+    }
+
+    #[test]
+    fn profit_protection_activation_price_uses_sourced_net_fee_basis_for_both_sides() {
+        for quantity in [1.0, -1.0] {
+            let mut position = position(
+                quantity,
+                serde_json::json!({
+                    "strategy_parameters": {
+                        "profit_protection_activation_percent": 0.15
+                    }
+                }),
+                None,
+            );
+            position.exploratory = true;
+            position.entry_fees = 0.10;
+            position.exit_parameter_provenance = Some(serde_json::json!({
+                "profit_protection": {
+                    "source": "validated_exit_policy",
+                    "activation_percent": 0.15
+                }
+            }));
+
+            let trigger = profit_protection_activation_price(&position).unwrap();
+            let exit_fee_rate = position_exit_fee_rate(&position, true);
+            let trigger_return =
+                net_exit_return_fraction(&position, trigger, exit_fee_rate) * 100.0;
+            let quantity_abs = position.quantity.abs();
+            let direction = position.quantity.signum();
+            let taker_fee_rate = position_exit_fee_rate(&position, false);
+            let break_even_price = (position.entry_fees
+                + direction * quantity_abs * position.average_entry_price)
+                / (quantity_abs * (direction - taker_fee_rate));
+
+            assert!((trigger_return - 0.15).abs() < 1e-9);
+            if quantity > 0.0 {
+                assert!(trigger > break_even_price);
+            } else {
+                assert!(trigger < break_even_price);
+            }
+        }
     }
 
     #[test]

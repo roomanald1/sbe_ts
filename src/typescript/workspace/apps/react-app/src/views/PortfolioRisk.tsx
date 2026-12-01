@@ -15,8 +15,8 @@ import { subscribeHedgeCandidates } from '../hedge_candidates';
 
 ModuleRegistry.registerModules([ClientSideRowModelModule]);
 const moneyFormatter = new Intl.NumberFormat(undefined, {
-  minimumFractionDigits: 2,
-  maximumFractionDigits: 2,
+  minimumFractionDigits: 3,
+  maximumFractionDigits: 3,
 });
 const riskGridTheme = themeQuartz.withParams({
   accentColor: '#8296ad',

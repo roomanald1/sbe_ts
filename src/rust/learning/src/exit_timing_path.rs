@@ -55,6 +55,11 @@ pub(crate) async fn capture_reference(observation: &mut Value) -> Result<(), (St
         .filter(|value| !value.trim().is_empty())
         .ok_or_else(|| invalid("exit-timing active path epoch is missing"))?
         .to_owned();
+    let symbol = observation["symbol"]
+        .as_str()
+        .filter(|value| !value.trim().is_empty())
+        .ok_or_else(|| invalid("exit-timing symbol is missing"))?
+        .to_owned();
     let event_id = observation["event_id"]
         .as_str()
         .filter(|value| !value.trim().is_empty())
@@ -90,6 +95,7 @@ pub(crate) async fn capture_reference(observation: &mut Value) -> Result<(), (St
         PATH_FETCH_DEADLINE,
         fetch_complete_paths(
             &url,
+            &symbol,
             &trade_id,
             decision_id.as_deref(),
             &event_id,
@@ -152,6 +158,7 @@ pub(crate) async fn hydrate_paths_for_evaluation(
         PATH_FETCH_DEADLINE,
         fetch_complete_paths(
             &url,
+            observation["symbol"].as_str().unwrap_or_default(),
             reference["trade_id"].as_str().unwrap_or_default(),
             reference["decision_id"].as_str(),
             reference["event_id"].as_str().unwrap_or_default(),
@@ -228,6 +235,15 @@ fn verify_fetched_reference(
             fetched["post_exit_storage_identity_status"]
                 == reference["post_exit_storage_identity_status"],
         ),
+        (
+            "fx_path_content_hash",
+            format!(
+                "sha256:{:x}",
+                sha2::Sha256::digest(serde_json::to_vec(&fetched["fx_path"]).unwrap_or_default())
+            ) == reference["fx_path_content_hash"]
+                .as_str()
+                .unwrap_or_default(),
+        ),
     ];
     if let Some((field, _)) = comparisons.iter().find(|(_, matches)| !matches) {
         return Err(invalid(format!("durable path reference mismatch: {field}")));
@@ -265,6 +281,14 @@ fn store_compact_path_reference(
     let post_incomplete_source_rows = fetched["post_exit_source_rows_incomplete"]
         .as_u64()
         .unwrap_or_default();
+    let fx_path_content_hash = format!(
+        "sha256:{:x}",
+        sha2::Sha256::digest(serde_json::to_vec(&fetched["fx_path"]).unwrap_or_default())
+    );
+    let mut fx_path_summary = fetched["fx_path"].clone();
+    if let Some(fields) = fx_path_summary.as_object_mut() {
+        fields.remove("quotes");
+    }
     observation["history_path_compacted"] = Value::Bool(!pre_complete || !post_complete);
     observation["pre_exit_price_path_evidence"]["complete"] = Value::Bool(pre_complete);
     observation["pre_exit_price_path_evidence"]["identity_complete"] = Value::Bool(true);
@@ -291,6 +315,7 @@ fn store_compact_path_reference(
     };
     observation["price_path_evidence"]["hydrated_from_durable_path"] = Value::Bool(true);
     observation["price_path_evidence"]["path_epoch"] = json!(path_epoch);
+    observation["fx_path"] = fx_path_summary;
     observation["durable_path_hydration"] = json!({
         "schema_version": 1,
         "trade_id": trade_id,
@@ -313,7 +338,8 @@ fn store_compact_path_reference(
         "serialized_bytes": serialized_bytes,
         "pre_exit_pages": fetched["pre_exit_pages"],
         "post_exit_pages": fetched["post_exit_pages"],
-        "path_content_hash": fetched["path_content_hash"]
+        "path_content_hash": fetched["path_content_hash"],
+        "fx_path_content_hash": fx_path_content_hash
     });
     if let Some(fields) = observation.as_object_mut() {
         fields.remove("pre_exit_price_path");
@@ -335,6 +361,7 @@ fn attach_fetched_paths(
     let mut hydrated = observation.clone();
     hydrated["pre_exit_price_path"] = fetched["pre_exit_path"].clone();
     hydrated["price_path"] = fetched["post_exit_path"].clone();
+    hydrated["fx_path"] = fetched["fx_path"].clone();
     if hydrated["counterfactual_exit_fee_attribution"].is_object() {
         let fee_attribution = hydrate_counterfactual_fee_attribution(
             &hydrated,
@@ -681,6 +708,7 @@ fn hydrate_counterfactual_fee_attribution(
 
 async fn fetch_complete_paths(
     url: &str,
+    symbol: &str,
     trade_id: &str,
     decision_id: Option<&str>,
     event_id: &str,
@@ -692,6 +720,7 @@ async fn fetch_complete_paths(
         url,
         trade_id,
         decision_id,
+        None,
         None,
         expected_epoch,
         MAX_TOTAL_ROWS,
@@ -708,6 +737,7 @@ async fn fetch_complete_paths(
             trade_id,
             decision_id,
             Some(event_id),
+            Some(horizon_ms),
             expected_epoch,
             MAX_TOTAL_ROWS.saturating_sub(pre_rows.len()),
             MAX_TOTAL_BYTES.saturating_sub(pre_bytes),
@@ -738,6 +768,7 @@ async fn fetch_complete_paths(
         ));
     }
     let post_path = encode_path(&post_rows)?;
+    let fx_path = timestamped_quote_currency_fx_path(symbol, &pre_rows, &post_rows);
     let path_content_hash = path_content_hash(&pre_rows, &post_rows)?;
     let pre_segment = &pre_metadata["segments"][0];
     let post_segment = &post_metadata["coverage"]["segments"][0];
@@ -779,6 +810,7 @@ async fn fetch_complete_paths(
         "total_count":total_count,
         "pre_exit_source_rows_incomplete":pre_incomplete_source_rows,
         "post_exit_source_rows_incomplete":post_incomplete_source_rows,
+        "fx_path":fx_path,
         "source_bytes":source_bytes,
         "path_content_hash":path_content_hash,
         "coverage":coverage,
@@ -791,6 +823,116 @@ async fn fetch_complete_paths(
         "pre_exit_pages":pre_pages,
         "post_exit_pages":post_pages
     }))
+}
+
+fn timestamped_quote_currency_fx_path(
+    symbol: &str,
+    pre_rows: &[Value],
+    post_rows: &[Value],
+) -> Value {
+    let Some(currency) = symbol.rsplit_once('-').map(|(_, quote)| quote) else {
+        return json!({"schema_version":1,"status":"unavailable","reason":"quote_currency_missing"});
+    };
+    if currency == "USD" {
+        return json!({"schema_version":1,"status":"not_required","currency":"USD","reason":"account_currency_identity"});
+    }
+    let rows = pre_rows.iter().chain(post_rows.iter()).collect::<Vec<_>>();
+    let mut quotes = Vec::with_capacity(rows.len());
+    let mut missing_count = 0_u64;
+    let mut epochs = std::collections::BTreeSet::new();
+    let mut cursors = Vec::new();
+    let mut event_ids = std::collections::BTreeSet::new();
+    let mut previous_fx_timestamp = None;
+    let mut maximum_fx_gap_ms = 0_u64;
+    let mut maximum_freshness_ms = 0_u64;
+    for row in rows {
+        let sample = &row["sample"];
+        let quote_timestamp_ms = row["timestamp_ms"].as_u64().unwrap_or_default();
+        let fx = &sample["quote_currency_fx"];
+        let fx_timestamp_ms = fx["timestamp_ms"].as_u64();
+        let bid = fx["bid"].as_f64();
+        let ask = fx["ask"].as_f64();
+        let freshness_max_age_ms = fx["freshness_max_age_ms"].as_u64();
+        let source_epoch = fx["source_epoch"].as_str();
+        let source_cursor = fx["source_cursor"].as_u64();
+        let source_record_id = fx["source_record_id"].as_str();
+        let valid = fx["schema_version"].as_u64() == Some(1)
+            && fx["status"].as_str() == Some("source_backed")
+            && fx["currency"].as_str() == Some(currency)
+            && fx["symbol"].as_str() == Some(format!("{currency}-USD").as_str())
+            && fx["source_fresh"].as_bool() == Some(true)
+            && fx["source_system"]
+                .as_str()
+                .is_some_and(|value| !value.trim().is_empty())
+            && source_epoch.is_some_and(|value| !value.trim().is_empty())
+            && source_cursor.is_some_and(|cursor| cursor > 0)
+            && source_record_id.is_some_and(|value| !value.trim().is_empty())
+            && freshness_max_age_ms.is_some_and(|value| value > 0)
+            && fx_timestamp_ms.is_some_and(|timestamp| timestamp <= quote_timestamp_ms)
+            && fx_timestamp_ms
+                .zip(freshness_max_age_ms)
+                .is_some_and(|(timestamp, age)| {
+                    quote_timestamp_ms.saturating_sub(timestamp) <= age
+                })
+            && bid.is_some_and(|value| value.is_finite() && value > 0.0)
+            && ask
+                .zip(bid)
+                .is_some_and(|(ask, bid)| ask.is_finite() && ask >= bid);
+        if !valid {
+            missing_count = missing_count.saturating_add(1);
+            continue;
+        }
+        let timestamp = fx_timestamp_ms.unwrap_or_default();
+        if let Some(previous) = previous_fx_timestamp {
+            maximum_fx_gap_ms = maximum_fx_gap_ms.max(timestamp.saturating_sub(previous));
+        }
+        previous_fx_timestamp = Some(timestamp);
+        let epoch = source_epoch.unwrap_or_default();
+        epochs.insert(epoch.to_owned());
+        let cursor = source_cursor.unwrap_or_default();
+        cursors.push(cursor);
+        event_ids.insert(source_record_id.unwrap_or_default().to_owned());
+        maximum_freshness_ms = maximum_freshness_ms.max(freshness_max_age_ms.unwrap_or_default());
+        quotes.push(json!({
+            "quote_timestamp_ms":quote_timestamp_ms,
+            "timestamp_ms":timestamp,
+            "bid":bid,
+            "ask":ask,
+            "freshness_max_age_ms":freshness_max_age_ms,
+            "source_system":fx["source_system"],
+            "source_epoch":epoch,
+            "source_cursor":cursor,
+            "source_record_id":source_record_id
+        }));
+    }
+    let cursor_start = cursors.first().copied();
+    let cursor_end = cursors.last().copied();
+    let source_event_ids = event_ids.into_iter().collect::<Vec<_>>();
+    let digest = serde_json::to_vec(&source_event_ids)
+        .ok()
+        .map(|bytes| format!("sha256:{:x}", sha2::Sha256::digest(bytes)));
+    let complete =
+        missing_count == 0 && quotes.len() == pre_rows.len() + post_rows.len() && epochs.len() == 1;
+    json!({
+        "schema_version":1,
+        "status":if complete {"complete"} else {"unavailable"},
+        "currency":currency,
+        "symbol":format!("{currency}-USD"),
+        "source_system":"paper_exchange.market_data_cache",
+        "source_epoch":epochs.iter().next(),
+        "quotes":quotes,
+        "coverage":{
+            "quote_count":pre_rows.len()+post_rows.len(),
+            "event_count":source_event_ids.len(),
+            "missing_count":missing_count,
+            "source_cursor_start":cursor_start,
+            "source_cursor_end":cursor_end,
+            "maximum_fx_timestamp_gap_ms":maximum_fx_gap_ms,
+            "maximum_freshness_age_ms":maximum_freshness_ms,
+            "source_event_ids_sha256":digest
+        },
+        "missing_reason":if complete {Value::Null} else {json!("timestamp_aligned_quote_currency_fx_path_incomplete")}
+    })
 }
 
 fn path_content_hash(
@@ -819,6 +961,7 @@ async fn fetch_pages(
     trade_id: &str,
     decision_id: Option<&str>,
     post_exit_event: Option<&str>,
+    horizon_ms: Option<u64>,
     expected_epoch: &str,
     row_budget: usize,
     byte_budget: usize,
@@ -843,6 +986,9 @@ async fn fetch_pages(
         if let Some(event_id) = post_exit_event {
             path.push_str("&event_id=");
             path.push_str(&encode_query_component(event_id));
+        }
+        if let Some(horizon_ms) = horizon_ms {
+            path.push_str(&format!("&horizon_ms={horizon_ms}"));
         }
         if let Some((timestamp, sample_cursor)) = cursor {
             path.push_str(&format!(

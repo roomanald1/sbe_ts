@@ -4,6 +4,120 @@ use crate::scout_replay::build_rolling_origin_certificates;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+/// Build an exact-profile Learning decision snapshot from 40 fee-, fill- and
+/// timestamped-FX-complete excursion observations through the production
+/// optimizer handler. Intended for AutoTrader cross-crate integration tests.
+pub async fn fee_complete_exit_policy_decision_snapshot() -> Value {
+    fee_complete_exit_policy_decision_snapshot_for_case(
+        crate::exit_policy::tests::PathCase::TrainingAndHoldoutImprove,
+    )
+    .await
+}
+
+/// Build a fully cost-sourced cohort whose chronological holdout rejects the
+/// candidate, allowing AutoTrader consumers to verify that no policy leaks.
+pub async fn fee_complete_negative_exit_policy_decision_snapshot() -> Value {
+    fee_complete_exit_policy_decision_snapshot_for_case(
+        crate::exit_policy::tests::PathCase::HoldoutReverses,
+    )
+    .await
+}
+
+async fn fee_complete_exit_policy_decision_snapshot_for_case(
+    case: crate::exit_policy::tests::PathCase,
+) -> Value {
+    let symbol = "BTC-USDT";
+    let strategy_name = "live-momentum";
+    let profile_id = "synthetic-profile-v1";
+    let parameters = strategy::Strategy::LiveMomentum
+        .parameter_specs()
+        .into_iter()
+        .map(|spec| (spec.key.as_str().to_owned(), spec.default))
+        .collect();
+    let profile = strategy::StrategyProfile {
+        profile_id: profile_id.to_owned(),
+        version: 1,
+        symbol: symbol.to_owned(),
+        strategy: strategy_name.to_owned(),
+        parameters,
+        learning_samples: 40,
+        positive_samples: 24,
+        realized_pnl: 1.0,
+    };
+    let mut observations =
+        crate::exit_policy::tests::promotion_ready_synthetic_observations_for(case);
+    let now = crate::profiles::now_ms();
+    let latest_observed_at = observations
+        .iter()
+        .filter_map(|observation| observation["observed_at_ms"].as_u64())
+        .max()
+        .unwrap_or_default();
+    let delta = now.saturating_sub(1_000).saturating_sub(latest_observed_at);
+    for observation in &mut observations {
+        shift_excursion_source_timestamps(observation, delta);
+    }
+    let mut state = crate::LearningState::default();
+    state
+        .active_profiles
+        .insert(format!("{symbol}:{strategy_name}"), profile);
+    state.exit_timing_observations = observations
+        .into_iter()
+        .map(|observation| {
+            (
+                observation["event_id"].as_str().unwrap().to_owned(),
+                observation,
+            )
+        })
+        .collect();
+    let service = crate::ServiceState {
+        state: std::sync::Arc::new(tokio::sync::Mutex::new(state)),
+        path: std::env::temp_dir().join(format!(
+            "learning-exit-policy-handoff-{}-{}.sqlite",
+            std::process::id(),
+            crate::profiles::now_ms()
+        )),
+        state_updates: std::sync::Arc::new(tokio::sync::Notify::new()),
+    };
+    let response = crate::profiles::get_decision_snapshot(axum::extract::State(service)).await;
+    serde_json::to_value(response.0).expect("Learning snapshot serializes for AutoTrader")
+}
+
+fn shift_excursion_source_timestamps(value: &mut Value, delta_ms: u64) {
+    const TIMESTAMP_FIELDS: &[&str] = &[
+        "timestamp",
+        "timestamp_ms",
+        "observed_at_ms",
+        "entry_timestamp_ms",
+        "exit_timestamp_ms",
+        "source_updated_at_ms",
+        "source_timestamp_utc_ms",
+        "quote_timestamp_ms",
+        "decision_timestamp_ms",
+        "matched_at_ms",
+        "effective_from_utc_ms",
+        "effective_to_utc_ms",
+    ];
+    match value {
+        Value::Object(object) => {
+            for (key, child) in object {
+                if TIMESTAMP_FIELDS.contains(&key.as_str()) {
+                    if let Some(timestamp) = child.as_u64() {
+                        *child = Value::from(timestamp.saturating_add(delta_ms));
+                        continue;
+                    }
+                }
+                shift_excursion_source_timestamps(child, delta_ms);
+            }
+        }
+        Value::Array(values) => {
+            for child in values {
+                shift_excursion_source_timestamps(child, delta_ms);
+            }
+        }
+        _ => {}
+    }
+}
+
 #[derive(Clone)]
 pub struct PersistedCertificateHandoff {
     pub certificate: Value,

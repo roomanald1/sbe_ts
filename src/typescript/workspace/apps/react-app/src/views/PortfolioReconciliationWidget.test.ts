@@ -72,7 +72,7 @@ describe('PortfolioReconciliationPanel', () => {
     assert.match(html, /Independent reconciliation[\s\S]*?Not reconciled/);
     assert.match(html, /No interval evidence/);
     assert.match(html, /Fees paid are already reflected/);
-    assert.match(html, /Net realised[\s\S]*?-\$0\.12/);
+    assert.match(html, /Net realised[\s\S]*?-\$0\.120/);
     assert.match(html, /Reconciliation/);
   });
 

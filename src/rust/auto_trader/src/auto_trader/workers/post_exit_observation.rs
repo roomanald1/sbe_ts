@@ -1,10 +1,132 @@
 const POST_EXIT_OBSERVATION_HORIZON_MS: u64 = 60 * 60 * 1_000;
 const POST_EXIT_SAMPLE_INTERVAL_MS: u64 = 60 * 1_000;
+const POST_EXIT_EXTENDED_SAMPLE_INTERVAL_MS: u64 = 2 * POST_EXIT_SAMPLE_INTERVAL_MS;
+const POST_EXIT_EXTENDED_CADENCE_START_MS: u64 = POST_EXIT_OBSERVATION_HORIZON_MS;
+const MAX_POST_EXIT_TRACKER_SAMPLES: usize = 24_000;
+const MAX_POST_EXIT_PATH_SAMPLE_BYTES: usize = 16 * 1024;
+const MAX_POST_EXIT_TRACKER_BYTES: usize = 32 * 1024 * 1024;
+const MAX_POST_EXIT_ALL_TRACKERS_BYTES: usize = 128 * 1024 * 1024;
+const POST_EXIT_INITIAL_CHECKPOINTS_MS: [u64; 4] = [100, 500, 1_000, 5_000];
+const POST_EXIT_SCHEDULER_POLL_MS: u64 = 50;
+const POST_EXIT_DEFER_RETRY_MS: u64 = 250;
+const POST_EXIT_CHECKPOINT_TOLERANCE_MS: u64 = 100;
 const EXIT_TIMING_HISTORY_BACKFILL_VERSION: u32 = 1;
 const EXIT_TIMING_FEEDBACK_BATCH_SIZE: usize = 32;
 const EXIT_TIMING_FEEDBACK_MAX_BYTES: usize = 15 * 1024;
 const EXIT_TIMING_PRE_EXIT_PATH_MAX_POINTS: usize = 96;
 const EXIT_TIMING_POST_EXIT_PATH_MAX_POINTS: usize = 32;
+
+fn extended_excursion_metrics(
+    observation: &serde_json::Value,
+    path: &[serde_json::Value],
+    fee_attribution: &serde_json::Value,
+) -> serde_json::Value {
+    let entry_notional = observation["original_entry_notional"]
+        .as_f64()
+        .unwrap_or_default();
+    let exit_price = observation["exit_price"].as_f64().unwrap_or_default();
+    let exit_quantity = observation["exit_filled_quantity"]
+        .as_f64()
+        .unwrap_or_default();
+    let direction = observation["direction"].as_f64().unwrap_or_default();
+    let realized_net = observation["realized_net_pnl_at_close"].as_f64();
+    let realized_gross = observation["realized_gross_pnl_at_close"].as_f64();
+    let actual_exit_fee = observation["exit_fees"].as_f64();
+    let quote_observations = fee_attribution["quote_observations"].as_array();
+    let valid_basis = entry_notional.is_finite()
+        && entry_notional > 0.0
+        && exit_price.is_finite()
+        && exit_price > 0.0
+        && exit_quantity.is_finite()
+        && exit_quantity > 0.0
+        && direction.is_finite()
+        && direction.abs() == 1.0;
+    let mut gross = Vec::new();
+    let mut net = Vec::new();
+    if valid_basis {
+        for quote in path {
+            if !post_exit_sample_has_valid_freshness(quote) {
+                continue;
+            }
+            let Some(timestamp) = quote["timestamp"].as_u64() else {
+                continue;
+            };
+            let price = if direction > 0.0 {
+                quote["bid"].as_f64()
+            } else {
+                quote["ask"].as_f64()
+            };
+            let Some(price) = price.filter(|price| price.is_finite() && *price > 0.0) else {
+                continue;
+            };
+            let delta = (price - exit_price) * exit_quantity * direction;
+            if let Some(close_gross) = realized_gross {
+                let value = (close_gross + delta) / entry_notional * 100.0;
+                if value.is_finite() {
+                    gross.push((timestamp, value));
+                }
+            }
+            let reference = &quote["fee_schedule_reference"];
+            let rate = reference["applied_rate"].as_f64();
+            let fee_is_resolved = reference["status"].as_str() == Some("matched")
+                && reference["exit_order_class"].as_str() == Some("taker")
+                && reference["quote_timestamp_ms"].as_u64() == Some(timestamp)
+                && quote_observations.is_some_and(|items| {
+                    items.iter().any(|item| item[0].as_u64() == Some(timestamp))
+                });
+            if let (Some(close_net), Some(actual_fee), Some(rate)) = (
+                realized_net,
+                actual_exit_fee,
+                rate.filter(|r| r.is_finite() && *r >= 0.0),
+            ) && fee_is_resolved
+            {
+                let hypothetical_exit_fee = price * exit_quantity * rate;
+                let value = (close_net + delta + actual_fee - hypothetical_exit_fee)
+                    / entry_notional
+                    * 100.0;
+                if value.is_finite() {
+                    net.push((timestamp, value));
+                }
+            }
+        }
+    }
+    let extrema = |values: &[(u64, f64)]| {
+        let best = values.iter().copied().reduce(
+            |left, right| {
+                if right.1 > left.1 { right } else { left }
+            },
+        );
+        let worst = values.iter().copied().reduce(
+            |left, right| {
+                if right.1 < left.1 { right } else { left }
+            },
+        );
+        (best, worst)
+    };
+    let (gross_mfe, gross_mae) = extrema(&gross);
+    let (net_mfe, net_mae) = extrema(&net);
+    let realized_return = realized_net
+        .filter(|value| value.is_finite())
+        .filter(|_| entry_notional.is_finite() && entry_notional > 0.0)
+        .map(|value| value / entry_notional * 100.0);
+    serde_json::json!({
+        "gross_mfe_percent":gross_mfe.map(|item| item.1),
+        "gross_mae_percent":gross_mae.map(|item| item.1),
+        "gross_mfe_at_ms":gross_mfe.map(|item| item.0),
+        "gross_mae_at_ms":gross_mae.map(|item| item.0),
+        "net_mfe_percent":net_mfe.map(|item| item.1),
+        "net_mae_percent":net_mae.map(|item| item.1),
+        "net_mfe_at_ms":net_mfe.map(|item| item.0),
+        "net_mae_at_ms":net_mae.map(|item| item.0),
+        "realized_net_return_percent":realized_return,
+        "potential_missed_profit_percent":net_mfe.zip(realized_return).map(|(mfe, actual)| mfe.1 - actual),
+        "additional_adverse_movement_percent":net_mae.zip(realized_return).map(|(mae, actual)| mae.1 - actual),
+        "avoided_loss_percent":net_mae.zip(realized_return).map(|(mae, actual)| (actual - mae.1).max(0.0)),
+        "net_status":if net.is_empty() { "unavailable" } else { "source_costed" },
+        "net_missing_reason":if net.is_empty() { Some("hypothetical_exit_fee_lineage_incomplete") } else { None },
+        "sample_count":path.len()
+    })
+}
 
 fn attach_post_exit_path_lineage_metadata(
     payload: &mut serde_json::Value,
@@ -32,18 +154,106 @@ fn is_post_exit_source_quote(exit_timestamp_ms: u64, source_timestamp_ms: Option
     source_timestamp_ms.is_some_and(|timestamp| timestamp > exit_timestamp_ms)
 }
 
+fn next_post_exit_sample_at_ms(exit_timestamp_ms: u64, last_source_timestamp_ms: u64) -> u64 {
+    let elapsed_ms = last_source_timestamp_ms.saturating_sub(exit_timestamp_ms);
+    if let Some(offset) = POST_EXIT_INITIAL_CHECKPOINTS_MS
+        .into_iter()
+        .find(|offset| *offset > elapsed_ms)
+    {
+        return exit_timestamp_ms.saturating_add(offset);
+    }
+    let interval_ms = if elapsed_ms < POST_EXIT_EXTENDED_CADENCE_START_MS {
+        POST_EXIT_SAMPLE_INTERVAL_MS
+    } else {
+        POST_EXIT_EXTENDED_SAMPLE_INTERVAL_MS
+    };
+    let next_interval = elapsed_ms
+        .checked_div(interval_ms)
+        .unwrap_or_default()
+        .saturating_add(1)
+        .saturating_mul(interval_ms);
+    exit_timestamp_ms.saturating_add(next_interval)
+}
+
+fn maximum_post_exit_tracker_samples(horizon_ms: u64) -> usize {
+    let immediate = POST_EXIT_INITIAL_CHECKPOINTS_MS.len();
+    let fine_samples = POST_EXIT_OBSERVATION_HORIZON_MS / POST_EXIT_SAMPLE_INTERVAL_MS;
+    let coarse_samples = horizon_ms
+        .saturating_sub(POST_EXIT_EXTENDED_CADENCE_START_MS)
+        .div_ceil(POST_EXIT_EXTENDED_SAMPLE_INTERVAL_MS);
+    immediate
+        .saturating_add(fine_samples as usize)
+        .saturating_add(coarse_samples as usize)
+}
+
+fn post_exit_path_within_storage_budget(
+    sample_count: usize,
+    tracker_bytes: usize,
+    all_tracker_bytes: usize,
+) -> bool {
+    sample_count <= MAX_POST_EXIT_TRACKER_SAMPLES
+        && tracker_bytes <= MAX_POST_EXIT_TRACKER_BYTES
+        && all_tracker_bytes <= MAX_POST_EXIT_ALL_TRACKERS_BYTES
+}
+
+fn serialized_path_bytes(path: &[serde_json::Value]) -> usize {
+    path.iter()
+        .map(|sample| serde_json::to_vec(sample).map_or(MAX_POST_EXIT_PATH_SAMPLE_BYTES, |bytes| bytes.len() + 1))
+        .sum()
+}
+
+fn update_post_exit_checkpoint_coverage(tracker: &mut serde_json::Value, source_timestamp_ms: u64) {
+    let exit_timestamp_ms = tracker["exit_timestamp_ms"].as_u64().unwrap_or_default();
+    let elapsed_ms = source_timestamp_ms.saturating_sub(exit_timestamp_ms);
+    let mut observed = tracker["observed_checkpoint_offsets_ms"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut missed = tracker["missed_checkpoint_offsets_ms"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    for checkpoint in POST_EXIT_INITIAL_CHECKPOINTS_MS {
+        let already_observed = observed
+            .iter()
+            .any(|offset| offset.as_u64() == Some(checkpoint));
+        let already_missed = missed
+            .iter()
+            .any(|offset| offset.as_u64() == Some(checkpoint));
+        if already_observed || already_missed {
+            continue;
+        }
+        if elapsed_ms.abs_diff(checkpoint) <= POST_EXIT_CHECKPOINT_TOLERANCE_MS {
+            observed.push(serde_json::json!(checkpoint));
+        } else if elapsed_ms > checkpoint.saturating_add(POST_EXIT_CHECKPOINT_TOLERANCE_MS) {
+            missed.push(serde_json::json!(checkpoint));
+        }
+    }
+    observed.sort_by_key(|offset| offset.as_u64().unwrap_or_default());
+    missed.sort_by_key(|offset| offset.as_u64().unwrap_or_default());
+    tracker["observed_checkpoint_offsets_ms"] = serde_json::json!(observed);
+    tracker["missed_checkpoint_offsets_ms"] = serde_json::json!(missed);
+}
+
 fn start_post_exit_observation_worker(state: &AutoTraderState) {
     let worker_state = state.clone();
     tokio::spawn(async move {
-        let mut ticker = interval(Duration::from_secs(15));
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut collection_ticker = interval(Duration::from_millis(POST_EXIT_SCHEDULER_POLL_MS));
+        collection_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut feedback_ticker = interval(Duration::from_secs(15));
+        feedback_ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
         loop {
-            ticker.tick().await;
-            if let Err(error) = collect_due_post_exit_observations(&worker_state).await {
-                crate::service_log!("WARN", "Post-exit observation collection failed: {}", error);
-            }
-            if let Err(error) = publish_exit_timing_feedback(&worker_state).await {
-                crate::service_log!("WARN", "Post-exit learning feedback failed: {}", error);
+            tokio::select! {
+                _ = collection_ticker.tick() => {
+                    if let Err(error) = collect_due_post_exit_observations(&worker_state).await {
+                        crate::service_log!("WARN", "Post-exit observation collection failed: {}", error);
+                    }
+                }
+                _ = feedback_ticker.tick() => {
+                    if let Err(error) = publish_exit_timing_feedback(&worker_state).await {
+                        crate::service_log!("WARN", "Post-exit learning feedback failed: {}", error);
+                    }
+                }
             }
         }
     });
@@ -65,20 +275,60 @@ async fn collect_due_post_exit_observations_with_clock(
         .post_exit_observations
         .iter()
         .filter(|item| {
-            item["observe_at_ms"].as_u64().unwrap_or(u64::MAX) <= now
+            item["path_resource_limit_exceeded"].as_bool() != Some(true)
+                && (item["observe_at_ms"].as_u64().unwrap_or(u64::MAX) <= now
                 || item["next_sample_at_ms"].as_u64().unwrap_or(u64::MAX) <= now
+                )
         })
         .cloned()
         .collect::<Vec<_>>();
+    let trade_symbols = due
+        .iter()
+        .filter_map(|observation| observation["symbol"].as_str())
+        .filter(|symbol| !symbol.is_empty())
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    let fx_symbols = trade_symbols
+        .iter()
+        .filter_map(|symbol| symbol.rsplit_once('-').map(|(_, quote)| quote))
+        .filter(|quote| *quote != "USD")
+        .map(|quote| format!("{quote}-USD"))
+        .collect::<BTreeSet<_>>();
+    let market_symbols = trade_symbols.union(&fx_symbols).cloned().collect::<BTreeSet<_>>();
+    let mut market_by_symbol = BTreeMap::<String, Result<serde_json::Value, String>>::new();
+    let mut fee_schedule_by_symbol_timestamp =
+        BTreeMap::<(String, u64), Option<serde_json::Value>>::new();
+    for symbol in market_symbols {
+        let result =
+            crate::service_rpc::execution_get(&format!("/internal/market-mark?symbol={symbol}"))
+                .await
+                .map_err(|error| error.to_string());
+        market_by_symbol.insert(symbol, result);
+    }
     for observation in due {
         let symbol = observation["symbol"].as_str().unwrap_or_default();
         if symbol.is_empty() {
             continue;
         }
-        let market =
-            crate::service_rpc::execution_get(&format!("/internal/market-mark?symbol={symbol}"))
-                .await
-                .map_err(|error| error.to_string())?;
+        let market = match market_by_symbol.get(symbol) {
+            Some(Ok(market)) => market.clone(),
+            Some(Err(error)) => {
+                defer_post_exit_observation(state, &observation, now, "market_mark_unavailable")
+                    .await?;
+                crate::service_log!(
+                    "WARN",
+                    "Post-exit market mark unavailable symbol={} error={}",
+                    symbol,
+                    error
+                );
+                continue;
+            }
+            None => {
+                defer_post_exit_observation(state, &observation, now, "market_mark_unavailable")
+                    .await?;
+                continue;
+            }
+        };
         let observed_at = now_ms();
         let book_updated_at = market["updated_at_ms"].as_u64().unwrap_or_default();
         let freshness_contract = &market["symbol_freshness"];
@@ -140,12 +390,48 @@ async fn collect_due_post_exit_observations_with_clock(
             continue;
         }
         let event_id = observation["event_id"].as_str().unwrap_or_default();
+        let quote_currency_fx = symbol
+            .rsplit_once('-')
+            .and_then(|(_, quote)| {
+                if quote == "USD" {
+                    quote_currency_fx_reference_from_mark(
+                        &serde_json::Value::Null,
+                        quote,
+                        book_updated_at,
+                    )
+                } else {
+                    market_by_symbol
+                        .get(&format!("{quote}-USD"))
+                        .and_then(|result| result.as_ref().ok())
+                        .and_then(|fx_mark| {
+                            quote_currency_fx_reference_from_mark(
+                                fx_mark,
+                                quote,
+                                book_updated_at,
+                            )
+                        })
+                }
+            });
         let mut price_path = observation["price_path"]
             .as_array()
             .cloned()
             .unwrap_or_default();
-        let fee_schedule_reference =
-            resolve_counterfactual_fee_schedule_reference(symbol, book_updated_at, "taker").await;
+        let mut price_path_bytes = observation["price_path_bytes"]
+            .as_u64()
+            .and_then(|bytes| usize::try_from(bytes).ok())
+            .unwrap_or_else(|| serialized_path_bytes(&price_path));
+        let fee_schedule_key = (symbol.to_owned(), book_updated_at);
+        let fee_schedule_reference = if let Some(cached) =
+            fee_schedule_by_symbol_timestamp.get(&fee_schedule_key)
+        {
+            cached.clone()
+        } else {
+            let resolved =
+                resolve_counterfactual_fee_schedule_reference(symbol, book_updated_at, "taker")
+                    .await;
+            fee_schedule_by_symbol_timestamp.insert(fee_schedule_key, resolved.clone());
+            resolved
+        };
         let path_epoch = observation["pre_exit_price_path_evidence"]["active_path_epoch"].clone();
         if path_epoch.as_str().is_none_or(str::is_empty) {
             defer_post_exit_observation(
@@ -181,8 +467,30 @@ async fn collect_due_post_exit_observations_with_clock(
             "quote_source_cursor": market["source_cursor"],
             "quote_source_record_id": market["source_record_id"],
             "fee_schedule_reference": fee_schedule_reference,
+            "quote_currency_fx": quote_currency_fx,
         });
+        let sample_bytes = serde_json::to_vec(&sample)
+            .map_err(|error| error.to_string())?
+            .len()
+            .saturating_add(1);
+        if sample_bytes > MAX_POST_EXIT_PATH_SAMPLE_BYTES {
+            let mut settings = state.settings.lock().await;
+            if let Some(tracker) = settings
+                .post_exit_observations
+                .iter_mut()
+                .find(|item| item["event_id"].as_str() == Some(event_id))
+            {
+                tracker["path_resource_limit_exceeded"] = serde_json::Value::Bool(true);
+                tracker["collection_status"] = serde_json::json!("interrupted");
+                tracker["last_collection_status"] =
+                    serde_json::json!("post_exit_sample_exceeds_16_kib_storage_budget");
+            }
+            request_settings_persist(state).map_err(|error| error.1)?;
+            continue;
+        }
         let mut quote_conflict = false;
+        let previous_path_len = price_path.len();
+        let mut fee_reference_enriched = false;
         match price_path.last_mut() {
             None => price_path.push(sample),
             Some(last)
@@ -204,16 +512,134 @@ async fn collect_due_post_exit_observations_with_clock(
                     && !sample["fee_schedule_reference"].is_null()
                 {
                     last["fee_schedule_reference"] = sample["fee_schedule_reference"].clone();
+                    fee_reference_enriched = true;
                 }
             }
             Some(_) => quote_conflict = true,
         }
+        let appended_sample = !quote_conflict && price_path.len() > previous_path_len;
+        if !quote_conflict && (appended_sample || fee_reference_enriched) {
+            let added_bytes = sample_bytes;
+            let next_tracker_bytes = price_path_bytes.saturating_add(added_bytes);
+            let settings = state.settings.lock().await;
+            let other_tracker_bytes = settings
+                .post_exit_observations
+                .iter()
+                .filter(|item| item["event_id"].as_str() != Some(event_id))
+                .map(|item| {
+                    item["price_path_bytes"]
+                        .as_u64()
+                        .and_then(|bytes| usize::try_from(bytes).ok())
+                        .unwrap_or_else(|| {
+                            serialized_path_bytes(
+                                item["price_path"].as_array().map(Vec::as_slice).unwrap_or(&[]),
+                            )
+                        })
+                })
+                .sum::<usize>();
+            let aggregate_bytes = other_tracker_bytes.saturating_add(next_tracker_bytes);
+            drop(settings);
+            if !post_exit_path_within_storage_budget(
+                price_path.len(),
+                next_tracker_bytes,
+                aggregate_bytes,
+            ) {
+                let mut settings = state.settings.lock().await;
+                if let Some(tracker) = settings
+                    .post_exit_observations
+                    .iter_mut()
+                    .find(|item| item["event_id"].as_str() == Some(event_id))
+                {
+                    tracker["path_resource_limit_exceeded"] = serde_json::Value::Bool(true);
+                    tracker["collection_status"] = serde_json::json!("interrupted");
+                    tracker["last_collection_status"] = serde_json::json!(if next_tracker_bytes > MAX_POST_EXIT_TRACKER_BYTES {
+                        "post_exit_tracker_32_mib_storage_budget_exceeded"
+                    } else if aggregate_bytes > MAX_POST_EXIT_ALL_TRACKERS_BYTES {
+                        "post_exit_all_trackers_128_mib_storage_budget_exceeded"
+                    } else {
+                        "post_exit_tracker_sample_limit_exceeded"
+                    });
+                }
+                request_settings_persist(state).map_err(|error| error.1)?;
+                continue;
+            }
+            price_path_bytes = next_tracker_bytes;
+        }
+        let exit_timestamp_ms = observation["exit_timestamp_ms"].as_u64().unwrap_or_default();
+        let target_horizon_ms = observation["observe_at_ms"]
+            .as_u64()
+            .unwrap_or(exit_timestamp_ms)
+            .saturating_sub(exit_timestamp_ms);
+        let target_timestamp_ms = exit_timestamp_ms.saturating_add(target_horizon_ms);
+        let terminal_complete = observed_at >= target_timestamp_ms;
+        let learning_checkpoint_timestamp_ms =
+            exit_timestamp_ms.saturating_add(POST_EXIT_OBSERVATION_HORIZON_MS);
+        let checkpoint_due = !terminal_complete
+            && target_horizon_ms > POST_EXIT_OBSERVATION_HORIZON_MS
+            && observation["learning_checkpoint_sent"].as_bool() != Some(true)
+            && observation["learning_checkpoint_attempted"].as_bool() != Some(true)
+            && book_updated_at >= learning_checkpoint_timestamp_ms;
+        let checkpoint_path = checkpoint_due
+            .then(|| {
+                price_path
+                    .iter()
+                    .filter(|sample| {
+                        sample["timestamp"].as_u64().is_some_and(|timestamp| {
+                            timestamp <= learning_checkpoint_timestamp_ms
+                        })
+                    })
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default();
+        let mut checkpoint_snapshot = observation.clone();
+        update_post_exit_checkpoint_coverage(&mut checkpoint_snapshot, book_updated_at);
+        let required_checkpoints = checkpoint_snapshot["required_checkpoint_offsets_ms"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let observed_checkpoints = checkpoint_snapshot["observed_checkpoint_offsets_ms"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let missed_checkpoints = checkpoint_snapshot["missed_checkpoint_offsets_ms"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let checkpoints_complete = required_checkpoints.len() == 4
+            && required_checkpoints
+                .iter()
+                .all(|required| observed_checkpoints.contains(required))
+            && missed_checkpoints.is_empty();
+        let checkpoint_usable_count = checkpoint_path
+            .iter()
+            .filter(|sample| post_exit_sample_has_valid_freshness(sample))
+            .count();
+        let checkpoint_path_complete = checkpoint_due
+            && checkpoints_complete
+            && post_exit_path_coverage_complete(
+                &checkpoint_path,
+                path_epoch.as_str().unwrap_or_default(),
+                checkpoint_usable_count,
+                true,
+                observation["path_restart_interrupted"].as_bool() == Some(true),
+                observed_at,
+                exit_timestamp_ms,
+                learning_checkpoint_timestamp_ms,
+                POST_EXIT_EXTENDED_SAMPLE_INTERVAL_MS,
+            );
+        let checkpoint_only = checkpoint_path_complete;
+        let evidence_path = if checkpoint_only {
+            &checkpoint_path
+        } else {
+            &price_path
+        };
         let mut quotes_by_timestamp = std::collections::BTreeMap::new();
         for quote in observation["pre_exit_price_path"]
             .as_array()
             .into_iter()
             .flatten()
-            .chain(price_path.iter())
+            .chain(evidence_path.iter())
         {
             let Some(timestamp) = quote["timestamp"].as_u64() else {
                 quote_conflict = true;
@@ -245,8 +671,10 @@ async fn collect_due_post_exit_observations_with_clock(
             })
             .flatten()
             .unwrap_or(serde_json::Value::Null);
-        let completed = observed_at >= observation["observe_at_ms"].as_u64().unwrap_or(u64::MAX);
-        if !completed {
+        let extended_excursion =
+            extended_excursion_metrics(&observation, evidence_path, &fee_attribution);
+        let completed = terminal_complete;
+        if !completed && !checkpoint_only {
             let mut settings = state.settings.lock().await;
             if let Some(tracker) = settings
                 .post_exit_observations
@@ -254,9 +682,28 @@ async fn collect_due_post_exit_observations_with_clock(
                 .find(|item| item["event_id"].as_str() == Some(event_id))
             {
                 tracker["price_path"] = serde_json::json!(price_path);
+                tracker["price_path_bytes"] = serde_json::json!(price_path_bytes);
                 tracker["counterfactual_exit_fee_attribution"] = fee_attribution;
-                tracker["next_sample_at_ms"] =
-                    serde_json::json!(observed_at.saturating_add(POST_EXIT_SAMPLE_INTERVAL_MS));
+                tracker["extended_excursion"] = extended_excursion;
+                if checkpoint_due && !checkpoint_only {
+                    tracker["learning_checkpoint_attempted"] = serde_json::Value::Bool(true);
+                }
+                let exit_at = tracker["exit_timestamp_ms"].as_u64().unwrap_or_default();
+                let horizon = tracker["observe_at_ms"].as_u64().unwrap_or(exit_at);
+                let elapsed = book_updated_at.saturating_sub(exit_at);
+                tracker["elapsed_observation_ms"] = serde_json::json!(elapsed);
+                tracker["target_horizon_ms"] = serde_json::json!(horizon.saturating_sub(exit_at));
+                tracker["collection_progress_percent"] = serde_json::json!(if horizon > exit_at {
+                    (elapsed as f64 / (horizon - exit_at) as f64 * 100.0).clamp(0.0, 100.0)
+                } else {
+                    100.0
+                });
+                tracker["collection_status"] = serde_json::json!("collecting");
+                update_post_exit_checkpoint_coverage(tracker, book_updated_at);
+                tracker["next_sample_at_ms"] = serde_json::json!(next_post_exit_sample_at_ms(
+                    tracker["exit_timestamp_ms"].as_u64().unwrap_or_default(),
+                    book_updated_at,
+                ));
                 tracker["last_collection_attempt_at_ms"] = serde_json::json!(observed_at);
                 tracker["last_collection_status"] = serde_json::json!("sampled");
             }
@@ -291,7 +738,7 @@ async fn collect_due_post_exit_observations_with_clock(
             .zip(observation["exit_return_percent"].as_f64())
             .map(|(held, exited)| held - exited)
             .filter(|value| value.is_finite());
-        let path_returns = price_path
+        let path_returns = evidence_path
             .iter()
             .filter_map(|sample| {
                 if !post_exit_sample_has_valid_freshness(sample) {
@@ -317,7 +764,7 @@ async fn collect_due_post_exit_observations_with_clock(
             .copied()
             .reduce(f64::min)
             .unwrap_or(post_exit_return_percent);
-        let path_timestamps = price_path
+        let path_timestamps = evidence_path
             .iter()
             .filter_map(|sample| sample["timestamp"].as_u64())
             .collect::<Vec<_>>();
@@ -329,37 +776,90 @@ async fn collect_due_post_exit_observations_with_clock(
         let expected_first_at_ms = observation["exit_timestamp_ms"]
             .as_u64()
             .unwrap_or_default();
-        let expected_last_at_ms = observation["observe_at_ms"].as_u64().unwrap_or_default();
+        let expected_last_at_ms = if checkpoint_only {
+            learning_checkpoint_timestamp_ms
+        } else {
+            observation["observe_at_ms"].as_u64().unwrap_or_default()
+        };
         let max_allowed_gap_ms = POST_EXIT_SAMPLE_INTERVAL_MS.saturating_mul(2);
+        let evidence_complete = completed || checkpoint_only;
         let path_coverage_complete = post_exit_path_coverage_complete(
-            &price_path,
+            evidence_path,
             path_epoch.as_str().unwrap_or_default(),
             path_returns.len(),
-            completed,
+            evidence_complete,
             observation["path_restart_interrupted"].as_bool() == Some(true),
             observed_at,
             expected_first_at_ms,
             expected_last_at_ms,
             max_allowed_gap_ms,
         );
+        let mut checkpoint_snapshot = observation.clone();
+        update_post_exit_checkpoint_coverage(&mut checkpoint_snapshot, book_updated_at);
+        let observed_checkpoints = checkpoint_snapshot["observed_checkpoint_offsets_ms"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let missed_checkpoints = checkpoint_snapshot["missed_checkpoint_offsets_ms"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let required_checkpoints = checkpoint_snapshot["required_checkpoint_offsets_ms"]
+            .as_array()
+            .cloned()
+            .unwrap_or_default();
+        let missing_checkpoints = required_checkpoints
+            .iter()
+            .filter(|required| !observed_checkpoints.contains(required))
+            .cloned()
+            .collect::<Vec<_>>();
+        let checkpoint_coverage_complete = required_checkpoints.len() == 4
+            && missing_checkpoints.is_empty()
+            && missed_checkpoints.is_empty();
+        let path_coverage_complete = path_coverage_complete && checkpoint_coverage_complete;
+        let mut path_missing_reasons = Vec::new();
+        if !path_coverage_complete {
+            path_missing_reasons.push(serde_json::json!("path_has_missing_or_incomplete_coverage"));
+        }
+        if !checkpoint_coverage_complete {
+            path_missing_reasons.push(serde_json::json!(
+                "required_immediate_post_exit_checkpoints_missing"
+            ));
+        }
         let price_path_evidence = serde_json::json!({
             "schema_version": 1,
             "scope": "post_exit_executable_bid_ask_relative_to_exit_fill",
             "complete": path_coverage_complete,
-            "sample_count": price_path.len(),
+            "sample_count": evidence_path.len(),
             "fresh_sample_count": path_returns.len(),
             "maximum_observed_gap_ms": maximum_path_gap_ms,
             "maximum_allowed_gap_ms": max_allowed_gap_ms,
             "expected_first_sample_at_ms": expected_first_at_ms,
             "expected_last_sample_at_ms": expected_last_at_ms,
+            "required_checkpoint_offsets_ms": required_checkpoints,
+            "observed_checkpoint_offsets_ms": observed_checkpoints,
+            "missed_checkpoint_offsets_ms": missed_checkpoints,
+            "missing_checkpoint_offsets_ms": missing_checkpoints,
+            "missing_reasons": path_missing_reasons,
             "fee_adjusted": false,
-            "missing_reason": if path_coverage_complete { serde_json::Value::Null } else { serde_json::json!("path_has_missing_or_incomplete_coverage") },
+            "missing_reason": if path_coverage_complete { serde_json::Value::Null } else { serde_json::json!("post_exit_path_or_required_checkpoint_incomplete") },
         });
+        let completed_horizon_ms = expected_last_at_ms.saturating_sub(exit_timestamp_ms);
+        let observation_revision = if target_horizon_ms > POST_EXIT_OBSERVATION_HORIZON_MS {
+            if checkpoint_only { 1 } else { 2 }
+        } else {
+            1
+        };
         let mut post_exit_observation = serde_json::json!({
             "event_id": event_id,
-            "horizon_ms": POST_EXIT_OBSERVATION_HORIZON_MS,
+            "observation_revision": observation_revision,
+            "horizon_ms": completed_horizon_ms,
             "exit_timestamp_ms": observation["exit_timestamp_ms"],
             "observed_at_ms": observed_at,
+            "elapsed_observation_ms": observed_at.saturating_sub(observation["exit_timestamp_ms"].as_u64().unwrap_or_default()),
+            "target_horizon_ms": completed_horizon_ms,
+            "collection_progress_percent": 100.0,
+            "collection_status": if path_coverage_complete { "complete" } else { "interrupted" },
             "exit_price": exit_price,
             "side": observation["side"],
             "entry_context": observation["entry_context"],
@@ -383,7 +883,8 @@ async fn collect_due_post_exit_observations_with_clock(
             "post_exit_mfe_percent": best_post_exit_return_percent,
             "post_exit_mae_percent": worst_post_exit_return_percent,
             "price_path_evidence": price_path_evidence,
-            "price_path": price_path.clone(),
+            "price_path": evidence_path.clone(),
+            "extended_excursion": extended_excursion,
             "counterfactual_exit_fee_attribution": fee_attribution.clone(),
             "independent_reconciliation": observation["independent_reconciliation"],
             "missed_pnl_quote": hold_improvement_percent
@@ -419,24 +920,29 @@ async fn collect_due_post_exit_observations_with_clock(
                 .cloned()
                 .unwrap_or_default(),
         );
-        if !settings
+        learning_observation["delivery_status"] = serde_json::json!("pending");
+        if let Some(existing) = settings
             .post_exit_adaptation_history
-            .iter()
-            .any(|item| item["event_id"] == event_id)
+            .iter_mut()
+            .find(|item| item["event_id"] == event_id)
         {
+            *existing = learning_observation.clone();
+        } else {
             settings
                 .post_exit_adaptation_history
                 .push(learning_observation.clone());
-            if settings.post_exit_adaptation_history.len() > 500 {
-                let excess = settings.post_exit_adaptation_history.len() - 500;
-                settings.post_exit_adaptation_history.drain(..excess);
-            }
         }
-        if !settings
+        if settings.post_exit_adaptation_history.len() > 500 {
+            let excess = settings.post_exit_adaptation_history.len() - 500;
+            settings.post_exit_adaptation_history.drain(..excess);
+        }
+        if let Some(existing) = settings
             .exit_timing_feedback_outbox
-            .iter()
-            .any(|item| item["event_id"] == event_id)
+            .iter_mut()
+            .find(|item| item["event_id"] == event_id)
         {
+            *existing = learning_observation.clone();
+        } else {
             settings
                 .exit_timing_feedback_outbox
                 .push(learning_observation);
@@ -447,9 +953,23 @@ async fn collect_due_post_exit_observations_with_clock(
             .find(|item| item["event_id"].as_str() == Some(event_id))
         {
             tracker["price_path"] = serde_json::json!(price_path);
+            tracker["price_path_bytes"] = serde_json::json!(price_path_bytes);
             tracker["counterfactual_exit_fee_attribution"] = fee_attribution;
-            tracker["completion_pending_durable"] = serde_json::Value::Bool(true);
-            tracker["last_collection_status"] = serde_json::json!("completion_pending_durable");
+            if checkpoint_only {
+                tracker["learning_checkpoint_sent"] = serde_json::Value::Bool(true);
+                tracker["learning_checkpoint_attempted"] = serde_json::Value::Bool(true);
+                tracker["learning_checkpoint_completed_at_ms"] =
+                    serde_json::json!(learning_checkpoint_timestamp_ms);
+                tracker["last_collection_status"] = serde_json::json!("learning_checkpoint_complete");
+                tracker["next_sample_at_ms"] = serde_json::json!(next_post_exit_sample_at_ms(
+                    exit_timestamp_ms,
+                    book_updated_at,
+                ));
+            } else {
+                tracker["completion_pending_durable"] = serde_json::Value::Bool(true);
+                tracker["last_collection_status"] =
+                    serde_json::json!("completion_pending_durable");
+            }
         }
         request_settings_persist(state).map_err(|error| error.1)?;
         drop(settings);
@@ -463,6 +983,9 @@ async fn collect_due_post_exit_observations_with_clock(
                 "Could not durably finish post-exit path {event_id}: {}",
                 error.1
             );
+            continue;
+        }
+        if checkpoint_only {
             continue;
         }
         let mut settings = state.settings.lock().await;
@@ -598,8 +1121,15 @@ fn record_post_exit_collection_status(
     {
         tracker["last_collection_attempt_at_ms"] = serde_json::json!(attempted_at_ms);
         tracker["last_collection_status"] = serde_json::json!(status);
+        let exit_at_ms = tracker["exit_timestamp_ms"].as_u64().unwrap_or_default();
+        let elapsed_ms = attempted_at_ms.saturating_sub(exit_at_ms);
+        let retry_delay_ms = if elapsed_ms < POST_EXIT_INITIAL_CHECKPOINTS_MS[3] {
+            POST_EXIT_DEFER_RETRY_MS
+        } else {
+            POST_EXIT_SAMPLE_INTERVAL_MS
+        };
         tracker["next_sample_at_ms"] =
-            serde_json::json!(attempted_at_ms.saturating_add(POST_EXIT_SAMPLE_INTERVAL_MS));
+            serde_json::json!(attempted_at_ms.saturating_add(retry_delay_ms));
     }
 }
 
@@ -637,6 +1167,7 @@ async fn publish_exit_timing_feedback(state: &AutoTraderState) -> Result<(), Str
     let mut tasks = tokio::task::JoinSet::new();
     for event in events {
         let event_id = event["event_id"].as_str().unwrap_or_default().to_owned();
+        let revision = event["observation_revision"].as_u64().unwrap_or(1);
         if event_id.is_empty() {
             crate::service_log!(
                 "WARN",
@@ -668,19 +1199,19 @@ async fn publish_exit_timing_feedback(state: &AutoTraderState) -> Result<(), Str
                 Ok(())
             }
             .await;
-            (event_id, result)
+            (event_id, revision, result)
         });
     }
 
-    let mut acknowledged = BTreeSet::new();
+    let mut acknowledged = BTreeMap::new();
     let mut failures = BTreeMap::new();
     while let Some(result) = tasks.join_next().await {
         match result {
-            Ok((event_id, Ok(()))) => {
-                acknowledged.insert(event_id);
+            Ok((event_id, revision, Ok(()))) => {
+                acknowledged.insert(event_id, revision);
             }
-            Ok((event_id, Err(error))) => {
-                failures.insert(event_id.clone(), error.clone());
+            Ok((event_id, revision, Err(error))) => {
+                failures.insert(event_id.clone(), (revision, error.clone()));
                 crate::service_log!(
                     "WARN",
                     "Exit-timing feedback remains queued event_id={} error={}",
@@ -705,6 +1236,12 @@ async fn publish_exit_timing_feedback(state: &AutoTraderState) -> Result<(), Str
     );
     if changed {
         request_settings_persist(state).map_err(|error| error.1)?;
+    }
+    drop(settings);
+    if changed && !acknowledged.is_empty() {
+        persist_settings_snapshot_durable(state)
+            .await
+            .map_err(|error| error.1)?;
     }
     Ok(())
 }
@@ -734,13 +1271,17 @@ fn backfill_exit_timing_history(settings: &mut Settings) -> bool {
 
 fn remove_acknowledged_exit_timing_feedback(
     settings: &mut Settings,
-    acknowledged: &BTreeSet<String>,
+    acknowledged: &BTreeMap<String, u64>,
 ) -> bool {
     let original_len = settings.exit_timing_feedback_outbox.len();
     settings.exit_timing_feedback_outbox.retain(|item| {
         item["event_id"]
             .as_str()
-            .is_none_or(|event_id| !acknowledged.contains(event_id))
+            .is_none_or(|event_id| {
+                acknowledged.get(event_id).is_none_or(|revision| {
+                    *revision != item["observation_revision"].as_u64().unwrap_or(1)
+                })
+            })
     });
     settings.exit_timing_feedback_outbox.len() != original_len
 }
@@ -916,8 +1457,8 @@ fn sample_exit_timing_path(
 
 fn apply_exit_timing_feedback_results(
     settings: &mut Settings,
-    acknowledged: &BTreeSet<String>,
-    failures: &BTreeMap<String, String>,
+    acknowledged: &BTreeMap<String, u64>,
+    failures: &BTreeMap<String, (u64, String)>,
     acknowledged_at_ms: u64,
 ) -> bool {
     let created_at_by_id = settings
@@ -925,7 +1466,10 @@ fn apply_exit_timing_feedback_results(
         .iter()
         .filter_map(|event| {
             Some((
-                event["event_id"].as_str()?.to_owned(),
+                (
+                    event["event_id"].as_str()?.to_owned(),
+                    event["observation_revision"].as_u64().unwrap_or(1),
+                ),
                 event["created_at_ms"]
                     .as_u64()
                     .or_else(|| event["observed_at_ms"].as_u64())
@@ -937,21 +1481,33 @@ fn apply_exit_timing_feedback_results(
         let Some(event_id) = event["event_id"].as_str().map(str::to_owned) else {
             continue;
         };
-        if acknowledged.contains(&event_id) {
+        let revision = event["observation_revision"].as_u64().unwrap_or(1);
+        if acknowledged.get(&event_id) == Some(&revision) {
             event["delivery_status"] = serde_json::json!("acknowledged");
             event["acknowledged_at_ms"] = serde_json::json!(acknowledged_at_ms);
             event["last_delivery_error"] = serde_json::Value::Null;
-            if let Some(created_at) = created_at_by_id.get(&event_id) {
+            if let Some(created_at) = created_at_by_id.get(&(event_id.clone(), revision)) {
                 event["delivery_age_ms"] =
                     serde_json::json!(acknowledged_at_ms.saturating_sub(*created_at));
             }
+        }
+    }
+    for tracker in &mut settings.post_exit_observations {
+        let Some(event_id) = tracker["event_id"].as_str() else {
+            continue;
+        };
+        if acknowledged.get(event_id) == Some(&1) {
+            tracker["learning_checkpoint_acknowledged"] = serde_json::Value::Bool(true);
         }
     }
     for event in &mut settings.exit_timing_feedback_outbox {
         let Some(event_id) = event["event_id"].as_str() else {
             continue;
         };
-        if let Some(error) = failures.get(event_id) {
+        let revision = event["observation_revision"].as_u64().unwrap_or(1);
+        if let Some((failed_revision, error)) = failures.get(event_id)
+            && *failed_revision == revision
+        {
             event["delivery_status"] = serde_json::json!(if error.contains("rejected") {
                 "rejected"
             } else {
@@ -986,6 +1542,119 @@ fn exit_timing_feedback_queue_lag(settings: &Settings, now_ms: u64) -> (usize, O
 mod post_exit_feedback_tests {
     use super::*;
     use anyhow::{Context, bail};
+
+    #[test]
+    fn thirty_day_horizon_uses_bounded_two_minute_extended_cadence() {
+        const DAY_MS: u64 = 86_400_000;
+        let exit_at = 1_700_000_000_000_u64;
+        assert_eq!(
+            next_post_exit_sample_at_ms(exit_at, exit_at + 59 * POST_EXIT_SAMPLE_INTERVAL_MS),
+            exit_at + POST_EXIT_OBSERVATION_HORIZON_MS
+        );
+        assert_eq!(
+            next_post_exit_sample_at_ms(exit_at, exit_at + POST_EXIT_OBSERVATION_HORIZON_MS),
+            exit_at + POST_EXIT_OBSERVATION_HORIZON_MS + POST_EXIT_EXTENDED_SAMPLE_INTERVAL_MS
+        );
+        let thirty_day_samples = maximum_post_exit_tracker_samples(30 * DAY_MS);
+        assert!(thirty_day_samples <= MAX_POST_EXIT_TRACKER_SAMPLES);
+        assert!(
+            1_801 + thirty_day_samples < 32_768,
+            "30-day post-exit rows plus the 30-minute fine pre-exit path fit Learning's row bound"
+        );
+        assert!(post_exit_path_within_storage_budget(thirty_day_samples, 8 * 1024 * 1024, 64 * 1024 * 1024));
+        assert!(!post_exit_path_within_storage_budget(MAX_POST_EXIT_TRACKER_SAMPLES + 1, 1, 1));
+        assert!(!post_exit_path_within_storage_budget(1, MAX_POST_EXIT_TRACKER_BYTES + 1, 1));
+        assert!(!post_exit_path_within_storage_budget(1, 1, MAX_POST_EXIT_ALL_TRACKERS_BYTES + 1));
+        let mut schedule = POST_EXIT_INITIAL_CHECKPOINTS_MS.to_vec();
+        let mut last_offset = *schedule.last().unwrap();
+        while let Some(next) = Some(next_post_exit_sample_at_ms(exit_at, exit_at + last_offset)
+            .saturating_sub(exit_at))
+            .filter(|next| *next <= 30 * DAY_MS)
+        {
+            assert!(next > last_offset);
+            schedule.push(next);
+            last_offset = next;
+        }
+        assert_eq!(last_offset, 30 * DAY_MS);
+        assert_eq!(schedule.len(), thirty_day_samples);
+        assert!(schedule.windows(2).all(|pair| pair[1] - pair[0] <= POST_EXIT_EXTENDED_SAMPLE_INTERVAL_MS));
+        assert_eq!(
+            next_post_exit_sample_at_ms(
+                exit_at,
+                exit_at + POST_EXIT_OBSERVATION_HORIZON_MS + POST_EXIT_EXTENDED_SAMPLE_INTERVAL_MS,
+            ),
+            exit_at
+                + POST_EXIT_OBSERVATION_HORIZON_MS
+                + 2 * POST_EXIT_EXTENDED_SAMPLE_INTERVAL_MS
+        );
+    }
+
+    #[test]
+    fn extended_excursion_uses_original_basis_direction_and_sourced_hypothetical_fee() {
+        let quote = |timestamp: u64, bid: f64, ask: f64| {
+            serde_json::json!({
+                "timestamp":timestamp,"bid":bid,"ask":ask,
+                "source_updated_at_ms":timestamp,"source_fresh":true,
+                "freshness_contract_version":1,"freshness_max_age_ms":5000,
+                "symbol_freshness":{"contract_version":1,"scope":"symbol","state":"fresh","max_age_ms":5000},
+                "quote_source_system":"paper_exchange.market_data_cache",
+                "quote_source_epoch":"paper-epoch","quote_source_cursor":timestamp,
+                "quote_source_record_id":format!("mark-{timestamp}"),
+                "fee_schedule_reference":{"status":"matched","quote_timestamp_ms":timestamp,"exit_order_class":"taker","applied_rate":0.01}
+            })
+        };
+        for (direction, path, expected_mfe, expected_mae) in [
+            (
+                1.0,
+                vec![quote(2_000, 110.0, 110.1), quote(3_000, 89.9, 90.0)],
+                14.4,
+                -5.499,
+            ),
+            (
+                -1.0,
+                vec![quote(2_000, 89.9, 90.0), quote(3_000, 109.9, 110.0)],
+                14.6,
+                -5.6,
+            ),
+        ] {
+            let observation = serde_json::json!({
+                "original_entry_notional":200.0,"exit_price":100.0,
+                "exit_filled_quantity":2.0,"direction":direction,
+                "realized_net_pnl_at_close":10.0,"realized_gross_pnl_at_close":11.0,
+                "exit_fees":1.0
+            });
+            let fee = serde_json::json!({"quote_observations":[[2000],[3000]]});
+            let metrics = extended_excursion_metrics(&observation, &path, &fee);
+            assert!((metrics["net_mfe_percent"].as_f64().unwrap() - expected_mfe).abs() < 1e-9);
+            assert!((metrics["net_mae_percent"].as_f64().unwrap() - expected_mae).abs() < 1e-9);
+            assert_eq!(metrics["net_mfe_at_ms"], 2_000);
+            assert_eq!(metrics["net_mae_at_ms"], 3_000);
+            assert!(
+                (metrics["potential_missed_profit_percent"].as_f64().unwrap()
+                    - (expected_mfe - 5.0))
+                    .abs()
+                    < 1e-9
+            );
+            assert!(
+                (metrics["avoided_loss_percent"].as_f64().unwrap() - (5.0 - expected_mae)).abs()
+                    < 1e-9
+            );
+        }
+        let unavailable = extended_excursion_metrics(
+            &serde_json::json!({
+                "original_entry_notional":200.0,"exit_price":100.0,"exit_filled_quantity":2.0,
+                "direction":1.0,"realized_net_pnl_at_close":10.0,
+                "realized_gross_pnl_at_close":11.0,"exit_fees":1.0
+            }),
+            &[quote(2_000, 110.0, 110.1)],
+            &serde_json::Value::Null,
+        );
+        assert_eq!(unavailable["net_mfe_percent"], serde_json::Value::Null);
+        assert_eq!(
+            unavailable["net_missing_reason"],
+            "hypothetical_exit_fee_lineage_incomplete"
+        );
+    }
 
     #[test]
     fn exit_timing_payload_carries_exact_canonical_path_reference() {
@@ -1063,6 +1732,49 @@ mod post_exit_feedback_tests {
             3_000,
             1_000,
         )
+    }
+
+    #[test]
+    fn post_exit_scheduler_uses_immediate_checkpoints_then_sixty_second_cadence() {
+        let exit_at = 10_000_u64;
+        let mut last = exit_at;
+        for offset in POST_EXIT_INITIAL_CHECKPOINTS_MS {
+            assert_eq!(next_post_exit_sample_at_ms(exit_at, last), exit_at + offset);
+            last = exit_at + offset;
+        }
+        assert_eq!(
+            next_post_exit_sample_at_ms(exit_at, exit_at + 5_000),
+            exit_at + POST_EXIT_SAMPLE_INTERVAL_MS
+        );
+        assert_eq!(
+            next_post_exit_sample_at_ms(exit_at, exit_at + 60_000),
+            exit_at + 120_000
+        );
+    }
+
+    #[test]
+    fn post_exit_scheduler_records_missed_immediate_checkpoints_explicitly() {
+        let mut tracker = serde_json::json!({
+            "exit_timestamp_ms":1_000,
+            "required_checkpoint_offsets_ms":[100,500,1000,5000],
+            "observed_checkpoint_offsets_ms":[],
+            "missed_checkpoint_offsets_ms":[]
+        });
+        update_post_exit_checkpoint_coverage(&mut tracker, 1_150);
+        assert_eq!(
+            tracker["observed_checkpoint_offsets_ms"],
+            serde_json::json!([100])
+        );
+        assert_eq!(
+            tracker["missed_checkpoint_offsets_ms"],
+            serde_json::json!([])
+        );
+
+        update_post_exit_checkpoint_coverage(&mut tracker, 2_101);
+        assert_eq!(
+            tracker["missed_checkpoint_offsets_ms"],
+            serde_json::json!([500, 1000])
+        );
     }
 
     #[test]
@@ -1203,13 +1915,18 @@ mod post_exit_feedback_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn production_post_exit_worker_persists_the_exact_sixty_minute_path() {
+    async fn production_post_exit_worker_delivers_short_then_long_horizon_revisions() {
         use rsocket_rust::prelude::*;
         use rsocket_rust_transport_websocket::WebsocketServerTransport;
 
         struct ControlledPaperMarkResponder {
             now_ms: Arc<AtomicU64>,
             next_cursor: Arc<AtomicU64>,
+            market_mark_requests: Arc<AtomicU64>,
+            fee_schedule_requests: Arc<AtomicU64>,
+            fee_schedule_event: serde_json::Value,
+            learning_router: Arc<std::sync::Mutex<Option<axum::Router>>>,
+            auto_trader_router: Arc<std::sync::Mutex<Option<axum::Router>>>,
         }
 
         #[rsocket_rust::async_trait]
@@ -1223,24 +1940,103 @@ mod post_exit_feedback_tests {
             }
 
             async fn request_response(&self, request: Payload) -> anyhow::Result<Option<Payload>> {
+                if let Ok(command) = serde_json::from_slice::<strategy::ScoutCoordinatorRequest>(
+                    request.data().context("request data missing")?.as_ref(),
+                ) {
+                    let (command, worker_route) = match command {
+                        strategy::ScoutCoordinatorRequest::LearningRoute(command) => {
+                            (command, false)
+                        }
+                        strategy::ScoutCoordinatorRequest::WorkerRoute(command) => (command, true),
+                        _ => bail!("expected Learning or AutoTrader worker route command"),
+                    };
+                    use tower::ServiceExt;
+                    let is_auto_trader_path = command
+                        .path
+                        .starts_with("/positions/auto-trader/trade-price-path");
+                    let router = if is_auto_trader_path {
+                        self.auto_trader_router
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .clone()
+                    } else {
+                        self.learning_router
+                            .lock()
+                            .unwrap_or_else(|poisoned| poisoned.into_inner())
+                            .clone()
+                    }
+                    .ok_or_else(|| anyhow::anyhow!("test service router is not initialized"))?;
+                    let method = match command.method {
+                        strategy::ScoutWorkerHttpMethod::Get => "GET",
+                        strategy::ScoutWorkerHttpMethod::Post => "POST",
+                        strategy::ScoutWorkerHttpMethod::Put => "PUT",
+                        strategy::ScoutWorkerHttpMethod::Delete => "DELETE",
+                    };
+                    let response = router
+                        .oneshot(
+                            axum::http::Request::builder()
+                                .method(method)
+                                .uri(&command.path)
+                                .header("content-type", "application/json")
+                                .body(axum::body::Body::from(serde_json::to_vec(
+                                    &command.payload,
+                                )?))?,
+                        )
+                        .await?;
+                    let status = response.status().as_u16();
+                    let bytes = http_body_util::BodyExt::collect(response.into_body())
+                        .await?
+                        .to_bytes();
+                    let body = serde_json::from_slice(&bytes).unwrap_or_else(|_| {
+                        serde_json::Value::String(String::from_utf8_lossy(&bytes).into_owned())
+                    });
+                    let route_result = strategy::ScoutCoordinatorRouteResult {
+                        request_id: command.request_id,
+                        status,
+                        body,
+                    };
+                    let response = if worker_route {
+                        strategy::ScoutCoordinatorResponse::WorkerRoute(route_result)
+                    } else {
+                        strategy::ScoutCoordinatorResponse::LearningRoute(route_result)
+                    };
+                    return Ok(Some(
+                        Payload::builder()
+                            .set_data(serde_json::to_vec(&response)?)
+                            .build(),
+                    ));
+                }
                 let request: crate::service_rpc::RpcRequest = serde_json::from_slice(
                     request.data().context("request data missing")?.as_ref(),
                 )?;
                 let response = if request.path.starts_with("/internal/market-mark?") {
+                    self.market_mark_requests.fetch_add(1, Ordering::AcqRel);
                     let timestamp = self.now_ms.load(Ordering::Acquire);
                     let cursor = self.next_cursor.fetch_add(1, Ordering::AcqRel) + 1;
+                    let symbol = request
+                        .path
+                        .split("symbol=")
+                        .nth(1)
+                        .and_then(|value| value.split('&').next())
+                        .unwrap_or_default();
+                    let (bid, ask, source_epoch, source_record_prefix) =
+                        if symbol == "USDT-USD" {
+                            (0.999, 1.001, "paper-test-fx-epoch", "paper-test-fx")
+                        } else {
+                            (100.0, 100.02, "paper-test-epoch-60m", "paper-test-book")
+                        };
                     serde_json::json!({
                         "status": 200,
                         "body": {
-                            "symbol": "BTC-USDT",
-                            "bid": 100.0,
-                            "ask": 100.02,
-                            "mid": 100.01,
+                            "symbol": symbol,
+                            "bid": bid,
+                            "ask": ask,
+                            "mid": (bid+ask)/2.0,
                             "updated_at_ms": timestamp,
                             "source_system": "paper_exchange.market_data_cache",
-                            "source_epoch": "paper-test-epoch-60m",
+                            "source_epoch": source_epoch,
                             "source_cursor": cursor,
-                            "source_record_id": format!("paper-test-book-{cursor}"),
+                            "source_record_id": format!("{source_record_prefix}-{cursor}"),
                             "symbol_freshness": {
                                 "contract_version": 1,
                                 "scope": "symbol",
@@ -1248,6 +2044,30 @@ mod post_exit_feedback_tests {
                                 "max_age_ms": 5_000,
                                 "timestamp_field": "updated_at_ms"
                             }
+                        }
+                    })
+                } else if request
+                    .path
+                    .starts_with("/internal/financial/fee-schedules?")
+                {
+                    self.fee_schedule_requests.fetch_add(1, Ordering::AcqRel);
+                    let timestamp = request
+                        .path
+                        .split("at_utc_ms=")
+                        .nth(1)
+                        .and_then(|value| value.split('&').next())
+                        .and_then(|value| value.parse::<u64>().ok())
+                        .unwrap_or_default();
+                    let mut schedule = self.fee_schedule_event.clone();
+                    schedule["status"] = serde_json::json!("matched");
+                    serde_json::json!({
+                        "status":200,
+                        "body":{
+                            "schema_version":"paper_exchange_financial_evidence:v1",
+                            "captured_at_utc_ms":timestamp,
+                            "ledger_epoch":"paper-test-fee-ledger",
+                            "observed_max_cursor":1,
+                            "schedules":[schedule]
                         }
                     })
                 } else {
@@ -1287,6 +2107,30 @@ mod post_exit_feedback_tests {
             }
         }
 
+        struct RestoreLearningRouteEndpoints {
+            learning: Option<std::ffi::OsString>,
+            auto_trader: Option<std::ffi::OsString>,
+            state_file: Option<std::ffi::OsString>,
+        }
+        impl Drop for RestoreLearningRouteEndpoints {
+            fn drop(&mut self) {
+                unsafe {
+                    match self.learning.take() {
+                        Some(value) => std::env::set_var("LEARNING_RSOCKET_URL", value),
+                        None => std::env::remove_var("LEARNING_RSOCKET_URL"),
+                    }
+                    match self.auto_trader.take() {
+                        Some(value) => std::env::set_var("AUTO_TRADER_RSOCKET_URL", value),
+                        None => std::env::remove_var("AUTO_TRADER_RSOCKET_URL"),
+                    }
+                    match self.state_file.take() {
+                        Some(value) => std::env::set_var("AUTO_TRADER_STATE_FILE", value),
+                        None => std::env::remove_var("AUTO_TRADER_STATE_FILE"),
+                    }
+                }
+            }
+        }
+
         struct AbortServer(Option<tokio::task::JoinHandle<()>>);
         impl AbortServer {
             async fn abort_and_wait(mut self) {
@@ -1308,15 +2152,55 @@ mod post_exit_feedback_tests {
         crate::service_rpc::clear_rpc_client_pool_for_tests();
         let previous_endpoint = std::env::var_os("PAPER_EXCHANGE_RSOCKET_URL");
         let _restore_endpoint = RestorePaperExchangeEndpoint(previous_endpoint);
+        let _restore_learning_routes = RestoreLearningRouteEndpoints {
+            learning: std::env::var_os("LEARNING_RSOCKET_URL"),
+            auto_trader: std::env::var_os("AUTO_TRADER_RSOCKET_URL"),
+            state_file: std::env::var_os("AUTO_TRADER_STATE_FILE"),
+        };
 
         let now_ms = Arc::new(AtomicU64::new(1_700_000_060_000));
-        let next_cursor = Arc::new(AtomicU64::new(0));
+        let next_cursor = Arc::new(AtomicU64::new(2_000));
+        let market_mark_requests = Arc::new(AtomicU64::new(0));
+        let fee_schedule_requests = Arc::new(AtomicU64::new(0));
+        let exit_timestamp_ms = 1_700_000_000_000_u64;
+        let fee_schedule_event = serde_json::json!({
+            "schema_version":"paper_exchange_financial_evidence:v1",
+            "event_type":"fee_schedule",
+            "event_id":"paper-fee-schedule:fixture-fees:v1:BTC-USDT",
+            "source_system":"paper_exchange_simulator_configuration",
+            "source_epoch":"paper-test-fee-epoch",
+            "source_cursor":1,
+            "source_record_id":"configured-fee-schedule:fixture-fees:v1:BTC-USDT",
+            "source_timestamp_utc_ms":exit_timestamp_ms-3_600_000,
+            "fee_schedule_id":"fixture-fees",
+            "fee_schedule_version":"v1",
+            "symbol":"BTC-USDT",
+            "effective_from_utc_ms":exit_timestamp_ms-3_600_000,
+            "effective_to_utc_ms":null,
+            "maker_rate":0.001,
+            "taker_rate":0.001
+        });
+        let learning_database_path = std::env::temp_dir().join(format!(
+            "auto-trader-post-exit-learning-{}-{}.sqlite",
+            std::process::id(),
+            current_time_ms()
+        ));
+        let learning_router = Arc::new(std::sync::Mutex::new(Some(
+            learning::router(learning_database_path.clone())
+                .expect("real Learning router accepts test observations"),
+        )));
+        let auto_trader_router = Arc::new(std::sync::Mutex::new(None));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         drop(listener);
         let responder = ControlledPaperMarkResponder {
             now_ms: Arc::clone(&now_ms),
             next_cursor,
+            market_mark_requests: Arc::clone(&market_mark_requests),
+            fee_schedule_requests: Arc::clone(&fee_schedule_requests),
+            fee_schedule_event: fee_schedule_event.clone(),
+            learning_router: Arc::clone(&learning_router),
+            auto_trader_router: Arc::clone(&auto_trader_router),
         };
         let server = RSocketFactory::receive()
             .transport(WebsocketServerTransport::from(address.to_string()))
@@ -1324,6 +2208,11 @@ mod post_exit_feedback_tests {
                 Ok(Box::new(ControlledPaperMarkResponder {
                     now_ms: Arc::clone(&responder.now_ms),
                     next_cursor: Arc::clone(&responder.next_cursor),
+                    market_mark_requests: Arc::clone(&responder.market_mark_requests),
+                    fee_schedule_requests: Arc::clone(&responder.fee_schedule_requests),
+                    fee_schedule_event: responder.fee_schedule_event.clone(),
+                    learning_router: Arc::clone(&responder.learning_router),
+                    auto_trader_router: Arc::clone(&responder.auto_trader_router),
                 }))
             }))
             .serve();
@@ -1335,14 +2224,41 @@ mod post_exit_feedback_tests {
         let endpoint = format!("ws://{address}");
         unsafe {
             std::env::set_var("PAPER_EXCHANGE_RSOCKET_URL", endpoint);
+            std::env::set_var("LEARNING_RSOCKET_URL", format!("ws://{address}"));
         }
         tokio::time::sleep(Duration::from_millis(20)).await;
 
-        let exit_timestamp_ms = 1_700_000_000_000_u64;
         let trade_id = "paper-test-trade-60m";
         let event_id = format!("exit-timing:{trade_id}");
-        let path_epoch = "auto-trader-position-path:v1:test:paper-test-trade-60m";
-        let observe_at_ms = exit_timestamp_ms + POST_EXIT_OBSERVATION_HORIZON_MS;
+        let concurrent_trade_id = "paper-test-trade-60m-concurrent";
+        let concurrent_event_id = format!("exit-timing:{concurrent_trade_id}");
+        let path_epoch = "active-path-epoch";
+        let observe_at_ms = exit_timestamp_ms + 2 * POST_EXIT_OBSERVATION_HORIZON_MS;
+        let pre_exit_path = (0..=30 * 60_u64)
+            .map(|second| {
+                let timestamp = exit_timestamp_ms - 30 * 60_000 + second * 1_000;
+                let mut quote = executable_path_sample(timestamp, timestamp);
+                // Path sequence is the contiguous per-trade recorder sequence,
+                // independent of the source quote timestamp/cursor.
+                quote["sequence"] = serde_json::json!(second + 1);
+                quote["freshness_contract_version"] = serde_json::json!(1);
+                quote["freshness_max_age_ms"] = serde_json::json!(500);
+                quote["fee_schedule_reference"] = serde_json::json!({
+                    "status":"matched","quote_timestamp_ms":timestamp,"symbol":"BTC-USDT",
+                    "fee_schedule_id":"fixture-fees","fee_schedule_version":"v1",
+                    "exit_order_class":"taker","applied_rate":0.001,"fee_currency":"USDT",
+                    "fee_currency_conversion":null,"schedule_event":fee_schedule_event
+                });
+                quote["quote_currency_fx"] = serde_json::json!({
+                    "schema_version":1,"status":"source_backed","currency":"USDT","symbol":"USDT-USD",
+                    "timestamp_ms":timestamp,"bid":0.999,"ask":1.001,"source_updated_at_ms":timestamp,
+                    "freshness_max_age_ms":5_000,"source_fresh":true,
+                    "source_system":"paper_exchange.market_data_cache","source_epoch":"paper-test-fx-epoch",
+                    "source_cursor":second+1,"source_record_id":format!("paper-test-fx-{}",second+1)
+                });
+                quote
+            })
+            .collect::<Vec<_>>();
         let mut state = super::strategy_cleanup_integration_tests::test_state(Settings::default());
         let settings_path = std::env::temp_dir().join(format!(
             "auto-trader-post-exit-60m-{}-{}.sqlite",
@@ -1351,9 +2267,44 @@ mod post_exit_feedback_tests {
         ));
         state.settings_path = settings_path.clone();
         state.dated_carry_path = settings_path.clone();
+        let entry_context = serde_json::json!({
+            "trade_id":trade_id,
+            "lifecycle_identity":{
+                "schema_version":1,
+                "opportunity_id":"paper-test-opportunity-60m",
+                "episode_id":"paper-test-episode-60m",
+                "trade_id":trade_id
+            },
+            "quantity":1.0,"average_price":100.0,"fees":0.1,
+            "timestamp_ms":exit_timestamp_ms-30*60_000,
+            "initial_entry_notional":100.0,"total_fees_paid":0.2,
+            "entry_fill_costs_complete":true,"entry_fill_ids":["entry-fill-60m"],
+            "entry_fee_currencies":["USDT"],
+            "entry_fill_links":[{
+                "fill_id":"entry-fill-60m","timestamp_ms":exit_timestamp_ms-30*60_000,
+                "side":"buy","quantity":1.0,"execution_price":100.0,
+                "decision_timestamp_ms":exit_timestamp_ms-3_600_001,
+                "decision_price":100.0,"decision_mid_price":100.0,"slippage":0.0,"slippage_bps":0.0,
+                "paper_exchange_fee_amount":-0.1,"paper_exchange_fee_currency":"USDT",
+                "paper_exchange_fee_schedule_id":"fixture-fees","paper_exchange_fee_schedule_version":"v1",
+                "paper_exchange_fee_order_class":"taker","paper_exchange_fee_schedule_evidence":fee_schedule_event
+            }]
+        });
+        let exit_fill_evidence = serde_json::json!({
+            "fees_complete":true,
+            "fills":[{
+                "timestamp_ms":exit_timestamp_ms,"side":"sell","quantity":1.0,"execution_price":100.0,
+                "decision_timestamp_ms":exit_timestamp_ms-1,
+                "decision_price":100.0,"decision_mid_price":100.0,"slippage":0.0,"slippage_bps":0.0,
+                "fee_currency":"USDT",
+                "paper_exchange_fee_amount":-0.1,"paper_exchange_fee_currency":"USDT",
+                "paper_exchange_fee_schedule_id":"fixture-fees","paper_exchange_fee_schedule_version":"v1",
+                "paper_exchange_fee_order_class":"taker","paper_exchange_fee_schedule_evidence":fee_schedule_event
+            }]
+        });
         {
             let mut settings = state.settings.lock().await;
-            settings.post_exit_observations.push(serde_json::json!({
+            let mut tracker = serde_json::json!({
                 "event_id":event_id,
                 "trade_id":trade_id,
                 "decision_id":"paper-test-decision-60m",
@@ -1371,44 +2322,112 @@ mod post_exit_feedback_tests {
                 "direction":1.0,
                 "exit_price":100.0,
                 "exit_return_percent":0.0,
-                "exit_fees":0.01,
+                "exit_fees":0.1,
                 "exit_filled_quantity":1.0,
                 "effective_stop_loss_percent":0.5,
                 "effective_take_profit_percent":0.8,
-                "pre_exit_price_path":[executable_path_sample(exit_timestamp_ms, exit_timestamp_ms)],
+                "pre_exit_price_path":[],
                 "pre_exit_price_path_evidence":{
                     "schema_version":1,
+                    "trade_id":trade_id,
                     "active_path_epoch":path_epoch,
-                    "total_sample_count":1,
+                    "total_sample_count":30 * 60 + 1,
                     "complete":true,
-                    "identity_complete":true
+                    "continuity_complete":true,
+                    "identity_complete":true,
+                    "event_driven_metrics_complete":true,
+                    "event_driven_sample_count":30 * 60 + 1,
+                    "event_driven_maximum_gap_ms":1_000,
+                    "gross_executable_mfe_percent":-0.1,
+                    "gross_executable_mae_percent":-0.1,
+                    "gross_mfe_at_ms":exit_timestamp_ms-30*60_000,
+                    "gross_mae_at_ms":exit_timestamp_ms-30*60_000,
+                    "net_excursion_complete":true,
+                    "net_excursion_status":"complete_for_source_costed_samples",
+                    "net_executable_mfe_percent":-0.2999,
+                    "net_executable_mae_percent":-0.2999
                 },
+                "original_entry_notional":100.0,
+                "realized_net_pnl_at_close":0.0,
+                "realized_gross_pnl_at_close":0.2,
                 "counterfactual_exit_fee_attribution":null,
-                "exit_fill_evidence":{"fills":[]},
+                "exit_fill_evidence":null,
                 "realized_r_evidence":{"status":"complete"},
                 "independent_reconciliation":{"status":"reconciled"},
                 "exit_timestamp_ms":exit_timestamp_ms,
                 "observe_at_ms":observe_at_ms,
-                "next_sample_at_ms":exit_timestamp_ms + POST_EXIT_SAMPLE_INTERVAL_MS,
+                "required_checkpoint_offsets_ms":POST_EXIT_INITIAL_CHECKPOINTS_MS,
+                "observed_checkpoint_offsets_ms":[],
+                "missed_checkpoint_offsets_ms":[],
+                "next_sample_at_ms":exit_timestamp_ms + POST_EXIT_INITIAL_CHECKPOINTS_MS[0],
                 "price_path":[],
-                "entry_context":{
-                    "quantity":1.0,
-                    "average_price":100.0,
-                    "fees":0.01,
-                    "entry_fill_links":[]
-                },
+                "entry_context":null,
                 "strategy_decision":{}
-            }));
+            });
+            tracker["entry_context"] = entry_context;
+            tracker["exit_fill_evidence"] = exit_fill_evidence;
+            tracker["pre_exit_price_path"] = serde_json::json!(pre_exit_path);
+            let mut concurrent = tracker.clone();
+            concurrent["event_id"] = serde_json::json!(concurrent_event_id);
+            concurrent["trade_id"] = serde_json::json!(concurrent_trade_id);
+            concurrent["decision_id"] = serde_json::json!("paper-test-decision-60m-concurrent");
+            concurrent["canonical_lifecycle_identity"]["trade_id"] =
+                serde_json::json!(concurrent_trade_id);
+            concurrent["canonical_lifecycle_identity"]["opportunity_id"] =
+                serde_json::json!("paper-test-opportunity-60m-concurrent");
+            concurrent["canonical_lifecycle_identity"]["episode_id"] =
+                serde_json::json!("paper-test-episode-60m-concurrent");
+            concurrent["entry_context"]["entry_fill_ids"] =
+                serde_json::json!(["entry-fill-60m-concurrent"]);
+            concurrent["entry_context"]["entry_fill_links"][0]["fill_id"] =
+                serde_json::json!("entry-fill-60m-concurrent");
+            settings.post_exit_observations.push(concurrent);
+            settings.post_exit_observations.push(tracker);
+        }
+
+        for (index, offset) in POST_EXIT_INITIAL_CHECKPOINTS_MS.into_iter().enumerate() {
+            now_ms.store(exit_timestamp_ms + offset, Ordering::Release);
+            let marks_before = market_mark_requests.load(Ordering::Acquire);
+            let fees_before = fee_schedule_requests.load(Ordering::Acquire);
+            collect_due_post_exit_observations_with_clock(&state, || {
+                now_ms.load(Ordering::Acquire)
+            })
+            .await
+            .expect("production worker collects each immediate source-backed checkpoint");
+            assert_eq!(market_mark_requests.load(Ordering::Acquire), marks_before + 2);
+            assert_eq!(fee_schedule_requests.load(Ordering::Acquire), fees_before + 1);
+            let settings = state.settings.lock().await;
+            let tracker = settings
+                .post_exit_observations
+                .iter()
+                .find(|observation| observation["event_id"] == event_id)
+                .expect("tracker remains pending through its immediate observations");
+            assert_eq!(tracker["price_path"].as_array().unwrap().len(), index + 1);
+            assert_eq!(
+                tracker["observed_checkpoint_offsets_ms"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
+                index + 1
+            );
+            let concurrent = settings.post_exit_observations.iter()
+                .find(|item| item["event_id"] == concurrent_event_id)
+                .expect("the overlapping same-symbol lifecycle is sampled in the same pass");
+            assert_eq!(concurrent["price_path"].as_array().unwrap().len(), index + 1);
         }
 
         for minute in 1..=60_u64 {
             let timestamp = exit_timestamp_ms + minute * POST_EXIT_SAMPLE_INTERVAL_MS;
             now_ms.store(timestamp, Ordering::Release);
+            let marks_before = market_mark_requests.load(Ordering::Acquire);
+            let fees_before = fee_schedule_requests.load(Ordering::Acquire);
             collect_due_post_exit_observations_with_clock(&state, || {
                 now_ms.load(Ordering::Acquire)
             })
             .await
             .expect("production post-exit worker accepts each fresh controlled Paper mark");
+            assert_eq!(market_mark_requests.load(Ordering::Acquire), marks_before + 2);
+            assert_eq!(fee_schedule_requests.load(Ordering::Acquire), fees_before + 1);
             if minute < 60 {
                 let settings = state.settings.lock().await;
                 let tracker = settings
@@ -1418,9 +2437,85 @@ mod post_exit_feedback_tests {
                     .expect("tracker remains pending until the 60-minute boundary");
                 assert_eq!(
                     tracker["price_path"].as_array().unwrap().len(),
-                    minute as usize
+                    POST_EXIT_INITIAL_CHECKPOINTS_MS.len() + minute as usize
                 );
                 assert_eq!(tracker["observe_at_ms"], observe_at_ms);
+                assert_eq!(
+                    tracker["extended_excursion"]["sample_count"],
+                    POST_EXIT_INITIAL_CHECKPOINTS_MS.len() as u64 + minute
+                );
+                assert_eq!(tracker["collection_status"], "collecting");
+                assert!(tracker["elapsed_observation_ms"].as_u64().unwrap() > 0);
+                assert!(tracker["collection_progress_percent"].as_f64().unwrap() > 0.0);
+            }
+        }
+
+        unsafe {
+            std::env::set_var("AUTO_TRADER_STATE_FILE", &settings_path);
+            std::env::set_var("AUTO_TRADER_RSOCKET_URL", format!("ws://{address}"));
+        }
+        *auto_trader_router
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(
+            axum::Router::new()
+                .route(
+                    "/positions/auto-trader/trade-price-path",
+                    axum::routing::get(get_trade_price_path),
+                )
+                .with_state(state.clone()),
+        );
+        publish_exit_timing_feedback(&state)
+            .await
+            .expect("the independently complete 60-minute window reaches Learning early");
+        {
+            let settings = state.settings.lock().await;
+            assert!(settings.post_exit_observations.iter().any(|item| item["event_id"] == event_id));
+            assert_eq!(
+                settings.post_exit_adaptation_history.iter()
+                    .find(|item| item["event_id"] == event_id).unwrap()["delivery_status"],
+                "acknowledged"
+            );
+        }
+        let learning_connection = rusqlite::Connection::open(&learning_database_path).unwrap();
+        let checkpoint_payload: String = learning_connection
+            .query_row(
+                "SELECT payload FROM learning_exit_timing_observations WHERE id=?1",
+                [event_id.as_str()],
+                |row| row.get(0),
+            )
+            .expect("Learning persists the shorter complete horizon before final completion");
+        let checkpoint: serde_json::Value = serde_json::from_str(&checkpoint_payload).unwrap();
+        assert_eq!(checkpoint["observation_revision"], 1);
+        assert_eq!(checkpoint["horizon_ms"], POST_EXIT_OBSERVATION_HORIZON_MS);
+        assert_eq!(checkpoint["durable_path_hydration"]["coverage"]["post_exit"]["complete"], true);
+        drop(learning_connection);
+
+        for minute in (62..=120_u64).step_by(2) {
+            let timestamp = exit_timestamp_ms + minute * POST_EXIT_SAMPLE_INTERVAL_MS;
+            now_ms.store(timestamp, Ordering::Release);
+            let marks_before = market_mark_requests.load(Ordering::Acquire);
+            let fees_before = fee_schedule_requests.load(Ordering::Acquire);
+            collect_due_post_exit_observations_with_clock(&state, || {
+                now_ms.load(Ordering::Acquire)
+            })
+            .await
+            .expect("the longer cadence continues through the strategy horizon");
+            assert_eq!(market_mark_requests.load(Ordering::Acquire), marks_before + 2);
+            assert_eq!(fee_schedule_requests.load(Ordering::Acquire), fees_before + 1);
+            if minute < 120 {
+                let settings = state.settings.lock().await;
+                let tracker = settings.post_exit_observations.iter()
+                    .find(|item| item["event_id"] == event_id)
+                    .expect("longer observation continues after short Learning consumption");
+                assert_eq!(tracker["observe_at_ms"], observe_at_ms);
+                assert_eq!(
+                    tracker["price_path"].as_array().unwrap().last().unwrap()["timestamp"],
+                    timestamp
+                );
+                let concurrent = settings.post_exit_observations.iter()
+                    .find(|item| item["event_id"] == concurrent_event_id)
+                    .expect("concurrent position retains an independent continuation");
+                assert_eq!(concurrent["price_path"].as_array().unwrap().last().unwrap()["timestamp"], timestamp);
             }
         }
 
@@ -1430,7 +2525,16 @@ mod post_exit_feedback_tests {
                 .post_exit_observations
                 .iter()
                 .all(|observation| observation["event_id"] != event_id),
-            "the production worker completes and retires the 60-minute tracker"
+            "the production worker completes and retires the two-hour tracker"
+        );
+        assert!(settings.post_exit_observations.iter()
+            .all(|observation| observation["event_id"] != concurrent_event_id));
+        assert_eq!(
+            settings.post_exit_adaptation_history.iter()
+                .filter(|item| item["trade_id"] == trade_id || item["trade_id"] == concurrent_trade_id)
+                .count(),
+            2,
+            "concurrent positions retain separate excursion histories"
         );
         let completed = settings
             .post_exit_adaptation_history
@@ -1442,22 +2546,39 @@ mod post_exit_feedback_tests {
             completed["canonical_lifecycle_identity"]["trade_id"],
             trade_id
         );
-        assert_eq!(completed["horizon_ms"], POST_EXIT_OBSERVATION_HORIZON_MS);
+        assert_eq!(completed["horizon_ms"], 2 * POST_EXIT_OBSERVATION_HORIZON_MS);
         assert_eq!(completed["price_path_evidence"]["complete"], true);
+        assert_eq!(completed["collection_status"], "complete");
+        assert_eq!(completed["collection_progress_percent"], 100.0);
         let completed_path = completed["price_path"].as_array().unwrap();
-        assert_eq!(completed_path.len(), 60);
+        assert_eq!(
+            completed_path.len(),
+            POST_EXIT_INITIAL_CHECKPOINTS_MS.len() + 60 + 30
+        );
         assert_eq!(
             completed_path.first().unwrap()["timestamp"],
-            exit_timestamp_ms + POST_EXIT_SAMPLE_INTERVAL_MS
+            exit_timestamp_ms + POST_EXIT_INITIAL_CHECKPOINTS_MS[0]
         );
         assert_eq!(
             completed_path.last().unwrap()["timestamp"],
             observe_at_ms,
-            "the final source sample lands exactly on the configured horizon"
+            "the final source sample lands exactly on the configured longer horizon"
         );
         assert_eq!(
             completed["price_path_evidence"]["maximum_allowed_gap_ms"],
             120_000
+        );
+        assert_eq!(
+            completed["price_path_evidence"]["required_checkpoint_offsets_ms"],
+            serde_json::json!(POST_EXIT_INITIAL_CHECKPOINTS_MS)
+        );
+        assert_eq!(
+            completed["price_path_evidence"]["observed_checkpoint_offsets_ms"],
+            serde_json::json!(POST_EXIT_INITIAL_CHECKPOINTS_MS)
+        );
+        assert_eq!(
+            completed["price_path_evidence"]["missing_checkpoint_offsets_ms"],
+            serde_json::json!([])
         );
         assert!(
             settings
@@ -1467,10 +2588,166 @@ mod post_exit_feedback_tests {
         );
 
         persist_durable_settings_snapshot(&settings_path, &settings)
-            .expect("the full controlled 60-minute path persists in the existing snapshot");
+            .expect("the full controlled two-hour path persists in the existing snapshot");
+        let path_connection = rusqlite::Connection::open(&settings_path).unwrap();
+        let pre_exit_segments: (i64, i64) = path_connection
+            .query_row(
+                "SELECT COUNT(*),COALESCE(MIN(complete),0) FROM trade_price_path_segments WHERE trade_id=?1",
+                [trade_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let post_exit_segments: (i64, i64) = path_connection
+            .query_row(
+                "SELECT COUNT(*),COALESCE(MIN(complete),0) FROM trade_price_path_post_exit_segments WHERE trade_id=?1 AND event_id=?2",
+                rusqlite::params![trade_id, event_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let replay_context_count: i64 = path_connection
+            .query_row(
+                "SELECT COUNT(*) FROM trade_price_path_replay_context WHERE trade_id=?1",
+                [trade_id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            replay_context_count, 1,
+            "a complete closed path should be backfill-recoverable; pre_exit_segments={pre_exit_segments:?}, post_exit_segments={post_exit_segments:?}"
+        );
+        let (replay_event_id, replay_context_payload): (String, String) = path_connection
+            .query_row(
+                "SELECT event_id,payload FROM trade_price_path_replay_context WHERE trade_id=?1",
+                [trade_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("completed replay context is committed with the pending Learning outbox");
+        let replay_context: serde_json::Value =
+            serde_json::from_str(&replay_context_payload).unwrap();
+        assert_eq!(replay_event_id, event_id);
+        assert_eq!(replay_context["event_id"], event_id);
+        assert_eq!(replay_context["trade_id"], trade_id);
+        assert_eq!(replay_context["pre_exit_price_path_evidence"]["complete"], true);
+        assert_eq!(replay_context["pre_exit_price_path_evidence"]["net_excursion_complete"], true);
+        drop(path_connection);
+        let persisted_before_learning = read_settings_database(&settings_path)
+            .unwrap()
+            .expect("the two-hour settings snapshot reloads before Learning delivery");
+        assert!(persisted_before_learning
+            .exit_timing_feedback_outbox
+            .iter()
+            .any(|item| item["event_id"] == replay_event_id));
+        assert_eq!(
+            persisted_before_learning.post_exit_adaptation_history[0]["price_path"]
+                .as_array()
+                .unwrap()
+                .len(),
+            POST_EXIT_INITIAL_CHECKPOINTS_MS.len() + 60 + 30
+        );
+
+        // Route the completed outbox event through the real Learning router.
+        // Learning hydrates both path scopes back through AutoTrader's real
+        // durable path endpoint before acknowledging its SQLite insert.
+        unsafe {
+            std::env::set_var("AUTO_TRADER_STATE_FILE", &settings_path);
+            std::env::set_var("AUTO_TRADER_RSOCKET_URL", format!("ws://{address}"));
+        }
+        *auto_trader_router
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(
+            axum::Router::new()
+                .route(
+                    "/positions/auto-trader/trade-price-path",
+                    axum::routing::get(get_trade_price_path),
+                )
+                .with_state(state.clone()),
+        );
+        publish_exit_timing_feedback(&state)
+            .await
+            .expect("the longer completed revision is durably delivered to Learning");
+        {
+            let settings = state.settings.lock().await;
+            assert!(
+                settings
+                    .exit_timing_feedback_outbox
+                    .iter()
+                    .all(|event| event["event_id"] != event_id),
+                "Learning's durable acknowledgment retires the delivery outbox row"
+            );
+            assert_eq!(
+                settings
+                    .post_exit_adaptation_history
+                    .iter()
+                    .find(|event| event["event_id"] == event_id)
+                    .unwrap()["delivery_status"],
+                "acknowledged"
+            );
+            assert_eq!(
+                settings
+                    .post_exit_adaptation_history
+                    .iter()
+                    .find(|event| event["event_id"] == event_id)
+                    .unwrap()["price_path"].as_array().unwrap().len(),
+                POST_EXIT_INITIAL_CHECKPOINTS_MS.len() + 60 + 30
+            );
+        }
+        let learning_connection = rusqlite::Connection::open(&learning_database_path).unwrap();
+        let learning_payload: String = learning_connection
+            .query_row(
+                "SELECT payload FROM learning_exit_timing_observations WHERE id=?1",
+                [event_id.as_str()],
+                |row| row.get(0),
+            )
+            .expect("Learning persists the completed excursion observation before ack");
+        let learning_observation: serde_json::Value =
+            serde_json::from_str(&learning_payload).unwrap();
+        assert_eq!(learning_observation["event_id"], event_id);
+        assert_eq!(learning_observation["observation_revision"], 2);
+        assert_eq!(
+            learning_observation["horizon_ms"],
+            2 * POST_EXIT_OBSERVATION_HORIZON_MS
+        );
+        assert_eq!(
+            learning_observation["extended_excursion"]["sample_count"],
+            94
+        );
+        assert_eq!(
+            learning_observation["extended_excursion"]["net_status"],
+            "source_costed"
+        );
+        assert!(learning_observation["extended_excursion"]["net_mfe_percent"].is_number());
+        assert!(learning_observation["extended_excursion"]["net_mae_percent"].is_number());
+        let durable_event_count: i64 = learning_connection
+            .query_row(
+                "SELECT COUNT(*) FROM learning_exit_timing_observations WHERE id IN (?1,?2)",
+                rusqlite::params![event_id.as_str(), concurrent_event_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(durable_event_count, 2, "two positions remain two Learning samples despite two horizon revisions each");
+        let concurrent_learning_payload: String = learning_connection
+            .query_row(
+                "SELECT payload FROM learning_exit_timing_observations WHERE id=?1",
+                [concurrent_event_id.as_str()],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let concurrent_learning: serde_json::Value =
+            serde_json::from_str(&concurrent_learning_payload).unwrap();
+        assert_eq!(concurrent_learning["observation_revision"], 2);
+        assert_eq!(concurrent_learning["extended_excursion"]["net_status"], "source_costed");
+        assert_eq!(
+            learning_observation["durable_path_hydration"]["coverage"]["post_exit"]["complete"],
+            true
+        );
+        assert_eq!(learning_observation["fx_path"]["status"], "complete");
+        assert_eq!(
+            learning_observation["fx_path"]["coverage"]["quote_count"],
+            1_801 + 94
+        );
         let restored = read_settings_database(&settings_path)
             .unwrap()
-            .expect("the full 60-minute post-exit observation restores from SQLite");
+            .expect("the full two-hour post-exit observation restores from SQLite");
         let restored_observation = restored
             .post_exit_adaptation_history
             .iter()
@@ -1487,8 +2764,10 @@ mod post_exit_feedback_tests {
         );
         assert_eq!(
             restored_observation["price_path"].as_array().unwrap().len(),
-            60
+            POST_EXIT_INITIAL_CHECKPOINTS_MS.len() + 60 + 30
         );
+        assert!(restored.post_exit_adaptation_history.iter()
+            .any(|item| item["trade_id"] == concurrent_trade_id));
         assert_eq!(
             restored_observation["price_path"]
                 .as_array()
@@ -1694,8 +2973,8 @@ mod post_exit_feedback_tests {
         assert_eq!(depth, 1);
         assert_eq!(oldest_age_ms, Some(1_000));
 
-        let failures = BTreeMap::from([("event-a".to_owned(), "Learning rejected event".into())]);
-        apply_exit_timing_feedback_results(&mut settings, &BTreeSet::new(), &failures, 2_100);
+        let failures = BTreeMap::from([("event-a".to_owned(), (1, "Learning rejected event".into()))]);
+        apply_exit_timing_feedback_results(&mut settings, &BTreeMap::new(), &failures, 2_100);
         assert_eq!(
             settings.exit_timing_feedback_outbox[0]["delivery_status"],
             "rejected"
@@ -1707,7 +2986,7 @@ mod post_exit_feedback_tests {
 
         apply_exit_timing_feedback_results(
             &mut settings,
-            &BTreeSet::from(["event-a".to_owned()]),
+            &BTreeMap::from([("event-a".to_owned(), 1)]),
             &BTreeMap::new(),
             3_000,
         );
@@ -1763,7 +3042,10 @@ mod post_exit_feedback_tests {
             serde_json::json!({"event_id": "retry-b"}),
             serde_json::json!({"event_id": "accepted-c"}),
         ];
-        let acknowledged = BTreeSet::from(["accepted-a".to_owned(), "accepted-c".to_owned()]);
+        let acknowledged = BTreeMap::from([
+            ("accepted-a".to_owned(), 1),
+            ("accepted-c".to_owned(), 1),
+        ]);
 
         assert!(remove_acknowledged_exit_timing_feedback(
             &mut settings,
@@ -1773,6 +3055,39 @@ mod post_exit_feedback_tests {
         assert_eq!(
             settings.exit_timing_feedback_outbox[0]["event_id"],
             "retry-b"
+        );
+    }
+
+    #[test]
+    fn stale_checkpoint_ack_cannot_remove_a_newer_horizon_revision() {
+        let mut settings = Settings::default();
+        settings.exit_timing_feedback_outbox = vec![serde_json::json!({
+            "event_id":"trade-revision",
+            "observation_revision":2,
+            "delivery_status":"delivering"
+        })];
+        settings.post_exit_adaptation_history = settings.exit_timing_feedback_outbox.clone();
+        settings.post_exit_observations = vec![serde_json::json!({
+            "event_id":"trade-revision",
+            "learning_checkpoint_sent":true
+        })];
+
+        apply_exit_timing_feedback_results(
+            &mut settings,
+            &BTreeMap::from([("trade-revision".to_owned(), 1)]),
+            &BTreeMap::new(),
+            2_000,
+        );
+
+        assert_eq!(settings.exit_timing_feedback_outbox.len(), 1);
+        assert_eq!(settings.exit_timing_feedback_outbox[0]["observation_revision"], 2);
+        assert_eq!(
+            settings.post_exit_adaptation_history[0]["delivery_status"],
+            "delivering"
+        );
+        assert_eq!(
+            settings.post_exit_observations[0]["learning_checkpoint_acknowledged"],
+            true
         );
     }
 }

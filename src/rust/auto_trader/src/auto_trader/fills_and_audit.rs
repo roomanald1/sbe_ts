@@ -185,6 +185,19 @@ fn append_entry_fill_evidence(
             timestamp_ms: fill["timestamp"]
                 .as_u64()
                 .filter(|timestamp| *timestamp > 0),
+            decision_timestamp_ms: fill["decision_timestamp"]
+                .as_u64()
+                .filter(|timestamp| *timestamp > 0),
+            decision_price: fill["decision_price"]
+                .as_f64()
+                .filter(|price| price.is_finite() && *price > 0.0),
+            decision_mid_price: fill["decision_mid_price"]
+                .as_f64()
+                .filter(|price| price.is_finite() && *price > 0.0),
+            slippage: fill["slippage"].as_f64().filter(|value| value.is_finite()),
+            slippage_bps: fill["slippage_bps"]
+                .as_f64()
+                .filter(|value| value.is_finite()),
             fee_known,
             fee_amount,
             fee_currency,
@@ -215,6 +228,11 @@ fn append_entry_fill_evidence(
                 || (existing.quantity - link.quantity).abs() > 1e-12
                 || (existing.execution_price - link.execution_price).abs() > 1e-9
                 || existing.timestamp_ms != link.timestamp_ms
+                || existing.decision_timestamp_ms != link.decision_timestamp_ms
+                || existing.decision_price != link.decision_price
+                || existing.decision_mid_price != link.decision_mid_price
+                || existing.slippage != link.slippage
+                || existing.slippage_bps != link.slippage_bps
                 || existing.position_manager_row_id != link.position_manager_row_id
                 || existing.fee_amount != link.fee_amount
                 || existing.fee_currency != link.fee_currency
@@ -1463,6 +1481,11 @@ mod strategy_lot_pnl_tests {
                 "quantity": quantity,
                 "execution_price": price,
                 "timestamp": 1_500,
+                "decision_timestamp": 1_499,
+                "decision_price": price,
+                "decision_mid_price": price,
+                "slippage": 0.0,
+                "slippage_bps": 0.0,
                 "fee": 0.01,
                 "fee_known": true,
                 "fee_currency": "USDT"
@@ -1615,6 +1638,12 @@ mod strategy_lot_pnl_tests {
                 .iter()
                 .all(|link| link.timestamp_ms == Some(1_500))
         );
+        assert!(position.entry_fill_links.iter().all(|link| {
+            link.decision_timestamp_ms == Some(1_499)
+                && link.decision_mid_price == link.decision_price
+                && link.slippage == Some(0.0)
+                && link.slippage_bps == Some(0.0)
+        }));
     }
 
     #[test]

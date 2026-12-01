@@ -2760,11 +2760,9 @@ mod tests {
             positive_samples: 0,
             realized_pnl: 0.0,
         };
-        let handoff = crate::test_support::persisted_certificate_handoff(
-            active_profile,
-            crate::now_ms(),
-        )
-        .await;
+        let handoff =
+            crate::test_support::persisted_certificate_handoff(active_profile, crate::now_ms())
+                .await;
         assert_eq!(handoff.certificate["status"], "validated");
         assert_eq!(handoff.certificate["oosDistinctEvidenceGroups"], 35);
         assert_eq!(handoff.certificate["holdoutDistinctEvidenceGroups"], 28);
@@ -2776,11 +2774,17 @@ mod tests {
             .expect("public Learning snapshot exposes the generated certificate");
         assert_eq!(published.evidence_contract_version, 3);
         assert_eq!(
-            published.validation_lineage.as_ref().and_then(|lineage| lineage.source_certificate_id.as_deref()),
+            published
+                .validation_lineage
+                .as_ref()
+                .and_then(|lineage| lineage.source_certificate_id.as_deref()),
             handoff.certificate["certificateId"].as_str()
         );
         assert_eq!(
-            handoff.strategy_snapshot["walk_forward_evidence"].as_object().unwrap().len(),
+            handoff.strategy_snapshot["walk_forward_evidence"]
+                .as_object()
+                .unwrap()
+                .len(),
             1
         );
     }
@@ -3664,5 +3668,53 @@ mod tests {
             folds[0]["selectionStatus"],
             "unavailable_until_portfolio_timeline_complete"
         );
+
+        let mut evaluated_pair_ids = BTreeSet::new();
+        for fold in folds {
+            let origin = fold["originAtMs"].as_u64().unwrap();
+            let evaluation_start = fold["evaluationStartAtMs"].as_u64().unwrap();
+            let evaluation_end = fold["evaluationEndAtMs"].as_u64().unwrap();
+            assert_eq!(evaluation_start, origin);
+            let training_ids = fold["trainingPairIds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| id.as_str().unwrap())
+                .collect::<BTreeSet<_>>();
+            let evaluation_ids = fold["evaluationPairIds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|id| id.as_str().unwrap())
+                .collect::<BTreeSet<_>>();
+            assert!(training_ids.is_disjoint(&evaluation_ids));
+            assert!(evaluation_ids.is_disjoint(&evaluated_pair_ids));
+            for pair in &rows {
+                let id = pair["pair_id"].as_str().unwrap();
+                if training_ids.contains(id) {
+                    assert!(pair["evaluated_timestamp_ms"].as_u64().unwrap() < origin);
+                    assert!(pair["label_window_end_timestamp_ms"].as_u64().unwrap() < origin);
+                }
+                if evaluation_ids.contains(id) {
+                    let signal_at = pair["signal_timestamp_ms"].as_u64().unwrap();
+                    assert!(signal_at >= evaluation_start && signal_at < evaluation_end);
+                }
+            }
+            evaluated_pair_ids.extend(evaluation_ids);
+        }
+        let holdout_ids = replay["finalHoldoutPairIds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|id| id.as_str().unwrap())
+            .collect::<BTreeSet<_>>();
+        assert!(holdout_ids.is_disjoint(&evaluated_pair_ids));
+        assert!(folds.iter().all(|fold| {
+            fold["trainingPairIds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|id| !holdout_ids.contains(id.as_str().unwrap()))
+        }));
     }
 }

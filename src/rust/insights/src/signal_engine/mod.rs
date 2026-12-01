@@ -251,20 +251,6 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                 prune_auto_trader_funnel_storage(&transaction, funnel_as_of_ms)?;
             }
             if !scout_registrations.is_empty() {
-                const SCOUT_PATH_RETENTION_MS: u64 = 7 * 86_400_000;
-                let now = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis() as u64;
-                let cutoff = now.saturating_sub(SCOUT_PATH_RETENTION_MS) as i64;
-                transaction.execute(
-                    "DELETE FROM scout_path_samples WHERE decision_id IN (SELECT decision_id FROM scout_path_registrations WHERE signal_timestamp < ?1)",
-                    [cutoff],
-                )?;
-                transaction.execute(
-                    "DELETE FROM scout_path_registrations WHERE signal_timestamp < ?1",
-                    [cutoff],
-                )?;
                 let mut insert = transaction.prepare(
                     "INSERT INTO scout_path_registrations(decision_id, symbol, signal_timestamp, direction, entry_price, entry_bid, entry_ask, entry_quote_timestamp) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT(decision_id) DO NOTHING",
                 )?;
@@ -393,16 +379,23 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
             for decision_id in completed_scout_paths {
                 transaction.execute("UPDATE scout_path_registrations SET active=0 WHERE decision_id=?1", [&decision_id])?;
             }
-            if has_scout_path_operations {
-                enforce_scout_path_registration_limit(
-                    &transaction,
-                    MAX_DURABLE_SCOUT_PATH_REGISTRATIONS,
-                )?;
-            }
             for decision_id in failed_scout_paths {
                 transaction.execute(
                     "UPDATE scout_path_registrations SET capture_complete=0 WHERE decision_id=?1",
                     [&decision_id],
+                )?;
+            }
+            if has_scout_path_operations {
+                const SCOUT_PATH_RETENTION_MS: u64 = 7 * 86_400_000;
+                let now = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis() as u64;
+                let cutoff = now.saturating_sub(SCOUT_PATH_RETENTION_MS) as i64;
+                enforce_scout_path_registration_limit(
+                    &transaction,
+                    MAX_DURABLE_SCOUT_PATH_REGISTRATIONS,
+                    cutoff,
                 )?;
             }
             transaction.commit()?;
@@ -421,10 +414,22 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
 fn enforce_scout_path_registration_limit(
     transaction: &rusqlite::Transaction<'_>,
     max_rows: i64,
+    retention_cutoff: i64,
 ) -> Result<()> {
     if max_rows < 0 {
         anyhow::bail!("Scout path registration limit must be non-negative");
     }
+    // Expiry applies to every registration, including one whose completion
+    // notification was lost before restart. Keep the existing seven-day age
+    // policy and remove samples with their owning registration.
+    transaction.execute(
+        "DELETE FROM scout_path_samples WHERE decision_id IN (SELECT decision_id FROM scout_path_registrations WHERE signal_timestamp < ?1)",
+        [retention_cutoff],
+    )?;
+    transaction.execute(
+        "DELETE FROM scout_path_registrations WHERE signal_timestamp < ?1",
+        [retention_cutoff],
+    )?;
     let total: i64 =
         transaction.query_row("SELECT COUNT(*) FROM scout_path_registrations", [], |row| {
             row.get(0)
@@ -450,6 +455,34 @@ fn enforce_scout_path_registration_limit(
             "DELETE FROM scout_path_registrations WHERE decision_id=?1 AND active=0",
             [&decision_id],
         )?;
+    }
+    let remaining: i64 =
+        transaction.query_row("SELECT COUNT(*) FROM scout_path_registrations", [], |row| {
+            row.get(0)
+        })?;
+    let incomplete_excess = remaining.saturating_sub(max_rows);
+    if incomplete_excess > 0 {
+        // Active paths are reclaimable only when their persisted evidence is
+        // already explicitly incomplete or truncated. Complete active paths
+        // remain protected by the fail-closed bound below.
+        let incomplete_ids = {
+            let mut statement = transaction.prepare(
+                "SELECT decision_id FROM scout_path_registrations WHERE active=1 AND (capture_complete=0 OR truncated=1) ORDER BY signal_timestamp ASC, decision_id ASC LIMIT ?1",
+            )?;
+            statement
+                .query_map([incomplete_excess], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        for decision_id in incomplete_ids {
+            transaction.execute(
+                "DELETE FROM scout_path_samples WHERE decision_id=?1",
+                [&decision_id],
+            )?;
+            transaction.execute(
+                "DELETE FROM scout_path_registrations WHERE decision_id=?1 AND active=1 AND (capture_complete=0 OR truncated=1)",
+                [&decision_id],
+            )?;
+        }
     }
     let remaining: i64 =
         transaction.query_row("SELECT COUNT(*) FROM scout_path_registrations", [], |row| {
@@ -503,7 +536,7 @@ mod scout_path_registration_retention_tests {
             insert_registration(&transaction, "inactive-old", 1, false);
             insert_registration(&transaction, "inactive-new", 2, false);
             insert_registration(&transaction, "active", 3, true);
-            enforce_scout_path_registration_limit(&transaction, 2).unwrap();
+            enforce_scout_path_registration_limit(&transaction, 2, 0).unwrap();
             transaction.commit().unwrap();
         }
         let registrations: i64 = connection
@@ -553,7 +586,7 @@ mod scout_path_registration_retention_tests {
         }
         {
             let transaction = connection.transaction().unwrap();
-            assert!(enforce_scout_path_registration_limit(&transaction, 1).is_err());
+            assert!(enforce_scout_path_registration_limit(&transaction, 1, 0).is_err());
             transaction.rollback().unwrap();
         }
         let active: i64 = connection
@@ -564,6 +597,145 @@ mod scout_path_registration_retention_tests {
             )
             .unwrap();
         assert_eq!(active, 2);
+        drop(connection);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn registration_bound_reclaims_only_expired_or_incomplete_active_paths() {
+        let path = std::env::temp_dir().join(format!(
+            "insights-scout-path-bounded-progress-{}-{}.sqlite",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut connection = SignalStore::open_database_at(&path).unwrap();
+        {
+            let transaction = connection.transaction().unwrap();
+            insert_registration(&transaction, "fresh-complete", 100, true);
+            insert_registration(&transaction, "fresh-incomplete", 101, true);
+            transaction
+                .execute(
+                    "UPDATE scout_path_registrations SET capture_complete=0 WHERE decision_id='fresh-incomplete'",
+                    [],
+                )
+                .unwrap();
+            insert_registration(&transaction, "expired-active", 99, true);
+            enforce_scout_path_registration_limit(&transaction, 2, 100).unwrap();
+            transaction.commit().unwrap();
+        }
+        let ids: Vec<String> = connection
+            .prepare("SELECT decision_id FROM scout_path_registrations ORDER BY decision_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(ids, vec!["fresh-complete", "fresh-incomplete"]);
+        {
+            let transaction = connection.transaction().unwrap();
+            insert_registration(&transaction, "new-complete", 102, true);
+            enforce_scout_path_registration_limit(&transaction, 2, 100).unwrap();
+            transaction.commit().unwrap();
+        }
+        let progressed: Vec<String> = connection
+            .prepare("SELECT decision_id FROM scout_path_registrations ORDER BY decision_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(progressed, vec!["fresh-complete", "new-complete"]);
+        {
+            let transaction = connection.transaction().unwrap();
+            insert_registration(&transaction, "over-cap", 103, true);
+            assert!(enforce_scout_path_registration_limit(&transaction, 2, 100).is_err());
+            transaction.rollback().unwrap();
+        }
+        let remaining: i64 = connection
+            .query_row("SELECT COUNT(*) FROM scout_path_registrations", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(remaining, 2);
+        drop(connection);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn registration_bound_atomic_retry_survives_database_restart() {
+        let path = std::env::temp_dir().join(format!(
+            "insights-scout-path-retry-{}-{}.sqlite",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        {
+            let mut connection = SignalStore::open_database_at(&path).unwrap();
+            {
+                let transaction = connection.transaction().unwrap();
+                insert_registration(&transaction, "active-one", 10, true);
+                insert_registration(&transaction, "active-two", 20, true);
+                transaction.commit().unwrap();
+            }
+            let transaction = connection.transaction().unwrap();
+            insert_registration(&transaction, "new-registration", 30, true);
+            assert!(enforce_scout_path_registration_limit(&transaction, 2, 0).is_err());
+            transaction.rollback().unwrap();
+            let complete_before_restart: i64 = connection
+                .query_row(
+                    "SELECT COUNT(*) FROM scout_path_registrations WHERE active=1 AND capture_complete=1",
+                    [],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(complete_before_restart, 2);
+        }
+        let mut connection = SignalStore::open_database_at(&path).unwrap();
+        let incomplete_after_restart: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM scout_path_registrations WHERE active=1 AND capture_complete=0",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(incomplete_after_restart, 2);
+        let preserved_samples: i64 = connection
+            .query_row("SELECT COUNT(*) FROM scout_path_samples", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(preserved_samples, 2);
+        let ids_before_retry: Vec<String> = connection
+            .prepare("SELECT decision_id FROM scout_path_registrations ORDER BY decision_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(ids_before_retry, vec!["active-one", "active-two"]);
+        {
+            let transaction = connection.transaction().unwrap();
+            insert_registration(&transaction, "new-registration", 30, true);
+            enforce_scout_path_registration_limit(&transaction, 2, 0).unwrap();
+            transaction.commit().unwrap();
+        }
+        let ids_after_retry: Vec<String> = connection
+            .prepare("SELECT decision_id FROM scout_path_registrations ORDER BY decision_id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert_eq!(ids_after_retry, vec!["active-two", "new-registration"]);
         drop(connection);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));

@@ -24,8 +24,8 @@ ModuleRegistry.registerModules([
 ]);
 
 const moneyFormatter = new Intl.NumberFormat(undefined, {
-  minimumFractionDigits: 2,
-  maximumFractionDigits: 2,
+  minimumFractionDigits: 3,
+  maximumFractionDigits: 3,
 });
 const quoteCurrency = (symbol: string) => symbol.split('-')[1] ?? '';
 
