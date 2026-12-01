@@ -106,6 +106,7 @@ export type NetPnlMarker = {
 /** Source values are supplied by the caller; this component only lays out the bar. */
 export function InlineNetPnlBar({
   markers,
+  currentValue,
   min = -1,
   max = 1,
   breakevenAt,
@@ -113,6 +114,7 @@ export function InlineNetPnlBar({
   currentLabel = 'Close now unavailable',
 }: {
   markers: readonly NetPnlMarker[];
+  currentValue?: number;
   min?: number;
   max?: number;
   breakevenAt?: number;
@@ -124,7 +126,25 @@ export function InlineNetPnlBar({
   return (
     <div className="operator-net-pnl" aria-label={currentLabel}>
       <div className="operator-net-pnl__labels">
-        <span>{currentLabel}</span>
+        <span
+          className={
+            currentValue === undefined
+              ? undefined
+              : currentValue >= 0
+                ? 'is-positive'
+                : 'is-negative'
+          }
+          style={{
+            color:
+              currentValue === undefined
+                ? undefined
+                : currentValue >= 0
+                  ? '#35c49a'
+                  : '#ef7180',
+          }}
+        >
+          {currentLabel}
+        </span>
         <span>{breakevenLabel}</span>
       </div>
       <div
@@ -136,6 +156,23 @@ export function InlineNetPnlBar({
             .join(', ') || 'No sourced protection markers'
         }
       >
+        {currentValue !== undefined && Number.isFinite(currentValue) && (
+          <i
+            className={`operator-net-pnl__fill ${currentValue >= 0 ? 'is-positive' : 'is-negative'}`}
+            style={{
+              left: position(Math.min(0, currentValue)),
+              width: `${Math.abs(((currentValue - 0) / (max - min)) * 100)}%`,
+              position: 'absolute',
+              top: 0,
+              height: '100%',
+              borderRadius: 8,
+              backgroundColor: currentValue >= 0 ? '#35c49a' : '#ef7180',
+              opacity: 0.9,
+              zIndex: 0,
+            }}
+            aria-hidden="true"
+          />
+        )}
         {breakevenAt !== undefined && Number.isFinite(breakevenAt) && (
           <i
             className="operator-net-pnl__breakeven"

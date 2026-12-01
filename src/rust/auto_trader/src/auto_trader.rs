@@ -502,9 +502,9 @@ mod strategy_cleanup_integration_tests {
                 .unwrap_err(),
             "walk_forward_insufficient_samples: 1 outcomes; requires at least 3"
         );
-        assert_eq!(
-            profile.walk_forward_evidence_by_regime["trend"].sample_count,
-            1
+        assert!(
+            profile.walk_forward_evidence_by_regime.is_empty(),
+            "unvalidated v2 aggregates remain profile-level diagnostics and do not publish exact regime/direction strict evidence"
         );
 
         let _ = std::fs::remove_file(&learning_path);

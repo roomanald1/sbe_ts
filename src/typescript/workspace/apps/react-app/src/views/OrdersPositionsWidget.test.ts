@@ -551,14 +551,14 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.doesNotMatch(html, /—\s*<small> entry<\/small>/);
     assert.match(html, /class="operator-net-pnl"/);
     assert.match(html, /net return unavailable/);
-    assert.match(html, /Net breakeven unavailable/);
+    assert.match(html, /Break-even price unavailable/);
     assert.match(html, /Net unrealised/);
     assert.match(html, /Protection exceptions/);
     assert.match(html, /<summary>Details<\/summary>/);
     assert.match(html, /Entry notional/);
     assert.match(
       html,
-      /No unique canonical trade ID match; symbol-only match withheld/,
+      /No exact Position Management trade identity linked; symbol-only match withheld/,
     );
     assert.match(html, /Holding duration/);
     assert.match(html, /Symbol \/ strategy[\s\S]*?BTC-USDT \/ trend-50-200/);
@@ -605,6 +605,7 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
         quote_currency: 'USDT',
         entry_value_usd: 35,
         entry_value_quote: 35,
+        breakeven_price: 100.16,
         executable_close_side: 'bid',
         executable_mark: 100.32,
         mark_age_ms: 250,
@@ -640,8 +641,10 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     const html = render({ ...emptyState, positions: [row] });
     assert.match(html, /\$35\.00<small> entry<\/small>/);
     assert.match(html, /PM trailing-stop/);
-    assert.match(html, /Close now \+0\.32% · \$0\.08/);
-    assert.match(html, /Net breakeven 0\.000%/);
+    assert.match(html, /Close now \+0\.32% · \+\$0\.08/);
+    assert.match(html, /operator-net-pnl__fill is-positive/);
+    assert.match(html, /background-color:#35c49a/);
+    assert.match(html, /Break-even 100\.16 USDT/);
     assert.match(
       html,
       /Executable mark[\s\S]*?bid 100\.32 USDT · 250 ms old · mark-123/,
@@ -655,6 +658,21 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
       /Gross \/ net unrealised[\s\S]*?0\.112 USDT \/ 0\.08 USDT \(\$0\.08\)/,
     );
     assert.match(html, /Protection exception[\s\S]*?active/);
+    const negativeHtml = render({
+      ...emptyState,
+      positions: [
+        {
+          ...row,
+          operationalPosition: {
+            ...row.operationalPosition!,
+            net_edge_vs_breakeven_percent: -0.18,
+            net_unrealized_usd: -0.004,
+          },
+        },
+      ],
+    });
+    assert.match(negativeHtml, /operator-net-pnl__fill is-negative/);
+    assert.match(negativeHtml, /background-color:#ef7180/);
     assert.match(
       html,
       /Exit fee schedule evidence[\s\S]*?ledger pex-ledger-4 through 812 · pex-fees-epoch-7 \/ 799 \/ fee-schedule-record-22/,
@@ -754,7 +772,8 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
 
     assert.match(html, /\$3\.50<small> entry<\/small>/);
     assert.match(html, /Executable mark unavailable · net return unavailable/);
-    assert.match(html, /Net breakeven unavailable/);
+    assert.match(html, /Break-even price unavailable/);
+    assert.doesNotMatch(html, /Retry Position Management/);
     assert.match(html, /gross exposure[\s\S]*?—/i);
     assert.match(
       html,

@@ -18,6 +18,8 @@ import { insightsFetch } from '../insights_rsocket';
 import { paperExchangeFetch } from '../paper_exchange_api';
 import { autoTraderRpc } from '../auto_trader_rsocket';
 
+const AUTO_TRADER_REFRESH_MS = 10_000;
+
 type LedgerLifecycleIdentity = {
   schema_version?: number | null;
   opportunity_id?: string | null;
@@ -1572,9 +1574,11 @@ export class AutoTraderOutcomesModel {
       this.autoTraderSnapshotAt = Date.now();
       this.scheduleRefresh();
     });
+    // Refresh the executable PM marks automatically even when either stream
+    // is quiet or disconnected; the stream subscriptions still refresh sooner.
     this.timer = setInterval(() => {
       if (this.consumers > 0) void this.refresh();
-    }, 30_000);
+    }, AUTO_TRADER_REFRESH_MS);
     void Promise.all([waitForAutoTraderSnapshot(), waitForPositionSnapshot()])
       .then(() => {
         if (this.consumers > 0) void this.refresh();

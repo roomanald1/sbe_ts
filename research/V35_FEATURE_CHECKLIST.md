@@ -4,6 +4,10 @@ Audit baseline: started 2026-11-30 10:14 UTC; repository HEAD `665878e1259ecb366
 
 Refined baseline: **713 unique checklist rows**: 705 approved completion requirements, 2 proposed, 4 deferred, 1 unresolved scope question and 1 audit rule (outside the delivery denominator). The prior 286 rows are retained; 426 additional approved items were made independently verifiable.
 
+## Approved capital-allocation amendment — 2026-12-01
+
+Paper may use progressively sized exploratory capital from the outset when current Strategy eligibility, signal quality and existing hard risk limits permit it. Full resolver-backed rolling-origin certification, independent folds, source/cost completeness and untouched 28/30-day validation remain prerequisites for fully validated trading, not for every bounded allocation. Extend the existing Learning/profile confidence, net-after-cost feedback, exploratory sizing and shared allocation pool; do not add maturity tiers, strategy-specific budget tables or a parallel validator. Allocation must grow or contract continuously with actual net outcomes and uncertainty, effective independent observations, observed date clusters, freshness, execution quality, drawdown/downside, regime and competing portfolio risk. Calendar uptime and missing observation days cannot manufacture confidence. Historical training evidence persists across restart; chronological holdout membership remains strict. Positive and negative profiles compete by uncertainty-adjusted net portfolio value, not win rate alone; win rate, average win/loss and profit factor are correlated summaries of the same return distribution and must not be double-counted. Natural market evidence and Paper runtime acceptance remain separate gates.
+
 ## Coordinator offline verification checkpoint — 2026-11-30 21:37 UTC
 
 - Fixed strict-versus-exploratory selection classification: strategy candidates lacking the resolver-backed strict certificate must pass the existing bounded exploratory gates. Updated the priority fixture to meet the existing 0.30 score floor; no production threshold or risk gate was relaxed. `signal_selection_behavior_tests` passes 6/6, `legacy_metrics_select_only_bounded_exploration_without_full_certificate` 1/1, and `signal_execution_budget_tests` 28/28.
@@ -231,7 +235,7 @@ The ranges intentionally cross-reference shared evidence once; they do not dupli
 
 ## 4. Exploratory trading, cooldown and information value
 
-- [ ] **EX-01 [EXPLICIT, M1/M14]** Permit only bounded, evidence-led exploratory exceptions; preserve hard safety limits and separate exploratory from production capital/outcomes.
+- [ ] **EX-01 [EXPLICIT, M1/M14]** Permit continuously sized Paper exploration from the outset when justified by signal and available evidence; retain the configured exploratory/operator ceiling and all hard safety gates, and keep exploratory outcomes distinct from fully validated trading.
 - [ ] **EX-02 [EXPLICIT, M8]** Reuse opportunity episode identity and distinguish emergence, continuation, invalidation and reset.
 - [ ] **EX-03 [EXPLICIT, M8]** Prevent repeated exploration of unchanged opportunities and quantify duplicated evidence and avoided costs.
 - [ ] **EX-04 [EXPLICIT, M8]** Evaluate the existing 2-minute post-stop cooldown and meaningful reset criteria empirically; do not increase it arbitrarily.
@@ -378,11 +382,11 @@ The ranges intentionally cross-reference shared evidence once; they do not dupli
 
 ## 13. Autonomous capital allocation
 
-- [ ] **CA-01 [EXPLICIT, M5]** Rank opportunities by net edge, confidence, incremental risk, capital/time efficiency and information value.
-- [ ] **CA-02 [EXPLICIT, M5]** Allocate the shared eligible pool across strategies/symbols/horizons, not independent permanent strategy budgets; strict opportunities receive priority where validated.
-- [ ] **CA-03 [EXPLICIT, M5]** Separate production and exploratory budgets, retain justified idle cash, and reduce/suspend negative-edge allocation while preserving useful scouting.
+- [ ] **CA-01 [EXPLICIT, M5]** Rank competing opportunities by uncertainty-adjusted net expectancy after costs, statistical confidence, effective independent samples, observed outcome days, execution quality and downside risk. Use win rate, average win/loss and profit factor as one coherent return distribution, not independent additive rewards.
+- [ ] **CA-02 [EXPLICIT, M5]** Allocate the existing shared eligible pool across strategies/symbols/horizons using evidence-responsive utility and the existing correlation-aware risk controls; no fixed maturity tiers, permanent strategy budgets or independent parallel pool.
+- [ ] **CA-03 [EXPLICIT, M5]** Allow small bounded exploratory allocations before full certification; progressively increase or decrease capital from Learning evidence and observed success, retain justified idle cash, and reduce or suspend deteriorating/negative net-edge opportunities while preserving useful scouting.
 - [ ] **CA-04 [EXPLICIT, M5]** Reconcile deployable funds, balances, reservations, liquidity and hard risk headroom; atomically reserve and release on fills/cancel/close/restart.
-- [ ] **CA-05 [EXPLICIT, M5]** Recycle released capital and rank competing opportunities by marginal expected net portfolio benefit per capital/time with uncertainty, covariance, costs and drawdown.
+- [ ] **CA-05 [EXPLICIT, M5]** Recycle released capital and rank competing opportunities by marginal expected net portfolio benefit per capital/time with uncertainty, covariance/correlation, execution costs and drawdown; stronger evidence can compound allocation only within operator hard limits.
 - [ ] **CA-06 [EXPLICIT, M5]** Avoid switching existing positions unless expected benefit exceeds cost/risk.
 - [ ] **CA-07 [EXPLICIT, M5]** Show base/effective budgets, multipliers, utilisation, reservations, deployable idle funds, idle reasons, marginal opportunity value, ranking, eligibility and rejection rationale.
 - [ ] **CA-08 [EXPLICIT, M5]** Compare against fixed allocation on total-capital net/risk-adjusted return, drawdown, turnover, time-weighted use and avoidable idle funds; prove utilization did not merely raise exposure.
@@ -391,12 +395,12 @@ The ranges intentionally cross-reference shared evidence once; they do not dupli
 ## 14. Position sizing, volatility, liquidity and supported leverage constraints
 
 - [ ] **PS-01 [EXPLICIT, M5]** Trace sizing defaults, exploratory notional, minimum order/dust, rounding, balances, cap precedence and atomic reservations/releases.
-- [ ] **PS-02 [EXPLICIT, M5]** Size/rank by edge, uncertainty, evidence independence/freshness, execution, drawdown, utilization and correlation with bounded smooth changes.
+- [ ] **PS-02 [EXPLICIT, M5]** Size/rank continuously by net expectancy, win/loss payoff distribution, profit factor consistency, effective sample size, actual observation-day coverage, statistical uncertainty, evidence freshness, fill/cost quality, drawdown/downside, regime, shared-pool competition and portfolio correlation. Missing days do not erase persisted samples or count as observations; elapsed time alone cannot increase sizing.
 - [ ] **PS-03 [DERIVED, I]** Enforce venue collateral, instrument precision, liquidity, supported leverage and portfolio hard limits before reservation and again before execution.
 - [ ] **PS-04 [EXPLICIT, M9]** Calculate covariance risk from signed exposure and volatility; monitor gross/net/long/short exposure and concentration.
 - [ ] **PS-05 [EXPLICIT, M9]** Use robust correlation estimates and conservative stale/sparse fallbacks; stress correlation/hedge breakdown and account for hedge costs/funding/borrowing.
-- [ ] **PS-06 [EXPLICIT, M9]** Distinguish return/exposure correlations from independent evidence; overlapping windows/common events affect effective samples.
-- [ ] **PS-07 [EXPLICIT, M9]** Integrate validated cluster risk in ranking/sizing/allocation without blanket correlation rejection; defer continuous covariance optimization unless supported.
+- [ ] **PS-06 [EXPLICIT, M9]** Distinguish return/exposure correlations from independent evidence; overlapping windows/common events affect effective samples, and Learning confidence/state survives downtime and restart without fabricating missing periods.
+- [ ] **PS-07 [EXPLICIT, M9]** Integrate the existing validated cluster/correlation risk in shared-pool ranking and sizing without blanket correlation rejection; preserve full chronological holdout integrity and defer unsupported continuous covariance optimization.
 - [ ] **PS-08 [EXPLICIT, U6]** Display binding constraints and unknowns by venue/account without presenting proposed amount as committed capital.
 
 ## 15. Portfolio correlation, concentration and exposure risk

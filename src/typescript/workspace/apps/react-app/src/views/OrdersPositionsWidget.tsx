@@ -2,7 +2,6 @@ import { useEffect, useMemo, useState } from 'react';
 import {
   CompactTable,
   ExpandableDetails,
-  InlineNetPnlBar,
   OperatorMetricStrip,
   OperatorPanel,
   OperatorTabBar,
@@ -64,6 +63,9 @@ function money(value: unknown, currency = 'USD'): string {
     maximumFractionDigits: Math.abs(value) >= 100 ? 0 : 2,
   }).format(value);
 }
+function signedMoney(value: unknown): string {
+  return finite(value) ? `${value > 0 ? '+' : ''}${money(value)}` : unavailable;
+}
 function duration(from: unknown, to: number): string {
   if (!finite(from) || from <= 0 || from > to) return unavailable;
   const seconds = Math.floor((to - from) / 1_000);
@@ -72,6 +74,13 @@ function duration(from: unknown, to: number): string {
     : seconds >= 60
       ? `${Math.floor(seconds / 60)}m`
       : `${seconds}s`;
+}
+function underlyingQuantity(position: AutoTraderOutcome): string {
+  const quantity =
+    position.operationalPosition?.quantity ??
+    position.remainingQuantity ??
+    position.quantity;
+  return finite(quantity) ? number(Math.abs(quantity), 6) : unavailable;
 }
 function stamp(value: unknown): string {
   return finite(value) && value > 0
@@ -133,6 +142,137 @@ function usesSignalManagedExits(position: AutoTraderOutcome): boolean {
   );
 }
 
+type PositionPnlMarker = {
+  label: string;
+  value: number;
+  kind: 'stop' | 'target' | 'dynamic' | 'current';
+};
+
+function PositionNetPnlBar({
+  markers,
+  currentValue,
+  min,
+  max,
+  currentLabel,
+  breakevenAt,
+  breakevenLabel,
+}: {
+  markers: readonly PositionPnlMarker[];
+  currentValue?: number;
+  min: number;
+  max: number;
+  currentLabel: string;
+  breakevenAt?: number;
+  breakevenLabel: string;
+}) {
+  const position = (value: number) =>
+    `${Math.max(0, Math.min(100, ((value - min) / (max - min)) * 100))}%`;
+  const markerColor = (kind: PositionPnlMarker['kind']) =>
+    kind === 'stop'
+      ? '#ef7180'
+      : kind === 'target'
+        ? '#35c49a'
+        : kind === 'dynamic'
+          ? '#e8aa35'
+          : '#fff';
+  return (
+    <div className="operator-net-pnl" aria-label={currentLabel}>
+      <div className="operator-net-pnl__labels">
+        <span
+          style={{
+            color:
+              currentValue === undefined
+                ? '#e5a53a'
+                : currentValue >= 0
+                  ? '#35c49a'
+                  : '#ef7180',
+          }}
+        >
+          {currentLabel}
+        </span>
+        <span>{breakevenLabel}</span>
+      </div>
+      <div
+        className="operator-net-pnl__track"
+        role="img"
+        aria-label={
+          markers
+            .map((marker) => `${marker.label} ${marker.value.toFixed(2)}%`)
+            .join(', ') || 'No sourced protection markers'
+        }
+        style={{
+          position: 'relative',
+          height: 8,
+          margin: '4px 3px',
+          background: '#343d43',
+          borderRadius: 8,
+        }}
+      >
+        {finite(currentValue) && (
+          <i
+            className={`operator-net-pnl__fill ${currentValue >= 0 ? 'is-positive' : 'is-negative'}`}
+            style={{
+              left: position(Math.min(0, currentValue)),
+              width: `${Math.abs(currentValue / (max - min)) * 100}%`,
+              position: 'absolute',
+              top: 0,
+              height: '100%',
+              borderRadius: 8,
+              backgroundColor: currentValue >= 0 ? '#35c49a' : '#ef7180',
+              opacity: 0.9,
+              zIndex: 0,
+            }}
+            aria-hidden="true"
+          />
+        )}
+        {finite(breakevenAt) && (
+          <i
+            className="operator-net-pnl__breakeven"
+            style={{
+              left: position(breakevenAt),
+              position: 'absolute',
+              top: -3,
+              width: 2,
+              height: 14,
+              backgroundColor: '#9dbce1',
+              zIndex: 2,
+            }}
+            title="Net breakeven"
+          />
+        )}
+        {markers.map((marker) => (
+          <i
+            key={`${marker.kind}:${marker.label}`}
+            className={`operator-net-pnl__marker is-${marker.kind}`}
+            style={{
+              left: position(marker.value),
+              position: 'absolute',
+              top: -3,
+              width: 2,
+              height: 14,
+              backgroundColor: markerColor(marker.kind),
+              zIndex: 2,
+            }}
+            title={`${marker.label} entry-price move ${marker.value >= 0 ? '+' : ''}${marker.value.toFixed(2)}%`}
+          />
+        ))}
+      </div>
+      <div className="operator-net-pnl__legend">
+        {markers.map((marker) => (
+          <span
+            key={`${marker.kind}:${marker.label}`}
+            className={`is-${marker.kind}`}
+          >
+            <i style={{ backgroundColor: markerColor(marker.kind) }} />
+            {marker.label} {marker.value >= 0 ? '+' : ''}
+            {marker.value.toFixed(2)}%
+          </span>
+        ))}
+      </div>
+    </div>
+  );
+}
+
 function netBar(position: AutoTraderOutcome, stale = false) {
   const operational = position.operationalPosition;
   const returnPercent = operational?.net_edge_vs_breakeven_percent;
@@ -168,23 +308,26 @@ function netBar(position: AutoTraderOutcome, stale = false) {
     ? `Executable ${operational?.executable_close_side ?? 'close'} ${number(mark, 6)} ${operational?.quote_currency ?? position.pnlQuoteCurrency}`
     : operational
       ? 'Executable mark unavailable'
-      : 'No exact PM operational identity linked';
+      : 'No exact PM identity linked';
   const currentLabel = finite(returnPercent)
-    ? `Close now ${returnPercent >= 0 ? '+' : ''}${number(returnPercent, 3)}% · ${money(operational?.net_unrealized_usd)}`
+    ? `Close now ${returnPercent >= 0 ? '+' : ''}${number(returnPercent, 3)}% · ${signedMoney(operational?.net_unrealized_usd)}`
     : `${markLabel} · net return unavailable`;
   return (
-    <InlineNetPnlBar
-      min={-maxAbs}
-      max={maxAbs}
-      currentLabel={stale ? `${currentLabel} · stale snapshot` : currentLabel}
-      breakevenAt={finite(returnPercent) ? 0 : undefined}
-      breakevenLabel={
-        finite(returnPercent)
-          ? 'Net breakeven 0.000%'
-          : 'Net breakeven unavailable'
-      }
-      markers={[...markers]}
-    />
+    <div className="orders-position-net-bar">
+      <PositionNetPnlBar
+        min={-maxAbs}
+        max={maxAbs}
+        currentValue={finite(returnPercent) ? returnPercent : undefined}
+        currentLabel={stale ? `${currentLabel} · stale snapshot` : currentLabel}
+        breakevenAt={finite(returnPercent) ? 0 : undefined}
+        breakevenLabel={
+          finite(operational?.breakeven_price)
+            ? `Break-even ${number(operational.breakeven_price, 6)} ${operational?.quote_currency ?? position.pnlQuoteCurrency}`
+            : 'Break-even price unavailable'
+        }
+        markers={[...markers]}
+      />
+    </div>
   );
 }
 
@@ -315,19 +458,65 @@ function OpenRowDetails({
         <div>
           <dt>Decision / opportunity / episode / trade</dt>
           <dd>
-            {value(position.decisionId)} /{' '}
-            {value(position.opportunityId ?? lifecycle?.opportunity_id)} /{' '}
-            {value(position.episodeId ?? lifecycle?.episode_id)} /{' '}
-            {value(position.tradeId ?? lifecycle?.trade_id)}
+            <details className="orders-position-id-details">
+              <summary>IDs…</summary>
+              <span
+                title={[
+                  position.decisionId,
+                  position.opportunityId ?? lifecycle?.opportunity_id,
+                  position.episodeId ?? lifecycle?.episode_id,
+                  position.tradeId ?? lifecycle?.trade_id,
+                  operational?.position_identity,
+                ]
+                  .filter(Boolean)
+                  .join('\n')}
+              >
+                {[
+                  position.decisionId,
+                  position.opportunityId ?? lifecycle?.opportunity_id,
+                  position.episodeId ?? lifecycle?.episode_id,
+                  position.tradeId ?? lifecycle?.trade_id,
+                  operational?.position_identity,
+                ]
+                  .filter(
+                    (id): id is string =>
+                      typeof id === 'string' && id.length > 0,
+                  )
+                  .map((id) => id.slice(0, 10) + '…')
+                  .join(' · ') || unavailable}
+              </span>
+              <button
+                type="button"
+                aria-label="Copy full position IDs"
+                title="Copy full IDs"
+                onClick={() => {
+                  const ids = [
+                    position.decisionId,
+                    position.opportunityId ?? lifecycle?.opportunity_id,
+                    position.episodeId ?? lifecycle?.episode_id,
+                    position.tradeId ?? lifecycle?.trade_id,
+                    operational?.position_identity,
+                  ].filter(
+                    (id): id is string =>
+                      typeof id === 'string' && id.length > 0,
+                  );
+                  void navigator.clipboard?.writeText(ids.join('\n'));
+                }}
+              >
+                Copy
+              </button>
+            </details>
           </dd>
         </div>
         <div>
           <dt>Operational position identity</dt>
           <dd>
-            {value(operational?.position_identity)} ·{' '}
+            {typeof operational?.position_identity === 'string'
+              ? `${operational.position_identity.slice(0, 12)}…`
+              : unavailable}{' '}
             {operational
               ? `${state.operationalSummary?.stale ? 'Stale · ' : ''}Captured ${stamp(state.operationalSummary?.capturedAtMs)}`
-              : 'No unique canonical trade ID match; symbol-only match withheld'}
+              : 'No exact Position Management trade identity linked; symbol-only match withheld'}
           </dd>
         </div>
         <div>
@@ -605,7 +794,7 @@ function OpenPositionsTable({
             direction={sort.direction}
             onSort={() => onSort?.('holding')}
           />
-          <th scope="col">Net vs breakeven</th>
+          <th scope="col">Close now / protection</th>
           <th scope="col">Mode</th>
         </tr>
       </thead>
@@ -641,6 +830,11 @@ function OpenPositionsTable({
                 <>
                   {money(position.operationalPosition.entry_value_usd)}
                   <small> entry</small>
+                  <br />
+                  <small>
+                    {underlyingQuantity(position)}{' '}
+                    {position.symbol.split(/[-/]/)[0]}
+                  </small>
                 </>
               ) : finite(position.operationalPosition?.entry_value_quote) ? (
                 <>
@@ -650,11 +844,21 @@ function OpenPositionsTable({
                       position.pnlQuoteCurrency,
                   )}
                   <small> entry</small>
+                  <br />
+                  <small>
+                    {underlyingQuantity(position)}{' '}
+                    {position.symbol.split(/[-/]/)[0]}
+                  </small>
                 </>
               ) : finite(position.entryNotionalUsd) ? (
                 <>
                   {money(position.entryNotionalUsd)}
                   <small> entry</small>
+                  <br />
+                  <small>
+                    {underlyingQuantity(position)}{' '}
+                    {position.symbol.split(/[-/]/)[0]}
+                  </small>
                 </>
               ) : (
                 unavailable

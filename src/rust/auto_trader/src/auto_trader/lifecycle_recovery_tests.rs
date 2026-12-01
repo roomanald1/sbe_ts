@@ -2321,6 +2321,9 @@ async fn selected_entry_exit_outbox_and_sqlite_restart_keep_one_lifecycle() {
         isolated_settings.last_signal_at.clear();
         isolated_settings.last_signal_direction.clear();
         isolated_settings.last_signal_strength.clear();
+        // This fixture measures event-reservation identity. Do not inherit an
+        // unrelated temporary post-loss floor from the preceding lifecycle.
+        isolated_settings.entry_floor_lift_until_ms.clear();
         let isolated_state = benchmark_fixture_state(
             isolated_settings,
             "exploratory-event-eligibility",
@@ -2346,6 +2349,11 @@ async fn selected_entry_exit_outbox_and_sqlite_restart_keep_one_lifecycle() {
                     "bearish".to_owned()
                 } else {
                     "bullish".to_owned()
+                };
+                signal.score = if signal.direction == "bearish" {
+                    -signal.score.abs()
+                } else {
+                    signal.score.abs()
                 };
                 decision["live_worker_event_id"] = serde_json::json!(
                     "strategy-insight:v1:insights-event:v1:sha256:direction-reset"
@@ -2633,19 +2641,13 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     state.settings_path = unique_path("real-pm-auto-trader");
     state.dated_carry_path = unique_path("real-pm-carry");
     let sqlite_path = state.settings_path.clone();
-    let (mut dashboard, _, trailing_profile_parameters) =
-        versioned_trailing_lifecycle_dashboard(
-            fixture_index,
-            "real-pm-source-700101",
-            paper_clock.load(Ordering::Acquire),
-        );
-    let mut policy = exit_profile_policy(
-        "BTC-USDT",
-        "live-momentum",
-        0.50,
-        0.80,
-        current_time_ms(),
+    let (mut dashboard, _, trailing_profile_parameters) = versioned_trailing_lifecycle_dashboard(
+        fixture_index,
+        "real-pm-source-700101",
+        paper_clock.load(Ordering::Acquire),
     );
+    let mut policy =
+        exit_profile_policy("BTC-USDT", "live-momentum", 0.50, 0.80, current_time_ms());
     // Match the production profile adapter: stored learned parameters and
     // profile-bound exit policy values are overlaid on Strategy's bounded
     // parameter set before its identity is calculated and consumed.
@@ -2658,11 +2660,8 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         &BTreeMap::new(),
         None,
     );
-    let trailing_profile_id = strategy::profile_id(
-        "BTC-USDT",
-        "live-momentum",
-        &trailing_profile_parameters,
-    );
+    let trailing_profile_id =
+        strategy::profile_id("BTC-USDT", "live-momentum", &trailing_profile_parameters);
     let active_learning_profile = strategy::StrategyProfile {
         profile_id: trailing_profile_id.clone(),
         version: 1,
@@ -2721,7 +2720,8 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         })
         .expect("AutoTrader snapshot resolution stores the Learning-generated certificate");
     assert!(
-        exact_evidence.last_sample_timestamp_ms > dashboard.best[0].timestamp.saturating_sub(86_400_000),
+        exact_evidence.last_sample_timestamp_ms
+            > dashboard.best[0].timestamp.saturating_sub(86_400_000),
         "producer latest sample {} must be inside the unchanged 24h evidence-age bound around signal {}",
         exact_evidence.last_sample_timestamp_ms,
         dashboard.best[0].timestamp
@@ -2758,7 +2758,10 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         ))
         .expect("Learning exact context key is stored");
     let lineage = handoff_evidence.validation_lineage.as_ref().unwrap();
-    assert_eq!(lineage.profile_id.as_deref(), Some(trailing_profile_id.as_str()));
+    assert_eq!(
+        lineage.profile_id.as_deref(),
+        Some(trailing_profile_id.as_str())
+    );
     assert_eq!(lineage.profile_version, Some(1));
     assert_eq!(lineage.market_regime.as_deref(), Some("trend"));
     assert_eq!(lineage.direction.as_deref(), Some("long"));
@@ -2781,7 +2784,8 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         .unwrap()
         .insert("live_worker_decision".into(), serde_json::json!("enter"));
     assert_eq!(
-        dashboard.best[0].strategy_decision.as_ref().unwrap()["strategy_walk_forward"]["validationLineage"]["sourceCertificateId"],
+        dashboard.best[0].strategy_decision.as_ref().unwrap()["strategy_walk_forward"]["validationLineage"]
+            ["sourceCertificateId"],
         certificate_id
     );
     let strict_rejection = super::strict_strategy_entry_rejection(
@@ -4137,11 +4141,12 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     barrier_worker = Some(restarted_barrier_worker);
     market_mark_poller = Some(restarted_market_mark_poller);
     tokio::time::sleep(Duration::from_millis(20)).await;
-    let (mut duplicate_dashboard, _, mut duplicate_parameters) = versioned_trailing_lifecycle_dashboard(
-        fixture_index,
-        "real-pm-source-700101",
-        paper_clock.load(Ordering::Acquire),
-    );
+    let (mut duplicate_dashboard, _, mut duplicate_parameters) =
+        versioned_trailing_lifecycle_dashboard(
+            fixture_index,
+            "real-pm-source-700101",
+            paper_clock.load(Ordering::Acquire),
+        );
     duplicate_parameters.extend(super::exit_protection_policy_parameters(&policy));
     duplicate_parameters = strategy::effective_parameter_values(
         Strategy::LiveMomentum,
@@ -4150,12 +4155,12 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         &BTreeMap::new(),
         None,
     );
-    let duplicate_profile_id = strategy::profile_id(
-        "BTC-USDT",
-        "live-momentum",
-        &duplicate_parameters,
-    );
-    let duplicate_decision = duplicate_dashboard.best[0].strategy_decision.as_mut().unwrap();
+    let duplicate_profile_id =
+        strategy::profile_id("BTC-USDT", "live-momentum", &duplicate_parameters);
+    let duplicate_decision = duplicate_dashboard.best[0]
+        .strategy_decision
+        .as_mut()
+        .unwrap();
     duplicate_decision["strategy_parameters"] = serde_json::json!(duplicate_parameters);
     duplicate_decision["learning_profile_id"] = serde_json::json!(duplicate_profile_id);
     duplicate_decision["learning_profile_version"] = serde_json::json!(1);

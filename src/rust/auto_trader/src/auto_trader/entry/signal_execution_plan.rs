@@ -49,6 +49,285 @@ fn learned_strategy_size_multiplier(outcomes: &LearningStats) -> f64 {
     )
 }
 
+/// A continuous multiplier for paper exploration. Realized profile-context
+/// returns are already net of execution costs, so the return distribution is
+/// the single source for win rate, average win/loss, profit factor, and net
+/// expectancy; those correlated summaries are not added together as separate
+/// rewards. Loss-side evidence remains binding as it ages, while positive
+/// evidence earns a larger multiplier only while it remains fresh.
+fn progressive_exploration_size_multiplier(
+    signal: &Signal,
+    settings: &Settings,
+    now_ms: u64,
+) -> f64 {
+    let baseline = MIN_SIGNAL_STRENGTH_SIZE_MULTIPLIER;
+    let Some(strategy) = signal.strategy.as_deref().and_then(Strategy::from_name) else {
+        return baseline;
+    };
+    let parameters = signal_strategy_parameters(signal);
+    let profile_id = strategy::profile_id(&signal.symbol, strategy.as_str(), &parameters);
+    let context_key = format!("{profile_id}|{}", market_context(signal));
+    let mut returns = settings
+        .recent_profile_context_returns
+        .get(&context_key)
+        .into_iter()
+        .flatten()
+        .filter_map(|(timestamp, value)| {
+            (*timestamp <= signal.timestamp
+                && *timestamp <= now_ms
+                && value.is_finite()
+                && *value >= -100.0)
+                .then_some((*timestamp, *value))
+        })
+        .collect::<Vec<_>>();
+    returns.sort_unstable_by_key(|(timestamp, _)| std::cmp::Reverse(*timestamp));
+    returns.truncate(64);
+    if !returns.is_empty() {
+        let mut daily = BTreeMap::<u64, Vec<f64>>::new();
+        for (timestamp, value) in returns {
+            daily.entry(timestamp / 86_400_000).or_default().push(value);
+        }
+        let daily_returns = daily
+            .into_values()
+            .map(|values| values.iter().sum::<f64>() / values.len() as f64)
+            .collect::<Vec<_>>();
+        if daily_returns.iter().any(|value| !value.is_finite()) {
+            return 0.0;
+        }
+        let positive_count = daily_returns.iter().filter(|value| **value > 0.0).count();
+        let wins = daily_returns
+            .iter()
+            .filter(|value| **value > 0.0)
+            .collect::<Vec<_>>();
+        let losses = daily_returns
+            .iter()
+            .filter(|value| **value < 0.0)
+            .collect::<Vec<_>>();
+        let win_rate = positive_count as f64 / daily_returns.len() as f64;
+        let average_win = if wins.is_empty() {
+            0.0
+        } else {
+            wins.iter().map(|value| **value).sum::<f64>() / wins.len() as f64
+        };
+        let average_loss = if losses.is_empty() {
+            0.0
+        } else {
+            -losses.iter().map(|value| **value).sum::<f64>() / losses.len() as f64
+        };
+        let gross_wins = wins.iter().map(|value| **value).sum::<f64>();
+        let gross_losses = losses.iter().map(|value| value.abs()).sum::<f64>();
+        let profit_factor = if gross_losses > 0.0 {
+            gross_wins / gross_losses
+        } else if gross_wins > 0.0 {
+            f64::INFINITY
+        } else {
+            0.0
+        };
+        // This identity is the one net expectancy estimate; win rate,
+        // average win/loss, and profit factor are diagnostics of the same
+        // samples and must not be counted as independent evidence.
+        let net_expectancy = win_rate * average_win - (1.0 - win_rate) * average_loss;
+        if !net_expectancy.is_finite()
+            || (!profit_factor.is_finite() && gross_losses > 0.0)
+            || (net_expectancy > 0.0 && profit_factor < 1.0)
+            || (net_expectancy < 0.0 && profit_factor > 1.0)
+        {
+            return 0.0;
+        }
+        let mean = daily_returns.iter().sum::<f64>() / daily_returns.len() as f64;
+        let variance = daily_returns
+            .iter()
+            .map(|value| (value - mean).powi(2))
+            .sum::<f64>()
+            / daily_returns.len() as f64;
+        let standard_error = (variance / daily_returns.len() as f64).sqrt();
+        let uncertainty_adjusted_edge = net_expectancy - 1.645 * standard_error;
+        let mut equity = 1.0_f64;
+        let mut peak = equity;
+        let mut drawdown = 0.0_f64;
+        for daily_return in &daily_returns {
+            equity *= (1.0 + daily_return / 100.0).max(0.0);
+            peak = peak.max(equity);
+            if peak > 0.0 {
+                drawdown = drawdown.max((peak - equity) / peak * 100.0);
+            }
+        }
+        let downside = average_loss.max(drawdown);
+        let risk_scale = (downside + standard_error).max(0.01);
+        let confidence = daily_returns.len() as f64 / (daily_returns.len() as f64 + 2.0);
+        let freshness = returns_freshness(
+            signal,
+            signal.timestamp,
+            returns_latest_timestamp(settings, &context_key, signal.timestamp),
+        );
+        let edge_scale = if uncertainty_adjusted_edge > 0.0 {
+            baseline
+                + (1.0 - baseline)
+                    * (uncertainty_adjusted_edge / risk_scale * confidence * freshness)
+                        .clamp(0.0, 1.0)
+        } else {
+            // Negative evidence remains binding as it ages; downtime cannot
+            // decay a losing profile back into a larger cold-start allocation.
+            baseline * (1.0 + uncertainty_adjusted_edge / risk_scale).clamp(0.0, 1.0)
+        };
+        return apply_execution_quality(edge_scale, signal, settings);
+    }
+
+    // A source-backed exact-profile Learning row can support a continuous
+    // increase before a complete walk-forward certificate exists. Incomplete
+    // history, cost, or search coverage and invalid chronology never improve
+    // sizing; they leave ordinary bounded cold-start exploration available.
+    let Some(evidence_value) = signal
+        .strategy_decision
+        .as_ref()
+        .and_then(|decision| decision.get("strategy_walk_forward"))
+    else {
+        return apply_execution_quality(baseline, signal, settings);
+    };
+    let Ok(evidence) =
+        serde_json::from_value::<strategy::StrategyWalkForwardEvidence>(evidence_value.clone())
+    else {
+        return apply_execution_quality(baseline, signal, settings);
+    };
+    if !matches!(
+        evidence.evidence_scope,
+        strategy::StrategyWalkForwardEvidenceScope::ExactProfileUnconditioned
+            | strategy::StrategyWalkForwardEvidenceScope::ExactProfileRegime
+    ) || evidence.history_coverage != strategy::StrategyWalkForwardCoverage::Complete
+        || evidence.cost_coverage != strategy::StrategyWalkForwardCoverage::Complete
+        || evidence.search_family_coverage != strategy::StrategyWalkForwardCoverage::Complete
+        || evidence.sample_count == 0
+        || evidence.window_count == 0
+        || evidence.last_sample_timestamp_ms == 0
+        || evidence.last_sample_timestamp_ms >= signal.timestamp
+        || evidence.last_sample_timestamp_ms > now_ms
+    {
+        return apply_execution_quality(baseline, signal, settings);
+    }
+    if let Some(lineage) = evidence.validation_lineage.as_ref() {
+        let direction = if signal.direction == "bullish" {
+            "long"
+        } else {
+            "short"
+        };
+        if lineage.profile_id.as_deref() != Some(profile_id.as_str())
+            || lineage.profile_version
+                != signal
+                    .strategy_decision
+                    .as_ref()
+                    .and_then(|decision| decision.get("learning_profile_version"))
+                    .and_then(serde_json::Value::as_u64)
+            || lineage.market_regime != signal.market_regime
+            || lineage.direction.as_deref() != Some(direction)
+        {
+            return apply_execution_quality(baseline, signal, settings);
+        }
+    }
+    let (Some(net_edge), Some(effective_n), Some(positive_rate)) = (
+        evidence.average_net_return_percent,
+        evidence.effective_sample_size,
+        evidence.positive_net_rate,
+    ) else {
+        return apply_execution_quality(baseline, signal, settings);
+    };
+    if !net_edge.is_finite()
+        || !effective_n.is_finite()
+        || effective_n <= 0.0
+        || effective_n > evidence.sample_count as f64
+        || !positive_rate.is_finite()
+        || !(0.0..=1.0).contains(&positive_rate)
+    {
+        return apply_execution_quality(baseline, signal, settings);
+    }
+    let interval_width = match (
+        evidence.expectancy_ci_low_percent,
+        evidence.expectancy_ci_high_percent,
+    ) {
+        (Some(low), Some(high)) if low.is_finite() && high.is_finite() && low <= high => high - low,
+        _ => return apply_execution_quality(baseline, signal, settings),
+    };
+    let downside = evidence
+        .downside_loss_percent
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or(0.0);
+    let drawdown = evidence
+        .max_drawdown_percent
+        .filter(|value| value.is_finite() && *value >= 0.0)
+        .unwrap_or(0.0);
+    let risk_scale = (downside + drawdown + interval_width / 3.29).max(0.01);
+    let freshness = returns_freshness(signal, signal.timestamp, evidence.last_sample_timestamp_ms);
+    let confidence = (effective_n / (effective_n + 2.0) * evidence.window_count as f64
+        / (evidence.window_count as f64 + 2.0))
+        .sqrt()
+        * freshness;
+    let multiplier = if net_edge > 0.0 {
+        baseline + (1.0 - baseline) * (net_edge / risk_scale * confidence).clamp(0.0, 1.0)
+    } else {
+        baseline * (1.0 + net_edge / risk_scale).clamp(0.0, 1.0)
+    };
+    apply_execution_quality(multiplier, signal, settings)
+}
+
+fn returns_latest_timestamp(settings: &Settings, context_key: &str, as_of_ms: u64) -> u64 {
+    settings
+        .recent_profile_context_returns
+        .get(context_key)
+        .into_iter()
+        .flatten()
+        .filter(|(timestamp, value)| {
+            *timestamp <= as_of_ms && value.is_finite() && *value >= -100.0
+        })
+        .map(|(timestamp, _)| *timestamp)
+        .max()
+        .unwrap_or_default()
+}
+
+fn returns_freshness(signal: &Signal, as_of_ms: u64, latest_ms: u64) -> f64 {
+    if latest_ms == 0 || latest_ms > as_of_ms {
+        return 0.0;
+    }
+    let age_ms = as_of_ms.saturating_sub(latest_ms);
+    let maximum_age_ms = signal
+        .strategy_decision
+        .as_ref()
+        .and_then(|decision| decision.get("strategy_parameters"))
+        .and_then(serde_json::Value::as_object)
+        .and_then(|parameters| {
+            parameters.get(StrategyParameterKey::ScoutMaximumEvidenceAgeSeconds.as_str())
+        })
+        .and_then(serde_json::Value::as_f64)
+        .filter(|seconds| seconds.is_finite() && *seconds > 0.0)
+        .map(|seconds| (seconds * 1_000.0) as u64)
+        .unwrap_or(24 * 60 * 60 * 1_000);
+    if maximum_age_ms == 0 {
+        return 0.0;
+    }
+    0.5_f64.powf(age_ms as f64 / maximum_age_ms as f64)
+}
+
+fn apply_execution_quality(multiplier: f64, signal: &Signal, settings: &Settings) -> f64 {
+    let prefix = format!("{}:exec:", market_context(signal));
+    let (samples, fills) = settings
+        .learned_execution_stats
+        .iter()
+        .filter(|(key, stat)| {
+            key.starts_with(&prefix) && stat.samples > 0 && stat.filled_samples <= stat.samples
+        })
+        .fold((0_u64, 0_u64), |(samples, fills), (_, stat)| {
+            (
+                samples.saturating_add(stat.samples as u64),
+                fills.saturating_add(stat.filled_samples as u64),
+            )
+        });
+    if samples == 0 {
+        return multiplier.clamp(0.0, 1.0);
+    }
+    // Uniform Beta prior: execution observations progressively inform the
+    // reliability factor without a sample-count tier.
+    let fill_quality = (fills as f64 + 1.0) / (samples as f64 + 2.0);
+    (multiplier * fill_quality).clamp(0.0, 1.0)
+}
+
 fn signal_confidence_size_multiplier(signal: &Signal) -> f64 {
     let strength = if signal.strength.is_finite() {
         signal.strength.clamp(0.0, 1.0)
@@ -760,13 +1039,94 @@ fn signal_candidate_budget(
         .unwrap_or(0.0)
 }
 
+fn allocation_equity_series(signal: &Signal, settings: &Settings, now_ms: u64) -> Vec<(u64, f64)> {
+    let Some(strategy) = signal.strategy.as_deref().and_then(Strategy::from_name) else {
+        return Vec::new();
+    };
+    let profile_id = strategy::profile_id(
+        &signal.symbol,
+        strategy.as_str(),
+        &signal_strategy_parameters(signal),
+    );
+    let key = format!("{profile_id}|{}", market_context(signal));
+    let Some(samples) = settings.recent_profile_context_returns.get(&key) else {
+        return Vec::new();
+    };
+    let mut samples = samples
+        .iter()
+        .filter_map(|(timestamp, value)| {
+            (*timestamp <= now_ms && value.is_finite() && *value >= -100.0)
+                .then_some((*timestamp, *value))
+        })
+        .collect::<Vec<_>>();
+    samples.sort_unstable_by_key(|(timestamp, _)| *timestamp);
+    let mut equity = 1.0_f64;
+    samples
+        .into_iter()
+        .filter_map(|(timestamp, value)| {
+            equity *= (1.0 + value / 100.0).max(0.0);
+            (equity.is_finite() && equity > 0.0).then_some((timestamp, equity))
+        })
+        .collect()
+}
+
+/// Apply the same conservative covariance principle used by portfolio risk:
+/// measured, aligned exact-profile returns may diversify; missing/sparse
+/// covariance is treated as fully correlated. This scales the existing shared
+/// pool instead of introducing per-strategy budgets or a second risk engine.
+fn shared_allocation_correlation_factor(
+    weights: &BTreeMap<(String, String, String), (f64, bool)>,
+    candidates: &BTreeMap<(String, String, String), &Signal>,
+    settings: &Settings,
+    now_ms: u64,
+) -> f64 {
+    let active = weights
+        .iter()
+        .filter_map(|(key, (weight, _))| {
+            (weight.is_finite() && *weight > 0.0)
+                .then(|| candidates.get(key).map(|signal| (*weight, *signal)))
+                .flatten()
+        })
+        .collect::<Vec<_>>();
+    if active.len() < 2 {
+        return 1.0;
+    }
+    let series = active
+        .iter()
+        .map(|(_, signal)| allocation_equity_series(signal, settings, now_ms))
+        .collect::<Vec<_>>();
+    let diagonal = active
+        .iter()
+        .map(|(weight, _)| weight * weight)
+        .sum::<f64>();
+    if diagonal <= 0.0 || !diagonal.is_finite() {
+        return 0.0;
+    }
+    let mut variance = diagonal;
+    for left in 0..active.len() {
+        for right in (left + 1)..active.len() {
+            let (measured, paired) = return_correlation(&series[left], &series[right]);
+            let correlation = if paired >= 10 {
+                measured.unwrap_or(1.0)
+            } else {
+                1.0
+            };
+            variance += 2.0 * active[left].0 * active[right].0 * correlation.max(0.0);
+        }
+    }
+    if !variance.is_finite() || variance <= 0.0 {
+        0.0
+    } else {
+        (diagonal / variance).sqrt().clamp(0.0, 1.0)
+    }
+}
+
 fn shared_candidate_allocations(
     settings: &Settings,
     dashboard: &Dashboard,
     now_ms: u64,
     selected_candidate: Option<(&Signal, bool)>,
 ) -> BTreeMap<(String, String, String), CapitalAllocationCandidateSnapshot> {
-    const GUARANTEED_SHARE: f64 = 0.5;
     const MAX_CANDIDATES: usize = 256;
     let available = (settings.daily_notional_limit - allocated_notional(settings)).max(0.0);
     if available <= 0.0 {
@@ -789,6 +1149,8 @@ fn shared_candidate_allocations(
         })
         .collect::<Vec<_>>();
     let mut weights = BTreeMap::<(String, String, String), (f64, bool)>::new();
+    let mut allocation_signals = BTreeMap::<(String, String, String), &Signal>::new();
+    let mut maximum_exploratory_score = 0.0_f64;
     let mut signals = dashboard.best.iter().collect::<Vec<_>>();
     if let Some((selected, _)) = selected_candidate {
         // Keep the selected clone because it carries the authoritative current
@@ -836,52 +1198,93 @@ fn shared_candidate_allocations(
         if !strict_eligible && !exploratory_eligible {
             continue;
         }
-        let learning = if kind.is_live_insight() {
-            intraday_strategy_size_multiplier(settings, kind, now_ms)
-        } else {
-            settings
-                .learned_strategy_size_multipliers
-                .get(kind.as_str())
-                .copied()
-                .unwrap_or(1.0)
-        };
-        let weight = edge
-            .filter(|_| strict_eligible)
-            .map(|edge| {
+        let setup_confidence = directional_budget_confidence(signal);
+        let weight = if strict_eligible {
+            let learning = if kind.is_live_insight() {
+                intraday_strategy_size_multiplier(settings, kind, now_ms)
+            } else {
+                settings
+                    .learned_strategy_size_multipliers
+                    .get(kind.as_str())
+                    .copied()
+                    .unwrap_or(1.0)
+            };
+            edge.map(|edge| {
                 edge / (1.0 + edge)
-                    * directional_budget_confidence(signal)
+                    * setup_confidence
                     * learning.clamp(0.0, MAX_LEARNED_STRATEGY_SIZE_MULTIPLIER)
             })
             .filter(|weight| weight.is_finite() && *weight > 0.0)
-            .unwrap_or(0.0);
-        if weight > 0.0 {
-            weights
-                .entry(key)
-                .and_modify(|existing| existing.0 = existing.0.max(weight))
-                .or_insert((weight, true));
-        } else {
-            weights.entry(key).or_insert((0.0, false));
-        }
-    }
-    let active_count = weights.len().min(MAX_CANDIDATES);
-    if active_count == 0 {
-        return BTreeMap::new();
-    }
-    let mut result = BTreeMap::new();
-    let floor = available * GUARANTEED_SHARE / active_count as f64;
-    let total_weight = weights.values().map(|(weight, _)| *weight).sum::<f64>();
-    let variable_pool = (available - floor * active_count as f64).max(0.0);
-    for (key, (weight, strict_eligible)) in weights.into_iter().take(MAX_CANDIDATES) {
-        let variable = if total_weight.is_finite() && total_weight > 0.0 {
-            variable_pool * weight / total_weight
+            .unwrap_or(0.0)
+        } else if exploratory_eligible {
+            let learning = progressive_exploration_size_multiplier(signal, settings, now_ms);
+            let regime_risk =
+                contextual_exploration_risk_adjustment(signal, settings, now_ms).scale;
+            let score = setup_confidence * learning * regime_risk;
+            maximum_exploratory_score = maximum_exploratory_score.max(score);
+            score
         } else {
             0.0
         };
+        if weight > 0.0 {
+            weights
+                .entry(key.clone())
+                .and_modify(|existing| existing.0 = existing.0.max(weight))
+                .or_insert((weight, strict_eligible));
+            allocation_signals.entry(key).or_insert(signal);
+        }
+    }
+    if weights.is_empty() {
+        return BTreeMap::new();
+    }
+    let mut result = BTreeMap::new();
+    let strict_weight_total = weights
+        .values()
+        .filter(|(_, strict)| *strict)
+        .map(|(weight, _)| *weight)
+        .sum::<f64>();
+    let exploratory_weight_total = weights
+        .values()
+        .filter(|(_, strict)| !*strict)
+        .map(|(weight, _)| *weight)
+        .sum::<f64>();
+    let correlation_factor =
+        shared_allocation_correlation_factor(&weights, &allocation_signals, settings, now_ms);
+    let risk_adjusted_available = available * correlation_factor;
+    let exploratory_pool = if exploratory_weight_total > 0.0 {
+        risk_adjusted_available
+            * (settings.exploration_percent / 100.0).clamp(0.0, 1.0)
+            * maximum_exploratory_score.clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let strict_pool = if strict_weight_total > 0.0 {
+        risk_adjusted_available - exploratory_pool
+    } else {
+        0.0
+    };
+    if (strict_weight_total <= 0.0 || !strict_weight_total.is_finite())
+        && (exploratory_weight_total <= 0.0 || !exploratory_weight_total.is_finite())
+    {
+        return BTreeMap::new();
+    }
+    for (key, (weight, strict_eligible)) in weights.into_iter().take(MAX_CANDIDATES) {
         let committed = allocated_notional_for_candidate(settings, &key.0, &key.1);
+        let allocation = if strict_eligible {
+            if strict_weight_total > 0.0 {
+                strict_pool * weight / strict_weight_total
+            } else {
+                0.0
+            }
+        } else if exploratory_weight_total > 0.0 {
+            exploratory_pool * weight / exploratory_weight_total
+        } else {
+            0.0
+        };
         result.insert(
             key,
             CapitalAllocationCandidateSnapshot {
-                effective_allocation: committed + floor + variable,
+                effective_allocation: committed + allocation,
                 evidence_eligible: Some(strict_eligible),
                 state: if strict_eligible {
                     "strict".to_owned()
@@ -889,10 +1292,10 @@ fn shared_candidate_allocations(
                     "exploratory".to_owned()
                 },
                 reason: if strict_eligible {
-                    "Validated positive edge; receives evidence-weighted shared-pool allocation"
+                    "Validated positive edge; receives confidence-weighted shared-pool allocation"
                         .to_owned()
                 } else {
-                    "Strict evidence is unavailable; selected under existing exploration eligibility and receives only the bounded exploratory allocation floor"
+                    "Strict certification is unavailable; exploratory allocation scales continuously with setup confidence, exact-profile Learning performance and contextual risk within the configured shared-pool limit"
                         .to_owned()
                 },
             },
@@ -1489,7 +1892,9 @@ async fn prepare_signal_execution_plan(
             })
             .unwrap_or_default()
     });
-    let learned_size_multiplier = if !exploratory {
+    let learned_size_multiplier = if exploratory {
+        progressive_exploration_size_multiplier(&signal, &settings, now_ms)
+    } else {
         if strategy.is_some_and(|kind| !kind.is_dated_carry()) {
             // Daily and intraday strategies apply pooled learning to their
             // strategy-specific budget caps below.
@@ -1500,8 +1905,6 @@ async fn prepare_signal_execution_plan(
                 .map(learned_strategy_size_multiplier)
                 .unwrap_or(1.0)
         }
-    } else {
-        1.0
     };
     let normal_order_cap = if strategy.is_some() && !exploratory {
         settings.max_order_notional * STRATEGY_BASE_ORDER_FRACTION
@@ -2308,7 +2711,220 @@ mod signal_execution_budget_tests {
             ))
             .expect("the selected signal receives bounded exploratory allocation");
         assert_eq!(allocation.state, "exploratory");
-        assert_eq!(allocation.effective_allocation, 250.0);
+        assert_eq!(allocation.effective_allocation, 2.0);
+    }
+
+    fn context_return_key(signal: &Signal) -> String {
+        let strategy = signal.strategy.as_deref().unwrap();
+        let profile = strategy::profile_id(
+            &signal.symbol,
+            strategy,
+            &signal_strategy_parameters(signal),
+        );
+        format!("{profile}|{}", market_context(signal))
+    }
+
+    #[test]
+    fn progressive_paper_sizing_rewards_profitable_net_evidence_and_reduces_losses() {
+        let now = 1_800_000_000_000_u64;
+        let mut signal = exploration_signal(now, None);
+        signal.entry_gate = Some(serde_json::json!({"selection_mode":"exploratory"}));
+        let key = context_return_key(&signal);
+        let samples = |values: &[f64]| {
+            values
+                .iter()
+                .enumerate()
+                .map(|(index, value)| (now - (values.len() - index) as u64 * 86_400_000, *value))
+                .collect::<Vec<_>>()
+        };
+        let mut settings = Settings::default();
+        settings.strategies = vec![Strategy::Donchian20Btc200];
+        settings.daily_notional_limit = 500.0;
+        let allocation = |settings: &Settings| {
+            shared_candidate_allocations(settings, &dashboard(vec![signal.clone()]), now, None)
+                .values()
+                .map(|candidate| candidate.effective_allocation)
+                .sum::<f64>()
+        };
+        let cold_start = progressive_exploration_size_multiplier(&signal, &settings, now);
+        let cold_start_allocation = allocation(&settings);
+        settings
+            .recent_profile_context_returns
+            .insert(key.clone(), samples(&[0.005, 0.005]));
+        let early_profit = progressive_exploration_size_multiplier(&signal, &settings, now);
+        let early_profit_allocation = allocation(&settings);
+        settings.recent_profile_context_returns.insert(
+            key.clone(),
+            samples(&[0.005, 0.005, 0.005, 0.005, 0.005, 0.005]),
+        );
+        let accumulated_profit = progressive_exploration_size_multiplier(&signal, &settings, now);
+        assert!(early_profit > cold_start);
+        assert!(accumulated_profit > early_profit);
+        assert!(early_profit_allocation > cold_start_allocation);
+        assert!(allocation(&settings) > early_profit_allocation);
+
+        // A high hit rate with a loss-heavy tail has negative net expectancy;
+        // a lower hit-rate strategy with positive payoff has more allocation.
+        settings
+            .recent_profile_context_returns
+            .insert(key.clone(), samples(&[1.0, 1.0, 1.0, 1.0, -8.0]));
+        let high_win_rate_loser = progressive_exploration_size_multiplier(&signal, &settings, now);
+        let losing_profile_allocation = allocation(&settings);
+        settings
+            .recent_profile_context_returns
+            .insert(key.clone(), samples(&[-0.5, -0.5, -0.5, 2.0, 2.0]));
+        let lower_win_rate_profitable =
+            progressive_exploration_size_multiplier(&signal, &settings, now);
+        assert!(lower_win_rate_profitable > high_win_rate_loser);
+        assert!(losing_profile_allocation < early_profit_allocation);
+
+        settings.learned_execution_stats.insert(
+            format!("{}:exec:PostOnlyLimit", market_context(&signal)),
+            strategy::ExecutionLearningStat {
+                samples: 10,
+                filled_samples: 0,
+                fill_rate_total: 0.0,
+                cost_notional: 1_000.0,
+                all_in_cost_notional_bps: 500.0,
+                updated_at_ms: now,
+            },
+        );
+        let poor_execution = progressive_exploration_size_multiplier(&signal, &settings, now);
+        assert!(poor_execution < lower_win_rate_profitable);
+
+        let persisted = serde_json::to_vec(&settings).unwrap();
+        let recovered: Settings = serde_json::from_slice(&persisted).unwrap();
+        assert_eq!(
+            progressive_exploration_size_multiplier(&signal, &recovered, now),
+            poor_execution,
+            "restart must retain evidence and allocation confidence"
+        );
+        let mut after_downtime = signal.clone();
+        after_downtime.timestamp = now + 30 * 86_400_000;
+        let after_downtime_size = progressive_exploration_size_multiplier(
+            &after_downtime,
+            &recovered,
+            after_downtime.timestamp,
+        );
+        assert!(
+            after_downtime_size <= poor_execution,
+            "downtime without new observations cannot grow allocation"
+        );
+    }
+
+    #[test]
+    fn progressive_sizing_counts_observation_days_not_calendar_uptime_and_rejects_bad_evidence() {
+        let now = 1_800_000_000_000_u64;
+        let signal = exploration_signal(now, None);
+        let key = context_return_key(&signal);
+        let mut settings = Settings::default();
+        settings.recent_profile_context_returns.insert(
+            key.clone(),
+            vec![(now - 4 * 86_400_000, 0.5), (now - 86_400_000, 0.5)],
+        );
+        let two_observation_days = progressive_exploration_size_multiplier(&signal, &settings, now);
+        settings.recent_profile_context_returns.insert(
+            key,
+            vec![
+                (now - 4 * 86_400_000, 0.5),
+                (now - 4 * 86_400_000 + 1, 0.5),
+                (now - 86_400_000, 0.5),
+            ],
+        );
+        assert_eq!(
+            progressive_exploration_size_multiplier(&signal, &settings, now),
+            two_observation_days,
+            "missing calendar days do not fabricate observations"
+        );
+
+        let invalid = serde_json::json!({
+            "evidenceContractVersion": 3,
+            "historyCoverage":"complete",
+            "costCoverage":"partial",
+            "searchFamilyCoverage":"complete",
+            "sampleCount": 100,
+            "positiveNetRate": 1.0,
+            "averageNetReturnPercent": 1.0,
+            "effectiveSampleSize": 100.0,
+            "windowCount": 100,
+            "expectancyCiLowPercent": 0.9,
+            "expectancyCiHighPercent": 1.1,
+            "lastSampleTimestampMs": now - 1,
+            "evidenceScope":"exact_profile_unconditioned"
+        });
+        let invalid_signal = exploration_signal(now, Some(invalid));
+        let baseline =
+            progressive_exploration_size_multiplier(&invalid_signal, &Settings::default(), now);
+        assert_eq!(baseline, MIN_SIGNAL_STRENGTH_SIZE_MULTIPLIER);
+        assert!(!strict_strategy_entry_is_valid(
+            &invalid_signal,
+            now / 1_000
+        ));
+    }
+
+    #[test]
+    fn shared_exploration_pool_uses_correlated_return_risk_and_worst_case_for_sparse_pairs() {
+        let now = 1_800_000_000_000_u64;
+        let first = Strategy::Donchian20Btc200;
+        let second = Strategy::Donchian55Btc200;
+        let mut settings = Settings::default();
+        settings.strategies = vec![first, second];
+        settings.daily_notional_limit = 1_000.0;
+        settings.exploration_percent = 20.0;
+        let mut left = signal(first.as_str(), 1.0, now);
+        let mut right = signal(second.as_str(), 1.0, now);
+        left.symbol = "ETH-USDT".to_owned();
+        right.symbol = "BTC-USDT".to_owned();
+        let left_key = context_return_key(&left);
+        let right_key = context_return_key(&right);
+        let day = 86_400_000_u64;
+        let returns = |inverse: bool| {
+            (0..12)
+                .map(|index| {
+                    let positive = index % 2 == 0;
+                    let value = if positive ^ inverse { 0.6 } else { -0.4 };
+                    (now - (12 - index) * day, value)
+                })
+                .collect::<Vec<_>>()
+        };
+        settings
+            .recent_profile_context_returns
+            .insert(left_key.clone(), returns(false));
+        settings
+            .recent_profile_context_returns
+            .insert(right_key.clone(), returns(false));
+        let left_id = (
+            first.as_str().to_owned(),
+            left.symbol.clone(),
+            "daily".into(),
+        );
+        let right_id = (
+            second.as_str().to_owned(),
+            right.symbol.clone(),
+            "daily".into(),
+        );
+        let weights = BTreeMap::from([
+            (left_id.clone(), (1.0, false)),
+            (right_id.clone(), (1.0, false)),
+        ]);
+        let candidates = BTreeMap::from([(left_id.clone(), &left), (right_id.clone(), &right)]);
+        let correlated =
+            shared_allocation_correlation_factor(&weights, &candidates, &settings, now);
+
+        settings
+            .recent_profile_context_returns
+            .insert(right_key, returns(true));
+        let diversified =
+            shared_allocation_correlation_factor(&weights, &candidates, &settings, now);
+        assert!(diversified > correlated);
+
+        settings.recent_profile_context_returns.remove(&left_key);
+        let sparse = shared_allocation_correlation_factor(&weights, &candidates, &settings, now);
+        assert!(sparse > 0.0);
+        assert!(
+            sparse < diversified,
+            "unknown covariance uses a conservative bound"
+        );
     }
 
     #[test]
@@ -2430,7 +3046,7 @@ mod signal_execution_budget_tests {
         );
         assert!(favored > other);
         assert_eq!(other, 0.0);
-        assert_eq!(favored, 250.0);
+        assert_eq!(favored, 2.5);
         assert!(favored + other < 500.0);
 
         let stale = dashboard(vec![signal("donchian-20-btc200", 1.0, 1)]);
@@ -2513,7 +3129,7 @@ mod signal_execution_budget_tests {
     }
 
     #[test]
-    fn candidates_without_validated_edge_receive_only_the_exploration_floor() {
+    fn candidates_without_validated_edge_receive_only_confidence_scaled_exploration() {
         let mut settings = Settings::default();
         settings.strategies = vec![Strategy::Donchian20Btc200, Strategy::Donchian55Btc200];
         settings.daily_notional_limit = 500.0;
@@ -2538,9 +3154,9 @@ mod signal_execution_budget_tests {
             StrategyCategory::Daily,
             100_000,
         );
-        assert_eq!(zero, 125.0);
-        assert_eq!(positive, 125.0);
-        assert_eq!(positive + zero, 250.0);
+        assert_eq!(zero, 0.0);
+        assert!(positive > 0.0);
+        assert!(positive < 125.0);
     }
 
     #[test]
@@ -2665,8 +3281,8 @@ mod signal_execution_budget_tests {
             StrategyCategory::Daily,
             now_ms,
         );
-        assert_eq!(lower_edge_budget, 150.0);
-        assert_eq!(higher_edge_budget, 150.0);
+        assert!((lower_edge_budget - 0.75 / 2.0_f64.sqrt()).abs() < 1e-9);
+        assert_eq!(lower_edge_budget, higher_edge_budget);
 
         let mut lower_confidence = signal_with_edge(
             first.as_str(),
@@ -2699,8 +3315,10 @@ mod signal_execution_budget_tests {
             StrategyCategory::Daily,
             now_ms,
         );
-        assert_eq!(lower_confidence_budget, 150.0);
-        assert_eq!(higher_confidence_budget, 150.0);
+        assert!(lower_confidence_budget < higher_confidence_budget);
+        assert!(lower_confidence_budget > 0.0);
+        assert!(higher_confidence_budget > lower_confidence_budget);
+        assert!(lower_confidence_budget + higher_confidence_budget < 3.0);
     }
 
     #[test]
@@ -2769,9 +3387,9 @@ mod signal_execution_budget_tests {
                 StrategyCategory::Daily,
                 now_ms,
             );
-            assert_eq!(second_budget, 300.0);
+            assert_eq!(second_budget, 3.0);
             assert_eq!(first_budget, 0.0);
-            assert_eq!(first_budget + second_budget, 300.0);
+            assert_eq!(first_budget + second_budget, 3.0);
         }
 
         let mut future_signal = signal_with_edge(
@@ -2810,7 +3428,7 @@ mod signal_execution_budget_tests {
                 )
             })
             .sum::<f64>();
-        assert_eq!(no_edge_total, 300.0);
+        assert!((no_edge_total - 3.0 / 2.0_f64.sqrt()).abs() < 1e-9);
     }
 
     #[test]
@@ -2998,7 +3616,7 @@ mod signal_execution_budget_tests {
             .map(|allocation| allocation.effective_allocation)
             .sum::<f64>();
         assert_eq!(baseline.len(), 3);
-        assert!((baseline_total - 300.0).abs() < 1e-9);
+        assert!(baseline_total > 0.0 && baseline_total < 300.0);
         assert!(baseline.contains_key(&(
             daily_a.as_str().to_owned(),
             "ETH-USDT".to_owned(),
@@ -3063,7 +3681,7 @@ mod signal_execution_budget_tests {
             .expect("explicitly exploratory selection receives a bounded pool floor");
         assert_eq!(allocation.evidence_eligible, Some(false));
         assert_eq!(allocation.state, "exploratory");
-        assert_eq!(allocation.effective_allocation, 250.0);
+        assert_eq!(allocation.effective_allocation, 2.0);
     }
 
     #[test]
