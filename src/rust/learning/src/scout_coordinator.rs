@@ -454,8 +454,7 @@ impl ScoutUpdateHub {
     }
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) fn strategy_profile_snapshot(
+pub(super) fn strategy_profile_snapshot(
     snapshot: &serde_json::Value,
     strategy: Strategy,
 ) -> serde_json::Value {
@@ -842,6 +841,7 @@ pub struct ScoutCoordinator {
     auto_trader_rsocket_url: String,
     replay_gate: Arc<AsyncMutex<()>>,
     evidence_request_gate: Arc<Semaphore>,
+    scout_replay_updates: Arc<tokio::sync::Notify>,
     scout_updates: Arc<ScoutUpdateHub>,
     recent_scout_activity: Arc<AsyncMutex<Vec<serde_json::Value>>>,
     candidate_batch_receipts: Arc<AsyncMutex<rusqlite::Connection>>,
@@ -917,6 +917,7 @@ impl ScoutCoordinator {
                 .unwrap_or_else(|_| "ws://auto-trader:10006".into()),
             replay_gate: Arc::new(AsyncMutex::new(())),
             evidence_request_gate: Arc::new(Semaphore::new(4)),
+            scout_replay_updates: Arc::new(tokio::sync::Notify::new()),
             scout_updates: ScoutUpdateHub::new(),
             recent_scout_activity: Arc::new(AsyncMutex::new(Vec::new())),
             candidate_batch_receipts: Arc::new(AsyncMutex::new(receipt_connection)),
@@ -927,6 +928,7 @@ impl ScoutCoordinator {
     pub async fn serve(self, address: String) -> anyhow::Result<()> {
         let responder = CoordinatorResponder(self);
         let replay_coordinator = responder.0.clone();
+        let paired_replay_coordinator = responder.0.clone();
         let snapshot_publisher = responder.0.clone();
         tokio::spawn(async move {
             let mut retry = tokio::time::interval(PROFILE_SNAPSHOT_PUBLISH_INTERVAL);
@@ -1007,6 +1009,48 @@ impl ScoutCoordinator {
                     }
                 }
                 last_publish_at = Some(tokio::time::Instant::now());
+            }
+        });
+        tokio::spawn(async move {
+            let mut initial_refresh = true;
+            loop {
+                if initial_refresh {
+                    initial_refresh = false;
+                    // One startup reconciliation discovers already-retained
+                    // source history; subsequent refreshes are source-event
+                    // driven rather than periodic polls.
+                    tokio::time::sleep(Duration::from_secs(15)).await;
+                } else {
+                    paired_replay_coordinator
+                        .scout_replay_updates
+                        .notified()
+                        .await;
+                    // Coalesce a burst of durable Scout outcomes into one
+                    // bounded source replay.
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                }
+                if !paired_replay_coordinator.enabled {
+                    continue;
+                }
+                if paired_replay_coordinator.worker_endpoints.is_empty() {
+                    eprintln!("Skipping autonomous Scout replay: no worker endpoints configured");
+                    continue;
+                }
+                let request_id = format!("scout-replay-source-update:{}", crate::now_ms());
+                match paired_replay_coordinator
+                    .scout_paired_return_stream(&request_id)
+                    .await
+                {
+                    Ok(result) => eprintln!(
+                        "Learning Scout replay refreshed after accepted outcome: status={} selection_available={} certificate_count={}",
+                        result.status,
+                        result.body["selectionAvailable"].as_bool().unwrap_or(false),
+                        result.body["certificates"].as_array().map_or(0, Vec::len),
+                    ),
+                    Err(error) => eprintln!(
+                        "Learning Scout replay refresh failed after accepted outcome: {error:#}"
+                    ),
+                }
             }
         });
         let configuration_publisher = responder.0.clone();
@@ -2979,11 +3023,16 @@ impl ScoutCoordinator {
         let body = serde_json::from_slice(&bytes)
             .unwrap_or_else(|_| serde_json::Value::String(String::from_utf8_lossy(&bytes).into()));
         if (200..300).contains(&status) {
+            let accepted_new_scout_outcome =
+                Self::should_schedule_source_replay(status, feedback.as_ref(), &body);
             if let Some(event) = feedback {
                 if let Some(strategy) = Strategy::from_name(crate::event_parts(&event).2) {
                     self.scout_updates
                         .publish(strategy, ScoutDataUpdate::Feedback(event));
                 }
+            }
+            if accepted_new_scout_outcome {
+                self.scout_replay_updates.notify_one();
             }
         }
         Ok(ScoutCoordinatorRouteResult {
@@ -2991,6 +3040,17 @@ impl ScoutCoordinator {
             status,
             body,
         })
+    }
+
+    fn should_schedule_source_replay(
+        status: u16,
+        event: Option<&strategy::FeedbackEvent>,
+        response: &serde_json::Value,
+    ) -> bool {
+        (200..300).contains(&status)
+            && matches!(event, Some(strategy::FeedbackEvent::ScoutOutcome { .. }))
+            && response["accepted"].as_bool() == Some(true)
+            && response["duplicate"].as_bool() != Some(true)
     }
 
     async fn scout_paired_return_stream(
@@ -5065,6 +5125,149 @@ mod tests {
     use std::sync::{Arc, Mutex as StdMutex};
     use strategy::StrategyProfile;
     use tokio::sync::Mutex;
+
+    #[test]
+    fn automatic_paired_replay_triggers_only_for_new_accepted_scout_outcomes() {
+        let scout = strategy::FeedbackEvent::ScoutOutcome {
+            event_id: "scout-event-1".into(),
+            observed_at_ms: 10,
+            source_insight_event_id: Some("insights-event-1".into()),
+            learning_context: Some("scout:long:trend:trade".into()),
+            market_regime: Some("trend".into()),
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            source_profile_id: Some("active-profile".into()),
+            source_profile_version: Some(1),
+            horizon_seconds: None,
+            profile_id: "candidate-profile".into(),
+            parameters: BTreeMap::new(),
+            baseline_parameters: BTreeMap::new(),
+            comparison: strategy::ScoutComparisonMetadata::Independent,
+            specs: Vec::new(),
+            net_return_percent: 0.1,
+        };
+        let accepted = serde_json::json!({"accepted":true,"duplicate":false});
+        assert!(ScoutCoordinator::should_schedule_source_replay(
+            200,
+            Some(&scout),
+            &accepted
+        ));
+        assert!(!ScoutCoordinator::should_schedule_source_replay(
+            200,
+            Some(&scout),
+            &serde_json::json!({"accepted":true,"duplicate":true}),
+        ));
+        assert!(!ScoutCoordinator::should_schedule_source_replay(
+            200,
+            Some(&scout),
+            &serde_json::json!({"accepted":false,"duplicate":false}),
+        ));
+        assert!(!ScoutCoordinator::should_schedule_source_replay(
+            503,
+            Some(&scout),
+            &accepted
+        ));
+        let trade = strategy::FeedbackEvent::TradeOutcome {
+            event_id: "trade-event-1".into(),
+            schema_version: Some(1),
+            trade_id: None,
+            opportunity_id: None,
+            episode_id: None,
+            profile_hash: None,
+            profile_version: Some(1),
+            execution_mode: Some("paper".into()),
+            entry_policy: Some("strict".into()),
+            source: Some("auto_trader".into()),
+            observed_at_ms: 10,
+            learning_context: None,
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            profile_id: "active-profile".into(),
+            entry_profile_id: None,
+            parameters: BTreeMap::new(),
+            specs: Vec::new(),
+            scout: false,
+            realized_pnl_usd: 0.1,
+            net_return_percent: 0.1,
+            threshold_observations: Vec::new(),
+            replay_context: None,
+        };
+        assert!(!ScoutCoordinator::should_schedule_source_replay(
+            200,
+            Some(&trade),
+            &accepted
+        ));
+    }
+
+    #[tokio::test]
+    async fn local_route_notifies_replay_scheduler_only_after_new_scout_feedback() {
+        let service = ServiceState {
+            state: Arc::new(Mutex::new(LearningState::default())),
+            path: PathBuf::new(),
+            state_updates: Arc::new(tokio::sync::Notify::new()),
+        };
+        let coordinator =
+            ScoutCoordinator::new(service.clone(), "", crate::service_router(service)).unwrap();
+        let event = strategy::FeedbackEvent::ScoutOutcome {
+            event_id: "scout-replay-trigger-event".into(),
+            observed_at_ms: crate::now_ms(),
+            source_insight_event_id: Some("insights-event:replay-trigger".into()),
+            learning_context: Some("scout:v1:long:trend:BTC-USDT:live-momentum:trade".into()),
+            market_regime: Some("trend".into()),
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            source_profile_id: Some("source-profile".into()),
+            source_profile_version: Some(1),
+            horizon_seconds: Some(60),
+            profile_id: "candidate-profile".into(),
+            parameters: BTreeMap::new(),
+            baseline_parameters: BTreeMap::new(),
+            comparison: strategy::ScoutComparisonMetadata::Independent,
+            specs: Vec::new(),
+            net_return_percent: 0.1,
+        };
+        let payload = serde_json::to_value(&event).unwrap();
+        let result = coordinator
+            .local_route(strategy::ScoutCoordinatorRouteCommand {
+                request_id: "new-scout-replay-trigger".into(),
+                strategy: None,
+                method: strategy::ScoutWorkerHttpMethod::Post,
+                path: "/feedback".into(),
+                payload: payload.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(result.status, 200);
+        assert_eq!(result.body["accepted"], true);
+        assert_eq!(result.body["duplicate"], false);
+        tokio::time::timeout(
+            Duration::from_millis(50),
+            coordinator.scout_replay_updates.notified(),
+        )
+        .await
+        .expect("accepted new Scout feedback should wake the replay scheduler");
+
+        let duplicate = coordinator
+            .local_route(strategy::ScoutCoordinatorRouteCommand {
+                request_id: "duplicate-scout-replay-trigger".into(),
+                strategy: None,
+                method: strategy::ScoutWorkerHttpMethod::Post,
+                path: "/feedback".into(),
+                payload,
+            })
+            .await
+            .unwrap();
+        assert_eq!(duplicate.status, 200);
+        assert_eq!(duplicate.body["duplicate"], true);
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(20),
+                coordinator.scout_replay_updates.notified(),
+            )
+            .await
+            .is_err()
+        );
+    }
 
     #[test]
     fn replay_instance_aggregation_accepts_revisions_but_rejects_deleted_or_untracked_rows() {

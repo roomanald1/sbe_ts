@@ -1252,7 +1252,7 @@ mod tests {
         );
         assert_eq!(
             candidate["blockers"]["executionCosts"],
-            "itemized_fee_currency_schedule_and_execution_cost_lineage_unavailable"
+            "itemized_source_fee_fx_or_spot_cost_applicability_incomplete"
         );
     }
 

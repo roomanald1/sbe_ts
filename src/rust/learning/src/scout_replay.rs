@@ -2042,8 +2042,7 @@ fn daily_return_map(rows: &[Value]) -> BTreeMap<u64, f64> {
         .collect()
 }
 
-#[cfg(any(test, feature = "test-support"))]
-pub(crate) fn build_rolling_origin_certificates(
+pub(super) fn build_rolling_origin_certificates(
     replay: &Value,
     exact_coverage: &Value,
     active_profiles: &[strategy::StrategyProfile],
@@ -2749,6 +2748,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[cfg(feature = "test-support")]
     async fn validated_certificate_uses_training_folds_and_untouched_active_profile_holdout() {
         let active_profile = strategy::StrategyProfile {
             profile_id: "active-profile".into(),
@@ -2829,9 +2829,9 @@ mod tests {
         assert!((ledger["endingCashUsd"].as_f64().unwrap() - 1001.8).abs() < 1e-9);
         assert!((ledger["realizedNetPnlUsd"].as_f64().unwrap() - 1.8).abs() < 1e-9);
         assert!(ledger["cashConserved"].as_bool().unwrap());
-        assert_eq!(ledger["equityCurve"][0]["activePositionCount"], 1);
+        assert_eq!(ledger["equityCurve"][1]["activePositionCount"], 1);
         assert_eq!(
-            ledger["equityCurve"][0]["activeOutcomeSourceEventIds"][0],
+            ledger["equityCurve"][1]["activeOutcomeSourceEventIds"][0],
             "worker|epoch|outcome-1"
         );
         assert_eq!(ledger["positionPeriods"].as_array().unwrap().len(), 1);

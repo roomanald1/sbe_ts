@@ -2,7 +2,7 @@
 
 use crate::scout_replay::build_rolling_origin_certificates;
 use serde_json::{Value, json};
-use std::{collections::BTreeSet, path::PathBuf};
+use std::collections::BTreeSet;
 
 #[derive(Clone)]
 pub struct PersistedCertificateHandoff {
@@ -352,7 +352,7 @@ pub async fn persisted_certificate_handoff(
     strategy_snapshot.walk_forward_evidence =
         serde_json::from_value(strategy_payload["walk_forward_evidence"].clone())
             .expect("Strategy adapter certificate DTOs round-trip");
-    let mut restarted_service = crate::service_state(state_path.clone()).unwrap();
+    let restarted_service = crate::service_state(state_path.clone()).unwrap();
     restarted_service.state.lock().await.active_profiles.insert(
         format!("{}:{}", active_profile.symbol, active_profile.strategy),
         active_profile.clone(),
