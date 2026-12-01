@@ -454,7 +454,8 @@ impl ScoutUpdateHub {
     }
 }
 
-pub(super) fn strategy_profile_snapshot(
+#[cfg(any(test, feature = "test-support"))]
+pub(crate) fn strategy_profile_snapshot(
     snapshot: &serde_json::Value,
     strategy: Strategy,
 ) -> serde_json::Value {

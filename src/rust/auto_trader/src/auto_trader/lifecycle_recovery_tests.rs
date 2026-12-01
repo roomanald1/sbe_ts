@@ -828,7 +828,7 @@ fn versioned_trailing_lifecycle_dashboard(
     (dashboard, profile_id, parameters)
 }
 
-fn attach_deterministic_strict_certificate_fixture(signal: &mut Signal, active_profile_id: &str) {
+fn prepare_strict_lifecycle_signal(signal: &mut Signal) {
     // AutoTrader's cycle clock is second-granular in this path. Keep the
     // deterministic signal timestamp at the same controlled instant.
     signal.timestamp = signal.timestamp / 1_000 * 1_000;
@@ -837,18 +837,6 @@ fn attach_deterministic_strict_certificate_fixture(signal: &mut Signal, active_p
     signal.strength = 1.0;
     signal.score = 1.0;
     assert_eq!(signal.strategy.as_deref(), Some("live-momentum"));
-    // Bind the fixture to the parameters AutoTrader actually consumes after
-    // its parameter adapter, rather than the worker's raw parameter payload.
-    let profile_id = active_profile_id.to_owned();
-    let timestamp_ms = signal.timestamp;
-    let decision = signal
-        .strategy_decision
-        .as_mut()
-        .expect("strict lifecycle signal has a decision payload");
-    decision["learning_profile_id"] = serde_json::json!(profile_id);
-    decision["learning_profile_version"] = serde_json::json!(1);
-    // Evidence is supplied only by the real Learning decision snapshot below.
-    decision.as_object_mut().unwrap().remove("strategy_walk_forward");
     signal.market_regime = Some("trend".into());
     signal.entry_gate = Some(serde_json::json!({"selection_mode":"strict"}));
 }
@@ -2675,90 +2663,127 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         "live-momentum",
         &trailing_profile_parameters,
     );
+    let active_learning_profile = strategy::StrategyProfile {
+        profile_id: trailing_profile_id.clone(),
+        version: 1,
+        symbol: "BTC-USDT".into(),
+        strategy: "live-momentum".into(),
+        parameters: trailing_profile_parameters.clone(),
+        learning_samples: 40,
+        positive_samples: 24,
+        realized_pnl: 2.0,
+    };
+    let handoff = learning::test_support::persisted_certificate_handoff(
+        active_learning_profile,
+        dashboard.best[0].timestamp,
+    )
+    .await;
+    assert_eq!(handoff.certificate["status"], "validated");
+    assert_eq!(handoff.certificate["profileId"], trailing_profile_id);
+    assert_eq!(handoff.certificate["profileVersion"], 1);
+    let certificate_id = handoff.certificate["certificateId"]
+        .as_str()
+        .expect("resolver returned exact persisted certificate")
+        .to_owned();
+    let adapted_snapshot: strategy::LearnedProfileSnapshot =
+        serde_json::from_value(handoff.strategy_snapshot.clone())
+            .expect("Learning Strategy adapter produces a typed profile snapshot");
+    assert!(
+        adapted_snapshot
+            .walk_forward_evidence
+            .values()
+            .any(|evidence| {
+                evidence
+                    .validation_lineage
+                    .as_ref()
+                    .and_then(|lineage| lineage.source_certificate_id.as_deref())
+                    == Some(certificate_id.as_str())
+            }),
+        "the Strategy snapshot must carry the exact resolver certificate ID"
+    );
+    AutoTraderSocketApi::for_test_state(state.clone())
+        .apply_learning_snapshot(adapted_snapshot)
+        .await;
+    let auto_trader_evidence = state
+        .settings
+        .lock()
+        .await
+        .learned_walk_forward_evidence
+        .clone();
+    let exact_evidence = auto_trader_evidence
+        .values()
+        .find(|evidence| {
+            evidence
+                .validation_lineage
+                .as_ref()
+                .and_then(|lineage| lineage.source_certificate_id.as_deref())
+                == Some(certificate_id.as_str())
+        })
+        .expect("AutoTrader snapshot resolution stores the Learning-generated certificate");
+    assert!(
+        exact_evidence.last_sample_timestamp_ms > dashboard.best[0].timestamp.saturating_sub(86_400_000),
+        "producer latest sample {} must be inside the unchanged 24h evidence-age bound around signal {}",
+        exact_evidence.last_sample_timestamp_ms,
+        dashboard.best[0].timestamp
+    );
+    assert_eq!(
+        exact_evidence
+            .validation_lineage
+            .as_ref()
+            .and_then(|lineage| lineage.profile_id.as_deref()),
+        Some(trailing_profile_id.as_str())
+    );
     policy.profile_id = Some(trailing_profile_id.clone());
     let decision = dashboard.best[0].strategy_decision.as_mut().unwrap();
     decision["strategy_parameters"] = serde_json::json!(trailing_profile_parameters);
     decision["learning_profile_id"] = serde_json::json!(trailing_profile_id);
     decision["learning_profile_version"] = serde_json::json!(1);
-    // Run the production Learning certificate producer/finalizer/persistence,
-    // resolver and public snapshot adapter. Its generated certificate is the
-    // only strict evidence supplied to AutoTrader in this lifecycle.
-    learning::scout_replay::tests::validated_certificate_uses_training_folds_and_untouched_active_profile_holdout().await;
-    let mut evidence = strategy::StrategyWalkForwardEvidence {
-        evidence_contract_version: 3,
-        estimator: strategy::StrategyWalkForwardEstimator::RollingOriginPortfolio,
-        history_coverage: strategy::StrategyWalkForwardCoverage::Complete,
-        cost_coverage: strategy::StrategyWalkForwardCoverage::Complete,
-        search_family_coverage: strategy::StrategyWalkForwardCoverage::Complete,
-        point_in_time_cutoff_timestamp_ms: Some(timestamp_ms - 4_000),
-        final_holdout_status: strategy::StrategyWalkForwardValidationStatus::Validated,
-        validation_lineage: Some(strategy::StrategyWalkForwardValidationLineage {
-            schema_version: 3,
-            profile_id: Some(profile_id),
-            profile_version: Some(1),
-            cost_evidence_class: Some("source_backed_modeled_counterfactual_spot".into()),
-            market_regime: Some("trend".into()),
-            direction: Some("long".into()),
-            horizon_seconds: None,
-            horizon_scope: Some("strategy_exit_unconditioned".into()),
-            source_certificate_id: Some("offline-source-backed-cert-fixture".into()),
-            source_epoch: Some("composite:sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
-            source_cursor_start: None,
-            source_cursor_end: None,
-            source_lineage_sha256: Some(format!("sha256:{}", "b".repeat(64))),
-            oos_fold_count: 5,
-            oos_source_event_count: 70,
-            oos_source_event_ids_sha256: Some(format!("sha256:{}", "1".repeat(64))),
-            oos_fold_ranges_sha256: Some(format!("sha256:{}", "2".repeat(64))),
-            oos_start_timestamp_ms: timestamp_ms - 100_000,
-            oos_end_timestamp_ms: timestamp_ms - 40_000,
-            final_holdout_source_event_count: 28,
-            final_holdout_source_event_ids_sha256: Some(format!("sha256:{}", "3".repeat(64))),
-            final_holdout_start_timestamp_ms: timestamp_ms - 35_000,
-            final_holdout_end_timestamp_ms: timestamp_ms - 10_000,
-            oos_holdout_intersection_count: 0,
-            oos_holdout_intersection_ids_sha256: Some("sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into()),
-        }),
-        independence_status: strategy::StrategyWalkForwardValidationStatus::Validated,
-        oos_fold_count: 5,
-        sample_count: 35,
-        positive_net_rate: Some(0.75),
-        average_net_return_percent: Some(0.35),
-        last_sample_timestamp_ms: timestamp_ms - 6_000,
-        expectancy_ci_low_percent: Some(0.08),
-        effective_sample_size: Some(30.0),
-        evidence_scope: strategy::StrategyWalkForwardEvidenceScope::ExactProfileRegime,
-        ..Default::default()
-    };
-    // Replace the isolated fixture certificate ID with the exact durable
-    // producer output, then pass that output through normal snapshot adapters.
-    let producer = learning::scout_replay::tests::validated_certificate_uses_training_folds_and_untouched_active_profile_holdout().await;
-    evidence.validation_lineage.as_mut().unwrap().source_certificate_id = Some(producer);
-    let certificate_id = evidence.validation_lineage.as_ref().unwrap().source_certificate_id.as_deref().unwrap();
-    let mut adapted_snapshot = strategy::LearnedProfileSnapshot {
-        profiles: vec![state.settings.lock().await.learned_profiles["BTC-USDT:live-momentum"].clone()],
-        walk_forward_evidence: BTreeMap::from([("active-profile|regime:trend|direction:long|horizon:strategy_exit_unconditioned".into(), evidence.clone())]),
-        registered_profile_ids: BTreeSet::from([trailing_profile_id.clone()]),
-        strategy_size_multipliers: BTreeMap::new(),
-        recent_profile_context_returns: BTreeMap::new(),
-        contextual_stop_loss_percents: BTreeMap::new(),
-        context_learning: BTreeMap::new(),
-        context_thresholds: BTreeMap::new(),
-        missed_opportunity_bands: Vec::new(),
-        execution_learning: BTreeMap::new(),
-        scout_parameter_variants: Vec::new(),
-        exit_protection_policies: Vec::new(),
-        exit_policy_assessments: Vec::new(),
-    };
-    super::AutoTraderSocketApi::new(state.clone()).apply_learning_snapshot(adapted_snapshot).await;
-    let adapted_evidence = state.settings.lock().await.learned_walk_forward_evidence.clone();
-    let evidence_key = adapted_evidence.iter().find(|(key, _)| key.starts_with(&trailing_profile_id)).map(|(key, _)| key.clone()).expect("AutoTrader receives exact profile certificate key");
-    let mut evidence = evidence;
-    evidence["evidence_contract_version"] = serde_json::json!(3);
-    decision = dashboard.best[0].strategy_decision.as_mut().unwrap();
-    decision["strategy_walk_forward"] = evidence;
-    dashboard.best[0].market_regime = Some("trend".into());
-    dashboard.best[0].entry_gate = Some(serde_json::json!({"selection_mode":"strict"}));
+    prepare_strict_lifecycle_signal(&mut dashboard.best[0]);
+    dashboard.best[0]
+        .strategy_decision
+        .as_mut()
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .remove("live_worker_decision");
+    assert!(!super::live_worker_pre_evaluated(&dashboard.best[0]));
+    assert!(super::signal_is_fresh(
+        &dashboard.best[0],
+        paper_clock.load(Ordering::Acquire) / 1_000,
+    ));
+    assert_eq!(strategy::market_regime(&dashboard.best[0]), Some("trend"));
+    let handoff_evidence = auto_trader_evidence
+        .get(&format!(
+            "{trailing_profile_id}|regime:trend|direction:long|horizon:strategy_exit_unconditioned"
+        ))
+        .expect("Learning exact context key is stored");
+    let lineage = handoff_evidence.validation_lineage.as_ref().unwrap();
+    assert_eq!(lineage.profile_id.as_deref(), Some(trailing_profile_id.as_str()));
+    assert_eq!(lineage.profile_version, Some(1));
+    assert_eq!(lineage.market_regime.as_deref(), Some("trend"));
+    assert_eq!(lineage.direction.as_deref(), Some("long"));
+    assert_eq!(
+        lineage.horizon_scope.as_deref(),
+        Some("strategy_exit_unconditioned")
+    );
+    assert_eq!(lineage.horizon_seconds, None);
+    super::attach_strategy_walk_forward_evidence(
+        &state,
+        &mut dashboard.best,
+        paper_clock.load(Ordering::Acquire) / 1_000,
+    )
+    .await;
+    dashboard.best[0]
+        .strategy_decision
+        .as_mut()
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .insert("live_worker_decision".into(), serde_json::json!("enter"));
+    assert_eq!(
+        dashboard.best[0].strategy_decision.as_ref().unwrap()["strategy_walk_forward"]["validationLineage"]["sourceCertificateId"],
+        certificate_id
+    );
     let strict_rejection = super::strict_strategy_entry_rejection(
         &dashboard.best[0],
         paper_clock.load(Ordering::Acquire) / 1_000,

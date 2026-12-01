@@ -680,6 +680,11 @@ mod episode_reset_profile_set_tests {
 }
 
 impl AutoTraderSocketApi {
+    #[cfg(test)]
+    fn for_test_state(state: AutoTraderState) -> Self {
+        Self { state }
+    }
+
     pub fn subscribe_live_profile_updates(&self) -> tokio::sync::broadcast::Receiver<()> {
         self.state.live_profile_updates.subscribe()
     }

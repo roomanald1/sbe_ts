@@ -1137,7 +1137,7 @@ pub(super) fn certified_scout_walk_forward_evidence(
                     positive_net_rate: None,
                     average_net_return_percent: certificate["oosInference"]["meanNetDeltaPercent"]
                         .as_f64(),
-                    last_sample_timestamp_ms: certificate["pointInTimeCutoffTimestampMs"]
+                    last_sample_timestamp_ms: certificate["lineage"]["finalHoldoutEndTimestampMs"]
                         .as_u64()
                         .unwrap_or_default(),
                     expectancy_ci_low_percent:

@@ -33,6 +33,8 @@ mod profiles;
 mod retention;
 mod scout_coordinator;
 mod scout_replay;
+#[cfg(feature = "test-support")]
+pub mod test_support;
 mod scout_replay_config;
 mod thresholds;
 pub(crate) mod walk_forward_coverage;

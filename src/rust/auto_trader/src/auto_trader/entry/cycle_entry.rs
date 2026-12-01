@@ -673,22 +673,49 @@ async fn attach_strategy_walk_forward_evidence(
             .and_then(|decision| decision.get("learning_profile_symbol"))
             .and_then(serde_json::Value::as_str)
             .unwrap_or(&signal.symbol);
+        let regime = strategy::market_regime(signal).unwrap_or("mixed");
+        let direction = match signal.direction.as_str() {
+            "bullish" | "long" => "long",
+            "bearish" | "short" => "short",
+            _ => continue,
+        };
+        let exact_context_key = format!(
+            "{profile_id}|regime:{regime}|direction:{direction}|horizon:strategy_exit_unconditioned"
+        );
         let evidence = evidence_by_profile
+            .get(&exact_context_key)
+            .filter(|evidence| {
+                evidence.validation_lineage.as_ref().is_some_and(|lineage| {
+                    lineage.profile_id.as_deref() == Some(profile_id.as_str())
+                        && lineage.profile_version
+                            == signal
+                                .strategy_decision
+                                .as_ref()
+                                .and_then(|decision| decision.get("learning_profile_version"))
+                                .and_then(serde_json::Value::as_u64)
+                        && lineage.market_regime.as_deref() == Some(regime)
+                        && lineage.direction.as_deref() == Some(direction)
+                        && lineage.horizon_scope.as_deref()
+                            == Some("strategy_exit_unconditioned")
+                        && lineage.horizon_seconds.is_none()
+                })
+            })
+            .or_else(|| evidence_by_profile
             .get(&format!(
                 "{profile_id}|regime:{}",
-                strategy::market_regime(signal).unwrap_or("mixed")
+                regime
             ))
             .or_else(|| {
                 evidence_by_profile.get(&format!(
                     "{profile_symbol}|{}|regime:{}",
                     strategy.as_str(),
-                    strategy::market_regime(signal).unwrap_or("mixed")
+                    regime
                 ))
             })
             .or_else(|| evidence_by_profile.get(&profile_id))
             .or_else(|| {
                 evidence_by_profile.get(&format!("{profile_symbol}|{}", strategy.as_str()))
-            });
+            }));
         let Some(evidence) = evidence else {
             continue;
         };
