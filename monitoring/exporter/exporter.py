@@ -13,7 +13,6 @@ from urllib.request import urlopen
 
 SERVICES = {
     "feed_handlers": (os.getenv("FEED_HANDLERS_URL", "http://127.0.0.1:3001"), "/health"),
-    "binance_feed": (os.getenv("BINANCE_FEED_HEALTH_URL", "http://127.0.0.1:3012"), "/health"),
     "position_management": (os.getenv("POSITION_MANAGEMENT_URL", "http://127.0.0.1:3002"), "/health"),
     "auto_trader": (os.getenv("AUTO_TRADER_URL", "http://127.0.0.1:3005"), "/health"),
     "paper_exchange": (os.getenv("PAPER_EXCHANGE_URL", "http://127.0.0.1:3003"), "/health"),

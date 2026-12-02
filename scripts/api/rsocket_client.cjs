@@ -76,7 +76,8 @@ const allowedRoutes = {
     "/internal/financial/evidence",
     "/internal/financial/fee-schedules",
     "/internal/financial/settled-executions",
-    "/internal/market-mark"
+    "/internal/market-mark",
+    "/internal/market-mark-evidence"
   ]
 };
 const allowed = Object.fromEntries(Object.entries(allowedRoutes).map(([k,v]) => [k,new Set(v)]));
@@ -130,7 +131,7 @@ async function main() {
               (service === 'autotrader' && routePath === '/positions/auto-trader/dated-carry/path') ||
               (service === 'positions' && ['/positions/trades', '/positions/portfolio-evidence/intervals', '/positions/operational'].includes(routePath)) ||
               (service === 'insights' && ['/signals/auto-trader-audit', '/signals/auto-trader-funnel-details'].includes(routePath)) ||
-              (service === 'paper_exchange' && ['/internal/financial/evidence', '/internal/financial/fee-schedules', '/internal/financial/settled-executions', '/internal/market-mark'].includes(routePath))) ||
+              (service === 'paper_exchange' && ['/internal/financial/evidence', '/internal/financial/fee-schedules', '/internal/financial/settled-executions', '/internal/market-mark', '/internal/market-mark-evidence'].includes(routePath))) ||
             input.params === null || typeof input.params !== 'object' ||
             Array.isArray(input.params)) {
             throw new Error('Query parameters unsupported for this route');
@@ -156,6 +157,8 @@ async function main() {
             : service === 'paper_exchange'
             ? routePath === '/internal/market-mark'
                 ? new Set(['symbol'])
+                : routePath === '/internal/market-mark-evidence'
+                    ? new Set(['symbol', 'after_cursor', 'limit'])
                 : routePath === '/internal/financial/fee-schedules'
                     ? new Set(['symbols', 'at_utc_ms'])
                 : routePath === '/internal/financial/settled-executions'

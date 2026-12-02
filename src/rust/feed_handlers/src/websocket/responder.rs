@@ -1,4 +1,5 @@
 struct ServerResponder {
+    daily_candle_service: Arc<crate::binance_daily_candles::DailyCandleService>,
     price_updates: tokio::sync::broadcast::Sender<Bytes>,
     instrument_lookup: Arc<HashSet<Arc<str>>>,
     signal_feeds: Arc<DashMap<String, broadcast::Sender<Bytes>>>,
@@ -288,6 +289,12 @@ impl RSocket for ServerResponder {
                         anyhow::bail!("unsupported FeedHandlers RSocket route: {}", command.path);
                     }
                     let (status, body) = match command.path.as_str() {
+                        "/internal/market/candles" => {
+                            let request: crate::binance_daily_candles::DailyCandleRequest =
+                                serde_json::from_value(command.payload)?;
+                            let response = self.daily_candle_service.daily_candles(request).await?;
+                            (200, serde_json::to_value(response)?)
+                        }
                         "/internal/signals/snapshot" => {
                             let symbol = command.payload["symbol"]
                                 .as_str()
@@ -380,5 +387,77 @@ fn is_instrument_list_request(payload: &Payload) -> bool {
         .data()
         .and_then(|data| std::str::from_utf8(data.as_ref()).ok())
         == Some("instruments:list")
+}
+
+#[cfg(test)]
+mod daily_candle_route_tests {
+    use super::*;
+    use axum::{Json, Router, routing::get};
+    use tokio::net::TcpListener;
+
+    async fn mock_klines() -> Json<Vec<Vec<serde_json::Value>>> {
+        let row = serde_json::json!([
+            0, "1", "3", "0.5", "2", "10", 1, "20", 5, "4", "8", "0"
+        ])
+        .as_array()
+        .unwrap()
+        .clone();
+        Json(vec![row])
+    }
+
+    #[tokio::test]
+    async fn rsocket_dispatches_daily_candle_requests_and_returns_typed_candles() {
+        let upstream = Router::new().route("/api/v3/klines", get(mock_klines));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let upstream_server = tokio::spawn(async move {
+            axum::serve(listener, upstream).await.unwrap();
+        });
+        let (price_updates, _) = broadcast::channel(1);
+        let (signal_events, _) = broadcast::channel(1);
+        let (usd_rate_snapshot, _) = watch::channel(Bytes::new());
+        let responder = ServerResponder {
+            daily_candle_service: Arc::new(
+                crate::binance_daily_candles::DailyCandleService::new(format!(
+                    "http://{address}/api/v3/klines"
+                ))
+                .unwrap(),
+            ),
+            price_updates,
+            instrument_lookup: Arc::new(HashSet::new()),
+            signal_feeds: Arc::new(DashMap::new()),
+            signal_price_feeds: Arc::new(DashMap::new()),
+            signal_events,
+            usd_rate_snapshot,
+        };
+        let command = strategy::ScoutCoordinatorRouteCommand {
+            request_id: "daily-candle-invalid-interval".into(),
+            strategy: None,
+            method: strategy::ScoutWorkerHttpMethod::Post,
+            path: "/internal/market/candles".into(),
+            payload: serde_json::json!({
+                "symbols": ["BTCUSDT"],
+                "interval": "1d",
+                "limit": 260
+            }),
+        };
+        let request = Payload::builder()
+            .set_data(
+                serde_json::to_vec(&strategy::ScoutCoordinatorRequest::WorkerRoute(command))
+                    .unwrap(),
+            )
+            .build();
+        let response = responder.request_response(request).await.unwrap().unwrap();
+        let response: strategy::ScoutCoordinatorResponse =
+            serde_json::from_slice(response.data().unwrap()).unwrap();
+        let strategy::ScoutCoordinatorResponse::WorkerRoute(result) = response else {
+            panic!("FeedHandlers returned an unexpected RSocket response");
+        };
+        assert_eq!(result.status, 200);
+        assert_eq!(result.body["schema_version"], 1);
+        assert_eq!(result.body["source"], "binance_spot_rest");
+        assert_eq!(result.body["candles"]["BTCUSDT"][0]["high"], 3.0);
+        upstream_server.abort();
+    }
 }
 

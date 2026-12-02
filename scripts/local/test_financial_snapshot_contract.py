@@ -26,9 +26,36 @@ from financial_snapshot import (
     collect_paged_source,
     valid_financial_snapshot_body,
 )
+from common import api as diagnostic_api
 
 
 class FinancialSnapshotContractTests(unittest.TestCase):
+    def test_diagnostic_allowlist_permits_only_bounded_paper_market_marks(self):
+        params = {"symbol": "BTC-USDT", "after_cursor": 0, "limit": 500}
+        response = {
+            "application_status": 200,
+            "bytes": 12,
+            "body": {"evidence": []},
+        }
+        process = SimpleNamespace(
+            returncode=0,
+            stderr="",
+            stdout=json.dumps(response),
+        )
+        with patch("common.subprocess.run", return_value=process) as run_mock:
+            collected = diagnostic_api(
+                "paper_exchange", "market-mark-evidence", params, max_bytes=1_000_000
+            )
+        self.assertEqual(collected, response)
+        command = run_mock.call_args.args[0]
+        self.assertEqual(command[-1], "1000000")
+        self.assertEqual(json.loads(command[-2]), params)
+
+        with patch("common.subprocess.run") as run_mock:
+            with self.assertRaisesRegex(RuntimeError, "Endpoint excluded"):
+                diagnostic_api("paper_exchange", "market-mark-evidence-all")
+            run_mock.assert_not_called()
+
     def pm_epoch_coverage(self, **overrides):
         return {
             "ledger_evidence_epoch": "pm-ledger-evidence:v1:allocator-epoch-1",

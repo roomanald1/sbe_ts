@@ -62,6 +62,12 @@ fn decode_signal_event(bytes: &[u8]) -> Option<SignalEventRequest> {
             price: f64::from_le_bytes(bytes.get(80..88)?.try_into().ok()?),
             size: f64::from_le_bytes(bytes.get(88..96)?.try_into().ok()?),
             is_buy: bytes[96] == 1,
+            trade_id: Some(
+                std::str::from_utf8(bytes.get(40..72)?)
+                    .ok()?
+                    .trim_end_matches([' ', '\0'])
+                    .to_owned(),
+            ),
         },
         _ => return None,
     };
@@ -399,11 +405,12 @@ mod signal_feed_worker_tests {
         assert!(matches!(decoded.event, SignalFeedEvent::Price { timestamp: 123, price: 100.5 }));
 
         let mut trade = base_event(3, 97);
+        trade[40..48].copy_from_slice(b"trade-42");
         trade[72..80].copy_from_slice(&456_u64.to_le_bytes());
         trade[80..88].copy_from_slice(&101.0_f64.to_le_bytes());
         trade[88..96].copy_from_slice(&2.0_f64.to_le_bytes());
         trade[96] = 1;
-        assert!(matches!(decode_signal_event(&trade).unwrap().event, SignalFeedEvent::Trade { timestamp: 456, price: 101.0, size: 2.0, is_buy: true }));
+        assert!(matches!(decode_signal_event(&trade).unwrap().event, SignalFeedEvent::Trade { timestamp: 456, price: 101.0, size: 2.0, is_buy: true, trade_id: Some(id) } if id == "trade-42"));
 
         assert!(decode_signal_event(&price[..55]).is_none());
         assert!(decode_signal_event(&base_event(99, 100)).is_none());

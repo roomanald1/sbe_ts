@@ -866,9 +866,10 @@ async fn ingest_signal_event(
                 price,
                 size,
                 is_buy,
+                trade_id,
             } => {
                 let engine_work_started = Instant::now();
-                engine.on_trade(timestamp, price, size, is_buy);
+                engine.on_trade(timestamp, price, size, is_buy, trade_id.as_deref());
                 crate::latency::record_engine_work("trade", engine_work_started.elapsed());
                 None
             }

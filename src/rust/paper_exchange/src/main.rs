@@ -194,6 +194,7 @@ impl RSocket for PaperExchangeRSocketResponder {
                 "/internal/orders/match",
                 "/internal/market-book",
                 "/internal/market-mark",
+                "/internal/market-mark-evidence",
                 "/internal/market-history",
                 "/internal/market-quote-path",
                 "/internal/insights-inputs",
@@ -362,7 +363,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn paper_exchange_rsocket_allows_read_only_financial_evidence_route() {
+    async fn paper_exchange_rsocket_allows_read_only_financial_and_market_mark_routes() {
         let router = Router::new()
             .route(
                 "/internal/financial/evidence",
@@ -378,6 +379,20 @@ mod tests {
                 axum::Json(serde_json::json!({
                     "evidence_kind":"paper_exchange_settled_execution_exact_id_lookup",
                     "executions":[]
+                }))
+            }),
+        );
+        let router = router.route(
+            "/internal/market-mark-evidence",
+            get(|| async {
+                axum::Json(serde_json::json!({
+                    "evidence": [],
+                    "next_cursor": null,
+                    "has_more": false,
+                    "contract_version": 1,
+                    "retention_ms": 1_800_000,
+                    "sample_interval_ms": 4_000,
+                    "freshness_max_age_ms": 5_000
                 }))
             }),
         );
@@ -442,5 +457,26 @@ mod tests {
             "paper_exchange_settled_execution_exact_id_lookup"
         );
         assert_eq!(execution_body["body"]["executions"], serde_json::json!([]));
+
+        let market_mark_request = Payload::builder()
+            .set_data(
+                serde_json::to_vec(&PositionManagementRequest {
+                    method: "GET".into(),
+                    path: "/internal/market-mark-evidence?symbol=BTC-USDT&after_cursor=0&limit=500"
+                        .into(),
+                    body: None,
+                })
+                .unwrap(),
+            )
+            .build();
+        let market_mark_response = responder
+            .request_response(market_mark_request)
+            .await
+            .unwrap()
+            .unwrap();
+        let market_mark_body: serde_json::Value =
+            serde_json::from_slice(market_mark_response.data().unwrap()).unwrap();
+        assert_eq!(market_mark_body["status"], 200);
+        assert_eq!(market_mark_body["body"]["evidence"], serde_json::json!([]));
     }
 }

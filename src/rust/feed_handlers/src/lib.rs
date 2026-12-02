@@ -1,3 +1,4 @@
+mod binance_daily_candles;
 pub mod binance_dated_futures;
 pub mod dated_future_book;
 pub mod encoders;

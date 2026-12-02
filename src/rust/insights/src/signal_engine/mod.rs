@@ -36,6 +36,8 @@ impl Default for SignalEngine {
     fn default() -> Self {
         Self {
             prices: VecDeque::with_capacity(512),
+            live_bars: HashMap::new(),
+            current_bar_trade_ids: HashMap::new(),
             snapshot_price_change_square_prefix: Vec::new(),
             pending: VecDeque::with_capacity(256),
             pending_scratch: VecDeque::with_capacity(256),
@@ -847,7 +849,13 @@ mod granular_live_feature_tests {
                         (price + 0.05, 1.0),
                     ],
                 );
-                engine.on_trade(timestamp, price + 0.01, 1.0, true);
+                engine.on_trade(
+                    timestamp,
+                    price + 0.01,
+                    1.0,
+                    true,
+                    Some(&format!("trade-{timestamp}")),
+                );
             }
         }
 

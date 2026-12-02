@@ -119,6 +119,7 @@ pub async fn serve() -> Result<()> {
         .acceptor(Box::new(move |setup, _socket| {
             crate::service_log!("INFO", "socket establish: setup={:?}", setup);
             Ok(Box::new(ServerResponder {
+                daily_candle_service: crate::binance_daily_candles::shared_daily_candle_service(),
                 price_updates: ticker_batches.clone(),
                 instrument_lookup: Arc::clone(&instrument_lookup),
                 signal_feeds: Arc::clone(&signal_feeds),

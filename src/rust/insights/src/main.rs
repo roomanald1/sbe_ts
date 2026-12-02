@@ -1,5 +1,5 @@
-#[path = "network/binance_client.rs"]
-mod binance_client;
+#[path = "network/feed_handlers_candles.rs"]
+mod feed_handlers_candles;
 #[path = "network/feed_client.rs"]
 mod feed_client;
 #[path = "observability/logging.rs"]
@@ -47,6 +47,8 @@ enum SignalFeedEvent {
         price: f64,
         size: f64,
         is_buy: bool,
+        #[serde(default)]
+        trade_id: Option<String>,
     },
     Book {
         timestamp: u64,

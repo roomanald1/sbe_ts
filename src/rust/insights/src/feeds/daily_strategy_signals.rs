@@ -1631,7 +1631,7 @@ async fn poll_daily_strategy_signals(
             } else {
                 "BTCUSDT,ETHUSDT,BNBUSDT,XRPUSDT,SOLUSDT,ADAUSDT,DOGEUSDT"
             };
-            let mut candles = binance_client::daily_candles(symbols).await?;
+            let mut candles = feed_handlers_candles::daily_candles(symbols).await?;
             let candle_snapshot_at = now_ms();
             for bars in candles.values_mut() {
                 bars.retain(|bar| bar.close_time_ms < candle_snapshot_at && bar.close.is_finite() && bar.close > 0.0

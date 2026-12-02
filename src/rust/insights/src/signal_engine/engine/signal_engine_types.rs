@@ -7,6 +7,92 @@ struct BookHistorySample {
     ask_levels: [(f64, f64); 7],
 }
 
+/// Causal one-minute bar assembled from timestamped live market events.
+/// Historical values are never synthesized; gaps and incomplete volume are
+/// explicit so consumers can fail closed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SignalBar {
+    pub start_timestamp_ms: u64,
+    pub open: f64,
+    pub high: f64,
+    pub low: f64,
+    pub close: f64,
+    pub base_volume: f64,
+    pub quote_volume: f64,
+    pub taker_buy_volume: f64,
+    pub taker_sell_volume: f64,
+    pub trade_volume_observed: bool,
+    pub closed: bool,
+    pub gap_before_bars: u64,
+    pub volume_idempotent: bool,
+    #[serde(skip)]
+    open_timestamp_ms: u64,
+    #[serde(skip)]
+    close_timestamp_ms: u64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SetupCandidate {
+    pub setup_id: String,
+    pub version: String,
+    pub symbol: String,
+    pub interval_seconds: u16,
+    pub decision_bar_timestamp_ms: u64,
+    pub direction: String,
+    pub reference_boundary: f64,
+    pub atr14: f64,
+    pub penetration_atr: f64,
+    pub rejection_wick_fraction: f64,
+    pub setup_type: String,
+    pub stage: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompressionBreakoutCandidate {
+    pub setup_id: String,
+    pub version: String,
+    pub symbol: String,
+    pub interval_seconds: u16,
+    pub decision_bar_timestamp_ms: u64,
+    pub direction: String,
+    pub stage: String,
+    pub reference_boundary: f64,
+    pub atr14: f64,
+    pub compression_atr_ratio: f64,
+    pub expansion_atr: f64,
+    pub volume_ratio: f64,
+    pub signed_flow: f64,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImpulsePullbackCandidate {
+    pub setup_id: String,
+    pub version: String,
+    pub symbol: String,
+    pub interval_seconds: u16,
+    pub decision_bar_timestamp_ms: u64,
+    pub direction: String,
+    pub stage: String,
+    pub impulse_start_timestamp_ms: u64,
+    pub impulse_extreme_timestamp_ms: u64,
+    pub base_price: f64,
+    pub extreme_price: f64,
+    pub atr14: f64,
+    pub impulse_atr: f64,
+    pub retracement_fraction: f64,
+    pub signed_flow: f64,
+}
+
+const LIVE_BAR_INTERVALS: [(u16, u64, usize); 6] = [
+    (5, 5_000, 720),
+    (15, 15_000, 480),
+    (60, 60_000, 1_000),
+    (300, 300_000, 288),
+    (900, 900_000, 96),
+    (3_600, 3_600_000, 24),
+];
+const LIVE_BAR_TRADE_ID_LIMIT: usize = 1_024;
+
 #[derive(Clone, Default)]
 struct BookInputProvenance {
     received: u64,
@@ -115,6 +201,8 @@ struct AbsorptionTrade {
 
 pub struct SignalEngine {
     prices: VecDeque<(u64, f64)>,
+    live_bars: HashMap<u16, VecDeque<SignalBar>>,
+    current_bar_trade_ids: HashMap<u16, HashSet<String>>,
     snapshot_price_change_square_prefix: Vec<f64>,
     pending: VecDeque<PendingOutcome>,
     pending_scratch: VecDeque<PendingOutcome>,

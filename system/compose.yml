@@ -51,14 +51,6 @@ services:
     ports: ["11001:3001", "10101:10001"]
     restart: unless-stopped
     healthcheck: { test: ["CMD", "bash", "-c", "</dev/tcp/127.0.0.1/3001"], interval: 15s, timeout: 3s, retries: 5 }
-  binance-feed:
-    build: { context: .., dockerfile: system/Dockerfile.rust, args: { CRATE: binance_feed, BIN: binance_feed, SOURCE_REVISION: "${SOURCE_REVISION:-unknown}", SOURCE_DIRTY: "${SOURCE_DIRTY:-unknown}", SOURCE_BUILT_AT: "${SOURCE_BUILT_AT:-unknown}" } }
-    deploy: { resources: { limits: { memory: "${BINANCE_FEED_MEMORY_LIMIT:-256M}" } } }
-    environment: { SERVICE_LOG_DIR: /var/log/app, PORT: 3012, RSOCKET_PORT: 10002 }
-    volumes: ["../logs:/var/log/app"]
-    ports: ["11012:3012"]
-    restart: unless-stopped
-    healthcheck: { test: ["CMD", "bash", "-c", "</dev/tcp/127.0.0.1/3012"], interval: 15s, timeout: 3s, retries: 5 }
   position-management:
     build: { context: .., dockerfile: system/Dockerfile.rust, args: { CRATE: position_management, BIN: position_management, SOURCE_REVISION: "${SOURCE_REVISION:-unknown}", SOURCE_DIRTY: "${SOURCE_DIRTY:-unknown}", SOURCE_BUILT_AT: "${SOURCE_BUILT_AT:-unknown}" } }
     deploy: { resources: { limits: { memory: "${POSITION_MANAGEMENT_MEMORY_LIMIT:-8G}" } } }
@@ -84,9 +76,9 @@ services:
   insights:
     build: { context: .., dockerfile: system/Dockerfile.rust, args: { CRATE: insights, BIN: insights, SOURCE_REVISION: "${SOURCE_REVISION:-unknown}", SOURCE_DIRTY: "${SOURCE_DIRTY:-unknown}", SOURCE_BUILT_AT: "${SOURCE_BUILT_AT:-unknown}" } }
     deploy: { resources: { limits: { memory: "${INSIGHTS_MEMORY_LIMIT:-4G}" } } }
-    environment: { SERVICE_LOG_DIR: /var/log/app, MALLOC_ARENA_MAX: "${INSIGHTS_MALLOC_ARENA_MAX:-4}", BINANCE_FEED_RSOCKET_URL: ws://binance-feed:10002, FEED_HANDLERS_RSOCKET_URL: ws://feed-handlers:10001, POSITION_MANAGEMENT_RSOCKET_URL: ws://position-management:10005, PAPER_EXCHANGE_RSOCKET_URL: ws://paper-exchange:10006, AUTO_TRADER_RSOCKET_URL: ws://auto-trader:10006, INSIGHTS_RPC_RSOCKET_PORT: 10007, INSIGHTS_BROWSER_RSOCKET_PORT: 10011, NEWS_SENTIMENT_RSOCKET_URL: ws://news-sentiment:10012/rsocket, LEARNING_RSOCKET_URL: ws://learning:10010, SIGNALS_FILE: /data/signals.jsonl }
+    environment: { SERVICE_LOG_DIR: /var/log/app, MALLOC_ARENA_MAX: "${INSIGHTS_MALLOC_ARENA_MAX:-4}", FEED_HANDLERS_RSOCKET_URL: ws://feed-handlers:10001, POSITION_MANAGEMENT_RSOCKET_URL: ws://position-management:10005, PAPER_EXCHANGE_RSOCKET_URL: ws://paper-exchange:10006, AUTO_TRADER_RSOCKET_URL: ws://auto-trader:10006, INSIGHTS_RPC_RSOCKET_PORT: 10007, INSIGHTS_BROWSER_RSOCKET_PORT: 10011, NEWS_SENTIMENT_RSOCKET_URL: ws://news-sentiment:10012/rsocket, LEARNING_RSOCKET_URL: ws://learning:10010, SIGNALS_FILE: /data/signals.jsonl }
     volumes: ["../logs:/var/log/app", "insights-data:/data"]
-    depends_on: [binance-feed, news-sentiment, paper-exchange]
+    depends_on: [feed-handlers, news-sentiment, paper-exchange]
     ports: ["11004:3004", "10104:10004", "10111:10011"]
     restart: unless-stopped
     healthcheck: { test: ["CMD", "bash", "-c", "</dev/tcp/127.0.0.1/3004"], interval: 15s, timeout: 3s, retries: 5, start_period: 5m }

@@ -635,13 +635,21 @@ impl SignalEngine {
         }
     }
 
-    pub fn on_trade(&mut self, timestamp: u64, price: f64, size: f64, is_buy: bool) {
+    pub fn on_trade(
+        &mut self,
+        timestamp: u64,
+        price: f64,
+        size: f64,
+        is_buy: bool,
+        trade_id: Option<&str>,
+    ) {
         if !price.is_finite() || price <= 0.0 || !size.is_finite() || size <= 0.0 {
             return;
         }
         // Fill short-term mark history from active trade streams when ticker
         // updates are sparse. The sampler handles cross-stream reordering.
-        self.record_price_sample(timestamp, price);
+        self.record_price_history_sample(timestamp, price);
+        self.record_bar_sample(timestamp, price, Some((size, is_buy, trade_id)));
         let aggressor_cost_bps = self
             .best_quote
             .filter(|(quote_time, bid, ask)| {
@@ -914,7 +922,13 @@ mod scout_tests {
         engine.on_price(12_000, 100.12, 0.0);
         for second in 0_u32..=11 {
             let price = 100.0 + f64::from(second) * 0.01;
-            engine.on_trade(u64::from(second) * 1_000, price, 1.0, true);
+            engine.on_trade(
+                u64::from(second) * 1_000,
+                price,
+                1.0,
+                true,
+                Some(&format!("trade-{second}")),
+            );
         }
 
         let snapshot = engine.snapshot("BTC-USDT", 12_000).unwrap();

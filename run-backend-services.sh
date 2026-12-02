@@ -18,10 +18,8 @@ export AUTO_TRADER_RSOCKET_URL="ws://127.0.0.1:10009"
 export PAPER_EXCHANGE_RSOCKET_URL="ws://127.0.0.1:10006"
 export POSITION_MANAGEMENT_RSOCKET_URL="ws://127.0.0.1:10005"
 export FEED_HANDLERS_RSOCKET_URL="ws://127.0.0.1:10001"
-export BINANCE_FEED_RSOCKET_URL="ws://127.0.0.1:10002"
 export NEWS_SENTIMENT_RSOCKET_URL="ws://127.0.0.1:10012/rsocket"
 export FEED_HANDLERS_RSOCKET_PORT=10001
-export BINANCE_FEED_RSOCKET_PORT=10002
 export POSITION_MANAGEMENT_RSOCKET_PORT=10005
 export PAPER_EXCHANGE_RSOCKET_PORT=10006
 export INSIGHTS_RSOCKET_PORT=10004
@@ -156,11 +154,6 @@ cargo run --release --manifest-path src/rust/feed_handlers/Cargo.toml &
 feed_pid=$!
 children+=("$feed_pid")
 wait_for_service "$feed_pid" 3001 "FeedHandlers"
-
-cargo run --release --manifest-path src/rust/binance_feed/Cargo.toml &
-binance_pid=$!
-children+=("$binance_pid")
-wait_for_service "$binance_pid" 3012 "Binance Feed"
 
 cargo run --release --manifest-path src/rust/position_management/Cargo.toml &
 position_pid=$!
