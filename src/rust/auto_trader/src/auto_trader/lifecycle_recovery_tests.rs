@@ -24,6 +24,7 @@ struct LifecycleResponder {
     learning_routes: Arc<StdMutex<Vec<strategy::ScoutCoordinatorRouteCommand>>>,
     learning_router: Arc<StdMutex<axum::Router>>,
     paper_exchange_router: Arc<StdMutex<Option<axum::Router>>>,
+    paper_market: Arc<StdMutex<Option<Arc<paper_exchange::market_data::MarketData>>>>,
     idempotent_orders: Arc<StdMutex<BTreeMap<String, serde_json::Value>>>,
     barriers: Arc<StdMutex<BTreeMap<String, serde_json::Value>>>,
     accepted_order_count: Arc<std::sync::atomic::AtomicUsize>,
@@ -135,9 +136,15 @@ impl RSocket for DeterministicBookFeed {
                 if sequence > 0 {
                     tokio::time::sleep(Duration::from_millis(DETERMINISTIC_FEED_INTERVAL_MS)).await;
                 }
-                let virtual_now_ms = initial_timestamp_ms
+                let sequence_time_ms = initial_timestamp_ms
                     .saturating_add(sequence.saturating_mul(DETERMINISTIC_FEED_INTERVAL_MS));
-                clock.store(virtual_now_ms, Ordering::Release);
+                // Slow async lifecycle steps must not let the controlled
+                // exchange clock fall behind PM's five-second source-freshness
+                // contract. Keep it monotonic and within one second of wall
+                // time while preserving the fixture's deterministic cadence.
+                let target_ms =
+                    sequence_time_ms.max(current_time_ms().saturating_sub(1_000));
+                let virtual_now_ms = clock.fetch_max(target_ms, Ordering::AcqRel).max(target_ms);
                 let current_book = Self {
                     clock,
                     initial_timestamp_ms,
@@ -647,9 +654,44 @@ impl RSocket for LifecycleResponder {
 
     fn request_stream(
         &self,
-        _: Payload,
+        request: Payload,
     ) -> Pin<Box<dyn futures_util::Stream<Item = anyhow::Result<Payload>> + Send + 'static>> {
-        Box::pin(futures_util::stream::empty())
+        let market = self
+            .paper_market
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        let symbol = request
+            .data()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes.as_ref()).ok())
+            .and_then(|value| value.get("symbol")?.as_str().map(str::to_owned));
+        let (Some(market), Some(symbol)) = (market, symbol) else {
+            return Box::pin(futures_util::stream::empty());
+        };
+        let initial = futures_util::stream::once(async move {
+            let receiver = market.subscribe_executable_marks(&symbol).await?;
+            Ok::<_, anyhow::Error>(futures_util::stream::unfold(
+                receiver,
+                |mut receiver| async move {
+                    match receiver.recv().await {
+                        Ok(mark) => Some((
+                            serde_json::to_vec(&mark)
+                                .map(|bytes| Payload::builder().set_data(bytes).build())
+                                .map_err(anyhow::Error::from),
+                            receiver,
+                        )),
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => Some((
+                            Err(anyhow::anyhow!(
+                                "Paper Exchange market mark subscriber lagged by {skipped}"
+                            )),
+                            receiver,
+                        )),
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
+                    }
+                },
+            ))
+        });
+        Box::pin(futures_util::TryStreamExt::try_flatten(initial))
     }
 
     fn request_channel(&self, _: Flux<anyhow::Result<Payload>>) -> Flux<anyhow::Result<Payload>> {
@@ -2584,16 +2626,13 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
 
     let exchange_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let exchange_address = exchange_listener.local_addr().unwrap();
-    drop(exchange_listener);
     let exchange_endpoint = format!("ws://{exchange_address}");
 
     let first_pm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let first_pm_address = first_pm_listener.local_addr().unwrap();
-    drop(first_pm_listener);
     let first_pm_endpoint = format!("ws://{first_pm_address}");
     let second_pm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let second_pm_address = second_pm_listener.local_addr().unwrap();
-    drop(second_pm_listener);
     let second_pm_endpoint = format!("ws://{second_pm_address}");
 
     let pm_db_path = unique_path("real-pm-ledger").with_extension("sqlite");
@@ -2616,8 +2655,15 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     );
     let feed_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let feed_address = feed_listener.local_addr().unwrap();
-    drop(feed_listener);
     let feed_endpoint = format!("ws://{feed_address}");
+    // Reserve all ephemeral ports simultaneously so successive fixtures
+    // cannot select the same just-released address.
+    drop((
+        exchange_listener,
+        first_pm_listener,
+        second_pm_listener,
+        feed_listener,
+    ));
     // SAFETY: this test holds the service endpoint environment lock and uses
     // RAII restoration for every Paper Exchange and deterministic feed value.
     unsafe {
@@ -2660,7 +2706,16 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            if paper_market.book("BTC-USDT").is_some() {
+            if paper_market.book("BTC-USDT").is_some_and(|book| {
+                book.source_epoch
+                    .as_deref()
+                    .is_some_and(|value| !value.is_empty())
+                    && book.source_cursor.is_some_and(|cursor| cursor > 0)
+                    && book
+                        .source_record_id
+                        .as_deref()
+                        .is_some_and(|value| !value.is_empty())
+            }) {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
@@ -2716,6 +2771,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     let responder = LifecycleResponder {
         learning_router: Arc::new(StdMutex::new(learning_router)),
         paper_exchange_router: Arc::new(StdMutex::new(Some(paper_router))),
+        paper_market: Arc::new(StdMutex::new(Some(Arc::clone(&paper_market)))),
         ..LifecycleResponder::default()
     };
     let service = responder.clone();
@@ -3125,7 +3181,9 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     crossed_book.store(true, Ordering::Release);
 
     let mut entry_order = None;
-    for attempt in 0..500 {
+    // The PM matcher accepts only a PEx source mark whose exact 4s sampled
+    // bid/ask row is durable; allow two sampling windows plus async retries.
+    for attempt in 0..1_500 {
         if attempt % 10 == 0 {
             // Consume production maker-fill reconciliation after the explicit
             // deterministic crossing book reaches PM's resting matcher.
@@ -3669,7 +3727,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     assert_eq!(crossed_mark["bid"], exit_bid);
     assert_eq!(crossed_mark["ask"], exit_ask);
 
-    let filled_barrier = tokio::time::timeout(Duration::from_secs(8), async {
+    let filled_barrier_result = tokio::time::timeout(Duration::from_secs(8), async {
         loop {
             let barriers = crate::service_rpc::position_get("/positions/barriers")
                 .await
@@ -3686,8 +3744,18 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .expect("PM's production barrier worker should execute the trailing-protection crossing");
+    .await;
+    let filled_barrier = match filled_barrier_result {
+        Ok(barriers) => barriers,
+        Err(_) => {
+            let current = crate::service_rpc::position_get("/positions/barriers")
+                .await
+                .unwrap_or_else(|error| serde_json::json!({"read_error":error.to_string()}));
+            panic!(
+                "PM's production barrier worker should execute the trailing-protection crossing; current={current}"
+            );
+        }
+    };
     let barrier_fill = filled_barrier
         .as_array()
         .unwrap()
@@ -4512,16 +4580,14 @@ async fn lost_pm_ack_replays_durable_entry_once_after_autotrader_settings_restar
 
     let exchange_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let exchange_address = exchange_listener.local_addr().unwrap();
-    drop(exchange_listener);
     let exchange_endpoint = format!("ws://{exchange_address}");
     let pm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let pm_address = pm_listener.local_addr().unwrap();
-    drop(pm_listener);
     let pm_endpoint = format!("ws://{pm_address}");
     let proxy_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let proxy_address = proxy_listener.local_addr().unwrap();
-    drop(proxy_listener);
     let proxy_endpoint = format!("ws://{proxy_address}");
+    drop((exchange_listener, pm_listener, proxy_listener));
 
     let pm_db_path = unique_path("lost-ack-pm-ledger").with_extension("sqlite");
     let learning_db_path = unique_path("lost-ack-learning").with_extension("sqlite");

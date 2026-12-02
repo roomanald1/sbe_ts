@@ -8,8 +8,7 @@ use std::{collections::HashMap, pin::Pin, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
 use super::{
-    AutoTraderFunnelDetailQuery, SignalStore, StrategySnapshotHistoryQuery, get_position_insights,
-    signal_ui_snapshot,
+    AutoTraderFunnelDetailQuery, SignalStore, StrategySnapshotHistoryQuery, signal_ui_snapshot,
 };
 
 #[derive(Deserialize)]
@@ -36,12 +35,6 @@ impl InsightsBrowserResponder {
         let (path, query) = split_path_query(&request.path)?;
         let method = request.method.to_ascii_uppercase();
         let result = match (method.as_str(), path.as_str()) {
-            ("GET", "/positions/insights") => {
-                let response = get_position_insights()
-                    .await
-                    .map_err(|(_, message)| anyhow::anyhow!(message))?;
-                serde_json::to_value(response.0)?
-            }
             ("GET", "/signals/auto-trader-dashboard") => {
                 serde_json::to_value(self.store.auto_trader_dashboard().await?)?
             }
@@ -127,25 +120,6 @@ impl InsightsBrowserResponder {
                     status: 204,
                     body: Value::Null,
                 });
-            }
-            ("GET", "/signals/evaluations") => {
-                let horizons = query.get("horizons").map(|value| {
-                    value
-                        .split(',')
-                        .filter_map(|item| item.parse::<u64>().ok())
-                        .collect::<Vec<_>>()
-                });
-                serde_json::to_value(
-                    self.store
-                        .evaluations(
-                            number(&query, "since"),
-                            usize_number(&query, "limit")
-                                .unwrap_or(10_000)
-                                .clamp(1, 150_000),
-                            horizons.as_deref(),
-                        )
-                        .await?,
-                )?
             }
             ("GET", "/signals/book-snapshots") => serde_json::to_value(
                 self.store

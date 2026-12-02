@@ -530,6 +530,19 @@ impl MarketStructureModel {
     }
 
     fn observe_bar(&mut self, prev: &Candle, bar: &Candle) {
+        for swing in &mut self.swings {
+            let breached = match swing.kind {
+                SwingKind::High => bar.close > swing.price,
+                SwingKind::Low => bar.close < swing.price,
+            };
+            if !swing.developing
+                && swing.confirmed_at_ms.is_some()
+                && swing.invalidated_at_ms.is_none()
+                && breached
+            {
+                swing.invalidated_at_ms = Some(bar.close_time_ms);
+            }
+        }
         let close = bar.close;
         let mut breaks = Vec::new();
         let mut retests = Vec::new();
@@ -571,13 +584,21 @@ impl MarketStructureModel {
             .swings
             .iter()
             .rev()
-            .find(|s| s.kind == SwingKind::High && s.confirmed_at_ms.is_some())
+            .find(|s| {
+                s.kind == SwingKind::High
+                    && s.confirmed_at_ms.is_some()
+                    && s.invalidated_at_ms.is_none()
+            })
             .cloned();
         let prior_low = self
             .swings
             .iter()
             .rev()
-            .find(|s| s.kind == SwingKind::Low && s.confirmed_at_ms.is_some())
+            .find(|s| {
+                s.kind == SwingKind::Low
+                    && s.confirmed_at_ms.is_some()
+                    && s.invalidated_at_ms.is_none()
+            })
             .cloned();
         if let Some(s) = prior_high.filter(|s| prev.close <= s.price && bar.high > s.price) {
             if close <= s.price {
@@ -979,10 +1000,11 @@ mod tests {
             m.update(c(i as u64, h, l, true));
         }
         let snap = m.snapshot_at(2 * 60_000);
-        assert!(!snap
-            .swings
-            .iter()
-            .any(|s| { s.occurrence_at_ms == c(1, 12., 9., true).close_time_ms && !s.developing }));
+        assert!(
+            !snap.swings.iter().any(|s| {
+                s.occurrence_at_ms == c(1, 12., 9., true).close_time_ms && !s.developing
+            })
+        );
         let later = m.snapshot_at(3 * 60_000);
         assert!(later.swings.iter().any(|s| s.kind == SwingKind::High
             && s.occurrence_at_ms == c(1, 12., 9., true).close_time_ms
@@ -996,6 +1018,24 @@ mod tests {
         assert_eq!(s.status.availability, Availability::DevelopingOnly);
         assert!(s.swings.iter().any(|x| x.developing));
         assert!(s.period_levels.iter().any(|p| !p.closed));
+    }
+
+    #[test]
+    fn higher_timeframe_bar_availability_changes_only_when_closed() {
+        let mut m = MarketStructureModel::new(Config {
+            interval_ms: 15 * 60_000,
+            source_timeframe_ms: 15 * 60_000,
+            ..Config::default()
+        });
+        let mut developing = c(0, 11.0, 9.0, false);
+        developing.close_time_ms = 15 * 60_000 - 1;
+        assert_eq!(m.update(developing), Availability::DevelopingOnly);
+        assert_eq!(m.status().last_closed_at_ms, None);
+
+        let mut closed = developing;
+        closed.closed = true;
+        assert_ne!(m.update(closed), Availability::DevelopingOnly);
+        assert_eq!(m.status().last_closed_at_ms, Some(15 * 60_000 - 1));
     }
     #[test]
     fn rejects_out_of_order_and_exposes_gaps() {
@@ -1082,6 +1122,69 @@ mod tests {
     }
 
     #[test]
+    fn swing_invalidation_is_causal_and_disables_the_breached_level() {
+        let mut m = model();
+        m.update(c(0, 10.0, 8.0, true));
+        m.update(c(1, 12.0, 9.0, true));
+        m.update(c(2, 11.0, 8.0, true));
+        let pivot_time = c(1, 12.0, 9.0, true).close_time_ms;
+        let confirmed = m
+            .snapshot_at(c(2, 11.0, 8.0, true).close_time_ms)
+            .swings
+            .into_iter()
+            .find(|swing| swing.kind == SwingKind::High && swing.occurrence_at_ms == pivot_time)
+            .expect("right-side confirmation exposes the high pivot");
+        assert_eq!(confirmed.invalidated_at_ms, None);
+
+        let breach = c(3, 14.0, 12.0, true);
+        m.update(breach);
+        let prior = m.snapshot_at(c(2, 11.0, 8.0, true).close_time_ms);
+        let after = m.snapshot_at(breach.close_time_ms);
+        assert_eq!(
+            prior
+                .swings
+                .iter()
+                .find(|swing| swing.kind == SwingKind::High && swing.occurrence_at_ms == pivot_time)
+                .and_then(|swing| swing.invalidated_at_ms),
+            None
+        );
+        assert_eq!(
+            after
+                .swings
+                .iter()
+                .find(|swing| swing.kind == SwingKind::High && swing.occurrence_at_ms == pivot_time)
+                .and_then(|swing| swing.invalidated_at_ms),
+            Some(breach.close_time_ms)
+        );
+        let broken_level_events = m
+            .events
+            .iter()
+            .filter(|event| {
+                event.level == 12.0
+                    && matches!(
+                        event.kind,
+                        StructureEventKind::BosUp | StructureEventKind::ChochUp
+                    )
+            })
+            .count();
+        m.update(c(4, 15.0, 13.0, true));
+        assert_eq!(
+            m.events
+                .iter()
+                .filter(|event| {
+                    event.level == 12.0
+                        && matches!(
+                            event.kind,
+                            StructureEventKind::BosUp | StructureEventKind::ChochUp
+                        )
+                })
+                .count(),
+            broken_level_events,
+            "a breached swing level must not continue generating structure events"
+        );
+    }
+
+    #[test]
     fn past_snapshot_range_through_time_does_not_move_forward() {
         let mut m = model();
         for i in 0..6 {
@@ -1105,29 +1208,34 @@ mod tests {
             m.update(c(i as u64, high, low, true));
         }
         let old_pivot_time = c(1, 12., 9., true).close_time_ms;
-        assert!(m
-            .swings
-            .iter()
-            .any(|s| s.occurrence_at_ms == old_pivot_time));
+        assert!(
+            m.swings
+                .iter()
+                .any(|s| s.occurrence_at_ms == old_pivot_time)
+        );
 
         assert_eq!(m.update(c(5, 11., 9., true)), Availability::Gap);
-        assert!(m
-            .swings
-            .iter()
-            .all(|s| { s.developing && s.occurrence_at_ms != old_pivot_time }));
+        assert!(
+            m.swings
+                .iter()
+                .all(|s| { s.developing && s.occurrence_at_ms != old_pivot_time })
+        );
         assert!(m.zones.is_empty());
         assert!(m.events.is_empty());
         m.update(c(6, 10., 8., true));
         m.update(c(7, 9., 7., true));
         assert!(m.events.is_empty());
-        assert!(!m
-            .swings
-            .iter()
-            .any(|s| s.occurrence_at_ms == old_pivot_time));
+        assert!(
+            !m.swings
+                .iter()
+                .any(|s| s.occurrence_at_ms == old_pivot_time)
+        );
         let after_gap = m.snapshot_at(c(5, 11., 9., true).close_time_ms);
-        assert!(after_gap
-            .swings
-            .iter()
-            .all(|s| s.developing && s.occurrence_at_ms != old_pivot_time));
+        assert!(
+            after_gap
+                .swings
+                .iter()
+                .all(|s| s.developing && s.occurrence_at_ms != old_pivot_time)
+        );
     }
 }

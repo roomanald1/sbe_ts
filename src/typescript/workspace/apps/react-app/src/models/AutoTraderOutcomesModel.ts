@@ -2217,21 +2217,25 @@ export class AutoTraderOutcomesModel {
         // The stream can lag the activity snapshot after a new AutoTrader
         // entry. Fetch the HTTP snapshot as well so a symbol missing from the
         // stream is not dropped from the live positions view.
-        retryIncompleteOperationalMarkSnapshot(async () => {
-          const response = await sharedGet(
-            '/positions/operational?source=auto',
-          ).catch(() => undefined);
-          operationalHttpStatus = response?.status;
-          if (!response?.ok) return undefined;
-          const payload = (await response.json()) as PositionsResponse;
-          if (
-            payload.schema_version !== 1 ||
-            !Array.isArray(payload.positions)
-          ) {
-            throw new Error('PM operational positions contract unavailable');
-          }
-          return payload;
-        }),
+        streamSnapshot?.operational_positions?.schema_version === 1
+          ? Promise.resolve(undefined)
+          : retryIncompleteOperationalMarkSnapshot(async () => {
+              const response = await sharedGet(
+                '/positions/operational?source=auto',
+              ).catch(() => undefined);
+              operationalHttpStatus = response?.status;
+              if (!response?.ok) return undefined;
+              const payload = (await response.json()) as PositionsResponse;
+              if (
+                payload.schema_version !== 1 ||
+                !Array.isArray(payload.positions)
+              ) {
+                throw new Error(
+                  'PM operational positions contract unavailable',
+                );
+              }
+              return payload;
+            }),
         // Fills remain useful for open position slippage; closed rows come
         // from the backend activity contract.
         refreshRecentTrades
@@ -2253,7 +2257,13 @@ export class AutoTraderOutcomesModel {
       const strategyEvaluationRecords =
         this.strategyEvaluationAuditCache.records;
       const streamedPositions = streamSnapshot?.auto_positions.positions ?? [];
-      const operationalPayload = operationalSnapshot ?? {};
+      // Operational valuation travels with the PM position snapshot. Keep the
+      // HTTP read only as a compatibility fallback for older PM stream builds.
+      const streamedOperational = streamSnapshot?.operational_positions;
+      const operationalPayload =
+        (streamedOperational?.schema_version === 1
+          ? (streamedOperational as PositionsResponse)
+          : operationalSnapshot) ?? {};
       const httpPositions = operationalPayload.positions ?? [];
       const positionsBySymbol = new Map(
         httpPositions.map((position) => [position.symbol, position]),
@@ -3333,11 +3343,12 @@ export class AutoTraderOutcomesModel {
         rows,
         closedLedgerRows: this.ledgerRowsCache,
         operationalSummary: {
-          error: operationalSnapshot
-            ? undefined
-            : operationalHttpStatus !== undefined
-              ? `PM operational positions unavailable (HTTP ${operationalHttpStatus})`
-              : 'PM operational positions route unavailable',
+          error:
+            operationalPayload.schema_version === 1
+              ? undefined
+              : operationalHttpStatus !== undefined
+                ? `PM operational positions unavailable (HTTP ${operationalHttpStatus})`
+                : 'PM operational positions route unavailable',
           capturedAtMs:
             typeof positionsData.captured_at_ms === 'number'
               ? positionsData.captured_at_ms

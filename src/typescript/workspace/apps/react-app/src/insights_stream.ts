@@ -13,7 +13,6 @@ export type InsightsUiSnapshot = {
   };
   execution_quality?: Record<string, unknown>;
   decision_quality?: Record<string, unknown>;
-  close_insights?: { insights?: Array<Record<string, unknown>> };
 };
 
 const snapshot$ = new BehaviorSubject<InsightsUiSnapshot | undefined>(

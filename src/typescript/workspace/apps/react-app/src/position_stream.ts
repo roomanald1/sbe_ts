@@ -17,6 +17,17 @@ export type PositionUiSnapshot = {
   account?: Record<string, unknown> | null;
   fee_rates?: { maker: number; taker: number };
   vwap_runs?: { runs: Array<Record<string, unknown>> };
+  operational_positions?: {
+    schema_version?: number;
+    captured_at_ms?: number;
+    positions?: Array<Record<string, unknown>>;
+    trade_positions?: Array<Record<string, unknown>>;
+    gross_exposure_usd?: number | null;
+    net_unrealized_usd?: number | null;
+    protection_exception_count?: number | null;
+    aggregate_valuation_status?: string;
+    aggregate_valuation_reasons?: string[];
+  } | null;
 };
 
 export type PositionStreamPayload = { data?: unknown };

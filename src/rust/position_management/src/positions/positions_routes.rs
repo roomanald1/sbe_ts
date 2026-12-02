@@ -624,6 +624,18 @@ async fn position_ui_snapshot(store: &Arc<PositionStore>) -> serde_json::Value {
     };
     let Json(vwap_runs) = get_vwap_runs(State(Arc::clone(store))).await;
     let Json(fee_rates) = get_fee_rates().await;
+    // Keep fee-aware valuation in the same backend snapshot/delta as the
+    // positions. Consumers that are already on the live stream must not need
+    // a second route read to display net return.
+    let operational_positions = get_operational_positions(
+        State(Arc::clone(store)),
+        Query(PositionSourceQuery {
+            source: Some("auto".into()),
+        }),
+    )
+    .await
+    .ok()
+    .map(|Json(response)| response);
     serde_json::json!({
         "positions": positions,
         "auto_positions": auto_positions,
@@ -634,6 +646,7 @@ async fn position_ui_snapshot(store: &Arc<PositionStore>) -> serde_json::Value {
         "fee_rates": fee_rates,
         "vwap_runs": vwap_runs,
         "usd_rates": latest_stream_usd_rates(),
+        "operational_positions": operational_positions,
     })
 }
 

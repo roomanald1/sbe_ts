@@ -142,7 +142,6 @@ include!("store/signal_store_execution_quality.rs");
 const DECISION_QUALITY_MIN_COHORT_SAMPLES: usize = 10;
 include!("store/signal_store_decision_quality.rs");
 include!("store/signal_store_routes.rs");
-include!("store/close_insights_api.rs");
 include!("store/signal_store_market_data.rs");
 include!("store/signal_store_research_history.rs");
 include!("store/signal_store_snapshot_history.rs");

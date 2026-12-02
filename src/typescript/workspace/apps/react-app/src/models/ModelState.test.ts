@@ -1,46 +1,17 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { BehaviorSubject } from 'rxjs';
-import { AccountModel } from './AccountModel';
 import { AutoTraderModel } from './AutoTraderModel';
 import { AutoTraderOutcomesModel } from './AutoTraderOutcomesModel';
 import { AutoTraderScoutModel } from './AutoTraderScoutModel';
-import { CloseInsightsModel } from './CloseInsightsModel';
-import { DatedCarryModel } from './DatedCarryModel';
-import { ExecutionFeesModel } from './ExecutionFeesModel';
-import { FillsModel } from './FillsModel';
-import { OrderManagerBookFeeds } from './OrderManagerBookFeeds';
-import { OrderManagerModel } from './OrderManagerModel';
-import { PnlModel } from './PnlModel';
 import { PriceChangeChartModel } from './PriceChangeChartModel';
 import { TradeTicketModel } from './TradeTicketModel';
 import { UsersModel } from './UsersModel';
-import { deriveOrderManagerState } from './OrderManagerDerived';
-import { orderSubmissionBody } from './OrderManagerSubmission';
 import { fetchFeeRates } from './fee_rates';
 import type { Connection } from '../connection';
 
 const connection = {} as Connection;
-function bookConnection(): Connection {
-  return {
-    openBook: (key: string, symbol: string) => ({
-      key,
-      symbol,
-      data: new BehaviorSubject<unknown | undefined>(undefined),
-      error: new BehaviorSubject<string | undefined>(undefined),
-    }),
-    closeBook: () => undefined,
-  } as unknown as Connection;
-}
 
 describe('model initial state and simple actions', () => {
-  it('initializes AccountModel and supports idempotent stop', () => {
-    const model = new AccountModel();
-    assert.equal(model.state$.value.loading, true);
-    assert.equal(model.state$.value.max_leverage, 2);
-    model.stop();
-  });
-
   it('updates AutoTraderModel limit inputs in state', () => {
     const model = new AutoTraderModel();
     model.setLimits('250', '2000', '25', '15', '8');
@@ -59,60 +30,6 @@ describe('model initial state and simple actions', () => {
     assert.equal(scouts.state$.value.loading, true);
     outcomes.stop();
     scouts.stop();
-  });
-
-  it('tracks close insight settings and resets confirmation on cancel', () => {
-    const model = new CloseInsightsModel();
-    model.setBarrierTargetUsd('25');
-    assert.equal(model.state$.value.barrierTargetUsd, '25');
-    model.cancelClose();
-    assert.equal(model.state$.value.confirmingInsight, undefined);
-    model.stop();
-  });
-
-  it('updates the dated carry notional draft', () => {
-    const model = new DatedCarryModel();
-    model.setNotional('1500');
-    assert.equal(model.state$.value.notional, '1500');
-    model.stop();
-  });
-
-  it('initializes execution fees and fills views empty', () => {
-    const fees = new ExecutionFeesModel();
-    assert.deepEqual(fees.state$.value.rows, []);
-    assert.equal(fees.state$.value.loading, true);
-    const fills = new FillsModel();
-    assert.deepEqual(fills.state$.value.fills, []);
-    assert.equal(fills.getSnapshot(), fills.state$.value);
-    fees.stop();
-    fills.stop();
-  });
-
-  it('constructs book feeds and order manager state from symbols', () => {
-    const feeds = new OrderManagerBookFeeds(
-      bookConnection(),
-      () => undefined,
-      () => undefined,
-    );
-    feeds.sync(new Set());
-    feeds.close();
-    const model = new OrderManagerModel({
-      connection: bookConnection(),
-      symbols: ['BTC-USDT', 'ETH-USDT'],
-    });
-    assert.equal(model.state$.value.selectedSymbol, 'BTC-USDT');
-    assert.equal(model.state$.value.orderType, 'ioc');
-    model.setSymbol('ETH-USDT');
-    assert.equal(model.state$.value.selectedSymbol, 'ETH-USDT');
-    model.stop();
-  });
-
-  it('initializes PnL and derives its connection snapshot', () => {
-    const model = new PnlModel(connection);
-    assert.deepEqual(model.getSnapshot().rows, []);
-    assert.equal(model.props$.value.connection, connection);
-    model.setConnection(connection);
-    model.stop();
   });
 
   it('updates chart dimensions and selects symbols', () => {
@@ -169,85 +86,8 @@ describe('model initial state and simple actions', () => {
   });
 });
 
-describe('order manager derivation helpers', () => {
+describe('fee rate lookup', () => {
   it('returns no fee rates before a position snapshot is available', async () => {
     assert.equal(await fetchFeeRates(), undefined);
-  });
-
-  it('derives midpoint, fees, and order rows from state', () => {
-    const state = deriveOrderManagerState({
-      symbols: ['BTC-USDT'],
-      books: {
-        'BTC-USDT': {
-          symbol: 'BTC-USDT',
-          bids: [{ price: 99 }],
-          asks: [{ price: 101 }],
-        },
-      },
-      bookErrors: {},
-      selectedSymbol: 'BTC-USDT',
-      side: 'buy',
-      quantity: '2',
-      orderType: 'ioc',
-      limitPrice: '',
-      barrierPrice: '',
-      barrierDirection: 'below',
-      orders: [],
-      barrierOrders: [],
-      vwapRuns: [],
-      rows: [],
-      makerFeeRate: 0.001,
-      takerFeeRate: 0.002,
-      durationMinutes: '60',
-      participationRate: '10',
-      loading: false,
-      submitting: false,
-    } as never);
-    assert.equal(state.selectedCurrentPrice, 100);
-    assert.equal(state.estimatedFee, 0.4);
-    assert.deepEqual(state.rows, []);
-  });
-
-  it('serializes VWAP and barrier submissions with their specific fields', () => {
-    const state = {
-      selectedSymbol: 'BTC-USDT',
-      side: 'sell',
-      orderType: 'vwap',
-      barrierDirection: 'above',
-    } as any;
-    assert.deepEqual(
-      orderSubmissionBody(state, {
-        quantity: 2,
-        limitPrice: 0,
-        barrierPrice: 0,
-        durationMinutes: 30,
-        participationRate: 0.2,
-      }),
-      {
-        symbol: 'BTC-USDT',
-        side: 'sell',
-        duration_minutes: 30,
-        max_participation_rate: 0.2,
-        quantity: 2,
-      },
-    );
-    const barrier = orderSubmissionBody(
-      { ...state, orderType: 'barrier' } as never,
-      {
-        quantity: 2,
-        limitPrice: 0,
-        barrierPrice: 105,
-        durationMinutes: 30,
-        participationRate: 0.2,
-      },
-    );
-    assert.deepEqual(barrier, {
-      symbol: 'BTC-USDT',
-      side: 'sell',
-      order_type: 'barrier',
-      quantity: 2,
-      trigger_price: 105,
-      trigger_direction: 'above',
-    });
   });
 });

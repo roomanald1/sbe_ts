@@ -326,7 +326,6 @@ fn is_allowed_route(method: &Method, path: &str) -> bool {
             | (&Method::GET, "/internal/monitoring-metrics")
             | (&Method::GET, "/internal/learning-feedback-queues")
             | (&Method::GET, "/internal/strategy/open-position-counts")
-            | (&Method::GET, "/positions/auto-trader/hedge-candidates")
             | (&Method::GET, "/positions/auto-trader/learning-summary")
             | (&Method::POST, "/internal/learning-snapshot")
     )
@@ -478,10 +477,6 @@ mod tests {
         assert!(is_allowed_route(
             &Method::POST,
             "/positions/auto-trader/trade-price-path/what-if"
-        ));
-        assert!(is_allowed_route(
-            &Method::GET,
-            "/positions/auto-trader/hedge-candidates"
         ));
         assert!(is_allowed_route(
             &Method::GET,

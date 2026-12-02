@@ -278,12 +278,6 @@ fn history_contract_is_fresh(
         })
 }
 
-async fn get_portfolio_hedge_candidates(
-) -> Result<axum::Json<Value>, (StatusCode, String)> {
-    portfolio_hedge_candidates().await.map(axum::Json)
-        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))
-}
-
 fn history_for(histories: &Map<String, Value>, symbol: &str) -> Vec<(u64, f64)> {
     histories.get(symbol).map(parse_history).unwrap_or_default()
 }

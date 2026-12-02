@@ -13,7 +13,6 @@ import { projectLearningEvidenceWidget } from '../models/LearningEvidenceWidgetM
 
 let viteServer: ViteDevServer;
 let LearningEvidenceView: typeof import('./LearningEvidenceWidget').LearningEvidenceView;
-let EvidenceCoveragePanel: typeof import('./AutoTraderLearningWidget').EvidenceCoveragePanel;
 
 before(async () => {
   viteServer = await createServer({
@@ -26,11 +25,6 @@ before(async () => {
   );
   LearningEvidenceView =
     module.LearningEvidenceView as typeof LearningEvidenceView;
-  const learningModule = await viteServer.ssrLoadModule(
-    '/src/views/AutoTraderLearningWidget.tsx',
-  );
-  EvidenceCoveragePanel =
-    learningModule.EvidenceCoveragePanel as typeof EvidenceCoveragePanel;
 });
 
 after(async () => {
@@ -183,68 +177,6 @@ describe('LearningEvidenceView', () => {
           .length,
         2,
       );
-    } finally {
-      console.error = originalError;
-    }
-    assert.doesNotMatch(errors.join('\n'), /same key|unique "key" prop/i);
-  });
-
-  it('keeps repeated acquisition cohort rows keyed by their source creation timestamp', () => {
-    const shared = {
-      symbol: 'BTC-USDT',
-      strategy: 'live-momentum',
-      profile_id: 'profile-a',
-      regime: 'trend',
-      horizon: '5m',
-      status: 'pending',
-      attempts: 1,
-      updated_at_ms: 2_000,
-      next_attempt_at_ms: 0,
-      reason: null,
-    };
-    const response: EvidenceRequestsResponse = {
-      as_of_ms: 3_000,
-      total_count: 2,
-      omitted_count: 0,
-      total_coverage_cohorts: 0,
-      omitted_coverage_cohorts: 0,
-      coverage_cohorts: [],
-      requests: [
-        {
-          request: { ...shared, created_at_ms: 1_000 },
-          as_of_ms: 3_000,
-          coverage_scope: 'symbol_strategy_profile_regime_horizon',
-          coverage_status: 'missing',
-          gap_reason: null,
-          sample_count: 0,
-          effective_sample_size: 0,
-          last_sample_timestamp_ms: null,
-          last_sample_age_ms: null,
-          regime_horizon_coverage: 'measured',
-        },
-        {
-          request: { ...shared, created_at_ms: 1_500 },
-          as_of_ms: 3_000,
-          coverage_scope: 'symbol_strategy_profile_regime_horizon',
-          coverage_status: 'stale',
-          gap_reason: null,
-          sample_count: 0,
-          effective_sample_size: 0,
-          last_sample_timestamp_ms: null,
-          last_sample_age_ms: null,
-          regime_horizon_coverage: 'measured',
-        },
-      ],
-    };
-    const errors: string[] = [];
-    const originalError = console.error;
-    console.error = (...args: unknown[]) =>
-      errors.push(args.map(String).join(' '));
-    try {
-      const html = renderToStaticMarkup(
-        createElement(EvidenceCoveragePanel, { response }),
-      );
-      assert.equal((html.match(/BTC-USDT · live-momentum/g) ?? []).length, 2);
     } finally {
       console.error = originalError;
     }

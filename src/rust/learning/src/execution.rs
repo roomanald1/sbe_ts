@@ -1,6 +1,10 @@
 use super::*;
 
 const MAX_EXECUTION_OUTCOME_COHORTS: usize = 512;
+const MAX_EXECUTION_OUTCOME_SAMPLES_PER_COHORT: u64 = 10_000;
+const EXECUTION_MARKOUT_METRIC_LABEL: &str =
+    "filled_5s_mark_to_executable_side_after_entry_costs_quote";
+const MIN_EXECUTION_MARKOUT_SAMPLES_FOR_UNCERTAINTY: u64 = 30;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(super) struct ExecutionOutcomeCohortState {
@@ -219,8 +223,16 @@ fn execution_outcome_cohort_identity(event: &ExecutionOutcomeEvent) -> Option<(S
         .opportunity_id
         .as_deref()
         .filter(|value| !value.trim().is_empty() && value.len() <= 512)?;
+    let symbol = event
+        .symbol
+        .as_deref()
+        .filter(|value| !value.trim().is_empty() && value.len() <= 64)?;
+    let side = event
+        .side
+        .as_deref()
+        .filter(|value| matches!(*value, "buy" | "sell"))?;
     let cohort_key = format!(
-        "strategy:{strategy_id}@{strategy_version}|execution:{execution_id}@{execution_version}"
+        "strategy:{strategy_id}@{strategy_version}|execution:{execution_id}@{execution_version}|symbol:{symbol}|side:{side}"
     );
     use sha2::Digest;
     let identity = format!("execution-opportunity:v1:{cohort_key}:{opportunity_id}");
@@ -306,29 +318,282 @@ fn record_execution_cohort_coverage(
     } else {
         summary.unknown_cost_evidence = summary.unknown_cost_evidence.saturating_add(1);
     }
-    if event.after_cost_status == Some(strategy::ExecutionAfterCostStatus::Complete)
-        && event.fee_data_complete == Some(true)
-        && event.cost_data_complete == Some(true)
-    {
-        // No quote-currency after-cost return is currently in the event
-        // contract. Never count flags alone as a return observation.
-        summary.unknown_outcome_metric = summary.unknown_outcome_metric.saturating_add(1);
-    } else if event.after_cost_status == Some(strategy::ExecutionAfterCostStatus::UnknownOutcomeMetric)
+    let metrics = execution_markout_metrics(event);
+    if let Some(metrics) = metrics {
+        if let Some(counterfactual_gross) = metrics.counterfactual_gross_quote {
+            if summary.counterfactual_samples >= MAX_EXECUTION_OUTCOME_SAMPLES_PER_COHORT {
+                summary.sample_cap_reached = true;
+            } else {
+                let count = summary.counterfactual_samples.saturating_add(1);
+                summary.mean_unfilled_counterfactual_gross_quote = Some(update_mean(
+                    summary.mean_unfilled_counterfactual_gross_quote,
+                    count,
+                    counterfactual_gross,
+                ));
+                summary.mean_avoided_loss_quote = Some(update_mean(
+                    summary.mean_avoided_loss_quote,
+                    count,
+                    metrics.avoided_loss_quote.unwrap_or(0.0),
+                ));
+                summary.counterfactual_samples = count;
+            }
+        }
+        if let Some(gross) = metrics.filled_gross_quote {
+            if summary.filled_gross_samples >= MAX_EXECUTION_OUTCOME_SAMPLES_PER_COHORT {
+                summary.sample_cap_reached = true;
+            } else {
+                let count = summary.filled_gross_samples.saturating_add(1);
+                summary.mean_filled_gross_markout_quote = Some(update_mean(
+                    summary.mean_filled_gross_markout_quote,
+                    count,
+                    gross,
+                ));
+                summary.filled_gross_samples = count;
+            }
+        }
+        if let Some(net) = metrics.filled_net_quote {
+            if summary.complete_after_cost < MAX_EXECUTION_OUTCOME_SAMPLES_PER_COHORT {
+                let previous_count = summary.complete_after_cost;
+                let n = previous_count.saturating_add(1);
+                let old_mean = summary.mean_after_entry_cost_markout_quote.unwrap_or(0.0);
+                let old_variance = summary
+                    .variance_after_entry_cost_markout_quote
+                    .unwrap_or(0.0);
+                let new_mean = old_mean + (net - old_mean) / n as f64;
+                let new_m2 = old_variance * previous_count.saturating_sub(1) as f64
+                    + (net - old_mean) * (net - new_mean);
+                summary.complete_after_cost = n;
+                summary.mean_after_entry_cost_markout_quote = Some(new_mean);
+                summary.variance_after_entry_cost_markout_quote =
+                    Some(if n > 1 { new_m2 / (n - 1) as f64 } else { 0.0 });
+                summary.effective_n = n as f64;
+                let standard_error = summary
+                    .variance_after_entry_cost_markout_quote
+                    .map(|variance| (variance / n as f64).sqrt());
+                summary.standard_error_quote = standard_error;
+                summary.confidence_interval_95_quote =
+                    standard_error.map(|error| [new_mean - 1.96 * error, new_mean + 1.96 * error]);
+                summary.uncertainty_status = if n < MIN_EXECUTION_MARKOUT_SAMPLES_FOR_UNCERTAINTY {
+                    "sparse_samples".to_owned()
+                } else {
+                    "normal_approximation_95pct".to_owned()
+                };
+            } else {
+                summary.sample_cap_reached = true;
+            }
+        }
+        if event.after_cost_status == Some(strategy::ExecutionAfterCostStatus::Complete)
+            && event.filled_quantity.is_some_and(|quantity| quantity > 0.0)
+            && metrics.filled_net_quote.is_none()
+        {
+            summary.unknown_outcome_metric = summary.unknown_outcome_metric.saturating_add(1);
+        }
+    } else if event.after_cost_status == Some(strategy::ExecutionAfterCostStatus::Complete)
+        || event.after_cost_status == Some(strategy::ExecutionAfterCostStatus::UnknownOutcomeMetric)
     {
         summary.unknown_outcome_metric = summary.unknown_outcome_metric.saturating_add(1);
     }
-    summary.effective_n = summary.complete_after_cost as f64;
-    summary.standard_error_quote = None;
-    summary.confidence_interval_95_quote = None;
-    summary.uncertainty_status = if summary.complete_after_cost == 0 {
-        "no_complete_after_cost_samples".to_owned()
-    } else {
-        "after_cost_return_series_unavailable".to_owned()
+    summary.markout_metric_label = EXECUTION_MARKOUT_METRIC_LABEL.to_owned();
+    if summary.complete_after_cost == 0 {
+        summary.uncertainty_status = "no_complete_after_cost_samples".to_owned();
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ExecutionMarkoutMetrics {
+    counterfactual_gross_quote: Option<f64>,
+    avoided_loss_quote: Option<f64>,
+    filled_gross_quote: Option<f64>,
+    filled_net_quote: Option<f64>,
+}
+
+fn update_mean(current: Option<f64>, count: u64, value: f64) -> f64 {
+    current.unwrap_or(0.0) + (value - current.unwrap_or(0.0)) / count.max(1) as f64
+}
+
+fn execution_markout_metrics(event: &ExecutionOutcomeEvent) -> Option<ExecutionMarkoutMetrics> {
+    if event.horizon_status != Some(strategy::ExecutionOutcomeHorizonStatus::Complete)
+        || !valid_execution_horizon_marks(event)
+    {
+        return None;
+    }
+    let (Some(requested), Some(filled), Some(side), Some(symbol)) = (
+        event.requested_quantity,
+        event.filled_quantity,
+        event.side.as_deref(),
+        event.symbol.as_deref(),
+    ) else {
+        return None;
     };
+    if !requested.is_finite()
+        || requested <= 0.0
+        || !filled.is_finite()
+        || filled < 0.0
+        || filled > requested
+        || !matches!(side, "buy" | "sell")
+        || event.decision_mark.as_ref()?.symbol != symbol
+        || event.outcome_mark.as_ref()?.symbol != symbol
+    {
+        return None;
+    }
+    let direction = if side == "buy" { 1.0 } else { -1.0 };
+    let decision = event.decision_mark.as_ref()?;
+    let outcome = event.outcome_mark.as_ref()?;
+    let executable_exit = if side == "buy" {
+        outcome.bid
+    } else {
+        outcome.ask
+    };
+    let decision_entry = if side == "buy" {
+        decision.ask
+    } else {
+        decision.bid
+    };
+    let residual_quantity = requested - filled;
+    let counterfactual_gross_quote = (residual_quantity > 0.0)
+        .then_some(direction * residual_quantity * (executable_exit - decision_entry))
+        .filter(|value| value.is_finite());
+    let filled_gross_quote = if filled == 0.0 {
+        None
+    } else {
+        validated_fill_quantities(event, symbol, side, filled).and_then(
+            |(entry_notional, evidence_quantity)| {
+                let gross =
+                    direction * filled * (executable_exit - entry_notional / evidence_quantity);
+                gross.is_finite().then_some(gross)
+            },
+        )
+    };
+    let filled_net_quote = filled_gross_quote
+        .and_then(|gross| {
+            validated_quote_entry_fees(event, symbol, side, filled).map(|fees| gross + fees)
+        })
+        .filter(|net| net.is_finite());
+    Some(ExecutionMarkoutMetrics {
+        counterfactual_gross_quote,
+        avoided_loss_quote: counterfactual_gross_quote.map(|value| (-value).max(0.0)),
+        filled_gross_quote,
+        filled_net_quote,
+    })
+}
+
+fn validated_fill_quantities(
+    event: &ExecutionOutcomeEvent,
+    symbol: &str,
+    side: &str,
+    filled: f64,
+) -> Option<(f64, f64)> {
+    if event.per_fill_fee_evidence.is_empty() {
+        return None;
+    }
+    let opportunity_id = event.opportunity_id.as_deref()?;
+    let execution_order_id = event.execution_order_id.as_deref()?;
+    let mut fill_ids = std::collections::BTreeSet::new();
+    let mut total_quantity = 0.0;
+    let mut entry_notional = 0.0;
+    for row in &event.per_fill_fee_evidence {
+        let source = &row["source_fill"];
+        let fill_id = row["fill_id"].as_str()?;
+        let quantity = source["quantity"].as_f64()?;
+        let price = source["execution_price"].as_f64()?;
+        if !fill_id.starts_with("pm-fill:v1:")
+            || !fill_ids.insert(fill_id.to_owned())
+            || row["opportunity_id"].as_str() != Some(opportunity_id)
+            || row["execution_order_id"].as_str() != Some(execution_order_id)
+            || source["symbol"].as_str() != Some(symbol)
+            || source["side"].as_str() != Some(side)
+            || source["parent_order_id"].as_str() != Some(opportunity_id)
+            || !quantity.is_finite()
+            || quantity <= 0.0
+            || !price.is_finite()
+            || price <= 0.0
+        {
+            return None;
+        }
+        total_quantity += quantity;
+        entry_notional += quantity * price;
+    }
+    (total_quantity.is_finite()
+        && entry_notional.is_finite()
+        && (total_quantity - filled).abs() <= 1e-9 * filled.max(1.0))
+    .then_some((entry_notional, total_quantity))
+}
+
+fn validated_quote_entry_fees(
+    event: &ExecutionOutcomeEvent,
+    symbol: &str,
+    side: &str,
+    filled: f64,
+) -> Option<f64> {
+    if event.fee_data_complete != Some(true)
+        || event.cost_data_complete != Some(true)
+        || event.after_cost_status != Some(strategy::ExecutionAfterCostStatus::Complete)
+        || event.per_fill_fee_evidence.is_empty()
+    {
+        return None;
+    }
+    let quote_currency = symbol.split_once('-')?.1;
+    let opportunity_id = event.opportunity_id.as_deref()?;
+    let execution_order_id = event.execution_order_id.as_deref()?;
+    let mut fee_total = 0.0;
+    let mut total_quantity = 0.0;
+    let mut fill_ids = std::collections::BTreeSet::new();
+    let mut settled_ids = std::collections::BTreeSet::new();
+    for row in &event.per_fill_fee_evidence {
+        let source = &row["source_fill"];
+        let fee = row["fee_amount"].as_f64()?;
+        let quantity = source["quantity"].as_f64()?;
+        let price = source["execution_price"].as_f64()?;
+        let fill_id = row["fill_id"].as_str()?;
+        let settled_id = row["settled_pex_fill_id"].as_str()?;
+        let receipt = &row["source_receipt_identity"]["settlement_receipt"];
+        let fee_schedule = &row["fee_schedule_event"];
+        let schedule_receipt = &row["source_receipt_identity"]["fee_schedule_receipt"];
+        let schedule_receipt_event = &schedule_receipt["event"];
+        if row["fee_known"].as_bool() != Some(true)
+            || row["cost_data_complete"].as_bool() != Some(true)
+            || row["quote_currency"].as_str() != Some(quote_currency)
+            || row["fee_currency"].as_str() != Some(quote_currency)
+            || row["opportunity_id"].as_str() != Some(opportunity_id)
+            || row["execution_order_id"].as_str() != Some(execution_order_id)
+            || source["symbol"].as_str() != Some(symbol)
+            || source["side"].as_str() != Some(side)
+            || source["parent_order_id"].as_str() != Some(opportunity_id)
+            || !quantity.is_finite()
+            || quantity <= 0.0
+            || !price.is_finite()
+            || price <= 0.0
+            || !fee.is_finite()
+            || !fill_ids.insert(fill_id.to_owned())
+            || !settled_ids.insert(settled_id.to_owned())
+            || !fill_id.starts_with("pm-fill:v1:")
+            || row["autotrader_order_timestamp"].as_u64().is_none()
+            || receipt["source_system"].as_str() != Some("paper_exchange_simulator")
+            || receipt["source_record_id"].as_str() != Some(settled_id)
+            || receipt["provider_cursor"].as_u64()
+                != source["paper_exchange_source_cursor"].as_u64()
+            || fee_schedule["event_type"].as_str() != Some("fee_schedule")
+            || schedule_receipt_event != fee_schedule
+            || fee_schedule["symbol"].as_str() != Some(symbol)
+            || fee_schedule["fee_schedule_id"].as_str()
+                != source["paper_exchange_fee_schedule_id"].as_str()
+            || fee_schedule["fee_schedule_version"].as_str()
+                != source["paper_exchange_fee_schedule_version"].as_str()
+        {
+            return None;
+        }
+        total_quantity += quantity;
+        fee_total += fee;
+    }
+    (total_quantity.is_finite()
+        && (total_quantity - filled).abs() <= 1e-9 * filled.max(1.0)
+        && fee_total.is_finite())
+    .then_some(fee_total)
 }
 
 fn valid_execution_horizon_marks(event: &ExecutionOutcomeEvent) -> bool {
-    let (Some(decision), Some(outcome)) = (event.decision_mark.as_ref(), event.outcome_mark.as_ref())
+    let (Some(decision), Some(outcome)) =
+        (event.decision_mark.as_ref(), event.outcome_mark.as_ref())
     else {
         return false;
     };
@@ -631,6 +896,8 @@ mod tests {
             cost_notional: 0.0,
             all_in_cost_notional_bps: 0.0,
             opportunity_id: Some(opportunity_id.into()),
+            symbol: Some("BTC-USDT".into()),
+            execution_order_id: Some("execution-order-1".into()),
             strategy_profile_id: Some("strategy-profile-1".into()),
             strategy_profile_version: Some(4),
             execution_profile_id: Some("execution-profile-1".into()),
@@ -651,6 +918,77 @@ mod tests {
             after_cost_status: Some(strategy::ExecutionAfterCostStatus::UnknownFeeEvidence),
             per_fill_fee_evidence: Vec::new(),
         }
+    }
+
+    fn complete_buy_event(event_id: &str, outcome_bid: f64) -> ExecutionOutcomeEvent {
+        let mut event = unknown_fee_event(event_id, "opportunity-1");
+        event.execution_order_id = Some("execution-order-1".into());
+        event.fee_data_complete = Some(true);
+        event.cost_data_complete = Some(true);
+        event.after_cost_status = Some(strategy::ExecutionAfterCostStatus::Complete);
+        let schedule = serde_json::json!({
+            "event_type":"fee_schedule",
+            "symbol":"BTC-USDT",
+            "fee_schedule_id":"schedule-1",
+            "fee_schedule_version":"v1"
+        });
+        let settlement_receipt = serde_json::json!({
+            "source_system":"paper_exchange_simulator",
+            "source_epoch":"financial-epoch-1",
+            "source_record_id":"settled-fill-1",
+            "provider_cursor":7,
+            "source_timestamp_utc_ms":event.observed_at_ms
+        });
+        let fee_schedule_receipt = serde_json::json!({
+            "source_system":"paper_exchange_simulator_configuration",
+            "source_epoch":"fee-epoch-1",
+            "source_record_id":"schedule-event-1",
+            "provider_cursor":10,
+            "source_timestamp_utc_ms":event.observed_at_ms,
+            "event":schedule
+        });
+        event.outcome_mark.as_mut().unwrap().bid = outcome_bid;
+        event.per_fill_fee_evidence = vec![serde_json::json!({
+            "fill_id":"pm-fill:v1:pm-epoch-1:7",
+            "settled_pex_fill_id":"settled-fill-1",
+            "opportunity_id":"opportunity-1",
+            "execution_order_id":"execution-order-1",
+            "autotrader_order_timestamp":event.observed_at_ms,
+            "fee_known":true,
+            "fee_amount":-50.002,
+            "fee_currency":"USDT",
+            "quote_currency":"USDT",
+            "cost_data_complete":true,
+            "fee_schedule_event":schedule,
+            "source_receipt_identity":{
+                "settlement_receipt":settlement_receipt,
+                "fee_schedule_receipt":fee_schedule_receipt
+            },
+            "source_fill":{
+                "quantity":1.0,
+                "execution_price":50002.0,
+                "symbol":"BTC-USDT",
+                "side":"buy",
+                "parent_order_id":"opportunity-1",
+                "paper_exchange_source_cursor":7,
+                "paper_exchange_fee_schedule_id":"schedule-1",
+                "paper_exchange_fee_schedule_version":"v1"
+            }
+        })];
+        event
+    }
+
+    fn complete_sell_event(event_id: &str) -> ExecutionOutcomeEvent {
+        let mut event = complete_buy_event(event_id, 50_005.0);
+        event.side = Some("sell".into());
+        event.signed_filled_quantity = Some(-1.0);
+        event.decision_mark.as_mut().unwrap().bid = 49_999.0;
+        event.outcome_mark.as_mut().unwrap().ask = 50_007.0;
+        let fill = &mut event.per_fill_fee_evidence[0];
+        fill["fee_amount"] = serde_json::json!(-49.998);
+        fill["source_fill"]["side"] = serde_json::json!("sell");
+        fill["source_fill"]["execution_price"] = serde_json::json!(49_998.0);
+        event
     }
 
     async fn post_outcome(path: &std::path::Path, event: serde_json::Value) -> StatusCode {
@@ -733,13 +1071,68 @@ mod tests {
         assert!(!eligible_execution_outcome(&partial_mismatch));
     }
 
+    #[test]
+    fn long_markout_uses_executable_bid_and_subtracts_exact_quote_fees() {
+        let event = complete_buy_event("filled-buy", 49_993.0);
+        let metrics = execution_markout_metrics(&event).unwrap();
+        assert_eq!(metrics.filled_gross_quote, Some(-9.0));
+        assert!((metrics.filled_net_quote.unwrap() + 59.002).abs() < 1e-9);
+        assert_eq!(metrics.counterfactual_gross_quote, Some(-8.0));
+        assert_eq!(metrics.avoided_loss_quote, Some(8.0));
+
+        let malformed_fee = {
+            let mut event = event;
+            event.per_fill_fee_evidence[0]["cost_data_complete"] = serde_json::Value::Bool(false);
+            event
+        };
+        let metrics = execution_markout_metrics(&malformed_fee).unwrap();
+        assert_eq!(metrics.filled_gross_quote, Some(-9.0));
+        assert_eq!(metrics.filled_net_quote, None);
+    }
+
+    #[test]
+    fn short_markout_uses_executable_ask_and_subtracts_exact_quote_fees() {
+        let event = complete_sell_event("filled-sell");
+        let metrics = execution_markout_metrics(&event).unwrap();
+        assert_eq!(metrics.filled_gross_quote, Some(-9.0));
+        assert!((metrics.filled_net_quote.unwrap() + 58.998).abs() < 1e-9);
+        assert_eq!(metrics.counterfactual_gross_quote, Some(-8.0));
+        assert_eq!(metrics.avoided_loss_quote, Some(8.0));
+    }
+
+    #[test]
+    fn no_fill_reports_gross_missed_opportunity_or_avoided_loss_without_actual_pnl() {
+        let mut event = unknown_fee_event("no-fill", "opportunity-no-fill");
+        event.filled = false;
+        event.fill_rate = 0.0;
+        event.filled_quantity = Some(0.0);
+        event.signed_filled_quantity = Some(0.0);
+        event.terminal_status = Some(strategy::ExecutionTerminalStatus::NoFill);
+        event.per_fill_fee_evidence.clear();
+        event.outcome_mark.as_mut().unwrap().bid = 50_010.0;
+        event.outcome_mark.as_mut().unwrap().ask = 50_012.0;
+        let metrics = execution_markout_metrics(&event).unwrap();
+        assert_eq!(metrics.counterfactual_gross_quote, Some(9.0));
+        assert_eq!(metrics.avoided_loss_quote, Some(0.0));
+        assert_eq!(metrics.filled_gross_quote, None);
+        assert_eq!(metrics.filled_net_quote, None);
+
+        event.outcome_mark.as_mut().unwrap().bid = 49_993.0;
+        event.outcome_mark.as_mut().unwrap().ask = 49_995.0;
+        let metrics = execution_markout_metrics(&event).unwrap();
+        assert_eq!(metrics.counterfactual_gross_quote, Some(-8.0));
+        assert_eq!(metrics.avoided_loss_quote, Some(8.0));
+        assert_eq!(metrics.filled_net_quote, None);
+    }
+
     #[tokio::test]
     async fn execution_outcome_route_deduplicates_ineligible_rows_and_preserves_legacy_stats() {
         let path = route_test_path("legacy");
         let mut state = LearningState::default();
-        state
-            .execution_learning
-            .insert("legacy-snapshot:exec:Limit".into(), stat(12, 8, 10.0, 50.0, 75.0));
+        state.execution_learning.insert(
+            "legacy-snapshot:exec:Limit".into(),
+            stat(12, 8, 10.0, 50.0, 75.0),
+        );
         persist(&path, &state).unwrap();
 
         let legacy = serde_json::json!({
@@ -752,12 +1145,22 @@ mod tests {
             "cost_notional": 0.0,
             "all_in_cost_notional_bps": 0.0
         });
-        assert_eq!(post_outcome(&path, legacy.clone()).await, StatusCode::NO_CONTENT);
+        assert_eq!(
+            post_outcome(&path, legacy.clone()).await,
+            StatusCode::NO_CONTENT
+        );
         assert_eq!(post_outcome(&path, legacy).await, StatusCode::NO_CONTENT);
 
         let recovered = load_state(&path).unwrap();
-        assert_eq!(recovered.execution_learning["legacy-snapshot:exec:Limit"].samples, 12);
-        assert!(!recovered.execution_learning.contains_key("ctx:P0:exec:Limit"));
+        assert_eq!(
+            recovered.execution_learning["legacy-snapshot:exec:Limit"].samples,
+            12
+        );
+        assert!(
+            !recovered
+                .execution_learning
+                .contains_key("ctx:P0:exec:Limit")
+        );
         assert!(recovered.seen_execution_event_ids.contains("legacy-event"));
         remove_route_test_db(&path);
     }
@@ -765,24 +1168,29 @@ mod tests {
     #[tokio::test]
     async fn execution_outcome_route_reports_exact_cohort_coverage_without_fake_returns() {
         let path = route_test_path("boundary");
-        let mut unknown = serde_json::to_value(unknown_fee_event("unknown-event", "opp-1")).unwrap();
+        let mut unknown =
+            serde_json::to_value(unknown_fee_event("unknown-event", "opp-1")).unwrap();
         unknown["fee_data_complete"] = serde_json::Value::Null;
         assert_eq!(post_outcome(&path, unknown).await, StatusCode::NO_CONTENT);
 
-        let mut malformed = serde_json::to_value(unknown_fee_event("malformed-event", "opp-2")).unwrap();
+        let mut malformed =
+            serde_json::to_value(unknown_fee_event("malformed-event", "opp-2")).unwrap();
         malformed["filled_quantity"] = serde_json::json!(3.0);
         assert_eq!(post_outcome(&path, malformed).await, StatusCode::NO_CONTENT);
 
-        let mut partial = serde_json::to_value(unknown_fee_event("partial-event", "opp-3")).unwrap();
+        let mut partial =
+            serde_json::to_value(unknown_fee_event("partial-event", "opp-3")).unwrap();
         partial["cost_data_complete"] = serde_json::Value::Bool(false);
         assert_eq!(post_outcome(&path, partial).await, StatusCode::NO_CONTENT);
 
-        let mut duplicate_opportunity = serde_json::to_value(
-            unknown_fee_event("duplicate-opportunity-event", "opp-1"),
-        )
-        .unwrap();
+        let mut duplicate_opportunity =
+            serde_json::to_value(unknown_fee_event("duplicate-opportunity-event", "opp-1"))
+                .unwrap();
         duplicate_opportunity["order_type"] = serde_json::json!("Market");
-        assert_eq!(post_outcome(&path, duplicate_opportunity).await, StatusCode::NO_CONTENT);
+        assert_eq!(
+            post_outcome(&path, duplicate_opportunity).await,
+            StatusCode::NO_CONTENT
+        );
         let recovered = load_state(&path).unwrap();
         assert!(recovered.execution_learning.is_empty());
         let cohort = &recovered.execution_outcome_cohorts[
@@ -797,9 +1205,17 @@ mod tests {
         assert_eq!(cohort.confidence_interval_95_quote, None);
         assert_eq!(cohort.uncertainty_status, "no_complete_after_cost_samples");
         assert!(recovered.seen_execution_event_ids.contains("unknown-event"));
-        assert!(recovered.seen_execution_event_ids.contains("malformed-event"));
+        assert!(
+            recovered
+                .seen_execution_event_ids
+                .contains("malformed-event")
+        );
         assert!(recovered.seen_execution_event_ids.contains("partial-event"));
-        assert!(recovered.seen_execution_event_ids.contains("duplicate-opportunity-event"));
+        assert!(
+            recovered
+                .seen_execution_event_ids
+                .contains("duplicate-opportunity-event")
+        );
         remove_route_test_db(&path);
     }
 

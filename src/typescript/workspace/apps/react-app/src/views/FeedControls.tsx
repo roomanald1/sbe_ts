@@ -1,23 +1,11 @@
-import { getInstrumentList } from '../instrument_precision';
 import { createPortal } from 'react-dom';
-import {
-  Fragment,
-  useCallback,
-  useEffect,
-  useMemo,
-  useRef,
-  useState,
-  type ReactNode,
-} from 'react';
-import type { Connection, ConnectionState, FeedSource } from '../connection';
+import { Fragment, useRef, useState, type ReactNode } from 'react';
+import type { ConnectionState, FeedSource } from '../connection';
 import { Users } from './Users';
-import { TradeTicketPopup } from './TradeTicketPopup';
-import { PriceChangesModel } from '../price_change_data';
 import { DashboardWidgetContent } from './DashboardWidgetContent';
 import { DashboardWidgetFrame } from '@workspace/ui-platform';
 import { DashboardToolbar } from './DashboardToolbar';
 import { useDashboardLayout } from '@workspace/ui-platform';
-import { useBehaviorSnapshot } from '@workspace/ui-platform';
 import type { DashboardWidget } from '@workspace/ui-platform';
 import {
   DASHBOARD_WIDGET_GROUPS,
@@ -30,14 +18,12 @@ import {
   DEFAULT_WIDGET_WIDTH,
 } from '@workspace/ui-platform';
 type FeedControlsProps = {
-  connection: Connection;
   feedSource: FeedSource;
   connectionState: ConnectionState;
   onFeedSourceChange: (source: FeedSource) => void;
 };
 
 export function FeedControls({
-  connection,
   feedSource,
   connectionState,
   onFeedSourceChange,
@@ -47,76 +33,8 @@ export function FeedControls({
     x: number;
     y: number;
   } | null>(null);
-  const [tradeRequest, setTradeRequest] = useState<{
-    symbol: string;
-    side: 'buy' | 'sell';
-  }>();
-  const openTrade = useCallback(
-    (symbol: string, side: 'buy' | 'sell' = 'buy') =>
-      setTradeRequest({ symbol, side }),
-    [],
-  );
   const dropPreviewRef = useRef<HTMLDivElement>(null);
-  const priceChangesModel = useMemo(
-    () => new PriceChangesModel(connection),
-    [connection],
-  );
-  const [spotSymbols, setSpotSymbols] = useState<string[]>([]);
-  useEffect(() => {
-    let active = true;
-    const loadSpotSymbols = async () => {
-      try {
-        const data = await getInstrumentList();
-        if (active) setSpotSymbols(data.symbols);
-      } catch (error) {
-        console.warn('Could not load the full OKX spot instrument list', error);
-      }
-    };
-    void loadSpotSymbols();
-    return () => {
-      active = false;
-    };
-  }, []);
-  const priceChanges = useBehaviorSnapshot(priceChangesModel.state$);
-  const latestPriceChanges = useRef(priceChanges);
-  latestPriceChanges.current = priceChanges;
-  const [sampledPriceChanges, setSampledPriceChanges] = useState(priceChanges);
-  useEffect(() => {
-    const timer = setInterval(
-      () => setSampledPriceChanges(latestPriceChanges.current),
-      1_000,
-    );
-    return () => clearInterval(timer);
-  }, []);
-  const [dragPriceChanges, setDragPriceChanges] = useState<
-    typeof priceChanges | null
-  >(null);
-  const widgetPriceChanges = dragPriceChanges ?? priceChanges;
-  useEffect(() => {
-    priceChangesModel.start();
-    return () => priceChangesModel.stop();
-  }, [priceChangesModel]);
-  const bookSymbols = useMemo(
-    () => widgetPriceChanges.ticks.map((tick) => tick.symbol),
-    [widgetPriceChanges.ticks],
-  );
-  const sortedBookSymbols = useMemo(
-    () => [...bookSymbols].sort((left, right) => left.localeCompare(right)),
-    [bookSymbols],
-  );
-  const selectionSymbols = useMemo(
-    () =>
-      feedSource === 'okx' && spotSymbols.length > 0
-        ? spotSymbols
-        : sortedBookSymbols,
-    [feedSource, spotSymbols, sortedBookSymbols],
-  );
-  const selectedNewWidgetSymbol = bookSymbols[0] ?? selectionSymbols[0] ?? '';
-
-  const layout = useDashboardLayout(
-    selectedNewWidgetSymbol,
-    WORKSPACE_LAYOUT_CONFIG,
-  );
+  const layout = useDashboardLayout('', WORKSPACE_LAYOUT_CONFIG);
   const {
     savedLayouts,
     activeLayoutId,
@@ -148,37 +66,11 @@ export function FeedControls({
     compact: boolean,
     layoutWidget: DashboardWidget<DashboardWidgetType> = widget,
   ): ReactNode => {
-    const symbol = widget.symbol || selectedNewWidgetSymbol;
-    const content = (
-      <DashboardWidgetContent
-        widget={widget}
-        prices={
-          [
-            'auto-trader-outcomes',
-            'auto-trader-live-positions',
-            'auto-trader-scout-positions',
-          ].includes(widget.type)
-            ? sampledPriceChanges
-            : widgetPriceChanges
-        }
-        connection={connection}
-        feedSource={feedSource}
-        connectionState={connectionState}
-        selectionSymbols={selectionSymbols}
-        paused={draggingWidgetId !== null}
-        onTrade={openTrade}
-      />
-    );
+    const content = <DashboardWidgetContent widget={widget} />;
     if (!compact) return content;
     const widgetLabel =
       WIDGET_LABELS[widget.type] ?? `Unavailable widget · ${widget.type}`;
-    const description =
-      widgetLabel +
-      (widget.type === 'auto-trader-outcomes' ||
-      widget.type === 'auto-trader-live-positions' ||
-      widget.type === 'auto-trader-scout-positions'
-        ? ' for ' + symbol
-        : '');
+    const description = widgetLabel;
     return (
       <DashboardWidgetFrame
         widget={widget}
@@ -187,11 +79,9 @@ export function FeedControls({
         dragging={draggingWidgetId === widget.id}
         connected={connectionState === 'connected'}
         onDragStart={(dragged) => {
-          setDragPriceChanges(priceChanges);
           setDraggingWidgetId(dragged.id);
         }}
         onDragEnd={() => {
-          setDragPriceChanges(null);
           setDraggingWidgetId(null);
           if (dropPreviewRef.current)
             dropPreviewRef.current.style.display = 'none';
@@ -315,7 +205,6 @@ export function FeedControls({
               event.currentTarget,
             );
             if (landing) moveWidget(widgetId, landing.x, landing.y);
-            setDragPriceChanges(null);
             setDraggingWidgetId(null);
             if (dropPreviewRef.current)
               dropPreviewRef.current.style.display = 'none';
@@ -470,15 +359,6 @@ export function FeedControls({
           </div>,
           document.body,
         )}
-      {tradeRequest && (
-        <TradeTicketPopup
-          key={tradeRequest.symbol + tradeRequest.side}
-          symbol={tradeRequest.symbol}
-          initialSide={tradeRequest.side}
-          connection={connection}
-          onClose={() => setTradeRequest(undefined)}
-        />
-      )}
     </>
   );
 }

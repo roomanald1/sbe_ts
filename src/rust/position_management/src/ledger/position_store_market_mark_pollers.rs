@@ -239,13 +239,27 @@ impl PositionStore {
         }
         let store = Arc::clone(self);
         Some(tokio::spawn(async move {
+            // Establish a source-verified snapshot before waiting on the
+            // streaming subscription. This avoids a startup hole when the
+            // RSocket stream connects before its first durable PEx mark.
+            if let Err(error) = refresh_market_mark_from_paper_exchange(&store, &symbol).await {
+                crate::service_log!(
+                    "WARN",
+                    "Unable to load initial verified market mark for {symbol}: {error:#}"
+                );
+            }
             let mut market_mark_stream =
                 paper_exchange_client::paper_exchange_market_mark_stream(&symbol)
                     .await
                     .ok();
+            let mut refresh_timer = tokio::time::interval(Duration::from_secs(1));
+            refresh_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Consume interval's immediate first tick; the explicit initial
+            // snapshot above already performed that refresh.
+            refresh_timer.tick().await;
             loop {
                 tokio::select! {
-                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                    _ = refresh_timer.tick() => {
                         if let Err(error) = refresh_market_mark_from_paper_exchange(&store, &symbol).await {
                             crate::service_log!("WARN", "Unable to refresh verified market mark for {symbol}: {error:#}");
                         }
@@ -289,7 +303,10 @@ impl PositionStore {
         let worker = self.start_market_mark_polling(symbol).ok_or_else(|| {
             anyhow::anyhow!("market mark poller already exists or capacity is full")
         })?;
-        tokio::time::timeout(Duration::from_secs(5), async {
+        // The deterministic source still needs a persisted four-second PEx
+        // sample and a PM verification round-trip before this helper can
+        // return. Leave startup margin for that two-service path.
+        let readiness = tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 if self.market_mark(symbol).is_some_and(|mark| {
                     mark.updated_at_ms > 0
@@ -301,11 +318,46 @@ impl PositionStore {
                 tokio::time::sleep(Duration::from_millis(10)).await;
             }
         })
-        .await
-        .map_err(|_| {
+        .await;
+        if readiness.is_err() {
             worker.abort();
-            anyhow::anyhow!("PM market-mark poller did not ingest verified {symbol} mark")
-        })?;
+            let current = self.market_mark(symbol).map(|mark| {
+                serde_json::json!({
+                    "updated_at_ms":mark.updated_at_ms,
+                    "source_epoch":mark.source_epoch,
+                    "source_cursor":mark.source_cursor,
+                    "source_record_id":mark.source_record_id,
+                    "source_evidence_checked":mark.source_evidence_checked,
+                    "source_evidence_verified":mark.source_evidence_verified,
+                })
+            });
+            let exchange_mark = paper_exchange_client::paper_exchange_get(&format!(
+                "/internal/market-mark?symbol={symbol}"
+            ))
+            .await;
+            let exchange_evidence = if let Ok(mark) = &exchange_mark {
+                match (
+                    mark["source_epoch"].as_str(),
+                    mark["source_cursor"].as_u64(),
+                    mark["source_record_id"].as_str(),
+                ) {
+                    (Some(epoch), Some(cursor), Some(record_id)) => {
+                        paper_exchange_client::paper_exchange_get(&format!(
+                            "/internal/market-mark-evidence?symbol={symbol}&source_epoch={epoch}&source_cursor={cursor}&source_record_id={record_id}"
+                        ))
+                        .await
+                    }
+                    _ => Err(anyhow::anyhow!("Paper Exchange market mark omitted source identity")),
+                }
+            } else {
+                Err(anyhow::anyhow!(
+                    "Paper Exchange market mark was unavailable"
+                ))
+            };
+            anyhow::bail!(
+                "PM market-mark poller did not ingest verified {symbol} mark; current={current:?}; Paper Exchange response={exchange_mark:?}; evidence={exchange_evidence:?}"
+            );
+        }
         Ok(worker)
     }
     async fn match_resting(&self, symbol: &str) -> anyhow::Result<()> {

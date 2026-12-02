@@ -147,20 +147,6 @@
     "service": "autotrader",
     "port": 11005,
     "method": "GET",
-    "route": "/positions/auto-trader/hedge-candidates",
-    "sources": [
-      {
-        "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1558
-      }
-    ],
-    "financially_verified": false,
-    "status": "DISCOVERED_NOT_TESTED"
-  },
-  {
-    "service": "autotrader",
-    "port": 11005,
-    "method": "GET",
     "route": "/positions/auto-trader/learning-summary",
     "sources": [
       {
@@ -258,20 +244,6 @@
       {
         "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
         "line": 186
-      }
-    ],
-    "financially_verified": false,
-    "status": "DISCOVERED_NOT_TESTED"
-  },
-  {
-    "service": "insights",
-    "port": 11004,
-    "method": "GET",
-    "route": "/positions/insights",
-    "sources": [
-      {
-        "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 39
       }
     ],
     "financially_verified": false,
@@ -385,20 +357,6 @@
       {
         "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
         "line": 156
-      }
-    ],
-    "financially_verified": false,
-    "status": "DISCOVERED_NOT_TESTED"
-  },
-  {
-    "service": "insights",
-    "port": 11004,
-    "method": "GET",
-    "route": "/signals/evaluations",
-    "sources": [
-      {
-        "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 137
       }
     ],
     "financially_verified": false,

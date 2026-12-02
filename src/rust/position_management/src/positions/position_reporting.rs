@@ -2504,7 +2504,6 @@ async fn get_operational_positions(
         .duration_since(UNIX_EPOCH)
         .map_err(internal_error)?
         .as_millis() as u64;
-    let rates = get_usd_rates().await.ok().map(|response| response.0);
     let (summary, trades, barrier_ledger) = {
         let ledger = store.ledger.lock().await;
         (
@@ -2514,6 +2513,11 @@ async fn get_operational_positions(
         )
     };
     let trade_count = summary.trade_count;
+    let rates = if summary.positions.is_empty() {
+        None
+    } else {
+        get_usd_rates().await.ok().map(|response| response.0)
+    };
     let marks = store.market_marks_snapshot();
     let active_symbols = summary
         .positions
@@ -3116,6 +3120,25 @@ mod financial_snapshot_tests {
         }
     }
 
+    #[tokio::test]
+    async fn live_position_snapshot_always_carries_operational_valuation_contract() {
+        let snapshot = super::position_ui_snapshot(&Arc::new(test_store())).await;
+        let operational = snapshot
+            .get("operational_positions")
+            .and_then(serde_json::Value::as_object)
+            .expect("PM live snapshot must carry the operational valuation contract");
+        assert_eq!(operational.get("schema_version"), Some(&serde_json::json!(1)));
+        assert!(operational.get("captured_at_ms").is_some());
+        assert!(operational
+            .get("positions")
+            .and_then(serde_json::Value::as_array)
+            .is_some());
+        assert!(operational
+            .get("trade_positions")
+            .and_then(serde_json::Value::as_array)
+            .is_some());
+    }
+
     #[test]
     fn operational_net_pnl_and_breakeven_fail_closed_without_complete_fee_inputs() {
         assert_eq!(
@@ -3330,7 +3353,10 @@ mod financial_snapshot_tests {
             Some("legacy-close"),
         );
         unlinked_close.fill_id = Some("legacy-close-fill".into());
-        let trades_with_unlinked_close = [trades, vec![unlinked_close]].concat();
+        // Keep trade-two's exact lifecycle close in this scenario; the final
+        // unlinked close should then net against the remaining trade-one lot.
+        let trades_with_unlinked_close =
+            [trades_with_lifecycle_close, vec![unlinked_close]].concat();
         let aggregate = summarize_positions_from(trades_with_unlinked_close.iter())
             .positions
             .remove(0);
@@ -3851,6 +3877,9 @@ mod financial_snapshot_tests {
         assert_eq!(response.protection_exception_count, None);
         assert_eq!(response.aggregate_valuation_status, "incomplete");
         let position = &response.positions[0];
+        let position_json = serde_json::to_value(position).unwrap();
+        assert!(position_json.get("net_unrealized_quote").is_some());
+        assert!(position_json.get("net_unrealized_usd").is_some());
         assert_eq!(position.executable_close_side.as_deref(), Some("bid"));
         assert_eq!(position.executable_mark, Some(104.0));
         assert_eq!(position.entry_value_quote, Some(200.0));

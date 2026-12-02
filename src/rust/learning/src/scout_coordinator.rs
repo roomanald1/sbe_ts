@@ -971,7 +971,6 @@ pub struct ScoutCoordinator {
     evidence_request_gate: Arc<Semaphore>,
     scout_replay_updates: Arc<tokio::sync::Notify>,
     scout_updates: Arc<ScoutUpdateHub>,
-    recent_scout_activity: Arc<AsyncMutex<Vec<serde_json::Value>>>,
     candidate_batch_receipts: Arc<AsyncMutex<rusqlite::Connection>>,
     candidate_batch_gates: Arc<AsyncMutex<HashMap<String, std::sync::Weak<AsyncMutex<()>>>>>,
 }
@@ -1090,7 +1089,6 @@ impl ScoutCoordinator {
             evidence_request_gate: Arc::new(Semaphore::new(4)),
             scout_replay_updates: Arc::new(tokio::sync::Notify::new()),
             scout_updates: ScoutUpdateHub::new(),
-            recent_scout_activity: Arc::new(AsyncMutex::new(Vec::new())),
             candidate_batch_receipts: Arc::new(AsyncMutex::new(receipt_connection)),
             candidate_batch_gates: Arc::new(AsyncMutex::new(HashMap::new())),
         })
@@ -1614,7 +1612,7 @@ impl ScoutCoordinator {
                     })
                     .map(str::to_owned);
                 for candidate in candidate {
-                    let candidate = candidate_with_learning_lineage(candidate, &profile);
+                    let candidate = candidate_with_learning_lineage(candidate, &profile, signal);
                     let direction = candidate["direction"].as_str().unwrap_or("neutral");
                     if request.mode == ScoutWorkMode::EvidenceOnly {
                         if assignments.len() >= self.max_assignments {
@@ -1884,68 +1882,6 @@ impl ScoutCoordinator {
             result.walk_forward_evidence = evidence;
             results.push(result);
         }
-        let completed_at_ms = crate::now_ms();
-        let mut activity = self.recent_scout_activity.lock().await;
-        for result in &results {
-            let mut row = serde_json::to_value(result)?;
-            if let Some(object) = row.as_object_mut() {
-                object.insert(
-                    "request_id".into(),
-                    serde_json::json!(request.request_id.clone()),
-                );
-                object.insert("evaluated_at_ms".into(), serde_json::json!(completed_at_ms));
-                object.insert("mode".into(), serde_json::to_value(request.mode)?);
-                let evidence_count = result
-                    .walk_forward_evidence
-                    .as_ref()
-                    .map_or(0, |e| e.sample_count);
-                object.insert(
-                    "rank_basis".into(),
-                    serde_json::json!("decision_then_prior_scout_samples"),
-                );
-                object.insert(
-                    "evidence_sample_count".into(),
-                    serde_json::json!(evidence_count),
-                );
-            }
-            activity.push(row);
-        }
-        activity.sort_by(|left, right| {
-            right["evaluated_at_ms"]
-                .as_u64()
-                .cmp(&left["evaluated_at_ms"].as_u64())
-        });
-        activity.truncate(500);
-        // Rank within each request: actionable decisions first, then profiles
-        // with more prior Scout evidence. This is a transparency ordering only.
-        let request_ids = results
-            .iter()
-            .map(|_| request.request_id.as_str())
-            .collect::<BTreeSet<_>>();
-        for request_id in request_ids {
-            let mut batch = activity
-                .iter_mut()
-                .filter(|row| row["request_id"].as_str() == Some(request_id))
-                .collect::<Vec<_>>();
-            batch.sort_by(|left, right| {
-                scout_decision_rank(&left["decision"])
-                    .cmp(&scout_decision_rank(&right["decision"]))
-                    .then_with(|| {
-                        right["evidence_sample_count"]
-                            .as_u64()
-                            .cmp(&left["evidence_sample_count"].as_u64())
-                    })
-                    .then_with(|| {
-                        left["assignment_id"]
-                            .as_str()
-                            .cmp(&right["assignment_id"].as_str())
-                    })
-            });
-            for (index, row) in batch.into_iter().enumerate() {
-                row["rank"] = serde_json::json!(index + 1);
-            }
-        }
-        drop(activity);
         Ok(ScoutCandidateBatchResult {
             request_id: request.request_id,
             assignments: results,
@@ -3140,17 +3076,6 @@ impl ScoutCoordinator {
         command: ScoutCoordinatorRouteCommand,
     ) -> anyhow::Result<ScoutCoordinatorRouteResult> {
         let path = command.path.split('?').next().unwrap_or(&command.path);
-        if path == "/scout-activity" && command.method == ScoutWorkerHttpMethod::Get {
-            let items = self.recent_scout_activity.lock().await.clone();
-            let active_assignments = self
-                .scout_updates
-                .active_assignment_snapshot(crate::now_ms());
-            return Ok(ScoutCoordinatorRouteResult {
-                request_id: command.request_id,
-                status: 200,
-                body: serde_json::json!({"items": items, "active_assignments": active_assignments}),
-            });
-        }
         if path == "/scout-replay/paired-returns" && command.method == ScoutWorkerHttpMethod::Get {
             return self.scout_paired_return_stream(&command.request_id).await;
         }
@@ -3739,7 +3664,6 @@ fn learning_route_allowed(path: &str, method: ScoutWorkerHttpMethod) -> bool {
     matches!(
         (method, path),
         (ScoutWorkerHttpMethod::Get, "/profiles")
-            | (ScoutWorkerHttpMethod::Get, "/scout-activity")
             | (ScoutWorkerHttpMethod::Get, "/decision-funnel")
             | (ScoutWorkerHttpMethod::Get, "/decision-snapshot")
             | (ScoutWorkerHttpMethod::Get, "/summary")
@@ -4606,18 +4530,6 @@ fn signal_timestamp_ms(signal: &serde_json::Value) -> u64 {
         .unwrap_or_default()
 }
 
-fn scout_decision_rank(decision: &serde_json::Value) -> u8 {
-    match decision.as_str().unwrap_or_default() {
-        "enter" => 0,
-        "rebalance" => 1,
-        "scout" => 2,
-        "hold" => 3,
-        "exit" => 4,
-        "not_evaluated" => 5,
-        _ => 6,
-    }
-}
-
 fn selected_profiles(
     state: &crate::LearningState,
     symbol: &str,
@@ -4746,11 +4658,25 @@ fn candidates_for_profile(
 fn candidate_with_learning_lineage(
     mut candidate: serde_json::Value,
     profile: &StrategyProfile,
+    signal: &serde_json::Value,
 ) -> serde_json::Value {
     candidate["learning_profile_id"] = serde_json::json!(profile.profile_id);
     candidate["learning_profile_version"] = serde_json::json!(profile.version);
     candidate["learning_profile_parameters"] =
         serde_json::to_value(&profile.parameters).unwrap_or_default();
+    copy_structure_attribution(candidate, signal)
+}
+
+fn copy_structure_attribution(
+    mut candidate: serde_json::Value,
+    signal: &serde_json::Value,
+) -> serde_json::Value {
+    if signal["structure_attribution"].is_object() {
+        candidate["structure_attribution"] = signal["structure_attribution"].clone();
+    }
+    if let Some(disposition) = signal["structure_evidence_disposition"].as_str() {
+        candidate["structure_evidence_disposition"] = serde_json::json!(disposition);
+    }
     candidate
 }
 
@@ -5890,44 +5816,6 @@ mod tests {
         assert_eq!(
             empty.active_assignment_snapshot(175).len(),
             MAX_ACTIVE_SCOUT_ACTIVITY_ITEMS
-        );
-    }
-
-    #[tokio::test]
-    async fn scout_activity_route_preserves_completed_items_and_adds_active_assignments() {
-        let service = ServiceState {
-            state: Arc::new(Mutex::new(LearningState::default())),
-            path: PathBuf::new(),
-            state_updates: Arc::new(tokio::sync::Notify::new()),
-        };
-        let coordinator =
-            ScoutCoordinator::new(service, "live-momentum=ws://127.0.0.1:1", Router::new())
-                .unwrap();
-        let completed = serde_json::json!([{"assignment_id":"done","decision":"no_action"}]);
-        *coordinator.recent_scout_activity.lock().await = completed.as_array().unwrap().clone();
-        coordinator.scout_updates.register_active_assignment(
-            active_assignment("assignment-1"),
-            Some(active_profile()),
-            crate::now_ms(),
-        );
-        let result = coordinator
-            .local_route(ScoutCoordinatorRouteCommand {
-                request_id: "activity-test".into(),
-                strategy: None,
-                method: ScoutWorkerHttpMethod::Get,
-                path: "/scout-activity".into(),
-                payload: serde_json::Value::Null,
-            })
-            .await
-            .unwrap();
-        assert_eq!(result.body["items"], completed);
-        assert_eq!(
-            result.body["active_assignments"].as_array().unwrap().len(),
-            1
-        );
-        assert_eq!(
-            result.body["active_assignments"][0]["assignment_id"],
-            "assignment-1"
         );
     }
 
@@ -8226,6 +8114,28 @@ mod tests {
         assert_eq!(evidence_gap_priority(None), 0);
         assert_eq!(evidence_gap_priority(Some("stale")), 1);
         assert_eq!(evidence_gap_priority(Some("fresh")), 2);
+    }
+
+    #[test]
+    fn structure_pattern_context_is_carried_without_relabeling() {
+        let attribution = serde_json::json!({
+            "schema_version":"structure_attribution:v1",
+            "catalogue_id":"REV-SFP",
+            "detector_id":"sfp",
+            "detector_version":"v1",
+            "variant_id":"reclaim-close",
+            "parameters_sha256":"sha256:abc",
+            "opportunity_cluster_id":"cluster-1",
+            "arm_role":"context"
+        });
+        let source = serde_json::json!({
+            "structure_attribution": attribution,
+            "structure_evidence_disposition":"untested"
+        });
+        let candidate = copy_structure_attribution(serde_json::json!({"direction":"long"}), &source);
+        assert_eq!(candidate["structure_attribution"], source["structure_attribution"]);
+        assert_eq!(candidate["structure_evidence_disposition"], "untested");
+        assert_eq!(candidate["direction"], "long");
     }
 
     #[test]

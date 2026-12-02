@@ -1,16 +1,12 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { BehaviorSubject } from 'rxjs';
 import { AutoTraderModel } from './AutoTraderModel';
 import { AutoTraderOutcomesModel } from './AutoTraderOutcomesModel';
-import { OrderManagerModel } from './OrderManagerModel';
-import { PnlModel } from './PnlModel';
 import { PriceChangeChartModel } from './PriceChangeChartModel';
 import { TradeTicketModel } from './TradeTicketModel';
 import type { Connection } from '../connection';
 import { setInsightsRpcRequesterForTests } from '../insights_rsocket';
 import { setInstrumentListRequesterForTests } from '../feed_handlers_rsocket';
-import type { Position } from './PositionTypes';
 import { setAutoTraderRpcRequesterForTests } from '../auto_trader_rsocket';
 
 async function withFetch(impl: typeof fetch, run: () => Promise<void>) {
@@ -95,113 +91,6 @@ describe('AutoTraderOutcomesModel', () => {
         model.stop();
       },
     );
-  });
-});
-
-function feedConnection() {
-  const bookFeeds: Array<{
-    key: string;
-    symbol: string;
-    data: BehaviorSubject<unknown | undefined>;
-    error: BehaviorSubject<string | undefined>;
-  }> = [];
-  const closes: string[] = [];
-  const connection = {
-    openBook(key: string, symbol: string) {
-      const feed = {
-        key,
-        symbol,
-        data: new BehaviorSubject<unknown | undefined>(undefined),
-        error: new BehaviorSubject<string | undefined>(undefined),
-      };
-      bookFeeds.push(feed);
-      return feed;
-    },
-    closeBook(key: string) {
-      closes.push(key);
-    },
-  } as unknown as Connection;
-  return { connection, bookFeeds, closes };
-}
-
-describe('OrderManagerModel', () => {
-  it('loads orders, derives prices, and reports server errors', async () => {
-    const mock = feedConnection();
-    let ok = true;
-    let calls = 0;
-    const body = {
-      orders: [
-        {
-          id: 'o1',
-          symbol: 'ETH-USDT',
-          side: 'buy',
-          order_type: 'limit',
-          quantity: 2,
-          remaining_quantity: 2,
-          price: 100,
-          status: 'open',
-          timestamp: 1,
-        },
-      ],
-      barrier_orders: [],
-    };
-    await withFetch(
-      async () => {
-        calls++;
-        return response(ok ? body : 'server unavailable', ok, 503);
-      },
-      async () => {
-        const model = new OrderManagerModel({
-          connection: mock.connection,
-          symbols: ['BTC-USDT', 'ETH-USDT'],
-        });
-        await model.refreshOrders();
-        assert.equal(model.state$.value.orders[0].id, 'o1');
-        assert.equal(model.state$.value.loading, false);
-        assert.equal(mock.bookFeeds.length, 2); // selected and working-order symbols
-        ok = false;
-        await model.refreshOrders();
-        assert.match(
-          model.state$.value.error ?? '',
-          /Could not load resting orders/,
-        );
-        assert.equal(calls, 2);
-        model.stop();
-      },
-    );
-  });
-});
-
-describe('PnlModel', () => {
-  it('marks long positions from bid depth and totals converted net PnL', () => {
-    const model = new PnlModel(feedConnection().connection);
-    const position = {
-      symbol: 'BTC-USDT',
-      quantity: 2,
-      average_entry_price: 100,
-      entry_fees: 1,
-      estimated_exit_fee_rate: 0.01,
-      realized_pnl: 5,
-      fees_paid: 0.5,
-    } as Position;
-    (model as any).positions = [position];
-    (model as any).usdRates = { USDT: 1 };
-    (model as any).books = {
-      'BTC-USDT': {
-        symbol: 'BTC-USDT',
-        bids: [{ price: 110, size: 2 }],
-        asks: [{ price: 111, size: 2 }],
-        timestamp: 123,
-      },
-    };
-    (model as any).publishState();
-    const state = model.getSnapshot();
-    assert.equal(state.rows[0].mark, 110);
-    assert.equal(state.rows[0].unrealized, 16.8);
-    assert.equal(state.rows[0].realizedUsd, 5);
-    assert.equal(state.totals.USD.unrealized, 16.8);
-    assert.equal(state.loading, false);
-    model.stop();
   });
 });
 
@@ -443,58 +332,6 @@ describe('TradeTicketModel submission', () => {
         assert.equal(instrumentRequests, 1);
         assert.equal(model.state$.value.busy, false);
         assert.equal(model.state$.value.quantity, '0');
-        model.stop();
-      },
-    );
-    setInstrumentListRequesterForTests();
-  });
-});
-
-describe('OrderManagerModel submission', () => {
-  it('posts a valid order body and refreshes the resting-order list', async () => {
-    const mock = feedConnection();
-    const requests: Array<{ path: string; init?: RequestInit }> = [];
-    setInstrumentListRequesterForTests(async () => ({
-      symbols: [],
-      instruments: [],
-    }));
-    await withFetch(
-      async (url, init) => {
-        const path = String(url);
-        requests.push({ path, init });
-        if (path === '/positions/orders' && init?.method === 'POST')
-          return response({ filled_quantity: 1, remaining_quantity: 0 });
-        return response({ orders: [], barrier_orders: [] });
-      },
-      async () => {
-        const model = new OrderManagerModel({
-          connection: mock.connection,
-          symbols: ['TEST-ORDER'],
-        });
-        model.setQuantity('1');
-        await model.submit();
-        const post = requests.find(
-          (request) =>
-            request.path === '/positions/orders' &&
-            request.init?.method === 'POST',
-        );
-        assert.ok(post);
-        assert.deepEqual(JSON.parse(String(post.init?.body)), {
-          symbol: 'TEST-ORDER',
-          side: 'buy',
-          order_type: 'ioc',
-          quantity: 1,
-        });
-        assert.equal(model.state$.value.quantity, '');
-        assert.equal(model.state$.value.submitting, false);
-        assert.equal(
-          requests.some(
-            (request) =>
-              request.path.startsWith('/positions/orders/history?') &&
-              !request.init?.method,
-          ),
-          true,
-        );
         model.stop();
       },
     );

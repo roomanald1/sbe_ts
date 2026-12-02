@@ -1,6 +1,5 @@
 impl SignalStore {
     pub fn router(self) -> Router {
-        let raw_evaluation_store = self.clone();
         let book_snapshot_store = self.clone();
         let research_feature_store = self.clone();
         let bounded_research_history_store = self.clone();
@@ -36,7 +35,6 @@ impl SignalStore {
                     }
                 }),
             )
-            .route("/positions/insights", get(get_position_insights))
             .route(
                 "/signals/auto-trader-dashboard",
                 get(move || {
@@ -185,32 +183,6 @@ impl SignalStore {
                 }),
             )
             .route(
-                "/signals/evaluations",
-                get(
-                    move |axum::extract::Query(query): axum::extract::Query<EvaluationQuery>| {
-                        let store = raw_evaluation_store.clone();
-                        async move {
-                            let horizons = query.horizons.as_deref().map(|value| {
-                                value.split(',').filter_map(|item| item.parse::<u64>().ok()).collect::<Vec<_>>()
-                            });
-                            match store
-                                .evaluations(
-                                    query.since,
-                                    query.limit.unwrap_or(10_000).clamp(1, 150_000),
-                                    horizons.as_deref(),
-                                )
-                                .await
-                            {
-                                Ok(items) => Ok(Json(items)),
-                                Err(error) => {
-                                    Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
-                                }
-                            }
-                        }
-                    },
-                ),
-            )
-            .route(
                 "/signals/book-snapshots",
                 get(
                     move |axum::extract::Query(query): axum::extract::Query<EvaluationQuery>| {
@@ -302,17 +274,12 @@ async fn signal_ui_snapshot(store: &SignalStore) -> serde_json::Value {
     };
     let execution_quality = store.auto_trader_execution_quality(since).await.ok();
     let decision_quality = store.auto_trader_decision_quality(since).await.ok();
-    let close_insights = get_position_insights()
-        .await
-        .ok()
-        .map(|Json(response)| response);
     serde_json::json!({
         "auto_trader_dashboard": auto_trader_dashboard,
         "execution_audit": execution_audit,
         "decision_audit": decision_audit,
         "execution_quality": execution_quality,
         "decision_quality": decision_quality,
-        "close_insights": close_insights,
     })
 }
 

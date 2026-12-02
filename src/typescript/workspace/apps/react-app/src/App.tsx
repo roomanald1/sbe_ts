@@ -59,7 +59,6 @@ function App() {
         showInsights={feedSource === 'okx'}
       />
       <FeedControls
-        connection={connection}
         feedSource={feedSource}
         connectionState={state$}
         onFeedSourceChange={changeFeedSource}

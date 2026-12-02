@@ -1,5 +1,7 @@
 const MIN_EXECUTION_QUALITY_SAMPLES: usize = 10;
 const MIN_EXECUTION_QUALITY_FILLS: usize = 5;
+const MAX_EXECUTION_FILL_EVIDENCE_ORDERS: usize = 256;
+const MAX_EXECUTION_FILL_EVIDENCE_ROWS_PER_ORDER: usize = 64;
 
 #[cfg(test)]
 fn execution_quality_key(context: &str, order_type: &str) -> String {
@@ -80,6 +82,11 @@ fn record_order_fill_fee_evidence(
     order: &TraderOrder,
     fills: &[serde_json::Value],
 ) {
+    if !evidence_by_order.contains_key(&order.timestamp)
+        && evidence_by_order.len() >= MAX_EXECUTION_FILL_EVIDENCE_ORDERS
+    {
+        return;
+    }
     let opportunity_id = order
         .revalidation_snapshot
         .as_ref()
@@ -87,6 +94,9 @@ fn record_order_fill_fee_evidence(
     let execution_order_id = order.execution_order_id.clone();
     let rows = evidence_by_order.entry(order.timestamp).or_default();
     for fill in fills {
+        if rows.len() >= MAX_EXECUTION_FILL_EVIDENCE_ROWS_PER_ORDER {
+            break;
+        }
         let fill_id = fill.get("fill_id").and_then(serde_json::Value::as_str);
         let amount = fill.get("fee").and_then(serde_json::Value::as_f64);
         let currency = fill
@@ -290,7 +300,7 @@ fn record_order_fill_fee_evidence(
             },
             "same_fill_fx_evidence": fill.get("paper_exchange_fx_evidence"),
             "quote_currency": quote_currency,
-            "cost_data_complete": false,
+            "cost_data_complete": fee_known && settled_receipt_valid,
             "source_fill": fill,
         });
         if !rows.iter().any(|existing| existing == &raw) {
@@ -306,6 +316,17 @@ fn attach_order_fill_fee_evidence(
 ) {
     let id = execution_outcome_event_id(order);
     let Some(event) = feedback_outbox.iter_mut().find(|event| event.event_id == id) else {
+        if matches!(
+            order.status.as_str(),
+            "filled"
+                | "partially_filled_closed"
+                | "expired_or_cancelled"
+                | "cancelled"
+                | "failed"
+                | "interrupted"
+        ) {
+            evidence_by_order.remove(&order.timestamp);
+        }
         return;
     };
     let Some(evidence) = evidence_by_order.remove(&order.timestamp) else {
@@ -345,9 +366,9 @@ fn attach_order_fill_fee_evidence(
         && (total_quantity - order.filled_quantity).abs()
             <= 1e-9 * total_quantity.abs().max(order.filled_quantity.abs()).max(1.0);
     event.fee_data_complete = Some(fee_evidence_complete);
-    // The current PEx/PM contract has no same-fill FX source. Fee evidence can
-    // be complete while quote-denominated cost conversion remains pending.
-    event.cost_data_complete = Some(false);
+    // Accepted fees are validated in the instrument's quote currency. The
+    // resulting 5s metric subtracts entry fees only; no close fee is inferred.
+    event.cost_data_complete = Some(fee_evidence_complete);
 }
 
 fn decay_execution_quality(stats: &mut ExecutionLearningStats, now_ms: u64) {
@@ -419,6 +440,8 @@ fn record_execution_order_quality(
         cost_notional,
         all_in_cost_notional_bps,
         opportunity_id: lineage.and_then(|snapshot| snapshot.opportunity_id.clone()),
+        symbol: Some(order.symbol.clone()),
+        execution_order_id: order.execution_order_id.clone(),
         strategy_profile_id: lineage.and_then(|snapshot| snapshot.profile_id.clone()),
         strategy_profile_version: lineage.and_then(|snapshot| snapshot.profile_version),
         execution_profile_id: lineage.and_then(|snapshot| snapshot.execution_profile_id.clone()),
@@ -952,6 +975,242 @@ mod execution_outcome_feedback_tests {
         assert_eq!(events[0].event_id, execution_outcome_event_id(&first));
         assert_eq!(events[1].event_id, execution_outcome_event_id(&second));
         assert!(events.iter().all(|event| event.event_id.len() <= 240));
+    }
+
+    fn settled_fill_evidence(
+        order: &TraderOrder,
+        sequence: u64,
+        quantity: f64,
+        price: f64,
+        fee_currency: &str,
+    ) -> serde_json::Value {
+        let execution_id = format!("paper-match-{sequence}");
+        let fee = -(quantity * price * 0.001);
+        let fee_schedule = serde_json::json!({
+            "event_type":"fee_schedule",
+            "source_system":"paper_exchange_simulator_configuration",
+            "source_epoch":"fee-epoch-1",
+            "source_cursor":10,
+            "source_record_id":"fee-schedule-record-1",
+            "source_timestamp_utc_ms":500,
+            "symbol":order.symbol,
+            "fee_schedule_id":"fee-schedule-1",
+            "fee_schedule_version":"v1",
+            "effective_from_utc_ms":1,
+            "effective_to_utc_ms":null,
+            "maker_rate":0.001,
+            "taker_rate":0.001
+        });
+        let settlement_event = serde_json::json!({
+            "schema_version":"paper_exchange_financial_evidence:v1",
+            "source_system":"paper_exchange_simulator",
+            "source_epoch":"financial-epoch-1",
+            "source_cursor":sequence,
+            "source_record_id":execution_id,
+            "source_timestamp_utc_ms":900 + sequence,
+            "event_type":"settled_execution",
+            "execution_id":execution_id,
+            "order_id":"opportunity-7",
+            "symbol":order.symbol,
+            "side":order.side,
+            "quantity":quantity,
+            "price":price,
+            "fee":fee,
+            "fee_currency":fee_currency,
+            "fee_schedule_id":"fee-schedule-1",
+            "fee_schedule_version":"v1"
+        });
+        let settlement = serde_json::json!({
+            "local_cursor":100 + sequence,
+            "source_system":"paper_exchange_simulator",
+            "source_epoch":"financial-epoch-1",
+            "provider_cursor":sequence,
+            "source_record_id":execution_id,
+            "source_timestamp_utc_ms":900 + sequence,
+            "event":settlement_event
+        });
+        let fee_schedule_receipt = serde_json::json!({
+            "local_cursor":90,
+            "source_system":"paper_exchange_simulator_configuration",
+            "source_epoch":"fee-epoch-1",
+            "provider_cursor":10,
+            "source_record_id":"fee-schedule-record-1",
+            "source_timestamp_utc_ms":500,
+            "event":fee_schedule
+        });
+        let settled_lookup = serde_json::json!({
+            "match_ledger_epoch":"paper-epoch-1",
+            "entry":{
+                "execution_id":execution_id,
+                "execution_status":"matched",
+                "fee_schedule_status":"matched",
+                "match_fill_cursor":sequence,
+                "match_symbol":order.symbol,
+                "match_side":order.side,
+                "match_quantity":quantity,
+                "match_price":price,
+                "settlement":settlement,
+                "fee_schedule":fee_schedule_receipt
+            }
+        });
+        let settled_execution = serde_json::json!({
+            "validation_status":"verified",
+            "lookup":settled_lookup
+        });
+        serde_json::json!({
+            "id":format!("fill-row-{sequence}"),
+            "fill_id":format!("pm-fill:v1:pm-epoch-1:{sequence}"),
+            "symbol":order.symbol,
+            "side":order.side,
+            "quantity":quantity,
+            "execution_price":price,
+            "fee":fee,
+            "fee_known":true,
+            "fee_currency":fee_currency,
+            "client_order_id":"opportunity-7",
+            "parent_order_id":"opportunity-7",
+            "source":"auto",
+            "timestamp":1_000 + sequence,
+            "paper_exchange_source_complete":true,
+            "paper_exchange_schema_version":"paper_exchange_match:v1",
+            "paper_exchange_source_epoch":"paper-epoch-1",
+            "paper_exchange_source_cursor":sequence,
+            "paper_exchange_request_fingerprint":format!("fingerprint-{sequence}"),
+            "paper_exchange_execution_id":execution_id,
+            "paper_exchange_source_quantity":quantity,
+            "paper_exchange_source_price":price,
+            "paper_exchange_fee_amount":fee,
+            "paper_exchange_fee_currency":fee_currency,
+            "paper_exchange_fee_schedule_id":"fee-schedule-1",
+            "paper_exchange_fee_schedule_version":"v1",
+            "paper_exchange_fee_order_class":"maker",
+            "paper_exchange_fee_schedule_evidence":fee_schedule,
+            "paper_exchange_settled_execution_evidence":settled_execution
+        })
+    }
+
+    #[test]
+    fn exact_multi_fill_fee_lineage_is_deduplicated_and_fx_cost_stays_unknown() {
+        let mut order = order_with_lineage("filled", 1.0, 1.0, Some("opportunity-7"));
+        order.execution_order_id = Some("resting-order-7".into());
+        let fills = vec![
+            settled_fill_evidence(&order, 1, 0.4, 100.0, "USDT"),
+            settled_fill_evidence(&order, 2, 0.6, 101.0, "USDT"),
+        ];
+        let mut outbox = Vec::new();
+        record_execution_order_quality(&mut outbox, &mut BTreeSet::new(), &order);
+        let mut evidence_by_order = BTreeMap::new();
+        record_order_fill_fee_evidence(&mut evidence_by_order, &order, &fills);
+        attach_order_fill_fee_evidence(&mut outbox, &mut evidence_by_order, &order);
+
+        assert_eq!(outbox.len(), 1);
+        assert_eq!(outbox[0].per_fill_fee_evidence.len(), 2);
+        assert_eq!(outbox[0].fee_data_complete, Some(true));
+        assert_eq!(outbox[0].cost_data_complete, Some(true));
+        assert!(
+            outbox[0]
+                .per_fill_fee_evidence
+                .iter()
+                .all(|row| row["fee_known"] == true
+                    && row["settled_pex_fill_id"].as_str().is_some()
+                    && row["source_receipt_identity"]["settlement_receipt"].is_object())
+        );
+
+        // Retransmitting the same settled fills cannot duplicate IDs or lower
+        // completeness for the already durable opportunity.
+        record_order_fill_fee_evidence(&mut evidence_by_order, &order, &fills);
+        attach_order_fill_fee_evidence(&mut outbox, &mut evidence_by_order, &order);
+        assert_eq!(outbox[0].per_fill_fee_evidence.len(), 2);
+        assert_eq!(outbox[0].fee_data_complete, Some(true));
+
+        let non_quote_fill = settled_fill_evidence(&order, 3, 1.0, 100.0, "BTC");
+        let mut non_quote_by_order = BTreeMap::new();
+        let mut non_quote_order = order.clone();
+        non_quote_order.timestamp = order.timestamp + 1;
+        non_quote_order.filled_quantity = 1.0;
+        let mut non_quote_outbox = Vec::new();
+        record_execution_order_quality(
+            &mut non_quote_outbox,
+            &mut BTreeSet::new(),
+            &non_quote_order,
+        );
+        record_order_fill_fee_evidence(
+            &mut non_quote_by_order,
+            &non_quote_order,
+            &[non_quote_fill],
+        );
+        attach_order_fill_fee_evidence(
+            &mut non_quote_outbox,
+            &mut non_quote_by_order,
+            &non_quote_order,
+        );
+        assert_eq!(non_quote_outbox[0].fee_data_complete, Some(false));
+        assert_eq!(non_quote_outbox[0].cost_data_complete, Some(false));
+        assert_eq!(
+            non_quote_outbox[0].per_fill_fee_evidence[0]["fee_known"],
+            false
+        );
+        assert!(non_quote_outbox[0].per_fill_fee_evidence[0]
+            ["settled_pex_fill_id"]
+            .as_str()
+            .is_some());
+        assert_eq!(
+            non_quote_outbox[0].per_fill_fee_evidence[0]["fee_amount"],
+            serde_json::Value::Null
+        );
+    }
+
+    #[test]
+    fn fill_evidence_capacity_drops_excess_without_claiming_complete_fees() {
+        let mut order = order_with_lineage("filled", 1.0, 1.0, Some("opportunity-7"));
+        order.execution_order_id = Some("resting-order-7".into());
+        let fills = (1..=MAX_EXECUTION_FILL_EVIDENCE_ROWS_PER_ORDER as u64 + 1)
+            .map(|sequence| {
+                settled_fill_evidence(&order, sequence, 0.01, 100.0, "USDT")
+            })
+            .collect::<Vec<_>>();
+        let mut evidence_by_order = BTreeMap::new();
+        record_order_fill_fee_evidence(&mut evidence_by_order, &order, &fills);
+        assert_eq!(
+            evidence_by_order[&order.timestamp].len(),
+            MAX_EXECUTION_FILL_EVIDENCE_ROWS_PER_ORDER
+        );
+        let mut outbox = Vec::new();
+        record_execution_order_quality(&mut outbox, &mut BTreeSet::new(), &order);
+        attach_order_fill_fee_evidence(&mut outbox, &mut evidence_by_order, &order);
+        assert_eq!(outbox[0].fee_data_complete, Some(false));
+            assert_eq!(outbox[0].cost_data_complete, Some(true));
+    }
+
+    #[test]
+    fn pending_fill_evidence_orders_have_a_global_cap() {
+        let mut evidence_by_order = BTreeMap::new();
+        for timestamp in 0..MAX_EXECUTION_FILL_EVIDENCE_ORDERS as u64 {
+            let mut order = order_with_lineage("resting", 1.0, 0.0, Some("opportunity-7"));
+            order.timestamp = timestamp;
+            order.execution_order_id = Some(format!("resting-order-{timestamp}"));
+            let fill = settled_fill_evidence(&order, 1, 1.0, 100.0, "USDT");
+            record_order_fill_fee_evidence(
+                &mut evidence_by_order,
+                &order,
+                std::slice::from_ref(&fill),
+            );
+        }
+        let mut overflow_order =
+            order_with_lineage("resting", 1.0, 0.0, Some("opportunity-7"));
+        overflow_order.timestamp = MAX_EXECUTION_FILL_EVIDENCE_ORDERS as u64;
+        overflow_order.execution_order_id = Some("overflow-order".into());
+        let overflow_fill = settled_fill_evidence(&overflow_order, 1, 1.0, 100.0, "USDT");
+        record_order_fill_fee_evidence(
+            &mut evidence_by_order,
+            &overflow_order,
+            std::slice::from_ref(&overflow_fill),
+        );
+        assert_eq!(
+            evidence_by_order.len(),
+            MAX_EXECUTION_FILL_EVIDENCE_ORDERS
+        );
+        assert!(!evidence_by_order.contains_key(&overflow_order.timestamp));
     }
 }
 

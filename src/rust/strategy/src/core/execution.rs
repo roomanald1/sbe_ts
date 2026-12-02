@@ -24,6 +24,11 @@ pub struct ExecutionOutcomeEvent {
     /// Exact producer lineage is absent for legacy rows and must not be guessed.
     #[serde(default)]
     pub opportunity_id: Option<String>,
+    /// Exact market instrument and durable AutoTrader order identity.
+    #[serde(default)]
+    pub symbol: Option<String>,
+    #[serde(default)]
+    pub execution_order_id: Option<String>,
     #[serde(default)]
     pub strategy_profile_id: Option<String>,
     #[serde(default)]
@@ -90,6 +95,7 @@ pub enum ExecutionAfterCostStatus {
 /// observations contribute to effective_n; incomplete records are coverage,
 /// not returns.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq)]
+#[serde(default)]
 pub struct ExecutionOutcomeCohortSummary {
     pub opportunities: u64,
     pub horizon_complete: u64,
@@ -100,6 +106,17 @@ pub struct ExecutionOutcomeCohortSummary {
     pub unknown_cost_evidence: u64,
     pub unknown_outcome_metric: u64,
     pub complete_after_cost: u64,
+    /// Samples are `filled_5s_mark_to_executable_side_after_entry_costs_quote`;
+    /// no close fee or closed-trade P&L is inferred.
+    pub markout_metric_label: String,
+    pub mean_after_entry_cost_markout_quote: Option<f64>,
+    pub variance_after_entry_cost_markout_quote: Option<f64>,
+    pub mean_filled_gross_markout_quote: Option<f64>,
+    pub filled_gross_samples: u64,
+    pub mean_unfilled_counterfactual_gross_quote: Option<f64>,
+    pub mean_avoided_loss_quote: Option<f64>,
+    pub counterfactual_samples: u64,
+    pub sample_cap_reached: bool,
     pub filled_opportunities: u64,
     pub unfilled_opportunities: u64,
     pub effective_n: f64,

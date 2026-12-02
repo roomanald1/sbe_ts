@@ -116,7 +116,10 @@ mod coverage_tests {
     #[tokio::test]
     async fn reporting_and_order_read_handlers_cover_empty_ledger_paths() {
         let store = store();
-        let fees = get_fee_summary(State(Arc::clone(&store))).await.0;
+        let fees = {
+            let ledger = store.ledger.lock().await;
+            fee_summary_for_ledger(&ledger)
+        };
         assert_eq!(fees.fills, 0);
         assert!(fees.rows.is_empty());
         let positions = get_positions(
@@ -169,7 +172,10 @@ mod coverage_tests {
             .unwrap(),
         ];
         store.ledger.lock().await.trades = trades;
-        let fees = get_fee_summary(State(Arc::clone(&store))).await.0;
+        let fees = {
+            let ledger = store.ledger.lock().await;
+            fee_summary_for_ledger(&ledger)
+        };
         assert_eq!(fees.fills, 2);
         assert_eq!(fees.rows.len(), 2);
         let legacy_fee_row = fees.rows.iter().find(|row| row.source == "auto").unwrap();

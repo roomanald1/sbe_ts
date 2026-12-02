@@ -1739,6 +1739,7 @@ mod tests {
     fn empty_data() -> MarketData {
         MarketData {
             books: RwLock::new(HashMap::new()),
+            executable_mark_subscribers: StdMutex::new(HashMap::new()),
             histories: Mutex::new(Histories::default()),
             subscriptions: Mutex::new(HashMap::new()),
             feed_client: Mutex::new(None),

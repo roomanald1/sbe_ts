@@ -50,6 +50,8 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
         .copied()
         .collect::<Vec<_>>();
     let mut paired_variants = BTreeSet::new();
+    let mut pair_identity = BTreeSet::new();
+    let mut duplicate_pairs_suppressed = 0usize;
     let mut ambiguous_variant_matches = 0usize;
     let mut pairs = Vec::new();
     for variant in &variant_rows {
@@ -72,6 +74,10 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
                     && baseline["market_regime"] == variant["market_regime"]
                     && baseline["learning_context"] == variant["learning_context"]
                     && baseline["exit_scenario"] == variant["exit_scenario"]
+                    && outcome_identity(baseline, "opportunity_id")
+                        == outcome_identity(variant, "opportunity_id")
+                    && outcome_identity(baseline, "episode_id")
+                        == outcome_identity(variant, "episode_id")
                     && baseline["signal_timestamp_ms"]
                         .as_u64()
                         .zip(variant["signal_timestamp_ms"].as_u64())
@@ -88,6 +94,16 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
         let baseline = matches[0];
         let baseline_id = baseline["outcome_id"].as_str().unwrap_or_default();
         let variant_id = variant["outcome_id"].as_str().unwrap_or_default();
+        let identity = (
+            comparison_id,
+            baseline_id,
+            variant_id,
+            variant["exit_scenario"].as_str().unwrap_or_default(),
+        );
+        if !pair_identity.insert(identity) {
+            duplicate_pairs_suppressed = duplicate_pairs_suppressed.saturating_add(1);
+            continue;
+        }
         let baseline_return = baseline["net_return_percent"].as_f64();
         let candidate_return = variant["net_return_percent"].as_f64();
         let baseline_evaluated_at_ms = baseline["evaluated_timestamp_ms"].as_u64();
@@ -130,6 +146,14 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
                 "authoritativeSpec": scout_parameter_spec,
             }
         });
+        for (leg, row) in [(&mut baseline_leg, baseline), (&mut candidate_leg, variant)] {
+            if row["structure_attribution"].is_object() {
+                leg["structure_attribution"] = row["structure_attribution"].clone();
+            }
+            if let Some(disposition) = row["structure_evidence_disposition"].as_str() {
+                leg["structure_evidence_disposition"] = json!(disposition);
+            }
+        }
         for (leg, row, net_return) in [
             (&mut baseline_leg, baseline, baseline_return),
             (&mut candidate_leg, variant, candidate_return),
@@ -162,7 +186,14 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
         let mut pair = json!({
             "pair_id": format!("{comparison_id}|{}|{baseline_id}|{variant_id}", variant["exit_scenario"].as_str().unwrap_or_default()),
             "comparison_id": comparison_id,
-            "evidence_group_id": if sample_group_id.is_empty() { comparison_id } else { sample_group_id },
+            "evidence_group_id": variant["structure_attribution"]["opportunity_cluster_id"]
+                .as_str()
+                .filter(|value| !value.is_empty())
+                .unwrap_or(if sample_group_id.is_empty() {
+                    comparison_id
+                } else {
+                    sample_group_id
+                }),
             "sample_group_id": if sample_group_id.is_empty() { Value::Null } else { json!(sample_group_id) },
             "signal_timestamp_ms": signal_timestamp_ms,
             "evaluated_timestamp_ms": variant["evaluated_timestamp_ms"],
@@ -175,6 +206,9 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
             "market_regime": variant["market_regime"],
             "exit_scenario": variant["exit_scenario"],
             "candidate_search_found": candidate_search_found,
+            "structure_attribution": variant["structure_attribution"],
+            "structure_evidence_disposition": variant["structure_evidence_disposition"].as_str()
+                .unwrap_or("untested"),
             "baseline": baseline_leg,
             "candidate": candidate_leg,
             "executablePathEvidence": {
@@ -305,6 +339,7 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
             "searchesHistoryStatus": if searches_history_complete { "complete" } else { "incomplete_or_unreported" },
             "sourceHistoryComplete": outcomes_history_complete && searches_history_complete,
             "matchedPairs": pairs.len(),
+            "duplicatePairedObservationsSuppressed": duplicate_pairs_suppressed,
             "unpairedVariantOutcomes": variant_rows.len().saturating_sub(paired_variants.len()),
             "ambiguousVariantMatches": ambiguous_variant_matches,
             "pairsWithCostBreakdowns": cost_complete_pairs,
@@ -362,6 +397,12 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
     replay["coverage"]["outcomesBeforeSourceHistoryStart"] =
         json!(outcomes_before_source_history_start);
     replay
+}
+
+fn outcome_identity<'a>(row: &'a Value, field: &str) -> Option<&'a str> {
+    row[field]
+        .as_str()
+        .or_else(|| row["lineage"][field].as_str())
 }
 
 fn replay_direction(context: Option<&str>) -> Option<&str> {
@@ -3958,6 +3999,8 @@ mod tests {
                     "signal_timestamp_ms":1000,
                     "evaluated_timestamp_ms":2000,
                     "sample_group_id":"group-1",
+                    "opportunity_id":"opportunity-1",
+                    "episode_id":"episode-1",
                     "net_return_percent":0.2,
                     "notional_usd":100.0,
                     "portfolio_weight":1.0,
@@ -3976,6 +4019,19 @@ mod tests {
                     "signal_timestamp_ms":1001,
                     "evaluated_timestamp_ms":2100,
                     "sample_group_id":"group-1",
+                    "opportunity_id":"opportunity-1",
+                    "episode_id":"episode-1",
+                    "structure_attribution":{
+                        "schema_version":"structure_attribution:v1",
+                        "catalogue_id":"REV-SFP",
+                        "detector_id":"sfp",
+                        "detector_version":"v1",
+                        "variant_id":"reclaim-close",
+                        "parameters_sha256":"sha256:abc",
+                        "opportunity_cluster_id":"cluster-1",
+                        "arm_role":"context"
+                    },
+                    "structure_evidence_disposition":"incomplete",
                     "net_return_percent":0.5,
                     "notional_usd":100.0,
                     "portfolio_weight":1.0,
@@ -3997,6 +4053,10 @@ mod tests {
         assert_eq!(stream["runId"], repeated["runId"]);
         assert_eq!(stream["datasetHash"], repeated["datasetHash"]);
         assert_eq!(stream["pairedObservations"].as_array().unwrap().len(), 1);
+        let pair = &stream["pairedObservations"][0];
+        assert_eq!(pair["structure_attribution"]["catalogue_id"], "REV-SFP");
+        assert_eq!(pair["structure_evidence_disposition"], "incomplete");
+        assert_eq!(pair["candidate"]["opportunity_id"], "opportunity-1");
         assert!(
             (stream["pairedObservations"][0]["net_return_delta_percent"]
                 .as_f64()
@@ -4015,6 +4075,22 @@ mod tests {
         );
         assert_eq!(stream["coverage"]["pairsWithCostBreakdowns"], 0);
         assert_eq!(stream["coverage"]["pairsWithPartialCostBreakdowns"], 1);
+        let mut duplicated = outcomes.clone();
+        duplicated["outcomes"]
+            .as_array_mut()
+            .unwrap()
+            .push(outcomes["outcomes"][1].clone());
+        let deduped = build_paired_return_stream(&duplicated, &searches);
+        assert_eq!(deduped["coverage"]["matchedPairs"], 1);
+        assert_eq!(
+            deduped["coverage"]["duplicatePairedObservationsSuppressed"],
+            1
+        );
+        let mut mismatched_opportunity = outcomes.clone();
+        mismatched_opportunity["outcomes"][1]["opportunity_id"] = json!("opportunity-2");
+        let rejected_pair = build_paired_return_stream(&mismatched_opportunity, &searches);
+        assert_eq!(rejected_pair["coverage"]["matchedPairs"], 0);
+        assert_eq!(rejected_pair["pairedObservations"].as_array().unwrap().len(), 0);
         let candidate_row =
             &stream["alignedUtcPeriodRows"][0]["opportunityGroups"][0]["candidateReturnRows"][0];
         assert_eq!(

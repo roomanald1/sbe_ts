@@ -1561,10 +1561,6 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
             get(get_strategy_open_position_counts),
         )
         .route(
-            "/positions/auto-trader/hedge-candidates",
-            get(get_portfolio_hedge_candidates),
-        )
-        .route(
             "/positions/auto-trader/learning-summary",
             get(get_learning_summary),
         )
@@ -2392,9 +2388,12 @@ fn update_execution_after_cost_status(event: &mut strategy::ExecutionOutcomeEven
         {
             strategy::ExecutionAfterCostStatus::UnknownCostEvidence
         }
+        Some(strategy::ExecutionOutcomeHorizonStatus::Complete)
+            if event.filled && event.filled_quantity.is_some_and(|quantity| quantity > 0.0) =>
+        {
+            strategy::ExecutionAfterCostStatus::Complete
+        }
         Some(strategy::ExecutionOutcomeHorizonStatus::Complete) => {
-            // Current execution-order records do not carry the authoritative
-            // quote-currency fee total required to produce net values.
             strategy::ExecutionAfterCostStatus::UnknownOutcomeMetric
         }
     });
@@ -3565,6 +3564,13 @@ mod execution_horizon_contract_tests {
             event_id: "horizon-durable".into(),
             horizon_status: Some(strategy::ExecutionOutcomeHorizonStatus::Pending),
             decision_mark: Some(decision_mark()),
+            per_fill_fee_evidence: vec![serde_json::json!({
+                "fill_id":"pm-fill:v1:epoch-1:7",
+                "settled_pex_fill_id":"paper-match-7",
+                "fee_known":true,
+                "fee_amount":0.01,
+                "fee_currency":"USDT"
+            })],
             ..Default::default()
         };
         state
@@ -3601,6 +3607,10 @@ mod execution_horizon_contract_tests {
             Some(strategy::ExecutionOutcomeHorizonStatus::Complete)
         );
         assert_eq!(persisted.outcome_mark.as_ref().unwrap().source_cursor, 7);
+        assert_eq!(
+            persisted.per_fill_fee_evidence[0]["settled_pex_fill_id"],
+            "paper-match-7"
+        );
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));

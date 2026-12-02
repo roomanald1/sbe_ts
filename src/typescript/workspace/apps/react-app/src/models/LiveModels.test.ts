@@ -1,11 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
-import { BehaviorSubject } from 'rxjs';
 import { AutoTraderScoutModel } from './AutoTraderScoutModel';
 import { setScoutWorkerRpcRequesterForTests } from '../learning_rsocket';
-import { CloseInsightsModel } from './CloseInsightsModel';
-import { OrderManagerBookFeeds } from './OrderManagerBookFeeds';
-import type { Connection } from '../connection';
 
 async function withFetch(impl: typeof fetch, run: () => Promise<void>) {
   const original = globalThis.fetch;
@@ -134,126 +130,5 @@ describe('AutoTraderScoutModel', () => {
       },
     );
     setScoutWorkerRpcRequesterForTests();
-  });
-});
-
-describe('CloseInsightsModel', () => {
-  it('joins positions to insights, converts quote values, and filters flat positions', async () => {
-    const model = new CloseInsightsModel();
-    (model as any).livePositions = [
-      { symbol: 'BTC-USDT', quantity: 2 },
-      { symbol: 'ETH-USDT', quantity: 0 },
-    ];
-    (model as any).liveInsights = [
-      {
-        symbol: 'BTC-USDT',
-        close_side: 'sell',
-        close_quantity: 1,
-        close_pnl: 3,
-        close_fee: 0.5,
-        depth_covers_position: true,
-        close_depth_quantity: 2,
-        probability_samples: 4,
-      },
-      {
-        symbol: 'ETH-USDT',
-        close_side: 'sell',
-        close_quantity: 1,
-        depth_covers_position: true,
-        close_depth_quantity: 1,
-        probability_samples: 1,
-      },
-    ];
-    (model as any).usdRates = { USDT: 1.2 };
-    await model.refresh();
-    assert.equal(model.state$.value.loading, false);
-    assert.equal(model.state$.value.insights.length, 1);
-    assert.ok(
-      Math.abs((model.state$.value.insights[0].closePnlUsd ?? 0) - 3.6) < 1e-9,
-    );
-    assert.ok(
-      Math.abs((model.state$.value.insights[0].closeFeeUsd ?? 0) - 0.6) < 1e-9,
-    );
-    const insight = model.state$.value.insights[0];
-    model.requestClose(insight);
-    assert.equal(model.state$.value.confirmingInsight, insight);
-    model.cancelClose();
-    assert.equal(model.state$.value.confirmingInsight, undefined);
-    model.stop();
-  });
-
-  it('requires positive close depth and rejects invalid profit targets locally', async () => {
-    let requests = 0;
-    await withFetch(
-      async () => {
-        requests++;
-        return jsonResponse({});
-      },
-      async () => {
-        const model = new CloseInsightsModel();
-        const insight = {
-          position: { symbol: 'BTC-USDT', quantity: 1 },
-          closeDepthQuantity: 0,
-        } as any;
-        model.requestClose(insight);
-        assert.equal(model.state$.value.confirmingInsight, undefined);
-        model.setBarrierTargetUsd('0');
-        await model.createProfitBarrier({ ...insight, closeDepthQuantity: 1 });
-        assert.match(model.state$.value.error ?? '', /greater than zero/);
-        assert.equal(requests, 0);
-        model.stop();
-      },
-    );
-  });
-});
-
-function createFeedConnection() {
-  const openedBooks: Array<{
-    key: string;
-    symbol: string;
-    data: BehaviorSubject<unknown | undefined>;
-    error: BehaviorSubject<string | undefined>;
-  }> = [];
-  const closed: string[] = [];
-  return {
-    connection: {
-      openBook: (key: string, symbol: string) => {
-        const feed = {
-          key,
-          symbol,
-          data: new BehaviorSubject<unknown | undefined>(undefined),
-          error: new BehaviorSubject<string | undefined>(undefined),
-        };
-        openedBooks.push(feed);
-        return feed;
-      },
-      closeBook: (key: string) => {
-        closed.push(key);
-      },
-    } as unknown as Connection,
-    openedBooks,
-    closed,
-  };
-}
-
-describe('OrderManagerBookFeeds', () => {
-  it('subscribes once per symbol, forwards errors, and clears removed symbols', () => {
-    const mock = createFeedConnection();
-    const errors: Array<[string, string | undefined]> = [];
-    const books: Array<[string, unknown]> = [];
-    const feeds = new OrderManagerBookFeeds(
-      mock.connection,
-      (symbol, depth) => books.push([symbol, depth]),
-      (symbol, error) => errors.push([symbol, error]),
-    );
-    feeds.sync(new Set(['BTC-USDT']));
-    feeds.sync(new Set(['BTC-USDT']));
-    assert.equal(mock.openedBooks.length, 1);
-    mock.openedBooks[0].error.next('stale');
-    assert.deepEqual(errors.at(-1), ['BTC-USDT', 'stale']);
-    feeds.sync(new Set());
-    assert.deepEqual(mock.closed, ['order-manager:BTC-USDT']);
-    assert.deepEqual(books.at(-1), ['BTC-USDT', undefined]);
-    feeds.close();
   });
 });
