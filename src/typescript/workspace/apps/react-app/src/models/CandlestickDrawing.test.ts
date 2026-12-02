@@ -37,7 +37,7 @@ describe('candlestick drawing geometry', () => {
       { timeMs: 1_000, price: 10 },
       { timeMs: 2_000, price: 20 },
     ]);
-    assert.equal(analysisScope('BINANCE', 'btc-usdt'), 'binance:BTC-USDT');
+    assert.equal(analysisScope('BINANCE', 'btc-usdt'), 'binance:BTCUSDT');
   });
 
   it('snaps to an OHLC value and translates anchors without screen coordinates', () => {

@@ -76,6 +76,67 @@ fn recovered_scout_path_is_complete(
 }
 
 impl SignalStore {
+    /// Load the startup occurrence checkpoint. Missing, malformed, unsupported, or
+    /// over-bound payloads deliberately become `None` (unknown continuity).
+    pub async fn load_structure_identity_checkpoint(
+        &self,
+        symbol: &str,
+    ) -> Result<Option<StructureIdentityCheckpoint>> {
+        let path = self.path.clone();
+        let symbol = symbol.to_owned();
+        if symbol.trim().is_empty() || symbol.len() > 32 {
+            return Ok(None);
+        }
+        tokio::task::spawn_blocking(move || -> Result<Option<StructureIdentityCheckpoint>> {
+            let connection = Connection::open(path)?;
+            connection.busy_timeout(Duration::from_secs(5))?;
+            let row: Option<(i64, Vec<u8>)> = connection
+                .query_row(
+                    "SELECT version, payload FROM structure_identity_checkpoint WHERE symbol=?1",
+                    [&symbol],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((version, payload)) = row else {
+                return Ok(None);
+            };
+            if payload.len() > MAX_STRUCTURE_IDENTITY_CHECKPOINT_BYTES {
+                return Ok(None);
+            }
+            let Ok(checkpoint) = serde_json::from_slice::<StructureIdentityCheckpoint>(&payload)
+            else {
+                return Ok(None);
+            };
+            Ok((version == checkpoint.version as i64
+                && checkpoint.symbol == symbol
+                && valid_structure_identity_checkpoint(&checkpoint))
+            .then_some(checkpoint))
+        })
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("structure identity checkpoint read task failed: {error}")
+        })?
+    }
+
+    /// Persist and await the existing single-writer transaction ACK before publishing IDs.
+    pub async fn persist_structure_identity_checkpoint(
+        &self,
+        checkpoint: &StructureIdentityCheckpoint,
+    ) -> Result<()> {
+        let payload = serde_json::to_vec(checkpoint)?;
+        if payload.len() > MAX_STRUCTURE_IDENTITY_CHECKPOINT_BYTES
+            || checkpoint.symbol.trim().is_empty()
+            || checkpoint.symbol.len() > 32
+            || !valid_structure_identity_checkpoint(checkpoint)
+        {
+            anyhow::bail!("invalid or oversized structure identity checkpoint");
+        }
+        self.send_write(WriteOperation::StructureIdentityCheckpoint(
+            checkpoint.clone(),
+        ))
+        .await
+    }
+
     pub async fn register_scout_path(
         &self,
         decision_id: String,
@@ -676,5 +737,112 @@ mod scout_path_persistence_tests {
             .unwrap();
         assert_eq!(samples.len(), 1);
         assert!(!capture_complete);
+    }
+}
+
+#[cfg(test)]
+mod structure_identity_checkpoint_tests {
+    use super::*;
+
+    fn test_store(path: PathBuf) -> SignalStore {
+        let connection = SignalStore::open_database_at(&path).unwrap();
+        let (writer, receiver) = mpsc::channel(16);
+        tokio::task::spawn_blocking(move || run_database_writer(connection, receiver));
+        let audit_path = audit_database_path(&path);
+        let audit_connection = SignalStore::open_audit_database_at(&audit_path).unwrap();
+        let (audit_writer, audit_receiver) = mpsc::channel(2);
+        tokio::task::spawn_blocking(move || run_database_writer(audit_connection, audit_receiver));
+        SignalStore {
+            path,
+            audit_path,
+            writer,
+            audit_writer,
+            best_cache: Arc::new(Mutex::new(None)),
+            execution_quality_cache: Arc::new(Mutex::new(None)),
+            decision_quality_cache: Arc::new(Mutex::new(None)),
+            calibration_records_cache: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    fn checkpoint() -> StructureIdentityCheckpoint {
+        StructureIdentityCheckpoint {
+            version: 1,
+            symbol: "BTC-USDT".into(),
+            watermark: 1,
+            occurrences: vec![mint_structure_occurrence_identity("REV-2BAR:v1").unwrap()],
+        }
+    }
+
+    #[tokio::test]
+    async fn checkpoint_ack_precedes_readable_restart_state_and_bad_payload_fails_closed() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("insights-structure-id-{unique}.sqlite"));
+        let store = test_store(path.clone());
+        assert_eq!(
+            store
+                .load_structure_identity_checkpoint("BTC-USDT")
+                .await
+                .unwrap(),
+            None
+        );
+        let expected = checkpoint();
+        store
+            .persist_structure_identity_checkpoint(&expected)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .load_structure_identity_checkpoint("BTC-USDT")
+                .await
+                .unwrap(),
+            Some(expected)
+        );
+        assert_eq!(
+            store
+                .load_structure_identity_checkpoint("ETH-USDT")
+                .await
+                .unwrap(),
+            None
+        );
+
+        let connection = Connection::open(&path).unwrap();
+        connection
+            .execute(
+                "UPDATE structure_identity_checkpoint SET payload=?1 WHERE symbol='BTC-USDT'",
+                [vec![0xff, 0x00]],
+            )
+            .unwrap();
+        assert_eq!(
+            store
+                .load_structure_identity_checkpoint("BTC-USDT")
+                .await
+                .unwrap(),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn failed_writer_ack_rejects_checkpoint_persistence() {
+        let (writer, receiver) = mpsc::channel(1);
+        drop(receiver);
+        let store = SignalStore {
+            path: PathBuf::from("unused.sqlite"),
+            audit_path: PathBuf::from("unused-audit.sqlite"),
+            writer,
+            audit_writer: mpsc::channel(1).0,
+            best_cache: Arc::new(Mutex::new(None)),
+            execution_quality_cache: Arc::new(Mutex::new(None)),
+            decision_quality_cache: Arc::new(Mutex::new(None)),
+            calibration_records_cache: Arc::new(Mutex::new(None)),
+        };
+        assert!(
+            store
+                .persist_structure_identity_checkpoint(&checkpoint())
+                .await
+                .is_err()
+        );
     }
 }

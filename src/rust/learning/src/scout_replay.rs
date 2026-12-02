@@ -593,17 +593,30 @@ fn structure_catalogue_coverage(pairs: &[Value]) -> Value {
                 .map(|(disposition, _)| *disposition)
                 .collect::<Vec<_>>();
             let pair_count = disposition_counts.values().copied().sum::<u64>();
+            let capability = strategy::structure_catalogue::structure_catalogue_capability(entry.id);
             let current_disposition = if observed.is_empty() {
-                "untested"
+                match capability {
+                    Some(strategy::structure_catalogue::StructureCatalogueCapability::Unsupported) => "unsupported",
+                    Some(strategy::structure_catalogue::StructureCatalogueCapability::Supported) | None => "untested",
+                }
             } else if observed.len() == 1 {
                 observed[0]
             } else {
                 "mixed"
             };
-            let gap_reason = (pair_count == 0).then_some("no_attributed_structure_pair_observed");
+            let capability_label = match capability {
+                Some(strategy::structure_catalogue::StructureCatalogueCapability::Supported) => "supported",
+                Some(strategy::structure_catalogue::StructureCatalogueCapability::Unsupported) => "unsupported",
+                None => "unknown",
+            };
+            let gap_reason = (pair_count == 0).then_some(match capability {
+                Some(strategy::structure_catalogue::StructureCatalogueCapability::Unsupported) => "detector_not_implemented",
+                Some(strategy::structure_catalogue::StructureCatalogueCapability::Supported) | None => "no_attributed_structure_pair_observed",
+            });
             json!({
                 "catalogue_id":entry.id,
                 "family":format!("{:?}", entry.family).to_lowercase(),
+                "acquisition_capability":capability_label,
                 "pair_count":pair_count,
                 "disposition":current_disposition,
                 "observed_dispositions":observed,
@@ -3422,11 +3435,18 @@ mod tests {
                 .unwrap()
         };
         assert_eq!(find("REV-SFP")["disposition"], "negative");
+        assert_eq!(find("REV-SFP")["acquisition_capability"], "supported");
         assert_eq!(find("HARM-GARTLEY")["disposition"], "unsupported");
-        assert_eq!(find("QUANT-ZREV")["disposition"], "untested");
+        assert_eq!(find("HARM-GARTLEY")["acquisition_capability"], "unsupported");
+        assert_eq!(
+            find("HARM-BAT")["acquisition_gap_reason"],
+            "detector_not_implemented"
+        );
+        assert_eq!(find("QUANT-ZREV")["disposition"], "unsupported");
+        assert_eq!(find("QUANT-ZREV")["acquisition_capability"], "unsupported");
         assert_eq!(
             find("QUANT-ZREV")["acquisition_gap_reason"],
-            "no_attributed_structure_pair_observed"
+            "detector_not_implemented"
         );
         assert_eq!(coverage["unregistered_attributions"], 1);
     }

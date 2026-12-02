@@ -45,6 +45,8 @@ async fn main() -> anyhow::Result<()> {
     let signal_runtime = Arc::new(SignalRuntime {
         signal_process_started_at_ms: crate::now_ms(),
         signal_store: Some(signal_store.clone()),
+        structure_identity_checkpoint_loaded: DashMap::new(),
+        structure_identity_checkpoint_acks: DashMap::new(),
         active_symbols: DashMap::new(),
         symbol_admission_gate: Mutex::new(()),
         max_active_symbols: configured_positive_usize(

@@ -2,6 +2,8 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import { BehaviorSubject } from 'rxjs';
 import {
+  CANDLE_RANGE_PRESETS,
+  CANDLE_SUPPORTED_INSTRUMENTS,
   CandlestickChartModel,
   type HistoricalCandleLoader,
 } from './CandlestickChartModel';
@@ -47,6 +49,73 @@ function priceMessage(price: number, timestamp: number): Uint8Array {
 }
 
 describe('CandlestickChartModel', () => {
+  it('restricts selection to FeedHandlers allowlisted pairs and exposes short history ranges', async () => {
+    const requests: Array<{
+      symbol: string;
+      startTimeMs: number;
+      endTimeMs: number;
+    }> = [];
+    const configs: Array<{
+      instrument?: string;
+      rangePreset?: string;
+      rangeStartMs?: number;
+      rangeEndMs?: number;
+    }> = [];
+    const model = new CandlestickChartModel({
+      widgetId: 'allowlist-range',
+      config: { instrument: 'ETHUSDT', interval: '1m' },
+      loadCandles: async (request) => {
+        requests.push(request);
+        return response;
+      },
+      onConfigChange: (config) => configs.push(config),
+    });
+    assert.deepEqual(CANDLE_SUPPORTED_INSTRUMENTS, [
+      'BTC-USDT',
+      'ETH-USDT',
+      'BNB-USDT',
+      'XRP-USDT',
+      'SOL-USDT',
+      'ADA-USDT',
+      'DOGE-USDT',
+      'LTC-USDT',
+      'TRX-USDT',
+      'LINK-USDT',
+      'BCH-USDT',
+      'XLM-USDT',
+      'ETC-USDT',
+      'FIL-USDT',
+      'AVAX-USDT',
+      'DOT-USDT',
+    ]);
+    assert.deepEqual(
+      CANDLE_RANGE_PRESETS.map(({ value }) => value),
+      ['30m', '1h', '4h', '12h', '1d', '1w', '1M', '3M', '6M', '1y', 'custom'],
+    );
+    assert.equal(model.getSnapshot().instrument, 'ETH-USDT');
+    model.setInstrument('PEPEUSDT');
+    assert.equal(model.getSnapshot().instrument, 'ETH-USDT');
+    model.setRangePreset('30m');
+    await new Promise((resolve) => setImmediate(resolve));
+    const shortRange = requests.at(-1)!;
+    assert.equal(shortRange.symbol, 'ETHUSDT');
+    assert.ok(shortRange.startTimeMs <= model.getSnapshot().rangeStartMs);
+    assert.ok(shortRange.endTimeMs >= model.getSnapshot().rangeEndMs);
+    assert.equal(
+      model.getSnapshot().rangeEndMs - model.getSnapshot().rangeStartMs,
+      30 * 60_000,
+    );
+    const start = Date.UTC(2026, 0, 2, 12, 3);
+    const end = Date.UTC(2026, 0, 2, 14, 7);
+    model.setRange(start, end);
+    assert.equal(model.getSnapshot().rangePreset, 'custom');
+    assert.equal(model.getSnapshot().rangeStartMs, start);
+    assert.equal(model.getSnapshot().rangeEndMs, end);
+    assert.equal(configs.at(-1)?.rangePreset, 'custom');
+    assert.equal(configs.at(-1)?.instrument, 'ETHUSDT');
+    model.stop();
+  });
+
   it('loads shared historical candles and persists independent market controls', async () => {
     const requests: unknown[] = [];
     const configs: unknown[] = [];
@@ -78,7 +147,7 @@ describe('CandlestickChartModel', () => {
     assert.equal((requests.at(-1) as { symbol: string }).symbol, 'ETHUSDT');
     assert.equal(
       (configs.at(-1) as { instrument: string }).instrument,
-      'ETHUSDT',
+      'ETH-USDT',
     );
     model.stop();
   });
@@ -100,7 +169,7 @@ describe('CandlestickChartModel', () => {
       { timeMs: 1_700_000_060_000, price: 110 },
     ])!;
     assert.equal(drawing.exchange, 'binance');
-    assert.equal(drawing.instrument, 'BTCUSDT');
+    assert.equal(drawing.instrument, 'BTC-USDT');
     assert.equal(model.getSnapshot().undoAvailable, true);
     model.toggleSelectedDrawingLock();
     const locked = saved[0].drawings[0];

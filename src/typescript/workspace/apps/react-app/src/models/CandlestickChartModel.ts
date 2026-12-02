@@ -40,6 +40,38 @@ export const CANDLE_INTERVALS = [
   '1M',
 ] as const;
 export const CANDLE_EXCHANGES = ['binance'] as const;
+export const CANDLE_SUPPORTED_INSTRUMENTS = [
+  'BTC-USDT',
+  'ETH-USDT',
+  'BNB-USDT',
+  'XRP-USDT',
+  'SOL-USDT',
+  'ADA-USDT',
+  'DOGE-USDT',
+  'LTC-USDT',
+  'TRX-USDT',
+  'LINK-USDT',
+  'BCH-USDT',
+  'XLM-USDT',
+  'ETC-USDT',
+  'FIL-USDT',
+  'AVAX-USDT',
+  'DOT-USDT',
+] as const;
+export const CANDLE_RANGE_PRESETS = [
+  { value: '30m', label: 'Last 30 minutes' },
+  { value: '1h', label: 'Last hour' },
+  { value: '4h', label: 'Last 4 hours' },
+  { value: '12h', label: 'Last 12 hours' },
+  { value: '1d', label: 'Last day' },
+  { value: '1w', label: 'Last week' },
+  { value: '1M', label: 'Last month' },
+  { value: '3M', label: 'Last 3 months' },
+  { value: '6M', label: 'Last 6 months' },
+  { value: '1y', label: 'Last year' },
+  { value: 'custom', label: 'Custom times' },
+] as const;
+export type CandleRangePreset = (typeof CANDLE_RANGE_PRESETS)[number]['value'];
 export type CandleInterval = (typeof CANDLE_INTERVALS)[number];
 
 export const CANDLE_INTERVAL_MILLISECONDS: Record<CandleInterval, number> = {
@@ -72,6 +104,7 @@ export type CandlestickWidgetConfig = {
   interval?: CandleInterval;
   rangeStartMs?: number;
   rangeEndMs?: number;
+  rangePreset?: CandleRangePreset;
   selectedAnalysisId?: string;
   drawingsVisible?: boolean;
 };
@@ -87,6 +120,7 @@ export type CandlestickChartState = {
   interval: CandleInterval;
   rangeStartMs: number;
   rangeEndMs: number;
+  rangePreset: CandleRangePreset;
   candles: Candle[];
   loading: boolean;
   canLoadOlder: boolean;
@@ -163,6 +197,51 @@ function sameInstrument(left: string, right: string): boolean {
   );
 }
 
+function normalizeInstrument(instrument: string): string | undefined {
+  const compact = instrument.replace(/[^a-z0-9]/gi, '').toUpperCase();
+  return CANDLE_SUPPORTED_INSTRUMENTS.find(
+    (candidate) =>
+      candidate.replace(/[^a-z0-9]/gi, '').toUpperCase() === compact,
+  );
+}
+
+function validRangePreset(value: unknown): value is CandleRangePreset {
+  return CANDLE_RANGE_PRESETS.some((preset) => preset.value === value);
+}
+
+function rangeStartForPreset(
+  preset: Exclude<CandleRangePreset, 'custom'>,
+  endMs: number,
+): number {
+  const date = new Date(endMs);
+  switch (preset) {
+    case '30m':
+      return endMs - 30 * 60_000;
+    case '1h':
+      return endMs - 60 * 60_000;
+    case '4h':
+      return endMs - 4 * 60 * 60_000;
+    case '12h':
+      return endMs - 12 * 60 * 60_000;
+    case '1d':
+      return endMs - 86_400_000;
+    case '1w':
+      return endMs - 7 * 86_400_000;
+    case '1M':
+      date.setUTCMonth(date.getUTCMonth() - 1);
+      return date.getTime();
+    case '3M':
+      date.setUTCMonth(date.getUTCMonth() - 3);
+      return date.getTime();
+    case '6M':
+      date.setUTCMonth(date.getUTCMonth() - 6);
+      return date.getTime();
+    case '1y':
+      date.setUTCFullYear(date.getUTCFullYear() - 1);
+      return date.getTime();
+  }
+}
+
 function makeViewport(candles: Candle[]): CandleViewport | undefined {
   if (candles.length === 0) return undefined;
   const prices = candles.flatMap((candle) => [candle.high, candle.low]);
@@ -213,12 +292,23 @@ export class CandlestickChartModel {
     )
       ? (config.exchange ?? 'binance')
       : 'binance';
-    const instrument = (config.instrument ?? 'BTCUSDT').toUpperCase();
+    const instrument =
+      normalizeInstrument(config.instrument ?? 'BTC-USDT') ?? 'BTC-USDT';
     const interval = CANDLE_INTERVALS.includes(config.interval ?? '1h')
       ? ((config.interval ?? '1h') as CandleInterval)
       : '1h';
+    const rangePreset = validRangePreset(config.rangePreset)
+      ? config.rangePreset
+      : config.rangeStartMs !== undefined
+        ? 'custom'
+        : '1M';
     const rangeEndMs = config.rangeEndMs ?? now;
-    const rangeStartMs = config.rangeStartMs ?? rangeEndMs - 30 * 86_400_000;
+    const rangeStartMs =
+      config.rangeStartMs ??
+      rangeStartForPreset(
+        rangePreset === 'custom' ? '1M' : rangePreset,
+        rangeEndMs,
+      );
     const scope = analysisScope(exchange, instrument);
     const marketAnalyses = (options.analyses ?? []).filter(
       (item) => analysisScope(item.exchange, item.instrument) === scope,
@@ -241,6 +331,7 @@ export class CandlestickChartModel {
       interval,
       rangeStartMs,
       rangeEndMs,
+      rangePreset,
       candles: [],
       loading: false,
       canLoadOlder: false,
@@ -323,7 +414,7 @@ export class CandlestickChartModel {
   }
 
   setInstrument(instrument: string): void {
-    const normalized = instrument.trim().toUpperCase();
+    const normalized = normalizeInstrument(instrument);
     if (!normalized || normalized === this.state$.value.instrument) return;
     const exchange = this.state$.value.exchange;
     this.updateMarketConfig({ instrument: normalized });
@@ -333,17 +424,30 @@ export class CandlestickChartModel {
 
   setInterval(interval: CandleInterval): void {
     if (!CANDLE_INTERVALS.includes(interval)) return;
+    this.updateConfig({ interval });
+    this.patch({ interval, viewport: undefined });
+    void this.loadHistory();
+  }
+
+  setRangePreset(preset: CandleRangePreset): void {
+    if (!validRangePreset(preset)) return;
     const current = this.state$.value;
-    const rangeStartMs = dateBoundary(current.rangeStartMs, interval);
-    const rangeEndMs = dateBoundary(current.rangeEndMs, interval);
-    this.updateConfig({ interval, rangeStartMs, rangeEndMs });
+    if (preset === 'custom') {
+      this.updateConfig({ rangePreset: preset });
+      this.patch({ rangePreset: preset });
+      return;
+    }
+    const rangeEndMs = Date.now();
+    const rangeStartMs = rangeStartForPreset(preset, rangeEndMs);
+    this.updateConfig({ rangePreset: preset, rangeStartMs, rangeEndMs });
     this.patch({
-      interval,
+      rangePreset: preset,
       rangeStartMs,
       rangeEndMs,
       viewport: undefined,
     });
-    void this.loadHistory();
+    if (current.rangePreset !== preset || current.rangeStartMs !== rangeStartMs)
+      void this.loadHistory();
   }
 
   setRange(startMs: number, endMs: number): void {
@@ -353,13 +457,17 @@ export class CandlestickChartModel {
       startMs >= endMs
     )
       return;
-    const interval = this.state$.value.interval;
     const boundedStart = Math.max(startMs, endMs - MAX_HISTORY_RANGE_MS);
-    const rangeStartMs = dateBoundary(boundedStart, interval);
-    const rangeEndMs = dateBoundary(endMs, interval);
+    const rangeStartMs = boundedStart;
+    const rangeEndMs = endMs;
     if (rangeStartMs >= rangeEndMs) return;
-    this.updateMarketConfig({ rangeStartMs, rangeEndMs });
-    this.patch({ rangeStartMs, rangeEndMs, viewport: undefined });
+    this.updateConfig({ rangePreset: 'custom', rangeStartMs, rangeEndMs });
+    this.patch({
+      rangePreset: 'custom',
+      rangeStartMs,
+      rangeEndMs,
+      viewport: undefined,
+    });
     void this.loadHistory();
   }
 
@@ -459,7 +567,9 @@ export class CandlestickChartModel {
     )
       ? (config.exchange ?? current.exchange)
       : current.exchange;
-    const instrument = config.instrument ?? current.instrument;
+    const instrument =
+      normalizeInstrument(config.instrument ?? current.instrument) ??
+      current.instrument;
     const interval = CANDLE_INTERVALS.includes(
       config.interval ?? current.interval,
     )
@@ -467,12 +577,18 @@ export class CandlestickChartModel {
       : current.interval;
     const rangeStartMs = config.rangeStartMs ?? current.rangeStartMs;
     const rangeEndMs = config.rangeEndMs ?? current.rangeEndMs;
+    const rangePreset = validRangePreset(config.rangePreset)
+      ? config.rangePreset
+      : config.rangeStartMs !== undefined
+        ? 'custom'
+        : current.rangePreset;
     const changed =
       exchange !== current.exchange ||
       instrument !== current.instrument ||
       interval !== current.interval ||
       rangeStartMs !== current.rangeStartMs ||
-      rangeEndMs !== current.rangeEndMs;
+      rangeEndMs !== current.rangeEndMs ||
+      rangePreset !== current.rangePreset;
     const selectedAnalysisId =
       config.selectedAnalysisId ?? current.selectedAnalysisId;
     const drawingsVisible = config.drawingsVisible ?? current.drawingsVisible;
@@ -489,6 +605,7 @@ export class CandlestickChartModel {
       interval,
       rangeStartMs,
       rangeEndMs,
+      rangePreset,
       selectedAnalysisId,
       drawingsVisible,
       ...(changed ? { candles: [], viewport: undefined } : {}),

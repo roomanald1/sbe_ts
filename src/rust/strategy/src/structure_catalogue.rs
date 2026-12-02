@@ -21,6 +21,27 @@ pub enum StructureCatalogueFamily {
     Quantitative,
 }
 
+/// Whether this catalogue entry currently has a real producer/detector path.
+/// This is implementation capability, not evidence coverage or profitability.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StructureCatalogueCapability {
+    Supported,
+    Unsupported,
+}
+
+const SUPPORTED_STRUCTURE_CATALOGUE_IDS: &[&str] = &[
+    "REV-2BAR",
+    "REV-3BAR",
+    "REV-PIN",
+    "REV-OUTSIDE",
+    "REV-TWEEZER",
+    "REV-SFP",
+    "CONT-IB",
+    "CONT-NR4",
+    "NR7",
+    "CONT-SQUEEZE",
+];
+
 pub const STRUCTURE_CATALOGUE: &[StructureCatalogueEntry] = &[
     StructureCatalogueEntry {
         id: "REV-2BAR",
@@ -236,6 +257,17 @@ pub fn structure_catalogue_entry(id: &str) -> Option<&'static StructureCatalogue
     STRUCTURE_CATALOGUE.iter().find(|entry| entry.id == id)
 }
 
+/// Static registry capability. A `None` result means the ID itself is
+/// unregistered/unknown; runtime unavailability is carried by each assessment.
+pub fn structure_catalogue_capability(id: &str) -> Option<StructureCatalogueCapability> {
+    structure_catalogue_entry(id)?;
+    Some(if SUPPORTED_STRUCTURE_CATALOGUE_IDS.contains(&id) {
+        StructureCatalogueCapability::Supported
+    } else {
+        StructureCatalogueCapability::Unsupported
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -253,6 +285,22 @@ mod tests {
             structure_catalogue_entry("REV-SFP").map(|entry| entry.family),
             Some(StructureCatalogueFamily::Reversal)
         );
+        assert_eq!(
+            structure_catalogue_capability("REV-SFP"),
+            Some(StructureCatalogueCapability::Supported)
+        );
+        assert_eq!(
+            structure_catalogue_capability("CONT-SQUEEZE"),
+            Some(StructureCatalogueCapability::Supported)
+        );
+        assert_eq!(
+            structure_catalogue_capability("REV-3DRIVE"),
+            Some(StructureCatalogueCapability::Unsupported)
+        );
+        assert!(STRUCTURE_CATALOGUE
+            .iter()
+            .all(|entry| structure_catalogue_capability(entry.id).is_some()));
+        assert_eq!(structure_catalogue_capability("UNREGISTERED"), None);
         assert!(structure_catalogue_entry("UNKNOWN-PATTERN").is_none());
     }
 }

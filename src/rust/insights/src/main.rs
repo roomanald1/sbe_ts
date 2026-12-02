@@ -16,6 +16,7 @@ use insights::{
     signals::{
         ExternalMarketFeatures, NewsAttribution, NewsHeadlineAttribution, ScoutPathSample,
         SignalEngine, SignalEvaluation, SignalSnapshot, SignalStore, StoredSignalRecord,
+        StructureIdentityCheckpoint,
     },
 };
 use rsocket_rust::prelude::*;
@@ -87,6 +88,8 @@ struct SignalRuntime {
     /// path coverage, even when they are replayed after restart.
     signal_process_started_at_ms: u64,
     signal_store: Option<SignalStore>,
+    structure_identity_checkpoint_loaded: DashMap<String, ()>,
+    structure_identity_checkpoint_acks: DashMap<String, Option<StructureIdentityCheckpoint>>,
     active_symbols: DashMap<String, AtomicU64>,
     symbol_admission_gate: Mutex<()>,
     max_active_symbols: usize,

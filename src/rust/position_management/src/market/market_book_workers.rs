@@ -61,10 +61,7 @@ async fn barrier_order_loop(store: Arc<PositionStore>) {
             {
                 continue;
             }
-            let current = match barrier.side {
-                TradeSide::Buy => mark.ask,
-                TradeSide::Sell => mark.bid,
-            };
+            let current = executable_barrier_price(&barrier.side, mark);
             let Some(current) = current.filter(|price| price.is_finite() && *price > 0.0) else {
                 continue;
             };
@@ -297,6 +294,13 @@ fn same_mark_observation(left: &MarketMark, right: &MarketMark) -> bool {
         && left.ask == right.ask
 }
 
+fn executable_barrier_price(side: &TradeSide, mark: &MarketMark) -> Option<f64> {
+    match side {
+        TradeSide::Buy => mark.ask,
+        TradeSide::Sell => mark.bid,
+    }
+}
+
 fn supported_trigger_price(barrier: &BarrierOrder, mark: &MarketMark) -> f64 {
     for adjustment in &barrier.trigger_adjustments {
         let lineage = (
@@ -447,5 +451,12 @@ mod barrier_lineage_tests {
         .unwrap();
         assert!(barrier.trigger_adjustments.is_empty());
         assert_eq!(supported_trigger_price(&barrier, &mark("e1", 1, 100)), 87.5);
+    }
+
+    #[test]
+    fn streamed_exits_select_the_executable_side_for_each_barrier() {
+        let quote = mark("e1", 2, 100);
+        assert_eq!(executable_barrier_price(&TradeSide::Sell, &quote), Some(89.0));
+        assert_eq!(executable_barrier_price(&TradeSide::Buy, &quote), Some(90.0));
     }
 }

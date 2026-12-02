@@ -248,6 +248,7 @@ struct WriteRequest {
 
 enum WriteOperation {
     Records(Vec<StoredSignalRecord>),
+    StructureIdentityCheckpoint(StructureIdentityCheckpoint),
     ScoutRegistration {
         decision_id: String,
         symbol: String,

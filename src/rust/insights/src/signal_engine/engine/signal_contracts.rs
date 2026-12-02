@@ -54,14 +54,40 @@ pub struct SignalSnapshot {
     /// Outcome-calibrated hit-rate estimate. `strength` remains raw conviction.
     #[serde(default)]
     pub estimated_accuracy: Option<f64>,
-    /// Read-only, closed one-minute candle hypotheses; no trade attribution is implied.
+    /// Read-only reversal assessments from closed-bar structure; no trade attribution is implied.
     #[serde(default)]
     pub candle_reversals: Vec<StructureReversalProjection>,
     #[serde(default)]
     pub continuations: Vec<StructureContinuationProjection>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+/// Bounded, versioned source checkpoint for active detector occurrences.
+/// A missing, malformed, or unsupported version is treated as unknown.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StructureIdentityCheckpoint {
+    pub version: u16,
+    pub symbol: String,
+    pub watermark: u64,
+    pub occurrences: Vec<StructureOccurrenceIdentity>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct StructureOccurrenceIdentity {
+    pub catalogue_id: String,
+    pub detector_version: String,
+    pub variant_id: String,
+    pub parameters_sha256: String,
+    pub parameters: std::collections::BTreeMap<String, f64>,
+    pub opportunity_cluster_id: String,
+}
+
+/// Causal reversal projection carried with the market signal into Scout input.
+/// REV-SFP fills the optional geometry and lifecycle fields; other reversal
+/// hypotheses leave them absent.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
 pub struct StructureReversalProjection {
     pub detector_id: String,
     pub result: String,
@@ -75,9 +101,33 @@ pub struct StructureReversalProjection {
     pub rejected_out_of_order: u64,
     pub restart_generation: u64,
     pub observed_at_ms: Option<u64>,
+    /// Optional causal geometry is populated for structural reversal detectors
+    /// such as REV-SFP; ordinary candle hypotheses leave it absent.
+    pub level: Option<f64>,
+    pub sweep_extreme: Option<f64>,
+    pub penetration_atr: Option<f64>,
+    pub occurred_at_ms: Option<u64>,
+    pub detected_at_ms: Option<u64>,
+    pub confirmed_at_ms: Option<u64>,
+    pub expiry_at_ms: Option<u64>,
+    pub confirmation_bars: Option<u8>,
+    #[serde(default)]
+    pub opportunity_cluster_id: Option<String>,
+    #[serde(default)]
+    pub catalogue_id: Option<String>,
+    #[serde(default)]
+    pub opportunity_identity_version: Option<u16>,
+    #[serde(default)]
+    pub detector_version: Option<String>,
+    #[serde(default)]
+    pub variant_id: Option<String>,
+    #[serde(default)]
+    pub parameters_sha256: Option<String>,
+    #[serde(default)]
+    pub parameters: Option<std::collections::BTreeMap<String, f64>>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct StructureContinuationProjection {
     pub detector_id: String,
     pub result: String,
@@ -90,6 +140,100 @@ pub struct StructureContinuationProjection {
     pub rejected_out_of_order: u64,
     pub restart_generation: u64,
     pub observed_at_ms: Option<u64>,
+    #[serde(default)]
+    pub opportunity_cluster_id: Option<String>,
+    #[serde(default)]
+    pub catalogue_id: Option<String>,
+    #[serde(default)]
+    pub opportunity_identity_version: Option<u16>,
+    #[serde(default)]
+    pub detector_version: Option<String>,
+    #[serde(default)]
+    pub variant_id: Option<String>,
+    #[serde(default)]
+    pub parameters_sha256: Option<String>,
+    #[serde(default)]
+    pub parameters: Option<std::collections::BTreeMap<String, f64>>,
+}
+
+impl SignalSnapshot {
+    /// Drop all source identity claims when the checkpoint was not durably ACKed.
+    pub fn withhold_structure_identity(&mut self) {
+        for projection in &mut self.candle_reversals {
+            projection.opportunity_cluster_id = None;
+            projection.catalogue_id = None;
+            projection.opportunity_identity_version = None;
+            projection.detector_version = None;
+            projection.variant_id = None;
+            projection.parameters_sha256 = None;
+            projection.parameters = None;
+        }
+        for projection in &mut self.continuations {
+            projection.opportunity_cluster_id = None;
+            projection.catalogue_id = None;
+            projection.opportunity_identity_version = None;
+            projection.detector_version = None;
+            projection.variant_id = None;
+            projection.parameters_sha256 = None;
+            projection.parameters = None;
+        }
+    }
+}
+
+#[cfg(test)]
+mod structure_identity_contract_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_projections_decode_with_unknown_identity_and_fail_closed_clears_claims() {
+        let legacy: StructureReversalProjection = serde_json::from_value(serde_json::json!({
+            "detector_id": "REV-SFP:v1",
+            "result": "match",
+            "timeframe_ms": 60000,
+            "availability": "available",
+            "market_stream_status": "continuous",
+            "volume_status": "complete",
+            "gap_count": 0,
+            "rejected_out_of_order": 0,
+            "restart_generation": 1
+        }))
+        .unwrap();
+        assert!(legacy.opportunity_cluster_id.is_none());
+        assert!(legacy.catalogue_id.is_none());
+        assert!(legacy.opportunity_identity_version.is_none());
+
+        let mut snapshot = SignalSnapshot {
+            symbol: "BTC-USDT".into(),
+            timestamp: 1,
+            direction: "neutral".into(),
+            score: 0.0,
+            strength: 0.0,
+            components: SignalComponents::default(),
+            reasons: Vec::new(),
+            news_attribution: None,
+            stale: false,
+            ranging_probability: None,
+            range_lower_bound: None,
+            range_upper_bound: None,
+            range_location: None,
+            evidence_coverage: None,
+            estimated_accuracy: None,
+            candle_reversals: vec![StructureReversalProjection {
+                opportunity_cluster_id: Some("op1-0123456789abcdef0123456789abcdef".into()),
+                catalogue_id: Some("REV-SFP".into()),
+                opportunity_identity_version: Some(1),
+                ..legacy
+            }],
+            continuations: Vec::new(),
+        };
+        snapshot.withhold_structure_identity();
+        assert!(
+            snapshot.candle_reversals[0]
+                .opportunity_cluster_id
+                .is_none()
+        );
+        assert!(snapshot.candle_reversals[0].catalogue_id.is_none());
+    }
 }
 
 impl SignalSnapshot {

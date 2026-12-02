@@ -96,7 +96,286 @@ fn update_live_bar_series(
     }
 }
 
+fn occurrence_parameters(detector: &str) -> BTreeMap<String, f64> {
+    let mut parameters = BTreeMap::new();
+    let mut add = |key: &str, value: f64| {
+        parameters.insert(key.to_owned(), value);
+    };
+    if detector == "REV-SFP:v1" {
+        add("minimum_penetration_atr", 0.10);
+        add("maximum_penetration_atr", 0.50);
+        add("reclaim_bars", 3.0);
+        add("post_confirmation_bars", 10.0);
+        add("pivot_left", 2.0);
+        add("pivot_right", 2.0);
+    } else {
+        match detector {
+            "REV-2BAR:v1" | "REV-OUTSIDE:v1" => add("bars_required", 2.0),
+            "REV-3BAR:v1" => {
+                add("bars_required", 3.0);
+                add("middle_body_max_range_fraction", 0.35);
+            }
+            "REV-PIN:v1" => {
+                add("bars_required", 2.0);
+                add("wick_body_minimum_multiple", 2.0);
+                add("opposite_wick_maximum_body_multiple", 1.0);
+                add("bullish_close_minimum_range_fraction", 0.65);
+                add("bearish_close_maximum_range_fraction", 0.35);
+            }
+            "REV-TWEEZER:v1" => {
+                add("bars_required", 2.0);
+                add("prior_range_tolerance_fraction", 0.05);
+                add("relative_tolerance_floor", 1e-8);
+            }
+            "CONT-IB:v1" => add("bars_required", 3.0),
+            "CONT-NR4:v1" | "NR7:v1" => {
+                add("bars_required", 16.0);
+                add(
+                    "preceding_ranges",
+                    if detector == "CONT-NR4:v1" { 4.0 } else { 7.0 },
+                );
+                add("atr_ranges", 14.0);
+                add("maximum_range_to_atr_ratio", 0.8);
+            }
+            "CONT-SQUEEZE:v1" => {
+                add("bars_required", 21.0);
+                add("contraction_ranges", 5.0);
+                add("maximum_contraction_to_atr_ratio", 0.70);
+                add("breakout_lookback_bars", 20.0);
+                add("minimum_expansion_to_atr_ratio", 1.50);
+                add("minimum_volume_to_median_ratio", 2.0);
+                add("minimum_signed_flow", 0.30);
+                add("atr_ranges", 14.0);
+                add("median_volume_lookback_bars", 20.0);
+            }
+            _ => return BTreeMap::new(),
+        }
+    }
+    parameters
+}
+
+fn catalogue_id_for_detector(detector: &str) -> Option<&'static str> {
+    match detector {
+        "REV-2BAR:v1" => Some("REV-2BAR"),
+        "REV-3BAR:v1" => Some("REV-3BAR"),
+        "REV-PIN:v1" => Some("REV-PIN"),
+        "REV-OUTSIDE:v1" => Some("REV-OUTSIDE"),
+        "REV-TWEEZER:v1" => Some("REV-TWEEZER"),
+        "REV-SFP:v1" => Some("REV-SFP"),
+        "CONT-IB:v1" => Some("CONT-IB"),
+        "CONT-NR4:v1" => Some("CONT-NR4"),
+        "NR7:v1" => Some("NR7"),
+        "CONT-SQUEEZE:v1" => Some("CONT-SQUEEZE"),
+        _ => None,
+    }
+}
+
+fn parameters_sha256(parameters: &BTreeMap<String, f64>) -> Option<String> {
+    let bytes = serde_json::to_vec(parameters).ok()?;
+    let digest = Sha256::digest(bytes);
+    Some(digest.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+fn mint_structure_occurrence_identity(detector: &str) -> Option<StructureOccurrenceIdentity> {
+    let parameters = occurrence_parameters(detector);
+    let catalogue_id = catalogue_id_for_detector(detector)?;
+    if parameters.is_empty() {
+        return None;
+    }
+    // OS entropy only; the ID is independent of event identity, timestamps and market data.
+    let mut bytes = [0u8; 16];
+    File::open("/dev/urandom")
+        .ok()?
+        .read_exact(&mut bytes)
+        .ok()?;
+    bytes[6] = (bytes[6] & 0x0f) | 0x40;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    let opportunity_cluster_id = format!(
+        "op1-{}",
+        bytes
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect::<String>()
+    );
+    Some(StructureOccurrenceIdentity {
+        catalogue_id: catalogue_id.to_owned(),
+        detector_version: detector.to_owned(),
+        variant_id: "default".to_owned(),
+        parameters_sha256: parameters_sha256(&parameters)?,
+        parameters,
+        opportunity_cluster_id,
+    })
+}
+
+fn valid_structure_identity_checkpoint(checkpoint: &StructureIdentityCheckpoint) -> bool {
+    if checkpoint.version != 1
+        || checkpoint.symbol.trim().is_empty()
+        || checkpoint.symbol.len() > 32
+        || checkpoint.watermark > i64::MAX as u64
+        || checkpoint.occurrences.len() > 64
+    {
+        return false;
+    }
+    let mut detectors = BTreeSet::new();
+    let mut ids = BTreeSet::new();
+    checkpoint.occurrences.iter().all(|identity| {
+        !identity.detector_version.is_empty()
+            && identity.detector_version.len() <= 64
+            && catalogue_id_for_detector(&identity.detector_version)
+                == Some(identity.catalogue_id.as_str())
+            && identity.catalogue_id.len() <= 64
+            && !identity.variant_id.is_empty()
+            && identity.variant_id.len() <= 48
+            && identity.opportunity_cluster_id.len() == 36
+            && identity.opportunity_cluster_id.starts_with("op1-")
+            && identity.parameters_sha256.len() == 64
+            && identity
+                .parameters_sha256
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+            && identity.parameters.len() <= 16
+            && identity.parameters.values().all(|value| value.is_finite())
+            && parameters_sha256(&identity.parameters).as_deref()
+                == Some(identity.parameters_sha256.as_str())
+            && detectors.insert(identity.detector_version.as_str())
+            && ids.insert(identity.opportunity_cluster_id.as_str())
+    })
+}
+
+fn set_projection_identity(
+    fields: (
+        &mut Option<String>,
+        &mut Option<String>,
+        &mut Option<u16>,
+        &mut Option<String>,
+        &mut Option<String>,
+        &mut Option<String>,
+        &mut Option<BTreeMap<String, f64>>,
+    ),
+    identity: &StructureOccurrenceIdentity,
+) {
+    *fields.0 = Some(identity.opportunity_cluster_id.clone());
+    *fields.1 = Some(identity.catalogue_id.clone());
+    *fields.2 = Some(1);
+    *fields.3 = Some(identity.detector_version.clone());
+    *fields.4 = Some(identity.variant_id.clone());
+    *fields.5 = Some(identity.parameters_sha256.clone());
+    *fields.6 = Some(identity.parameters.clone());
+}
+
 impl SignalEngine {
+    /// Restore source-issued detector identities before this engine ingests new events.
+    /// Passing `None` deliberately leaves all in-flight occurrences unknown; a fresh
+    /// identity can be minted only after that detector first returns `no_match`.
+    pub fn restore_structure_identity_checkpoint(
+        &mut self,
+        symbol: impl AsRef<str>,
+        checkpoint: Option<StructureIdentityCheckpoint>,
+    ) {
+        let symbol = symbol.as_ref();
+        self.structure_identity_checkpoint_ready = true;
+        self.structure_occurrence_identities.clear();
+        self.structure_occurrence_armed.clear();
+        self.structure_identity_watermark = 0;
+        let Some(checkpoint) = checkpoint.filter(|checkpoint| {
+            checkpoint.symbol == symbol && valid_structure_identity_checkpoint(checkpoint)
+        }) else {
+            return;
+        };
+        self.structure_identity_watermark = checkpoint.watermark;
+        for occurrence in checkpoint.occurrences {
+            self.structure_occurrence_identities
+                .insert(occurrence.detector_version.clone(), occurrence);
+        }
+    }
+
+    /// Copy the bounded current identity state for the acknowledged SQLite writer.
+    pub fn structure_identity_checkpoint(&self, symbol: &str) -> StructureIdentityCheckpoint {
+        StructureIdentityCheckpoint {
+            version: 1,
+            symbol: symbol.to_owned(),
+            watermark: self.structure_identity_watermark,
+            occurrences: self
+                .structure_occurrence_identities
+                .values()
+                .cloned()
+                .collect(),
+        }
+    }
+
+    fn apply_structure_identities(
+        &mut self,
+        reversals: &mut [StructureReversalProjection],
+        continuations: &mut [StructureContinuationProjection],
+    ) {
+        for (detector, result, _bars_required, identity_fields) in reversals
+            .iter_mut()
+            .map(|p| {
+                (
+                    &p.detector_id,
+                    &p.result,
+                    0usize,
+                    (
+                        &mut p.opportunity_cluster_id,
+                        &mut p.catalogue_id,
+                        &mut p.opportunity_identity_version,
+                        &mut p.detector_version,
+                        &mut p.variant_id,
+                        &mut p.parameters_sha256,
+                        &mut p.parameters,
+                    ),
+                )
+            })
+            .chain(continuations.iter_mut().map(|p| {
+                (
+                    &p.detector_id,
+                    &p.result,
+                    0usize,
+                    (
+                        &mut p.opportunity_cluster_id,
+                        &mut p.catalogue_id,
+                        &mut p.opportunity_identity_version,
+                        &mut p.detector_version,
+                        &mut p.variant_id,
+                        &mut p.parameters_sha256,
+                        &mut p.parameters,
+                    ),
+                )
+            }))
+        {
+            if result == "no_match" {
+                self.structure_occurrence_identities.remove(detector);
+                self.structure_occurrence_armed.insert(detector.clone());
+            } else if result == "match" {
+                if !self.structure_occurrence_identities.contains_key(detector)
+                    && self.structure_identity_checkpoint_ready
+                    && self.structure_occurrence_armed.remove(detector)
+                {
+                    if let Some(identity) = mint_structure_occurrence_identity(detector) {
+                        self.structure_identity_watermark =
+                            self.structure_identity_watermark.saturating_add(1);
+                        self.structure_occurrence_identities
+                            .insert(detector.clone(), identity);
+                    }
+                }
+                if let Some(identity) = self.structure_occurrence_identities.get(detector) {
+                    set_projection_identity(identity_fields, identity);
+                }
+            }
+        }
+        // Never let a malformed checkpoint or future detector expansion grow state unbounded.
+        while self.structure_occurrence_identities.len() > 64 {
+            if let Some(key) = self.structure_occurrence_identities.keys().next().cloned() {
+                self.structure_occurrence_identities.remove(&key);
+            }
+        }
+        while self.structure_occurrence_armed.len() > 64 {
+            if let Some(key) = self.structure_occurrence_armed.iter().next().cloned() {
+                self.structure_occurrence_armed.remove(&key);
+            }
+        }
+    }
+
     fn ingest_structure_trade(
         &mut self,
         timestamp: u64,
@@ -109,8 +388,14 @@ impl SignalEngine {
         const MAX_TRADE_IDS_PER_BAR: usize = 65_536;
         const CLEAN_RECOVERY_BARS: u8 = 16;
         let bucket = timestamp / INTERVAL_MS * INTERVAL_MS;
-        if self.structure_suppressed_bucket.is_some_and(|suppressed| bucket <= suppressed) {
-            if self.structure_last_trade_at.is_none_or(|last| timestamp >= last) {
+        if self
+            .structure_suppressed_bucket
+            .is_some_and(|suppressed| bucket <= suppressed)
+        {
+            if self
+                .structure_last_trade_at
+                .is_none_or(|last| timestamp >= last)
+            {
                 self.structure_last_trade_at = Some(timestamp);
             }
             return;
@@ -118,8 +403,12 @@ impl SignalEngine {
         if self.structure_suppressed_bucket.is_some() {
             self.structure_suppressed_bucket = None;
         }
-        if self.structure_last_trade_at.is_some_and(|last| timestamp < last) {
-            self.structure_input_availability = Some(crate::market_structure::Availability::OutOfOrder);
+        if self
+            .structure_last_trade_at
+            .is_some_and(|last| timestamp < last)
+        {
+            self.structure_input_availability =
+                Some(crate::market_structure::Availability::OutOfOrder);
             self.structure_model = crate::market_structure::MarketStructureModel::new(
                 crate::market_structure::Config::default(),
             );
@@ -127,7 +416,10 @@ impl SignalEngine {
             self.structure_reset_generation = self.structure_reset_generation.saturating_add(1);
             self.structure_last_completed_at = None;
             self.structure_last_volume_complete = None;
-            if self.structure_current_bar.is_some_and(|bar| bucket == bar.start_ms) {
+            if self
+                .structure_current_bar
+                .is_some_and(|bar| bucket == bar.start_ms)
+            {
                 self.structure_current_bar = None;
                 self.structure_trade_ids.clear();
                 self.structure_suppressed_bucket = Some(bucket);
@@ -135,11 +427,18 @@ impl SignalEngine {
             return;
         }
         let mut completed = None;
-        if self.structure_current_bar.is_some_and(|bar| bucket < bar.start_ms) {
-            self.structure_input_availability = Some(crate::market_structure::Availability::OutOfOrder);
+        if self
+            .structure_current_bar
+            .is_some_and(|bar| bucket < bar.start_ms)
+        {
+            self.structure_input_availability =
+                Some(crate::market_structure::Availability::OutOfOrder);
             return;
         }
-        if self.structure_current_bar.is_some_and(|bar| bucket > bar.start_ms) {
+        if self
+            .structure_current_bar
+            .is_some_and(|bar| bucket > bar.start_ms)
+        {
             completed = self.structure_current_bar.take();
             self.structure_trade_ids.clear();
         }
@@ -181,7 +480,13 @@ impl SignalEngine {
                     low: price,
                     close: price,
                     volume: if volume_event_complete { size } else { 0.0 },
-                    signed_volume: if volume_event_complete && is_buy { size } else if volume_event_complete { -size } else { 0.0 },
+                    signed_volume: if volume_event_complete && is_buy {
+                        size
+                    } else if volume_event_complete {
+                        -size
+                    } else {
+                        0.0
+                    },
                     volume_complete: volume_event_complete,
                 });
             }
@@ -191,26 +496,29 @@ impl SignalEngine {
             // gap detection remains correct. Track the later knowledge time
             // separately for causal projection.
             let close_time_ms = bar.start_ms.saturating_add(INTERVAL_MS - 1);
-            self.structure_model.update(crate::market_structure::Candle {
-                open_time_ms: bar.start_ms,
-                close_time_ms,
-                open: bar.open,
-                high: bar.high,
-                low: bar.low,
-                close: bar.close,
-                volume: if bar.volume_complete { bar.volume } else { 0.0 },
-                signed_flow: (bar.volume_complete && bar.volume > 0.0)
-                    .then_some(bar.signed_volume / bar.volume),
-                closed: true,
-            });
+            self.structure_model
+                .update(crate::market_structure::Candle {
+                    open_time_ms: bar.start_ms,
+                    close_time_ms,
+                    open: bar.open,
+                    high: bar.high,
+                    low: bar.low,
+                    close: bar.close,
+                    volume: if bar.volume_complete { bar.volume } else { 0.0 },
+                    signed_flow: (bar.volume_complete && bar.volume > 0.0)
+                        .then_some(bar.signed_volume / bar.volume),
+                    closed: true,
+                });
             self.structure_last_completed_at = Some(timestamp);
             self.structure_last_volume_complete = Some(bar.volume_complete);
             if bar.volume_complete {
-                self.structure_clean_bars_since_reset = self.structure_clean_bars_since_reset.saturating_add(1);
+                self.structure_clean_bars_since_reset =
+                    self.structure_clean_bars_since_reset.saturating_add(1);
             } else {
                 self.structure_clean_bars_since_reset = 0;
             }
-            if self.structure_input_availability == Some(crate::market_structure::Availability::OutOfOrder)
+            if self.structure_input_availability
+                == Some(crate::market_structure::Availability::OutOfOrder)
                 && self.structure_clean_bars_since_reset >= CLEAN_RECOVERY_BARS
             {
                 self.structure_input_availability = None;
@@ -218,63 +526,211 @@ impl SignalEngine {
         }
     }
 
-    fn structure_projection(&self, now: u64) -> (Vec<StructureReversalProjection>, Vec<StructureContinuationProjection>) {
+    fn structure_projection(
+        &mut self,
+        now: u64,
+    ) -> (
+        Vec<StructureReversalProjection>,
+        Vec<StructureContinuationProjection>,
+    ) {
         use crate::market_structure::{ContinuationResult, ReversalResult};
         let snapshot = self.structure_model.snapshot_at(now);
-        let availability = self.structure_input_availability.unwrap_or(snapshot.status.availability);
-        let not_yet_known = self.structure_last_completed_at.is_some_and(|known_at| now < known_at);
+        let availability = self
+            .structure_input_availability
+            .unwrap_or(snapshot.status.availability);
+        let not_yet_known = self
+            .structure_last_completed_at
+            .is_some_and(|known_at| now < known_at);
         let force_unavailable = not_yet_known || self.structure_input_availability.is_some();
         let market_stream_status = structure_market_stream_label(
             self.structure_input_availability,
-            self.structure_last_trade_at.is_some_and(|last| now.saturating_sub(last) > 120_000),
+            self.structure_last_trade_at
+                .is_some_and(|last| now.saturating_sub(last) > 120_000),
             self.structure_current_bar.is_some(),
-        ).to_owned();
+        )
+        .to_owned();
         let volume_status = match self.structure_last_volume_complete {
             Some(true) => "complete",
             Some(false) | None => "unknown",
-        }.to_owned();
-        let reversals = snapshot.candle_reversals.into_iter().map(|a| {
+        }
+        .to_owned();
+        let reversals: Vec<StructureReversalProjection> = snapshot
+            .candle_reversals
+            .into_iter()
+            .map(|a| {
+                let (result, direction, own_availability) = if force_unavailable {
+                    (
+                        "unavailable",
+                        None,
+                        self.structure_input_availability
+                            .unwrap_or(crate::market_structure::Availability::WarmingUp),
+                    )
+                } else {
+                    match a.result {
+                        ReversalResult::Unavailable(status) => ("unavailable", None, status),
+                        ReversalResult::NoMatch => ("no_match", None, availability),
+                        ReversalResult::Match => (
+                            "match",
+                            a.direction.map(|d| match d {
+                                crate::market_structure::ReversalDirection::Bullish => {
+                                    "bullish".to_owned()
+                                }
+                                crate::market_structure::ReversalDirection::Bearish => {
+                                    "bearish".to_owned()
+                                }
+                            }),
+                            availability,
+                        ),
+                    }
+                };
+                StructureReversalProjection {
+                    detector_id: a.detector_id.to_owned(),
+                    result: result.to_owned(),
+                    direction,
+                    timeframe_ms: 60_000,
+                    availability: structure_availability_label(own_availability).to_owned(),
+                    observed_at_ms: self.structure_last_completed_at,
+                    market_stream_status: market_stream_status.clone(),
+                    volume_status: volume_status.clone(),
+                    gap_count: snapshot.status.gap_count,
+                    rejected_out_of_order: snapshot.status.rejected_out_of_order,
+                    restart_generation: snapshot
+                        .status
+                        .restart_generation
+                        .saturating_add(self.structure_reset_generation),
+                    level: None,
+                    sweep_extreme: None,
+                    penetration_atr: None,
+                    occurred_at_ms: None,
+                    detected_at_ms: None,
+                    confirmed_at_ms: None,
+                    expiry_at_ms: None,
+                    confirmation_bars: None,
+                    opportunity_cluster_id: None,
+                    catalogue_id: None,
+                    opportunity_identity_version: None,
+                    detector_version: None,
+                    variant_id: None,
+                    parameters_sha256: None,
+                    parameters: None,
+                }
+            })
+            .collect();
+        let mut reversals = reversals;
+        reversals.extend(snapshot.swing_failures.into_iter().map(|a| {
             let (result, direction, own_availability) = if force_unavailable {
-                ("unavailable", None, self.structure_input_availability.unwrap_or(crate::market_structure::Availability::WarmingUp))
-            } else { match a.result {
-                ReversalResult::Unavailable(status) => ("unavailable", None, status),
-                ReversalResult::NoMatch => ("no_match", None, availability),
-                ReversalResult::Match => ("match", a.direction.map(|d| match d {
-                    crate::market_structure::ReversalDirection::Bullish => "bullish".to_owned(),
-                    crate::market_structure::ReversalDirection::Bearish => "bearish".to_owned(),
-                }), availability),
-            }};
+                (
+                    "unavailable",
+                    None,
+                    self.structure_input_availability
+                        .unwrap_or(crate::market_structure::Availability::WarmingUp),
+                )
+            } else {
+                match a.result {
+                    ReversalResult::Unavailable(status) => ("unavailable", None, status),
+                    ReversalResult::NoMatch => ("no_match", None, availability),
+                    ReversalResult::Match => (
+                        "match",
+                        a.direction.map(|d| match d {
+                            crate::market_structure::ReversalDirection::Bullish => {
+                                "bullish".to_owned()
+                            }
+                            crate::market_structure::ReversalDirection::Bearish => {
+                                "bearish".to_owned()
+                            }
+                        }),
+                        availability,
+                    ),
+                }
+            };
+            let expose_geometry = !force_unavailable;
             StructureReversalProjection {
-                detector_id: a.detector_id.to_owned(), result: result.to_owned(), direction,
-                timeframe_ms: 60_000, availability: structure_availability_label(own_availability).to_owned(), observed_at_ms: self.structure_last_completed_at,
+                detector_id: a.detector_id.to_owned(),
+                result: result.to_owned(),
+                direction,
+                timeframe_ms: 60_000,
+                availability: structure_availability_label(own_availability).to_owned(),
+                observed_at_ms: self.structure_last_completed_at,
                 market_stream_status: market_stream_status.clone(),
                 volume_status: volume_status.clone(),
                 gap_count: snapshot.status.gap_count,
                 rejected_out_of_order: snapshot.status.rejected_out_of_order,
-                restart_generation: snapshot.status.restart_generation.saturating_add(self.structure_reset_generation),
+                restart_generation: snapshot
+                    .status
+                    .restart_generation
+                    .saturating_add(self.structure_reset_generation),
+                level: expose_geometry.then_some(a.level).flatten(),
+                sweep_extreme: expose_geometry.then_some(a.sweep_extreme).flatten(),
+                penetration_atr: expose_geometry.then_some(a.penetration_atr).flatten(),
+                occurred_at_ms: expose_geometry.then_some(a.occurred_at_ms).flatten(),
+                detected_at_ms: expose_geometry.then_some(a.detected_at_ms).flatten(),
+                confirmed_at_ms: expose_geometry.then_some(a.confirmed_at_ms).flatten(),
+                expiry_at_ms: expose_geometry.then_some(a.expiry_at_ms).flatten(),
+                confirmation_bars: expose_geometry.then_some(a.confirmation_bars).flatten(),
+                opportunity_cluster_id: None,
+                catalogue_id: None,
+                opportunity_identity_version: None,
+                detector_version: None,
+                variant_id: None,
+                parameters_sha256: None,
+                parameters: None,
             }
-        }).collect();
-        let continuations = snapshot.continuations.into_iter().map(|a| {
-            let (result, direction, own_availability) = if force_unavailable {
-                ("unavailable", None, self.structure_input_availability.unwrap_or(crate::market_structure::Availability::WarmingUp))
-            } else { match a.result {
-                ContinuationResult::Unavailable(status) => ("unavailable", None, status),
-                ContinuationResult::NoMatch => ("no_match", None, availability),
-                ContinuationResult::Match => ("match", a.direction.map(|d| match d {
-                    crate::market_structure::ContinuationDirection::Bullish => "bullish".to_owned(),
-                    crate::market_structure::ContinuationDirection::Bearish => "bearish".to_owned(),
-                }), availability),
-            }};
-            StructureContinuationProjection {
-                detector_id: a.detector_id.to_owned(), result: result.to_owned(), direction,
-                timeframe_ms: 60_000, availability: structure_availability_label(own_availability).to_owned(), observed_at_ms: self.structure_last_completed_at,
-                market_stream_status: market_stream_status.clone(),
-                volume_status: volume_status.clone(),
-                gap_count: snapshot.status.gap_count,
-                rejected_out_of_order: snapshot.status.rejected_out_of_order,
-                restart_generation: snapshot.status.restart_generation.saturating_add(self.structure_reset_generation),
-            }
-        }).collect();
+        }));
+        let mut continuations: Vec<StructureContinuationProjection> = snapshot
+            .continuations
+            .into_iter()
+            .map(|a| {
+                let (result, direction, own_availability) = if force_unavailable {
+                    (
+                        "unavailable",
+                        None,
+                        self.structure_input_availability
+                            .unwrap_or(crate::market_structure::Availability::WarmingUp),
+                    )
+                } else {
+                    match a.result {
+                        ContinuationResult::Unavailable(status) => ("unavailable", None, status),
+                        ContinuationResult::NoMatch => ("no_match", None, availability),
+                        ContinuationResult::Match => (
+                            "match",
+                            a.direction.map(|d| match d {
+                                crate::market_structure::ContinuationDirection::Bullish => {
+                                    "bullish".to_owned()
+                                }
+                                crate::market_structure::ContinuationDirection::Bearish => {
+                                    "bearish".to_owned()
+                                }
+                            }),
+                            availability,
+                        ),
+                    }
+                };
+                StructureContinuationProjection {
+                    detector_id: a.detector_id.to_owned(),
+                    result: result.to_owned(),
+                    direction,
+                    timeframe_ms: 60_000,
+                    availability: structure_availability_label(own_availability).to_owned(),
+                    observed_at_ms: self.structure_last_completed_at,
+                    market_stream_status: market_stream_status.clone(),
+                    volume_status: volume_status.clone(),
+                    gap_count: snapshot.status.gap_count,
+                    rejected_out_of_order: snapshot.status.rejected_out_of_order,
+                    restart_generation: snapshot
+                        .status
+                        .restart_generation
+                        .saturating_add(self.structure_reset_generation),
+                    opportunity_cluster_id: None,
+                    catalogue_id: None,
+                    opportunity_identity_version: None,
+                    detector_version: None,
+                    variant_id: None,
+                    parameters_sha256: None,
+                    parameters: None,
+                }
+            })
+            .collect();
+        self.apply_structure_identities(&mut reversals, &mut continuations);
         (reversals, continuations)
     }
 
@@ -929,6 +1385,7 @@ fn structure_availability_label(status: crate::market_structure::Availability) -
         Availability::OutOfOrder => "out_of_order",
         Availability::Restarted => "restarted",
         Availability::InvalidInput => "invalid_input",
+        Availability::MissingRequiredData => "missing_required_data",
     }
 }
 
@@ -951,7 +1408,137 @@ fn structure_market_stream_label(
 
 #[cfg(test)]
 mod live_bar_tests {
-    use super::{ResearchSetupDetails, SignalEngine};
+    use super::{
+        ResearchSetupDetails, SignalEngine, StructureContinuationProjection,
+        StructureIdentityCheckpoint, StructureReversalProjection,
+    };
+
+    fn reversal(result: &str) -> StructureReversalProjection {
+        StructureReversalProjection {
+            detector_id: "REV-2BAR:v1".into(),
+            result: result.into(),
+            ..Default::default()
+        }
+    }
+
+    fn continuation(result: &str) -> StructureContinuationProjection {
+        StructureContinuationProjection {
+            detector_id: "CONT-IB:v1".into(),
+            result: result.into(),
+            direction: Some("bullish".into()),
+            timeframe_ms: 60_000,
+            availability: "available".into(),
+            market_stream_status: "active".into(),
+            volume_status: "complete".into(),
+            gap_count: 0,
+            rejected_out_of_order: 0,
+            restart_generation: 1,
+            observed_at_ms: Some(10_000),
+            opportunity_cluster_id: None,
+            catalogue_id: None,
+            opportunity_identity_version: None,
+            detector_version: None,
+            variant_id: None,
+            parameters_sha256: None,
+            parameters: None,
+        }
+    }
+
+    #[test]
+    fn structure_occurrence_ids_are_stable_distinct_and_restored() {
+        let mut engine = SignalEngine::default();
+        engine.restore_structure_identity_checkpoint(
+            "BTC-USDT",
+            Some(StructureIdentityCheckpoint {
+                version: 1,
+                symbol: "BTC-USDT".to_owned(),
+                watermark: 0,
+                occurrences: Vec::new(),
+            }),
+        );
+        let mut reversals = vec![reversal("no_match")];
+        let mut continuations = vec![continuation("no_match")];
+        engine.apply_structure_identities(&mut reversals, &mut continuations);
+
+        reversals[0].result = "match".into();
+        continuations[0].result = "match".into();
+        engine.apply_structure_identities(&mut reversals, &mut continuations);
+        let first_reversal = reversals[0].opportunity_cluster_id.clone().unwrap();
+        let first_continuation = continuations[0].opportunity_cluster_id.clone().unwrap();
+        engine.apply_structure_identities(&mut reversals, &mut continuations);
+        assert_eq!(
+            reversals[0].opportunity_cluster_id.as_deref(),
+            Some(first_reversal.as_str())
+        );
+        assert_eq!(
+            continuations[0].opportunity_cluster_id.as_deref(),
+            Some(first_continuation.as_str())
+        );
+
+        let checkpoint = engine.structure_identity_checkpoint("BTC-USDT");
+        assert_eq!(checkpoint.occurrences.len(), 2);
+        let mut restored = SignalEngine::default();
+        restored.restore_structure_identity_checkpoint("BTC-USDT", Some(checkpoint.clone()));
+        let mut restored_reversals = vec![reversal("match")];
+        let mut restored_continuations = vec![continuation("match")];
+        restored.apply_structure_identities(&mut restored_reversals, &mut restored_continuations);
+        assert_eq!(
+            restored_reversals[0].opportunity_cluster_id.as_deref(),
+            Some(first_reversal.as_str())
+        );
+        assert_eq!(
+            restored_continuations[0].opportunity_cluster_id.as_deref(),
+            Some(first_continuation.as_str())
+        );
+
+        reversals[0].result = "no_match".into();
+        engine.apply_structure_identities(&mut reversals, &mut continuations);
+        reversals[0].result = "match".into();
+        engine.apply_structure_identities(&mut reversals, &mut continuations);
+        assert_ne!(
+            reversals[0].opportunity_cluster_id.as_deref(),
+            Some(first_reversal.as_str())
+        );
+        assert_eq!(
+            engine.structure_identity_checkpoint("BTC-USDT").watermark,
+            3
+        );
+    }
+
+    #[test]
+    fn missing_or_unsupported_checkpoint_withholds_existing_match_identity() {
+        let mut engine = SignalEngine::default();
+        engine.restore_structure_identity_checkpoint("BTC-USDT", None);
+        let mut reversals = vec![reversal("match")];
+        let mut continuations = Vec::new();
+        engine.apply_structure_identities(&mut reversals, &mut continuations);
+        assert!(reversals[0].opportunity_cluster_id.is_none());
+
+        let mut unsupported = StructureIdentityCheckpoint {
+            version: 9,
+            symbol: "BTC-USDT".into(),
+            watermark: 0,
+            occurrences: Vec::new(),
+        };
+        unsupported
+            .occurrences
+            .push(super::mint_structure_occurrence_identity("REV-2BAR:v1").unwrap());
+        let mut restarted = SignalEngine::default();
+        restarted.restore_structure_identity_checkpoint("BTC-USDT", Some(unsupported));
+        let mut current = vec![reversal("match")];
+        restarted.apply_structure_identities(&mut current, &mut Vec::new());
+        assert!(current[0].opportunity_cluster_id.is_none());
+        assert!(!super::valid_structure_identity_checkpoint(
+            &StructureIdentityCheckpoint {
+                version: 1,
+                symbol: "BTC-USDT".into(),
+                watermark: 0,
+                occurrences: (0..65)
+                    .map(|_| super::mint_structure_occurrence_identity("REV-2BAR:v1").unwrap())
+                    .collect::<Vec<_>>(),
+            }
+        ));
+    }
 
     #[test]
     fn structure_model_receives_only_completed_causal_trade_candles() {
@@ -963,12 +1550,28 @@ mod live_bar_tests {
         let model = engine.structure_model.snapshot_at(60_000);
         assert_eq!(model.status.last_closed_at_ms, Some(59_999));
         assert_eq!(model.candle_reversals.len(), 6);
-        assert!(model.candle_reversals.iter().all(|assessment| assessment.observed_at_ms == Some(59_999)));
+        assert!(
+            model
+                .candle_reversals
+                .iter()
+                .all(|assessment| assessment.observed_at_ms == Some(59_999))
+        );
         let signal = engine.snapshot("BTC-USDT", 60_000).unwrap();
-        assert_eq!(signal.candle_reversals.len(), 6);
+        assert_eq!(signal.candle_reversals.len(), 7);
         assert_eq!(signal.candle_reversals[0].timeframe_ms, 60_000);
         assert_eq!(signal.candle_reversals[0].observed_at_ms, Some(60_000));
-        assert_eq!(signal.candle_reversals[0].market_stream_status, "developing_only");
+        assert_eq!(
+            signal.candle_reversals[0].market_stream_status,
+            "developing_only"
+        );
+        let sfp = signal
+            .candle_reversals
+            .iter()
+            .find(|assessment| assessment.detector_id == "REV-SFP:v1")
+            .unwrap();
+        assert_eq!(sfp.result, "unavailable");
+        assert!(sfp.level.is_none());
+        assert!(sfp.confirmed_at_ms.is_none());
         assert_eq!(engine.structure_current_bar.unwrap().start_ms, 60_000);
         assert!(engine.structure_trade_ids.contains("c"));
     }
@@ -978,10 +1581,117 @@ mod live_bar_tests {
         let mut engine = SignalEngine::default();
         engine.on_trade(61_000, 10.0, 1.0, true, Some("later"));
         let (reversals, _) = engine.structure_projection(61_000);
-        assert!(reversals.iter().all(|assessment| assessment.market_stream_status == "developing_only"));
+        assert!(
+            reversals
+                .iter()
+                .all(|assessment| assessment.market_stream_status == "developing_only")
+        );
         engine.on_trade(60_000, 9.0, 1.0, false, Some("late"));
         let (reversals, _) = engine.structure_projection(61_000);
-        assert!(reversals.iter().all(|assessment| assessment.market_stream_status == "out_of_order"));
+        assert!(
+            reversals
+                .iter()
+                .all(|assessment| assessment.market_stream_status == "out_of_order")
+        );
+        let sfp = reversals
+            .iter()
+            .find(|assessment| assessment.detector_id == "REV-SFP:v1")
+            .unwrap();
+        assert_eq!(sfp.result, "unavailable");
+        assert_eq!(sfp.availability, "out_of_order");
+        assert!(sfp.level.is_none());
+        assert!(sfp.penetration_atr.is_none());
+    }
+
+    #[test]
+    fn structure_projection_carries_causal_sfp_geometry_and_lifecycle() {
+        use crate::market_structure::{Candle, Config, MarketStructureModel};
+
+        let mut engine = SignalEngine::default();
+        engine.structure_model = MarketStructureModel::new(Config {
+            pivot_left: 1,
+            pivot_right: 1,
+            stale_after_ms: 2_000_000,
+            ..Config::default()
+        });
+        let bars = [
+            (100.0, 102.0, 98.0, 100.0),
+            (101.0, 110.0, 99.0, 105.0),
+            (102.0, 104.0, 100.0, 102.0),
+            (104.0, 111.0, 101.0, 109.0),
+        ];
+        for (minute, (open, high, low, close)) in bars.into_iter().enumerate() {
+            let open_time_ms = minute as u64 * 60_000;
+            let close_time_ms = open_time_ms + 59_999;
+            engine.structure_model.update(Candle {
+                open_time_ms,
+                close_time_ms,
+                open,
+                high,
+                low,
+                close,
+                volume: 100.0,
+                signed_flow: Some(0.0),
+                closed: true,
+            });
+            engine.structure_last_completed_at = Some(close_time_ms);
+        }
+
+        let (reversals, _) = engine.structure_projection(239_999);
+        let sfp = reversals
+            .iter()
+            .find(|assessment| assessment.detector_id == "REV-SFP:v1")
+            .unwrap();
+        assert_eq!(sfp.result, "match");
+        assert_eq!(sfp.direction.as_deref(), Some("bearish"));
+        assert!(sfp.level.is_some());
+        assert!(sfp.sweep_extreme.is_some());
+        assert!(
+            sfp.penetration_atr
+                .is_some_and(|value| (0.10..=0.50).contains(&value))
+        );
+        assert_eq!(sfp.occurred_at_ms, Some(180_000));
+        assert_eq!(sfp.detected_at_ms, Some(239_999));
+        assert_eq!(sfp.confirmed_at_ms, Some(239_999));
+        assert_eq!(sfp.expiry_at_ms, Some(839_999));
+        assert_eq!(sfp.confirmation_bars, Some(1));
+        assert_eq!(sfp.observed_at_ms, Some(239_999));
+    }
+
+    #[test]
+    fn structure_projection_keeps_squeeze_missing_required_data_explicit() {
+        use crate::market_structure::{Candle, Config, MarketStructureModel};
+
+        let mut engine = SignalEngine::default();
+        engine.structure_model = MarketStructureModel::new(Config {
+            stale_after_ms: 2_000_000,
+            ..Config::default()
+        });
+        let bars_required = 21;
+        for index in 0..bars_required {
+            let open_time_ms = index * 60_000;
+            let close_time_ms = open_time_ms + 59_999;
+            engine.structure_model.update(Candle {
+                open_time_ms,
+                close_time_ms,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.0,
+                volume: 0.0,
+                signed_flow: None,
+                closed: true,
+            });
+            engine.structure_last_completed_at = Some(close_time_ms);
+        }
+
+        let (_, continuations) = engine.structure_projection((bars_required - 1) * 60_000 + 59_999);
+        let squeeze = continuations
+            .iter()
+            .find(|assessment| assessment.detector_id == "CONT-SQUEEZE:v1")
+            .unwrap();
+        assert_eq!(squeeze.result, "unavailable");
+        assert_eq!(squeeze.availability, "missing_required_data");
     }
 
     #[test]
@@ -994,14 +1704,17 @@ mod live_bar_tests {
         engine.on_trade(120_000, 10.0, 1.0, true, Some("m2-a"));
         let (before_recovery, _) = engine.structure_projection(120_000);
         assert!(before_recovery.iter().all(|assessment| {
-            assessment.result == "unavailable"
-                && assessment.availability == "out_of_order"
+            assessment.result == "unavailable" && assessment.availability == "out_of_order"
         }));
         engine.on_trade(180_000, 10.0, 1.0, true, None);
         engine.on_trade(240_000, 10.0, 1.0, true, Some("m4-a"));
         assert_eq!(engine.structure_clean_bars_since_reset, 0);
         let (after_incomplete, _) = engine.structure_projection(240_000);
-        assert!(after_incomplete.iter().all(|assessment| assessment.result == "unavailable"));
+        assert!(
+            after_incomplete
+                .iter()
+                .all(|assessment| assessment.result == "unavailable")
+        );
 
         for minute in 5..=19 {
             let trade_id = format!("m{minute}-a");
@@ -1009,12 +1722,20 @@ mod live_bar_tests {
         }
         assert_eq!(engine.structure_clean_bars_since_reset, 15);
         let (still_recovering, _) = engine.structure_projection(19 * 60_000);
-        assert!(still_recovering.iter().all(|assessment| assessment.result == "unavailable"));
+        assert!(
+            still_recovering
+                .iter()
+                .all(|assessment| assessment.result == "unavailable")
+        );
         let final_trade_id = "m20-a";
         engine.on_trade(20 * 60_000, 10.0, 1.0, true, Some(final_trade_id));
         assert_eq!(engine.structure_clean_bars_since_reset, 16);
         let (after_recovery, _) = engine.structure_projection(20 * 60_000);
-        assert!(after_recovery.iter().all(|assessment| assessment.result != "unavailable"));
+        assert!(
+            after_recovery
+                .iter()
+                .all(|assessment| assessment.result != "unavailable")
+        );
         assert_eq!(after_recovery[0].restart_generation, 2);
     }
 
@@ -1024,7 +1745,10 @@ mod live_bar_tests {
         engine.on_trade(1_000, 10.0, 1.0, true, Some("a"));
         engine.on_trade(300_000, 11.0, 1.0, false, Some("b"));
         engine.on_trade(420_000, 12.0, 1.0, true, Some("c"));
-        assert_eq!(engine.structure_model.status().availability, crate::market_structure::Availability::Gap);
+        assert_eq!(
+            engine.structure_model.status().availability,
+            crate::market_structure::Availability::Gap
+        );
         assert_eq!(engine.structure_model.status().gap_count, 1);
         let (reversals, _) = engine.structure_projection(420_000);
         assert!(reversals.iter().all(|assessment| assessment.gap_count == 1));
@@ -1036,18 +1760,27 @@ mod live_bar_tests {
         engine.on_trade(1_000, 10.0, 2.0, true, Some("seed"));
         engine.structure_trade_ids.clear();
         for index in 0..65_536 {
-            engine.structure_trade_ids.insert(format!("retained-{index}"));
+            engine
+                .structure_trade_ids
+                .insert(format!("retained-{index}"));
         }
         engine.on_trade(2_000, 12.0, 100.0, false, Some("over-cap"));
         let developing = engine.structure_current_bar.unwrap();
         assert_eq!(developing.high, 12.0, "price geometry remains available");
         assert!(!developing.volume_complete);
-        assert_eq!(developing.volume, 2.0, "overflow trade volume is not accumulated");
+        assert_eq!(
+            developing.volume, 2.0,
+            "overflow trade volume is not accumulated"
+        );
 
         engine.on_trade(60_000, 11.0, 1.0, true, Some("next-minute"));
         assert_eq!(engine.structure_last_volume_complete, Some(false));
         let (reversals, _) = engine.structure_projection(60_000);
-        assert!(reversals.iter().all(|assessment| assessment.volume_status == "unknown"));
+        assert!(
+            reversals
+                .iter()
+                .all(|assessment| assessment.volume_status == "unknown")
+        );
     }
 
     #[test]
@@ -1057,7 +1790,11 @@ mod live_bar_tests {
         engine.on_trade(60_000, 11.0, 1.0, true, Some("next-minute"));
         assert_eq!(engine.structure_last_volume_complete, Some(false));
         let (reversals, _) = engine.structure_projection(60_000);
-        assert!(reversals.iter().all(|assessment| assessment.volume_status == "unknown"));
+        assert!(
+            reversals
+                .iter()
+                .all(|assessment| assessment.volume_status == "unknown")
+        );
     }
 
     fn feed_bar(engine: &mut SignalEngine, minute: u64, ohlc: (f64, f64, f64, f64)) {

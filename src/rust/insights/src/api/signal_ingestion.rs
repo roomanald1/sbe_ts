@@ -528,6 +528,21 @@ fn strategy_signal_from_snapshot(
                 rejected_out_of_order: value.rejected_out_of_order,
                 restart_generation: value.restart_generation,
                 observed_at_ms: value.observed_at_ms,
+                level: value.level,
+                sweep_extreme: value.sweep_extreme,
+                penetration_atr: value.penetration_atr,
+                occurred_at_ms: value.occurred_at_ms,
+                detected_at_ms: value.detected_at_ms,
+                confirmed_at_ms: value.confirmed_at_ms,
+                expiry_at_ms: value.expiry_at_ms,
+                confirmation_bars: value.confirmation_bars,
+                opportunity_cluster_id: value.opportunity_cluster_id.clone(),
+                catalogue_id: value.catalogue_id.clone(),
+                opportunity_identity_version: value.opportunity_identity_version,
+                detector_version: value.detector_version.clone(),
+                variant_id: value.variant_id.clone(),
+                parameters_sha256: value.parameters_sha256.clone(),
+                parameters: value.parameters.clone(),
             })
             .collect(),
         continuations: snapshot
@@ -545,6 +560,13 @@ fn strategy_signal_from_snapshot(
                 rejected_out_of_order: value.rejected_out_of_order,
                 restart_generation: value.restart_generation,
                 observed_at_ms: value.observed_at_ms,
+                opportunity_cluster_id: value.opportunity_cluster_id.clone(),
+                catalogue_id: value.catalogue_id.clone(),
+                opportunity_identity_version: value.opportunity_identity_version,
+                detector_version: value.detector_version.clone(),
+                variant_id: value.variant_id.clone(),
+                parameters_sha256: value.parameters_sha256.clone(),
+                parameters: value.parameters.clone(),
             })
             .collect(),
     }
@@ -613,7 +635,7 @@ async fn ingest_signal_event(
         .unwrap_or(0.0);
     let mut scout_markouts = Vec::<(String, SignalEvaluation, bool, Option<String>)>::new();
     let mut path_samples = Vec::new();
-    let (snapshot, records) = {
+    let (mut snapshot, records, identity_checkpoint) = {
         let event_timestamp = match &request.event {
             SignalFeedEvent::Price { timestamp, .. }
             | SignalFeedEvent::Trade { timestamp, .. }
@@ -627,6 +649,37 @@ async fn ingest_signal_event(
         let engine_wait_started = Instant::now();
         let mut engine = engine.lock().await;
         crate::latency::record_engine_lock_wait(engine_wait_started.elapsed());
+        if !runtime
+            .structure_identity_checkpoint_loaded
+            .contains_key(&request.symbol)
+        {
+            let restored = if let Some(store) = runtime.signal_store.as_ref() {
+                match store
+                    .load_structure_identity_checkpoint(&request.symbol)
+                    .await
+                {
+                    Ok(checkpoint) => checkpoint,
+                    Err(error) => {
+                        crate::service_log!(
+                            "ERROR",
+                            "Could not restore structure occurrence identities: symbol={} error={}",
+                            request.symbol,
+                            error
+                        );
+                        None
+                    }
+                }
+            } else {
+                None
+            };
+            engine.restore_structure_identity_checkpoint(request.symbol.clone(), restored.clone());
+            runtime
+                .structure_identity_checkpoint_acks
+                .insert(request.symbol.clone(), restored);
+            runtime
+                .structure_identity_checkpoint_loaded
+                .insert(request.symbol.clone(), ());
+        }
         let mut records = Vec::new();
         let snapshot = match request.event {
             SignalFeedEvent::Price { timestamp, price } => {
@@ -934,8 +987,42 @@ async fn ingest_signal_event(
                 None
             }
         };
-        (snapshot, records)
+        let identity_checkpoint = engine.structure_identity_checkpoint(&request.symbol);
+        (snapshot, records, identity_checkpoint)
     };
+    if let Some(store) = runtime.signal_store.as_ref() {
+        let checkpoint_already_acked = runtime
+            .structure_identity_checkpoint_acks
+            .get(&request.symbol)
+            .is_some_and(|acknowledged| {
+                acknowledged.value().as_ref() == Some(&identity_checkpoint)
+            });
+        if !checkpoint_already_acked {
+            match store
+                .persist_structure_identity_checkpoint(&identity_checkpoint)
+                .await
+            {
+                Ok(()) => {
+                    runtime
+                        .structure_identity_checkpoint_acks
+                        .insert(request.symbol.clone(), Some(identity_checkpoint));
+                }
+                Err(error) => {
+                    if let Some(snapshot) = snapshot.as_mut() {
+                        snapshot.withhold_structure_identity();
+                    }
+                    crate::service_log!(
+                        "ERROR",
+                        "Structure occurrence identity checkpoint was not acknowledged; withholding IDs: symbol={} error={}",
+                        request.symbol,
+                        error
+                    );
+                }
+            }
+        }
+    } else if let Some(snapshot) = snapshot.as_mut() {
+        snapshot.withhold_structure_identity();
+    }
     if !path_samples.is_empty() {
         let sample_ids = path_samples
             .iter()
@@ -1251,6 +1338,23 @@ mod signal_ingestion_tests {
                 rejected_out_of_order: 1,
                 restart_generation: 3,
                 observed_at_ms: Some(1_800_000_000_123),
+                level: Some(100.0),
+                sweep_extreme: Some(101.0),
+                penetration_atr: Some(0.2),
+                occurred_at_ms: Some(1_800_000_000_000),
+                detected_at_ms: Some(1_800_000_000_020),
+                confirmed_at_ms: Some(1_800_000_000_100),
+                expiry_at_ms: Some(1_800_000_000_700),
+                confirmation_bars: Some(2),
+                opportunity_cluster_id: Some("op1-test-fixture-01".into()),
+                catalogue_id: Some("REV-SFP".into()),
+                opportunity_identity_version: Some(1),
+                detector_version: Some("REV-SFP:v1".into()),
+                variant_id: Some("REV-SFP".into()),
+                parameters_sha256: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
+                parameters: Some(std::collections::BTreeMap::from([
+                    ("lookback_bars".into(), 20.0),
+                ])),
             }],
             continuations: vec![insights::signals::StructureContinuationProjection {
                 detector_id: "trend_pullback_v1".into(),
@@ -1264,6 +1368,13 @@ mod signal_ingestion_tests {
                 rejected_out_of_order: 2,
                 restart_generation: 5,
                 observed_at_ms: None,
+                opportunity_cluster_id: None,
+                catalogue_id: None,
+                opportunity_identity_version: None,
+                detector_version: None,
+                variant_id: None,
+                parameters_sha256: None,
+                parameters: None,
             }],
         };
         let identity = strategy::LiveStrategyEventIdentity::from_source_event_id("structure-test");
@@ -1292,6 +1403,39 @@ mod signal_ingestion_tests {
             signal.candle_reversals[0].observed_at_ms,
             Some(1_800_000_000_123)
         );
+        assert_eq!(signal.candle_reversals[0].level, Some(100.0));
+        assert_eq!(signal.candle_reversals[0].sweep_extreme, Some(101.0));
+        assert_eq!(signal.candle_reversals[0].penetration_atr, Some(0.2));
+        assert_eq!(
+            signal.candle_reversals[0].occurred_at_ms,
+            Some(1_800_000_000_000)
+        );
+        assert_eq!(
+            signal.candle_reversals[0].detected_at_ms,
+            Some(1_800_000_000_020)
+        );
+        assert_eq!(
+            signal.candle_reversals[0].confirmed_at_ms,
+            Some(1_800_000_000_100)
+        );
+        assert_eq!(
+            signal.candle_reversals[0].expiry_at_ms,
+            Some(1_800_000_000_700)
+        );
+        assert_eq!(signal.candle_reversals[0].confirmation_bars, Some(2));
+        assert_eq!(
+            signal.candle_reversals[0].opportunity_cluster_id.as_deref(),
+            Some("op1-test-fixture-01")
+        );
+        assert_eq!(signal.candle_reversals[0].catalogue_id.as_deref(), Some("REV-SFP"));
+        assert_eq!(signal.candle_reversals[0].opportunity_identity_version, Some(1));
+        assert_eq!(signal.candle_reversals[0].detector_version.as_deref(), Some("REV-SFP:v1"));
+        assert_eq!(signal.candle_reversals[0].variant_id.as_deref(), Some("REV-SFP"));
+        assert_eq!(
+            signal.candle_reversals[0].parameters_sha256.as_deref(),
+            Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
+        );
+        assert_eq!(signal.candle_reversals[0].parameters.as_ref().unwrap()["lookback_bars"], 20.0);
         assert_eq!(signal.continuations.len(), 1);
         assert_eq!(signal.continuations[0].detector_id, "trend_pullback_v1");
         assert_eq!(
@@ -1740,6 +1884,8 @@ mod signal_ingestion_tests {
                 max_active_symbols: 4,
                 symbol_idle_ttl_ms: 60_000,
                 engines: DashMap::new(),
+                structure_identity_checkpoint_loaded: DashMap::new(),
+                structure_identity_checkpoint_acks: DashMap::new(),
                 research_record_sender,
                 signal_event_sender,
                 signal_event_shards: Arc::new(std::sync::RwLock::new(Vec::new())),

@@ -9,11 +9,14 @@ import { useBehaviorSnapshot } from '@workspace/ui-platform';
 import type { DashboardWidget } from '@workspace/ui-platform';
 import type { Connection } from '../connection';
 import {
+  CANDLE_RANGE_PRESETS,
+  CANDLE_SUPPORTED_INSTRUMENTS,
   CANDLE_INTERVALS,
   CANDLE_INTERVAL_MILLISECONDS,
   CandlestickChartModel,
   type Candle,
   type CandleViewport,
+  type CandleRangePreset,
   type CandlestickWidgetConfig,
 } from '../models/CandlestickChartModel';
 import {
@@ -24,6 +27,7 @@ import {
   type ChartPoint,
   type DrawingType,
   nearestOhlcAnchor,
+  DEFAULT_DRAWING_STYLE,
 } from '../models/CandlestickDrawing';
 
 type CandlestickWidgetProps = {
@@ -136,7 +140,7 @@ function drawingMarkup(
   if (drawing.type === 'parallel-channel') {
     const shift = p[1].y - p[0].y;
     return {
-      path: `M ${p[0].x} ${p[0].y} L ${p[2].x} ${p[2].y} M ${p[0].x} ${p[0].y + shift} L ${p[2].x} ${p[2].y + shift} M ${p[1].x} ${p[1].y} L ${p[2].x} ${p[2].y + shift}`,
+      path: `M ${p[0].x} ${p[0].y} L ${p[2].x} ${p[2].y} L ${p[2].x} ${p[2].y + shift} L ${p[0].x} ${p[0].y + shift} Z M ${p[0].x} ${p[0].y} L ${p[2].x} ${p[2].y}`,
       fill: color,
     };
   }
@@ -147,9 +151,10 @@ function drawingMarkup(
     const entry = p[0];
     const stop = p[1];
     const target = p[2];
+    const left = Math.min(entry.x, target.x);
     const right = Math.max(entry.x, target.x);
     return {
-      path: `M ${entry.x} ${entry.y} H ${right} M ${entry.x} ${stop.y} H ${right} M ${entry.x} ${target.y} H ${right}`,
+      path: `M ${left} ${entry.y} L ${right} ${entry.y} L ${right} ${stop.y} L ${left} ${stop.y} Z M ${left} ${entry.y} L ${right} ${entry.y} L ${right} ${target.y} L ${left} ${target.y} Z`,
       fill: color,
       labels: [
         { x: right - 4, y: (entry.y + stop.y) / 2, text: 'Risk' },
@@ -212,13 +217,11 @@ function nearestCandle(candles: Candle[], timeMs: number): Candle | undefined {
   return found;
 }
 
-function dateInput(ms: number): string {
-  return new Date(ms).toISOString().slice(0, 10);
-}
-
-function dateEndInput(value: string): number {
-  const start = Date.parse(`${value}T00:00:00Z`);
-  return Number.isFinite(start) ? start + 86_400_000 - 1 : Number.NaN;
+function dateTimeInput(ms: number): string {
+  const date = new Date(ms);
+  return new Date(ms - date.getTimezoneOffset() * 60_000)
+    .toISOString()
+    .slice(0, 16);
 }
 
 export function CandlestickChartWidget({
@@ -259,10 +262,10 @@ export function CandlestickChartWidget({
     initialViewport?: CandleViewport;
     anchorIndex?: number;
   }>();
-  const [instrumentInput, setInstrumentInput] = useState(state.instrument);
   const [analysisName, setAnalysisName] = useState('');
   const [annotationText, setAnnotationText] = useState('Annotation');
   const [hoveredTime, setHoveredTime] = useState<number>();
+  const [hoveredPoint, setHoveredPoint] = useState<ChartPoint>();
   const sizeRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
@@ -279,7 +282,6 @@ export function CandlestickChartWidget({
     );
     model.syncConfig(config);
   }, [model, config, widgetId, onWidgetConfigChange, onAnalysesChange]);
-  useEffect(() => setInstrumentInput(state.instrument), [state.instrument]);
   useEffect(() => {
     const element = sizeRef.current;
     if (!element) return;
@@ -363,6 +365,7 @@ export function CandlestickChartWidget({
   const handlePointerDown = (event: ReactPointerEvent<SVGSVGElement>) => {
     const point = eventPoint(event);
     if (!point) return;
+    setHoveredPoint(point);
     if (state.activeTool) {
       event.preventDefault();
       const anchors = [...draftAnchors, point];
@@ -428,6 +431,7 @@ export function CandlestickChartWidget({
     const point = eventPoint(event);
     if (!point) return;
     setHoveredTime(point.timeMs);
+    setHoveredPoint(point);
     if (!drag) return;
     if (!drag.drawingId) {
       if (!drag.initialViewport) return;
@@ -475,6 +479,25 @@ export function CandlestickChartWidget({
         ? 2
         : 1
     : 0;
+  const draftDrawing =
+    state.activeTool && draftAnchors.length > 0 && hoveredPoint
+      ? (() => {
+          const anchors = [...draftAnchors, hoveredPoint];
+          while (anchors.length < activeToolCount) anchors.push(hoveredPoint);
+          return {
+            id: 'drawing-preview',
+            source: 'manual' as const,
+            exchange: state.exchange,
+            instrument: state.instrument,
+            type: state.activeTool,
+            geometryVersion: 1,
+            anchors,
+            style: DEFAULT_DRAWING_STYLE,
+            locked: false,
+            visible: true,
+          } satisfies CandlestickDrawing;
+        })()
+      : undefined;
 
   return (
     <section className="candlestick-widget" aria-label="Candlestick chart">
@@ -491,28 +514,17 @@ export function CandlestickChartWidget({
         </label>
         <label>
           Instrument
-          <input
+          <select
             aria-label="Instrument"
-            value={instrumentInput}
-            list={`candles-${widgetId}`}
-            onChange={(event) => setInstrumentInput(event.target.value)}
-            onKeyDown={(event) => {
-              if (event.key === 'Enter') model.setInstrument(instrumentInput);
-            }}
-            onBlur={() => model.setInstrument(instrumentInput)}
-          />
-          <datalist id={`candles-${widgetId}`}>
-            {[
-              'BTCUSDT',
-              'ETHUSDT',
-              'SOLUSDT',
-              'XRPUSDT',
-              'ADAUSDT',
-              'DOGEUSDT',
-            ].map((symbol) => (
-              <option key={symbol} value={symbol} />
+            value={state.instrument}
+            onChange={(event) => model.setInstrument(event.target.value)}
+          >
+            {CANDLE_SUPPORTED_INSTRUMENTS.map((symbol) => (
+              <option key={symbol} value={symbol}>
+                {symbol}
+              </option>
             ))}
-          </datalist>
+          </select>
         </label>
         <label>
           Interval
@@ -533,30 +545,42 @@ export function CandlestickChartWidget({
           </select>
         </label>
         <label>
+          History range
+          <select
+            aria-label="History range preset"
+            value={state.rangePreset}
+            onChange={(event) =>
+              model.setRangePreset(event.target.value as CandleRangePreset)
+            }
+          >
+            {CANDLE_RANGE_PRESETS.map((preset) => (
+              <option key={preset.value} value={preset.value}>
+                {preset.label}
+              </option>
+            ))}
+          </select>
+        </label>
+        <label>
           From
           <input
-            aria-label="History start date"
-            type="date"
-            value={dateInput(state.rangeStartMs)}
+            aria-label="History start time"
+            type="datetime-local"
+            step="60"
+            value={dateTimeInput(state.rangeStartMs)}
             onChange={(event) =>
-              model.setRange(
-                Date.parse(`${event.target.value}T00:00:00Z`),
-                state.rangeEndMs,
-              )
+              model.setRange(Date.parse(event.target.value), state.rangeEndMs)
             }
           />
         </label>
         <label>
           To
           <input
-            aria-label="History end date"
-            type="date"
-            value={dateInput(state.rangeEndMs)}
+            aria-label="History end time"
+            type="datetime-local"
+            step="60"
+            value={dateTimeInput(state.rangeEndMs)}
             onChange={(event) =>
-              model.setRange(
-                state.rangeStartMs,
-                dateEndInput(event.target.value),
-              )
+              model.setRange(state.rangeStartMs, Date.parse(event.target.value))
             }
           />
         </label>
@@ -763,6 +787,7 @@ export function CandlestickChartWidget({
             model.cancelPreview();
             setDrag(undefined);
           }}
+          onPointerLeave={() => setHoveredPoint(undefined)}
         >
           <rect
             x="0"
@@ -865,8 +890,12 @@ export function CandlestickChartWidget({
                             d={markup.path}
                             fill={markup.fill}
                             fillOpacity={drawing.style.fillOpacity ?? 0.12}
-                            stroke="none"
-                            pointerEvents="none"
+                            stroke="transparent"
+                            strokeWidth="8"
+                            pointerEvents="all"
+                            onPointerDown={(event) =>
+                              beginDrawingDrag(event, drawing)
+                            }
                           />
                         )}
                         {markup.path && (
@@ -925,6 +954,38 @@ export function CandlestickChartWidget({
                       </g>
                     );
                   })}
+              {draftDrawing && (
+                <g aria-hidden="true" pointerEvents="none" opacity="0.8">
+                  {(() => {
+                    const preview = drawingMarkup(draftDrawing, scales, width);
+                    return (
+                      <>
+                        {preview.path && (
+                          <path
+                            d={preview.path}
+                            fill={preview.fill ?? 'none'}
+                            fillOpacity="0.08"
+                            stroke="#f5c451"
+                            strokeWidth="2"
+                            strokeDasharray="6 4"
+                          />
+                        )}
+                        {preview.labels?.map((label, index) => (
+                          <text
+                            key={index}
+                            x={label.x}
+                            y={label.y}
+                            fill="#f5c451"
+                            fontSize="11"
+                          >
+                            {label.text}
+                          </text>
+                        ))}
+                      </>
+                    );
+                  })()}
+                </g>
+              )}
               {hoveredTime !== undefined &&
                 hoveredTime >= viewport.startTimeMs &&
                 hoveredTime <= viewport.endTimeMs &&

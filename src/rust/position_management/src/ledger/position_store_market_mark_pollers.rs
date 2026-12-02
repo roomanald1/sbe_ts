@@ -207,6 +207,110 @@ fn ingest_execution_market_mark(
     Ok(true)
 }
 
+#[cfg(all(test, feature = "test-support"))]
+mod executable_mark_stream_tests {
+    use super::*;
+    use std::sync::atomic::AtomicU64;
+
+    fn store(now_ms: u64) -> Arc<PositionStore> {
+        let (state_updates, _) = broadcast::channel(8);
+        Arc::new(PositionStore {
+            path: PathBuf::from(":memory:"),
+            ledger: Arc::new(Mutex::new(Ledger::default())),
+            persistence_notify: Arc::new(Notify::new()),
+            persistence_write_lock: Arc::new(Mutex::new(())),
+            pending_client_order_commits: StdMutex::new(HashSet::new()),
+            state_updates,
+            persistence_timings_ms: Arc::new(StdMutex::new(BTreeMap::new())),
+            trade_index: StdMutex::new(LedgerTradeIndex::default()),
+            realized_pnl_cache: StdMutex::new(None),
+            market_marks: StdRwLock::new(HashMap::new()),
+            execution_market_marks: StdRwLock::new(HashMap::new()),
+            market_mark_pollers: StdMutex::new(HashSet::new()),
+            vwap_runs: Mutex::new(HashMap::new()),
+            test_clock: Some(Arc::new(AtomicU64::new(now_ms))),
+        })
+    }
+
+    fn stream_mark(timestamp_ms: u64, cursor: u64, bid: f64, ask: f64) -> Vec<u8> {
+        serde_json::to_vec(&serde_json::json!({
+            "symbol":"BTC-USDT",
+            "bid":bid,
+            "ask":ask,
+            "mid":(bid+ask)/2.0,
+            "worst_ask":ask,
+            "updated_at_ms":timestamp_ms,
+            "source_system":"paper_exchange.market_data_cache",
+            "source_epoch":"epoch-1",
+            "source_cursor":cursor,
+            "source_record_id":format!("paper-book:v1:epoch-1:BTC-USDT:{cursor}")
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn fresh_stream_marks_wake_exit_evaluation_and_reject_stale_duplicate_or_out_of_order() {
+        let now_ms = 1_000_000;
+        let store = store(now_ms);
+        let mut updates = store.state_updates.subscribe();
+
+        assert!(ingest_execution_market_mark(
+            &store,
+            "BTC-USDT",
+            &stream_mark(now_ms, 1, 99.0, 100.0)
+        )
+        .unwrap());
+        updates.try_recv().unwrap();
+        let first = store.execution_market_mark("BTC-USDT").unwrap();
+        assert_eq!(first.bid, Some(99.0));
+        assert_eq!(first.ask, Some(100.0));
+        assert_eq!(first.source_epoch.as_deref(), Some("epoch-1"));
+        assert_eq!(first.source_cursor, Some(1));
+        assert_eq!(
+            first.source_record_id.as_deref(),
+            Some("paper-book:v1:epoch-1:BTC-USDT:1")
+        );
+
+        assert!(ingest_execution_market_mark(
+            &store,
+            "BTC-USDT",
+            &stream_mark(now_ms + 1, 2, 98.0, 99.0)
+        )
+        .unwrap());
+        updates.try_recv().unwrap();
+        assert!(!ingest_execution_market_mark(
+            &store,
+            "BTC-USDT",
+            &stream_mark(now_ms + 1, 2, 98.0, 99.0)
+        )
+        .unwrap());
+        assert!(!ingest_execution_market_mark(
+            &store,
+            "BTC-USDT",
+            &stream_mark(now_ms, 3, 97.0, 98.0)
+        )
+        .unwrap());
+        assert!(matches!(
+            updates.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+
+        assert!(ingest_execution_market_mark(
+            &store,
+            "BTC-USDT",
+            &stream_mark(now_ms - MARKET_MARK_EVIDENCE_FRESHNESS_MS - 1, 4, 96.0, 97.0)
+        )
+        .is_err());
+        let retained = store.execution_market_mark("BTC-USDT").unwrap();
+        assert_eq!(retained.source_cursor, Some(2));
+        assert_eq!(retained.bid, Some(98.0));
+        assert!(matches!(
+            updates.try_recv(),
+            Err(broadcast::error::TryRecvError::Empty)
+        ));
+    }
+}
+
 impl PositionStore {
     fn ensure_market_mark_polling(self: &Arc<Self>, symbol: &str) {
         let _ = self.start_market_mark_polling(symbol);

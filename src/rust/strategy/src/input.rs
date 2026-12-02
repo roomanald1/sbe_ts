@@ -34,7 +34,7 @@ pub struct StrategyMarketSignal {
     pub market_state: Option<LiveMarketStateClassification>,
     pub news_attribution: Option<serde_json::Value>,
     pub entry_gate: Option<serde_json::Value>,
-    /// Read-only candlestick structure hypotheses forwarded by Insights.
+    /// Read-only closed-bar reversal assessments forwarded by Insights.
     /// These remain market evidence and do not imply trade attribution.
     #[serde(default)]
     pub candle_reversals: Vec<StructureReversalProjection>,
@@ -43,7 +43,7 @@ pub struct StrategyMarketSignal {
 }
 
 /// Causal reversal projection carried with the market signal into Scout input.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct StructureReversalProjection {
     pub detector_id: String,
@@ -57,10 +57,27 @@ pub struct StructureReversalProjection {
     pub rejected_out_of_order: u64,
     pub restart_generation: u64,
     pub observed_at_ms: Option<u64>,
+    pub level: Option<f64>,
+    pub sweep_extreme: Option<f64>,
+    pub penetration_atr: Option<f64>,
+    pub occurred_at_ms: Option<u64>,
+    pub detected_at_ms: Option<u64>,
+    pub confirmed_at_ms: Option<u64>,
+    pub expiry_at_ms: Option<u64>,
+    pub confirmation_bars: Option<u8>,
+    /// These fields are set only by the source detector's durable occurrence
+    /// lifecycle. Missing legacy identity remains unknown and is never derived.
+    pub opportunity_cluster_id: Option<String>,
+    pub catalogue_id: Option<String>,
+    pub opportunity_identity_version: Option<u16>,
+    pub detector_version: Option<String>,
+    pub variant_id: Option<String>,
+    pub parameters_sha256: Option<String>,
+    pub parameters: Option<BTreeMap<String, f64>>,
 }
 
 /// Causal continuation projection carried with the market signal into Scout input.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
 #[serde(default)]
 pub struct StructureContinuationProjection {
     pub detector_id: String,
@@ -74,6 +91,15 @@ pub struct StructureContinuationProjection {
     pub rejected_out_of_order: u64,
     pub restart_generation: u64,
     pub observed_at_ms: Option<u64>,
+    /// These fields are set only by the source detector's durable occurrence
+    /// lifecycle. Missing legacy identity remains unknown and is never derived.
+    pub opportunity_cluster_id: Option<String>,
+    pub catalogue_id: Option<String>,
+    pub opportunity_identity_version: Option<u16>,
+    pub detector_version: Option<String>,
+    pub variant_id: Option<String>,
+    pub parameters_sha256: Option<String>,
+    pub parameters: Option<BTreeMap<String, f64>>,
 }
 
 /// Return the canonical regime attached to a signal, deriving it from the
@@ -1069,9 +1095,9 @@ mod structure_projection_contract_tests {
             "direction": "bullish",
             "timestamp": 1_800_000_000_000_u64,
             "candle_reversals": [{
-                "detector_id": "engulfing_bullish_v1",
-                "result": "candidate",
-                "direction": "bullish",
+                "detector_id": "REV-SFP:v1",
+                "result": "match",
+                "direction": "bearish",
                 "timeframe_ms": 60_000,
                 "availability": "available",
                 "market_stream_status": "continuous",
@@ -1079,6 +1105,33 @@ mod structure_projection_contract_tests {
                 "gap_count": 2,
                 "rejected_out_of_order": 1,
                 "restart_generation": 3,
+                "observed_at_ms": 1_800_000_000_123_u64,
+                "level": 100.0,
+                "sweep_extreme": 101.0,
+                "penetration_atr": 0.2,
+                "occurred_at_ms": 1_800_000_000_000_u64,
+                "detected_at_ms": 1_800_000_000_020_u64,
+                "confirmed_at_ms": 1_800_000_000_100_u64,
+                "expiry_at_ms": 1_800_000_000_700_u64,
+                "confirmation_bars": 2,
+                "opportunity_cluster_id": "op1-test-fixture-01",
+                "catalogue_id": "REV-SFP",
+                "opportunity_identity_version": 1,
+                "detector_version": "REV-SFP:v1",
+                "variant_id": "default",
+                "parameters_sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "parameters": {"lookback_bars": 20.0, "penetration_atr_max": 0.25}
+            }, {
+                "detector_id": "REV-2BAR:v1",
+                "result": "no_match",
+                "direction": null,
+                "timeframe_ms": 60_000,
+                "availability": "available",
+                "market_stream_status": "continuous",
+                "volume_status": "complete",
+                "gap_count": 0,
+                "rejected_out_of_order": 0,
+                "restart_generation": 0,
                 "observed_at_ms": 1_800_000_000_123_u64
             }],
             "continuations": [{
@@ -1107,12 +1160,50 @@ mod structure_projection_contract_tests {
         assert_eq!(scout_candidate_signal, signal);
         assert_eq!(
             serialized["candle_reversals"][0]["detector_id"],
-            "engulfing_bullish_v1"
+            "REV-SFP:v1"
         );
         assert_eq!(
             serialized["candle_reversals"][0]["observed_at_ms"],
             1_800_000_000_123_u64
         );
+        assert_eq!(serialized["candle_reversals"][0]["level"], 100.0);
+        assert_eq!(serialized["candle_reversals"][0]["sweep_extreme"], 101.0);
+        assert_eq!(serialized["candle_reversals"][0]["penetration_atr"], 0.2);
+        assert_eq!(
+            serialized["candle_reversals"][0]["occurred_at_ms"],
+            1_800_000_000_000_u64
+        );
+        assert_eq!(
+            serialized["candle_reversals"][0]["detected_at_ms"],
+            1_800_000_000_020_u64
+        );
+        assert_eq!(
+            serialized["candle_reversals"][0]["confirmed_at_ms"],
+            1_800_000_000_100_u64
+        );
+        assert_eq!(
+            serialized["candle_reversals"][0]["expiry_at_ms"],
+            1_800_000_000_700_u64
+        );
+        assert_eq!(serialized["candle_reversals"][0]["confirmation_bars"], 2);
+        // Synthetic contract fixture only; production IDs and metadata must
+        // be issued by the durable Insights detector lifecycle.
+        assert_eq!(
+            serialized["candle_reversals"][0]["opportunity_cluster_id"],
+            "op1-test-fixture-01"
+        );
+        assert_eq!(serialized["candle_reversals"][0]["catalogue_id"], "REV-SFP");
+        assert_eq!(serialized["candle_reversals"][0]["opportunity_identity_version"], 1);
+        assert_eq!(serialized["candle_reversals"][0]["detector_version"], "REV-SFP:v1");
+        assert_eq!(serialized["candle_reversals"][0]["variant_id"], "default");
+        assert_eq!(
+            serialized["candle_reversals"][0]["parameters_sha256"],
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+        );
+        assert_eq!(serialized["candle_reversals"][0]["parameters"]["lookback_bars"], 20.0);
+        assert!(serialized["candle_reversals"][1]["opportunity_cluster_id"].is_null());
+        assert!(serialized["candle_reversals"][1]["level"].is_null());
+        assert!(serialized["candle_reversals"][1]["penetration_atr"].is_null());
         assert_eq!(serialized["continuations"][0]["availability"], "warming_up");
         assert_eq!(
             serialized["continuations"][0]["market_stream_status"],

@@ -125,7 +125,7 @@ export function createDrawing(
 }
 
 export function analysisScope(exchange: string, instrument: string): string {
-  return `${exchange.toLowerCase()}:${instrument.trim().toUpperCase()}`;
+  return `${exchange.toLowerCase()}:${instrument.replace(/[^a-z0-9]/gi, '').toUpperCase()}`;
 }
 
 export function createAnalysis(

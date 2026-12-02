@@ -3,6 +3,8 @@ use axum::{Json, Router, http::StatusCode, routing::get};
 use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::fs::File;
 use std::io::{Read, Write};
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque},
@@ -28,6 +30,8 @@ pub const LIVE_SIGNAL_SNAPSHOT_INTERVAL_MS: u64 = 2_000;
 const CALIBRATION_SNAPSHOT_LIMIT: usize = 1_000;
 const CALIBRATION_OUTCOME_LIMIT: usize = 5_000;
 const MAX_DURABLE_SCOUT_PATH_REGISTRATIONS: i64 = 32_768;
+const MAX_STRUCTURE_IDENTITY_CHECKPOINT_BYTES: usize = 256 * 1024;
+const MAX_STRUCTURE_IDENTITY_CHECKPOINT_SYMBOLS: i64 = 512;
 
 include!("engine/signal_contracts.rs");
 include!("engine/signal_engine_types.rs");
@@ -60,6 +64,10 @@ impl Default for SignalEngine {
             structure_model: crate::market_structure::MarketStructureModel::new(
                 crate::market_structure::Config::default(),
             ),
+            structure_identity_checkpoint_ready: false,
+            structure_identity_watermark: 0,
+            structure_occurrence_identities: BTreeMap::new(),
+            structure_occurrence_armed: BTreeSet::new(),
             structure_current_bar: None,
             structure_last_trade_at: None,
             structure_last_completed_at: None,
@@ -183,6 +191,7 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
             let mut scout_path_samples = Vec::new();
             let mut failed_scout_paths = Vec::new();
             let mut completed_scout_paths = Vec::new();
+            let mut structure_identity_checkpoints = Vec::new();
             for request in &batch {
                 match &request.operation {
                     WriteOperation::Records(records) => {
@@ -193,6 +202,19 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                                 compress_record(record)?,
                             ));
                         }
+                    }
+                    WriteOperation::StructureIdentityCheckpoint(checkpoint) => {
+                        let payload = serde_json::to_vec(checkpoint)?;
+                        if payload.len() > MAX_STRUCTURE_IDENTITY_CHECKPOINT_BYTES
+                            || !valid_structure_identity_checkpoint(checkpoint)
+                        {
+                            anyhow::bail!("invalid or oversized structure identity checkpoint");
+                        }
+                        structure_identity_checkpoints.push((
+                            checkpoint.symbol.clone(),
+                            checkpoint.version,
+                            payload,
+                        ));
                     }
                     WriteOperation::Audit { decision_id, stage, timestamp, symbol, payload } => {
                         let parsed_payload: serde_json::Value = serde_json::from_slice(payload)?;
@@ -234,6 +256,23 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                 for (timestamp, kind, payload) in signal_rows {
                     insert.execute(params![timestamp, kind, payload])?;
                 }
+            }
+            if !structure_identity_checkpoints.is_empty() {
+                for (symbol, version, payload) in structure_identity_checkpoints {
+                    let updated_at_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis()
+                        .min(i64::MAX as u128) as i64;
+                    transaction.execute(
+                        "INSERT INTO structure_identity_checkpoint(symbol, version, payload, updated_at_ms) VALUES (?1, ?2, ?3, ?4) ON CONFLICT(symbol) DO UPDATE SET version=excluded.version, payload=excluded.payload, updated_at_ms=excluded.updated_at_ms",
+                        params![symbol, version, payload, updated_at_ms],
+                    )?;
+                }
+                transaction.execute(
+                    "DELETE FROM structure_identity_checkpoint WHERE symbol NOT IN (SELECT symbol FROM structure_identity_checkpoint ORDER BY updated_at_ms DESC LIMIT ?1)",
+                    [MAX_STRUCTURE_IDENTITY_CHECKPOINT_SYMBOLS],
+                )?;
             }
             if !audit_rows.is_empty() {
                 let rejection_audit_cutoff = SystemTime::now()

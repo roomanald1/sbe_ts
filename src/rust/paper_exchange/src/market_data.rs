@@ -1819,6 +1819,85 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn executable_mark_subscription_replays_and_pushes_exact_quote_identity() {
+        let data = Arc::new(empty_data());
+        data.subscriptions.lock().await.insert(
+            "BTC-USDT".to_owned(),
+            Arc::new(BookSubscriptionState::new()),
+        );
+
+        let first = BookSnapshot {
+            bids: vec![BookLevel {
+                price: 99.0,
+                size: 2.0,
+            }],
+            asks: vec![BookLevel {
+                price: 100.0,
+                size: 3.0,
+            }],
+            updated_at_ms: 1_000,
+            source_epoch: Some("paper-exchange-market-data:v1:test".to_owned()),
+            source_cursor: Some(1),
+            source_record_id: Some(
+                "paper-book:v1:paper-exchange-market-data:v1:test:BTC-USDT:1".to_owned(),
+            ),
+        };
+        data.books
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert("BTC-USDT".to_owned(), Arc::new(first));
+
+        let mut stream = data.subscribe_executable_marks("btc-usdt").await.unwrap();
+        let replayed = tokio::time::timeout(std::time::Duration::from_millis(100), stream.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(replayed["symbol"], "BTC-USDT");
+        assert_eq!(replayed["bid"], 99.0);
+        assert_eq!(replayed["ask"], 100.0);
+        assert_eq!(replayed["updated_at_ms"], 1_000);
+        assert_eq!(
+            replayed["source_epoch"],
+            "paper-exchange-market-data:v1:test"
+        );
+        assert_eq!(replayed["source_cursor"], 1);
+        assert_eq!(
+            replayed["source_record_id"],
+            "paper-book:v1:paper-exchange-market-data:v1:test:BTC-USDT:1"
+        );
+
+        let next = BookSnapshot {
+            bids: vec![BookLevel {
+                price: 98.0,
+                size: 4.0,
+            }],
+            asks: vec![BookLevel {
+                price: 99.0,
+                size: 5.0,
+            }],
+            updated_at_ms: 1_001,
+            source_epoch: Some("paper-exchange-market-data:v1:test".to_owned()),
+            source_cursor: Some(2),
+            source_record_id: Some(
+                "paper-book:v1:paper-exchange-market-data:v1:test:BTC-USDT:2".to_owned(),
+            ),
+        };
+        data.publish_executable_mark("BTC-USDT", &next);
+        let pushed = tokio::time::timeout(std::time::Duration::from_millis(100), stream.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(pushed["bid"], 98.0);
+        assert_eq!(pushed["ask"], 99.0);
+        assert_eq!(pushed["updated_at_ms"], 1_001);
+        assert_eq!(pushed["source_cursor"], 2);
+        assert_eq!(
+            pushed["source_record_id"],
+            "paper-book:v1:paper-exchange-market-data:v1:test:BTC-USDT:2"
+        );
+    }
+
+    #[tokio::test]
     async fn ticker_history_is_bounded_by_symbol_count() {
         let data = empty_data();
         let mut batch = vec![0; (MAX_TICKER_HISTORY_SYMBOLS + 32) * TICKER_MESSAGE_LENGTH];

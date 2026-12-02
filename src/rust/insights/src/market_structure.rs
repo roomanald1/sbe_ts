@@ -30,6 +30,7 @@ pub enum Availability {
     OutOfOrder,
     Restarted,
     InvalidInput,
+    MissingRequiredData,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -285,8 +286,19 @@ const SFP_DETECTOR_ID: &str = "REV-SFP:v1";
 // NR v1 requires the current completed true range to be strictly below each of the
 // preceding 4/7 completed true ranges (ties do not match), and <=80% of the prior
 // 14-completed-bar ATR. The ATR is calculated from true ranges, excluding the current bar.
-const CONTINUATION_DETECTORS: [(&str, usize); 3] =
-    [("CONT-IB:v1", 3), ("CONT-NR4:v1", 16), ("NR7:v1", 16)];
+// CONT-SQUEEZE:v1 is a bounded descriptive hypothesis: five strictly contracting
+// pre-break true ranges average <=70% of the prior ATR14; the completed close breaks
+// the prior 20-bar high/low; current true range is >=150% of prior ATR14; volume is
+// >=2x the median prior-20 volume; signed flow confirms direction at +/-0.30.
+// All comparisons exclude the current bar except current expansion/volume/flow.
+const SQUEEZE_DETECTOR_ID: &str = "CONT-SQUEEZE:v1";
+const SQUEEZE_BARS_REQUIRED: usize = 21;
+const ALL_CONTINUATION_DETECTORS: [(&str, usize); 4] = [
+    ("CONT-IB:v1", 3),
+    ("CONT-NR4:v1", 16),
+    ("NR7:v1", 16),
+    (SQUEEZE_DETECTOR_ID, SQUEEZE_BARS_REQUIRED),
+];
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -682,7 +694,7 @@ impl MarketStructureModel {
         let bars: Vec<_> = self.bars.iter().copied().collect();
         let developing_only = self.status.availability == Availability::DevelopingOnly
             || latest.is_some_and(|bar| !bar.closed);
-        CONTINUATION_DETECTORS
+        ALL_CONTINUATION_DETECTORS
             .iter()
             .map(|(detector_id, bars_required)| {
                 let result = if latest.is_none() {
@@ -699,6 +711,10 @@ impl MarketStructureModel {
                     ContinuationResult::Unavailable(self.status.availability)
                 } else if self.bars.len() < *bars_required {
                     ContinuationResult::Unavailable(Availability::WarmingUp)
+                } else if *detector_id == SQUEEZE_DETECTOR_ID
+                    && !squeeze_required_data_available(&bars)
+                {
+                    ContinuationResult::Unavailable(Availability::MissingRequiredData)
                 } else if continuation_match(detector_id, &bars) {
                     ContinuationResult::Match
                 } else {
@@ -1455,6 +1471,7 @@ fn continuation_match(id: &str, bars: &[Candle]) -> bool {
         return false;
     };
     match id {
+        SQUEEZE_DETECTOR_ID => squeeze_match(bars),
         "CONT-IB:v1" if bars.len() >= 3 => {
             let parent = bars[bars.len() - 3];
             let inside = bars[bars.len() - 2];
@@ -1470,7 +1487,9 @@ fn continuation_match(id: &str, bars: &[Candle]) -> bool {
 
 fn continuation_direction(id: &str, bars: &[Candle]) -> Option<ContinuationDirection> {
     let latest = bars.last()?;
-    let direction = if id == "CONT-IB:v1" {
+    let direction = if id == SQUEEZE_DETECTOR_ID {
+        squeeze_direction(bars)?
+    } else if id == "CONT-IB:v1" {
         let inside = bars.get(bars.len().checked_sub(2)?)?;
         if latest.close > inside.high {
             1
@@ -1490,6 +1509,149 @@ fn continuation_direction(id: &str, bars: &[Candle]) -> Option<ContinuationDirec
         -1 => Some(ContinuationDirection::Bearish),
         _ => None,
     }
+}
+
+fn true_range(bars: &[Candle], index: usize) -> f64 {
+    let bar = bars[index];
+    let previous_close = if index == 0 {
+        bar.close
+    } else {
+        bars[index - 1].close
+    };
+    (bar.high - bar.low)
+        .max((bar.high - previous_close).abs())
+        .max((bar.low - previous_close).abs())
+}
+
+/// `bars` is chronological and contains only closed, validated candles.
+fn squeeze_match(bars: &[Candle]) -> bool {
+    if bars.len() < SQUEEZE_BARS_REQUIRED {
+        return false;
+    }
+    let last = bars.len() - 1;
+    // Twenty prior bars provide the breakout and volume baseline. The oldest
+    // prior ATR14 true range also has its preceding close in this same window.
+    let prior_start = last - 20;
+    let prior_atr_start = last - 14;
+    let prior_atr = (prior_atr_start..last)
+        .map(|i| true_range(bars, i))
+        .sum::<f64>()
+        / 14.0;
+    if !prior_atr.is_finite() || prior_atr <= 0.0 {
+        return false;
+    }
+
+    let compression_start = last - 5;
+    let compression: Vec<f64> = (compression_start..last)
+        .map(|i| true_range(bars, i))
+        .collect();
+    if compression.windows(2).any(|pair| pair[1] >= pair[0])
+        || !squeeze_compression_matches(compression.iter().sum::<f64>() / 5.0, prior_atr)
+    {
+        return false;
+    }
+
+    let previous = &bars[prior_start..last];
+    let prior_high = previous
+        .iter()
+        .map(|bar| bar.high)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let prior_low = previous
+        .iter()
+        .map(|bar| bar.low)
+        .fold(f64::INFINITY, f64::min);
+    let Some(median_volume) = squeeze_median_volume(previous) else {
+        return false;
+    };
+    let current = bars[last];
+    let flow = match current.signed_flow {
+        Some(flow) if flow.is_finite() => flow,
+        _ => return false,
+    };
+    let breakout_direction = if current.close > prior_high {
+        1
+    } else if current.close < prior_low {
+        -1
+    } else {
+        0
+    };
+    let flow_direction = if squeeze_flow_matches(flow, 1) {
+        1
+    } else if squeeze_flow_matches(flow, -1) {
+        -1
+    } else {
+        0
+    };
+    breakout_direction != 0
+        && breakout_direction == flow_direction
+        && squeeze_expansion_matches(true_range(bars, last), prior_atr)
+        && squeeze_volume_matches(current.volume, median_volume)
+}
+
+fn squeeze_compression_matches(mean_range: f64, prior_atr: f64) -> bool {
+    prior_atr.is_finite() && prior_atr > 0.0 && mean_range / prior_atr <= 0.70
+}
+
+fn squeeze_expansion_matches(current_range: f64, prior_atr: f64) -> bool {
+    prior_atr.is_finite() && prior_atr > 0.0 && current_range / prior_atr >= 1.50
+}
+
+fn squeeze_volume_matches(current_volume: f64, median_volume: f64) -> bool {
+    current_volume.is_finite()
+        && current_volume > 0.0
+        && median_volume.is_finite()
+        && median_volume > 0.0
+        && current_volume >= 2.0 * median_volume
+}
+
+fn squeeze_median_volume(previous: &[Candle]) -> Option<f64> {
+    if previous.len() != 20 {
+        return None;
+    }
+    let mut volumes: Vec<f64> = previous.iter().map(|bar| bar.volume).collect();
+    if volumes.iter().any(|volume| !volume.is_finite()) {
+        return None;
+    }
+    volumes.sort_by(f64::total_cmp);
+    let median = (volumes[9] + volumes[10]) / 2.0;
+    (median.is_finite() && median > 0.0).then_some(median)
+}
+
+fn squeeze_required_data_available(bars: &[Candle]) -> bool {
+    let Some(current) = bars.last() else {
+        return false;
+    };
+    current.signed_flow.is_some_and(f64::is_finite)
+        && current.volume.is_finite()
+        && current.volume > 0.0
+        && bars.len() >= SQUEEZE_BARS_REQUIRED
+        && squeeze_median_volume(&bars[bars.len() - 21..bars.len() - 1]).is_some()
+}
+
+fn squeeze_flow_matches(flow: f64, direction: i8) -> bool {
+    flow * direction as f64 >= 0.30
+}
+
+fn squeeze_direction(bars: &[Candle]) -> Option<i8> {
+    let last = bars.len().checked_sub(1)?;
+    let prior = &bars[last - 20..last];
+    let current = bars[last];
+    let prior_high = prior
+        .iter()
+        .map(|bar| bar.high)
+        .fold(f64::NEG_INFINITY, f64::max);
+    let prior_low = prior
+        .iter()
+        .map(|bar| bar.low)
+        .fold(f64::INFINITY, f64::min);
+    let direction = if current.close > prior_high {
+        1
+    } else if current.close < prior_low {
+        -1
+    } else {
+        return None;
+    };
+    (current.signed_flow? * direction as f64 >= 0.30).then_some(direction)
 }
 
 fn narrow_range_match(bars: &[Candle], preceding_bars: usize) -> bool {
@@ -1571,6 +1733,47 @@ mod tests {
             .continuations
             .iter()
             .find(|item| item.detector_id == id)
+            .unwrap()
+    }
+
+    fn squeeze_fixture(bullish: bool) -> Vec<Candle> {
+        let mut bars = Vec::with_capacity(SQUEEZE_BARS_REQUIRED);
+        for i in 0..15 {
+            bars.push(candle_ohlc(i as u64, 100.0, 101.0, 99.0, 100.0, true));
+        }
+        for (offset, range) in [1.79, 1.49, 1.19, 0.89, 0.59].into_iter().enumerate() {
+            let half = range / 2.0;
+            bars.push(candle_ohlc(
+                (15 + offset) as u64,
+                100.0,
+                100.0 + half,
+                100.0 - half,
+                100.0,
+                true,
+            ));
+        }
+        let current = if bullish {
+            candle_ohlc(20, 100.0, 102.6, 100.0, 102.0, true)
+        } else {
+            candle_ohlc(20, 100.0, 100.0, 97.4, 98.0, true)
+        };
+        bars.push(current);
+        for bar in &mut bars {
+            bar.volume = 10.0;
+            bar.signed_flow = Some(0.0);
+        }
+        let current = bars.last_mut().unwrap();
+        current.volume = 20.0;
+        current.signed_flow = Some(if bullish { 0.30 } else { -0.30 });
+        bars
+    }
+
+    fn squeeze_assessment(model: &MarketStructureModel) -> ContinuationAssessment {
+        model
+            .current_snapshot()
+            .continuations
+            .into_iter()
+            .find(|item| item.detector_id == SQUEEZE_DETECTOR_ID)
             .unwrap()
     }
 
@@ -2298,5 +2501,174 @@ mod tests {
             .swings
             .iter()
             .all(|s| s.developing && s.occurrence_at_ms != old_pivot_time));
+    }
+
+    #[test]
+    fn cont_squeeze_matches_bullish_and_bearish_with_causal_windows() {
+        for (bullish, expected) in [
+            (true, ContinuationDirection::Bullish),
+            (false, ContinuationDirection::Bearish),
+        ] {
+            let bars = squeeze_fixture(bullish);
+            let mut m = MarketStructureModel::new(Config {
+                stale_after_ms: 2_000_000,
+                ..Config::default()
+            });
+            for bar in bars.iter().copied() {
+                m.update(bar);
+            }
+            let assessment = squeeze_assessment(&m);
+            assert_eq!(assessment.result, ContinuationResult::Match);
+            assert_eq!(assessment.direction, Some(expected));
+            assert_eq!(assessment.bars_required, SQUEEZE_BARS_REQUIRED);
+            assert_eq!(
+                assessment.observed_at_ms,
+                bars.last().map(|bar| bar.close_time_ms)
+            );
+            for existing in ["CONT-IB:v1", "CONT-NR4:v1", "NR7:v1"] {
+                assert!(m
+                    .snapshot_at(u64::MAX)
+                    .continuations
+                    .iter()
+                    .any(|item| item.detector_id == existing));
+            }
+        }
+    }
+
+    #[test]
+    fn cont_squeeze_thresholds_are_inclusive_and_outside_values_fail() {
+        assert!(squeeze_compression_matches(0.70, 1.0));
+        assert!(!squeeze_compression_matches(0.700_001, 1.0));
+        assert!(squeeze_expansion_matches(1.50, 1.0));
+        assert!(!squeeze_expansion_matches(1.499_999, 1.0));
+        assert!(squeeze_volume_matches(20.0, 10.0));
+        assert!(!squeeze_volume_matches(19.999, 10.0));
+        assert!(!squeeze_volume_matches(20.0, 0.0));
+        assert!(!squeeze_volume_matches(0.0, 10.0));
+        assert!(squeeze_flow_matches(0.30, 1));
+        assert!(!squeeze_flow_matches(0.299_999, 1));
+        assert!(squeeze_flow_matches(-0.30, -1));
+        assert!(!squeeze_flow_matches(-0.299_999, -1));
+
+        let mut tied_ranges = squeeze_fixture(true);
+        let tie_range = tied_ranges[18].high - tied_ranges[18].low;
+        tied_ranges[19].low = tied_ranges[19].high - tie_range;
+        assert!(
+            !squeeze_match(&tied_ranges),
+            "pre-break ranges must contract strictly"
+        );
+
+        let mut no_break = squeeze_fixture(true);
+        no_break.last_mut().unwrap().close = 101.0;
+        assert!(
+            !squeeze_match(&no_break),
+            "the close must exceed the prior high strictly"
+        );
+    }
+
+    #[test]
+    fn cont_squeeze_missing_or_nonfinite_required_data_is_unavailable() {
+        let mut bars = squeeze_fixture(true);
+        bars.last_mut().unwrap().signed_flow = None;
+        let mut m = MarketStructureModel::new(Config::default());
+        for bar in bars {
+            m.update(bar);
+        }
+        assert_eq!(
+            squeeze_assessment(&m).result,
+            ContinuationResult::Unavailable(Availability::MissingRequiredData)
+        );
+
+        let mut zero_current_volume = squeeze_fixture(true);
+        zero_current_volume.last_mut().unwrap().volume = 0.0;
+        let mut zero_volume_model = MarketStructureModel::new(Config::default());
+        for bar in zero_current_volume {
+            zero_volume_model.update(bar);
+        }
+        assert_eq!(
+            squeeze_assessment(&zero_volume_model).result,
+            ContinuationResult::Unavailable(Availability::MissingRequiredData)
+        );
+
+        let mut empty_baseline = squeeze_fixture(true);
+        for bar in empty_baseline.iter_mut().take(11) {
+            bar.volume = 0.0;
+        }
+        let mut empty_baseline_model = MarketStructureModel::new(Config::default());
+        for bar in empty_baseline {
+            empty_baseline_model.update(bar);
+        }
+        assert_eq!(
+            squeeze_assessment(&empty_baseline_model).result,
+            ContinuationResult::Unavailable(Availability::MissingRequiredData)
+        );
+
+        for (mut bad_bars, make_flow_invalid) in [
+            (squeeze_fixture(true), false),
+            (squeeze_fixture(true), true),
+        ] {
+            let last = bad_bars.last_mut().unwrap();
+            if make_flow_invalid {
+                last.signed_flow = Some(f64::NAN);
+            } else {
+                last.volume = f64::INFINITY;
+            }
+            let mut invalid_model = MarketStructureModel::new(Config::default());
+            for bar in bad_bars {
+                invalid_model.update(bar);
+            }
+            assert_eq!(
+                squeeze_assessment(&invalid_model).result,
+                ContinuationResult::Unavailable(Availability::InvalidInput)
+            );
+        }
+    }
+
+    #[test]
+    fn cont_squeeze_warmup_developing_gap_stale_and_as_of_are_explicit() {
+        let bars = squeeze_fixture(true);
+        let mut m = MarketStructureModel::new(Config {
+            stale_after_ms: 120_000,
+            ..Config::default()
+        });
+        for bar in bars.iter().take(SQUEEZE_BARS_REQUIRED - 1).copied() {
+            m.update(bar);
+        }
+        assert_eq!(
+            squeeze_assessment(&m).result,
+            ContinuationResult::Unavailable(Availability::WarmingUp)
+        );
+        let before_break = bars[SQUEEZE_BARS_REQUIRED - 2].close_time_ms;
+        m.update(*bars.last().unwrap());
+        assert_eq!(
+            continuation_at(&m.snapshot_at(before_break), SQUEEZE_DETECTOR_ID).result,
+            ContinuationResult::Unavailable(Availability::WarmingUp)
+        );
+        assert_eq!(squeeze_assessment(&m).result, ContinuationResult::Match);
+
+        let developing = candle_ohlc(22, 100.0, 103.0, 100.0, 102.0, false);
+        m.update(developing);
+        assert_eq!(
+            squeeze_assessment(&m).result,
+            ContinuationResult::Unavailable(Availability::DevelopingOnly)
+        );
+        let latest_closed = bars.last().unwrap().close_time_ms;
+        assert_eq!(
+            continuation_at(&m.snapshot_at(latest_closed + 120_001), SQUEEZE_DETECTOR_ID).result,
+            ContinuationResult::Unavailable(Availability::Stale)
+        );
+
+        let mut gap_model = MarketStructureModel::new(Config {
+            stale_after_ms: 2_000_000,
+            ..Config::default()
+        });
+        for bar in bars {
+            gap_model.update(bar);
+        }
+        gap_model.update(candle_ohlc(30, 100.0, 101.0, 99.0, 100.0, true));
+        assert_eq!(
+            squeeze_assessment(&gap_model).result,
+            ContinuationResult::Unavailable(Availability::Gap)
+        );
     }
 }
