@@ -871,6 +871,8 @@ mod strategy_parameter_bounds_tests {
             market_state: None,
             news_attribution: None,
             entry_gate: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
         };
         inject_learned_parameters(&settings, &mut signal);
         assert_eq!(
@@ -995,6 +997,8 @@ mod strategy_parameter_bounds_tests {
             market_state: None,
             news_attribution: None,
             entry_gate: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
         };
 
         inject_learned_parameters(&settings, &mut signal);
@@ -1361,6 +1365,8 @@ mod threshold_profile_source_tests {
             market_state: None,
             news_attribution: None,
             entry_gate: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
         };
 
         inject_learned_parameters(&settings, &mut signal);

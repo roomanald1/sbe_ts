@@ -234,6 +234,8 @@ mod scout_floor_tests {
             strategy: Some("live-vwap-dislocation".into()), strategy_decision: None,
             market_regime: Some("range".into()), market_state: None,
             news_attribution: None, entry_gate: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
         };
         assert_eq!(market_context(&signal), "long:range:BTC-USDT:live-vwap-dislocation");
     }

@@ -513,6 +513,40 @@ fn strategy_signal_from_snapshot(
             .as_ref()
             .and_then(|value| serde_json::to_value(value).ok()),
         entry_gate: None,
+        candle_reversals: snapshot
+            .candle_reversals
+            .iter()
+            .map(|value| strategy::StructureReversalProjection {
+                detector_id: value.detector_id.clone(),
+                result: value.result.clone(),
+                direction: value.direction.clone(),
+                timeframe_ms: value.timeframe_ms,
+                availability: value.availability.clone(),
+                market_stream_status: value.market_stream_status.clone(),
+                volume_status: value.volume_status.clone(),
+                gap_count: value.gap_count,
+                rejected_out_of_order: value.rejected_out_of_order,
+                restart_generation: value.restart_generation,
+                observed_at_ms: value.observed_at_ms,
+            })
+            .collect(),
+        continuations: snapshot
+            .continuations
+            .iter()
+            .map(|value| strategy::StructureContinuationProjection {
+                detector_id: value.detector_id.clone(),
+                result: value.result.clone(),
+                direction: value.direction.clone(),
+                timeframe_ms: value.timeframe_ms,
+                availability: value.availability.clone(),
+                market_stream_status: value.market_stream_status.clone(),
+                volume_status: value.volume_status.clone(),
+                gap_count: value.gap_count,
+                rejected_out_of_order: value.rejected_out_of_order,
+                restart_generation: value.restart_generation,
+                observed_at_ms: value.observed_at_ms,
+            })
+            .collect(),
     }
 }
 
@@ -1186,6 +1220,113 @@ mod signal_ingestion_tests {
     const INGEST_BENCHMARK_WARMUP_EVENTS: usize = 40;
     const INGEST_BENCHMARK_START_MS: u64 = 1_800_000_000_000;
     const INGEST_BENCHMARK_STEP_MS: u64 = 2_000;
+
+    #[test]
+    fn strategy_signal_conversion_forwards_causal_structure_projection() {
+        let snapshot = SignalSnapshot {
+            symbol: "BTC-USDT".into(),
+            timestamp: 1_800_000_000_000,
+            direction: "bullish".into(),
+            score: 0.7,
+            strength: 0.6,
+            components: insights::signals::SignalComponents::default(),
+            reasons: vec![],
+            news_attribution: None,
+            stale: false,
+            ranging_probability: None,
+            range_lower_bound: None,
+            range_upper_bound: None,
+            range_location: None,
+            evidence_coverage: None,
+            estimated_accuracy: None,
+            candle_reversals: vec![insights::signals::StructureReversalProjection {
+                detector_id: "engulfing_bullish_v1".into(),
+                result: "candidate".into(),
+                direction: Some("bullish".into()),
+                timeframe_ms: 60_000,
+                availability: "available".into(),
+                market_stream_status: "continuous".into(),
+                volume_status: "complete".into(),
+                gap_count: 2,
+                rejected_out_of_order: 1,
+                restart_generation: 3,
+                observed_at_ms: Some(1_800_000_000_123),
+            }],
+            continuations: vec![insights::signals::StructureContinuationProjection {
+                detector_id: "trend_pullback_v1".into(),
+                result: "watch".into(),
+                direction: Some("bearish".into()),
+                timeframe_ms: 300_000,
+                availability: "warming_up".into(),
+                market_stream_status: "restarted".into(),
+                volume_status: "partial".into(),
+                gap_count: 4,
+                rejected_out_of_order: 2,
+                restart_generation: 5,
+                observed_at_ms: None,
+            }],
+        };
+        let identity = strategy::LiveStrategyEventIdentity::from_source_event_id("structure-test");
+
+        let signal = strategy_signal_from_snapshot(&snapshot, &identity);
+
+        assert_eq!(signal.candle_reversals.len(), 1);
+        assert_eq!(
+            signal.candle_reversals[0].detector_id,
+            "engulfing_bullish_v1"
+        );
+        assert_eq!(
+            signal.candle_reversals[0].direction.as_deref(),
+            Some("bullish")
+        );
+        assert_eq!(signal.candle_reversals[0].timeframe_ms, 60_000);
+        assert_eq!(signal.candle_reversals[0].availability, "available");
+        assert_eq!(
+            signal.candle_reversals[0].market_stream_status,
+            "continuous"
+        );
+        assert_eq!(signal.candle_reversals[0].gap_count, 2);
+        assert_eq!(signal.candle_reversals[0].rejected_out_of_order, 1);
+        assert_eq!(signal.candle_reversals[0].restart_generation, 3);
+        assert_eq!(
+            signal.candle_reversals[0].observed_at_ms,
+            Some(1_800_000_000_123)
+        );
+        assert_eq!(signal.continuations.len(), 1);
+        assert_eq!(signal.continuations[0].detector_id, "trend_pullback_v1");
+        assert_eq!(
+            signal.continuations[0].direction.as_deref(),
+            Some("bearish")
+        );
+        assert_eq!(signal.continuations[0].timeframe_ms, 300_000);
+        assert_eq!(signal.continuations[0].availability, "warming_up");
+        assert_eq!(signal.continuations[0].market_stream_status, "restarted");
+        assert_eq!(signal.continuations[0].gap_count, 4);
+        assert_eq!(signal.continuations[0].rejected_out_of_order, 2);
+        assert_eq!(signal.continuations[0].restart_generation, 5);
+        assert_eq!(signal.continuations[0].observed_at_ms, None);
+        let serialized = serde_json::to_value(&signal).unwrap();
+        assert!(serialized.get("structure_attribution").is_none());
+        assert!(serialized.get("opportunity_cluster").is_none());
+    }
+
+    #[test]
+    fn legacy_signal_snapshot_defaults_structure_projection_to_empty() {
+        let legacy: SignalSnapshot = serde_json::from_value(serde_json::json!({
+            "symbol": "BTC-USDT",
+            "timestamp": 1_800_000_000_000_u64,
+            "direction": "neutral",
+            "score": 0.0,
+            "strength": 0.0,
+            "components": {},
+            "reasons": [],
+            "stale": false
+        }))
+        .unwrap();
+
+        assert!(legacy.candle_reversals.is_empty());
+        assert!(legacy.continuations.is_empty());
+    }
 
     #[derive(Clone)]
     struct LocalCompressedInsightsStream {

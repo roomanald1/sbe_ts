@@ -13,14 +13,35 @@ import { AutoTraderStrategyPerformanceWidget } from './AutoTraderStrategyPerform
 import { AutoTraderExcursionsWidget } from './AutoTraderExcursionsWidget';
 import { AutoTraderExecutionCheck } from './AutoTraderExecutionCheck';
 import { NewsTicker } from './NewsTicker';
+import { CandlestickChartWidget } from './CandlestickChartWidget';
+import type { Connection } from '../connection';
+import type { CandlestickAnalysis } from '../models/CandlestickDrawing';
+import type { CandlestickWidgetConfig } from '../models/CandlestickChartModel';
 
 type Props = {
   widget: DashboardWidget;
+  connection: Connection;
+  candlestickAnalyses: CandlestickAnalysis[];
+  onCandlestickConfigChange: (
+    widgetId: string,
+    config: CandlestickWidgetConfig,
+  ) => void;
+  onCandlestickAnalysesChange: (analyses: CandlestickAnalysis[]) => void;
 };
 
 function DashboardWidgetContentComponent(props: Props): ReactNode {
   const { widget } = props;
   switch (widget.type) {
+    case 'candlestick-chart':
+      return (
+        <CandlestickChartWidget
+          widget={widget}
+          connection={props.connection}
+          analyses={props.candlestickAnalyses}
+          onWidgetConfigChange={props.onCandlestickConfigChange}
+          onAnalysesChange={props.onCandlestickAnalysesChange}
+        />
+      );
     case 'portfolio-reconciliation':
       return <PortfolioReconciliationWidget />;
     case 'auto-trader':
@@ -48,5 +69,8 @@ function DashboardWidgetContentComponent(props: Props): ReactNode {
 
 export const DashboardWidgetContent = memo(
   DashboardWidgetContentComponent,
-  (previous, next) => previous.widget === next.widget,
+  (previous, next) =>
+    previous.widget === next.widget &&
+    previous.connection === next.connection &&
+    previous.candlestickAnalyses === next.candlestickAnalyses,
 );

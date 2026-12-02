@@ -54,6 +54,42 @@ pub struct SignalSnapshot {
     /// Outcome-calibrated hit-rate estimate. `strength` remains raw conviction.
     #[serde(default)]
     pub estimated_accuracy: Option<f64>,
+    /// Read-only, closed one-minute candle hypotheses; no trade attribution is implied.
+    #[serde(default)]
+    pub candle_reversals: Vec<StructureReversalProjection>,
+    #[serde(default)]
+    pub continuations: Vec<StructureContinuationProjection>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StructureReversalProjection {
+    pub detector_id: String,
+    pub result: String,
+    pub direction: Option<String>,
+    pub timeframe_ms: u64,
+    pub availability: String,
+    /// Trade-stream ordering/formation status, separate from model readiness.
+    pub market_stream_status: String,
+    pub volume_status: String,
+    pub gap_count: u64,
+    pub rejected_out_of_order: u64,
+    pub restart_generation: u64,
+    pub observed_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StructureContinuationProjection {
+    pub detector_id: String,
+    pub result: String,
+    pub direction: Option<String>,
+    pub timeframe_ms: u64,
+    pub availability: String,
+    pub market_stream_status: String,
+    pub volume_status: String,
+    pub gap_count: u64,
+    pub rejected_out_of_order: u64,
+    pub restart_generation: u64,
+    pub observed_at_ms: Option<u64>,
 }
 
 impl SignalSnapshot {

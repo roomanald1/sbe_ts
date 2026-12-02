@@ -326,6 +326,8 @@ mod order_request_tests {
             profile_version: Some(4),
             execution_mode: "paper".into(),
             entry_policy: "strict".into(),
+            structure_attribution: None,
+            structure_policy_reference: None,
             source: "auto_trader_entry_reservation".into(),
         };
         let (_, body) = build_order_request(

@@ -232,6 +232,9 @@ mod strategy_cleanup_integration_tests {
             comparison: strategy::ScoutComparisonMetadata::Independent,
             specs,
             net_return_percent: 0.25,
+            structure_attribution: None,
+            structure_policy_reference: None,
+            structure_evidence_disposition: None,
         };
         let feedback_response = learning_app
             .clone()
@@ -467,6 +470,8 @@ mod strategy_cleanup_integration_tests {
             strength: 0.8,
             timestamp: current_time_ms(),
             strategy: Some(strategy.as_str().to_owned()),
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
             ..Default::default()
         };
         strict_candidate.strategy_decision = Some(serde_json::json!({

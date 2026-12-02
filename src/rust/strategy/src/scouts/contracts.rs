@@ -164,12 +164,20 @@ pub struct ScoutSample {
     pub symbol: String,
     pub strategy: String,
     pub profile_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_version: Option<u64>,
     pub parameters: BTreeMap<String, f64>,
     pub specs: Vec<ParameterSpec>,
     pub entry_price: f64,
     pub side: i8,
     #[serde(default)]
     pub market_regime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure_attribution: Option<strategies::StructureAttribution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure_policy_reference: Option<strategies::StructurePolicyReference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure_evidence_disposition: Option<String>,
 }
 
 /// Fee-aware markout produced by Insights. This intentionally remains wire
@@ -205,6 +213,12 @@ pub struct ScoutOutcomeRequest {
     pub source_profile_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_profile_version: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure_attribution: Option<strategies::StructureAttribution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure_policy_reference: Option<strategies::StructurePolicyReference>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure_evidence_disposition: Option<String>,
     /// Explicit requested markout horizon. Independent outcomes need this
     /// separately because their comparison metadata has no horizon field.
     #[serde(default, skip_serializing_if = "Option::is_none")]

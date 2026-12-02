@@ -1338,6 +1338,8 @@ mod protective_stop_audit_tests {
             profile_version: Some(1),
             execution_mode: "paper".into(),
             entry_policy: "exploratory".into(),
+            structure_attribution: None,
+            structure_policy_reference: None,
             source: "auto_trader_entry_reservation".into(),
         };
         let mut barrier = serde_json::json!({

@@ -503,6 +503,8 @@ fn replay_context_from_close_audit(
             evidence_gain_correlation: audit["strategy_decision"]["evidence_gain_correlation_id"]
                 .as_str()
                 .map(str::to_owned),
+            structure_attribution: identity.structure_attribution,
+            structure_policy_reference: identity.structure_policy_reference,
             independent_reconciliation: audit
                 .get("independent_reconciliation")
                 .cloned()
@@ -574,6 +576,8 @@ mod feedback_outbox_tests {
             profile_id: Some("profile-explore".into()),
             profile_hash: Some("sha256:v1:profile-explore".into()),
             profile_version: Some(3),
+            structure_attribution: None,
+            structure_policy_reference: None,
             execution_mode: "paper".into(),
             entry_policy: "exploratory".into(),
             source: "auto_trader_entry_reservation".into(),
@@ -612,6 +616,8 @@ mod feedback_outbox_tests {
                 fee_currency: Some("USDT".into()),
                 fees_complete: true,
                 evidence_gain_correlation: Some("evidence-9".into()),
+                structure_attribution: None,
+                structure_policy_reference: None,
                 independent_reconciliation: None,
             }),
         }
@@ -662,6 +668,8 @@ mod feedback_outbox_tests {
                 profile_id: Some("profile-v1".into()),
                 profile_hash: None,
                 profile_version: Some(4),
+                structure_attribution: None,
+                structure_policy_reference: None,
                 execution_mode: "paper".into(),
                 entry_policy: "strict".into(),
                 source: "auto_trader_entry_reservation".into(),

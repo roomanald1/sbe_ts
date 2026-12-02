@@ -20,6 +20,7 @@ type FeedHandlersSocket = Awaited<ReturnType<typeof createSocket>>;
 let socket: Promise<FeedHandlersSocket> | undefined;
 let socketGeneration = 0;
 let requestInstrumentList = requestInstrumentListOverSocket;
+let requestCandleHistory = requestCandleHistoryOverSocket;
 
 function getSocket() {
   if (!socket) {
@@ -137,4 +138,116 @@ export function setInstrumentListRequesterForTests(
   requester?: typeof requestInstrumentListOverSocket,
 ) {
   requestInstrumentList = requester ?? requestInstrumentListOverSocket;
+}
+
+export type HistoricalCandle = {
+  open_time_ms: number;
+  close_time_ms: number;
+  open: number;
+  high: number;
+  low: number;
+  close: number;
+  base_volume: number;
+  quote_volume: number;
+  trade_count: number;
+};
+
+export type HistoricalCandleResponse = {
+  schema_version: number;
+  source: string;
+  interval: string;
+  start_time_ms: number | null;
+  end_time_ms: number | null;
+  older_cursor_open_time_ms: number | null;
+  fetched_at_ms: number;
+  candles: Record<string, HistoricalCandle[]>;
+};
+
+export type HistoricalCandleRequest = {
+  exchange: 'binance';
+  symbol: string;
+  interval: string;
+  startTimeMs: number;
+  endTimeMs: number;
+  limit?: number;
+  olderThanOpenTimeMs?: number;
+};
+
+async function requestCandleHistoryOverSocket(
+  request: HistoricalCandleRequest,
+): Promise<HistoricalCandleResponse> {
+  const client = await getSocket();
+  const result = await new Promise<Uint8Array>((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let cancelRequest: (() => void) | undefined;
+    const route = {
+      operation: 'worker_route',
+      request: {
+        request_id: `candles:${Date.now()}:${Math.random()}`,
+        strategy: null,
+        method: 'post',
+        path: '/internal/market/candles',
+        payload: {
+          symbols: [request.symbol],
+          interval: request.interval,
+          limit: request.limit ?? 500,
+          start_time_ms: request.startTimeMs,
+          end_time_ms: request.endTimeMs,
+          older_than_open_time_ms: request.olderThanOpenTimeMs,
+        },
+      },
+    };
+    client
+      .requestResponse({ data: Buffer.from(JSON.stringify(route)) })
+      .subscribe({
+        onSubscribe: (subscription) => {
+          cancelRequest = subscription;
+          if (settled) subscription();
+        },
+        onComplete: (payload) => {
+          if (settled) return;
+          settled = true;
+          if (timer !== undefined) clearTimeout(timer);
+          cancelRequest = undefined;
+          resolve(payload.data as Uint8Array);
+        },
+        onError: (error) => {
+          if (settled) return;
+          settled = true;
+          if (timer !== undefined) clearTimeout(timer);
+          cancelRequest = undefined;
+          reject(error);
+        },
+      });
+    timer = setTimeout(() => {
+      if (settled) return;
+      settled = true;
+      cancelRequest?.();
+      reject(new Error('Feed handler candle request timed out'));
+    }, 10_000);
+  });
+  const envelope = JSON.parse(Buffer.from(result).toString()) as {
+    operation?: string;
+    response?: { status: number; body: HistoricalCandleResponse };
+  };
+  if (envelope.operation !== 'worker_route' || !envelope.response)
+    throw new Error('Feed handler returned an invalid candle response');
+  if (envelope.response.status < 200 || envelope.response.status >= 300)
+    throw new Error(
+      `Feed handler candle request failed (${envelope.response.status})`,
+    );
+  return envelope.response.body;
+}
+
+export function getHistoricalCandles(
+  request: HistoricalCandleRequest,
+): Promise<HistoricalCandleResponse> {
+  return requestCandleHistory(request);
+}
+
+export function setCandleHistoryRequesterForTests(
+  requester?: typeof requestCandleHistoryOverSocket,
+) {
+  requestCandleHistory = requester ?? requestCandleHistoryOverSocket;
 }

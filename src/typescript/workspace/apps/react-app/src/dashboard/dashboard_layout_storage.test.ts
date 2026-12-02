@@ -65,12 +65,40 @@ describe('saved dashboard layout compatibility', () => {
       collapsed: true,
       filters: { strategy: 'risk-adjusted-monthly-momentum' },
       customConfig: { selectedTab: 'closed', density: 'compact' },
+      candlestickConfig: {
+        exchange: 'binance',
+        instrument: 'BTCUSDT',
+        selectedAnalysisId: 'analysis-1',
+      },
     };
     const saved = {
       id: 'saved-view-1',
       name: 'Legacy desk',
       description: 'Retained for operator review',
       widgets: [widget],
+      candlestickAnalyses: [
+        {
+          id: 'analysis-1',
+          name: 'Morning plan',
+          exchange: 'binance',
+          instrument: 'BTCUSDT',
+          schemaVersion: 1,
+          drawings: [
+            {
+              id: 'drawing-1',
+              source: 'manual',
+              type: 'horizontal-line',
+              exchange: 'binance',
+              instrument: 'BTCUSDT',
+              geometryVersion: 1,
+              anchors: [{ timeMs: 1_700_000_000_000, price: 100 }],
+              style: { color: '#62d5ac', width: 2 },
+              locked: false,
+              visible: true,
+            },
+          ],
+        },
+      ],
     };
 
     const layouts = withLocalStorage({ layouts: JSON.stringify([saved]) }, () =>

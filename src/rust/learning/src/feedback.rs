@@ -2981,6 +2981,9 @@ pub(crate) mod tests {
                 horizon_seconds: Some(300),
             },
             specs: Vec::new(),
+            structure_attribution: None,
+            structure_policy_reference: None,
+            structure_evidence_disposition: None,
             net_return_percent: 0.2,
         };
         let outcome = learning_outcome(&event);
@@ -3056,6 +3059,8 @@ pub(crate) mod tests {
             fee_currency: Some("USDT".into()),
             fees_complete: true,
             evidence_gain_correlation: Some("gain-group-11".into()),
+            structure_attribution: None,
+            structure_policy_reference: None,
             independent_reconciliation: None,
         });
         FeedbackEvent::TradeOutcome {
@@ -3186,6 +3191,9 @@ pub(crate) mod tests {
                 horizon_seconds: Some(300),
             },
             specs: vec![],
+            structure_attribution: None,
+            structure_policy_reference: None,
+            structure_evidence_disposition: None,
             net_return_percent: 0.1,
         }
     }
@@ -4426,6 +4434,8 @@ pub(crate) mod tests {
                     fee_currency: Some("USDT".into()),
                     fees_complete: true,
                     evidence_gain_correlation: Some("gain:41".into()),
+                    structure_attribution: None,
+                    structure_policy_reference: None,
                     independent_reconciliation: None,
                 }),
             }),
@@ -4737,6 +4747,9 @@ pub(crate) mod tests {
             baseline_parameters: BTreeMap::new(),
             comparison: ScoutComparisonMetadata::Independent,
             specs: vec![spec()],
+            structure_attribution: None,
+            structure_policy_reference: None,
+            structure_evidence_disposition: None,
             net_return_percent: 1.0,
         }
     }
@@ -4856,6 +4869,9 @@ pub(crate) mod tests {
                     horizon_seconds: Some(300),
                 },
                 specs: vec![spec.clone()],
+                structure_attribution: None,
+                structure_policy_reference: None,
+                structure_evidence_disposition: None,
                 net_return_percent: 0.25,
             };
             outcomes.push(learning_outcome(&event));
@@ -4916,6 +4932,9 @@ pub(crate) mod tests {
                 unit: "percent".into(),
                 learning_direction: -1.0,
             }],
+            structure_attribution: None,
+            structure_policy_reference: None,
+            structure_evidence_disposition: None,
             net_return_percent: 0.25,
         })
         .unwrap();
@@ -5036,6 +5055,9 @@ pub(crate) mod tests {
             baseline_parameters: BTreeMap::new(),
             comparison: ScoutComparisonMetadata::Independent,
             specs: Vec::new(),
+            structure_attribution: None,
+            structure_policy_reference: None,
+            structure_evidence_disposition: None,
             net_return_percent: 0.1,
         };
         let coverage_response = crate::accept_learning_feedback(
@@ -5077,6 +5099,9 @@ pub(crate) mod tests {
                 horizon_seconds: Some(60),
             },
             specs: candidate_specs,
+            structure_attribution: None,
+            structure_policy_reference: None,
+            structure_evidence_disposition: None,
             net_return_percent: 0.25,
         };
         crate::accept_learning_feedback(axum::extract::State(service.clone()), axum::Json(scout))
@@ -5136,6 +5161,8 @@ pub(crate) mod tests {
                 ..Default::default()
             },
             strategy: Some("live-momentum".into()),
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
             ..Default::default()
         };
         let input = strategy::StrategySignal::entry(&signal, &promoted_profile.parameters);

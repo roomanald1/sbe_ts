@@ -64,6 +64,384 @@ pub struct LearnedProfileSnapshot {
     /// candidates listed in `exit_protection_policies` are eligible for use.
     #[serde(default)]
     pub exit_policy_assessments: Vec<LearnedExitPolicyAssessment>,
+    /// Structure policies are separate from strategy parameter profiles and
+    /// remain empty until independent evidence validates a policy.
+    #[serde(default)]
+    pub structure_policies: Vec<LearnedStructurePolicy>,
+    #[serde(default)]
+    pub structure_policy_assessments: Vec<LearnedStructurePolicyAssessment>,
+    #[serde(default)]
+    pub structure_policy_assessments_truncated: bool,
+}
+
+/// Versioned provenance for a structure or pattern Scout arm.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct StructureAttribution {
+    pub schema_version: String,
+    pub catalogue_id: String,
+    pub detector_id: String,
+    pub detector_version: String,
+    pub variant_id: String,
+    pub parameters_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<BTreeMap<String, f64>>,
+    pub opportunity_cluster_id: String,
+    pub arm_role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<StructureAttributionContext>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+pub struct StructureAttributionContext {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeframe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_regime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon_seconds: Option<u64>,
+}
+
+/// Pattern/detector identity for policy aggregates spanning many opportunities.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct StructurePolicyIdentity {
+    pub schema_version: String,
+    pub catalogue_id: String,
+    pub detector_id: String,
+    pub detector_version: String,
+    pub variant_id: String,
+    pub parameters_sha256: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parameters: Option<BTreeMap<String, f64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<StructureAttributionContext>,
+}
+
+impl StructurePolicyIdentity {
+    pub const SCHEMA_VERSION: &'static str = "structure_policy_identity:v1";
+
+    pub fn is_valid(&self) -> bool {
+        let nonempty = |value: &str| !value.trim().is_empty() && value.len() <= 256;
+        self.schema_version == Self::SCHEMA_VERSION
+            && [
+                self.catalogue_id.as_str(),
+                self.detector_id.as_str(),
+                self.detector_version.as_str(),
+                self.variant_id.as_str(),
+            ]
+            .into_iter()
+            .all(nonempty)
+            && is_sha256(&self.parameters_sha256)
+            && self.parameters.as_ref().is_none_or(|parameters| {
+                parameters.len() <= 64
+                    && parameters.iter().all(|(key, value)| {
+                        !key.trim().is_empty() && key.len() <= 128 && value.is_finite()
+                    })
+                    && StructureAttribution::parameters_sha256_for(parameters)
+                        == self.parameters_sha256
+            })
+            && self.context.as_ref().is_none_or(|context| {
+                context.timeframe.as_deref().is_none_or(nonempty)
+                    && context.direction.as_deref().is_none_or(|value| {
+                        matches!(value, "long" | "short" | "bullish" | "bearish" | "neutral")
+                    })
+                    && context.market_regime.as_deref().is_none_or(|value| {
+                        matches!(value, "range" | "trend" | "volatile" | "mixed")
+                    })
+                    && context.horizon_seconds.is_none_or(|value| value > 0)
+            })
+    }
+
+    pub fn has_verified_parameters(&self) -> bool {
+        self.parameters.as_ref().is_some_and(|parameters| {
+            parameters.len() <= 64
+                && parameters.iter().all(|(key, value)| {
+                    !key.trim().is_empty() && key.len() <= 128 && value.is_finite()
+                })
+                && StructureAttribution::parameters_sha256_for(parameters) == self.parameters_sha256
+        })
+    }
+}
+
+impl StructureAttribution {
+    pub const SCHEMA_VERSION: &'static str = "structure_attribution:v1";
+
+    /// Hashes the bounded numeric detector parameters using canonical
+    /// BTreeMap JSON encoding, shared by producers and ingress validation.
+    pub fn parameters_sha256_for(parameters: &BTreeMap<String, f64>) -> String {
+        use sha2::{Digest, Sha256};
+        let bytes = serde_json::to_vec(parameters).unwrap_or_default();
+        format!("sha256:{:x}", Sha256::digest(bytes))
+    }
+
+    pub fn is_valid(&self) -> bool {
+        let nonempty = |value: &str| !value.trim().is_empty() && value.len() <= 256;
+        self.schema_version == Self::SCHEMA_VERSION
+            && [
+                self.catalogue_id.as_str(),
+                self.detector_id.as_str(),
+                self.detector_version.as_str(),
+                self.variant_id.as_str(),
+                self.opportunity_cluster_id.as_str(),
+            ]
+            .into_iter()
+            .all(nonempty)
+            && self.parameters_sha256.starts_with("sha256:")
+            && self.parameters_sha256.len() == 71
+            && self.parameters_sha256[7..]
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit())
+            && self.parameters.as_ref().is_none_or(|parameters| {
+                parameters.len() <= 64
+                    && parameters
+                        .iter()
+                        .all(|(key, value)| nonempty(key) && key.len() <= 128 && value.is_finite())
+                    && Self::parameters_sha256_for(parameters) == self.parameters_sha256
+            })
+            && matches!(
+                self.arm_role.as_str(),
+                "baseline" | "context" | "confirmation" | "abstain"
+            )
+            && self.context.as_ref().is_none_or(|context| {
+                context.timeframe.as_deref().is_none_or(nonempty)
+                    && context.direction.as_deref().is_none_or(|value| {
+                        matches!(value, "long" | "short" | "bullish" | "bearish" | "neutral")
+                    })
+                    && context.market_regime.as_deref().is_none_or(|value| {
+                        matches!(value, "range" | "trend" | "volatile" | "mixed")
+                    })
+                    && context.horizon_seconds.is_none_or(|value| value > 0)
+            })
+    }
+
+    pub fn has_verified_parameters(&self) -> bool {
+        self.parameters.as_ref().is_some_and(|parameters| {
+            parameters.len() <= 64
+                && parameters.iter().all(|(key, value)| {
+                    !key.trim().is_empty() && key.len() <= 128 && value.is_finite()
+                })
+                && Self::parameters_sha256_for(parameters) == self.parameters_sha256
+        })
+    }
+}
+
+impl StructurePolicyReference {
+    pub fn matches_profile(&self, profile_id: &str, profile_version: u64) -> bool {
+        !self.policy_id.trim().is_empty()
+            && self.policy_id.len() <= 256
+            && self.policy_version > 0
+            && is_sha256(&self.policy_hash)
+            && !self.profile_id.trim().is_empty()
+            && self.profile_version > 0
+            && self.profile_id == profile_id
+            && self.profile_version == profile_version
+    }
+}
+
+#[cfg(test)]
+mod structure_attribution_tests {
+    use super::*;
+
+    fn attribution() -> StructureAttribution {
+        let parameters = BTreeMap::from([("penetration_atr".into(), 0.1)]);
+        StructureAttribution {
+            schema_version: StructureAttribution::SCHEMA_VERSION.into(),
+            catalogue_id: "REV-SFP".into(),
+            detector_id: "sfp".into(),
+            detector_version: "v1".into(),
+            variant_id: "reclaim-close".into(),
+            parameters_sha256: StructureAttribution::parameters_sha256_for(&parameters),
+            parameters: Some(parameters),
+            opportunity_cluster_id: "cluster-1".into(),
+            arm_role: "context".into(),
+            context: None,
+        }
+    }
+
+    #[test]
+    fn structure_attribution_is_versioned_and_validates_identity() {
+        let valid = attribution();
+        assert!(valid.is_valid());
+        assert!(valid.has_verified_parameters());
+        let encoded = serde_json::to_string(&valid).unwrap();
+        let decoded: StructureAttribution = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, valid);
+
+        let mut mismatched = valid;
+        mismatched.arm_role = "policy".into();
+        assert!(!mismatched.is_valid());
+        let mut changed_parameters = attribution();
+        changed_parameters
+            .parameters
+            .as_mut()
+            .unwrap()
+            .insert("penetration_atr".into(), 0.2);
+        assert!(!changed_parameters.is_valid());
+        let mut hash_only = attribution();
+        hash_only.parameters = None;
+        assert!(hash_only.is_valid());
+        assert!(!hash_only.has_verified_parameters());
+    }
+
+    #[test]
+    fn legacy_profile_snapshot_defaults_structure_policy_lists() {
+        let snapshot: LearnedProfileSnapshot = serde_json::from_value(serde_json::json!({
+            "profiles":[],
+            "strategy_size_multipliers":{}
+        }))
+        .unwrap();
+        assert!(snapshot.structure_policies.is_empty());
+        assert!(snapshot.structure_policy_assessments.is_empty());
+        assert!(!snapshot.structure_policy_assessments_truncated);
+    }
+
+    #[test]
+    fn structure_policy_reference_keeps_profile_identity_separate() {
+        let reference = StructurePolicyReference {
+            policy_id: "structure-policy-7".into(),
+            policy_version: 2,
+            policy_hash: format!("sha256:{}", "b".repeat(64)),
+            profile_id: "profile-btc-v4".into(),
+            profile_version: 4,
+        };
+        assert!(reference.matches_profile("profile-btc-v4", 4));
+        assert!(!reference.matches_profile("profile-btc-v5", 4));
+
+        let legacy: TradeOutcomeLineage = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert!(legacy.structure_attribution.is_none());
+        assert!(legacy.structure_policy_reference.is_none());
+    }
+
+    #[test]
+    fn policy_identity_is_cluster_and_arm_agnostic_but_parameter_exact() {
+        let source = attribution();
+        let identity = StructurePolicyIdentity {
+            schema_version: StructurePolicyIdentity::SCHEMA_VERSION.into(),
+            catalogue_id: source.catalogue_id,
+            detector_id: source.detector_id,
+            detector_version: source.detector_version,
+            variant_id: source.variant_id,
+            parameters_sha256: source.parameters_sha256,
+            parameters: source.parameters,
+            context: source.context,
+        };
+        assert!(identity.is_valid());
+        assert!(identity.has_verified_parameters());
+    }
+}
+
+/// Exact policy identity, deliberately separate from profile parameters.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct StructurePolicyReference {
+    pub policy_id: String,
+    pub policy_version: u64,
+    pub policy_hash: String,
+    pub profile_id: String,
+    pub profile_version: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct LearnedStructurePolicy {
+    pub policy_id: String,
+    pub policy_version: u64,
+    pub policy_hash: String,
+    pub symbol: String,
+    pub strategy: String,
+    pub profile_id: String,
+    pub profile_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_regime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeframe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon_seconds: Option<u64>,
+    pub identity: StructurePolicyIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_evidence_run_id: Option<String>,
+    pub source_certificate_id: String,
+    pub source_certificate_hash: String,
+    #[serde(default)]
+    pub source_event_ids: Vec<String>,
+    #[serde(default)]
+    pub publication_eligible: bool,
+    #[serde(default)]
+    pub blockers: Vec<String>,
+    pub as_of_ms: u64,
+}
+
+impl LearnedStructurePolicy {
+    pub fn is_publishable(&self) -> bool {
+        self.publication_eligible
+            && self.blockers.is_empty()
+            && !self.policy_id.trim().is_empty()
+            && self.policy_version > 0
+            && is_sha256(&self.policy_hash)
+            && !self.profile_id.trim().is_empty()
+            && self.profile_version > 0
+            && !self.source_certificate_id.trim().is_empty()
+            && is_sha256(&self.source_certificate_hash)
+            && !self.source_event_ids.is_empty()
+            && self.source_event_ids.len() <= 10_000
+            && self
+                .source_event_ids
+                .iter()
+                .all(|event_id| !event_id.trim().is_empty() && event_id.len() <= 512)
+            && self.identity.is_valid()
+            && self.identity.has_verified_parameters()
+    }
+}
+
+fn is_sha256(value: &str) -> bool {
+    value.starts_with("sha256:")
+        && value.len() == 71
+        && value[7..].bytes().all(|byte| byte.is_ascii_hexdigit())
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct LearnedStructurePolicyAssessment {
+    pub symbol: String,
+    pub strategy: String,
+    pub profile_id: String,
+    pub profile_version: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub direction: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub market_regime: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timeframe: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub horizon_seconds: Option<u64>,
+    pub identity: StructurePolicyIdentity,
+    pub disposition: String,
+    pub sample_count: usize,
+    #[serde(default)]
+    pub opportunity_cluster_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_reference: Option<StructurePolicyReference>,
+    #[serde(default)]
+    pub complete_cost_clusters: usize,
+    #[serde(default)]
+    pub incomplete_cost_clusters: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_net_delta_mean_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub paired_net_delta_sample_variance_percent2: Option<f64>,
+    #[serde(default)]
+    pub uncertainty_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_run_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_certificate_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_certificate_hash: Option<String>,
+    #[serde(default)]
+    pub source_event_ids: Vec<String>,
+    #[serde(default)]
+    pub blockers: Vec<String>,
+    pub as_of_ms: u64,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -274,6 +652,12 @@ pub enum FeedbackEvent {
         source_profile_version: Option<u64>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         horizon_seconds: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        structure_attribution: Option<StructureAttribution>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        structure_policy_reference: Option<StructurePolicyReference>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        structure_evidence_disposition: Option<String>,
         profile_id: String,
         parameters: BTreeMap<String, f64>,
         #[serde(default)]
@@ -383,6 +767,10 @@ pub struct TradeOutcomeLineage {
     pub fees_complete: bool,
     #[serde(default)]
     pub evidence_gain_correlation: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure_attribution: Option<StructureAttribution>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure_policy_reference: Option<StructurePolicyReference>,
     /// Independent closed-trade reconciliation against execution and fee
     /// ledgers. Missing and non-reconciled receipts remain ineligible.
     #[serde(default)]

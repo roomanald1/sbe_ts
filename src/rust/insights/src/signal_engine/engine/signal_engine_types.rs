@@ -207,6 +207,28 @@ pub struct SignalEngine {
     volatility_1m: Option<f64>,
     last_research_sample_at: Option<u64>,
     last_live_snapshot_at: Option<u64>,
+    structure_model: crate::market_structure::MarketStructureModel,
+    structure_current_bar: Option<StructureTradeBar>,
+    structure_last_trade_at: Option<u64>,
+    structure_last_completed_at: Option<u64>,
+    structure_last_volume_complete: Option<bool>,
+    structure_suppressed_bucket: Option<u64>,
+    structure_clean_bars_since_reset: u8,
+    structure_reset_generation: u64,
+    structure_trade_ids: HashSet<String>,
+    structure_input_availability: Option<crate::market_structure::Availability>,
     completed_scout_ids: std::collections::BTreeSet<String>,
     completed_scout_order: VecDeque<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct StructureTradeBar {
+    start_ms: u64,
+    open: f64,
+    high: f64,
+    low: f64,
+    close: f64,
+    volume: f64,
+    signed_volume: f64,
+    volume_complete: bool,
 }

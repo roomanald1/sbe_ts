@@ -40,6 +40,8 @@ mod cycle_result_helper_tests {
             market_state: None,
             news_attribution: None,
             entry_gate: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
         };
         let result = skipped_for_signal(&signal, "test reason");
         assert_eq!(result.status, "skipped");

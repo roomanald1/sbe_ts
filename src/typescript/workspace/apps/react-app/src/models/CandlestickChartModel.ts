@@ -1,0 +1,912 @@
+import { BehaviorSubject, Subscription, bufferTime, filter } from 'rxjs';
+import type { Connection } from '../connection';
+import {
+  decodeSymbolPriceBatch,
+  type SymbolPriceTick,
+} from '../types/symbol_price';
+import {
+  getHistoricalCandles,
+  type HistoricalCandle,
+  type HistoricalCandleRequest,
+  type HistoricalCandleResponse,
+} from '../feed_handlers_rsocket';
+import {
+  analysisScope,
+  createAnalysis,
+  createDrawing,
+  nearestOhlcAnchor,
+  THREE_POINT_DRAWINGS,
+  type CandlestickAnalysis,
+  type CandlestickDrawing,
+  type ChartPoint,
+  type DrawingType,
+} from './CandlestickDrawing';
+
+export const CANDLE_INTERVALS = [
+  '1m',
+  '3m',
+  '5m',
+  '15m',
+  '30m',
+  '1h',
+  '2h',
+  '4h',
+  '6h',
+  '8h',
+  '12h',
+  '1d',
+  '3d',
+  '1w',
+  '1M',
+] as const;
+export const CANDLE_EXCHANGES = ['binance'] as const;
+export type CandleInterval = (typeof CANDLE_INTERVALS)[number];
+
+export const CANDLE_INTERVAL_MILLISECONDS: Record<CandleInterval, number> = {
+  '1m': 60_000,
+  '3m': 180_000,
+  '5m': 300_000,
+  '15m': 900_000,
+  '30m': 1_800_000,
+  '1h': 3_600_000,
+  '2h': 7_200_000,
+  '4h': 14_400_000,
+  '6h': 21_600_000,
+  '8h': 28_800_000,
+  '12h': 43_200_000,
+  '1d': 86_400_000,
+  '3d': 259_200_000,
+  '1w': 604_800_000,
+  '1M': 2_592_000_000,
+};
+const HISTORICAL_LIMIT = 500;
+const MAX_HISTORY_RANGE_MS = 366 * 86_400_000;
+
+export type Candle = Omit<HistoricalCandle, 'base_volume'> & {
+  base_volume: number | null;
+  live?: boolean;
+};
+export type CandlestickWidgetConfig = {
+  exchange?: string;
+  instrument?: string;
+  interval?: CandleInterval;
+  rangeStartMs?: number;
+  rangeEndMs?: number;
+  selectedAnalysisId?: string;
+  drawingsVisible?: boolean;
+};
+export type CandleViewport = {
+  startTimeMs: number;
+  endTimeMs: number;
+  minPrice: number;
+  maxPrice: number;
+};
+export type CandlestickChartState = {
+  exchange: string;
+  instrument: string;
+  interval: CandleInterval;
+  rangeStartMs: number;
+  rangeEndMs: number;
+  candles: Candle[];
+  loading: boolean;
+  canLoadOlder: boolean;
+  error?: string;
+  chartSize: { width: number; height: number };
+  viewport?: CandleViewport;
+  selectedAnalysisId: string;
+  analyses: CandlestickAnalysis[];
+  selectedDrawingId?: string;
+  activeTool?: DrawingType;
+  snapToOhlc: boolean;
+  drawingsVisible: boolean;
+  undoAvailable: boolean;
+  redoAvailable: boolean;
+  liveConnected: boolean;
+  liveVolumeAvailable: false;
+};
+
+export type HistoricalCandleLoader = (
+  request: HistoricalCandleRequest,
+) => Promise<HistoricalCandleResponse>;
+export type LiveConnection = Pick<Connection, 'data' | 'connection_state'>;
+
+function dateBoundary(ms: number, interval: CandleInterval): number {
+  if (interval === '1M') {
+    const date = new Date(ms);
+    return Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), 1);
+  }
+  if (interval === '1w') {
+    const date = new Date(ms);
+    const day = (date.getUTCDay() + 3) % 7;
+    return Date.UTC(
+      date.getUTCFullYear(),
+      date.getUTCMonth(),
+      date.getUTCDate() - day,
+    );
+  }
+  const width = CANDLE_INTERVAL_MILLISECONDS[interval];
+  return Math.floor(ms / width) * width;
+}
+
+function intervalClose(openTime: number, interval: CandleInterval): number {
+  if (interval === '1M') {
+    const date = new Date(openTime);
+    return Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1) - 1;
+  }
+  return openTime + CANDLE_INTERVAL_MILLISECONDS[interval] - 1;
+}
+
+function nextIntervalOpen(openTime: number, interval: CandleInterval): number {
+  if (interval === '1M') {
+    const date = new Date(openTime);
+    return Date.UTC(date.getUTCFullYear(), date.getUTCMonth() + 1, 1);
+  }
+  return openTime + CANDLE_INTERVAL_MILLISECONDS[interval];
+}
+
+function previousIntervalOpen(
+  openTime: number,
+  interval: CandleInterval,
+  count: number,
+): number {
+  if (interval === '1M') {
+    const date = new Date(openTime);
+    return Date.UTC(date.getUTCFullYear(), date.getUTCMonth() - count, 1);
+  }
+  return openTime - CANDLE_INTERVAL_MILLISECONDS[interval] * count;
+}
+
+function sameInstrument(left: string, right: string): boolean {
+  return (
+    left.replace(/[^a-z0-9]/gi, '').toUpperCase() ===
+    right.replace(/[^a-z0-9]/gi, '').toUpperCase()
+  );
+}
+
+function makeViewport(candles: Candle[]): CandleViewport | undefined {
+  if (candles.length === 0) return undefined;
+  const prices = candles.flatMap((candle) => [candle.high, candle.low]);
+  const low = Math.min(...prices);
+  const high = Math.max(...prices);
+  const padding = Math.max((high - low) * 0.08, Math.abs(high) * 0.001);
+  const interval =
+    candles.length > 1
+      ? Math.max(1, candles[1].open_time_ms - candles[0].open_time_ms)
+      : 60_000;
+  return {
+    startTimeMs: candles[0].open_time_ms - interval,
+    endTimeMs: candles.at(-1)!.close_time_ms + interval,
+    minPrice: low - padding,
+    maxPrice: high + padding,
+  };
+}
+
+export class CandlestickChartModel {
+  readonly state$: BehaviorSubject<CandlestickChartState>;
+  private readonly connection?: LiveConnection;
+  private readonly load: HistoricalCandleLoader;
+  private onConfigChange: (config: CandlestickWidgetConfig) => void;
+  private onAnalysesChange: (analyses: CandlestickAnalysis[]) => void;
+  private generation = 0;
+  private tickCache = new Map<string, SymbolPriceTick>();
+  private subscription = new Subscription();
+  private started = false;
+  private undoStack: CandlestickAnalysis[][] = [];
+  private redoStack: CandlestickAnalysis[][] = [];
+  private previewOrigin?: CandlestickAnalysis[];
+  private readonly persistedDefaultScopes = new Set<string>();
+  private readonly props: { config: CandlestickWidgetConfig };
+
+  constructor(options: {
+    widgetId: string;
+    connection?: LiveConnection;
+    config?: CandlestickWidgetConfig;
+    analyses?: CandlestickAnalysis[];
+    onConfigChange?: (config: CandlestickWidgetConfig) => void;
+    onAnalysesChange?: (analyses: CandlestickAnalysis[]) => void;
+    loadCandles?: HistoricalCandleLoader;
+  }) {
+    const now = Date.now();
+    const config = options.config ?? {};
+    const exchange = CANDLE_EXCHANGES.includes(
+      config.exchange as (typeof CANDLE_EXCHANGES)[number],
+    )
+      ? (config.exchange ?? 'binance')
+      : 'binance';
+    const instrument = (config.instrument ?? 'BTCUSDT').toUpperCase();
+    const interval = CANDLE_INTERVALS.includes(config.interval ?? '1h')
+      ? ((config.interval ?? '1h') as CandleInterval)
+      : '1h';
+    const rangeEndMs = config.rangeEndMs ?? now;
+    const rangeStartMs = config.rangeStartMs ?? rangeEndMs - 30 * 86_400_000;
+    const scope = analysisScope(exchange, instrument);
+    const marketAnalyses = (options.analyses ?? []).filter(
+      (item) => analysisScope(item.exchange, item.instrument) === scope,
+    );
+    const selectedAnalysis =
+      marketAnalyses.find((item) => item.id === config.selectedAnalysisId) ??
+      marketAnalyses[0] ??
+      createAnalysis(exchange, instrument, 'Analysis 1', `${scope}:default`);
+    const analyses = options.analyses?.length
+      ? [...options.analyses]
+      : [selectedAnalysis];
+    this.connection = options.connection;
+    this.load = options.loadCandles ?? getHistoricalCandles;
+    this.onConfigChange = options.onConfigChange ?? (() => {});
+    this.onAnalysesChange = options.onAnalysesChange ?? (() => {});
+    this.props = { config: { ...config } };
+    this.state$ = new BehaviorSubject<CandlestickChartState>({
+      exchange,
+      instrument,
+      interval,
+      rangeStartMs,
+      rangeEndMs,
+      candles: [],
+      loading: false,
+      canLoadOlder: false,
+      chartSize: { width: 900, height: 420 },
+      selectedAnalysisId: selectedAnalysis.id,
+      analyses,
+      snapToOhlc: false,
+      drawingsVisible: config.drawingsVisible ?? true,
+      undoAvailable: false,
+      redoAvailable: false,
+      liveConnected: false,
+      liveVolumeAvailable: false,
+    });
+  }
+
+  getSnapshot = (): CandlestickChartState => this.state$.value;
+  subscribe = (notify: () => void): (() => void) => {
+    const sub = this.state$.subscribe(notify);
+    return () => sub.unsubscribe();
+  };
+
+  start(): void {
+    if (this.started) return;
+    this.started = true;
+    this.subscription = new Subscription();
+    if (this.connection) {
+      this.subscription.add(
+        this.connection.connection_state.subscribe((status) => {
+          this.patch({ liveConnected: status === 'connected' });
+          if (status !== 'connected') this.tickCache.clear();
+        }),
+      );
+      this.subscription.add(
+        this.connection.data
+          .pipe(
+            bufferTime(50),
+            filter((payloads) => payloads.length > 0),
+          )
+          .subscribe((payloads) => {
+            const ticks: SymbolPriceTick[] = [];
+            for (const payload of payloads) {
+              for (const tick of decodeSymbolPriceBatch(
+                payload,
+                this.tickCache,
+              ))
+                if (sameInstrument(tick.symbol, this.state$.value.instrument))
+                  ticks.push(tick);
+            }
+            if (ticks.length) this.acceptLiveTicks(ticks);
+          }),
+      );
+    }
+    void this.loadHistory();
+  }
+
+  stop(): void {
+    ++this.generation;
+    this.subscription.unsubscribe();
+    this.subscription = new Subscription();
+    this.started = false;
+  }
+
+  setChartSize(width: number, height: number): void {
+    if (width <= 0 || height <= 0) return;
+    this.patch({ chartSize: { width, height } });
+  }
+
+  setExchange(exchange: string): void {
+    if (
+      !CANDLE_EXCHANGES.includes(exchange as (typeof CANDLE_EXCHANGES)[number])
+    )
+      return;
+    if (exchange === this.state$.value.exchange) return;
+    const current = this.state$.value;
+    const instrument =
+      exchange === 'binance' ? current.instrument : current.instrument;
+    this.updateMarketConfig({ exchange, instrument });
+    this.resetAnalysisScope(exchange, instrument);
+    void this.loadHistory();
+  }
+
+  setInstrument(instrument: string): void {
+    const normalized = instrument.trim().toUpperCase();
+    if (!normalized || normalized === this.state$.value.instrument) return;
+    const exchange = this.state$.value.exchange;
+    this.updateMarketConfig({ instrument: normalized });
+    this.resetAnalysisScope(exchange, normalized);
+    void this.loadHistory();
+  }
+
+  setInterval(interval: CandleInterval): void {
+    if (!CANDLE_INTERVALS.includes(interval)) return;
+    const current = this.state$.value;
+    const rangeStartMs = dateBoundary(current.rangeStartMs, interval);
+    const rangeEndMs = dateBoundary(current.rangeEndMs, interval);
+    this.updateConfig({ interval, rangeStartMs, rangeEndMs });
+    this.patch({
+      interval,
+      rangeStartMs,
+      rangeEndMs,
+      viewport: undefined,
+    });
+    void this.loadHistory();
+  }
+
+  setRange(startMs: number, endMs: number): void {
+    if (
+      !Number.isFinite(startMs) ||
+      !Number.isFinite(endMs) ||
+      startMs >= endMs
+    )
+      return;
+    const interval = this.state$.value.interval;
+    const boundedStart = Math.max(startMs, endMs - MAX_HISTORY_RANGE_MS);
+    const rangeStartMs = dateBoundary(boundedStart, interval);
+    const rangeEndMs = dateBoundary(endMs, interval);
+    if (rangeStartMs >= rangeEndMs) return;
+    this.updateMarketConfig({ rangeStartMs, rangeEndMs });
+    this.patch({ rangeStartMs, rangeEndMs, viewport: undefined });
+    void this.loadHistory();
+  }
+
+  async loadOlder(): Promise<void> {
+    const current = this.state$.value;
+    const first = current.candles[0];
+    if (!first || current.loading) return;
+    const endTimeMs = first.open_time_ms;
+    const startTimeMs = Math.max(
+      dateBoundary(current.rangeStartMs, current.interval),
+      previousIntervalOpen(endTimeMs, current.interval, HISTORICAL_LIMIT),
+    );
+    this.patch({ loading: true, error: undefined });
+    try {
+      const rangeEndMs = nextIntervalOpen(
+        dateBoundary(current.rangeEndMs, current.interval),
+        current.interval,
+      );
+      const response = await this.load({
+        exchange: 'binance',
+        symbol: current.instrument.replace(/[^a-z0-9]/gi, '').toUpperCase(),
+        interval: current.interval,
+        startTimeMs,
+        endTimeMs: rangeEndMs,
+        olderThanOpenTimeMs: first.open_time_ms,
+        limit: HISTORICAL_LIMIT,
+      });
+      const older =
+        response.candles[
+          current.instrument.replace(/[^a-z0-9]/gi, '').toUpperCase()
+        ] ?? [];
+      const candles = [
+        ...older.map((item) => ({ ...item, base_volume: item.base_volume })),
+        ...current.candles,
+      ];
+      this.patch({
+        candles,
+        viewport: makeViewport(candles),
+        loading: false,
+        canLoadOlder: response.older_cursor_open_time_ms !== null,
+      });
+    } catch (error) {
+      this.patch({
+        loading: false,
+        error:
+          error instanceof Error
+            ? error.message
+            : 'Unable to load older candles',
+      });
+    }
+  }
+
+  selectAnalysis(analysisId: string): void {
+    const current = this.state$.value;
+    const selected = current.analyses.find((item) => item.id === analysisId);
+    if (!selected) return;
+    this.updateConfig({ selectedAnalysisId: analysisId });
+    this.patch({
+      selectedAnalysisId: analysisId,
+      selectedDrawingId: undefined,
+    });
+  }
+
+  setAnalyses(analyses: CandlestickAnalysis[]): void {
+    const current = this.state$.value;
+    if (
+      current.analyses === analyses ||
+      (current.analyses.length === analyses.length &&
+        current.analyses.every((item, index) => item === analyses[index]))
+    )
+      return;
+    const scope = analysisScope(current.exchange, current.instrument);
+    const scoped = analyses.filter(
+      (item) => analysisScope(item.exchange, item.instrument) === scope,
+    );
+    const selected =
+      scoped.find((item) => item.id === current.selectedAnalysisId) ??
+      scoped[0];
+    this.patch({
+      analyses,
+      ...(selected ? { selectedAnalysisId: selected.id } : {}),
+    });
+  }
+
+  setPersistenceCallbacks(
+    onConfigChange: (config: CandlestickWidgetConfig) => void,
+    onAnalysesChange: (analyses: CandlestickAnalysis[]) => void,
+  ): void {
+    this.onConfigChange = onConfigChange;
+    this.onAnalysesChange = onAnalysesChange;
+  }
+
+  syncConfig(config: CandlestickWidgetConfig): void {
+    const current = this.state$.value;
+    const exchange = CANDLE_EXCHANGES.includes(
+      config.exchange as (typeof CANDLE_EXCHANGES)[number],
+    )
+      ? (config.exchange ?? current.exchange)
+      : current.exchange;
+    const instrument = config.instrument ?? current.instrument;
+    const interval = CANDLE_INTERVALS.includes(
+      config.interval ?? current.interval,
+    )
+      ? ((config.interval ?? current.interval) as CandleInterval)
+      : current.interval;
+    const rangeStartMs = config.rangeStartMs ?? current.rangeStartMs;
+    const rangeEndMs = config.rangeEndMs ?? current.rangeEndMs;
+    const changed =
+      exchange !== current.exchange ||
+      instrument !== current.instrument ||
+      interval !== current.interval ||
+      rangeStartMs !== current.rangeStartMs ||
+      rangeEndMs !== current.rangeEndMs;
+    const selectedAnalysisId =
+      config.selectedAnalysisId ?? current.selectedAnalysisId;
+    const drawingsVisible = config.drawingsVisible ?? current.drawingsVisible;
+    this.props.config = { ...config };
+    if (
+      !changed &&
+      selectedAnalysisId === current.selectedAnalysisId &&
+      drawingsVisible === current.drawingsVisible
+    )
+      return;
+    this.patch({
+      exchange,
+      instrument,
+      interval,
+      rangeStartMs,
+      rangeEndMs,
+      selectedAnalysisId,
+      drawingsVisible,
+      ...(changed ? { candles: [], viewport: undefined } : {}),
+    });
+    if (changed) void this.loadHistory();
+  }
+
+  ensureAnalysisStore(known: CandlestickAnalysis[]): void {
+    const current = this.state$.value;
+    const scope = analysisScope(current.exchange, current.instrument);
+    if (
+      known.some(
+        (item) => analysisScope(item.exchange, item.instrument) === scope,
+      )
+    ) {
+      this.persistedDefaultScopes.add(scope);
+      return;
+    }
+    if (this.persistedDefaultScopes.has(scope)) return;
+    this.persistedDefaultScopes.add(scope);
+    const analysis = createAnalysis(
+      current.exchange,
+      current.instrument,
+      'Analysis 1',
+      `${scope}:default`,
+    );
+    const analyses = [...known, analysis];
+    this.onAnalysesChange(analyses);
+    this.patch({ analyses, selectedAnalysisId: analysis.id });
+  }
+
+  createNamedAnalysis(name: string): void {
+    const current = this.state$.value;
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const analysis = createAnalysis(
+      current.exchange,
+      current.instrument,
+      trimmed,
+    );
+    const analyses = [...current.analyses, analysis];
+    this.publishAnalyses(analyses);
+    this.selectAnalysis(analysis.id);
+  }
+
+  renameAnalysis(name: string): void {
+    const trimmed = name.trim();
+    if (!trimmed) return;
+    const current = this.state$.value;
+    this.commitDrawingEdit(
+      current.analyses.map((item) =>
+        item.id === current.selectedAnalysisId
+          ? { ...item, name: trimmed }
+          : item,
+      ),
+    );
+  }
+
+  deleteSelectedAnalysis(): void {
+    const current = this.state$.value;
+    const scoped = current.analyses.filter(
+      (item) =>
+        analysisScope(item.exchange, item.instrument) ===
+        analysisScope(current.exchange, current.instrument),
+    );
+    if (scoped.length <= 1) return;
+    const remaining = current.analyses.filter(
+      (item) => item.id !== current.selectedAnalysisId,
+    );
+    const nextSelected = remaining.find(
+      (item) =>
+        analysisScope(item.exchange, item.instrument) ===
+        analysisScope(current.exchange, current.instrument),
+    );
+    if (!nextSelected) return;
+    this.commitDrawingEdit(remaining);
+    this.updateConfig({ selectedAnalysisId: nextSelected.id });
+    this.patch({
+      selectedAnalysisId: nextSelected.id,
+      selectedDrawingId: undefined,
+    });
+  }
+
+  setActiveTool(activeTool?: DrawingType): void {
+    this.patch({ activeTool });
+  }
+  setSnapToOhlc(snapToOhlc: boolean): void {
+    this.patch({ snapToOhlc });
+  }
+  setDrawingsVisible(drawingsVisible: boolean): void {
+    this.patch({ drawingsVisible });
+    this.updateConfig({ drawingsVisible });
+  }
+  selectDrawing(selectedDrawingId?: string): void {
+    this.patch({ selectedDrawingId });
+  }
+
+  addDrawing(
+    type: DrawingType,
+    anchors: ChartPoint[],
+  ): CandlestickDrawing | undefined {
+    const current = this.state$.value;
+    const count = THREE_POINT_DRAWINGS.has(type)
+      ? 3
+      : type === 'horizontal-line' ||
+          type === 'vertical-line' ||
+          type === 'text'
+        ? 1
+        : 2;
+    if (anchors.length !== count) return undefined;
+    const marketAnchors = current.snapToOhlc
+      ? anchors.map((point) => nearestOhlcAnchor(point, current.candles))
+      : anchors;
+    const drawing = createDrawing(
+      type,
+      current.exchange,
+      current.instrument,
+      marketAnchors,
+    );
+    const analyses = current.analyses.map((item) =>
+      item.id === current.selectedAnalysisId
+        ? { ...item, drawings: [...item.drawings, drawing] }
+        : item,
+    );
+    this.commitDrawingEdit(analyses);
+    this.patch({ selectedDrawingId: drawing.id });
+    return drawing;
+  }
+
+  updateDrawing(
+    drawingId: string,
+    update: (drawing: CandlestickDrawing) => CandlestickDrawing,
+    allowLocked = false,
+  ): void {
+    const current = this.state$.value;
+    const active = current.analyses.find(
+      (item) => item.id === current.selectedAnalysisId,
+    );
+    const found = active?.drawings.find((item) => item.id === drawingId);
+    if (!found || (found.locked && !allowLocked)) return;
+    const analyses = current.analyses.map((item) =>
+      item.id === current.selectedAnalysisId
+        ? {
+            ...item,
+            drawings: item.drawings.map((drawing) =>
+              drawing.id === drawingId ? update(drawing) : drawing,
+            ),
+          }
+        : item,
+    );
+    this.commitDrawingEdit(analyses);
+  }
+
+  previewDrawing(
+    drawingId: string,
+    update: (drawing: CandlestickDrawing) => CandlestickDrawing,
+  ): void {
+    const current = this.state$.value;
+    const active = current.analyses.find(
+      (item) => item.id === current.selectedAnalysisId,
+    );
+    const found = active?.drawings.find((item) => item.id === drawingId);
+    if (!found || found.locked) return;
+    this.previewOrigin ??= current.analyses;
+    this.patch({
+      analyses: current.analyses.map((item) =>
+        item.id === current.selectedAnalysisId
+          ? {
+              ...item,
+              drawings: item.drawings.map((drawing) =>
+                drawing.id === drawingId ? update(drawing) : drawing,
+              ),
+            }
+          : item,
+      ),
+    });
+  }
+
+  commitPreview(): void {
+    if (!this.previewOrigin) return;
+    this.undoStack.push(this.previewOrigin);
+    if (this.undoStack.length > 100) this.undoStack.shift();
+    this.redoStack = [];
+    this.previewOrigin = undefined;
+    this.onAnalysesChange(this.state$.value.analyses);
+    this.patch({ undoAvailable: true, redoAvailable: false });
+  }
+
+  cancelPreview(): void {
+    if (!this.previewOrigin) return;
+    const analyses = this.previewOrigin;
+    this.previewOrigin = undefined;
+    this.patch({ analyses });
+  }
+
+  deleteSelectedDrawing(): void {
+    const current = this.state$.value;
+    if (!current.selectedDrawingId) return;
+    const id = current.selectedDrawingId;
+    this.commitDrawingEdit(
+      current.analyses.map((item) =>
+        item.id === current.selectedAnalysisId
+          ? {
+              ...item,
+              drawings: item.drawings.filter((drawing) => drawing.id !== id),
+            }
+          : item,
+      ),
+    );
+    this.patch({ selectedDrawingId: undefined });
+  }
+
+  toggleSelectedDrawingLock(): void {
+    const id = this.state$.value.selectedDrawingId;
+    if (id)
+      this.updateDrawing(
+        id,
+        (drawing) => ({ ...drawing, locked: !drawing.locked }),
+        true,
+      );
+  }
+
+  toggleSelectedDrawingVisibility(): void {
+    const id = this.state$.value.selectedDrawingId;
+    if (id)
+      this.updateDrawing(
+        id,
+        (drawing) => ({ ...drawing, visible: !drawing.visible }),
+        true,
+      );
+  }
+
+  undo(): void {
+    const previous = this.undoStack.pop();
+    if (!previous) return;
+    this.redoStack.push(this.state$.value.analyses);
+    this.publishAnalyses(previous);
+  }
+
+  redo(): void {
+    const next = this.redoStack.pop();
+    if (!next) return;
+    this.undoStack.push(this.state$.value.analyses);
+    this.publishAnalyses(next);
+  }
+
+  setViewport(viewport?: CandleViewport): void {
+    this.patch({ viewport });
+  }
+
+  private async loadHistory(): Promise<void> {
+    const generation = ++this.generation;
+    const current = this.state$.value;
+    this.patch({ loading: true, error: undefined });
+    try {
+      const symbol = current.instrument
+        .replace(/[^a-z0-9]/gi, '')
+        .toUpperCase();
+      const endTimeMs = nextIntervalOpen(
+        dateBoundary(current.rangeEndMs, current.interval),
+        current.interval,
+      );
+      const startTimeMs = Math.max(
+        dateBoundary(current.rangeStartMs, current.interval),
+        previousIntervalOpen(endTimeMs, current.interval, HISTORICAL_LIMIT),
+      );
+      const response = await this.load({
+        exchange: 'binance',
+        symbol,
+        interval: current.interval,
+        startTimeMs,
+        endTimeMs,
+        olderThanOpenTimeMs: endTimeMs,
+        limit: HISTORICAL_LIMIT,
+      });
+      if (generation !== this.generation) return;
+      const historical = (response.candles[symbol] ?? []).map((item) => ({
+        ...item,
+        base_volume: item.base_volume,
+      }));
+      const candles = this.mergeLiveCandle(historical);
+      this.patch({
+        candles,
+        viewport: makeViewport(candles),
+        loading: false,
+        canLoadOlder: response.older_cursor_open_time_ms !== null,
+      });
+    } catch (error) {
+      if (generation !== this.generation) return;
+      this.patch({
+        loading: false,
+        error:
+          error instanceof Error ? error.message : 'Unable to load candles',
+      });
+    }
+  }
+
+  private mergeLiveCandle(candles: Candle[]): Candle[] {
+    const latest = [...this.tickCache.values()].find((tick) =>
+      sameInstrument(tick.symbol, this.state$.value.instrument),
+    );
+    if (!latest) return candles;
+    return this.upsertLiveCandle(candles, latest);
+  }
+
+  private acceptLiveTicks(ticks: SymbolPriceTick[]): void {
+    const current = this.state$.value;
+    const matching = ticks.filter((tick) =>
+      sameInstrument(tick.symbol, current.instrument),
+    );
+    if (!matching.length) return;
+    const interval = current.interval;
+    const groups = new Map<number, SymbolPriceTick[]>();
+    for (const tick of matching) {
+      const openTime = dateBoundary(tick.receivedAt, interval);
+      const group = groups.get(openTime) ?? [];
+      group.push(tick);
+      groups.set(openTime, group);
+    }
+    let candles = current.candles;
+    for (const [, group] of [...groups].sort(([a], [b]) => a - b))
+      candles = this.upsertLiveCandle(candles, group.at(-1)!, group);
+    if (candles !== current.candles) this.patch({ candles });
+  }
+
+  private upsertLiveCandle(
+    candles: Candle[],
+    tick: SymbolPriceTick,
+    batch: SymbolPriceTick[] = [tick],
+  ): Candle[] {
+    const current = this.state$.value;
+    const openTime = dateBoundary(tick.receivedAt, current.interval);
+    const closeTime = intervalClose(openTime, current.interval);
+    const next = [...candles];
+    const existingIndex = next.findIndex(
+      (item) => item.open_time_ms === openTime,
+    );
+    const previous = existingIndex >= 0 ? next[existingIndex] : undefined;
+    const batchHigh = Math.max(...batch.map((item) => item.price));
+    const batchLow = Math.min(...batch.map((item) => item.price));
+    if (previous) {
+      if (
+        previous.close === tick.price &&
+        batchHigh <= previous.high &&
+        batchLow >= previous.low
+      )
+        return candles;
+      next[existingIndex] = {
+        ...previous,
+        high: Math.max(previous.high, batchHigh),
+        low: Math.min(previous.low, batchLow),
+        close: tick.price,
+        live: true,
+      };
+    } else {
+      next.push({
+        open_time_ms: openTime,
+        close_time_ms: closeTime,
+        open: batch[0].price,
+        high: batchHigh,
+        low: batchLow,
+        close: tick.price,
+        base_volume: null,
+        quote_volume: 0,
+        trade_count: 0,
+        live: true,
+      });
+      next.sort((a, b) => a.open_time_ms - b.open_time_ms);
+    }
+    return next.slice(-HISTORICAL_LIMIT - 1);
+  }
+
+  private resetAnalysisScope(exchange: string, instrument: string): void {
+    const scope = analysisScope(exchange, instrument);
+    const all = this.state$.value.analyses;
+    const analyses = all.filter(
+      (item) => analysisScope(item.exchange, item.instrument) === scope,
+    );
+    const selected = analyses[0] ?? createAnalysis(exchange, instrument);
+    const next = analyses.length ? all : [...all, selected];
+    if (!analyses.length) this.onAnalysesChange(next);
+    this.updateConfig({ selectedAnalysisId: selected.id });
+    this.patch({
+      analyses: next,
+      selectedAnalysisId: selected.id,
+      selectedDrawingId: undefined,
+      candles: [],
+      viewport: undefined,
+    });
+  }
+
+  private updateMarketConfig(update: Partial<CandlestickWidgetConfig>): void {
+    this.updateConfig(update);
+    this.patch(update as Partial<CandlestickChartState>);
+  }
+
+  private updateConfig(update: Partial<CandlestickWidgetConfig>): void {
+    this.props.config = { ...this.props.config, ...update };
+    this.onConfigChange(this.props.config);
+  }
+
+  private commitDrawingEdit(analyses: CandlestickAnalysis[]): void {
+    this.undoStack.push(this.state$.value.analyses);
+    if (this.undoStack.length > 100) this.undoStack.shift();
+    this.redoStack = [];
+    this.publishAnalyses(analyses);
+  }
+
+  private publishAnalyses(analyses: CandlestickAnalysis[]): void {
+    this.onAnalysesChange(analyses);
+    this.patch({
+      analyses,
+      undoAvailable: this.undoStack.length > 0,
+      redoAvailable: this.redoStack.length > 0,
+    });
+  }
+
+  private patch(update: Partial<CandlestickChartState>): void {
+    this.state$.next({ ...this.state$.value, ...update });
+  }
+}

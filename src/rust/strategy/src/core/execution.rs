@@ -45,7 +45,7 @@ pub struct ExecutionOutcomeEvent {
     /// `None` means fee completeness was not authoritatively recorded.
     #[serde(default)]
     pub fee_data_complete: Option<bool>,
-    /// `None` means complete after-cost evidence was not authoritatively recorded.
+    /// `None` means complete selected-metric cost evidence was not authoritatively recorded.
     #[serde(default)]
     pub cost_data_complete: Option<bool>,
     #[serde(default)]
@@ -119,6 +119,8 @@ pub struct ExecutionOutcomeCohortSummary {
     pub sample_cap_reached: bool,
     pub filled_opportunities: u64,
     pub unfilled_opportunities: u64,
+    /// Nominal unique-opportunity count. It is not dependence-adjusted and
+    /// must not be used for promotion or recommendations on its own.
     pub effective_n: f64,
     pub standard_error_quote: Option<f64>,
     pub confidence_interval_95_quote: Option<[f64; 2]>,

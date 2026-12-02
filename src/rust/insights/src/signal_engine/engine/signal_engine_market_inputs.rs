@@ -646,6 +646,7 @@ impl SignalEngine {
         if !price.is_finite() || price <= 0.0 || !size.is_finite() || size <= 0.0 {
             return;
         }
+        self.ingest_structure_trade(timestamp, price, size, is_buy, trade_id);
         // Fill short-term mark history from active trade streams when ticker
         // updates are sparse. The sampler handles cross-stream reordering.
         self.record_price_history_sample(timestamp, price);

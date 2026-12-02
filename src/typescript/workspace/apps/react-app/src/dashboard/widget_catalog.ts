@@ -2,6 +2,7 @@ import type { WorkspaceLayoutConfig } from '@workspace/ui-platform';
 
 export const DASHBOARD_WIDGET_TYPES = [
   'news',
+  'candlestick-chart',
   'positions',
   'fills',
   'pnl',
@@ -40,7 +41,7 @@ export const DASHBOARD_WIDGET_GROUPS: {
 }[] = [
   {
     label: 'Markets',
-    types: ['news'],
+    types: ['news', 'candlestick-chart'],
   },
   {
     label: 'Portfolio',
@@ -67,6 +68,7 @@ export const DEFAULT_WIDGET_TYPES: readonly DashboardWidgetType[] = [
 
 export const WIDGET_LABELS: Record<DashboardWidgetType, string> = {
   news: 'Crypto news & signals',
+  'candlestick-chart': 'Candlestick chart',
   positions: 'Orders',
   fills: 'Fills',
   pnl: 'P&L',

@@ -11,6 +11,7 @@
 @import './styles/hedging_grids.css';
 @import './styles/trade_controls.css';
 @import './styles/autotrader.css';
+@import './styles/candlestick_chart.css';
 
 /* Shared surfaces follow the layered navy treatment used across the terminal. */
 .topbar {

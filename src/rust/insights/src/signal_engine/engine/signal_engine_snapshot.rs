@@ -519,6 +519,7 @@ impl SignalEngine {
                 })
             })
             .unwrap_or_default();
+        let (candle_reversals, continuations) = self.structure_projection(now);
         Some(SignalSnapshot {
             symbol: symbol.to_owned(),
             timestamp: now,
@@ -527,6 +528,8 @@ impl SignalEngine {
             strength: (score.abs() * count as f64 / 9.0).clamp(0.0, 1.0),
             evidence_coverage: Some(count as f64 / 9.0),
             estimated_accuracy: None,
+            candle_reversals,
+            continuations,
             components,
             reasons,
             news_attribution: None,

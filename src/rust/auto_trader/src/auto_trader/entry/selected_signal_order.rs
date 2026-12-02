@@ -210,6 +210,41 @@ fn exploratory_event_key_for_signal(signal: &Signal) -> Option<String> {
     )
 }
 
+fn structure_lineage_for_decision(
+    decision: Option<&serde_json::Value>,
+    profile_id: Option<&str>,
+    profile_version: Option<u64>,
+) -> (
+    Option<strategy::StructureAttribution>,
+    Option<strategy::StructurePolicyReference>,
+) {
+    let Some(decision) = decision else {
+        return (None, None);
+    };
+    let attribution = decision
+        .get("structure_attribution")
+        .and_then(|value| serde_json::from_value::<strategy::StructureAttribution>(value.clone()).ok())
+        .filter(strategy::StructureAttribution::is_valid);
+    let policy = decision
+        .get("structure_policy_reference")
+        .and_then(|value| serde_json::from_value::<strategy::StructurePolicyReference>(value.clone()).ok())
+        .filter(|reference| {
+            let nonempty = |value: &str| !value.trim().is_empty() && value.len() <= 512;
+            let hash_valid = reference.policy_hash.strip_prefix("sha256:").is_some_and(|digest| {
+                digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+            });
+            nonempty(&reference.policy_id)
+                && hash_valid
+                && nonempty(&reference.profile_id)
+                && reference.policy_version > 0
+                && reference.profile_version > 0
+                && profile_id.zip(profile_version).is_some_and(|(id, version)| {
+                    reference.matches_profile(id, version)
+                })
+        });
+    (attribution, policy)
+}
+
 fn exploratory_event_key_for_entry(signal: &Signal, exploratory: bool) -> Option<String> {
     exploratory
         .then(|| exploratory_event_key_for_signal(signal))
@@ -804,6 +839,11 @@ async fn submit_selected_signal(
             })
             .and_then(serde_json::Value::as_u64)
             .or(learned_profile_version);
+        let (structure_attribution, structure_policy_reference) = structure_lineage_for_decision(
+            signal.strategy_decision.as_ref(),
+            profile_id.as_deref(),
+            profile_version,
+        );
         let existing_trade_id = settings
             .strategy_positions
             .get(&signal.symbol)
@@ -827,6 +867,8 @@ async fn submit_selected_signal(
             profile_id.clone(),
             profile_hash,
             profile_version,
+            structure_attribution,
+            structure_policy_reference,
             exploratory,
             existing_trade_id,
             source_episode_id,
@@ -1233,6 +1275,53 @@ fn exploratory_round_trip_fee_bps(maker_rate: f64, taker_rate: f64) -> f64 {
 #[cfg(test)]
 mod selected_signal_order_fee_tests {
     use super::*;
+
+    #[test]
+    fn entry_structure_lineage_requires_valid_attribution_and_exact_profile_reference() {
+        let mut parameters = std::collections::BTreeMap::new();
+        parameters.insert("lookback".to_owned(), 12.0);
+        let attribution = strategy::StructureAttribution {
+            schema_version: strategy::StructureAttribution::SCHEMA_VERSION.to_owned(),
+            catalogue_id: "REV-SFP".into(),
+            detector_id: "swing-failure".into(),
+            detector_version: "1".into(),
+            variant_id: "baseline".into(),
+            parameters_sha256: strategy::StructureAttribution::parameters_sha256_for(&parameters),
+            parameters: Some(parameters),
+            opportunity_cluster_id: "cluster-1".into(),
+            arm_role: "baseline".into(),
+            context: None,
+        };
+        let reference = strategy::StructurePolicyReference {
+            policy_id: "policy-1".into(),
+            policy_version: 2,
+            policy_hash: format!("sha256:{}", "0".repeat(64)),
+            profile_id: "profile-a".into(),
+            profile_version: 3,
+        };
+        let decision = serde_json::json!({
+            "structure_attribution": attribution,
+            "structure_policy_reference": reference,
+        });
+
+        let (captured_attribution, captured_policy) =
+            structure_lineage_for_decision(Some(&decision), Some("profile-a"), Some(3));
+        assert!(captured_attribution.unwrap().is_valid());
+        assert_eq!(captured_policy.unwrap().policy_id, "policy-1");
+
+        let (attribution, policy) =
+            structure_lineage_for_decision(Some(&decision), Some("profile-other"), Some(3));
+        assert!(attribution.is_some());
+        assert!(policy.is_none());
+
+        let mut invalid = decision;
+        invalid["structure_attribution"]["parameters_sha256"] =
+            serde_json::Value::String("sha256:v1:wrong".into());
+        let (attribution, _) =
+            structure_lineage_for_decision(Some(&invalid), Some("profile-a"), Some(3));
+        assert!(attribution.is_none());
+        assert_eq!(structure_lineage_for_decision(None, None, None), (None, None));
+    }
 
     #[test]
     fn execution_decision_mark_requires_exact_paper_exchange_book_lineage() {

@@ -1,0 +1,258 @@
+//! Stable research catalogue identifiers from Objective 2 of the v35.5 plan.
+//!
+//! This registry is deliberately separate from detector implementations. A
+//! registered ID without an acquisition path must remain visible as untested
+//! or explicitly unavailable; consumers must not silently omit it.
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StructureCatalogueEntry {
+    pub id: &'static str,
+    pub family: StructureCatalogueFamily,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StructureCatalogueFamily {
+    Reversal,
+    Continuation,
+    Microstructure,
+    Harmonic,
+    Classical,
+    Structural,
+    Quantitative,
+}
+
+pub const STRUCTURE_CATALOGUE: &[StructureCatalogueEntry] = &[
+    StructureCatalogueEntry {
+        id: "REV-2BAR",
+        family: StructureCatalogueFamily::Reversal,
+    },
+    StructureCatalogueEntry {
+        id: "REV-3BAR",
+        family: StructureCatalogueFamily::Reversal,
+    },
+    StructureCatalogueEntry {
+        id: "REV-PIN",
+        family: StructureCatalogueFamily::Reversal,
+    },
+    StructureCatalogueEntry {
+        id: "REV-OUTSIDE",
+        family: StructureCatalogueFamily::Reversal,
+    },
+    StructureCatalogueEntry {
+        id: "REV-TWEEZER",
+        family: StructureCatalogueFamily::Reversal,
+    },
+    StructureCatalogueEntry {
+        id: "REV-3DRIVE",
+        family: StructureCatalogueFamily::Reversal,
+    },
+    StructureCatalogueEntry {
+        id: "REV-123",
+        family: StructureCatalogueFamily::Reversal,
+    },
+    StructureCatalogueEntry {
+        id: "REV-QM",
+        family: StructureCatalogueFamily::Reversal,
+    },
+    StructureCatalogueEntry {
+        id: "REV-SFP",
+        family: StructureCatalogueFamily::Reversal,
+    },
+    StructureCatalogueEntry {
+        id: "REV-FA",
+        family: StructureCatalogueFamily::Reversal,
+    },
+    StructureCatalogueEntry {
+        id: "CONT-IB",
+        family: StructureCatalogueFamily::Continuation,
+    },
+    StructureCatalogueEntry {
+        id: "CONT-NR4",
+        family: StructureCatalogueFamily::Continuation,
+    },
+    StructureCatalogueEntry {
+        id: "NR7",
+        family: StructureCatalogueFamily::Continuation,
+    },
+    StructureCatalogueEntry {
+        id: "CONT-FAKEY",
+        family: StructureCatalogueFamily::Continuation,
+    },
+    StructureCatalogueEntry {
+        id: "CONT-BP",
+        family: StructureCatalogueFamily::Continuation,
+    },
+    StructureCatalogueEntry {
+        id: "CONT-H1H2-L1L2",
+        family: StructureCatalogueFamily::Continuation,
+    },
+    StructureCatalogueEntry {
+        id: "CONT-MICRO-DB",
+        family: StructureCatalogueFamily::Continuation,
+    },
+    StructureCatalogueEntry {
+        id: "CONT-MICRO-CHANNEL",
+        family: StructureCatalogueFamily::Continuation,
+    },
+    StructureCatalogueEntry {
+        id: "CONT-3BAR",
+        family: StructureCatalogueFamily::Continuation,
+    },
+    StructureCatalogueEntry {
+        id: "CONT-SQUEEZE",
+        family: StructureCatalogueFamily::Continuation,
+    },
+    StructureCatalogueEntry {
+        id: "CONT-STAIR",
+        family: StructureCatalogueFamily::Continuation,
+    },
+    StructureCatalogueEntry {
+        id: "MICRO-SWEEP",
+        family: StructureCatalogueFamily::Microstructure,
+    },
+    StructureCatalogueEntry {
+        id: "MICRO-ABSORB",
+        family: StructureCatalogueFamily::Microstructure,
+    },
+    StructureCatalogueEntry {
+        id: "MICRO-DELTA-DIV",
+        family: StructureCatalogueFamily::Microstructure,
+    },
+    StructureCatalogueEntry {
+        id: "MICRO-REFILL",
+        family: StructureCatalogueFamily::Microstructure,
+    },
+    StructureCatalogueEntry {
+        id: "MICRO-VACUUM",
+        family: StructureCatalogueFamily::Microstructure,
+    },
+    StructureCatalogueEntry {
+        id: "MICRO-TRAP",
+        family: StructureCatalogueFamily::Microstructure,
+    },
+    StructureCatalogueEntry {
+        id: "MICRO-FVG",
+        family: StructureCatalogueFamily::Microstructure,
+    },
+    StructureCatalogueEntry {
+        id: "MICRO-OB",
+        family: StructureCatalogueFamily::Microstructure,
+    },
+    StructureCatalogueEntry {
+        id: "MICRO-VWAP-DEV",
+        family: StructureCatalogueFamily::Microstructure,
+    },
+    StructureCatalogueEntry {
+        id: "HARM-GARTLEY",
+        family: StructureCatalogueFamily::Harmonic,
+    },
+    StructureCatalogueEntry {
+        id: "HARM-BAT",
+        family: StructureCatalogueFamily::Harmonic,
+    },
+    StructureCatalogueEntry {
+        id: "HARM-BUTTERFLY",
+        family: StructureCatalogueFamily::Harmonic,
+    },
+    StructureCatalogueEntry {
+        id: "HARM-CRAB",
+        family: StructureCatalogueFamily::Harmonic,
+    },
+    StructureCatalogueEntry {
+        id: "HARM-DEEP-CRAB",
+        family: StructureCatalogueFamily::Harmonic,
+    },
+    StructureCatalogueEntry {
+        id: "HARM-CYPHER",
+        family: StructureCatalogueFamily::Harmonic,
+    },
+    StructureCatalogueEntry {
+        id: "HARM-ABCD",
+        family: StructureCatalogueFamily::Harmonic,
+    },
+    StructureCatalogueEntry {
+        id: "HARM-SHARK",
+        family: StructureCatalogueFamily::Harmonic,
+    },
+    StructureCatalogueEntry {
+        id: "HARM-5ZERO",
+        family: StructureCatalogueFamily::Harmonic,
+    },
+    StructureCatalogueEntry {
+        id: "HARM-3DRIVE",
+        family: StructureCatalogueFamily::Harmonic,
+    },
+    StructureCatalogueEntry {
+        id: "CLASS-CUP",
+        family: StructureCatalogueFamily::Classical,
+    },
+    StructureCatalogueEntry {
+        id: "STRUCT-BREAKER",
+        family: StructureCatalogueFamily::Structural,
+    },
+    StructureCatalogueEntry {
+        id: "STRUCT-SPRING",
+        family: StructureCatalogueFamily::Structural,
+    },
+    StructureCatalogueEntry {
+        id: "UPTHRUST",
+        family: StructureCatalogueFamily::Structural,
+    },
+    StructureCatalogueEntry {
+        id: "STRUCT-TURTLE",
+        family: StructureCatalogueFamily::Structural,
+    },
+    StructureCatalogueEntry {
+        id: "QUANT-BBKC",
+        family: StructureCatalogueFamily::Quantitative,
+    },
+    StructureCatalogueEntry {
+        id: "QUANT-ORB",
+        family: StructureCatalogueFamily::Quantitative,
+    },
+    StructureCatalogueEntry {
+        id: "QUANT-DONCHIAN",
+        family: StructureCatalogueFamily::Quantitative,
+    },
+    StructureCatalogueEntry {
+        id: "QUANT-DIV",
+        family: StructureCatalogueFamily::Quantitative,
+    },
+    StructureCatalogueEntry {
+        id: "QUANT-CLIMAX",
+        family: StructureCatalogueFamily::Quantitative,
+    },
+    StructureCatalogueEntry {
+        id: "QUANT-ZREV",
+        family: StructureCatalogueFamily::Quantitative,
+    },
+    StructureCatalogueEntry {
+        id: "QUANT-REGIME",
+        family: StructureCatalogueFamily::Quantitative,
+    },
+];
+
+pub fn structure_catalogue_entry(id: &str) -> Option<&'static StructureCatalogueEntry> {
+    STRUCTURE_CATALOGUE.iter().find(|entry| entry.id == id)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn catalogue_ids_are_stable_and_unique() {
+        let unique = STRUCTURE_CATALOGUE
+            .iter()
+            .map(|entry| entry.id)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(STRUCTURE_CATALOGUE.len(), 52);
+        assert_eq!(unique.len(), STRUCTURE_CATALOGUE.len());
+        assert_eq!(
+            structure_catalogue_entry("REV-SFP").map(|entry| entry.family),
+            Some(StructureCatalogueFamily::Reversal)
+        );
+        assert!(structure_catalogue_entry("UNKNOWN-PATTERN").is_none());
+    }
+}

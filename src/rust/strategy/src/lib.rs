@@ -17,6 +17,7 @@ pub mod parameter_profiles;
 mod parameter_scouting;
 pub mod parameter_types;
 pub mod scout_work;
+pub mod structure_catalogue;
 pub use parameter_scouting::{
     ParameterVariantsRequest, StrategyEvidenceCandidate, combination_context, combination_key,
     next_parameter_combination, next_parameter_probe, parse_combination, probe_id,
@@ -38,9 +39,9 @@ pub use input::{
     StrategyInputLike, StrategyMarketSignal, StrategySignal, StrategySpecificSignal,
     StrategyWalkForwardCoverage, StrategyWalkForwardEstimator, StrategyWalkForwardEvidence,
     StrategyWalkForwardEvidenceScope, StrategyWalkForwardValidationLineage,
-    StrategyWalkForwardValidationStatus, WindowedSignalValue, classify_live_market_state,
-    market_regime, prepare_live_strategy_signal, regime_conditioned_parameter_value,
-    strategy_parameter_value,
+    StrategyWalkForwardValidationStatus, StructureContinuationProjection,
+    StructureReversalProjection, WindowedSignalValue, classify_live_market_state, market_regime,
+    prepare_live_strategy_signal, regime_conditioned_parameter_value, strategy_parameter_value,
 };
 pub use live_evaluation::{
     DatedCarryScanUpdate, DatedCarrySettlementUpdate, LIVE_EVALUATION_CONTRACT_VERSION,
@@ -1229,6 +1230,8 @@ mod strategy_signal_contract_tests {
                         strategy_candidate: true,
                         strategy: Some(strategy.as_str().into()),
                         market_regime: Some("trend".into()),
+                        candle_reversals: Vec::new(),
+                        continuations: Vec::new(),
                         ..Default::default()
                     };
                     match strategy {
@@ -1303,6 +1306,8 @@ mod strategy_signal_contract_tests {
                     strategy_candidate: true,
                     strategy: Some(strategy.as_str().into()),
                     market_regime: Some("trend".into()),
+                    candle_reversals: Vec::new(),
+                    continuations: Vec::new(),
                     ..Default::default()
                 };
                 match strategy {
@@ -1355,6 +1360,8 @@ mod strategy_signal_contract_tests {
                 strategy: Some(strategy.as_str().into()),
                 range_location: Some(0.12),
                 ranging_probability: Some(0.70),
+                candle_reversals: Vec::new(),
+                continuations: Vec::new(),
                 ..Default::default()
             };
             assert_eq!(
@@ -1478,6 +1485,8 @@ mod strategy_signal_contract_tests {
                     strategy: Some(strategy.as_str().into()),
                     range_location: Some(location),
                     ranging_probability: Some(probability),
+                    candle_reversals: Vec::new(),
+                    continuations: Vec::new(),
                     ..Default::default()
                 };
                 assert_eq!(
@@ -1567,6 +1576,8 @@ mod strategy_signal_contract_tests {
                 market_state: None,
                 news_attribution: None,
                 entry_gate: None,
+                candle_reversals: Vec::new(),
+                continuations: Vec::new(),
             };
             let input = StrategySignal::entry(&signal, &parameters);
             assert_eq!(
@@ -1716,6 +1727,8 @@ mod strategy_signal_contract_tests {
                 market_state: None,
                 news_attribution: None,
                 entry_gate: None,
+                candle_reversals: Vec::new(),
+                continuations: Vec::new(),
             };
             let parameters = BTreeMap::from([
                 (parameter.as_str().to_owned(), threshold),
@@ -1768,6 +1781,8 @@ mod strategy_signal_contract_tests {
             market_state: None,
             news_attribution: None,
             entry_gate: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
         };
         let strength_input = StrategySignal::entry(&strength_signal, &parameters);
         let strength = Strategy::LiveMomentum
@@ -1784,6 +1799,8 @@ mod strategy_signal_contract_tests {
             strength: 1.0,
             ranging_probability: Some(0.35),
             range_location: Some(0.05),
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
             ..strength_signal
         };
         let range_input = StrategySignal::entry(&range_signal, &parameters);
@@ -1855,6 +1872,8 @@ mod strategy_signal_contract_tests {
                 market_state: None,
                 news_attribution: None,
                 entry_gate: None,
+                candle_reversals: Vec::new(),
+                continuations: Vec::new(),
             };
         let measure = |strategy: Strategy, signal: &Signal, gate_id: &str| {
             let input = StrategySignal::entry(signal, &parameters);
@@ -2018,6 +2037,8 @@ mod strategy_signal_contract_tests {
             market_state: None,
             news_attribution: None,
             entry_gate: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
         };
         let measurement = |strategy: Strategy, signal: &Signal, gate_id: &str| {
             let input = StrategySignal::entry(signal, &parameters);
@@ -2137,6 +2158,8 @@ mod strategy_signal_contract_tests {
             market_state: None,
             news_attribution: None,
             entry_gate: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
         };
         let parameters = strategy
             .parameter_specs()
@@ -2185,6 +2208,8 @@ mod strategy_signal_contract_tests {
             market_state: None,
             news_attribution: None,
             entry_gate: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
         };
         let mut parameters = strategy
             .parameter_specs()

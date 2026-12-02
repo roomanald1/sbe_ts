@@ -3720,6 +3720,25 @@ fn parameter_keys(outcome: &ScoutOutcomeRequest) -> Option<BTreeMap<String, f64>
 fn validate_scout_outcome(
     outcome: &ScoutOutcomeRequest,
 ) -> Result<BTreeMap<String, f64>, (StatusCode, String)> {
+    if outcome
+        .structure_attribution
+        .as_ref()
+        .is_some_and(|attribution| !attribution.is_valid())
+        || outcome.structure_policy_reference.as_ref().is_some_and(|reference| {
+            outcome
+                .source_profile_id
+                .as_deref()
+                .zip(outcome.source_profile_version)
+                .is_none_or(|(profile_id, profile_version)| {
+                    !reference.matches_profile(profile_id, profile_version)
+                })
+        })
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Invalid Scout structure attribution or policy reference".into(),
+        ));
+    }
     let profile_symbol = outcome
         .scout_parameter_profile_symbol
         .as_deref()
@@ -3938,6 +3957,9 @@ fn outcome_event(outcome: &ScoutOutcomeRequest, tested: &BTreeMap<String, f64>) 
                 .strip_prefix("horizon-")
                 .and_then(|seconds| seconds.parse::<u64>().ok())
         }),
+        structure_attribution: outcome.structure_attribution.clone(),
+        structure_policy_reference: outcome.structure_policy_reference.clone(),
+        structure_evidence_disposition: outcome.structure_evidence_disposition.clone(),
         profile_id: strategies::profile_id(profile_symbol, &outcome.strategy, &parameters),
         parameters,
         baseline_parameters: BTreeMap::new(),
@@ -4020,6 +4042,10 @@ fn paired_event(
         || baseline.market_regime != variant.market_regime
         || !(same_insight_source || same_dated_carry_source)
         || baseline.learning_context != variant.learning_context
+        || !same_structure_attribution(
+            baseline.structure_attribution.as_ref(),
+            variant.structure_attribution.as_ref(),
+        )
         || baseline
             .signal_timestamp_ms
             .abs_diff(variant.signal_timestamp_ms)
@@ -4056,6 +4082,10 @@ fn paired_event(
         .and_then(|seconds| seconds.parse::<u64>().ok());
     if baseline.source_profile_id != variant.source_profile_id
         || baseline.source_profile_version != variant.source_profile_version
+        || !same_structure_attribution(
+            baseline.structure_attribution.as_ref(),
+            variant.structure_attribution.as_ref(),
+        )
     {
         return None;
     }
@@ -4081,6 +4111,9 @@ fn paired_event(
         source_profile_id: baseline.source_profile_id.clone(),
         source_profile_version: baseline.source_profile_version,
         horizon_seconds,
+        structure_attribution: variant.structure_attribution.clone(),
+        structure_policy_reference: variant.structure_policy_reference.clone(),
+        structure_evidence_disposition: variant.structure_evidence_disposition.clone(),
         profile_id: strategies::profile_id(profile_symbol, &variant.strategy, &parameters),
         parameters,
         baseline_parameters,
@@ -4091,6 +4124,61 @@ fn paired_event(
         specs,
         net_return_percent: variant.net_return_percent - baseline.net_return_percent,
     })
+}
+
+fn same_structure_attribution(
+    baseline: Option<&strategies::StructureAttribution>,
+    variant: Option<&strategies::StructureAttribution>,
+) -> bool {
+    match (baseline, variant) {
+        (None, None) => true,
+        (Some(baseline), Some(variant)) => {
+            baseline.schema_version == variant.schema_version
+                && baseline.catalogue_id == variant.catalogue_id
+                && baseline.detector_id == variant.detector_id
+                && baseline.detector_version == variant.detector_version
+                && baseline.variant_id == variant.variant_id
+                && baseline.parameters_sha256 == variant.parameters_sha256
+                && baseline.parameters == variant.parameters
+                && baseline.opportunity_cluster_id == variant.opportunity_cluster_id
+                && baseline.context == variant.context
+                && baseline.is_valid()
+                && variant.is_valid()
+                && baseline.arm_role == "baseline"
+                && matches!(variant.arm_role.as_str(), "context" | "confirmation" | "abstain")
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod structure_attribution_pair_tests {
+    use super::*;
+
+    fn attribution(arm_role: &str, opportunity_cluster_id: &str) -> strategies::StructureAttribution {
+        strategies::StructureAttribution {
+            schema_version: strategies::StructureAttribution::SCHEMA_VERSION.into(),
+            catalogue_id: "REV-SFP".into(),
+            detector_id: "sfp".into(),
+            detector_version: "v1".into(),
+            variant_id: "reclaim-close".into(),
+            parameters_sha256: format!("sha256:{}", "a".repeat(64)),
+            parameters: None,
+            opportunity_cluster_id: opportunity_cluster_id.into(),
+            arm_role: arm_role.into(),
+            context: None,
+        }
+    }
+
+    #[test]
+    fn structure_pair_requires_exact_cluster_and_catalogue_identity() {
+        let baseline = attribution("baseline", "cluster-a");
+        let candidate = attribution("context", "cluster-a");
+        let other = attribution("context", "cluster-b");
+        assert!(same_structure_attribution(Some(&baseline), Some(&candidate)));
+        assert!(!same_structure_attribution(Some(&baseline), Some(&other)));
+        assert!(!same_structure_attribution(Some(&baseline), None));
+    }
 }
 
 fn parse_legacy_learning_key(key: &str) -> Option<(String, String, String, f64)> {

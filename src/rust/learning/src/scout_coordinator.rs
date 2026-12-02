@@ -3588,8 +3588,35 @@ impl ScoutCoordinator {
                 if certificate_changed {
                     existing["certificates"] = serde_json::json!(incoming_certificates);
                 }
+                let incoming_structure_coverage = replay["structureCatalogueCoverage"].clone();
+                let structure_coverage_changed = if existing["structureCatalogueCoverage"].is_null()
+                    && !incoming_structure_coverage.is_null()
+                {
+                    existing["structureCatalogueCoverage"] = incoming_structure_coverage;
+                    true
+                } else if !incoming_structure_coverage.is_null()
+                    && existing["structureCatalogueCoverage"] != incoming_structure_coverage
+                {
+                    anyhow::bail!("immutable Scout structure coverage changed for existing run");
+                } else {
+                    false
+                };
+                let incoming_structure_assessments = replay["structurePolicyAssessments"].clone();
+                let structure_assessments_changed = if existing["structurePolicyAssessments"].is_null()
+                    && incoming_structure_assessments.is_array()
+                {
+                    existing["structurePolicyAssessments"] = incoming_structure_assessments;
+                    existing["structurePolicyAssessmentsTruncated"] = replay["structurePolicyAssessmentsTruncated"].clone();
+                    true
+                } else if incoming_structure_assessments.is_array()
+                    && existing["structurePolicyAssessments"] != incoming_structure_assessments
+                {
+                    anyhow::bail!("immutable Scout structure assessments changed for existing run");
+                } else {
+                    false
+                };
                 if existing["exactProfileSourceCoverage"] == replay["exactProfileSourceCoverage"] {
-                    certificate_changed
+                    certificate_changed || structure_coverage_changed || structure_assessments_changed
                 } else {
                     existing["exactProfileSourceCoverage"] =
                         replay["exactProfileSourceCoverage"].clone();
@@ -3618,6 +3645,9 @@ impl ScoutCoordinator {
                 "dependenceAwareInference": replay["dependenceAwareInference"],
                 "rollingOrigin": replay["rollingOrigin"],
                 "certificates": replay["certificates"].as_array().cloned().unwrap_or_default(),
+                "structureCatalogueCoverage": replay["structureCatalogueCoverage"],
+                "structurePolicyAssessments": replay["structurePolicyAssessments"],
+                "structurePolicyAssessmentsTruncated": replay["structurePolicyAssessmentsTruncated"],
             }),
         );
         const MAX_PERSISTED_SCOUT_REPLAY_RUNS: usize = 32;
@@ -4677,6 +4707,9 @@ fn copy_structure_attribution(
     if let Some(disposition) = signal["structure_evidence_disposition"].as_str() {
         candidate["structure_evidence_disposition"] = serde_json::json!(disposition);
     }
+    if signal["structure_policy_reference"].is_object() {
+        candidate["structure_policy_reference"] = signal["structure_policy_reference"].clone();
+    }
     candidate
 }
 
@@ -5300,6 +5333,9 @@ mod tests {
             comparison: strategy::ScoutComparisonMetadata::Independent,
             specs: Vec::new(),
             net_return_percent: 0.1,
+            structure_attribution: None,
+            structure_policy_reference: None,
+            structure_evidence_disposition: None,
         };
         let accepted = serde_json::json!({"accepted":true,"duplicate":false});
         assert!(ScoutCoordinator::should_schedule_source_replay(
@@ -5380,6 +5416,9 @@ mod tests {
             comparison: strategy::ScoutComparisonMetadata::Independent,
             specs: Vec::new(),
             net_return_percent: 0.1,
+            structure_attribution: None,
+            structure_policy_reference: None,
+            structure_evidence_disposition: None,
         };
         let payload = serde_json::to_value(&event).unwrap();
         let result = coordinator
@@ -5613,6 +5652,9 @@ mod tests {
             comparison: strategy::ScoutComparisonMetadata::Independent,
             specs: Vec::new(),
             net_return_percent: 0.1,
+            structure_attribution: None,
+            structure_policy_reference: None,
+            structure_evidence_disposition: None,
         };
         let feedback = coordinator
             .local_route(ScoutCoordinatorRouteCommand {
@@ -5741,6 +5783,7 @@ mod tests {
                 "strategy_decision":{"strategy_parameters":{"minimum_momentum":0.5}}
             }),
             &profile,
+            &serde_json::json!({}),
         );
         assert_eq!(
             candidate["source_insight_event_id"],
@@ -6444,13 +6487,19 @@ mod tests {
             "exactProfileSourceCoverage":{
                 "schemaVersion":1,
                 "cohorts":[{"profileId":"profile-1","profileVersion":3,"historyCoverage":"partial","costCoverage":"partial","searchFamilyCoverage":"unknown"}]
-            }
+            },
+            "structureCatalogueCoverage":{"registry_count":52,"catalogue":[]},
+            "structurePolicyAssessments":[{"profile_id":"profile-1","profile_version":3,"disposition":"incomplete"}],
+            "structurePolicyAssessmentsTruncated":false
         });
         coordinator.persist_scout_replay_run(&replay).await.unwrap();
         let state = crate::load_state(&path).unwrap();
         let run = &state.scout_replay_runs["scout-replay-v1-fnv1a64:test"];
         assert_eq!(run["configHash"], "fnv1a64:config");
         assert_eq!(run["datasetHash"], "fnv1a64:test");
+        assert_eq!(run["structureCatalogueCoverage"]["registry_count"], 52);
+        assert_eq!(run["structurePolicyAssessments"][0]["profile_id"], "profile-1");
+        assert_eq!(run["structurePolicyAssessmentsTruncated"], false);
         assert_eq!(
             run["rollingOrigin"]["folds"][0]["evaluationPairIds"][0],
             "pair-1"
@@ -7010,6 +7059,9 @@ mod tests {
             execution_learning: BTreeMap::new(),
             scout_parameter_variants: Vec::new(),
             exit_protection_policies: Vec::new(),
+            structure_policies: Vec::new(),
+            structure_policy_assessments: Vec::new(),
+            structure_policy_assessments_truncated: false,
             exit_policy_assessments: vec![
                 strategy::LearnedExitPolicyAssessment {
                     symbol: "BTC-USDT".into(),
@@ -7945,6 +7997,9 @@ mod tests {
                 comparison: strategy::ScoutComparisonMetadata::Independent,
                 specs: Vec::new(),
                 net_return_percent: 0.1,
+                structure_attribution: None,
+                structure_policy_reference: None,
+                structure_evidence_disposition: None,
             };
             let accepted = crate::accept_learning_feedback(
                 axum::extract::State(coordinator.state.clone()),
@@ -8130,11 +8185,13 @@ mod tests {
         });
         let source = serde_json::json!({
             "structure_attribution": attribution,
-            "structure_evidence_disposition":"untested"
+            "structure_evidence_disposition":"untested",
+            "structure_policy_reference":{"policy_id":"structure-policy:rev-sfp","policy_version":2,"policy_hash":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb","profile_id":"profile-1","profile_version":4}
         });
         let candidate = copy_structure_attribution(serde_json::json!({"direction":"long"}), &source);
         assert_eq!(candidate["structure_attribution"], source["structure_attribution"]);
         assert_eq!(candidate["structure_evidence_disposition"], "untested");
+        assert_eq!(candidate["structure_policy_reference"], source["structure_policy_reference"]);
         assert_eq!(candidate["direction"], "long");
     }
 

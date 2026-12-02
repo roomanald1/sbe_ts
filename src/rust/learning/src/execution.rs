@@ -376,7 +376,7 @@ fn record_execution_cohort_coverage(
                 summary.uncertainty_status = if n < MIN_EXECUTION_MARKOUT_SAMPLES_FOR_UNCERTAINTY {
                     "sparse_samples".to_owned()
                 } else {
-                    "normal_approximation_95pct".to_owned()
+                    "nominal_normal_approximation_95pct_independence_unadjusted".to_owned()
                 };
             } else {
                 summary.sample_cap_reached = true;
@@ -492,22 +492,9 @@ fn validated_fill_quantities(
     let mut total_quantity = 0.0;
     let mut entry_notional = 0.0;
     for row in &event.per_fill_fee_evidence {
-        let source = &row["source_fill"];
-        let fill_id = row["fill_id"].as_str()?;
-        let quantity = source["quantity"].as_f64()?;
-        let price = source["execution_price"].as_f64()?;
-        if !fill_id.starts_with("pm-fill:v1:")
-            || !fill_ids.insert(fill_id.to_owned())
-            || row["opportunity_id"].as_str() != Some(opportunity_id)
-            || row["execution_order_id"].as_str() != Some(execution_order_id)
-            || source["symbol"].as_str() != Some(symbol)
-            || source["side"].as_str() != Some(side)
-            || source["parent_order_id"].as_str() != Some(opportunity_id)
-            || !quantity.is_finite()
-            || quantity <= 0.0
-            || !price.is_finite()
-            || price <= 0.0
-        {
+        let (fill_id, quantity, price) =
+            settled_fill_evidence(row, opportunity_id, execution_order_id, symbol, side)?;
+        if !fill_ids.insert(fill_id) {
             return None;
         }
         total_quantity += quantity;
@@ -517,6 +504,74 @@ fn validated_fill_quantities(
         && entry_notional.is_finite()
         && (total_quantity - filled).abs() <= 1e-9 * filled.max(1.0))
     .then_some((entry_notional, total_quantity))
+}
+
+fn settled_fill_evidence(
+    row: &serde_json::Value,
+    opportunity_id: &str,
+    execution_order_id: &str,
+    symbol: &str,
+    side: &str,
+) -> Option<(String, f64, f64)> {
+    let source = &row["source_fill"];
+    let fill_id = row["fill_id"].as_str()?;
+    let settled_id = row["settled_pex_fill_id"].as_str()?;
+    let quantity = source["quantity"].as_f64()?;
+    let price = source["execution_price"].as_f64()?;
+    let receipt_identity = &row["source_receipt_identity"];
+    let receipt = &receipt_identity["settlement_receipt"];
+    let settlement = &receipt["event"];
+    if !fill_id.starts_with("pm-fill:v1:")
+        || row["opportunity_id"].as_str() != Some(opportunity_id)
+        || row["execution_order_id"].as_str() != Some(execution_order_id)
+        || source["symbol"].as_str() != Some(symbol)
+        || source["side"].as_str() != Some(side)
+        || source["parent_order_id"].as_str() != Some(opportunity_id)
+        || !quantity.is_finite()
+        || quantity <= 0.0
+        || !price.is_finite()
+        || price <= 0.0
+        || row["autotrader_order_timestamp"].as_u64().is_none()
+        || receipt["source_system"].as_str() != Some("paper_exchange_simulator")
+        || receipt["source_epoch"].as_str().is_none_or(str::is_empty)
+        || receipt["local_cursor"]
+            .as_u64()
+            .is_none_or(|value| value == 0)
+        || receipt["source_record_id"].as_str() != Some(settled_id)
+        || receipt["source_timestamp_utc_ms"].as_u64()
+            != settlement["source_timestamp_utc_ms"].as_u64()
+        || settlement["source_system"].as_str() != receipt["source_system"].as_str()
+        || settlement["source_epoch"].as_str() != receipt["source_epoch"].as_str()
+        || settlement["source_cursor"].as_u64() != receipt["provider_cursor"].as_u64()
+        || receipt["provider_cursor"].as_u64() != source["paper_exchange_source_cursor"].as_u64()
+        || row["paper_exchange_execution_id"].as_str()
+            != source["paper_exchange_execution_id"].as_str()
+        || settlement["event_type"].as_str() != Some("settled_execution")
+        || settlement["source_record_id"].as_str() != Some(settled_id)
+        || settlement["execution_id"].as_str() != source["paper_exchange_execution_id"].as_str()
+        || receipt_identity["execution_id"].as_str()
+            != source["paper_exchange_execution_id"].as_str()
+        || receipt_identity["source_schema_version"].as_str()
+            != source["paper_exchange_schema_version"].as_str()
+        || receipt_identity["source_epoch"].as_str()
+            != source["paper_exchange_source_epoch"].as_str()
+        || receipt_identity["source_cursor"].as_u64()
+            != source["paper_exchange_source_cursor"].as_u64()
+        || receipt_identity["request_fingerprint"].as_str()
+            != source["paper_exchange_request_fingerprint"].as_str()
+        || settlement["order_id"].as_str() != Some(opportunity_id)
+        || settlement["symbol"].as_str() != Some(symbol)
+        || settlement["side"].as_str() != Some(side)
+        || settlement["quantity"]
+            .as_f64()
+            .is_none_or(|value| !same_finite(value, quantity))
+        || settlement["price"]
+            .as_f64()
+            .is_none_or(|value| !same_finite(value, price))
+    {
+        return None;
+    }
+    Some((fill_id.to_owned(), quantity, price))
 }
 
 fn validated_quote_entry_fees(
@@ -542,43 +597,79 @@ fn validated_quote_entry_fees(
     for row in &event.per_fill_fee_evidence {
         let source = &row["source_fill"];
         let fee = row["fee_amount"].as_f64()?;
-        let quantity = source["quantity"].as_f64()?;
-        let price = source["execution_price"].as_f64()?;
-        let fill_id = row["fill_id"].as_str()?;
+        let fee_currency = row["fee_currency"].as_str()?;
+        let (fill_id, quantity, _price) =
+            settled_fill_evidence(row, opportunity_id, execution_order_id, symbol, side)?;
         let settled_id = row["settled_pex_fill_id"].as_str()?;
         let receipt = &row["source_receipt_identity"]["settlement_receipt"];
+        let settlement = &receipt["event"];
         let fee_schedule = &row["fee_schedule_event"];
         let schedule_receipt = &row["source_receipt_identity"]["fee_schedule_receipt"];
         let schedule_receipt_event = &schedule_receipt["event"];
+        let fill_timestamp = source["timestamp"].as_u64()?;
+        let schedule_effective_from = fee_schedule["effective_from_utc_ms"].as_u64()?;
+        let schedule_effective_to = fee_schedule["effective_to_utc_ms"].as_u64();
         if row["fee_known"].as_bool() != Some(true)
             || row["cost_data_complete"].as_bool() != Some(true)
             || row["quote_currency"].as_str() != Some(quote_currency)
             || row["fee_currency"].as_str() != Some(quote_currency)
-            || row["opportunity_id"].as_str() != Some(opportunity_id)
-            || row["execution_order_id"].as_str() != Some(execution_order_id)
-            || source["symbol"].as_str() != Some(symbol)
-            || source["side"].as_str() != Some(side)
-            || source["parent_order_id"].as_str() != Some(opportunity_id)
-            || !quantity.is_finite()
-            || quantity <= 0.0
-            || !price.is_finite()
-            || price <= 0.0
             || !fee.is_finite()
             || !fill_ids.insert(fill_id.to_owned())
             || !settled_ids.insert(settled_id.to_owned())
-            || !fill_id.starts_with("pm-fill:v1:")
-            || row["autotrader_order_timestamp"].as_u64().is_none()
-            || receipt["source_system"].as_str() != Some("paper_exchange_simulator")
-            || receipt["source_record_id"].as_str() != Some(settled_id)
-            || receipt["provider_cursor"].as_u64()
+            || settlement["fee"]
+                .as_f64()
+                .is_none_or(|value| !same_finite(value, fee))
+            || fee_currency != quote_currency
+            || settlement["fee_currency"].as_str() != Some(fee_currency)
+            || settlement["fee_schedule_id"].as_str()
+                != source["paper_exchange_fee_schedule_id"].as_str()
+            || settlement["fee_schedule_version"].as_str()
+                != source["paper_exchange_fee_schedule_version"].as_str()
+            || row["source_receipt_identity"]["source_epoch"].as_str()
+                != source["paper_exchange_source_epoch"].as_str()
+            || row["source_receipt_identity"]["source_cursor"].as_u64()
                 != source["paper_exchange_source_cursor"].as_u64()
+            || row["source_receipt_identity"]["request_fingerprint"].as_str()
+                != source["paper_exchange_request_fingerprint"].as_str()
+            || row["source_receipt_identity"]["execution_id"].as_str()
+                != source["paper_exchange_execution_id"].as_str()
             || fee_schedule["event_type"].as_str() != Some("fee_schedule")
             || schedule_receipt_event != fee_schedule
+            || schedule_receipt["source_system"].as_str() != fee_schedule["source_system"].as_str()
+            || schedule_receipt["source_epoch"]
+                .as_str()
+                .is_none_or(str::is_empty)
+            || schedule_receipt["source_epoch"].as_str() != fee_schedule["source_epoch"].as_str()
+            || schedule_receipt["local_cursor"]
+                .as_u64()
+                .is_none_or(|value| value == 0)
+            || schedule_receipt["source_record_id"].as_str()
+                != fee_schedule["source_record_id"].as_str()
+            || schedule_receipt["provider_cursor"].as_u64()
+                != fee_schedule["source_cursor"].as_u64()
+            || schedule_receipt["source_timestamp_utc_ms"].as_u64()
+                != fee_schedule["source_timestamp_utc_ms"].as_u64()
+            || fee_schedule["source_system"].as_str()
+                != Some("paper_exchange_simulator_configuration")
+            || fee_schedule["source_epoch"]
+                .as_str()
+                .is_none_or(str::is_empty)
+            || fee_schedule["source_cursor"]
+                .as_u64()
+                .is_none_or(|value| value == 0)
+            || fee_schedule["source_record_id"]
+                .as_str()
+                .is_none_or(str::is_empty)
             || fee_schedule["symbol"].as_str() != Some(symbol)
             || fee_schedule["fee_schedule_id"].as_str()
                 != source["paper_exchange_fee_schedule_id"].as_str()
             || fee_schedule["fee_schedule_version"].as_str()
                 != source["paper_exchange_fee_schedule_version"].as_str()
+            || settlement["fee_schedule_id"].as_str() != fee_schedule["fee_schedule_id"].as_str()
+            || settlement["fee_schedule_version"].as_str()
+                != fee_schedule["fee_schedule_version"].as_str()
+            || fill_timestamp < schedule_effective_from
+            || schedule_effective_to.is_some_and(|end| fill_timestamp >= end)
         {
             return None;
         }
@@ -589,6 +680,12 @@ fn validated_quote_entry_fees(
         && (total_quantity - filled).abs() <= 1e-9 * filled.max(1.0)
         && fee_total.is_finite())
     .then_some(fee_total)
+}
+
+fn same_finite(left: f64, right: f64) -> bool {
+    left.is_finite()
+        && right.is_finite()
+        && (left - right).abs() <= 1e-9 * left.abs().max(right.abs()).max(1.0)
 }
 
 fn valid_execution_horizon_marks(event: &ExecutionOutcomeEvent) -> bool {
@@ -616,6 +713,7 @@ fn valid_execution_horizon_marks(event: &ExecutionOutcomeEvent) -> bool {
     };
     valid(decision)
         && valid(outcome)
+        && event.horizon_ms == Some(5_000)
         && decision.symbol == outcome.symbol
         && decision.source_epoch == outcome.source_epoch
         && outcome.source_cursor > decision.source_cursor
@@ -629,9 +727,9 @@ fn valid_execution_horizon_marks(event: &ExecutionOutcomeEvent) -> bool {
 }
 
 fn eligible_execution_outcome(_event: &ExecutionOutcomeEvent) -> bool {
-    // The current producer contract has no authoritative per-order
-    // quote-currency fee total or distinct actual/missed/avoided net outcome.
-    // Marks and completeness flags alone cannot be promoted into a return.
+    // Execution markouts are exposed as bounded research evidence only. They
+    // do not alter legacy execution-profile learning until a validated policy
+    // consumer explicitly uses these exact-profile cohorts.
     false
 }
 
@@ -928,18 +1026,48 @@ mod tests {
         event.after_cost_status = Some(strategy::ExecutionAfterCostStatus::Complete);
         let schedule = serde_json::json!({
             "event_type":"fee_schedule",
+            "source_system":"paper_exchange_simulator_configuration",
+            "source_epoch":"fee-epoch-1",
+            "source_cursor":10,
+            "source_record_id":"schedule-event-1",
+            "source_timestamp_utc_ms":event.observed_at_ms,
             "symbol":"BTC-USDT",
+            "fee_schedule_id":"schedule-1",
+            "fee_schedule_version":"v1",
+            "effective_from_utc_ms":1,
+            "effective_to_utc_ms":null,
+            "maker_rate":0.001,
+            "taker_rate":0.001
+        });
+        let settlement_event = serde_json::json!({
+            "event_type":"settled_execution",
+            "source_system":"paper_exchange_simulator",
+            "source_epoch":"financial-epoch-1",
+            "source_cursor":7,
+            "source_record_id":"settled-fill-1",
+            "source_timestamp_utc_ms":event.observed_at_ms,
+            "execution_id":"paper-match-7",
+            "order_id":"opportunity-1",
+            "symbol":"BTC-USDT",
+            "side":"buy",
+            "quantity":1.0,
+            "price":50002.0,
+            "fee":-50.002,
+            "fee_currency":"USDT",
             "fee_schedule_id":"schedule-1",
             "fee_schedule_version":"v1"
         });
         let settlement_receipt = serde_json::json!({
+            "local_cursor":100,
             "source_system":"paper_exchange_simulator",
             "source_epoch":"financial-epoch-1",
             "source_record_id":"settled-fill-1",
             "provider_cursor":7,
-            "source_timestamp_utc_ms":event.observed_at_ms
+            "source_timestamp_utc_ms":event.observed_at_ms,
+            "event":settlement_event
         });
         let fee_schedule_receipt = serde_json::json!({
+            "local_cursor":90,
             "source_system":"paper_exchange_simulator_configuration",
             "source_epoch":"fee-epoch-1",
             "source_record_id":"schedule-event-1",
@@ -951,6 +1079,7 @@ mod tests {
         event.per_fill_fee_evidence = vec![serde_json::json!({
             "fill_id":"pm-fill:v1:pm-epoch-1:7",
             "settled_pex_fill_id":"settled-fill-1",
+            "paper_exchange_execution_id":"paper-match-7",
             "opportunity_id":"opportunity-1",
             "execution_order_id":"execution-order-1",
             "autotrader_order_timestamp":event.observed_at_ms,
@@ -961,6 +1090,11 @@ mod tests {
             "cost_data_complete":true,
             "fee_schedule_event":schedule,
             "source_receipt_identity":{
+                "source_schema_version":"paper_exchange_match:v1",
+                "source_epoch":"paper-epoch-1",
+                "source_cursor":7,
+                "request_fingerprint":"fingerprint-7",
+                "execution_id":"paper-match-7",
                 "settlement_receipt":settlement_receipt,
                 "fee_schedule_receipt":fee_schedule_receipt
             },
@@ -970,7 +1104,12 @@ mod tests {
                 "symbol":"BTC-USDT",
                 "side":"buy",
                 "parent_order_id":"opportunity-1",
+                "timestamp":event.observed_at_ms,
+                "paper_exchange_schema_version":"paper_exchange_match:v1",
+                "paper_exchange_source_epoch":"paper-epoch-1",
                 "paper_exchange_source_cursor":7,
+                "paper_exchange_execution_id":"paper-match-7",
+                "paper_exchange_request_fingerprint":"fingerprint-7",
                 "paper_exchange_fee_schedule_id":"schedule-1",
                 "paper_exchange_fee_schedule_version":"v1"
             }
@@ -983,11 +1122,26 @@ mod tests {
         event.side = Some("sell".into());
         event.signed_filled_quantity = Some(-1.0);
         event.decision_mark.as_mut().unwrap().bid = 49_999.0;
+        event.outcome_mark.as_mut().unwrap().bid = 50_005.0;
         event.outcome_mark.as_mut().unwrap().ask = 50_007.0;
         let fill = &mut event.per_fill_fee_evidence[0];
         fill["fee_amount"] = serde_json::json!(-49.998);
         fill["source_fill"]["side"] = serde_json::json!("sell");
         fill["source_fill"]["execution_price"] = serde_json::json!(49_998.0);
+        fill["source_receipt_identity"]["settlement_receipt"]["event"]["side"] =
+            serde_json::json!("sell");
+        fill["source_receipt_identity"]["settlement_receipt"]["event"]["price"] =
+            serde_json::json!(49_998.0);
+        fill["source_receipt_identity"]["settlement_receipt"]["event"]["fee"] =
+            serde_json::json!(-49.998);
+        event
+    }
+
+    fn complete_full_buy_event(event_id: &str) -> ExecutionOutcomeEvent {
+        let mut event = complete_buy_event(event_id, 49_993.0);
+        event.requested_quantity = Some(1.0);
+        event.fill_rate = 1.0;
+        event.terminal_status = Some(strategy::ExecutionTerminalStatus::Filled);
         event
     }
 
@@ -1080,12 +1234,17 @@ mod tests {
         assert_eq!(metrics.counterfactual_gross_quote, Some(-8.0));
         assert_eq!(metrics.avoided_loss_quote, Some(8.0));
 
-        let malformed_fee = {
-            let mut event = event;
-            event.per_fill_fee_evidence[0]["cost_data_complete"] = serde_json::Value::Bool(false);
-            event
-        };
+        let mut malformed_fee = event.clone();
+        malformed_fee.per_fill_fee_evidence[0]["cost_data_complete"] =
+            serde_json::Value::Bool(false);
         let metrics = execution_markout_metrics(&malformed_fee).unwrap();
+        assert_eq!(metrics.filled_gross_quote, Some(-9.0));
+        assert_eq!(metrics.filled_net_quote, None);
+
+        let mut altered_receipt = event;
+        altered_receipt.per_fill_fee_evidence[0]["source_receipt_identity"]["settlement_receipt"]
+            ["event"]["fee"] = serde_json::json!(-49.0);
+        let metrics = execution_markout_metrics(&altered_receipt).unwrap();
         assert_eq!(metrics.filled_gross_quote, Some(-9.0));
         assert_eq!(metrics.filled_net_quote, None);
     }
@@ -1098,6 +1257,20 @@ mod tests {
         assert!((metrics.filled_net_quote.unwrap() + 58.998).abs() < 1e-9);
         assert_eq!(metrics.counterfactual_gross_quote, Some(-8.0));
         assert_eq!(metrics.avoided_loss_quote, Some(8.0));
+
+        let mut wrong_declared_horizon = event;
+        wrong_declared_horizon.horizon_ms = Some(10_000);
+        assert!(execution_markout_metrics(&wrong_declared_horizon).is_none());
+    }
+
+    #[test]
+    fn full_fill_markout_has_no_unfilled_counterfactual_component() {
+        let event = complete_full_buy_event("filled-full-buy");
+        let metrics = execution_markout_metrics(&event).unwrap();
+        assert_eq!(metrics.filled_gross_quote, Some(-9.0));
+        assert!((metrics.filled_net_quote.unwrap() + 59.002).abs() < 1e-9);
+        assert_eq!(metrics.counterfactual_gross_quote, None);
+        assert_eq!(metrics.avoided_loss_quote, None);
     }
 
     #[test]
@@ -1112,7 +1285,7 @@ mod tests {
         event.outcome_mark.as_mut().unwrap().bid = 50_010.0;
         event.outcome_mark.as_mut().unwrap().ask = 50_012.0;
         let metrics = execution_markout_metrics(&event).unwrap();
-        assert_eq!(metrics.counterfactual_gross_quote, Some(9.0));
+        assert_eq!(metrics.counterfactual_gross_quote, Some(18.0));
         assert_eq!(metrics.avoided_loss_quote, Some(0.0));
         assert_eq!(metrics.filled_gross_quote, None);
         assert_eq!(metrics.filled_net_quote, None);
@@ -1120,9 +1293,124 @@ mod tests {
         event.outcome_mark.as_mut().unwrap().bid = 49_993.0;
         event.outcome_mark.as_mut().unwrap().ask = 49_995.0;
         let metrics = execution_markout_metrics(&event).unwrap();
-        assert_eq!(metrics.counterfactual_gross_quote, Some(-8.0));
-        assert_eq!(metrics.avoided_loss_quote, Some(8.0));
+        assert_eq!(metrics.counterfactual_gross_quote, Some(-16.0));
+        assert_eq!(metrics.avoided_loss_quote, Some(16.0));
         assert_eq!(metrics.filled_net_quote, None);
+    }
+
+    #[test]
+    fn complete_markouts_aggregate_uncertainty_within_exact_profile_side_cohort() {
+        let cohort_key = "strategy:strategy-profile-1@4|execution:execution-profile-1@2|symbol:BTC-USDT|side:buy";
+        let mut state = LearningState::default();
+        for index in 0..MIN_EXECUTION_MARKOUT_SAMPLES_FOR_UNCERTAINTY {
+            let outcome_bid = if index % 2 == 0 { 49_993.0 } else { 50_001.0 };
+            let mut event = complete_buy_event(&format!("markout-{index}"), outcome_bid);
+            let opportunity_id = format!("opportunity-{index}");
+            event.opportunity_id = Some(opportunity_id.clone());
+            event.per_fill_fee_evidence[0]["opportunity_id"] =
+                serde_json::json!(opportunity_id.clone());
+            event.per_fill_fee_evidence[0]["source_fill"]["parent_order_id"] =
+                serde_json::json!(opportunity_id.clone());
+            event.per_fill_fee_evidence[0]["source_receipt_identity"]["settlement_receipt"]["event"]
+                ["order_id"] = serde_json::json!(opportunity_id);
+            record_execution_cohort_coverage(&mut state, cohort_key, &event);
+        }
+        let summary = &state.execution_outcome_cohorts[cohort_key].summary;
+        assert_eq!(
+            summary.opportunities,
+            MIN_EXECUTION_MARKOUT_SAMPLES_FOR_UNCERTAINTY
+        );
+        assert_eq!(
+            summary.complete_after_cost,
+            MIN_EXECUTION_MARKOUT_SAMPLES_FOR_UNCERTAINTY
+        );
+        assert_eq!(
+            summary.effective_n,
+            MIN_EXECUTION_MARKOUT_SAMPLES_FOR_UNCERTAINTY as f64
+        );
+        assert!(summary.variance_after_entry_cost_markout_quote.unwrap() > 0.0);
+        assert!(summary.standard_error_quote.unwrap() > 0.0);
+        assert_eq!(
+            summary.uncertainty_status,
+            "nominal_normal_approximation_95pct_independence_unadjusted"
+        );
+    }
+
+    #[tokio::test]
+    async fn complete_markout_is_durable_and_idempotent_by_event_and_opportunity() {
+        let path = route_test_path("complete-markout");
+        let event = complete_buy_event("complete-event", 49_993.0);
+        let event_json = serde_json::to_value(event).unwrap();
+        assert_eq!(
+            post_outcome(&path, event_json.clone()).await,
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            post_outcome(&path, event_json.clone()).await,
+            StatusCode::NO_CONTENT
+        );
+        let mut duplicate_opportunity = event_json;
+        duplicate_opportunity["event_id"] = serde_json::json!("second-event-same-opportunity");
+        duplicate_opportunity["order_type"] = serde_json::json!("Market");
+        assert_eq!(
+            post_outcome(&path, duplicate_opportunity).await,
+            StatusCode::NO_CONTENT
+        );
+
+        let recovered = load_state(&path).unwrap();
+        let cohort = &recovered.execution_outcome_cohorts[
+            "strategy:strategy-profile-1@4|execution:execution-profile-1@2|symbol:BTC-USDT|side:buy"
+        ]
+        .summary;
+        assert_eq!(cohort.opportunities, 1);
+        assert_eq!(cohort.complete_after_cost, 1);
+        assert_eq!(cohort.effective_n, 1.0);
+        assert_eq!(cohort.uncertainty_status, "sparse_samples");
+        assert!(recovered.execution_learning.is_empty());
+        assert!(
+            recovered
+                .seen_execution_event_ids
+                .contains("complete-event")
+        );
+        assert!(
+            recovered
+                .seen_execution_event_ids
+                .contains("second-event-same-opportunity")
+        );
+        remove_route_test_db(&path);
+    }
+
+    #[test]
+    fn execution_outcome_cohort_sample_caps_fail_closed() {
+        let cohort_key = "strategy:strategy-profile-1@4|execution:execution-profile-1@2|symbol:BTC-USDT|side:buy";
+        let mut state = LearningState::default();
+        let mut summary = strategy::ExecutionOutcomeCohortSummary::default();
+        summary.complete_after_cost = MAX_EXECUTION_OUTCOME_SAMPLES_PER_COHORT;
+        summary.counterfactual_samples = MAX_EXECUTION_OUTCOME_SAMPLES_PER_COHORT;
+        summary.filled_gross_samples = MAX_EXECUTION_OUTCOME_SAMPLES_PER_COHORT;
+        state.execution_outcome_cohorts.insert(
+            cohort_key.to_owned(),
+            ExecutionOutcomeCohortState { summary },
+        );
+        record_execution_cohort_coverage(
+            &mut state,
+            cohort_key,
+            &complete_buy_event("over-cap", 49_993.0),
+        );
+        let summary = &state.execution_outcome_cohorts[cohort_key].summary;
+        assert_eq!(
+            summary.complete_after_cost,
+            MAX_EXECUTION_OUTCOME_SAMPLES_PER_COHORT
+        );
+        assert_eq!(
+            summary.counterfactual_samples,
+            MAX_EXECUTION_OUTCOME_SAMPLES_PER_COHORT
+        );
+        assert_eq!(
+            summary.filled_gross_samples,
+            MAX_EXECUTION_OUTCOME_SAMPLES_PER_COHORT
+        );
+        assert!(summary.sample_cap_reached);
     }
 
     #[tokio::test]
@@ -1194,7 +1482,7 @@ mod tests {
         let recovered = load_state(&path).unwrap();
         assert!(recovered.execution_learning.is_empty());
         let cohort = &recovered.execution_outcome_cohorts[
-            "strategy:strategy-profile-1@4|execution:execution-profile-1@2"
+            "strategy:strategy-profile-1@4|execution:execution-profile-1@2|symbol:BTC-USDT|side:buy"
         ].summary;
         assert_eq!(cohort.opportunities, 2);
         assert_eq!(cohort.horizon_complete, 2);

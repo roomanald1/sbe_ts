@@ -57,6 +57,18 @@ impl Default for SignalEngine {
             volatility_1m: None,
             last_research_sample_at: None,
             last_live_snapshot_at: None,
+            structure_model: crate::market_structure::MarketStructureModel::new(
+                crate::market_structure::Config::default(),
+            ),
+            structure_current_bar: None,
+            structure_last_trade_at: None,
+            structure_last_completed_at: None,
+            structure_last_volume_complete: None,
+            structure_suppressed_bucket: None,
+            structure_clean_bars_since_reset: 0,
+            structure_reset_generation: 0,
+            structure_trade_ids: HashSet::new(),
+            structure_input_availability: None,
             completed_scout_ids: BTreeSet::new(),
             completed_scout_order: VecDeque::new(),
         }

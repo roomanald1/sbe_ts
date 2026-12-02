@@ -190,7 +190,103 @@ pub struct StructureSnapshot {
     pub ranges: Vec<PriceRange>,
     pub events: Vec<StructureEvent>,
     pub period_levels: Vec<PeriodLevels>,
+    /// Latest bounded candle-reversal hypotheses, evaluated only from closed bars.
+    pub candle_reversals: Vec<CandleReversalAssessment>,
+    /// Latest bounded continuation hypotheses, evaluated only from closed bars.
+    pub continuations: Vec<ContinuationAssessment>,
+    /// Latest bounded REV-SFP causal swing-failure assessments.
+    pub swing_failures: Vec<SwingFailureAssessment>,
 }
+
+/// Versioned detector output. These are descriptive hypotheses, never trade instructions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReversalResult {
+    Unavailable(Availability),
+    NoMatch,
+    Match,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReversalDirection {
+    Bullish,
+    Bearish,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CandleReversalAssessment {
+    /// Stable detector ID, including rule version.
+    pub detector_id: &'static str,
+    pub result: ReversalResult,
+    pub direction: Option<ReversalDirection>,
+    pub observed_at_ms: Option<u64>,
+    pub bars_required: usize,
+}
+
+const REVERSAL_DETECTORS: [(&str, usize); 6] = [
+    ("REV-2BAR:v1", 2),
+    ("REV-3BAR:v1", 3),
+    ("REV-PIN:v1", 2),
+    ("REV-OUTSIDE:v1", 2),
+    ("REV-TWEEZER:v1", 2),
+    ("HYP-ENGULF:v1", 2),
+];
+
+/// Versioned continuation output. A match describes completed-bar geometry, not an order signal.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContinuationResult {
+    Unavailable(Availability),
+    NoMatch,
+    Match,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContinuationDirection {
+    Bullish,
+    Bearish,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ContinuationAssessment {
+    pub detector_id: &'static str,
+    pub result: ContinuationResult,
+    pub direction: Option<ContinuationDirection>,
+    pub observed_at_ms: Option<u64>,
+    pub bars_required: usize,
+}
+
+/// A causal, descriptive REV-SFP assessment over shared swing/sweep/reclaim events.
+/// `Match` means only that completed OHLC penetrated and reclaimed a confirmed swing.
+#[derive(Clone, Debug, PartialEq)]
+pub struct SwingFailureAssessment {
+    pub detector_id: &'static str,
+    pub result: ReversalResult,
+    pub direction: Option<ReversalDirection>,
+    pub observed_at_ms: Option<u64>,
+    pub level: Option<f64>,
+    pub sweep_extreme: Option<f64>,
+    pub penetration_atr: Option<f64>,
+    pub occurred_at_ms: Option<u64>,
+    pub detected_at_ms: Option<u64>,
+    pub confirmed_at_ms: Option<u64>,
+    pub expiry_at_ms: Option<u64>,
+    pub confirmation_bars: Option<u8>,
+}
+
+// REV-SFP:v1 uses a documented 0.10 ATR minimum and 0.50 ATR maximum penetration,
+// within the plan's bounded 0.05–0.50 ATR research range. Reclaim must be completed
+// within three bars; an unreclaimed opportunity expires after three bars and a
+// confirmed assessment's descriptive follow-up window ends after ten bars.
+const SFP_MIN_PENETRATION_ATR: f64 = 0.10;
+const SFP_MAX_PENETRATION_ATR: f64 = 0.50;
+const SFP_RECLAIM_BARS: u64 = 3;
+const SFP_POST_CONFIRMATION_BARS: u64 = 10;
+const SFP_DETECTOR_ID: &str = "REV-SFP:v1";
+
+// NR v1 requires the current completed true range to be strictly below each of the
+// preceding 4/7 completed true ranges (ties do not match), and <=80% of the prior
+// 14-completed-bar ATR. The ATR is calculated from true ranges, excluding the current bar.
+const CONTINUATION_DETECTORS: [(&str, usize); 3] =
+    [("CONT-IB:v1", 3), ("CONT-NR4:v1", 16), ("NR7:v1", 16)];
 
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -367,6 +463,29 @@ impl MarketStructureModel {
             empty.ranges.clear();
             empty.events.clear();
             empty.period_levels.clear();
+            for assessment in &mut empty.candle_reversals {
+                assessment.result = ReversalResult::Unavailable(Availability::Restarted);
+                assessment.direction = None;
+                assessment.observed_at_ms = None;
+            }
+            for assessment in &mut empty.continuations {
+                assessment.result = ContinuationResult::Unavailable(Availability::Restarted);
+                assessment.direction = None;
+                assessment.observed_at_ms = None;
+            }
+            for assessment in &mut empty.swing_failures {
+                assessment.result = ReversalResult::Unavailable(Availability::Restarted);
+                assessment.direction = None;
+                assessment.observed_at_ms = None;
+                assessment.level = None;
+                assessment.sweep_extreme = None;
+                assessment.penetration_atr = None;
+                assessment.occurred_at_ms = None;
+                assessment.detected_at_ms = None;
+                assessment.confirmed_at_ms = None;
+                assessment.expiry_at_ms = None;
+                assessment.confirmation_bars = None;
+            }
             return empty;
         };
         let mut snapshot = snapshot.clone();
@@ -379,6 +498,26 @@ impl MarketStructureModel {
             .is_some_and(|closed| known_at_ms.saturating_sub(closed) > self.config.stale_after_ms)
         {
             snapshot.status.availability = Availability::Stale;
+            for assessment in &mut snapshot.candle_reversals {
+                assessment.result = ReversalResult::Unavailable(Availability::Stale);
+                assessment.direction = None;
+            }
+            for assessment in &mut snapshot.continuations {
+                assessment.result = ContinuationResult::Unavailable(Availability::Stale);
+                assessment.direction = None;
+            }
+            for assessment in &mut snapshot.swing_failures {
+                assessment.result = ReversalResult::Unavailable(Availability::Stale);
+                assessment.direction = None;
+                assessment.level = None;
+                assessment.sweep_extreme = None;
+                assessment.penetration_atr = None;
+                assessment.occurred_at_ms = None;
+                assessment.detected_at_ms = None;
+                assessment.confirmed_at_ms = None;
+                assessment.expiry_at_ms = None;
+                assessment.confirmation_bars = None;
+            }
         }
         snapshot
     }
@@ -393,7 +532,237 @@ impl MarketStructureModel {
             ranges: self.ranges.iter().cloned().collect(),
             events: self.events.iter().cloned().collect(),
             period_levels: self.periods.iter().cloned().collect(),
+            candle_reversals: self.current_reversal_assessments(),
+            continuations: self.current_continuation_assessments(),
+            swing_failures: self.current_swing_failure_assessments(),
         }
+    }
+
+    fn current_swing_failure_assessments(&self) -> Vec<SwingFailureAssessment> {
+        let mut assessment = SwingFailureAssessment {
+            detector_id: SFP_DETECTOR_ID,
+            result: ReversalResult::NoMatch,
+            direction: None,
+            observed_at_ms: self.status.observed_at_ms,
+            level: None,
+            sweep_extreme: None,
+            penetration_atr: None,
+            occurred_at_ms: None,
+            detected_at_ms: None,
+            confirmed_at_ms: None,
+            expiry_at_ms: None,
+            confirmation_bars: None,
+        };
+
+        let latest = self.bars.back();
+        let unavailable = match self.status.availability {
+            Availability::Restarted
+            | Availability::Gap
+            | Availability::Stale
+            | Availability::DevelopingOnly
+            | Availability::OutOfOrder
+            | Availability::InvalidInput => Some(self.status.availability),
+            Availability::WarmingUp
+                if self.bars.len() < self.config.pivot_left + self.config.pivot_right + 1 =>
+            {
+                Some(Availability::WarmingUp)
+            }
+            _ if latest.is_none() => Some(Availability::WarmingUp),
+            _ if latest.is_some_and(|bar| !bar.closed) => Some(Availability::DevelopingOnly),
+            _ => None,
+        };
+        if let Some(reason) = unavailable {
+            assessment.result = ReversalResult::Unavailable(reason);
+            return vec![assessment];
+        }
+
+        let bars: Vec<_> = self.bars.iter().copied().collect();
+        for sweep in self.events.iter().rev().filter(|event| {
+            matches!(
+                event.kind,
+                StructureEventKind::SweepHigh | StructureEventKind::SweepLow
+            )
+        }) {
+            let Some(sweep_index) = bars
+                .iter()
+                .position(|bar| bar.open_time_ms == sweep.occurred_at_ms)
+            else {
+                continue;
+            };
+            let (kind, reclaim_kind, direction, extreme) = match sweep.kind {
+                StructureEventKind::SweepHigh => (
+                    SwingKind::High,
+                    StructureEventKind::ReclaimHigh,
+                    ReversalDirection::Bearish,
+                    bars[sweep_index].high,
+                ),
+                StructureEventKind::SweepLow => (
+                    SwingKind::Low,
+                    StructureEventKind::ReclaimLow,
+                    ReversalDirection::Bullish,
+                    bars[sweep_index].low,
+                ),
+                _ => unreachable!(),
+            };
+            let confirmed_swing = self.swings.iter().any(|swing| {
+                swing.kind == kind
+                    && swing.price == sweep.level
+                    && !swing.developing
+                    && swing
+                        .confirmed_at_ms
+                        .is_some_and(|at| at <= sweep.occurred_at_ms)
+                    && swing.occurrence_at_ms < sweep.occurred_at_ms
+            });
+            if !confirmed_swing {
+                continue;
+            }
+            let atr = atr_of(&bars[..sweep_index]);
+            let Some(atr) = atr.filter(|atr| atr.is_finite() && *atr > 0.0) else {
+                continue;
+            };
+            let penetration = match kind {
+                SwingKind::High => (extreme - sweep.level).max(0.0) / atr,
+                SwingKind::Low => (sweep.level - extreme).max(0.0) / atr,
+            };
+            let reclaim = self.events.iter().rev().find(|event| {
+                event.kind == reclaim_kind
+                    && event.level == sweep.level
+                    && event.occurred_at_ms >= sweep.occurred_at_ms
+                    && event.detected_at_ms >= sweep.detected_at_ms
+                    && event.occurred_at_ms
+                        <= sweep.occurred_at_ms.saturating_add(
+                            self.config.interval_ms.saturating_mul(SFP_RECLAIM_BARS),
+                        )
+                    && event.confirmed_at_ms.is_some()
+            });
+            let reclaim_index = reclaim.and_then(|event| {
+                bars.iter()
+                    .position(|bar| bar.open_time_ms == event.occurred_at_ms)
+            });
+            let confirmation_bars = reclaim_index
+                .map(|index| index.saturating_sub(sweep_index).saturating_add(1) as u64);
+            let confirmed_at = reclaim
+                .filter(|_| confirmation_bars.is_some_and(|bars| bars <= SFP_RECLAIM_BARS))
+                .and_then(|event| event.confirmed_at_ms);
+            let sweep_expiry = sweep
+                .occurred_at_ms
+                .saturating_add(self.config.interval_ms.saturating_mul(SFP_RECLAIM_BARS));
+            let expiry = confirmed_at.map_or(sweep_expiry, |at| {
+                at.saturating_add(
+                    self.config
+                        .interval_ms
+                        .saturating_mul(SFP_POST_CONFIRMATION_BARS),
+                )
+            });
+            let matched = confirmed_at.is_some()
+                && sfp_penetration_matches(penetration)
+                && self.status.observed_at_ms.is_some_and(|at| at <= expiry);
+            assessment.result = if matched {
+                ReversalResult::Match
+            } else {
+                ReversalResult::NoMatch
+            };
+            assessment.direction = matched.then_some(direction);
+            assessment.level = Some(sweep.level);
+            assessment.sweep_extreme = Some(extreme);
+            assessment.penetration_atr = Some(penetration);
+            assessment.occurred_at_ms = Some(sweep.occurred_at_ms);
+            assessment.detected_at_ms = Some(sweep.detected_at_ms);
+            assessment.confirmed_at_ms = confirmed_at;
+            assessment.expiry_at_ms = Some(expiry);
+            assessment.confirmation_bars =
+                confirmation_bars.map(|bars| bars.min(u8::MAX as u64) as u8);
+            break;
+        }
+        vec![assessment]
+    }
+
+    fn current_continuation_assessments(&self) -> Vec<ContinuationAssessment> {
+        let latest = self.bars.back().copied();
+        let bars: Vec<_> = self.bars.iter().copied().collect();
+        let developing_only = self.status.availability == Availability::DevelopingOnly
+            || latest.is_some_and(|bar| !bar.closed);
+        CONTINUATION_DETECTORS
+            .iter()
+            .map(|(detector_id, bars_required)| {
+                let result = if latest.is_none() {
+                    ContinuationResult::Unavailable(self.status.availability)
+                } else if developing_only {
+                    ContinuationResult::Unavailable(Availability::DevelopingOnly)
+                } else if self.status.availability == Availability::Gap {
+                    ContinuationResult::Unavailable(Availability::Gap)
+                } else if self.status.availability == Availability::Stale {
+                    ContinuationResult::Unavailable(Availability::Stale)
+                } else if self.status.availability == Availability::InvalidInput
+                    || self.status.availability == Availability::OutOfOrder
+                {
+                    ContinuationResult::Unavailable(self.status.availability)
+                } else if self.bars.len() < *bars_required {
+                    ContinuationResult::Unavailable(Availability::WarmingUp)
+                } else if continuation_match(detector_id, &bars) {
+                    ContinuationResult::Match
+                } else {
+                    ContinuationResult::NoMatch
+                };
+                let direction = if result == ContinuationResult::Match {
+                    continuation_direction(detector_id, &bars)
+                } else {
+                    None
+                };
+                ContinuationAssessment {
+                    detector_id,
+                    result,
+                    direction,
+                    observed_at_ms: self.status.observed_at_ms,
+                    bars_required: *bars_required,
+                }
+            })
+            .collect()
+    }
+
+    fn current_reversal_assessments(&self) -> Vec<CandleReversalAssessment> {
+        let latest = self.bars.back().copied();
+        let unavailable_without_bar = if latest.is_none() {
+            self.status.availability
+        } else {
+            Availability::DevelopingOnly
+        };
+        let developing_only = self.status.availability == Availability::DevelopingOnly
+            || latest.is_some_and(|bar| !bar.closed);
+        REVERSAL_DETECTORS
+            .iter()
+            .map(|(detector_id, required)| {
+                let result = if latest.is_none() {
+                    ReversalResult::Unavailable(unavailable_without_bar)
+                } else if developing_only {
+                    ReversalResult::Unavailable(Availability::DevelopingOnly)
+                } else if self.status.availability == Availability::Gap {
+                    ReversalResult::Unavailable(Availability::Gap)
+                } else if self.bars.len() < *required {
+                    ReversalResult::Unavailable(Availability::WarmingUp)
+                } else {
+                    let bars: Vec<_> = self.bars.iter().rev().take(*required).copied().collect();
+                    if reversal_match(detector_id, &bars) {
+                        ReversalResult::Match
+                    } else {
+                        ReversalResult::NoMatch
+                    }
+                };
+                CandleReversalAssessment {
+                    detector_id,
+                    result,
+                    direction: if result == ReversalResult::Match {
+                        let bars: Vec<_> =
+                            self.bars.iter().rev().take(*required).copied().collect();
+                        reversal_direction(detector_id, &bars)
+                    } else {
+                        None
+                    },
+                    observed_at_ms: self.status.observed_at_ms,
+                    bars_required: *required,
+                }
+            })
+            .collect()
     }
 
     fn record_snapshot(&mut self) {
@@ -969,6 +1338,184 @@ fn valid(c: &Candle) -> bool {
         && c.signed_flow.is_none_or(f64::is_finite)
 }
 
+fn atr_of(bars: &[Candle]) -> Option<f64> {
+    let start = bars.len().saturating_sub(14);
+    let sample = &bars[start..];
+    if sample.is_empty() {
+        return None;
+    }
+    let sum = sample
+        .iter()
+        .enumerate()
+        .map(|(offset, bar)| {
+            let previous_close = if start + offset == 0 {
+                bar.close
+            } else {
+                bars[start + offset - 1].close
+            };
+            (bar.high - bar.low)
+                .max((bar.high - previous_close).abs())
+                .max((bar.low - previous_close).abs())
+        })
+        .sum::<f64>();
+    Some(sum / sample.len() as f64)
+}
+
+fn sfp_penetration_matches(penetration_atr: f64) -> bool {
+    (SFP_MIN_PENETRATION_ATR..=SFP_MAX_PENETRATION_ATR).contains(&penetration_atr)
+}
+
+/// `bars` is newest-first and contains only closed, validated candles.
+fn reversal_match(id: &str, bars: &[Candle]) -> bool {
+    if bars.len() < 2 {
+        return false;
+    }
+    let now = bars[0];
+    let prev = bars[1];
+    let now_dir = candle_direction(&now);
+    let prev_dir = candle_direction(&prev);
+    match id {
+        "REV-2BAR:v1" => prev_dir != 0 && now_dir == -prev_dir,
+        "REV-3BAR:v1" if bars.len() >= 3 => {
+            let first = bars[2];
+            let middle = bars[1];
+            let first_dir = candle_direction(&first);
+            let middle_range = middle.high - middle.low;
+            let first_mid = (first.open + first.close) / 2.0;
+            let middle_small =
+                middle_range > 0.0 && (middle.close - middle.open).abs() <= middle_range * 0.35;
+            (first_dir < 0 && middle_small && now_dir > 0 && now.close > first_mid)
+                || (first_dir > 0 && middle_small && now_dir < 0 && now.close < first_mid)
+        }
+        "REV-PIN:v1" => {
+            let range = now.high - now.low;
+            let body = (now.close - now.open).abs();
+            if range <= 0.0 || body <= f64::EPSILON || prev_dir == 0 {
+                return false;
+            }
+            let upper_wick = now.high - now.open.max(now.close);
+            let lower_wick = now.open.min(now.close) - now.low;
+            (prev_dir < 0
+                && lower_wick >= body * 2.0
+                && upper_wick <= body
+                && now.close >= now.low + range * 0.65)
+                || (prev_dir > 0
+                    && upper_wick >= body * 2.0
+                    && lower_wick <= body
+                    && now.close <= now.low + range * 0.35)
+        }
+        "REV-OUTSIDE:v1" => {
+            now.high > prev.high
+                && now.low < prev.low
+                && ((now_dir > 0 && now.close > prev.close)
+                    || (now_dir < 0 && now.close < prev.close))
+        }
+        "REV-TWEEZER:v1" => {
+            let tolerance = (prev.high - prev.low).abs() * 0.05;
+            let tolerance = tolerance.max(prev.close.abs() * 1e-8);
+            (prev_dir < 0 && now_dir > 0 && (now.low - prev.low).abs() <= tolerance)
+                || (prev_dir > 0 && now_dir < 0 && (now.high - prev.high).abs() <= tolerance)
+        }
+        "HYP-ENGULF:v1" => {
+            prev_dir != 0
+                && now_dir == -prev_dir
+                && now.open.min(now.close) <= prev.open.min(prev.close)
+                && now.open.max(now.close) >= prev.open.max(prev.close)
+        }
+        _ => false,
+    }
+}
+
+fn reversal_direction(id: &str, bars: &[Candle]) -> Option<ReversalDirection> {
+    let newest = bars.first()?;
+    let direction = match id {
+        "REV-3BAR:v1" => candle_direction(newest),
+        _ => candle_direction(newest),
+    };
+    match direction {
+        1 => Some(ReversalDirection::Bullish),
+        -1 => Some(ReversalDirection::Bearish),
+        _ => None,
+    }
+}
+
+fn candle_direction(candle: &Candle) -> i8 {
+    if candle.close > candle.open {
+        1
+    } else if candle.close < candle.open {
+        -1
+    } else {
+        0
+    }
+}
+
+/// `bars` is chronological, contains completed validated candles, and ends at the observation.
+fn continuation_match(id: &str, bars: &[Candle]) -> bool {
+    let Some(latest) = bars.last() else {
+        return false;
+    };
+    match id {
+        "CONT-IB:v1" if bars.len() >= 3 => {
+            let parent = bars[bars.len() - 3];
+            let inside = bars[bars.len() - 2];
+            inside.high <= parent.high
+                && inside.low >= parent.low
+                && (latest.close > inside.high || latest.close < inside.low)
+        }
+        "CONT-NR4:v1" => narrow_range_match(bars, 4),
+        "NR7:v1" => narrow_range_match(bars, 7),
+        _ => false,
+    }
+}
+
+fn continuation_direction(id: &str, bars: &[Candle]) -> Option<ContinuationDirection> {
+    let latest = bars.last()?;
+    let direction = if id == "CONT-IB:v1" {
+        let inside = bars.get(bars.len().checked_sub(2)?)?;
+        if latest.close > inside.high {
+            1
+        } else if latest.close < inside.low {
+            -1
+        } else {
+            0
+        }
+    } else if id == "CONT-NR4:v1" || id == "NR7:v1" {
+        // A narrow-range setup has no directional bias until a later boundary break.
+        return None;
+    } else {
+        candle_direction(latest)
+    };
+    match direction {
+        1 => Some(ContinuationDirection::Bullish),
+        -1 => Some(ContinuationDirection::Bearish),
+        _ => None,
+    }
+}
+
+fn narrow_range_match(bars: &[Candle], preceding_bars: usize) -> bool {
+    // Fourteen prior true ranges provide the causal contraction reference. The extra
+    // oldest close is retained so every true range uses the preceding completed close.
+    if bars.len() < 16 || !(4..=7).contains(&preceding_bars) {
+        return false;
+    }
+    let last = bars.len() - 1;
+    let range_at = |index: usize| {
+        let bar = bars[index];
+        let previous_close = bars[index - 1].close;
+        (bar.high - bar.low)
+            .max((bar.high - previous_close).abs())
+            .max((bar.low - previous_close).abs())
+    };
+    let latest_range = range_at(last);
+    let recent_start = last - preceding_bars;
+    if (recent_start..last).any(|i| latest_range >= range_at(i)) {
+        return false;
+    }
+    let reference_start = last - 14;
+    let baseline = (reference_start..last).map(range_at).sum::<f64>() / 14.0;
+    baseline.is_finite() && baseline > 0.0 && latest_range / baseline <= 0.8
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -993,6 +1540,518 @@ mod tests {
             ..Config::default()
         })
     }
+
+    fn candle_ohlc(i: u64, open: f64, high: f64, low: f64, close: f64, closed: bool) -> Candle {
+        Candle {
+            open_time_ms: i * 60_000,
+            close_time_ms: (i + 1) * 60_000 - 1,
+            open,
+            high,
+            low,
+            close,
+            volume: 1.0,
+            signed_flow: None,
+            closed,
+        }
+    }
+
+    fn result_at<'a>(snapshot: &'a StructureSnapshot, id: &str) -> &'a CandleReversalAssessment {
+        snapshot
+            .candle_reversals
+            .iter()
+            .find(|item| item.detector_id == id)
+            .unwrap()
+    }
+
+    fn continuation_at<'a>(
+        snapshot: &'a StructureSnapshot,
+        id: &str,
+    ) -> &'a ContinuationAssessment {
+        snapshot
+            .continuations
+            .iter()
+            .find(|item| item.detector_id == id)
+            .unwrap()
+    }
+
+    fn sfp_at(snapshot: &StructureSnapshot) -> &SwingFailureAssessment {
+        snapshot
+            .swing_failures
+            .iter()
+            .find(|item| item.detector_id == "REV-SFP:v1")
+            .unwrap()
+    }
+
+    fn swept_model(
+        high_sweep: bool,
+        stale_after_ms: u64,
+    ) -> (MarketStructureModel, Candle, Candle) {
+        let mut m = MarketStructureModel::new(Config {
+            pivot_left: 1,
+            pivot_right: 1,
+            stale_after_ms,
+            ..Config::default()
+        });
+        let bars = if high_sweep {
+            [
+                candle_ohlc(0, 100., 102., 98., 100., true),
+                candle_ohlc(1, 101., 110., 99., 105., true),
+                candle_ohlc(2, 102., 104., 100., 102., true),
+                candle_ohlc(3, 104., 111., 101., 109., true),
+            ]
+        } else {
+            [
+                candle_ohlc(0, 100., 102., 98., 100., true),
+                candle_ohlc(1, 95., 101., 90., 95., true),
+                candle_ohlc(2, 100., 104., 96., 100., true),
+                candle_ohlc(3, 96., 99., 89., 91., true),
+            ]
+        };
+        for bar in bars {
+            m.update(bar);
+        }
+        (m, bars[2], bars[3])
+    }
+
+    #[test]
+    fn rev_sfp_reuses_confirmed_swing_sweep_and_reclaim_in_both_directions() {
+        for (high_sweep, expected_direction, expected_kind) in [
+            (
+                true,
+                ReversalDirection::Bearish,
+                StructureEventKind::SweepHigh,
+            ),
+            (
+                false,
+                ReversalDirection::Bullish,
+                StructureEventKind::SweepLow,
+            ),
+        ] {
+            let (m, _, sweep_bar) = swept_model(high_sweep, 2_000_000);
+            let snapshot = m.snapshot_at(sweep_bar.close_time_ms);
+            let a = sfp_at(&snapshot);
+            assert_eq!(a.result, ReversalResult::Match);
+            assert_eq!(a.direction, Some(expected_direction));
+            assert!(a.level.is_some());
+            assert!(a.sweep_extreme.is_some());
+            assert!(a.penetration_atr.is_some_and(sfp_penetration_matches));
+            assert_eq!(a.occurred_at_ms, Some(sweep_bar.open_time_ms));
+            assert_eq!(a.detected_at_ms, Some(sweep_bar.close_time_ms));
+            assert_eq!(a.confirmed_at_ms, Some(sweep_bar.close_time_ms));
+            assert_eq!(a.confirmation_bars, Some(1));
+            assert!(snapshot
+                .events
+                .iter()
+                .any(|event| event.kind == expected_kind));
+        }
+    }
+
+    #[test]
+    fn rev_sfp_penetration_bounds_are_inclusive_and_reject_outside_values() {
+        assert!(!sfp_penetration_matches(
+            SFP_MIN_PENETRATION_ATR - f64::EPSILON
+        ));
+        assert!(sfp_penetration_matches(SFP_MIN_PENETRATION_ATR));
+        assert!(sfp_penetration_matches(SFP_MAX_PENETRATION_ATR));
+        assert!(!sfp_penetration_matches(
+            SFP_MAX_PENETRATION_ATR + f64::EPSILON
+        ));
+    }
+
+    #[test]
+    fn rev_sfp_no_match_expiry_as_of_gap_developing_and_restart_are_explicit() {
+        let (mut m, first, sweep_bar) = swept_model(true, 2_000_000);
+        let before = m.snapshot_at(first.close_time_ms);
+        assert_eq!(sfp_at(&before).result, ReversalResult::NoMatch);
+        let matched = m.snapshot_at(sweep_bar.close_time_ms);
+        let a = sfp_at(&matched);
+        assert_eq!(a.result, ReversalResult::Match);
+        assert_eq!(a.expiry_at_ms, a.confirmed_at_ms.map(|at| at + 10 * 60_000));
+        assert_eq!(
+            sfp_at(&m.snapshot_at(sweep_bar.close_time_ms - 1)).result,
+            ReversalResult::NoMatch
+        );
+
+        let mut after_expiry = sweep_bar;
+        for index in 4..=14 {
+            after_expiry = candle_ohlc(index, 100., 102., 98., 100., true);
+            m.update(after_expiry);
+        }
+        assert_eq!(
+            sfp_at(&m.snapshot_at(after_expiry.close_time_ms)).result,
+            ReversalResult::NoMatch,
+            "a confirmed assessment expires after its declared ten-bar window"
+        );
+
+        assert_eq!(
+            sfp_at(&m.snapshot_at(after_expiry.close_time_ms + 2_000_001)).result,
+            ReversalResult::Unavailable(Availability::Stale)
+        );
+
+        let forming = candle_ohlc(15, 100., 102., 98., 100., false);
+        m.update(forming);
+        assert_eq!(
+            sfp_at(&m.snapshot_at(forming.close_time_ms)).result,
+            ReversalResult::Unavailable(Availability::DevelopingOnly)
+        );
+
+        let mut gap_model = model();
+        gap_model.update(candle_ohlc(0, 100., 102., 98., 100., true));
+        gap_model.update(candle_ohlc(1, 100., 102., 98., 100., true));
+        let gap = candle_ohlc(5, 100., 102., 98., 100., true);
+        gap_model.update(gap);
+        assert_eq!(
+            sfp_at(&gap_model.snapshot_at(gap.close_time_ms)).result,
+            ReversalResult::Unavailable(Availability::Gap)
+        );
+
+        let restarted = MarketStructureModel::new(Config::default());
+        assert_eq!(
+            sfp_at(&restarted.snapshot_at(u64::MAX)).result,
+            ReversalResult::Unavailable(Availability::Restarted)
+        );
+    }
+
+    #[test]
+    fn versioned_reversal_detectors_cover_positive_negative_and_geometry_boundaries() {
+        let cases: [(&str, Vec<Candle>); 6] = [
+            (
+                "REV-2BAR:v1",
+                vec![
+                    candle_ohlc(0, 10., 10.2, 8.8, 9., true),
+                    candle_ohlc(1, 9., 10.2, 8.8, 10., true),
+                ],
+            ),
+            (
+                "REV-3BAR:v1",
+                vec![
+                    candle_ohlc(0, 12., 12.2, 8.8, 9., true),
+                    candle_ohlc(1, 10., 10.2, 9.9, 10.1, true),
+                    candle_ohlc(2, 9.5, 11.2, 9.3, 11., true),
+                ],
+            ),
+            (
+                "REV-PIN:v1",
+                vec![
+                    candle_ohlc(0, 10., 10.2, 8.8, 9., true),
+                    candle_ohlc(1, 9.5, 9.72, 8., 9.7, true),
+                ],
+            ),
+            (
+                "REV-OUTSIDE:v1",
+                vec![
+                    candle_ohlc(0, 10., 10.2, 8.8, 9., true),
+                    candle_ohlc(1, 9., 10.5, 8.5, 10., true),
+                ],
+            ),
+            (
+                "REV-TWEEZER:v1",
+                vec![
+                    candle_ohlc(0, 10., 10.2, 8.8, 9., true),
+                    candle_ohlc(1, 9., 10.2, 8.82, 10., true),
+                ],
+            ),
+            (
+                "HYP-ENGULF:v1",
+                vec![
+                    candle_ohlc(0, 10., 10.2, 8.8, 9., true),
+                    candle_ohlc(1, 8.8, 10.3, 8.6, 10.2, true),
+                ],
+            ),
+        ];
+        for (id, bars) in cases {
+            let mut m = model();
+            for bar in bars {
+                m.update(bar);
+            }
+            assert_eq!(
+                result_at(&m.snapshot_at(m.status().observed_at_ms.unwrap()), id).result,
+                ReversalResult::Match,
+                "{id}"
+            );
+        }
+
+        let mut m = model();
+        m.update(candle_ohlc(0, 10., 10.2, 8.8, 9., true));
+        m.update(candle_ohlc(1, 9., 10.2, 8.8, 9., true)); // doji: no directional reversal
+        let snapshot = m.snapshot_at(m.status().observed_at_ms.unwrap());
+        assert_eq!(
+            result_at(&snapshot, "REV-2BAR:v1").result,
+            ReversalResult::NoMatch
+        );
+        assert_eq!(
+            result_at(&snapshot, "HYP-ENGULF:v1").result,
+            ReversalResult::NoMatch
+        );
+
+        // Exact equality at a prior high is not a strict outside-bar breakout.
+        let mut outside = model();
+        outside.update(candle_ohlc(0, 10., 10.2, 8.8, 9., true));
+        outside.update(candle_ohlc(1, 9., 10.2, 8.5, 10., true));
+        assert_eq!(
+            result_at(
+                &outside.snapshot_at(outside.status().observed_at_ms.unwrap()),
+                "REV-OUTSIDE:v1"
+            )
+            .result,
+            ReversalResult::NoMatch
+        );
+    }
+
+    #[test]
+    fn inside_bar_continuation_requires_completed_close_beyond_strict_boundary() {
+        let mut inside_model = model();
+        let parent = candle_ohlc(0, 100., 103., 97., 100., true);
+        let inside = candle_ohlc(1, 100., 102., 98., 100., true);
+        inside_model.update(parent);
+        inside_model.update(inside);
+        assert_eq!(
+            continuation_at(
+                &inside_model.snapshot_at(inside.close_time_ms),
+                "CONT-IB:v1"
+            )
+            .result,
+            ContinuationResult::Unavailable(Availability::WarmingUp)
+        );
+
+        let boundary_touch = candle_ohlc(2, 101., 103., 100., 102., true);
+        inside_model.update(boundary_touch);
+        assert_eq!(
+            continuation_at(
+                &inside_model.snapshot_at(boundary_touch.close_time_ms),
+                "CONT-IB:v1"
+            )
+            .result,
+            ContinuationResult::NoMatch,
+            "closing exactly at the inside high is not a breakout"
+        );
+
+        let mut positive = model();
+        positive.update(parent);
+        positive.update(inside);
+        let breakout = candle_ohlc(2, 101., 104., 100., 103., true);
+        positive.update(breakout);
+        let breakout_snapshot = positive.snapshot_at(breakout.close_time_ms);
+        let assessment = continuation_at(&breakout_snapshot, "CONT-IB:v1");
+        assert_eq!(assessment.result, ContinuationResult::Match);
+        assert_eq!(assessment.direction, Some(ContinuationDirection::Bullish));
+        assert_eq!(assessment.observed_at_ms, Some(breakout.close_time_ms));
+
+        let mut developing = model();
+        developing.update(parent);
+        developing.update(inside);
+        let forming = candle_ohlc(2, 101., 104., 100., 103., false);
+        developing.update(forming);
+        assert_eq!(
+            continuation_at(&developing.snapshot_at(forming.close_time_ms), "CONT-IB:v1").result,
+            ContinuationResult::Unavailable(Availability::DevelopingOnly)
+        );
+    }
+
+    #[test]
+    fn nr4_nr7_use_unique_true_range_minimum_and_prior_atr_boundary() {
+        let build = |latest_range: f64, tie_previous: bool| {
+            let mut model = model();
+            for i in 0..15 {
+                let width = if tie_previous && i == 14 {
+                    latest_range
+                } else {
+                    10.0
+                };
+                model.update(candle_ohlc(
+                    i,
+                    100.,
+                    100. + width / 2.0,
+                    100. - width / 2.0,
+                    100.,
+                    true,
+                ));
+            }
+            let bar = candle_ohlc(
+                15,
+                100.,
+                100. + latest_range / 2.0,
+                100. - latest_range / 2.0,
+                100.2,
+                true,
+            );
+            model.update(bar);
+            (model, bar)
+        };
+
+        let (positive, observed) = build(8.0, false);
+        for id in ["CONT-NR4:v1", "NR7:v1"] {
+            let snapshot = positive.snapshot_at(observed.close_time_ms);
+            let assessment = continuation_at(&snapshot, id);
+            assert_eq!(assessment.result, ContinuationResult::Match, "{id}");
+            assert_eq!(
+                assessment.direction, None,
+                "compression has no direction yet"
+            );
+        }
+
+        let (negative, observed) = build(10.0, true);
+        assert_eq!(
+            continuation_at(&negative.snapshot_at(observed.close_time_ms), "CONT-NR4:v1").result,
+            ContinuationResult::NoMatch,
+            "a tied minimum is explicitly excluded"
+        );
+        assert_eq!(
+            continuation_at(&negative.snapshot_at(observed.close_time_ms), "NR7:v1").result,
+            ContinuationResult::NoMatch
+        );
+
+        let (below_boundary, observed) = build(8.01, false);
+        assert_eq!(
+            continuation_at(
+                &below_boundary.snapshot_at(observed.close_time_ms),
+                "CONT-NR4:v1"
+            )
+            .result,
+            ContinuationResult::NoMatch,
+            "the range must be no greater than 80% of the prior ATR"
+        );
+
+        // The latest bar is the minimum of its preceding four bars, but not of
+        // its preceding seven; this distinguishes the versioned rolling windows.
+        let mut different_windows = model();
+        for i in 0..15 {
+            let width = if i == 8 { 7.0 } else { 12.0 };
+            different_windows.update(candle_ohlc(
+                i,
+                100.,
+                100. + width / 2.0,
+                100. - width / 2.0,
+                100.,
+                true,
+            ));
+        }
+        let observed = candle_ohlc(15, 100., 104., 96., 100.2, true);
+        different_windows.update(observed);
+        let snapshot = different_windows.snapshot_at(observed.close_time_ms);
+        assert_eq!(
+            continuation_at(&snapshot, "CONT-NR4:v1").result,
+            ContinuationResult::Match
+        );
+        assert_eq!(
+            continuation_at(&snapshot, "NR7:v1").result,
+            ContinuationResult::NoMatch
+        );
+    }
+
+    #[test]
+    fn continuation_assessments_are_incremental_causal_and_replay_deterministic() {
+        let mut incremental = model();
+        let bars = [
+            candle_ohlc(0, 100., 103., 97., 100., true),
+            candle_ohlc(1, 100., 102., 98., 100., true),
+            candle_ohlc(2, 101., 104., 100., 103., true),
+        ];
+        let first = bars[0].close_time_ms;
+        let second = bars[1].close_time_ms;
+        for bar in bars {
+            incremental.update(bar);
+        }
+        let before_break = incremental.snapshot_at(second);
+        let after_break = incremental.snapshot_at(bars[2].close_time_ms);
+        assert_eq!(
+            continuation_at(&before_break, "CONT-IB:v1").result,
+            ContinuationResult::Unavailable(Availability::WarmingUp)
+        );
+        assert_eq!(
+            continuation_at(&after_break, "CONT-IB:v1").result,
+            ContinuationResult::Match
+        );
+
+        let mut replay = model();
+        for bar in bars {
+            replay.update(bar);
+        }
+        assert_eq!(
+            replay.snapshot_at(bars[2].close_time_ms).continuations,
+            after_break.continuations
+        );
+        assert_eq!(
+            continuation_at(&incremental.snapshot_at(first), "CONT-IB:v1").result,
+            ContinuationResult::Unavailable(Availability::WarmingUp)
+        );
+
+        let restarted = MarketStructureModel::new(Config::default());
+        assert_eq!(
+            continuation_at(&restarted.snapshot_at(u64::MAX), "CONT-IB:v1").result,
+            ContinuationResult::Unavailable(Availability::Restarted)
+        );
+    }
+
+    #[test]
+    fn reversal_hypotheses_are_closed_bar_causal_and_replay_incremental() {
+        let mut m = model();
+        let first = candle_ohlc(0, 10., 10.2, 8.8, 9., true);
+        let second = candle_ohlc(1, 9., 10.2, 8.8, 10., true);
+        m.update(first);
+        let before = m.snapshot_at(first.close_time_ms);
+        assert_eq!(
+            result_at(&before, "REV-2BAR:v1").result,
+            ReversalResult::Unavailable(Availability::WarmingUp)
+        );
+        m.update(second);
+        let detected_at = m.snapshot_at(second.close_time_ms);
+        assert_eq!(
+            result_at(&detected_at, "REV-2BAR:v1").result,
+            ReversalResult::Match
+        );
+        let developing = candle_ohlc(2, 10., 12., 9., 11.5, false);
+        m.update(developing);
+        assert_eq!(
+            result_at(&m.snapshot_at(developing.close_time_ms), "REV-2BAR:v1").result,
+            ReversalResult::Unavailable(Availability::DevelopingOnly)
+        );
+        assert_eq!(
+            result_at(&m.snapshot_at(second.close_time_ms), "REV-2BAR:v1").result,
+            ReversalResult::Match
+        );
+        assert_eq!(
+            result_at(&m.snapshot_at(developing.close_time_ms), "REV-2BAR:v1").result,
+            ReversalResult::Unavailable(Availability::DevelopingOnly)
+        );
+
+        // A new model after restart explicitly reports unavailable until it has enough bars.
+        let restarted = model();
+        assert_eq!(
+            result_at(&restarted.snapshot_at(u64::MAX), "REV-2BAR:v1").result,
+            ReversalResult::Unavailable(Availability::Restarted)
+        );
+    }
+
+    #[test]
+    fn reversal_hypotheses_reset_on_gap_and_reject_out_of_order_input() {
+        let mut m = model();
+        m.update(candle_ohlc(0, 10., 10.2, 8.8, 9., true));
+        m.update(candle_ohlc(1, 9., 10.2, 8.8, 10., true));
+        let rejected = candle_ohlc(1, 9., 10.2, 8.8, 10., true);
+        assert_eq!(m.update(rejected), Availability::OutOfOrder);
+        assert_eq!(
+            result_at(&m.snapshot_at(2 * 60_000 - 1), "REV-2BAR:v1").result,
+            ReversalResult::Match
+        );
+        m.update(candle_ohlc(5, 10., 10.2, 8.8, 9., true));
+        assert_eq!(
+            result_at(
+                &m.snapshot_at(m.status().observed_at_ms.unwrap()),
+                "REV-2BAR:v1"
+            )
+            .result,
+            ReversalResult::Unavailable(Availability::Gap)
+        );
+        assert_eq!(
+            continuation_at(
+                &m.snapshot_at(m.status().observed_at_ms.unwrap()),
+                "CONT-IB:v1"
+            )
+            .result,
+            ContinuationResult::Unavailable(Availability::Gap)
+        );
+    }
     #[test]
     fn pivot_is_not_visible_until_right_confirmation_and_replay_does_not_repaint() {
         let mut m = model();
@@ -1000,11 +2059,10 @@ mod tests {
             m.update(c(i as u64, h, l, true));
         }
         let snap = m.snapshot_at(2 * 60_000);
-        assert!(
-            !snap.swings.iter().any(|s| {
-                s.occurrence_at_ms == c(1, 12., 9., true).close_time_ms && !s.developing
-            })
-        );
+        assert!(!snap
+            .swings
+            .iter()
+            .any(|s| { s.occurrence_at_ms == c(1, 12., 9., true).close_time_ms && !s.developing }));
         let later = m.snapshot_at(3 * 60_000);
         assert!(later.swings.iter().any(|s| s.kind == SwingKind::High
             && s.occurrence_at_ms == c(1, 12., 9., true).close_time_ms
@@ -1095,6 +2153,14 @@ mod tests {
         assert_eq!(
             m.snapshot_at(10 * 60_000).status.availability,
             Availability::Stale
+        );
+        assert_eq!(
+            result_at(&m.snapshot_at(10 * 60_000), "REV-2BAR:v1").result,
+            ReversalResult::Unavailable(Availability::Stale)
+        );
+        assert_eq!(
+            continuation_at(&m.snapshot_at(10 * 60_000), "CONT-IB:v1").result,
+            ContinuationResult::Unavailable(Availability::Stale)
         );
     }
 
@@ -1208,34 +2274,29 @@ mod tests {
             m.update(c(i as u64, high, low, true));
         }
         let old_pivot_time = c(1, 12., 9., true).close_time_ms;
-        assert!(
-            m.swings
-                .iter()
-                .any(|s| s.occurrence_at_ms == old_pivot_time)
-        );
+        assert!(m
+            .swings
+            .iter()
+            .any(|s| s.occurrence_at_ms == old_pivot_time));
 
         assert_eq!(m.update(c(5, 11., 9., true)), Availability::Gap);
-        assert!(
-            m.swings
-                .iter()
-                .all(|s| { s.developing && s.occurrence_at_ms != old_pivot_time })
-        );
+        assert!(m
+            .swings
+            .iter()
+            .all(|s| { s.developing && s.occurrence_at_ms != old_pivot_time }));
         assert!(m.zones.is_empty());
         assert!(m.events.is_empty());
         m.update(c(6, 10., 8., true));
         m.update(c(7, 9., 7., true));
         assert!(m.events.is_empty());
-        assert!(
-            !m.swings
-                .iter()
-                .any(|s| s.occurrence_at_ms == old_pivot_time)
-        );
+        assert!(!m
+            .swings
+            .iter()
+            .any(|s| s.occurrence_at_ms == old_pivot_time));
         let after_gap = m.snapshot_at(c(5, 11., 9., true).close_time_ms);
-        assert!(
-            after_gap
-                .swings
-                .iter()
-                .all(|s| s.developing && s.occurrence_at_ms != old_pivot_time)
-        );
+        assert!(after_gap
+            .swings
+            .iter()
+            .all(|s| s.developing && s.occurrence_at_ms != old_pivot_time));
     }
 }

@@ -97,6 +97,187 @@ fn update_live_bar_series(
 }
 
 impl SignalEngine {
+    fn ingest_structure_trade(
+        &mut self,
+        timestamp: u64,
+        price: f64,
+        size: f64,
+        is_buy: bool,
+        trade_id: Option<&str>,
+    ) {
+        const INTERVAL_MS: u64 = 60_000;
+        const MAX_TRADE_IDS_PER_BAR: usize = 65_536;
+        const CLEAN_RECOVERY_BARS: u8 = 16;
+        let bucket = timestamp / INTERVAL_MS * INTERVAL_MS;
+        if self.structure_suppressed_bucket.is_some_and(|suppressed| bucket <= suppressed) {
+            if self.structure_last_trade_at.is_none_or(|last| timestamp >= last) {
+                self.structure_last_trade_at = Some(timestamp);
+            }
+            return;
+        }
+        if self.structure_suppressed_bucket.is_some() {
+            self.structure_suppressed_bucket = None;
+        }
+        if self.structure_last_trade_at.is_some_and(|last| timestamp < last) {
+            self.structure_input_availability = Some(crate::market_structure::Availability::OutOfOrder);
+            self.structure_model = crate::market_structure::MarketStructureModel::new(
+                crate::market_structure::Config::default(),
+            );
+            self.structure_clean_bars_since_reset = 0;
+            self.structure_reset_generation = self.structure_reset_generation.saturating_add(1);
+            self.structure_last_completed_at = None;
+            self.structure_last_volume_complete = None;
+            if self.structure_current_bar.is_some_and(|bar| bucket == bar.start_ms) {
+                self.structure_current_bar = None;
+                self.structure_trade_ids.clear();
+                self.structure_suppressed_bucket = Some(bucket);
+            }
+            return;
+        }
+        let mut completed = None;
+        if self.structure_current_bar.is_some_and(|bar| bucket < bar.start_ms) {
+            self.structure_input_availability = Some(crate::market_structure::Availability::OutOfOrder);
+            return;
+        }
+        if self.structure_current_bar.is_some_and(|bar| bucket > bar.start_ms) {
+            completed = self.structure_current_bar.take();
+            self.structure_trade_ids.clear();
+        }
+
+        let identified_id = trade_id.filter(|id| !id.is_empty());
+        let volume_event_complete = if let Some(id) = identified_id {
+            if self.structure_trade_ids.contains(id) {
+                return;
+            }
+            if self.structure_trade_ids.len() < MAX_TRADE_IDS_PER_BAR {
+                self.structure_trade_ids.insert(id.to_owned());
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        self.structure_last_trade_at = Some(timestamp);
+
+        match self.structure_current_bar.as_mut() {
+            Some(bar) => {
+                bar.high = bar.high.max(price);
+                bar.low = bar.low.min(price);
+                bar.close = price;
+                if bar.volume_complete && volume_event_complete {
+                    bar.volume += size;
+                    bar.signed_volume += if is_buy { size } else { -size };
+                } else {
+                    // Incomplete IDs make the entire candle's volume and flow unprovable.
+                    bar.volume_complete = false;
+                }
+            }
+            None => {
+                self.structure_current_bar = Some(StructureTradeBar {
+                    start_ms: bucket,
+                    open: price,
+                    high: price,
+                    low: price,
+                    close: price,
+                    volume: if volume_event_complete { size } else { 0.0 },
+                    signed_volume: if volume_event_complete && is_buy { size } else if volume_event_complete { -size } else { 0.0 },
+                    volume_complete: volume_event_complete,
+                });
+            }
+        }
+        if let Some(bar) = completed {
+            // Keep the source candle's actual one-minute bounds in the model so
+            // gap detection remains correct. Track the later knowledge time
+            // separately for causal projection.
+            let close_time_ms = bar.start_ms.saturating_add(INTERVAL_MS - 1);
+            self.structure_model.update(crate::market_structure::Candle {
+                open_time_ms: bar.start_ms,
+                close_time_ms,
+                open: bar.open,
+                high: bar.high,
+                low: bar.low,
+                close: bar.close,
+                volume: if bar.volume_complete { bar.volume } else { 0.0 },
+                signed_flow: (bar.volume_complete && bar.volume > 0.0)
+                    .then_some(bar.signed_volume / bar.volume),
+                closed: true,
+            });
+            self.structure_last_completed_at = Some(timestamp);
+            self.structure_last_volume_complete = Some(bar.volume_complete);
+            if bar.volume_complete {
+                self.structure_clean_bars_since_reset = self.structure_clean_bars_since_reset.saturating_add(1);
+            } else {
+                self.structure_clean_bars_since_reset = 0;
+            }
+            if self.structure_input_availability == Some(crate::market_structure::Availability::OutOfOrder)
+                && self.structure_clean_bars_since_reset >= CLEAN_RECOVERY_BARS
+            {
+                self.structure_input_availability = None;
+            }
+        }
+    }
+
+    fn structure_projection(&self, now: u64) -> (Vec<StructureReversalProjection>, Vec<StructureContinuationProjection>) {
+        use crate::market_structure::{ContinuationResult, ReversalResult};
+        let snapshot = self.structure_model.snapshot_at(now);
+        let availability = self.structure_input_availability.unwrap_or(snapshot.status.availability);
+        let not_yet_known = self.structure_last_completed_at.is_some_and(|known_at| now < known_at);
+        let force_unavailable = not_yet_known || self.structure_input_availability.is_some();
+        let market_stream_status = structure_market_stream_label(
+            self.structure_input_availability,
+            self.structure_last_trade_at.is_some_and(|last| now.saturating_sub(last) > 120_000),
+            self.structure_current_bar.is_some(),
+        ).to_owned();
+        let volume_status = match self.structure_last_volume_complete {
+            Some(true) => "complete",
+            Some(false) | None => "unknown",
+        }.to_owned();
+        let reversals = snapshot.candle_reversals.into_iter().map(|a| {
+            let (result, direction, own_availability) = if force_unavailable {
+                ("unavailable", None, self.structure_input_availability.unwrap_or(crate::market_structure::Availability::WarmingUp))
+            } else { match a.result {
+                ReversalResult::Unavailable(status) => ("unavailable", None, status),
+                ReversalResult::NoMatch => ("no_match", None, availability),
+                ReversalResult::Match => ("match", a.direction.map(|d| match d {
+                    crate::market_structure::ReversalDirection::Bullish => "bullish".to_owned(),
+                    crate::market_structure::ReversalDirection::Bearish => "bearish".to_owned(),
+                }), availability),
+            }};
+            StructureReversalProjection {
+                detector_id: a.detector_id.to_owned(), result: result.to_owned(), direction,
+                timeframe_ms: 60_000, availability: structure_availability_label(own_availability).to_owned(), observed_at_ms: self.structure_last_completed_at,
+                market_stream_status: market_stream_status.clone(),
+                volume_status: volume_status.clone(),
+                gap_count: snapshot.status.gap_count,
+                rejected_out_of_order: snapshot.status.rejected_out_of_order,
+                restart_generation: snapshot.status.restart_generation.saturating_add(self.structure_reset_generation),
+            }
+        }).collect();
+        let continuations = snapshot.continuations.into_iter().map(|a| {
+            let (result, direction, own_availability) = if force_unavailable {
+                ("unavailable", None, self.structure_input_availability.unwrap_or(crate::market_structure::Availability::WarmingUp))
+            } else { match a.result {
+                ContinuationResult::Unavailable(status) => ("unavailable", None, status),
+                ContinuationResult::NoMatch => ("no_match", None, availability),
+                ContinuationResult::Match => ("match", a.direction.map(|d| match d {
+                    crate::market_structure::ContinuationDirection::Bullish => "bullish".to_owned(),
+                    crate::market_structure::ContinuationDirection::Bearish => "bearish".to_owned(),
+                }), availability),
+            }};
+            StructureContinuationProjection {
+                detector_id: a.detector_id.to_owned(), result: result.to_owned(), direction,
+                timeframe_ms: 60_000, availability: structure_availability_label(own_availability).to_owned(), observed_at_ms: self.structure_last_completed_at,
+                market_stream_status: market_stream_status.clone(),
+                volume_status: volume_status.clone(),
+                gap_count: snapshot.status.gap_count,
+                rejected_out_of_order: snapshot.status.rejected_out_of_order,
+                restart_generation: snapshot.status.restart_generation.saturating_add(self.structure_reset_generation),
+            }
+        }).collect();
+        (reversals, continuations)
+    }
+
     fn record_bar_sample(
         &mut self,
         timestamp: u64,
@@ -737,9 +918,147 @@ fn valid_bar_prices(bar: &SignalBar) -> bool {
         && bar.high >= bar.low
 }
 
+fn structure_availability_label(status: crate::market_structure::Availability) -> &'static str {
+    use crate::market_structure::Availability;
+    match status {
+        Availability::WarmingUp => "warming_up",
+        Availability::Available => "available",
+        Availability::DevelopingOnly => "developing_only",
+        Availability::Stale => "stale",
+        Availability::Gap => "gap",
+        Availability::OutOfOrder => "out_of_order",
+        Availability::Restarted => "restarted",
+        Availability::InvalidInput => "invalid_input",
+    }
+}
+
+fn structure_market_stream_label(
+    issue: Option<crate::market_structure::Availability>,
+    stale: bool,
+    developing: bool,
+) -> &'static str {
+    if let Some(issue) = issue {
+        return structure_availability_label(issue);
+    }
+    if stale {
+        "stale"
+    } else if developing {
+        "developing_only"
+    } else {
+        "no_trade_data"
+    }
+}
+
 #[cfg(test)]
 mod live_bar_tests {
     use super::{ResearchSetupDetails, SignalEngine};
+
+    #[test]
+    fn structure_model_receives_only_completed_causal_trade_candles() {
+        let mut engine = SignalEngine::default();
+        engine.on_trade(1_000, 100.0, 2.0, true, Some("a"));
+        engine.on_trade(59_000, 102.0, 1.0, false, Some("b"));
+        assert!(engine.structure_model.status().last_closed_at_ms.is_none());
+        engine.on_trade(60_000, 101.0, 3.0, true, Some("c"));
+        let model = engine.structure_model.snapshot_at(60_000);
+        assert_eq!(model.status.last_closed_at_ms, Some(59_999));
+        assert_eq!(model.candle_reversals.len(), 6);
+        assert!(model.candle_reversals.iter().all(|assessment| assessment.observed_at_ms == Some(59_999)));
+        let signal = engine.snapshot("BTC-USDT", 60_000).unwrap();
+        assert_eq!(signal.candle_reversals.len(), 6);
+        assert_eq!(signal.candle_reversals[0].timeframe_ms, 60_000);
+        assert_eq!(signal.candle_reversals[0].observed_at_ms, Some(60_000));
+        assert_eq!(signal.candle_reversals[0].market_stream_status, "developing_only");
+        assert_eq!(engine.structure_current_bar.unwrap().start_ms, 60_000);
+        assert!(engine.structure_trade_ids.contains("c"));
+    }
+
+    #[test]
+    fn structure_projection_exposes_developing_and_out_of_order_feed_status() {
+        let mut engine = SignalEngine::default();
+        engine.on_trade(61_000, 10.0, 1.0, true, Some("later"));
+        let (reversals, _) = engine.structure_projection(61_000);
+        assert!(reversals.iter().all(|assessment| assessment.market_stream_status == "developing_only"));
+        engine.on_trade(60_000, 9.0, 1.0, false, Some("late"));
+        let (reversals, _) = engine.structure_projection(61_000);
+        assert!(reversals.iter().all(|assessment| assessment.market_stream_status == "out_of_order"));
+    }
+
+    #[test]
+    fn late_previous_bucket_resets_patterns_until_sixteen_clean_closed_bars() {
+        let mut engine = SignalEngine::default();
+        engine.on_trade(1_000, 10.0, 1.0, true, Some("m0-a"));
+        engine.on_trade(60_000, 10.0, 1.0, true, Some("m1-a"));
+        engine.on_trade(30_000, 9.0, 1.0, false, Some("late-m0"));
+        assert_eq!(engine.structure_reset_generation, 1);
+        engine.on_trade(120_000, 10.0, 1.0, true, Some("m2-a"));
+        let (before_recovery, _) = engine.structure_projection(120_000);
+        assert!(before_recovery.iter().all(|assessment| {
+            assessment.result == "unavailable"
+                && assessment.availability == "out_of_order"
+        }));
+        engine.on_trade(180_000, 10.0, 1.0, true, None);
+        engine.on_trade(240_000, 10.0, 1.0, true, Some("m4-a"));
+        assert_eq!(engine.structure_clean_bars_since_reset, 0);
+        let (after_incomplete, _) = engine.structure_projection(240_000);
+        assert!(after_incomplete.iter().all(|assessment| assessment.result == "unavailable"));
+
+        for minute in 5..=19 {
+            let trade_id = format!("m{minute}-a");
+            engine.on_trade(minute * 60_000, 10.0, 1.0, true, Some(&trade_id));
+        }
+        assert_eq!(engine.structure_clean_bars_since_reset, 15);
+        let (still_recovering, _) = engine.structure_projection(19 * 60_000);
+        assert!(still_recovering.iter().all(|assessment| assessment.result == "unavailable"));
+        let final_trade_id = "m20-a";
+        engine.on_trade(20 * 60_000, 10.0, 1.0, true, Some(final_trade_id));
+        assert_eq!(engine.structure_clean_bars_since_reset, 16);
+        let (after_recovery, _) = engine.structure_projection(20 * 60_000);
+        assert!(after_recovery.iter().all(|assessment| assessment.result != "unavailable"));
+        assert_eq!(after_recovery[0].restart_generation, 2);
+    }
+
+    #[test]
+    fn structure_model_surfaces_large_missing_trade_candle_gaps() {
+        let mut engine = SignalEngine::default();
+        engine.on_trade(1_000, 10.0, 1.0, true, Some("a"));
+        engine.on_trade(300_000, 11.0, 1.0, false, Some("b"));
+        engine.on_trade(420_000, 12.0, 1.0, true, Some("c"));
+        assert_eq!(engine.structure_model.status().availability, crate::market_structure::Availability::Gap);
+        assert_eq!(engine.structure_model.status().gap_count, 1);
+        let (reversals, _) = engine.structure_projection(420_000);
+        assert!(reversals.iter().all(|assessment| assessment.gap_count == 1));
+    }
+
+    #[test]
+    fn structure_trade_id_cap_withholds_whole_bar_volume_and_flow() {
+        let mut engine = SignalEngine::default();
+        engine.on_trade(1_000, 10.0, 2.0, true, Some("seed"));
+        engine.structure_trade_ids.clear();
+        for index in 0..65_536 {
+            engine.structure_trade_ids.insert(format!("retained-{index}"));
+        }
+        engine.on_trade(2_000, 12.0, 100.0, false, Some("over-cap"));
+        let developing = engine.structure_current_bar.unwrap();
+        assert_eq!(developing.high, 12.0, "price geometry remains available");
+        assert!(!developing.volume_complete);
+        assert_eq!(developing.volume, 2.0, "overflow trade volume is not accumulated");
+
+        engine.on_trade(60_000, 11.0, 1.0, true, Some("next-minute"));
+        assert_eq!(engine.structure_last_volume_complete, Some(false));
+        let (reversals, _) = engine.structure_projection(60_000);
+        assert!(reversals.iter().all(|assessment| assessment.volume_status == "unknown"));
+    }
+
+    #[test]
+    fn structure_trade_without_stable_id_marks_closed_bar_volume_unknown() {
+        let mut engine = SignalEngine::default();
+        engine.on_trade(1_000, 10.0, 2.0, true, None);
+        engine.on_trade(60_000, 11.0, 1.0, true, Some("next-minute"));
+        assert_eq!(engine.structure_last_volume_complete, Some(false));
+        let (reversals, _) = engine.structure_projection(60_000);
+        assert!(reversals.iter().all(|assessment| assessment.volume_status == "unknown"));
+    }
 
     fn feed_bar(engine: &mut SignalEngine, minute: u64, ohlc: (f64, f64, f64, f64)) {
         let start = minute * 60_000;

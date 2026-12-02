@@ -348,6 +348,8 @@ mod market_event_rsocket_tests {
             signal: Some(strategy::StrategyMarketSignal {
                 symbol: "BTC-USDT".into(),
                 timestamp: 123,
+                candle_reversals: Vec::new(),
+                continuations: Vec::new(),
                 ..Default::default()
             }),
             market: None,
@@ -393,6 +395,8 @@ mod market_event_rsocket_tests {
             signal: Some(strategy::StrategyMarketSignal {
                 symbol: "BTC-USDT".into(),
                 timestamp: 123,
+                candle_reversals: Vec::new(),
+                continuations: Vec::new(),
                 ..Default::default()
             }),
             market: None,

@@ -2490,6 +2490,8 @@ mod signal_execution_budget_tests {
             market_state: None,
             news_attribution: None,
             entry_gate: Some(serde_json::json!({"selection_mode":"exploratory"})),
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
         }
     }
 

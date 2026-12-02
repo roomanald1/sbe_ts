@@ -917,6 +917,9 @@ mod evidence_request_tests {
             },
             specs: Vec::new(),
             net_return_percent: 0.2,
+            structure_attribution: None,
+            structure_policy_reference: None,
+            structure_evidence_disposition: None,
         };
         let mut wrong_source = event.clone();
         if let FeedbackEvent::ScoutOutcome {
@@ -4339,6 +4342,9 @@ mod tests {
             comparison: ScoutComparisonMetadata::Independent,
             specs: Vec::new(),
             net_return_percent: 0.1,
+            structure_attribution: None,
+            structure_policy_reference: None,
+            structure_evidence_disposition: None,
         };
         let accepted = json_request(
             app.clone(),
@@ -4379,6 +4385,9 @@ mod tests {
             comparison: ScoutComparisonMetadata::Independent,
             specs: Vec::new(),
             net_return_percent: 0.1,
+            structure_attribution: None,
+            structure_policy_reference: None,
+            structure_evidence_disposition: None,
         };
         let rejected = json_request(
             app.clone(),
@@ -4634,6 +4643,9 @@ mod tests {
             comparison: ScoutComparisonMetadata::Independent,
             specs: Vec::new(),
             net_return_percent: -0.25,
+            structure_attribution: None,
+            structure_policy_reference: None,
+            structure_evidence_disposition: None,
         };
 
         let first_app = router(path.clone()).unwrap();
@@ -4770,6 +4782,9 @@ mod tests {
             comparison: ScoutComparisonMetadata::Independent,
             specs: Vec::new(),
             net_return_percent: -0.25,
+            structure_attribution: None,
+            structure_policy_reference: None,
+            structure_evidence_disposition: None,
         };
         let mut updated = baseline.clone();
         updated.accepted_events += 1;
@@ -5136,6 +5151,9 @@ mod tests {
                         },
                         specs: vec![spec.clone()],
                         net_return_percent: 0.02,
+                        structure_attribution: None,
+                        structure_policy_reference: None,
+                        structure_evidence_disposition: None,
                     };
                     let response = json_request(
                         app.clone(),
@@ -5195,6 +5213,9 @@ mod tests {
                 },
                 specs: vec![spec.clone()],
                 net_return_percent: 0.02,
+                structure_attribution: None,
+                structure_policy_reference: None,
+                structure_evidence_disposition: None,
             };
             let response = json_request(
                 app.clone(),
@@ -5495,6 +5516,9 @@ mod tests {
             comparison: ScoutComparisonMetadata::Independent,
             specs: vec![spec.clone()],
             net_return_percent: 2.0,
+            structure_attribution: None,
+            structure_policy_reference: None,
+            structure_evidence_disposition: None,
         };
         let updated = update_profile(&profile, &[spec.clone()], &event).unwrap();
         assert_eq!(updated.parameters["threshold"], 0.9);
@@ -5569,6 +5593,9 @@ mod tests {
             comparison: ScoutComparisonMetadata::Independent,
             specs: vec![spec.clone()],
             net_return_percent: -1.0,
+            structure_attribution: None,
+            structure_policy_reference: None,
+            structure_evidence_disposition: None,
         };
 
         let updated = update_profile(&profile, &[spec], &event).unwrap();
@@ -5614,6 +5641,9 @@ mod tests {
             comparison: ScoutComparisonMetadata::Independent,
             specs: vec![],
             net_return_percent: 1.0,
+            structure_attribution: None,
+            structure_policy_reference: None,
+            structure_evidence_disposition: None,
         };
         let parts = event_parts(&scout);
         assert_eq!(

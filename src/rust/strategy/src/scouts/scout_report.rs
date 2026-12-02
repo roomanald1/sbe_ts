@@ -2967,7 +2967,9 @@ mod scout_report_tests {
         let connection = rusqlite::Connection::open(&path).unwrap();
         connection
             .execute_batch(
-                "CREATE TABLE scout_records (collection TEXT NOT NULL, record_key TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(collection, record_key));",
+                "CREATE TABLE scout_records (collection TEXT NOT NULL, record_key TEXT NOT NULL, payload TEXT NOT NULL, PRIMARY KEY(collection, record_key));
+                 CREATE TABLE scout_source_history_events (source_cursor INTEGER PRIMARY KEY AUTOINCREMENT, collection TEXT NOT NULL, record_key TEXT NOT NULL, operation TEXT NOT NULL, payload TEXT NOT NULL);
+                 CREATE TRIGGER scout_search_source_history_insert AFTER INSERT ON scout_records WHEN NEW.collection='scout_search_ledger' BEGIN INSERT INTO scout_source_history_events(collection,record_key,operation,payload) VALUES(NEW.collection,NEW.record_key,'insert',NEW.payload); END;",
             )
             .unwrap();
         let search = |request_id: &str, as_of_timestamp_ms| ScoutSearchLedger {

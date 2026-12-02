@@ -271,6 +271,8 @@ fn carry_placeholder_signal(
         score: 1.0,
         strategy_candidate: true,
         strategy: Some(Strategy::DatedCarry.as_str().to_owned()),
+        candle_reversals: Vec::new(),
+        continuations: Vec::new(),
         ..Default::default()
     };
     if let Some(profile) = profile {
@@ -1305,6 +1307,8 @@ impl LiveWorker {
                     timestamp: snapshot.as_of_ms,
                     stale: false,
                     strategy: Some(self.config.strategy.as_str().to_owned()),
+                    candle_reversals: Vec::new(),
+                    continuations: Vec::new(),
                     ..Default::default()
                 })
             });
@@ -2341,6 +2345,8 @@ mod tests {
             symbol: "BTC-USDT".into(),
             direction: "bullish".into(),
             timestamp,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
             ..StrategyMarketSignal::default()
         };
         let first = live_thesis_event_identity(
@@ -2408,6 +2414,8 @@ mod tests {
             Strategy::LiveMomentum,
             &StrategyMarketSignal {
                 direction: "bearish".into(),
+                candle_reversals: Vec::new(),
+                continuations: Vec::new(),
                 ..signal(3_000)
             },
             &profile,
@@ -2591,6 +2599,8 @@ mod tests {
                 direction: "bullish".into(),
                 timestamp: now,
                 ranging_probability: Some(0.9),
+                candle_reversals: Vec::new(),
+                continuations: Vec::new(),
                 ..Default::default()
             }),
             market: None,
@@ -2668,6 +2678,8 @@ mod tests {
         );
         let state = crate::classify_live_market_state(&StrategyMarketSignal {
             ranging_probability: Some(0.9),
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
             ..Default::default()
         })
         .unwrap();
@@ -2707,6 +2719,8 @@ mod tests {
                 trend_5m_volatility_units: Some(2.0),
                 ..Default::default()
             },
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
             ..Default::default()
         })
         .unwrap();
@@ -2724,6 +2738,8 @@ mod tests {
                     volatility_1m_percent: Some(1.2),
                     ..Default::default()
                 },
+                candle_reversals: Vec::new(),
+                continuations: Vec::new(),
                 ..Default::default()
             })
             .unwrap()
@@ -2764,6 +2780,8 @@ mod tests {
                     volatility_1m_percent: Some(0.4),
                     ..Default::default()
                 },
+                candle_reversals: Vec::new(),
+                continuations: Vec::new(),
                 ..Default::default()
             })
             .unwrap()
@@ -2855,6 +2873,8 @@ mod tests {
         let signal = crate::StrategyMarketSignal {
             market_regime: Some("trend".into()),
             direction: "bullish".into(),
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
             ..Default::default()
         };
         assert_eq!(
@@ -2897,6 +2917,8 @@ mod tests {
         let matching = crate::StrategyMarketSignal {
             direction: "bullish".into(),
             market_regime: Some("trend".into()),
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
             ..Default::default()
         };
         assert_eq!(
@@ -2907,11 +2929,15 @@ mod tests {
         );
         let wrong_direction = crate::StrategyMarketSignal {
             direction: "bearish".into(),
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
             ..matching.clone()
         };
         assert!(walk_forward_evidence_for_signal(&profile, &wrong_direction).is_none());
         let wrong_regime = crate::StrategyMarketSignal {
             market_regime: Some("range".into()),
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
             ..matching
         };
         assert!(walk_forward_evidence_for_signal(&profile, &wrong_regime).is_none());
@@ -2985,6 +3011,8 @@ mod tests {
                         momentum_10s_percent: Some(0.01),
                         ..Default::default()
                     },
+                    candle_reversals: Vec::new(),
+                    continuations: Vec::new(),
                     ..Default::default()
                 },
                 daily_features: None,

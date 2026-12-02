@@ -1944,6 +1944,8 @@ mod tests {
                 symbol: "BTC-USDT".into(),
                 direction: "neutral".into(),
                 timestamp: timestamp_ms,
+                candle_reversals: Vec::new(),
+                continuations: Vec::new(),
                 ..StrategyMarketSignal::default()
             }),
             market: Some(json!({
@@ -2372,6 +2374,8 @@ mod tests {
                 direction: "bearish".into(),
                 timestamp: timestamp_ms,
                 ranging_probability: Some(0.8),
+                candle_reversals: Vec::new(),
+                continuations: Vec::new(),
                 ..StrategyMarketSignal::default()
             }),
             market: Some(json!({
@@ -2410,6 +2414,8 @@ mod tests {
             direction: "bearish".into(),
             timestamp: timestamp_ms,
             stale: true,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
             ..StrategyMarketSignal::default()
         };
         let invalid_update = crate::StrategyInsightUpdate {
@@ -2496,6 +2502,8 @@ mod tests {
             direction: "bullish".into(),
             strategy: Some(strategy.as_str().into()),
             strategy_candidate: true,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
             ..StrategyMarketSignal::default()
         };
         let request = StrategyReplayRequest {

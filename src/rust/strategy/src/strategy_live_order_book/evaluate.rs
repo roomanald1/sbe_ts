@@ -126,6 +126,8 @@ mod entry_gate_edges {
                     ..Default::default()
                 },
                 market_regime: Some("trend".into()),
+                candle_reversals: Vec::new(),
+                continuations: Vec::new(),
                 ..Default::default()
             };
             assert_eq!(

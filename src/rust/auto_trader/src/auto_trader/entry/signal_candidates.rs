@@ -375,6 +375,8 @@ mod live_signal_freshness_tests {
             market_state: None,
             news_attribution: None,
             entry_gate: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
         }
     }
 
@@ -698,6 +700,8 @@ mod live_scout_direction_tests {
             market_state: None,
             news_attribution: None,
             entry_gate: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
         }
     }
 
@@ -882,6 +886,8 @@ mod parallel_daily_candidate_tests {
             market_state: None,
             news_attribution: None,
             entry_gate: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
         }
     }
 
@@ -1024,6 +1030,8 @@ mod signal_freshness_tests {
             market_state: None,
             news_attribution: None,
             entry_gate: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
         }
     }
 

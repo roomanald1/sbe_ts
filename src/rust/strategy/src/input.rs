@@ -1,6 +1,6 @@
 use crate::Strategy;
 use crate::core::{StrategyDecision, StrategyParameterKey};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -34,6 +34,46 @@ pub struct StrategyMarketSignal {
     pub market_state: Option<LiveMarketStateClassification>,
     pub news_attribution: Option<serde_json::Value>,
     pub entry_gate: Option<serde_json::Value>,
+    /// Read-only candlestick structure hypotheses forwarded by Insights.
+    /// These remain market evidence and do not imply trade attribution.
+    #[serde(default)]
+    pub candle_reversals: Vec<StructureReversalProjection>,
+    #[serde(default)]
+    pub continuations: Vec<StructureContinuationProjection>,
+}
+
+/// Causal reversal projection carried with the market signal into Scout input.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct StructureReversalProjection {
+    pub detector_id: String,
+    pub result: String,
+    pub direction: Option<String>,
+    pub timeframe_ms: u64,
+    pub availability: String,
+    pub market_stream_status: String,
+    pub volume_status: String,
+    pub gap_count: u64,
+    pub rejected_out_of_order: u64,
+    pub restart_generation: u64,
+    pub observed_at_ms: Option<u64>,
+}
+
+/// Causal continuation projection carried with the market signal into Scout input.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(default)]
+pub struct StructureContinuationProjection {
+    pub detector_id: String,
+    pub result: String,
+    pub direction: Option<String>,
+    pub timeframe_ms: u64,
+    pub availability: String,
+    pub market_stream_status: String,
+    pub volume_status: String,
+    pub gap_count: u64,
+    pub rejected_out_of_order: u64,
+    pub restart_generation: u64,
+    pub observed_at_ms: Option<u64>,
 }
 
 /// Return the canonical regime attached to a signal, deriving it from the
@@ -837,6 +877,8 @@ mod market_regime_tests {
         let explicit = StrategyMarketSignal {
             market_regime: Some("range".into()),
             ranging_probability: Some(0.1),
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
             ..Default::default()
         };
         assert_eq!(market_regime(&explicit), Some("range"));
@@ -846,6 +888,8 @@ mod market_regime_tests {
                 volatility_1m_percent: Some(1.2),
                 ..Default::default()
             },
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
             ..Default::default()
         };
         assert_eq!(market_regime(&volatile), Some("volatile"));
@@ -856,6 +900,8 @@ mod market_regime_tests {
     fn live_market_state_reports_confidence_and_uncertainty() {
         let range = StrategyMarketSignal {
             ranging_probability: Some(0.9),
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
             ..Default::default()
         };
         let state = classify_live_market_state(&range).unwrap();
@@ -879,6 +925,8 @@ mod market_regime_tests {
                 volatility_1m_percent: Some(1.2),
                 ..Default::default()
             },
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
             ..Default::default()
         };
         let state = classify_live_market_state(&bullish).unwrap();
@@ -894,6 +942,8 @@ mod market_regime_tests {
                 volatility_1m_percent: Some(0.1),
                 ..Default::default()
             },
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
             ..Default::default()
         };
         let state = classify_live_market_state(&bearish).unwrap();
@@ -993,6 +1043,87 @@ mod walk_forward_evidence_contract_tests {
         assert_eq!(payload["independenceStatus"], "not_validated");
         assert!(payload["validationLineage"].is_null());
         assert_eq!(payload["spaPValue"], 0.02);
+    }
+}
+
+#[cfg(test)]
+mod structure_projection_contract_tests {
+    use super::{StrategyInput, StrategyMarketSignal};
+
+    #[test]
+    fn legacy_signal_defaults_structure_projection_to_empty() {
+        let legacy: StrategyMarketSignal = serde_json::from_value(serde_json::json!({
+            "symbol": "BTC-USDT",
+            "direction": "bullish",
+            "timestamp": 1_800_000_000_000_u64
+        }))
+        .unwrap();
+        assert!(legacy.candle_reversals.is_empty());
+        assert!(legacy.continuations.is_empty());
+    }
+
+    #[test]
+    fn structure_projection_survives_serialized_scout_signal_path() {
+        let signal: StrategyMarketSignal = serde_json::from_value(serde_json::json!({
+            "symbol": "BTC-USDT",
+            "direction": "bullish",
+            "timestamp": 1_800_000_000_000_u64,
+            "candle_reversals": [{
+                "detector_id": "engulfing_bullish_v1",
+                "result": "candidate",
+                "direction": "bullish",
+                "timeframe_ms": 60_000,
+                "availability": "available",
+                "market_stream_status": "continuous",
+                "volume_status": "complete",
+                "gap_count": 2,
+                "rejected_out_of_order": 1,
+                "restart_generation": 3,
+                "observed_at_ms": 1_800_000_000_123_u64
+            }],
+            "continuations": [{
+                "detector_id": "trend_pullback_v1",
+                "result": "watch",
+                "direction": "bearish",
+                "timeframe_ms": 300_000,
+                "availability": "warming_up",
+                "market_stream_status": "restarted",
+                "volume_status": "partial",
+                "gap_count": 4,
+                "rejected_out_of_order": 2,
+                "restart_generation": 5,
+                "observed_at_ms": null
+            }]
+        }))
+        .unwrap();
+
+        let serialized = serde_json::to_value(&signal).unwrap();
+        let scout_candidate = StrategyInput::from_candidate_json(
+            serialized.clone(),
+            std::collections::BTreeMap::new(),
+        )
+        .unwrap();
+        let scout_candidate_signal = scout_candidate.signal.unwrap();
+        assert_eq!(scout_candidate_signal, signal);
+        assert_eq!(
+            serialized["candle_reversals"][0]["detector_id"],
+            "engulfing_bullish_v1"
+        );
+        assert_eq!(
+            serialized["candle_reversals"][0]["observed_at_ms"],
+            1_800_000_000_123_u64
+        );
+        assert_eq!(serialized["continuations"][0]["availability"], "warming_up");
+        assert_eq!(
+            serialized["continuations"][0]["market_stream_status"],
+            "restarted"
+        );
+        assert_eq!(
+            serialized["continuations"][0]["observed_at_ms"],
+            serde_json::Value::Null
+        );
+        assert!(serialized.get("structure_attribution").is_none());
+        assert!(serialized.get("opportunity_cluster").is_none());
     }
 }
 pub type Signal = StrategyMarketSignal;

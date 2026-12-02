@@ -32,6 +32,8 @@ pub(crate) fn benchmark_signal(strategy: &str, candidate: bool) -> Signal {
         market_state: None,
         news_attribution: None,
         entry_gate: None,
+        candle_reversals: Vec::new(),
+        continuations: Vec::new(),
     }
 }
 

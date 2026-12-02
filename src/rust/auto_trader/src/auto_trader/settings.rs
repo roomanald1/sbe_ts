@@ -543,6 +543,8 @@ fn canonical_lifecycle_identity_for_reservation(
     profile_id: Option<String>,
     profile_hash: Option<String>,
     profile_version: Option<u64>,
+    structure_attribution: Option<strategy::StructureAttribution>,
+    structure_policy_reference: Option<strategy::StructurePolicyReference>,
     exploratory: bool,
     existing_trade_id: Option<String>,
     source_episode_id: Option<String>,
@@ -570,6 +572,8 @@ fn canonical_lifecycle_identity_for_reservation(
         profile_id,
         profile_hash,
         profile_version,
+        structure_attribution,
+        structure_policy_reference,
         execution_mode: "paper".to_owned(),
         entry_policy: if exploratory { "exploratory" } else { "strict" }.to_owned(),
         source: "auto_trader_entry_reservation".to_owned(),
@@ -612,12 +616,72 @@ mod canonical_lifecycle_identity_tests {
     use super::*;
 
     #[test]
+    fn captured_structure_lineage_is_immutable_and_restores_with_reservation() {
+        let attribution = strategy::StructureAttribution {
+            schema_version: strategy::StructureAttribution::SCHEMA_VERSION.into(),
+            catalogue_id: "REV-SFP".into(),
+            detector_id: "swing-failure".into(),
+            detector_version: "1".into(),
+            variant_id: "baseline".into(),
+            parameters_sha256: format!("sha256:{}", "0".repeat(64)),
+            parameters: None,
+            opportunity_cluster_id: "cluster-1".into(),
+            arm_role: "baseline".into(),
+            context: None,
+        };
+        // Hash-only attribution is valid provenance but remains explicitly
+        // incomplete according to the Strategy contract.
+        assert!(attribution.is_valid());
+        let policy = strategy::StructurePolicyReference {
+            policy_id: "policy-1".into(),
+            policy_version: 2,
+            policy_hash: format!("sha256:{}", "0".repeat(64)),
+            profile_id: "profile-a".into(),
+            profile_version: 3,
+        };
+        let mut settings = Settings::default();
+        let first = canonical_lifecycle_identity_for_reservation(
+            &mut settings,
+            "decision-a",
+            Some("profile-a".into()),
+            None,
+            Some(3),
+            Some(attribution.clone()),
+            Some(policy.clone()),
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        let encoded = serde_json::to_value(&settings).unwrap();
+        let mut restarted: Settings = serde_json::from_value(encoded).unwrap();
+        let retried = canonical_lifecycle_identity_for_reservation(
+            &mut restarted,
+            "decision-a",
+            Some("profile-a".into()),
+            None,
+            Some(3),
+            None,
+            None,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(first, retried);
+        assert_eq!(retried.structure_attribution, Some(attribution));
+        assert_eq!(retried.structure_policy_reference, Some(policy));
+    }
+
+    #[test]
     fn reservation_identity_is_idempotent_and_survives_settings_restart() {
         let mut settings = Settings::default();
         let first = canonical_lifecycle_identity_for_reservation(
             &mut settings,
             "decision-a",
             Some("profile-a".into()),
+            None,
+            None,
             None,
             None,
             false,
@@ -633,6 +697,8 @@ mod canonical_lifecycle_identity_tests {
             Some("profile-a".into()),
             None,
             None,
+            None,
+            None,
             false,
             None,
             None,
@@ -641,6 +707,8 @@ mod canonical_lifecycle_identity_tests {
         let next = canonical_lifecycle_identity_for_reservation(
             &mut restarted,
             "decision-b",
+            None,
+            None,
             None,
             None,
             None,
@@ -665,6 +733,8 @@ mod canonical_lifecycle_identity_tests {
             Some("profile-a".into()),
             None,
             None,
+            None,
+            None,
             false,
             None,
             Some(source_episode.clone()),
@@ -674,6 +744,8 @@ mod canonical_lifecycle_identity_tests {
             &mut settings,
             "decision-b",
             Some("profile-a".into()),
+            None,
+            None,
             None,
             None,
             false,

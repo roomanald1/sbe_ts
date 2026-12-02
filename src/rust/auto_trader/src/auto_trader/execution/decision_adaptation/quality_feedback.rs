@@ -1179,7 +1179,7 @@ mod execution_outcome_feedback_tests {
         record_execution_order_quality(&mut outbox, &mut BTreeSet::new(), &order);
         attach_order_fill_fee_evidence(&mut outbox, &mut evidence_by_order, &order);
         assert_eq!(outbox[0].fee_data_complete, Some(false));
-            assert_eq!(outbox[0].cost_data_complete, Some(true));
+        assert_eq!(outbox[0].cost_data_complete, Some(false));
     }
 
     #[test]

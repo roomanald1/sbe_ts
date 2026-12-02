@@ -1944,6 +1944,8 @@ mod position_exit_profit_protection_tests {
             market_state: None,
             news_attribution: None,
             entry_gate: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
         };
         let bearish = vec![signal("live-momentum", "bearish", 9_500, false)];
         assert_eq!(

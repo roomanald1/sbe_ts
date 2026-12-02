@@ -1,12 +1,14 @@
 import { createPortal } from 'react-dom';
 import { Fragment, useRef, useState, type ReactNode } from 'react';
-import type { ConnectionState, FeedSource } from '../connection';
+import type { Connection, ConnectionState, FeedSource } from '../connection';
 import { Users } from './Users';
 import { DashboardWidgetContent } from './DashboardWidgetContent';
 import { DashboardWidgetFrame } from '@workspace/ui-platform';
 import { DashboardToolbar } from './DashboardToolbar';
 import { useDashboardLayout } from '@workspace/ui-platform';
 import type { DashboardWidget } from '@workspace/ui-platform';
+import type { CandlestickAnalysis } from '../models/CandlestickDrawing';
+import type { CandlestickWidgetConfig } from '../models/CandlestickChartModel';
 import {
   DASHBOARD_WIDGET_GROUPS,
   WORKSPACE_LAYOUT_CONFIG,
@@ -18,12 +20,16 @@ import {
   DEFAULT_WIDGET_WIDTH,
 } from '@workspace/ui-platform';
 type FeedControlsProps = {
+  connection: Connection;
   feedSource: FeedSource;
   connectionState: ConnectionState;
   onFeedSourceChange: (source: FeedSource) => void;
 };
 
+const EMPTY_CANDLE_ANALYSES: CandlestickAnalysis[] = [];
+
 export function FeedControls({
+  connection,
   feedSource,
   connectionState,
   onFeedSourceChange,
@@ -52,6 +58,7 @@ export function FeedControls({
     setLayoutRenameOpen,
     displayWidgets: displayWidgetLayout,
     chooseLayout,
+    updateActiveLayoutMetadata,
     saveLayout,
     renameLayout,
     addWidget,
@@ -61,12 +68,37 @@ export function FeedControls({
     getLandingPosition,
   } = layout;
 
+  const activeLayout = savedLayouts.find((item) => item.id === activeLayoutId);
+  const candlestickAnalyses = (activeLayout?.candlestickAnalyses ??
+    EMPTY_CANDLE_ANALYSES) as CandlestickAnalysis[];
+  const updateCandlestickWidgetConfig = (
+    widgetId: string,
+    config: CandlestickWidgetConfig,
+  ) => {
+    setDashboardWidgets((current) =>
+      current.map((item) =>
+        item.id === widgetId ? { ...item, candlestickConfig: config } : item,
+      ),
+    );
+  };
+  const updateCandlestickAnalyses = (analyses: CandlestickAnalysis[]) => {
+    updateActiveLayoutMetadata('candlestickAnalyses', analyses);
+  };
+
   const renderWidget = (
     widget: DashboardWidget<DashboardWidgetType>,
     compact: boolean,
     layoutWidget: DashboardWidget<DashboardWidgetType> = widget,
   ): ReactNode => {
-    const content = <DashboardWidgetContent widget={widget} />;
+    const content = (
+      <DashboardWidgetContent
+        widget={widget}
+        connection={connection}
+        candlestickAnalyses={candlestickAnalyses}
+        onCandlestickConfigChange={updateCandlestickWidgetConfig}
+        onCandlestickAnalysesChange={updateCandlestickAnalyses}
+      />
+    );
     if (!compact) return content;
     const widgetLabel =
       WIDGET_LABELS[widget.type] ?? `Unavailable widget · ${widget.type}`;

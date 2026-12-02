@@ -20,17 +20,18 @@ pub use dated_carry::{
 };
 pub use execution::{
     ExecutionAfterCostStatus, ExecutionLearningRequest, ExecutionLearningResponse,
-    ExecutionLearningStat, ExecutionOutcomeCohortSummary,
-    ExecutionMarketMark, ExecutionOutcomeEvent, ExecutionOutcomeHorizonStatus,
-    ExecutionTerminalStatus,
+    ExecutionLearningStat, ExecutionMarketMark, ExecutionOutcomeCohortSummary,
+    ExecutionOutcomeEvent, ExecutionOutcomeHorizonStatus, ExecutionTerminalStatus,
 };
 pub use feedback::{
     ExitPolicyMetricCoverage, ExitPolicyMetricCoverageStatus, ExitPolicyMetricReport,
     FeedbackEvent, IndependentClosedTradeReconciliation,
     IndependentClosedTradeReconciliationStatus, LearnedExitPolicyAssessment,
-    LearnedExitProtectionPolicy, LearnedProfileSnapshot, ReconciledExecution,
-    ReconciledExecutionRole, ScoutComparisonMetadata, ScoutParameterVariant,
-    StrategyThresholdObservation, TradeOutcomeLineage, TradeReplayContext,
+    LearnedExitProtectionPolicy, LearnedProfileSnapshot, LearnedStructurePolicy,
+    LearnedStructurePolicyAssessment, ReconciledExecution, ReconciledExecutionRole,
+    ScoutComparisonMetadata, ScoutParameterVariant, StrategyThresholdObservation,
+    StructureAttribution, StructureAttributionContext, StructurePolicyReference,
+    StructurePolicyIdentity, TradeOutcomeLineage, TradeReplayContext,
 };
 pub use profiles::{ParameterSpec, StrategyProfile, StrategyProfileRegistration, profile_id};
 

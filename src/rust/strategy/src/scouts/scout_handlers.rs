@@ -609,6 +609,40 @@ fn scout_outcome_from_markout(
     let net_return_percent = early_exit_return.unwrap_or(markout_net_return_percent);
     let notional = instance["scout_notional_usd"].as_f64().unwrap_or_default();
     let learning_context = instance["scout_learning_context"].as_str()?.to_owned();
+    let structure_attribution = match instance.get("structure_attribution") {
+        Some(value) if !value.is_null() => {
+            let attribution: strategies::StructureAttribution =
+                serde_json::from_value(value.clone()).ok()?;
+            if !attribution.is_valid() {
+                return None;
+            }
+            Some(attribution)
+        }
+        _ => None,
+    };
+    let structure_policy_reference = match instance.get("structure_policy_reference") {
+        Some(value) if !value.is_null() => {
+            let reference: strategies::StructurePolicyReference =
+                serde_json::from_value(value.clone()).ok()?;
+            let profile_id = instance["source_learning_profile_id"].as_str()?;
+            let profile_version = instance["source_learning_profile_version"].as_u64()?;
+            if !reference.matches_profile(profile_id, profile_version) {
+                return None;
+            }
+            Some(reference)
+        }
+        _ => None,
+    };
+    let structure_evidence_disposition = if structure_attribution
+        .as_ref()
+        .is_some_and(|attribution| !attribution.has_verified_parameters())
+    {
+        Some("incomplete".to_owned())
+    } else {
+        instance["structure_evidence_disposition"]
+            .as_str()
+            .map(str::to_owned)
+    };
     if !notional.is_finite() || notional <= 0.0 {
         return None;
     }
@@ -632,6 +666,9 @@ fn scout_outcome_from_markout(
             .map(str::to_owned),
         source_profile_version: instance["source_learning_profile_version"].as_u64(),
         horizon_seconds: markout.observation_only.then_some(markout.horizon_seconds),
+        structure_attribution,
+        structure_policy_reference,
+        structure_evidence_disposition,
         strategy_parameters: serde_json::from_value(instance["strategy_parameters"].clone())
             .unwrap_or_default(),
         exit_scenario: if markout.observation_only {
@@ -1019,6 +1056,9 @@ fn apply_scout_lifecycle_observation_with_changes(
                 source_profile_id: None,
                 source_profile_version: None,
                 horizon_seconds: None,
+                structure_attribution: None,
+                structure_policy_reference: None,
+                structure_evidence_disposition: None,
                 profile_id: strategies::profile_id(
                     &probe.profile_symbol,
                     &probe.strategy,
@@ -1053,6 +1093,9 @@ fn apply_scout_lifecycle_observation_with_changes(
                 source_profile_id: None,
                 source_profile_version: None,
                 horizon_seconds: None,
+                structure_attribution: None,
+                structure_policy_reference: None,
+                structure_evidence_disposition: None,
                 strategy_parameters: tested_profile,
                 exit_scenario: "strategy".into(),
                 sample_group_id: probe.sample_id.clone(),
@@ -2168,11 +2211,32 @@ impl ScoutSample {
             || !cost_percent.is_finite()
             || ![-1, 1].contains(&self.side)
             || closed_at_ms < self.opened_at_ms
+            || self
+                .structure_attribution
+                .as_ref()
+                .is_some_and(|attribution| !attribution.is_valid())
+            || self
+                .structure_policy_reference
+                .as_ref()
+                .is_some_and(|reference| {
+                    self.profile_version.is_none_or(|version| {
+                        !reference.matches_profile(&self.profile_id, version)
+                    })
+                })
         {
             return None;
         }
         let net_return_percent =
             ((exit_price / self.entry_price - 1.0) * f64::from(self.side) * 100.0) - cost_percent;
+        let structure_evidence_disposition = self
+            .structure_evidence_disposition
+            .clone()
+            .or_else(|| {
+                self.structure_attribution
+                    .as_ref()
+                    .filter(|attribution| !attribution.has_verified_parameters())
+                    .map(|_| "incomplete".to_owned())
+            });
         Some(FeedbackEvent::ScoutOutcome {
             event_id: self.event_id,
             observed_at_ms: closed_at_ms,
@@ -2184,6 +2248,9 @@ impl ScoutSample {
             source_profile_id: None,
             source_profile_version: None,
             horizon_seconds: None,
+            structure_attribution: self.structure_attribution,
+            structure_policy_reference: self.structure_policy_reference,
+            structure_evidence_disposition,
             profile_id: self.profile_id,
             parameters: self.parameters,
             baseline_parameters: BTreeMap::new(),
@@ -2333,6 +2400,44 @@ async fn generate_live_candidates(
             let Some(configured) = live_scout_feature_signal(source, profile) else {
                 continue;
             };
+            let structure_attribution = match source.get("structure_attribution") {
+                Some(value) if !value.is_null() => {
+                    let attribution: strategies::StructureAttribution =
+                        serde_json::from_value(value.clone()).map_err(|_| {
+                            (StatusCode::BAD_REQUEST, "invalid structure attribution".into())
+                        })?;
+                    if !attribution.is_valid() {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            "invalid structure attribution".into(),
+                        ));
+                    }
+                    Some(attribution)
+                }
+                _ => None,
+            };
+            let structure_policy_reference = match source.get("structure_policy_reference") {
+                Some(value) if !value.is_null() => {
+                    let reference: strategies::StructurePolicyReference =
+                        serde_json::from_value(value.clone()).map_err(|_| {
+                            (StatusCode::BAD_REQUEST, "invalid structure policy reference".into())
+                        })?;
+                    let profile_id = profile.profile_id.as_deref().ok_or_else(|| {
+                        (StatusCode::BAD_REQUEST, "structure policy profile identity missing".into())
+                    })?;
+                    let profile_version = profile.profile_version.ok_or_else(|| {
+                        (StatusCode::BAD_REQUEST, "structure policy profile identity missing".into())
+                    })?;
+                    if !reference.matches_profile(profile_id, profile_version) {
+                        return Err((
+                            StatusCode::BAD_REQUEST,
+                            "structure policy profile identity mismatch".into(),
+                        ));
+                    }
+                    Some(reference)
+                }
+                _ => None,
+            };
             let components = &configured["components"];
             let directional_values = match profile.strategy.as_str() {
                 "live-momentum" => vec![
@@ -2376,6 +2481,23 @@ async fn generate_live_candidates(
                     // receiver needs the profile owner on the serialized candidate.
                     candidate["strategy"] = serde_json::json!(profile.strategy);
                     candidate["direction"] = serde_json::json!(direction);
+                    if let Some(attribution) = &structure_attribution {
+                        candidate["structure_attribution"] = serde_json::to_value(attribution)
+                            .unwrap_or(serde_json::Value::Null);
+                        if !attribution.has_verified_parameters() {
+                            candidate["structure_evidence_disposition"] =
+                                serde_json::json!("incomplete");
+                        } else if let Some(disposition) =
+                            source["structure_evidence_disposition"].as_str()
+                        {
+                            candidate["structure_evidence_disposition"] =
+                                serde_json::json!(disposition);
+                        }
+                    }
+                    if let Some(reference) = &structure_policy_reference {
+                        candidate["structure_policy_reference"] = serde_json::to_value(reference)
+                            .unwrap_or(serde_json::Value::Null);
+                    }
                     if let Some(regime) = profile.market_regime.as_deref() {
                         candidate["market_regime"] = serde_json::json!(regime);
                     }
@@ -3397,6 +3519,9 @@ mod strategy_walk_forward_tests {
             source_profile_id: None,
             source_profile_version: None,
             horizon_seconds: None,
+            structure_attribution: None,
+            structure_policy_reference: None,
+            structure_evidence_disposition: None,
             strategy_parameters: profile,
             exit_scenario: "strategy".into(),
             sample_group_id: id.into(),
@@ -4730,5 +4855,49 @@ mod scout_markout_instance_tests {
             outcome_comparison_ids(&outcome),
             ["pair-a", "pair-b", "pair-c"]
         );
+    }
+
+    #[test]
+    fn persisted_structure_attribution_reaches_markout_with_missing_parameters_incomplete() {
+        let instance = serde_json::json!({
+            "decision_id":"structure-1",
+            "symbol":"BTC-USDT",
+            "strategy":"live-momentum",
+            "direction":"bullish",
+            "signal_timestamp":100,
+            "scout_notional_usd":100.0,
+            "scout_learning_context":"scout:live-momentum:BTC-USDT:bullish:scenario",
+            "strategy_parameters":{"minimum_momentum":0.5},
+            "source_learning_profile_id":"profile-btc-v4",
+            "source_learning_profile_version":4,
+            "structure_attribution":{
+                "schema_version":"structure_attribution:v1",
+                "catalogue_id":"REV-SFP",
+                "detector_id":"sfp",
+                "detector_version":"v1",
+                "variant_id":"reclaim-close",
+                "parameters_sha256":format!("sha256:{}", "a".repeat(64)),
+                "opportunity_cluster_id":"cluster-1",
+                "arm_role":"context"
+            }
+        });
+        let outcome = scout_outcome_from_markout(
+            &instance,
+            ScoutMarkoutRequest {
+                decision_id: "structure-1".into(),
+                symbol: "BTC-USDT".into(),
+                signal_timestamp_ms: 100,
+                evaluated_timestamp_ms: 200,
+                taker_fee_rate: 0.001,
+                long_net_percent: Some(0.25),
+                ..ScoutMarkoutRequest::default()
+            },
+        )
+        .unwrap();
+        assert_eq!(
+            outcome.structure_attribution.as_ref().unwrap().catalogue_id,
+            "REV-SFP"
+        );
+        assert_eq!(outcome.structure_evidence_disposition.as_deref(), Some("incomplete"));
     }
 }

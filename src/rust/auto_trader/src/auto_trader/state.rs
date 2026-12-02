@@ -770,7 +770,7 @@ struct RestingOrderRevalidationSnapshot {
 
 /// Versioned identities created atomically with an accepted AutoTrader
 /// reservation. Legacy settings intentionally have no link and stay unknown.
-#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 struct CanonicalLifecycleIdentity {
     schema_version: u16,
     opportunity_id: String,
@@ -784,6 +784,12 @@ struct CanonicalLifecycleIdentity {
     profile_hash: Option<String>,
     #[serde(default)]
     profile_version: Option<u64>,
+    /// Exact structure arm and policy supplied with the accepted entry decision.
+    /// Legacy reservations remain explicitly unattributed.
+    #[serde(default)]
+    structure_attribution: Option<strategy::StructureAttribution>,
+    #[serde(default)]
+    structure_policy_reference: Option<strategy::StructurePolicyReference>,
     execution_mode: String,
     entry_policy: String,
     source: String,
@@ -1349,6 +1355,8 @@ mod pending_signal_queue_tests {
                 market_state: None,
                 news_attribution: None,
                 entry_gate: None,
+                candle_reversals: Vec::new(),
+                continuations: Vec::new(),
             }],
             missed_opportunity_bands: Arc::new(Vec::new()),
             markets: Arc::new(BTreeMap::new()),
@@ -1375,6 +1383,8 @@ mod pending_signal_queue_tests {
             market_state: None,
             news_attribution: None,
             entry_gate: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
         }
     }
 

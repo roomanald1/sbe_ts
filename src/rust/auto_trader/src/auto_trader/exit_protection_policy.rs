@@ -308,6 +308,8 @@ mod exit_protection_policy_tests {
             market_state: None,
             news_attribution: None,
             entry_gate: Some(serde_json::json!({"selection_mode":"exploratory"})),
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
         }
     }
 
@@ -684,6 +686,8 @@ mod exit_protection_policy_tests {
             market_state: None,
             news_attribution: None,
             entry_gate: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
         };
 
         inject_learned_parameters(&settings, &mut signal);
@@ -751,6 +755,8 @@ mod exit_protection_policy_tests {
             market_state: None,
             news_attribution: None,
             entry_gate: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
         };
         let original = signal.strategy_decision.clone();
         inject_learned_parameters(&settings, &mut signal);

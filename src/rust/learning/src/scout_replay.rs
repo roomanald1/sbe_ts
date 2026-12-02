@@ -146,14 +146,6 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
                 "authoritativeSpec": scout_parameter_spec,
             }
         });
-        for (leg, row) in [(&mut baseline_leg, baseline), (&mut candidate_leg, variant)] {
-            if row["structure_attribution"].is_object() {
-                leg["structure_attribution"] = row["structure_attribution"].clone();
-            }
-            if let Some(disposition) = row["structure_evidence_disposition"].as_str() {
-                leg["structure_evidence_disposition"] = json!(disposition);
-            }
-        }
         for (leg, row, net_return) in [
             (&mut baseline_leg, baseline, baseline_return),
             (&mut candidate_leg, variant, candidate_return),
@@ -164,6 +156,9 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
                 ("evidence_group_id", "evidence_group_id"),
                 ("evidence_group_source", "evidence_group_source"),
                 ("decision_id", "decision_id"),
+                ("opportunity_id", "opportunity_id"),
+                ("episode_id", "episode_id"),
+                ("trade_id", "trade_id"),
                 ("profile_id", "profile_id"),
                 ("profile_version", "profile_version"),
                 ("source_profile_id", "source_profile_id"),
@@ -206,9 +201,6 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
             "market_regime": variant["market_regime"],
             "exit_scenario": variant["exit_scenario"],
             "candidate_search_found": candidate_search_found,
-            "structure_attribution": variant["structure_attribution"],
-            "structure_evidence_disposition": variant["structure_evidence_disposition"].as_str()
-                .unwrap_or("untested"),
             "baseline": baseline_leg,
             "candidate": candidate_leg,
             "executablePathEvidence": {
@@ -219,6 +211,29 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
             "net_return_delta_percent": candidate_return.zip(baseline_return).map(|(candidate, baseline)| candidate - baseline),
             "cost_status": if baseline_cost_complete && candidate_cost_complete { "complete_for_both_arms" } else if both_cost_breakdowns_present { "partial_for_both_arms" } else { "one_or_both_arms_missing_cost_breakdown" },
         });
+        if baseline["structure_attribution"].is_object() {
+            pair["baseline"]["structure_attribution"] = baseline["structure_attribution"].clone();
+        }
+        if let Some(disposition) = baseline["structure_evidence_disposition"].as_str() {
+            pair["baseline"]["structure_evidence_disposition"] = json!(disposition);
+        }
+        if variant["structure_attribution"].is_object() {
+            pair["candidate"]["structure_attribution"] = variant["structure_attribution"].clone();
+        }
+        if let Some(disposition) = variant["structure_evidence_disposition"].as_str() {
+            pair["candidate"]["structure_evidence_disposition"] = json!(disposition);
+        }
+        if variant["structure_policy_reference"].is_object() {
+            pair["candidate"]["structure_policy_reference"] =
+                variant["structure_policy_reference"].clone();
+            pair["structure_policy_reference"] =
+                variant["structure_policy_reference"].clone();
+        }
+        pair["structure_attribution"] = variant["structure_attribution"].clone();
+        pair["structure_evidence_disposition"] = json!(variant
+            ["structure_evidence_disposition"]
+            .as_str()
+            .unwrap_or("untested"));
         pair["sourceEventIds"] = json!([baseline["source_event_id"], variant["source_event_id"]]);
         pair["baselineSourceEventId"] = baseline["source_event_id"].clone();
         pair["candidateSourceEventId"] = variant["source_event_id"].clone();
@@ -323,6 +338,63 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
         config.expected_block_length_days,
         config.spa_minimum_day_clusters,
     );
+    let coverage = json!({
+        "outcomesRead": outcomes["coverage"]["returnedRecords"],
+        "searchesRead": searches["coverage"]["returnedRecords"],
+        "outcomesHistoryStatus": if outcomes_history_complete { "complete" } else { "incomplete_or_unreported" },
+        "searchesHistoryStatus": if searches_history_complete { "complete" } else { "incomplete_or_unreported" },
+        "sourceHistoryComplete": outcomes_history_complete && searches_history_complete,
+        "matchedPairs": pairs.len(),
+        "duplicatePairedObservationsSuppressed": duplicate_pairs_suppressed,
+        "unpairedVariantOutcomes": variant_rows.len().saturating_sub(paired_variants.len()),
+        "ambiguousVariantMatches": ambiguous_variant_matches,
+        "pairsWithCostBreakdowns": cost_complete_pairs,
+        "pairsMissingCompleteCostBreakdowns": pairs_missing_complete_costs,
+        "pairsMissingSelectedSearchEvidence": pairs_missing_search_selection,
+        "pairsMissingUtcDay": pairs_missing_utc_day,
+        "pairsMissingArmReturns": pairs_missing_arm_returns,
+        "pairsMissingAllocationMetadata": pairs_missing_allocation_metadata,
+        "pairsWithCompleteExecutablePathEvidence": pairs_with_complete_executable_path,
+        "pairsMissingExecutableMarkPathEvidence": pairs.len().saturating_sub(pairs_with_complete_executable_path),
+        "pairsWithUnknownExecutablePathEvidence": pairs_with_unknown_executable_path,
+        "pairsWithPartialCostBreakdowns": pairs
+            .iter()
+            .filter(|pair| pair["cost_status"] == "partial_for_both_arms")
+            .count(),
+        "cashPeriodStatus": cash_period_status,
+        "cashPeriodsEmitted": flat_cash_periods.len(),
+        "portfolioEvidenceIntervalsRead": portfolio_interval_rows.len(),
+        "portfolioEvidenceIntervalCoverage": portfolio_intervals_response["coverage"].as_str().unwrap_or("unknown"),
+        "portfolioEvidenceIntervalsEndpointTruncated": portfolio_intervals_response["truncated"].as_bool().unwrap_or(true),
+        "portfolioEvidenceIntervalsInternallyComplete": portfolio_interval_rows.iter().filter(|interval| interval["complete"] == true).count(),
+        "portfolioEvidenceIntervalsWithGaps": portfolio_interval_annotations.iter().filter(|row| row["stream_gap_reason"].is_string()).count(),
+        "independentExecutionLedgerReconciled": false,
+        "portfolioReturnEstimatesAvailable": false,
+        "portfolioReturnEstimatesBlockedReason": "complete_candidate_baseline_portfolio_timeline_not_established",
+        "quantitativeEligibility": "blocked_pending_independent_reconciliation",
+        "utcPeriodsObserved": period_rows.len(),
+        "utcPeriodStatus": if outcomes_history_complete && searches_history_complete && pairs_missing_utc_day == 0 { "observed_pairs_only_missing_periods_unresolved" } else { "incomplete_or_unreported_source_period_coverage" },
+        "noPositionEvidenceRecords": 0,
+    });
+    let dependence_aware_inference = json!({
+        "status": "unavailable_until_complete_portfolio_timeline",
+        "bootstrapMethod": config.bootstrap_method,
+        "bootstrapReplicates": config.bootstrap_replicates,
+        "expectedBlockLengthDays": config.expected_block_length_days,
+        "spaMinimumDayClusters": config.spa_minimum_day_clusters,
+        "selectedCandidate": out_of_sample_inference,
+        "searchedFamilySpa": spa_inference,
+    });
+    let pm_portfolio_evidence_intervals = json!({
+        "schemaVersion": portfolio_intervals_response["schema_version"],
+        "coverage": portfolio_intervals_response["coverage"],
+        "truncated": portfolio_intervals_response["truncated"],
+        "nextAfterMs": portfolio_intervals_response["next_after_ms"],
+        "quantitativeEligibility": "blocked_pending_independent_reconciliation",
+        "independentExecutionLedgerReconciled": false,
+        "intervals": portfolio_interval_annotations,
+    });
+    let structure_catalogue_coverage = structure_catalogue_coverage(&pairs);
     let mut replay = json!({
         "runId": run_id,
         "datasetHash": dataset_hash,
@@ -332,71 +404,220 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
         "status": "incomplete",
         "selectionAvailable": false,
         "selectionUnavailableReason": "complete time-aligned portfolio streams and observed flat periods are required before candidate selection",
-        "coverage": {
-            "outcomesRead": outcomes["coverage"]["returnedRecords"],
-            "searchesRead": searches["coverage"]["returnedRecords"],
-            "outcomesHistoryStatus": if outcomes_history_complete { "complete" } else { "incomplete_or_unreported" },
-            "searchesHistoryStatus": if searches_history_complete { "complete" } else { "incomplete_or_unreported" },
-            "sourceHistoryComplete": outcomes_history_complete && searches_history_complete,
-            "matchedPairs": pairs.len(),
-            "duplicatePairedObservationsSuppressed": duplicate_pairs_suppressed,
-            "unpairedVariantOutcomes": variant_rows.len().saturating_sub(paired_variants.len()),
-            "ambiguousVariantMatches": ambiguous_variant_matches,
-            "pairsWithCostBreakdowns": cost_complete_pairs,
-            "pairsMissingCompleteCostBreakdowns": pairs_missing_complete_costs,
-            "pairsMissingSelectedSearchEvidence": pairs_missing_search_selection,
-            "pairsMissingUtcDay": pairs_missing_utc_day,
-            "pairsMissingArmReturns": pairs_missing_arm_returns,
-            "pairsMissingAllocationMetadata": pairs_missing_allocation_metadata,
-            "pairsWithCompleteExecutablePathEvidence": pairs_with_complete_executable_path,
-            "pairsMissingExecutableMarkPathEvidence": pairs.len().saturating_sub(pairs_with_complete_executable_path),
-            "pairsWithUnknownExecutablePathEvidence": pairs_with_unknown_executable_path,
-            "pairsWithPartialCostBreakdowns": pairs
-                .iter()
-                .filter(|pair| pair["cost_status"] == "partial_for_both_arms")
-                .count(),
-            "cashPeriodStatus": cash_period_status,
-            "cashPeriodsEmitted": flat_cash_periods.len(),
-            "portfolioEvidenceIntervalsRead": portfolio_interval_rows.len(),
-            "portfolioEvidenceIntervalCoverage": portfolio_intervals_response["coverage"].as_str().unwrap_or("unknown"),
-            "portfolioEvidenceIntervalsEndpointTruncated": portfolio_intervals_response["truncated"].as_bool().unwrap_or(true),
-            "portfolioEvidenceIntervalsInternallyComplete": portfolio_interval_rows.iter().filter(|interval| interval["complete"] == true).count(),
-            "portfolioEvidenceIntervalsWithGaps": portfolio_interval_annotations.iter().filter(|row| row["stream_gap_reason"].is_string()).count(),
-            "independentExecutionLedgerReconciled": false,
-            "portfolioReturnEstimatesAvailable": false,
-            "portfolioReturnEstimatesBlockedReason": "complete_candidate_baseline_portfolio_timeline_not_established",
-            "quantitativeEligibility": "blocked_pending_independent_reconciliation",
-            "utcPeriodsObserved": period_rows.len(),
-            "utcPeriodStatus": if outcomes_history_complete && searches_history_complete && pairs_missing_utc_day == 0 { "observed_pairs_only_missing_periods_unresolved" } else { "incomplete_or_unreported_source_period_coverage" },
-            "noPositionEvidenceRecords": 0,
-        },
-        "dependenceAwareInference": {
-            "status": "unavailable_until_complete_portfolio_timeline",
-            "bootstrapMethod": config.bootstrap_method,
-            "bootstrapReplicates": config.bootstrap_replicates,
-            "expectedBlockLengthDays": config.expected_block_length_days,
-            "spaMinimumDayClusters": config.spa_minimum_day_clusters,
-            "selectedCandidate": out_of_sample_inference,
-            "searchedFamilySpa": spa_inference,
-        },
+        "coverage": coverage,
+        "dependenceAwareInference": dependence_aware_inference,
         "rollingOrigin": rolling_origin,
         "alignedUtcPeriodRows": period_rows,
-        "pmPortfolioEvidenceIntervals": {
-            "schemaVersion": portfolio_intervals_response["schema_version"],
-            "coverage": portfolio_intervals_response["coverage"],
-            "truncated": portfolio_intervals_response["truncated"],
-            "nextAfterMs": portfolio_intervals_response["next_after_ms"],
-            "quantitativeEligibility": "blocked_pending_independent_reconciliation",
-            "independentExecutionLedgerReconciled": false,
-            "intervals": portfolio_interval_annotations,
-        },
+        "pmPortfolioEvidenceIntervals": pm_portfolio_evidence_intervals,
         "pmPortfolioCashPeriods": flat_cash_periods,
         "pairedObservations": pairs,
     });
     replay["coverage"]["sourceHistoryStartAtMs"] = json!(source_history_start_ms);
     replay["coverage"]["outcomesBeforeSourceHistoryStart"] =
         json!(outcomes_before_source_history_start);
+    replay["structureCatalogueCoverage"] = structure_catalogue_coverage;
+    let (structure_assessments, structure_assessments_truncated) =
+        structure_policy_assessments(&pairs, &run_id);
+    replay["structurePolicyAssessments"] = structure_assessments;
+    replay["structurePolicyAssessmentsTruncated"] = json!(structure_assessments_truncated);
     replay
+}
+
+/// Compact descriptive assessments keyed by exact profile, detector and
+/// context. These summaries never publish or select a structure policy.
+fn structure_policy_assessments(pairs: &[Value], run_id: &str) -> (Value, bool) {
+    const MAX_ASSESSMENTS: usize = 2_048;
+    let mut grouped = BTreeMap::<
+        String,
+        (Value, BTreeMap<String, (bool, Option<f64>)>, BTreeSet<String>, u64),
+    >::new();
+    for pair in pairs {
+        let attribution = pair["candidate"]["structure_attribution"]
+            .as_object()
+            .map(|_| &pair["candidate"]["structure_attribution"])
+            .unwrap_or(&pair["structure_attribution"]);
+        let Some(cluster) = attribution["opportunity_cluster_id"].as_str() else {
+            continue;
+        };
+        let (Some(catalogue_id), Some(detector_id), Some(detector_version), Some(variant_id), Some(parameters_hash)) = (
+            attribution["catalogue_id"].as_str(),
+            attribution["detector_id"].as_str(),
+            attribution["detector_version"].as_str(),
+            attribution["variant_id"].as_str(),
+            attribution["parameters_sha256"].as_str(),
+        ) else {
+            continue;
+        };
+        let profile_id = pair["candidate"]["profile_id"].as_str().unwrap_or_default();
+        let profile_version = pair["candidate"]["profile_version"].as_u64().unwrap_or_default();
+        if profile_id.is_empty() || profile_version == 0 {
+            continue;
+        }
+        let Ok(parameters) = serde_json::from_value::<Option<BTreeMap<String, f64>>>(attribution["parameters"].clone()) else { continue };
+        let Ok(context) = serde_json::from_value::<Option<strategy::StructureAttributionContext>>(attribution["context"].clone()) else { continue };
+        let identity_value = strategy::StructurePolicyIdentity {
+            schema_version: strategy::StructurePolicyIdentity::SCHEMA_VERSION.into(),
+            catalogue_id: catalogue_id.to_owned(),
+            detector_id: detector_id.to_owned(),
+            detector_version: detector_version.to_owned(),
+            variant_id: variant_id.to_owned(),
+            parameters_sha256: parameters_hash.to_owned(),
+            parameters,
+            context,
+        };
+        if !identity_value.is_valid()
+            || (identity_value.parameters.is_some() && !identity_value.has_verified_parameters())
+        {
+            continue;
+        }
+        let identity = serde_json::to_value(identity_value).unwrap_or(Value::Null);
+        let context = identity["context"].clone();
+        let key_value = json!({
+            "symbol":pair["symbol"], "strategy":pair["strategy"],
+            "profile_id":profile_id, "profile_version":profile_version,
+            "direction":pair["direction"], "market_regime":pair["market_regime"],
+            "timeframe":context["timeframe"], "horizon_seconds":pair["horizon_seconds"],
+            "policy_reference":pair["candidate"]["structure_policy_reference"],
+            "identity":identity,
+        });
+        let key = serde_json::to_string(&key_value).unwrap_or_default();
+        let entry = grouped
+            .entry(key)
+            .or_insert_with(|| (key_value, BTreeMap::new(), BTreeSet::new(), 0));
+        // A cluster contributes once; incomplete cost evidence cannot be
+        // counted as a complete observation for uncertainty calculations.
+        let delta = pair["net_return_delta_percent"].as_f64();
+        let complete_observation = pair["cost_status"] == "complete_for_both_arms" && delta.is_some();
+        let cluster_observation = entry.1.entry(cluster.to_owned()).or_insert((false, None));
+        if complete_observation && !cluster_observation.0 {
+            *cluster_observation = (true, delta);
+        }
+        for source_event_id in pair["sourceEventIds"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+            if entry.2.len() < 256 { entry.2.insert(source_event_id.to_owned()); }
+        }
+        entry.3 = entry.3.max(pair["evaluated_timestamp_ms"].as_u64().unwrap_or_default());
+    }
+    let truncated = grouped.len() > MAX_ASSESSMENTS;
+    let assessments = grouped.into_values().take(MAX_ASSESSMENTS).map(|(key, clusters, source_event_ids, as_of_ms)| {
+        let values = clusters.values().filter_map(|(complete, delta)| (*complete).then_some(*delta).flatten()).collect::<Vec<_>>();
+        let mean = (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64);
+        let variance = (values.len() > 1).then(|| {
+            let mean = mean.unwrap_or_default();
+            values.iter().map(|value| (value - mean).powi(2)).sum::<f64>() / (values.len() - 1) as f64
+        });
+        let identity = key["identity"].clone();
+        let disposition = if values.len() < 2 { "incomplete" } else if mean.unwrap_or_default() > 0.0 { "positive" } else if mean.unwrap_or_default() < 0.0 { "negative" } else { "incomplete" };
+        let mut blockers = vec!["not_independently_certified".to_owned()];
+        if clusters.values().any(|(complete, _)| !complete) { blockers.push("incomplete_cost_clusters_present".into()); }
+        if identity["parameters"].is_null() { blockers.push("detector_parameters_unverified_hash_only".into()); }
+        if source_event_ids.len() == 256 { blockers.push("source_event_ids_may_be_truncated".into()); }
+        json!({
+            "symbol":key["symbol"], "strategy":key["strategy"],
+            "profile_id":key["profile_id"], "profile_version":key["profile_version"],
+            "direction":key["direction"], "market_regime":key["market_regime"],
+            "timeframe":key["timeframe"], "horizon_seconds":key["horizon_seconds"],
+            "identity":identity, "disposition":disposition,
+            "sample_count":clusters.len(), "opportunity_cluster_count":clusters.len(),
+            "policy_reference":key["policy_reference"],
+            "complete_cost_clusters":values.len(), "incomplete_cost_clusters":clusters.len()-values.len(),
+            "paired_net_delta_mean_percent":mean,
+            "paired_net_delta_sample_variance_percent2":variance,
+            "uncertainty_status":if variance.is_some(){"nominal_independent_unadjusted"}else{"insufficient_complete_clusters"},
+            "evidence_run_id":run_id, "source_certificate_id":null,
+            "source_certificate_hash":null, "source_event_ids":source_event_ids,
+            "blockers":blockers, "as_of_ms":as_of_ms
+        })
+    }).collect::<Vec<_>>();
+    (json!(assessments), truncated)
+}
+
+fn structure_catalogue_coverage(pairs: &[Value]) -> Value {
+    const DISPOSITIONS: [&str; 7] = [
+        "positive",
+        "negative",
+        "incomplete",
+        "stale",
+        "mismatched",
+        "unsupported",
+        "untested",
+    ];
+    let mut counts = strategy::structure_catalogue::STRUCTURE_CATALOGUE
+        .iter()
+        .map(|entry| {
+            (
+                entry.id,
+                DISPOSITIONS
+                    .into_iter()
+                    .map(|disposition| (disposition, 0_u64))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
+    let mut unregistered_attributions = 0_u64;
+    for pair in pairs {
+        let attribution = pair["candidate"]["structure_attribution"]
+            .as_object()
+            .map(|_| &pair["candidate"]["structure_attribution"])
+            .unwrap_or(&pair["structure_attribution"]);
+        let Some(catalogue_id) = attribution["catalogue_id"].as_str() else {
+            continue;
+        };
+        let Some(disposition_counts) = counts.get_mut(catalogue_id) else {
+            unregistered_attributions = unregistered_attributions.saturating_add(1);
+            continue;
+        };
+        let raw_disposition = pair["candidate"]["structure_evidence_disposition"]
+            .as_str()
+            .or_else(|| pair["structure_evidence_disposition"].as_str())
+            .unwrap_or("untested");
+        let disposition = match raw_disposition {
+            "positive" => "positive",
+            "negative" => "negative",
+            "incomplete" => "incomplete",
+            "stale" => "stale",
+            "mismatched" => "mismatched",
+            "unsupported" => "unsupported",
+            "untested" => "untested",
+            _ => "unsupported",
+        };
+        let count = disposition_counts.entry(disposition).or_default();
+        *count = count.saturating_add(1);
+    }
+    let catalogue = strategy::structure_catalogue::STRUCTURE_CATALOGUE
+        .iter()
+        .map(|entry| {
+            let disposition_counts = &counts[entry.id];
+            let observed = disposition_counts
+                .iter()
+                .filter(|(_, count)| **count > 0)
+                .map(|(disposition, _)| *disposition)
+                .collect::<Vec<_>>();
+            let pair_count = disposition_counts.values().copied().sum::<u64>();
+            let current_disposition = if observed.is_empty() {
+                "untested"
+            } else if observed.len() == 1 {
+                observed[0]
+            } else {
+                "mixed"
+            };
+            let gap_reason = (pair_count == 0).then_some("no_attributed_structure_pair_observed");
+            json!({
+                "catalogue_id":entry.id,
+                "family":format!("{:?}", entry.family).to_lowercase(),
+                "pair_count":pair_count,
+                "disposition":current_disposition,
+                "observed_dispositions":observed,
+                "disposition_counts":disposition_counts,
+                "acquisition_gap_reason":gap_reason
+            })
+        })
+        .collect::<Vec<_>>();
+    json!({
+        "schema_version":1,
+        "registry_count":catalogue.len(),
+        "unregistered_attributions":unregistered_attributions,
+        "catalogue":catalogue
+    })
 }
 
 fn outcome_identity<'a>(row: &'a Value, field: &str) -> Option<&'a str> {
@@ -3168,6 +3389,88 @@ fn selected_search_contains_group(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn structure_catalogue_coverage_lists_every_id_and_explicit_gaps() {
+        let coverage = structure_catalogue_coverage(&[
+            json!({
+                "candidate": {
+                    "structure_attribution":{"catalogue_id":"REV-SFP"},
+                    "structure_evidence_disposition":"negative"
+                }
+            }),
+            json!({
+                "candidate": {
+                    "structure_attribution":{"catalogue_id":"HARM-GARTLEY"},
+                    "structure_evidence_disposition":"unsupported"
+                }
+            }),
+            json!({
+                "candidate": {
+                    "structure_attribution":{"catalogue_id":"UNREGISTERED-COMPOSITION"},
+                    "structure_evidence_disposition":"positive"
+                }
+            }),
+        ]);
+        let catalogue = coverage["catalogue"].as_array().unwrap();
+        assert_eq!(coverage["registry_count"], 52);
+        assert_eq!(catalogue.len(), 52);
+        let find = |id: &str| {
+            catalogue
+                .iter()
+                .find(|entry| entry["catalogue_id"] == id)
+                .unwrap()
+        };
+        assert_eq!(find("REV-SFP")["disposition"], "negative");
+        assert_eq!(find("HARM-GARTLEY")["disposition"], "unsupported");
+        assert_eq!(find("QUANT-ZREV")["disposition"], "untested");
+        assert_eq!(
+            find("QUANT-ZREV")["acquisition_gap_reason"],
+            "no_attributed_structure_pair_observed"
+        );
+        assert_eq!(coverage["unregistered_attributions"], 1);
+    }
+
+    #[test]
+    fn structure_policy_assessments_use_unique_complete_cost_clusters() {
+        let attribution = |cluster: &str| json!({
+            "schema_version":"structure_attribution:v1", "catalogue_id":"REV-SFP",
+            "detector_id":"sfp", "detector_version":"1", "variant_id":"default",
+            "parameters_sha256":"sha256:fa33c6d5a4642c823229277068012ffa8a572e887153942876f06d33b9a0527c",
+            "parameters":{"lookback":3.0}, "opportunity_cluster_id":cluster,
+            "arm_role":"candidate", "context":{"timeframe":"5m"}
+        });
+        let pair = |cluster: &str, delta: f64, event_time| json!({
+            "candidate":{"structure_attribution":attribution(cluster),"profile_id":"p1","profile_version":2},
+            "symbol":"BTC-USDT","strategy":"momentum","direction":"long",
+            "market_regime":"trend","horizon_seconds":300,"net_return_delta_percent":delta,
+            "cost_status":"complete_for_both_arms","evaluated_timestamp_ms":event_time,
+            "sourceEventIds":[format!("candidate-{cluster}"),format!("baseline-{cluster}")]
+        });
+        let (assessments, truncated) = structure_policy_assessments(&[
+            pair("cluster-1", 0.3, 10),
+            pair("cluster-1", 0.3, 11),
+            pair("cluster-2", 0.1, 12),
+            json!({
+                "candidate":{"structure_attribution":attribution("cluster-3"),"profile_id":"p1","profile_version":2},
+                "symbol":"BTC-USDT","strategy":"momentum","direction":"long",
+                "market_regime":"trend","horizon_seconds":300,
+                "cost_status":"one_or_both_arms_missing_cost_breakdown","evaluated_timestamp_ms":13
+            }),
+        ], "run-1");
+        assert!(!truncated);
+        assert_eq!(assessments.as_array().unwrap().len(), 1);
+        let assessment = &assessments[0];
+        assert_eq!(assessment["opportunity_cluster_count"], 3);
+        assert_eq!(assessment["complete_cost_clusters"], 2);
+        assert_eq!(assessment["incomplete_cost_clusters"], 1);
+        assert_eq!(assessment["paired_net_delta_mean_percent"], 0.2);
+        assert_eq!(assessment["disposition"], "positive");
+        assert_eq!(assessment["source_certificate_id"], Value::Null);
+        assert_eq!(assessment["evidence_run_id"], "run-1");
+        assert_eq!(assessment["source_event_ids"].as_array().unwrap().len(), 4);
+        assert!(assessment["blockers"].as_array().unwrap().iter().any(|b| b == "not_independently_certified"));
+    }
 
     fn scout_cash_identity_fixture() -> (Value, Value, Value) {
         let source_lineage = json!({

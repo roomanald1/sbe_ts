@@ -936,6 +936,8 @@ fn profile_exit_signal(symbol: &str, strategy: &str, timestamp: u64) -> Signal {
         market_state: None,
         news_attribution: None,
         entry_gate: Some(serde_json::json!({"selection_mode":"exploratory"})),
+        candle_reversals: Vec::new(),
+        continuations: Vec::new(),
     }
 }
 
@@ -1461,6 +1463,8 @@ async fn selected_exit_profiles_survive_global_fallback_updates_and_reach_barrie
             profile_version: Some(profile_version),
             execution_mode: "paper".into(),
             entry_policy: "exploratory".into(),
+            structure_attribution: None,
+            structure_policy_reference: None,
             source: "auto_trader_entry_reservation".into(),
         };
         let side = "buy";
@@ -1815,6 +1819,8 @@ async fn profile_trailing_barrier_update_survives_lost_ack_and_keeps_initial_ris
         profile_version: Some(1),
         execution_mode: "paper".into(),
         entry_policy: "strict".into(),
+            structure_attribution: None,
+            structure_policy_reference: None,
         source: "auto_trader_entry_reservation".into(),
     };
     let decision_mark_timestamp_ms = current_time_ms();
@@ -4966,6 +4972,8 @@ async fn executable_path_restart_and_learning_gate_exclude_interrupted_trade_evi
         profile_version: Some(1),
         execution_mode: "paper".into(),
         entry_policy: "exploratory".into(),
+            structure_attribution: None,
+            structure_policy_reference: None,
         source: "auto_trader_entry_reservation".into(),
     };
     let strategy_decision = serde_json::json!({

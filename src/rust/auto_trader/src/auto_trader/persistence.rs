@@ -4990,6 +4990,8 @@ mod sqlite_state_tests {
                 Some("profile-v1".into()),
                 None,
                 None,
+                None,
+                None,
                 false,
                 None,
                 None,
@@ -5017,6 +5019,8 @@ mod sqlite_state_tests {
             &mut restarted,
             "durable-decision",
             Some("profile-v1".into()),
+            None,
+            None,
             None,
             None,
             false,
@@ -6571,6 +6575,8 @@ mod trade_price_path_persistence_tests {
             profile_version: None,
             execution_mode: "paper".into(),
             entry_policy: "strict".into(),
+            structure_attribution: None,
+            structure_policy_reference: None,
             source: "auto_trader_entry_reservation".into(),
         };
         settings
@@ -6664,6 +6670,8 @@ mod trade_price_path_persistence_tests {
                 profile_version: None,
                 execution_mode: "paper".into(),
                 entry_policy: "strict".into(),
+            structure_attribution: None,
+            structure_policy_reference: None,
                 source: "auto_trader_entry_reservation".into(),
             },
         );

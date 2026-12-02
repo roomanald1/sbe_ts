@@ -240,6 +240,8 @@ fn snapshot_from_extended(snapshot: ExtendedSignalSnapshot) -> SignalSnapshot {
         range_lower_bound: snapshot.range_lower_bound,
         range_upper_bound: snapshot.range_upper_bound,
         range_location: None,
+        candle_reversals: Vec::new(),
+        continuations: Vec::new(),
     }
 }
 
@@ -258,6 +260,8 @@ fn snapshot_from_legacy(snapshot: LegacySignalSnapshotWithoutNews) -> SignalSnap
         range_lower_bound: snapshot.range_lower_bound,
         range_upper_bound: snapshot.range_upper_bound,
         range_location: None,
+        candle_reversals: Vec::new(),
+        continuations: Vec::new(),
         evidence_coverage: None,
         estimated_accuracy: None,
     }
@@ -278,6 +282,8 @@ fn snapshot_from_scalar_legacy(snapshot: LegacySignalSnapshotWithoutVectors) -> 
         range_lower_bound: snapshot.range_lower_bound,
         range_upper_bound: snapshot.range_upper_bound,
         range_location: None,
+        candle_reversals: Vec::new(),
+        continuations: Vec::new(),
         evidence_coverage: None,
         estimated_accuracy: None,
     }
@@ -300,6 +306,8 @@ fn snapshot_from_scalar_legacy_without_upper_range(
         range_lower_bound: snapshot.range_lower_bound,
         range_upper_bound: None,
         range_location: None,
+        candle_reversals: Vec::new(),
+        continuations: Vec::new(),
         evidence_coverage: None,
         estimated_accuracy: None,
     }
@@ -322,6 +330,8 @@ fn snapshot_from_scalar_legacy_with_optional_ranges(
         range_lower_bound: snapshot.range_lower_bound,
         range_upper_bound: snapshot.range_upper_bound,
         range_location: None,
+        candle_reversals: Vec::new(),
+        continuations: Vec::new(),
         evidence_coverage: None,
         estimated_accuracy: None,
     }
@@ -656,6 +666,8 @@ mod tests {
             range_lower_bound: None,
             range_upper_bound: None,
             range_location: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
         };
         let records = vec![StoredSignalRecord::Snapshot(snapshot.clone())];
 

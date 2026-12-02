@@ -533,6 +533,8 @@ fn attach_authoritative_outcome_lineage(
             .and_then(|decision| decision.get("evidence_gain_correlation_id"))
             .and_then(serde_json::Value::as_str)
             .map(str::to_owned),
+        structure_attribution: identity.structure_attribution.clone(),
+        structure_policy_reference: identity.structure_policy_reference.clone(),
         independent_reconciliation,
     });
     context
@@ -1495,6 +1497,25 @@ mod strategy_lot_pnl_tests {
 
     #[test]
     fn trade_replay_costs_require_complete_exact_fee_lineage_on_both_sides() {
+        let structure_attribution = strategy::StructureAttribution {
+            schema_version: strategy::StructureAttribution::SCHEMA_VERSION.into(),
+            catalogue_id: "REV-SFP".into(),
+            detector_id: "swing-failure".into(),
+            detector_version: "1".into(),
+            variant_id: "baseline".into(),
+            parameters_sha256: format!("sha256:{}", "0".repeat(64)),
+            parameters: None,
+            opportunity_cluster_id: "cluster-entry-1".into(),
+            arm_role: "baseline".into(),
+            context: None,
+        };
+        let structure_policy_reference = strategy::StructurePolicyReference {
+            policy_id: "policy-entry-1".into(),
+            policy_version: 1,
+            policy_hash: format!("sha256:{}", "0".repeat(64)),
+            profile_id: "profile-cost-lineage".into(),
+            profile_version: 1,
+        };
         let identity = CanonicalLifecycleIdentity {
             schema_version: 1,
             opportunity_id: "opportunity-cost-lineage".into(),
@@ -1503,6 +1524,8 @@ mod strategy_lot_pnl_tests {
             profile_id: Some("profile-cost-lineage".into()),
             profile_hash: Some("sha256:v1:cost-lineage".into()),
             profile_version: Some(0),
+            structure_attribution: Some(structure_attribution.clone()),
+            structure_policy_reference: Some(structure_policy_reference.clone()),
             execution_mode: "paper".into(),
             entry_policy: "exploratory".into(),
             source: "auto_trader_entry_reservation".into(),
@@ -1550,6 +1573,8 @@ mod strategy_lot_pnl_tests {
         assert!(complete.execution_costs_complete);
         let complete_lineage = complete.lineage.unwrap();
         assert!(complete_lineage.fees_complete);
+        assert_eq!(complete_lineage.structure_attribution, Some(structure_attribution));
+        assert_eq!(complete_lineage.structure_policy_reference, Some(structure_policy_reference));
         assert_eq!(
             complete_lineage.entry_fill_ids,
             vec!["entry-fill-1".to_owned()]

@@ -80,6 +80,16 @@ mod tests {
         let source = serde_json::json!({
             "symbol":"BTC-USDT", "direction":"neutral", "timestamp":1_000_000,
             "score":0.5, "strength":0.5,
+            "structure_attribution":{
+                "schema_version":"structure_attribution:v1",
+                "catalogue_id":"REV-SFP",
+                "detector_id":"sfp",
+                "detector_version":"v1",
+                "variant_id":"reclaim-close",
+                "parameters_sha256":format!("sha256:{}", "a".repeat(64)),
+                "opportunity_cluster_id":"cluster-1",
+                "arm_role":"context"
+            },
             "components":{
                 "momentum_by_window":[{"window_seconds":10,"value":0.01}],
                 "trend_volatility_units_by_window":[{"window_seconds":300,"value":0.5}]
@@ -101,6 +111,8 @@ mod tests {
 
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0]["strategy"], "live-momentum");
+        assert_eq!(candidates[0]["structure_attribution"]["catalogue_id"], "REV-SFP");
+        assert_eq!(candidates[0]["structure_evidence_disposition"], "incomplete");
     }
 
     #[tokio::test]
@@ -337,11 +349,26 @@ mod tests {
             symbol: "BTC-USDT".into(),
             strategy: "live-momentum".into(),
             profile_id: "profile-7".into(),
+            profile_version: Some(7),
             parameters: BTreeMap::from([("minimum_momentum".into(), 0.4)]),
             specs: vec![],
             entry_price: 100.0,
             side: 1,
             market_regime: Some("trend".into()),
+            structure_attribution: Some(strategies::StructureAttribution {
+                schema_version: strategies::StructureAttribution::SCHEMA_VERSION.into(),
+                catalogue_id: "REV-SFP".into(),
+                detector_id: "sfp".into(),
+                detector_version: "v1".into(),
+                variant_id: "reclaim-close".into(),
+                parameters_sha256: format!("sha256:{}", "a".repeat(64)),
+                parameters: None,
+                opportunity_cluster_id: "cluster-1".into(),
+                arm_role: "context".into(),
+                context: None,
+            }),
+            structure_policy_reference: None,
+            structure_evidence_disposition: None,
         };
         let event = sample.finalize(20, 102.0, 0.5).unwrap();
         let FeedbackEvent::ScoutOutcome {
@@ -350,6 +377,8 @@ mod tests {
             parameters,
             net_return_percent,
             market_regime,
+            structure_attribution,
+            structure_evidence_disposition,
             ..
         } = event
         else {
@@ -359,6 +388,8 @@ mod tests {
         assert_eq!(event_id, "scout-1");
         assert_eq!(parameters["minimum_momentum"], 0.4);
         assert_eq!(market_regime.as_deref(), Some("trend"));
+        assert_eq!(structure_attribution.as_ref().unwrap().catalogue_id, "REV-SFP");
+        assert_eq!(structure_evidence_disposition.as_deref(), Some("incomplete"));
         assert!((net_return_percent - 1.5).abs() < 1e-12);
     }
 }

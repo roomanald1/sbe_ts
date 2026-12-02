@@ -1601,6 +1601,27 @@ pub(super) async fn get_decision_snapshot(
             (strategy, multiplier)
         })
         .collect();
+    const MAX_STRUCTURE_POLICY_ASSESSMENTS: usize = 2_048;
+    let mut latest_structure_assessments = BTreeMap::<String, strategy::LearnedStructurePolicyAssessment>::new();
+    let mut structure_assessments_truncated = false;
+    for run in state.scout_replay_runs.values() {
+        structure_assessments_truncated |= run["structurePolicyAssessmentsTruncated"] == true;
+        for value in run["structurePolicyAssessments"].as_array().into_iter().flatten() {
+            let Ok(mut assessment) = serde_json::from_value::<strategy::LearnedStructurePolicyAssessment>(value.clone()) else { continue };
+            let profile_is_active = state.active_profiles.values().any(|profile| profile.profile_id == assessment.profile_id && profile.version == assessment.profile_version);
+            if !profile_is_active {
+                assessment.disposition = "stale".into();
+                if !assessment.blockers.iter().any(|blocker| blocker == "active_profile_version_unavailable") {
+                    assessment.blockers.push("active_profile_version_unavailable".into());
+                }
+            }
+            let key = format!("{}|{}|{}|{}|{}", assessment.profile_id, assessment.profile_version, assessment.symbol, assessment.strategy, serde_json::to_string(&assessment.identity).unwrap_or_default());
+            let replace = latest_structure_assessments.get(&key).is_none_or(|existing| existing.as_of_ms < assessment.as_of_ms);
+            if replace { latest_structure_assessments.insert(key, assessment); }
+        }
+    }
+    structure_assessments_truncated |= latest_structure_assessments.len() > MAX_STRUCTURE_POLICY_ASSESSMENTS;
+    let structure_policy_assessments = latest_structure_assessments.into_values().take(MAX_STRUCTURE_POLICY_ASSESSMENTS).collect();
     let snapshot = LearnedProfileSnapshot {
         profiles,
         registered_profile_ids,
@@ -1620,6 +1641,9 @@ pub(super) async fn get_decision_snapshot(
         scout_parameter_variants: scout_parameter_variant_snapshots(&state),
         exit_protection_policies,
         exit_policy_assessments,
+        structure_policies: Vec::new(),
+        structure_policy_assessments,
+        structure_policy_assessments_truncated: structure_assessments_truncated,
     };
     Json(LearningDecisionSnapshotResponse {
         snapshot,

@@ -2861,6 +2861,8 @@ mod auto_trader_funnel_tests {
             strategy_candidate: true,
             strategy: Some(entry_strategy.as_str().into()),
             market_regime: Some("trend".into()),
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
             ..Default::default()
         };
         signal.components.momentum_10s_percent = Some(-0.01);

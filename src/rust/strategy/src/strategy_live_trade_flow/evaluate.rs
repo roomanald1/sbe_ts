@@ -225,6 +225,8 @@ mod strategy_walk_forward_tests {
             market_state: None,
             news_attribution: None,
             entry_gate: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
         }
     }
 
@@ -332,6 +334,8 @@ mod regime_price_confirmation_tests {
             market_state: None,
             news_attribution: None,
             entry_gate: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
         }
     }
 
@@ -411,6 +415,8 @@ mod regime_price_confirmation_tests {
                 volatility_1m_percent: Some(1.2),
                 ..SignalComponents::default()
             },
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
             ..StrategyMarketSignal::default()
         })
         .unwrap();

@@ -96,6 +96,14 @@ export function useDashboardLayout<TType extends string>(
     setActiveLayoutId(id);
     setWidgets(layout.widgets);
   };
+  const updateActiveLayoutMetadata = (key: string, value: unknown) => {
+    if (key === 'id' || key === 'name' || key === 'widgets') return;
+    setSavedLayouts((current) =>
+      current.map((layout) =>
+        layout.id === activeLayoutId ? { ...layout, [key]: value } : layout,
+      ),
+    );
+  };
   const saveLayout = () => {
     const name = layoutNameInput.trim();
     if (!name) return;
@@ -106,12 +114,17 @@ export function useDashboardLayout<TType extends string>(
       existing?.id ??
       Date.now().toString(36) + '-' + Math.random().toString(36).slice(2);
     const snapshot = widgets.map((widget) => ({ ...widget }));
+    const activeLayout = savedLayouts.find(
+      (layout) => layout.id === activeLayoutId,
+    );
     setSavedLayouts((current) =>
       existing
         ? current.map((layout) =>
-            layout.id === id ? { ...layout, name, widgets: snapshot } : layout,
+            layout.id === id
+              ? { ...layout, ...activeLayout, id, name, widgets: snapshot }
+              : layout,
           )
-        : [...current, { id, name, widgets: snapshot }],
+        : [...current, { ...activeLayout, id, name, widgets: snapshot }],
     );
     setActiveLayoutId(id);
     setLayoutNameInput('');
@@ -225,6 +238,7 @@ export function useDashboardLayout<TType extends string>(
     setLayoutRenameOpen,
     displayWidgets,
     chooseLayout,
+    updateActiveLayoutMetadata,
     saveLayout,
     renameLayout,
     addWidget,

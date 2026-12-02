@@ -101,6 +101,8 @@ mod entry_gate_edges {
                 range_location: Some(location),
                 ranging_probability: Some(probability),
                 components: SignalComponents::default(),
+                candle_reversals: Vec::new(),
+                continuations: Vec::new(),
                 ..Default::default()
             };
             assert_eq!(

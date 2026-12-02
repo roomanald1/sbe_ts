@@ -32,6 +32,9 @@ mod scout_outcome_tests {
             source_profile_id: Some("active-profile-btc-v4".into()),
             source_profile_version: Some(4),
             horizon_seconds: None,
+            structure_attribution: None,
+            structure_policy_reference: None,
+            structure_evidence_disposition: None,
             strategy_parameters: BTreeMap::from([("minimum_momentum".into(), 0.5)]),
             exit_scenario: "strategy".into(),
             sample_group_id: "batch".into(),
@@ -94,6 +97,41 @@ mod scout_outcome_tests {
         sample.scout_parameter_value = Some(0.7);
         sample.market_regime = Some("risk-on".into());
         assert!(validate_scout_outcome(&sample).is_err());
+    }
+
+    #[test]
+    fn structure_attribution_and_policy_reference_survive_outcome_restart_serde() {
+        let mut sample = outcome("structure-restart", 0.25);
+        sample.structure_attribution = Some(strategies::StructureAttribution {
+            schema_version: strategies::StructureAttribution::SCHEMA_VERSION.into(),
+            catalogue_id: "REV-SFP".into(),
+            detector_id: "sfp".into(),
+            detector_version: "v1".into(),
+            variant_id: "reclaim-close".into(),
+            parameters_sha256: format!("sha256:{}", "a".repeat(64)),
+            parameters: None,
+            opportunity_cluster_id: "cluster-1".into(),
+            arm_role: "context".into(),
+            context: Some(strategies::StructureAttributionContext {
+                timeframe: Some("1m".into()),
+                direction: Some("bullish".into()),
+                market_regime: Some("trend".into()),
+                horizon_seconds: Some(60),
+            }),
+        });
+        sample.structure_policy_reference = Some(strategies::StructurePolicyReference {
+            policy_id: "structure-policy-1".into(),
+            policy_version: 3,
+            policy_hash: format!("sha256:{}", "b".repeat(64)),
+            profile_id: "active-profile-btc-v4".into(),
+            profile_version: 4,
+        });
+        sample.structure_evidence_disposition = Some("incomplete".into());
+        let encoded = serde_json::to_vec(&sample).unwrap();
+        let restored: ScoutOutcomeRequest = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(restored.structure_attribution, sample.structure_attribution);
+        assert_eq!(restored.structure_policy_reference, sample.structure_policy_reference);
+        assert_eq!(restored.structure_evidence_disposition.as_deref(), Some("incomplete"));
     }
 
     #[test]

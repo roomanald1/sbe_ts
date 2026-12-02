@@ -823,6 +823,8 @@ mod maker_reconciliation_tests {
             profile_version: Some(2),
             execution_mode: "paper".into(),
             entry_policy: "strict".into(),
+            structure_attribution: None,
+            structure_policy_reference: None,
             source: "auto_trader_entry_reservation".into(),
         }
     }
@@ -1327,9 +1329,10 @@ mod maker_reconciliation_tests {
             "paper-match-1"
         );
         assert_eq!(execution_outcome.fee_data_complete, Some(true));
-        // Same-fill FX/close-cost evidence is not available in this fixture, so
-        // quote-currency after-cost completeness must remain fail-closed.
-        assert_eq!(execution_outcome.cost_data_complete, Some(false));
+        // Entry fee evidence is exact in the quote currency. This marks the
+        // entry-side execution cost complete; it does not claim round-trip
+        // closed-trade P&L or infer a close fee.
+        assert_eq!(execution_outcome.cost_data_complete, Some(true));
         let entry = &settings.strategy_positions["BTC-USDT"][strategy];
         assert_eq!(entry.entry_fill_ids, vec!["pm-fill:v1:epoch-1:1"]);
         assert_eq!(entry.entry_fee_currencies, vec!["USDT"]);
