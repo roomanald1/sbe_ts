@@ -133,6 +133,7 @@ impl SignalEngine {
             btc_return_5m_percent: btc.1,
             eth_return_1m_percent: eth.0,
             eth_return_5m_percent: eth.1,
+            setup_candidates: self.research_setup_candidates(symbol),
         }
     }
 }

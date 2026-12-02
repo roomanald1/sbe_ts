@@ -1,3 +1,70 @@
+use sha2::{Digest, Sha256};
+
+const PROTECTIVE_TRIGGER_MARK_MAX_AGE_MS: u64 = 5_000;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ProtectiveTriggerSourceMark {
+    source_epoch: String,
+    source_cursor: u64,
+    source_record_id: String,
+    timestamp_ms: u64,
+}
+
+fn protective_trigger_source_mark(
+    position: &TraderPosition,
+    symbol: &str,
+    now_ms: u64,
+) -> Option<ProtectiveTriggerSourceMark> {
+    let source_system = position
+        .price_path_last_event_quote_source_system
+        .as_deref()?;
+    let source_epoch = position
+        .price_path_last_event_quote_source_epoch
+        .as_deref()?;
+    let source_cursor = position.price_path_last_event_quote_source_cursor?;
+    let source_record_id = position
+        .price_path_last_event_quote_source_record_id
+        .as_deref()?;
+    let timestamp_ms = position.price_path_last_event_timestamp_ms?;
+    if source_system != "paper_exchange.market_data_cache"
+        || source_epoch.is_empty()
+        || source_epoch.len() > 256
+        || source_cursor == 0
+        || source_cursor > i64::MAX as u64
+        || source_record_id != format!("paper-book:v1:{source_epoch}:{symbol}:{source_cursor}")
+        || timestamp_ms == 0
+        || timestamp_ms > now_ms
+        || now_ms.saturating_sub(timestamp_ms) > PROTECTIVE_TRIGGER_MARK_MAX_AGE_MS
+    {
+        return None;
+    }
+    Some(ProtectiveTriggerSourceMark {
+        source_epoch: source_epoch.to_owned(),
+        source_cursor,
+        source_record_id: source_record_id.to_owned(),
+        timestamp_ms,
+    })
+}
+
+fn protective_trigger_adjustment_request_id(
+    barrier_id: &str,
+    current_trigger: f64,
+    next_trigger: f64,
+    source_mark: &ProtectiveTriggerSourceMark,
+) -> String {
+    let digest = Sha256::digest(source_mark.source_epoch.as_bytes());
+    let epoch_hash = digest[..8]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!(
+        "autotrader-protection-v2:{barrier_id}:{:016x}:{:016x}:{epoch_hash}:{:016x}",
+        current_trigger.to_bits(),
+        next_trigger.to_bits(),
+        source_mark.source_cursor,
+    )
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ProfileProtectionTarget {
     net_return_percent: f64,
@@ -204,7 +271,10 @@ async fn reconcile_protection_adjustments_from_barrier(
                 && row["profile_version"].as_u64() == position_lifecycle.profile_version
                 && row["request_id"]
                     .as_str()
-                    .is_some_and(|id| id.starts_with("autotrader-protection-v1:"))
+                    .is_some_and(|id| {
+                        id.starts_with("autotrader-protection-v1:")
+                            || id.starts_with("autotrader-protection-v2:")
+                    })
                 && row["reason"].as_str().is_some_and(|reason| {
                     matches!(reason, "trailing-stop" | "breakeven-protection")
                 })
@@ -303,6 +373,12 @@ async fn adjust_protective_barrier_trigger(
     else {
         return Ok(());
     };
+    let Some(source_mark) = protective_trigger_source_mark(position, symbol, state.now_ms()) else {
+        // A stricter profile stop may only be activated against an executable
+        // source quote that PM can order after. The original static barrier
+        // remains armed while mark lineage is unavailable or stale.
+        return Ok(());
+    };
     let protective_move = match (side, barrier["trigger_direction"].as_str()) {
         ("sell", Some("below")) => next_trigger > current_trigger + 1e-12,
         ("buy", Some("above")) => next_trigger < current_trigger - 1e-12,
@@ -348,10 +424,11 @@ async fn adjust_protective_barrier_trigger(
         return Ok(());
     };
     let lifecycle_trade_id = barrier["lifecycle"]["trade_id"].as_str();
-    let request_id = format!(
-        "autotrader-protection-v1:{barrier_id}:{:016x}:{:016x}",
-        current_trigger.to_bits(),
-        next_trigger.to_bits()
+    let request_id = protective_trigger_adjustment_request_id(
+        barrier_id,
+        current_trigger,
+        next_trigger,
+        &source_mark,
     );
     let request = serde_json::json!({
         "request_id": request_id.clone(),
@@ -367,6 +444,10 @@ async fn adjust_protective_barrier_trigger(
         "target_net_return_percent": target.net_return_percent,
         "expected_trigger_price": current_trigger,
         "new_trigger_price": next_trigger,
+        "observed_source_epoch": source_mark.source_epoch,
+        "observed_source_cursor": source_mark.source_cursor,
+        "observed_source_record_id": source_mark.source_record_id,
+        "observed_source_timestamp_ms": source_mark.timestamp_ms,
     });
     let response = crate::service_rpc::position_request(
         "POST",
@@ -851,6 +932,75 @@ mod profile_protective_barrier_adjustment_tests {
                 assert!(trigger > 0.0);
             }
         }
+    }
+
+    #[test]
+    fn trigger_adjustment_requires_a_fresh_identity_complete_paper_mark() {
+        let now_ms = 10_000;
+        let mut position = position(1.0, "live-momentum");
+        position.price_path_last_event_quote_source_system =
+            Some("paper_exchange.market_data_cache".to_owned());
+        position.price_path_last_event_quote_source_epoch = Some("epoch-1".to_owned());
+        position.price_path_last_event_quote_source_cursor = Some(42);
+        position.price_path_last_event_quote_source_record_id =
+            Some("paper-book:v1:epoch-1:BTC-USDT:42".to_owned());
+        position.price_path_last_event_timestamp_ms = Some(now_ms - 1_000);
+
+        let mark = protective_trigger_source_mark(&position, "BTC-USDT", now_ms).unwrap();
+        assert_eq!(mark.source_epoch, "epoch-1");
+        assert_eq!(mark.source_cursor, 42);
+        assert_eq!(mark.timestamp_ms, now_ms - 1_000);
+
+        position.price_path_last_event_quote_source_record_id =
+            Some("paper-book:v1:epoch-1:ETH-USDT:42".to_owned());
+        assert!(protective_trigger_source_mark(&position, "BTC-USDT", now_ms).is_none());
+        position.price_path_last_event_quote_source_record_id =
+            Some("paper-book:v1:epoch-1:BTC-USDT:42".to_owned());
+        position.price_path_last_event_timestamp_ms = Some(now_ms - 6_000);
+        assert!(protective_trigger_source_mark(&position, "BTC-USDT", now_ms).is_none());
+        position.price_path_last_event_timestamp_ms = Some(now_ms + 1);
+        assert!(protective_trigger_source_mark(&position, "BTC-USDT", now_ms).is_none());
+    }
+
+    #[test]
+    fn trigger_adjustment_retry_identity_changes_with_the_observed_mark() {
+        let first = ProtectiveTriggerSourceMark {
+            source_epoch: "epoch-1".to_owned(),
+            source_cursor: 42,
+            source_record_id: "paper-book:v1:epoch-1:BTC-USDT:42".to_owned(),
+            timestamp_ms: 9_000,
+        };
+        let mut next = first.clone();
+        next.source_cursor = 43;
+        next.source_record_id = "paper-book:v1:epoch-1:BTC-USDT:43".to_owned();
+        next.timestamp_ms += 1;
+        let first_id = protective_trigger_adjustment_request_id("barrier-1", 99.0, 100.0, &first);
+        assert_eq!(
+            protective_trigger_adjustment_request_id("barrier-1", 99.0, 100.0, &first),
+            first_id
+        );
+        assert_ne!(
+            first_id,
+            protective_trigger_adjustment_request_id("barrier-1", 99.0, 100.0, &next)
+        );
+        next.source_epoch = "epoch-2".to_owned();
+        next.source_cursor = 42;
+        assert_ne!(
+            first_id,
+            protective_trigger_adjustment_request_id("barrier-1", 99.0, 100.0, &next)
+        );
+        let max_id = protective_trigger_adjustment_request_id(
+            "barrier-1796202180982-123",
+            99.68972972972973,
+            100.63990990990992,
+            &ProtectiveTriggerSourceMark {
+                source_epoch: "x".repeat(256),
+                source_cursor: i64::MAX as u64,
+                source_record_id: "record".to_owned(),
+                timestamp_ms: 9_000,
+            },
+        );
+        assert!(max_id.len() <= 128, "request id length {}", max_id.len());
     }
 
     #[test]

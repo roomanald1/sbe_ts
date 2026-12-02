@@ -2,6 +2,7 @@
 import argparse
 import hashlib
 import json
+import re
 import subprocess
 import time
 from pathlib import Path
@@ -12,8 +13,7 @@ CACHE = Path.home() / ".cache/sbe-diagnostics"
 BUNDLES = CACHE / "work-packages"
 
 PLAN = ROOT / (
-    "src/rust/auto_trader/"
-    "TRADING_IMPROVEMENTS.MD"
+    "research/AUTONOMOUS_TRADING_PLAN_V35.5.md"
 )
 
 REQUIRED_FILES = {
@@ -99,9 +99,15 @@ def verify(manifest, max_age_hours):
         if p.is_dir() and (p / "requirements.md").exists()
     )
 
-    if len(package_dirs) != 16:
+    plan_text = PLAN.read_text(encoding="utf-8-sig")
+    expected_count = len(re.findall(
+        r"(?m)^## \d+\. \[ \]", plan_text
+    ))
+    if expected_count != 12:
+        blockers.append("Active plan does not contain twelve objectives")
+    if len(package_dirs) != expected_count:
         blockers.append(
-            "Expected 16 packages; found "
+            f"Expected {expected_count} objective bundles; found "
             + str(len(package_dirs))
         )
 

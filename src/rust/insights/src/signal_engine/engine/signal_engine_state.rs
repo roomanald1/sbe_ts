@@ -142,6 +142,59 @@ impl SignalEngine {
             })
     }
 
+    /// Return the bounded set of currently detected research candidates. These
+    /// retain detector IDs and metrics, but source-record IDs are unavailable
+    /// from the in-memory SignalBar lineage today.
+    pub fn research_setup_candidates(&self, symbol: &str) -> Vec<ResearchSetupCandidate> {
+        let mut candidates = Vec::with_capacity(3);
+        if let Some(candidate) = self.sweep_reclaim_candidate(symbol) {
+            candidates.push(ResearchSetupCandidate {
+                setup_id: candidate.setup_id.clone(),
+                setup_type: candidate.setup_type.clone(),
+                version: candidate.version.clone(),
+                symbol: candidate.symbol.clone(),
+                direction: candidate.direction.clone(),
+                interval_seconds: candidate.interval_seconds,
+                decision_bar_timestamp_ms: candidate.decision_bar_timestamp_ms,
+                stage: candidate.stage.clone(),
+                source_record_ids: None,
+                source_coverage: "unknown_incomplete".to_owned(),
+                details: ResearchSetupDetails::SweepReclaim(candidate),
+            });
+        }
+        if let Some(candidate) = self.compression_breakout_candidate(symbol) {
+            candidates.push(ResearchSetupCandidate {
+                setup_id: candidate.setup_id.clone(),
+                setup_type: "compression_breakout".to_owned(),
+                version: candidate.version.clone(),
+                symbol: candidate.symbol.clone(),
+                direction: candidate.direction.clone(),
+                interval_seconds: candidate.interval_seconds,
+                decision_bar_timestamp_ms: candidate.decision_bar_timestamp_ms,
+                stage: candidate.stage.clone(),
+                source_record_ids: None,
+                source_coverage: "unknown_incomplete".to_owned(),
+                details: ResearchSetupDetails::CompressionBreakout(candidate),
+            });
+        }
+        if let Some(candidate) = self.impulse_pullback_candidate(symbol) {
+            candidates.push(ResearchSetupCandidate {
+                setup_id: candidate.setup_id.clone(),
+                setup_type: "impulse_pullback".to_owned(),
+                version: candidate.version.clone(),
+                symbol: candidate.symbol.clone(),
+                direction: candidate.direction.clone(),
+                interval_seconds: candidate.interval_seconds,
+                decision_bar_timestamp_ms: candidate.decision_bar_timestamp_ms,
+                stage: candidate.stage.clone(),
+                source_record_ids: None,
+                source_coverage: "unknown_incomplete".to_owned(),
+                details: ResearchSetupDetails::ImpulsePullback(candidate),
+            });
+        }
+        candidates
+    }
+
     fn minute_bars(&self) -> Option<&VecDeque<SignalBar>> {
         self.live_bars.get(&60)
     }
@@ -686,7 +739,7 @@ fn valid_bar_prices(bar: &SignalBar) -> bool {
 
 #[cfg(test)]
 mod live_bar_tests {
-    use super::SignalEngine;
+    use super::{ResearchSetupDetails, SignalEngine};
 
     fn feed_bar(engine: &mut SignalEngine, minute: u64, ohlc: (f64, f64, f64, f64)) {
         let start = minute * 60_000;
@@ -968,6 +1021,70 @@ mod live_bar_tests {
         assert_eq!(short.direction, "short");
         assert!((short.penetration_atr - 0.10).abs() < 1e-9);
         assert!((short.rejection_wick_fraction - 0.60).abs() < 1e-9);
+    }
+
+    #[test]
+    fn research_candidate_contract_publishes_all_detector_types_with_unknown_lineage() {
+        let mut sweep = seeded_engine();
+        feed_bar(&mut sweep, 20, (100.0, 100.2, 98.8, 99.64));
+        let sweep_candidates = sweep.research_setup_candidates("BTC-USDT");
+        assert_eq!(sweep_candidates.len(), 1);
+        assert_eq!(sweep_candidates[0].setup_type, "sweep_reclaim");
+        assert_eq!(sweep_candidates[0].direction, "long");
+        assert_eq!(sweep_candidates[0].interval_seconds, 60);
+        assert_eq!(sweep_candidates[0].decision_bar_timestamp_ms, 20 * 60_000);
+        assert_eq!(sweep_candidates[0].source_coverage, "unknown_incomplete");
+        assert_eq!(sweep_candidates[0].source_record_ids, None);
+        assert!(matches!(
+            &sweep_candidates[0].details,
+            ResearchSetupDetails::SweepReclaim(_)
+        ));
+
+        let atr = (9.0 * 2.0 + 5.0 * 0.5) / 14.0;
+        let mut compression = seeded_compression_engine();
+        feed_volume_bar(
+            &mut compression,
+            20,
+            (100.0, 100.0 + 1.5 * atr, 100.0, 101.5),
+            130.0,
+            70.0,
+        );
+        let compression_candidates = compression.research_setup_candidates("BTC-USDT");
+        assert_eq!(compression_candidates.len(), 1);
+        assert_eq!(compression_candidates[0].setup_type, "compression_breakout");
+        assert!(matches!(
+            &compression_candidates[0].details,
+            ResearchSetupDetails::CompressionBreakout(_)
+        ));
+
+        let mut impulse = seeded_impulse_engine();
+        feed_volume_bar(&mut impulse, 20, (103.5, 103.6, 102.5, 102.7), 130.0, 70.0);
+        let impulse_candidates = impulse.research_setup_candidates("BTC-USDT");
+        assert_eq!(impulse_candidates.len(), 1);
+        assert_eq!(impulse_candidates[0].setup_type, "impulse_pullback");
+        assert!(matches!(
+            &impulse_candidates[0].details,
+            ResearchSetupDetails::ImpulsePullback(_)
+        ));
+
+        // The existing research feature row carries the bounded contract; no
+        // empty candidate payload is serialized when no setup is detected.
+        let empty =
+            SignalEngine::default().research_features("BTC-USDT", 0, (None, None), (None, None));
+        assert!(empty.setup_candidates.is_empty());
+        assert!(
+            serde_json::to_value(empty)
+                .unwrap()
+                .get("setup_candidates")
+                .is_none()
+        );
+        let published =
+            sweep.research_features("BTC-USDT", 20 * 60_000 + 55_000, (None, None), (None, None));
+        assert_eq!(published.setup_candidates.len(), 1);
+        assert_eq!(
+            published.setup_candidates[0].setup_id,
+            sweep_candidates[0].setup_id
+        );
     }
 
     #[test]

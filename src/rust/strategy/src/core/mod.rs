@@ -19,8 +19,10 @@ pub use dated_carry::{
     DatedCarryEntryCandidate, dated_carry_entry_is_eligible,
 };
 pub use execution::{
-    ExecutionLearningRequest, ExecutionLearningResponse, ExecutionLearningStat,
-    ExecutionOutcomeEvent,
+    ExecutionAfterCostStatus, ExecutionLearningRequest, ExecutionLearningResponse,
+    ExecutionLearningStat, ExecutionOutcomeCohortSummary,
+    ExecutionMarketMark, ExecutionOutcomeEvent, ExecutionOutcomeHorizonStatus,
+    ExecutionTerminalStatus,
 };
 pub use feedback::{
     ExitPolicyMetricCoverage, ExitPolicyMetricCoverageStatus, ExitPolicyMetricReport,

@@ -2,10 +2,105 @@ pub(crate) fn deserialize_record(kind: i64, payload: &[u8]) -> Result<StoredSign
     if kind == 0 {
         return deserialize_snapshot_record(payload);
     }
+    if kind == 4 {
+        return deserialize_research_features_record(payload);
+    }
     if kind == 6 {
         return deserialize_quote_path_record(payload);
     }
     Ok(bincode::deserialize(payload)?)
+}
+
+fn deserialize_research_features_record(payload: &[u8]) -> Result<StoredSignalRecord> {
+    match deserialize_exact::<StoredSignalRecord>(payload) {
+        Ok(record @ StoredSignalRecord::ResearchFeatures(_)) => return Ok(record),
+        Ok(_) => anyhow::bail!("research feature payload decoded as a different record kind"),
+        Err(current_error) => {
+            match deserialize_exact::<LegacyResearchFeaturesRecord>(payload) {
+                Ok(LegacyResearchFeaturesRecord::ResearchFeatures(features)) => {
+                    return Ok(StoredSignalRecord::ResearchFeatures(features.into()));
+                }
+                Ok(_) => anyhow::bail!(
+                    "legacy research feature payload decoded as a different record kind"
+                ),
+                Err(legacy_error) => anyhow::bail!(
+                    "unsupported research feature schema (current: {current_error}; legacy: {legacy_error})"
+                ),
+            }
+        }
+    }
+}
+
+// Research feature rows predate `setup_candidates`. Keep the exact prior
+// bincode layout so stored rows remain readable when the optional field is
+// omitted from candidate-free captures.
+#[derive(Deserialize, Serialize)]
+struct LegacySignalResearchFeatures {
+    symbol: String,
+    timestamp: u64,
+    spread_bps: Option<f64>,
+    microprice_offset_bps: Option<f64>,
+    bid_notional_10bps: Option<f64>,
+    ask_notional_10bps: Option<f64>,
+    depth_imbalance_10bps: Option<f64>,
+    depth_imbalance_change_1s: Option<f64>,
+    depth_imbalance_change_5s: Option<f64>,
+    trade_flow_5s: Option<f64>,
+    trade_flow_15s: Option<f64>,
+    trade_flow_60s: Option<f64>,
+    trade_flow_acceleration: Option<f64>,
+    signed_trade_notional_5s: Option<f64>,
+    signed_trade_notional_15s: Option<f64>,
+    trade_count_5s: u64,
+    trade_count_60s: u64,
+    average_trade_notional_5s: Option<f64>,
+    price_response_bps_per_1000usd_5s: Option<f64>,
+    btc_return_1m_percent: Option<f64>,
+    btc_return_5m_percent: Option<f64>,
+    eth_return_1m_percent: Option<f64>,
+    eth_return_5m_percent: Option<f64>,
+}
+
+impl From<LegacySignalResearchFeatures> for SignalResearchFeatures {
+    fn from(features: LegacySignalResearchFeatures) -> Self {
+        Self {
+            symbol: features.symbol,
+            timestamp: features.timestamp,
+            spread_bps: features.spread_bps,
+            microprice_offset_bps: features.microprice_offset_bps,
+            bid_notional_10bps: features.bid_notional_10bps,
+            ask_notional_10bps: features.ask_notional_10bps,
+            depth_imbalance_10bps: features.depth_imbalance_10bps,
+            depth_imbalance_change_1s: features.depth_imbalance_change_1s,
+            depth_imbalance_change_5s: features.depth_imbalance_change_5s,
+            trade_flow_5s: features.trade_flow_5s,
+            trade_flow_15s: features.trade_flow_15s,
+            trade_flow_60s: features.trade_flow_60s,
+            trade_flow_acceleration: features.trade_flow_acceleration,
+            signed_trade_notional_5s: features.signed_trade_notional_5s,
+            signed_trade_notional_15s: features.signed_trade_notional_15s,
+            trade_count_5s: features.trade_count_5s,
+            trade_count_60s: features.trade_count_60s,
+            average_trade_notional_5s: features.average_trade_notional_5s,
+            price_response_bps_per_1000usd_5s: features.price_response_bps_per_1000usd_5s,
+            btc_return_1m_percent: features.btc_return_1m_percent,
+            btc_return_5m_percent: features.btc_return_5m_percent,
+            eth_return_1m_percent: features.eth_return_1m_percent,
+            eth_return_5m_percent: features.eth_return_5m_percent,
+            setup_candidates: Vec::new(),
+        }
+    }
+}
+
+#[derive(Deserialize, Serialize)]
+enum LegacyResearchFeaturesRecord {
+    Snapshot,
+    Outcome,
+    Evaluation,
+    BookSnapshot,
+    ResearchFeatures(LegacySignalResearchFeatures),
+    ExternalMarket,
+    CounterfactualQuotePath,
 }
 
 fn deserialize_snapshot_record(payload: &[u8]) -> Result<StoredSignalRecord> {
@@ -423,6 +518,125 @@ fn record_timestamp(record: &StoredSignalRecord) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn research_features(setup_candidates: Vec<ResearchSetupCandidate>) -> SignalResearchFeatures {
+        SignalResearchFeatures {
+            symbol: "BTC-USDT".into(),
+            timestamp: 60_000,
+            spread_bps: None,
+            microprice_offset_bps: None,
+            bid_notional_10bps: None,
+            ask_notional_10bps: None,
+            depth_imbalance_10bps: None,
+            depth_imbalance_change_1s: None,
+            depth_imbalance_change_5s: None,
+            trade_flow_5s: None,
+            trade_flow_15s: None,
+            trade_flow_60s: None,
+            trade_flow_acceleration: None,
+            signed_trade_notional_5s: None,
+            signed_trade_notional_15s: None,
+            trade_count_5s: 0,
+            trade_count_60s: 0,
+            average_trade_notional_5s: None,
+            price_response_bps_per_1000usd_5s: None,
+            btc_return_1m_percent: None,
+            btc_return_5m_percent: None,
+            eth_return_1m_percent: None,
+            eth_return_5m_percent: None,
+            setup_candidates,
+        }
+    }
+
+    fn legacy_research_features() -> LegacySignalResearchFeatures {
+        LegacySignalResearchFeatures {
+            symbol: "BTC-USDT".into(),
+            timestamp: 60_000,
+            spread_bps: None,
+            microprice_offset_bps: None,
+            bid_notional_10bps: None,
+            ask_notional_10bps: None,
+            depth_imbalance_10bps: None,
+            depth_imbalance_change_1s: None,
+            depth_imbalance_change_5s: None,
+            trade_flow_5s: None,
+            trade_flow_15s: None,
+            trade_flow_60s: None,
+            trade_flow_acceleration: None,
+            signed_trade_notional_5s: None,
+            signed_trade_notional_15s: None,
+            trade_count_5s: 0,
+            trade_count_60s: 0,
+            average_trade_notional_5s: None,
+            price_response_bps_per_1000usd_5s: None,
+            btc_return_1m_percent: None,
+            btc_return_5m_percent: None,
+            eth_return_1m_percent: None,
+            eth_return_5m_percent: None,
+        }
+    }
+
+    #[test]
+    fn research_feature_bincode_reads_legacy_and_bounds_candidate_schema_addition() {
+        let legacy_payload = bincode::serialize(
+            &LegacyResearchFeaturesRecord::ResearchFeatures(legacy_research_features()),
+        )
+        .unwrap();
+        let StoredSignalRecord::ResearchFeatures(legacy) =
+            deserialize_record(4, &legacy_payload).unwrap()
+        else {
+            panic!("legacy research record retained its kind");
+        };
+        assert!(legacy.setup_candidates.is_empty());
+
+        let candidate_free_payload = bincode::serialize(&StoredSignalRecord::ResearchFeatures(
+            research_features(Vec::new()),
+        ))
+        .unwrap();
+        let StoredSignalRecord::ResearchFeatures(candidate_free) =
+            deserialize_record(4, &candidate_free_payload).unwrap()
+        else {
+            panic!("candidate-free research record retained its kind");
+        };
+        assert!(candidate_free.setup_candidates.is_empty());
+
+        let candidate = ResearchSetupCandidate {
+            setup_id: "sweep-reclaim-1m:v1:BTC-USDT:60000:long".into(),
+            setup_type: "sweep_reclaim".into(),
+            version: "sweep-reclaim-1m:v1".into(),
+            symbol: "BTC-USDT".into(),
+            direction: "long".into(),
+            interval_seconds: 60,
+            decision_bar_timestamp_ms: 60_000,
+            stage: "confirmed_reclaim".into(),
+            source_record_ids: None,
+            source_coverage: "unknown_incomplete".into(),
+            details: ResearchSetupDetails::SweepReclaim(SetupCandidate {
+                setup_id: "sweep-reclaim-1m:v1:BTC-USDT:60000:long".into(),
+                version: "sweep-reclaim-1m:v1".into(),
+                symbol: "BTC-USDT".into(),
+                interval_seconds: 60,
+                decision_bar_timestamp_ms: 60_000,
+                direction: "long".into(),
+                reference_boundary: 100.0,
+                atr14: 1.0,
+                penetration_atr: 0.1,
+                rejection_wick_fraction: 0.6,
+                setup_type: "sweep_reclaim".into(),
+                stage: "confirmed_reclaim".into(),
+            }),
+        };
+        let candidate_payload = bincode::serialize(&StoredSignalRecord::ResearchFeatures(
+            research_features(vec![candidate.clone()]),
+        ))
+        .unwrap();
+        let StoredSignalRecord::ResearchFeatures(with_candidate) =
+            deserialize_record(4, &candidate_payload).unwrap()
+        else {
+            panic!("candidate research record retained its kind");
+        };
+        assert_eq!(with_candidate.setup_candidates, [candidate]);
+    }
 
     #[test]
     fn calibration_keeps_raw_strength_separate_from_estimated_accuracy() {

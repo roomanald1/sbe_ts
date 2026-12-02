@@ -147,7 +147,12 @@ mod strategy_blocker_tests {
 
     #[test]
     fn entry_diagnostic_history_exposes_cycle_bound_without_claiming_time_window() {
-        let retention = entry_diagnostic_history_retention(&[1_000, 31_000, 61_000]);
+        let retention = entry_diagnostic_history_retention(
+            &[1_000, 31_000, 61_000],
+            Some(31_000),
+            3,
+            12_000,
+        );
         let value = serde_json::to_value(retention).unwrap();
 
         assert_eq!(value["basis"], "bounded_cycle_count");
@@ -156,6 +161,10 @@ mod strategy_blocker_tests {
         assert!(value["timeWindowMs"].is_null());
         assert_eq!(value["oldestTimestampMs"], 1_000);
         assert_eq!(value["newestTimestampMs"], 61_000);
+        assert_eq!(value["checkpointRequestedThroughTimestampMs"], 31_000);
+        assert_eq!(value["checkpointRequestedCycles"], 3);
+        assert_eq!(value["checkpointRequestedBytes"], 12_000);
+        assert_eq!(value["maximumCheckpointBytes"], 1_000_000);
     }
 }
 
@@ -340,7 +349,12 @@ mod capital_allocation_contract_tests {
     }
 }
 
-fn entry_diagnostic_history_retention(timestamps_ms: &[u64]) -> EntryDiagnosticHistoryRetention {
+fn entry_diagnostic_history_retention(
+    timestamps_ms: &[u64],
+    checkpoint_requested_through_timestamp_ms: Option<u64>,
+    checkpoint_requested_cycles: usize,
+    checkpoint_requested_bytes: usize,
+) -> EntryDiagnosticHistoryRetention {
     EntryDiagnosticHistoryRetention {
         basis: "bounded_cycle_count",
         maximum_cycles: MAX_ENTRY_DIAGNOSTIC_HISTORY,
@@ -348,6 +362,10 @@ fn entry_diagnostic_history_retention(timestamps_ms: &[u64]) -> EntryDiagnosticH
         time_window_ms: None,
         oldest_timestamp_ms: timestamps_ms.iter().copied().min(),
         newest_timestamp_ms: timestamps_ms.iter().copied().max(),
+        checkpoint_requested_through_timestamp_ms,
+        checkpoint_requested_cycles,
+        checkpoint_requested_bytes,
+        maximum_checkpoint_bytes: MAX_PERSISTED_ENTRY_DIAGNOSTIC_HISTORY_BYTES,
     }
 }
 
@@ -530,6 +548,9 @@ fn status(state: &AutoTraderState, settings: &Settings) -> StatusResponse {
             .and_then(|summary| summary.latest_entry_diagnostic.clone()),
         entry_diagnostic_history_retention: entry_diagnostic_history_retention(
             &entry_diagnostic_history_timestamps,
+            settings.entry_diagnostic_history_checkpoint_requested_through_ms,
+            settings.entry_diagnostic_history_checkpoint_requested_cycles,
+            settings.entry_diagnostic_history_checkpoint_requested_bytes,
         ),
         entry_diagnostic_history,
         latest_symbol_entry_results: {

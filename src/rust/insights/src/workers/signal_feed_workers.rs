@@ -316,71 +316,6 @@ async fn run_feed_ticker_consumer(event_sender: tokio::sync::mpsc::Sender<Signal
     }
 }
 
-fn drain_latest(map: &DashMap<String, serde_json::Value>) -> Vec<(String, serde_json::Value)> {
-    // Snapshot and sort keys before removing entries. Each shard guard is short
-    // lived, and output order stays consistent with the previous BTreeMap queue.
-    let mut keys = map
-        .iter()
-        .map(|entry| entry.key().clone())
-        .collect::<Vec<_>>();
-    keys.sort_unstable();
-    keys.into_iter()
-        .filter_map(|key| map.remove(&key).map(|(_, value)| (key, value)))
-        .collect()
-}
-
-async fn run_ui_snapshot_push_worker(
-    pending_snapshots: Arc<DashMap<String, serde_json::Value>>,
-    notify: Arc<Notify>,
-) {
-    const SNAPSHOT_PUSH_BATCH_DELAY: Duration = Duration::from_millis(100);
-    let feed_rsocket_url = std::env::var("FEED_HANDLERS_RSOCKET_URL")
-        .unwrap_or_else(|_| "ws://127.0.0.1:10001".to_owned());
-    loop {
-        let notified = notify.notified();
-        tokio::pin!(notified);
-        if pending_snapshots.is_empty() {
-            notified.await;
-            continue;
-        }
-        // Snapshots are latest-value updates by symbol. A short coalescing
-        // window batches the current feed burst into one pooled RSocket call.
-        tokio::time::sleep(SNAPSHOT_PUSH_BATCH_DELAY).await;
-        let snapshots = drain_latest(&pending_snapshots)
-            .into_iter()
-            .map(|(_, snapshot)| snapshot)
-            .collect::<Vec<_>>();
-        if snapshots.is_empty() {
-            continue;
-        }
-        let push_started = Instant::now();
-        let result = strategy::request_scout_service_route(
-            &feed_rsocket_url,
-            &strategy::ScoutCoordinatorRouteCommand {
-                request_id: format!("insights-snapshot-batch:{}", now_ms()),
-                strategy: None,
-                method: strategy::ScoutWorkerHttpMethod::Post,
-                path: "/internal/signals/snapshots".into(),
-                payload: serde_json::json!({ "snapshots": snapshots }),
-            },
-        )
-        .await;
-        crate::latency::record_ui_snapshot_push(push_started.elapsed());
-        match result {
-            Ok(response) if response.status < 400 => {}
-            Ok(response) => crate::service_log!(
-                "WARN",
-                "Signal snapshot fanout to FeedHandlers failed: status {}",
-                response.status
-            ),
-            Err(error) => crate::service_log!(
-                "WARN",
-                "Signal snapshot fanout to FeedHandlers failed: {error}"
-            ),
-        }
-    }
-}
-
 #[cfg(test)]
 mod signal_feed_worker_tests {
     use super::*;
@@ -443,18 +378,6 @@ mod signal_feed_worker_tests {
         assert_eq!(decoded[1].symbol, "ETH-USDT");
         assert!(matches!(decoded[0].event, SignalFeedEvent::Price { timestamp: 1, price: 100.0 }));
         assert!(matches!(decoded[1].event, SignalFeedEvent::Price { timestamp: 2, price: 200.0 }));
-    }
-
-    #[test]
-    fn draining_latest_cache_returns_each_symbol_value_and_empties_cache() {
-        let cache = DashMap::new();
-        cache.insert("BTC".to_owned(), serde_json::json!({"n": 1}));
-        cache.insert("ETH".to_owned(), serde_json::json!({"n": 2}));
-        let drained = drain_latest(&cache);
-        assert_eq!(drained.len(), 2);
-        assert!(drained.iter().any(|(symbol, value)| symbol == "BTC" && value["n"] == 1));
-        assert!(drained.iter().any(|(symbol, value)| symbol == "ETH" && value["n"] == 2));
-        assert!(cache.is_empty());
     }
 
 

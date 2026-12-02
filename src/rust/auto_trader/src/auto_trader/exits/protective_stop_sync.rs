@@ -1006,7 +1006,10 @@ fn protective_barrier_exit_reason(
         || barrier["symbol"].as_str() != Some(symbol)
         || adjustment["request_id"]
             .as_str()
-            .is_none_or(|id| !id.starts_with("autotrader-protection-v1:"))
+            .is_none_or(|id| {
+                !id.starts_with("autotrader-protection-v1:")
+                    && !id.starts_with("autotrader-protection-v2:")
+            })
         || adjustment["barrier_id"].as_str() != Some(barrier_id)
         || adjustment["symbol"].as_str() != Some(symbol)
         || adjustment["side"].as_str() != Some(barrier_side)

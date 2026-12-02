@@ -434,6 +434,7 @@ pub(super) fn build_scout_arm_portfolio_evidence(
             cohort,
             instances,
             source_instances_complete,
+            source_coverage,
         );
         let baseline_profile_id = candidate_pairs
             .first()
@@ -456,6 +457,9 @@ pub(super) fn build_scout_arm_portfolio_evidence(
                 .filter(|pair| pair_matches_cohort(pair, &pair["baseline"], base_cohort))
                 .collect::<Vec<_>>()
         });
+        let baseline_pair_opportunities_complete = exact_pair_opportunity_groups(&candidate_pairs)
+            .zip(exact_pair_opportunity_groups(&baseline_pairs))
+            .is_some_and(|(candidate_groups, baseline_groups)| candidate_groups == baseline_groups);
         let baseline_pair_census_complete = baseline_cohort.is_some_and(|base_cohort| {
             base_cohort["historyCoverage"] == "complete"
                 && base_cohort["costCoverage"] == "complete"
@@ -464,12 +468,32 @@ pub(super) fn build_scout_arm_portfolio_evidence(
         let baseline = baseline_cohort.map_or_else(
             || json!({"status":"partial","reason":"exact_baseline_cohort_missing"}),
             |base_cohort| {
+                if !baseline_pair_opportunities_complete {
+                    return json!({
+                        "status":"partial",
+                        "reason":"baseline_pair_opportunity_census_mismatch",
+                    });
+                }
+                // The baseline is the control for the candidate's selected
+                // opportunity cohort. Bind its cash intervals to that exact
+                // search evidence while retaining baseline outcome identity.
+                let mut aligned_base_cohort = base_cohort.clone();
+                aligned_base_cohort["searchFamilyCoverage"] =
+                    cohort["searchFamilyCoverage"].clone();
+                aligned_base_cohort["searchEvidenceRecordCount"] =
+                    cohort["searchEvidenceRecordCount"].clone();
+                aligned_base_cohort["searchEvidenceSourceIdsSha256"] =
+                    cohort["searchEvidenceSourceIdsSha256"].clone();
+                aligned_base_cohort["searchEvidenceProfileId"] = cohort["profileId"].clone();
+                aligned_base_cohort["searchEvidenceProfileVersion"] =
+                    cohort["profileVersion"].clone();
                 build_scout_arm_account(
                     &baseline_pairs,
                     "baseline",
-                    base_cohort,
+                    &aligned_base_cohort,
                     instances,
                     source_instances_complete,
+                    source_coverage,
                 )
             },
         );
@@ -477,6 +501,7 @@ pub(super) fn build_scout_arm_portfolio_evidence(
             && exact_costs
             && exact_search
             && pair_census_complete
+            && baseline_pair_opportunities_complete
             && baseline_pair_census_complete
             && candidate["status"] == "complete"
             && baseline["status"] == "complete";
@@ -515,6 +540,19 @@ pub(super) fn build_scout_arm_portfolio_evidence(
     })
 }
 
+fn exact_pair_opportunity_groups(pairs: &[&Value]) -> Option<BTreeSet<String>> {
+    let groups = pairs
+        .iter()
+        .map(|pair| {
+            pair["evidence_group_id"]
+                .as_str()
+                .filter(|group| !group.trim().is_empty())
+                .map(str::to_owned)
+        })
+        .collect::<Option<BTreeSet<_>>>()?;
+    (groups.len() == pairs.len() && !groups.is_empty()).then_some(groups)
+}
+
 fn pair_matches_cohort(pair: &Value, leg: &Value, cohort: &Value) -> bool {
     pair["symbol"] == cohort["symbol"]
         && pair["strategy"] == cohort["strategy"]
@@ -532,6 +570,7 @@ fn build_scout_arm_account(
     cohort: &Value,
     instances: Option<&Vec<Value>>,
     source_instances_complete: bool,
+    source_coverage: &Value,
 ) -> Value {
     let Some(instances) = instances else {
         return json!({"status":"partial","reason":"instance_source_history_unavailable"});
@@ -763,11 +802,352 @@ fn build_scout_arm_account(
     let Some(source_start) = cohort["historyStartAtMs"].as_u64() else {
         return json!({"status":"partial","reason":"source_history_start_missing"});
     };
-    simulate_scout_cash_ledger(
+    let ledger = simulate_scout_cash_ledger(
         positions,
-        capital_configuration.unwrap_or_default(),
+        capital_configuration.clone().unwrap_or_default(),
         source_start,
-    )
+    );
+    if ledger["status"] != "complete" {
+        let mut partial = ledger;
+        partial["cashPeriods"] = json!([]);
+        return partial;
+    }
+    let Some(identity_pair) = pairs.first() else {
+        return json!({"status":"partial","reason":"arm_cash_profile_identity_missing","cashPeriods":[]});
+    };
+    let identity_leg = &identity_pair[arm_name];
+    let Some(identity_profile_id) = identity_leg["profile_id"].as_str() else {
+        return json!({"status":"partial","reason":"arm_cash_profile_identity_missing","cashPeriods":[]});
+    };
+    let Some(identity_profile_version) = identity_leg["profile_version"].as_u64() else {
+        return json!({"status":"partial","reason":"arm_cash_profile_identity_missing","cashPeriods":[]});
+    };
+    let Some(identity) = scout_arm_cash_period_identity(
+        source_coverage,
+        cohort,
+        arm_name,
+        capital_configuration.as_ref().unwrap(),
+        identity_profile_id,
+        identity_profile_version,
+    ) else {
+        return json!({
+            "status":"partial",
+            "reason":"arm_cash_source_history_identity_incomplete",
+            "cashPeriods":[],
+        });
+    };
+    let mut ledger = ledger;
+    if !bind_scout_cash_periods(&mut ledger, &identity) {
+        return json!({
+            "status":"partial",
+            "reason":"arm_cash_interval_bounds_or_scope_incomplete",
+            "cashPeriods":[],
+        });
+    }
+    ledger["cashPeriodEvidenceManifest"] = identity;
+    ledger
+}
+
+fn scout_arm_cash_period_identity(
+    source_coverage: &Value,
+    cohort: &Value,
+    arm_name: &str,
+    capital_configuration: &Value,
+    resolved_profile_id: &str,
+    resolved_profile_version: u64,
+) -> Option<Value> {
+    let arm_profile_matches = matches!(arm_name, "candidate" | "baseline")
+        && cohort["profileId"].as_str() == Some(resolved_profile_id)
+        && cohort["profileVersion"].as_u64() == Some(resolved_profile_version);
+    if !arm_profile_matches
+        || source_coverage["workerHistoryComplete"] != true
+        || source_coverage["searchHistoryComplete"] != true
+        || source_coverage["sourceEpochCursorArchiveLineageComplete"] != true
+        || source_coverage["censusTruncated"] != false
+        || source_coverage["sourceRunId"]
+            .as_str()
+            .is_none_or(str::is_empty)
+        || source_coverage["sourceDatasetHash"]
+            .as_str()
+            .is_none_or(str::is_empty)
+        || cohort["historyCoverage"] != "complete"
+        || cohort["costCoverage"] != "complete"
+        || cohort["searchFamilyCoverage"] != "complete"
+        || cohort["sourceProfileId"].as_str().is_none_or(str::is_empty)
+        || cohort["sourceProfileVersion"].as_u64().is_none()
+        || cohort["symbol"].as_str().is_none_or(str::is_empty)
+        || cohort["strategy"].as_str().is_none_or(str::is_empty)
+        || cohort["marketRegime"].as_str().is_none_or(str::is_empty)
+        || !matches!(cohort["direction"].as_str(), Some("long" | "short"))
+        || cohort["horizonScope"].as_str().is_none_or(str::is_empty)
+        || cohort["sourceOutcomeCount"]
+            .as_u64()
+            .is_none_or(|count| count == 0)
+        || cohort["sourceOutcomeIdsSha256"]
+            .as_str()
+            .is_none_or(|digest| !digest.starts_with("sha256:"))
+        || cohort["searchEvidenceRecordCount"]
+            .as_u64()
+            .is_none_or(|count| count == 0)
+        || cohort["searchEvidenceSourceIdsSha256"]
+            .as_str()
+            .is_none_or(|digest| !digest.starts_with("sha256:"))
+    {
+        return None;
+    }
+    exact_scout_capital_configuration(capital_configuration)?;
+    let source_lineage = &source_coverage["sourceLineage"];
+    let source_lineage_sha256 = source_coverage["sourceLineageSha256"].as_str()?;
+    let calculated_lineage_sha256 = format!(
+        "sha256:{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(source_lineage).ok()?)
+    );
+    if source_lineage_sha256 != calculated_lineage_sha256 {
+        return None;
+    }
+
+    let strategy_name = cohort["strategy"].as_str()?;
+    let source_history_start = cohort["historyStartAtMs"].as_u64()?;
+    let search_profile_id = cohort["searchEvidenceProfileId"]
+        .as_str()
+        .or_else(|| cohort["profileId"].as_str())?;
+    let search_profile_version = cohort["searchEvidenceProfileVersion"]
+        .as_u64()
+        .or_else(|| cohort["profileVersion"].as_u64())?;
+    let mut source_cursor_ranges = Vec::new();
+    for source_name in ["outcomes", "searches", "instances"] {
+        let aggregate_instance_lineage = source_name == "instances"
+            && source_lineage[source_name]["workers"].as_array().is_none();
+        let lineage = if aggregate_instance_lineage {
+            // The Learning instance endpoint exposes one append-only source
+            // census, not one lineage record per strategy worker. The arm
+            // account below independently joins every included decision to
+            // that complete instance snapshot before this aggregate identity
+            // can be used for modeled cash periods.
+            &source_lineage[source_name]
+        } else {
+            let workers = source_lineage[source_name]["workers"].as_array()?;
+            let mut matching = workers
+                .iter()
+                .filter(|worker| worker["strategy"].as_str() == Some(strategy_name));
+            let worker = matching.next()?;
+            if matching.next().is_some() {
+                return None;
+            }
+            &worker["sourceLineage"]
+        };
+        let source_epoch = lineage["sourceEpoch"].as_str()?.trim();
+        let cursor_start = lineage["sourceCursorStart"].as_u64()?;
+        let cursor_end = lineage["sourceCursorEnd"].as_u64()?;
+        let source_event_count = lineage["sourceEventCount"].as_u64()?;
+        let source_record_count = lineage["sourceRecordCount"].as_u64()?;
+        let source_insert_count = lineage["sourceInsertCount"].as_u64()?;
+        let history_start_at_ms = lineage["historyStartAtMs"].as_u64()?;
+        if source_epoch.is_empty()
+            || cursor_start > cursor_end
+            || source_event_count == 0
+            || source_event_count != source_record_count
+            || source_insert_count != source_record_count
+            || lineage["sourceDeletes"].as_u64() != Some(0)
+            || lineage["archiveCoverageComplete"] != true
+            || lineage["archivedRecordsUnscanned"].as_u64() != Some(0)
+            || lineage["archivedRecordsUnavailable"].as_u64() != Some(0)
+            || history_start_at_ms == 0
+            || history_start_at_ms != source_history_start
+        {
+            return None;
+        }
+        source_cursor_ranges.push(json!({
+            "source":source_name,
+            "worker":if aggregate_instance_lineage { "aggregate_instance_census" } else { strategy_name },
+            "lineageScope":if aggregate_instance_lineage { "durable_instance_census" } else { "strategy_worker" },
+            "sourceEpoch":source_epoch,
+            "sourceCursorStart":cursor_start,
+            "sourceCursorEnd":cursor_end,
+            "sourceEventCount":source_event_count,
+            "sourceRecordCount":source_record_count,
+            "historyStartAtMs":history_start_at_ms,
+        }));
+    }
+    let mut identity = json!({
+        "schemaVersion":1,
+        "status":"complete",
+        "source":"learning_scout_replay_modeled_arm_cash_ledger_v1",
+        "sourceRunId":source_coverage["sourceRunId"],
+        "sourceDatasetHash":source_coverage["sourceDatasetHash"],
+        "sourceHistoryStartAtMs":source_history_start,
+        "sourceLineageSha256":source_lineage_sha256,
+        "sourceCursorRanges":source_cursor_ranges,
+        "sourceOutcomeCount":cohort["sourceOutcomeCount"],
+        "sourceOutcomeIdsSha256":cohort["sourceOutcomeIdsSha256"],
+        "searchEvidenceRecordCount":cohort["searchEvidenceRecordCount"],
+        "searchEvidenceSourceIdsSha256":cohort["searchEvidenceSourceIdsSha256"],
+        "searchProfileId":search_profile_id,
+        "searchProfileVersion":search_profile_version,
+        "arm":arm_name,
+        "profileId":cohort["profileId"],
+        "profileVersion":cohort["profileVersion"],
+        "sourceProfileId":cohort["sourceProfileId"],
+        "sourceProfileVersion":cohort["sourceProfileVersion"],
+        "symbol":cohort["symbol"],
+        "strategy":cohort["strategy"],
+        "marketRegime":cohort["marketRegime"],
+        "direction":cohort["direction"],
+        "horizonSeconds":cohort["horizonSeconds"],
+        "horizonScope":cohort["horizonScope"],
+        "capitalConfigurationHash":capital_configuration["configHash"],
+        "sourceLineage":source_lineage,
+    });
+    let scope_id = format!(
+        "sha256:{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(&identity).ok()?)
+    );
+    identity["portfolioScopeId"] = json!(scope_id);
+    Some(identity)
+}
+
+fn bind_scout_cash_periods(ledger: &mut Value, identity: &Value) -> bool {
+    const DAY_MS: u64 = 86_400_000;
+    if ledger["status"] != "complete"
+        || identity["status"] != "complete"
+        || identity["source"] != "learning_scout_replay_modeled_arm_cash_ledger_v1"
+        || !matches!(identity["arm"].as_str(), Some("candidate" | "baseline"))
+        || identity["portfolioScopeId"]
+            .as_str()
+            .is_none_or(str::is_empty)
+        || identity["sourceLineageSha256"]
+            .as_str()
+            .is_none_or(str::is_empty)
+        || identity["sourceCursorRanges"]
+            .as_array()
+            .is_none_or(|ranges| {
+                ranges.is_empty()
+                    || ranges.iter().any(|range| {
+                        range["sourceEpoch"].as_str().is_none_or(str::is_empty)
+                            || !range["sourceCursorStart"]
+                                .as_u64()
+                                .zip(range["sourceCursorEnd"].as_u64())
+                                .is_some_and(|(start, end)| start <= end)
+                            || range["sourceEventCount"]
+                                .as_u64()
+                                .is_none_or(|count| count == 0)
+                            || range["sourceEventCount"].as_u64()
+                                != range["sourceRecordCount"].as_u64()
+                            || range["historyStartAtMs"]
+                                .as_u64()
+                                .is_none_or(|start| start == 0)
+                    })
+            })
+        || identity["sourceRunId"].as_str().is_none_or(str::is_empty)
+        || identity["sourceDatasetHash"]
+            .as_str()
+            .is_none_or(str::is_empty)
+        || identity["profileId"].as_str().is_none_or(str::is_empty)
+        || identity["profileVersion"].as_u64().is_none()
+        || identity["sourceHistoryStartAtMs"]
+            .as_u64()
+            .is_none_or(|start| start == 0)
+        || identity["capitalConfigurationHash"]
+            .as_str()
+            .is_none_or(str::is_empty)
+    {
+        ledger["cashPeriods"] = json!([]);
+        return false;
+    }
+    let Some(source_periods) = ledger["cashPeriods"].as_array().cloned() else {
+        ledger["cashPeriods"] = json!([]);
+        return false;
+    };
+    let mut periods = Vec::new();
+    let mut previous_end = None;
+    for source_period in &source_periods {
+        let Some(start) = source_period["startTimestampMs"].as_u64() else {
+            ledger["cashPeriods"] = json!([]);
+            return false;
+        };
+        let Some(end) = source_period["endTimestampMs"].as_u64() else {
+            ledger["cashPeriods"] = json!([]);
+            return false;
+        };
+        let Some(cash) = source_period["cashUsd"]
+            .as_f64()
+            .filter(|cash| cash.is_finite())
+        else {
+            ledger["cashPeriods"] = json!([]);
+            return false;
+        };
+        if start >= end || previous_end.is_some_and(|prior| start < prior) {
+            ledger["cashPeriods"] = json!([]);
+            return false;
+        }
+        let mut period_start = start;
+        while period_start < end {
+            let next_utc_day = period_start
+                .checked_div(DAY_MS)
+                .unwrap_or_default()
+                .saturating_add(1)
+                .saturating_mul(DAY_MS);
+            let period_end = end.min(next_utc_day);
+            if period_end <= period_start {
+                ledger["cashPeriods"] = json!([]);
+                return false;
+            }
+            let mut period = json!({
+                    "source":identity["source"],
+                    "periodKind":"simulated_arm_no_position_cash",
+                    "intervalSemantics":"[periodStartAtMs,periodEndAtMs)",
+                    "periodStartAtMs":period_start,
+                    "periodEndAtMs":period_end,
+                    "utcDay":period_start / DAY_MS,
+                    "cashUsd":cash,
+                    "activePositionCount":0,
+                    "sourceCoverage":"complete_replayed_arm_entry_exit_census",
+                    "portfolioScopeId":identity["portfolioScopeId"],
+                    "sourceHistoryLineageSha256":identity["sourceLineageSha256"],
+            "sourceHistoryStartAtMs":identity["sourceHistoryStartAtMs"],
+                    "sourceCursorRanges":identity["sourceCursorRanges"],
+                    "sourceOutcomeCount":identity["sourceOutcomeCount"],
+                    "sourceOutcomeIdsSha256":identity["sourceOutcomeIdsSha256"],
+                    "searchEvidenceRecordCount":identity["searchEvidenceRecordCount"],
+                    "searchEvidenceSourceIdsSha256":identity["searchEvidenceSourceIdsSha256"],
+                    "sourceRunId":identity["sourceRunId"],
+                    "sourceDatasetHash":identity["sourceDatasetHash"],
+                    "arm":identity["arm"],
+                    "profileId":identity["profileId"],
+                    "profileVersion":identity["profileVersion"],
+                    "sourceProfileId":identity["sourceProfileId"],
+                    "sourceProfileVersion":identity["sourceProfileVersion"],
+                    "symbol":identity["symbol"],
+                    "strategy":identity["strategy"],
+                    "marketRegime":identity["marketRegime"],
+                    "direction":identity["direction"],
+                    "horizonSeconds":identity["horizonSeconds"],
+            "horizonScope":identity["horizonScope"],
+                    "capitalConfigurationHash":identity["capitalConfigurationHash"],
+                    "noPositionEvidence":"modeled_account_state_has_no_active_positions",
+                });
+            let evidence_id = format!(
+                "sha256:{:x}",
+                <sha2::Sha256 as sha2::Digest>::digest(
+                    serde_json::to_vec(&period).unwrap_or_default()
+                )
+            );
+            period["evidenceId"] = json!(evidence_id);
+            periods.push(period);
+            period_start = period_end;
+        }
+        previous_end = Some(end);
+    }
+    let interval_count = periods.len();
+    ledger["cashPeriods"] = json!(periods);
+    ledger["cashPeriodCoverage"] = json!({
+        "status":"complete",
+        "semantics":"utc_half_open_daily_clipped",
+        "intervalCount":interval_count,
+        "portfolioScopeId":identity["portfolioScopeId"],
+        "sourceHistoryLineageSha256":identity["sourceLineageSha256"],
+    });
+    true
 }
 
 fn exact_scout_capital_configuration(configuration: &Value) -> Option<Value> {
@@ -1022,12 +1402,14 @@ fn simulate_scout_cash_ledger(
     }
     if let Some(period_start) = previous_cash_period_at {
         if let Some((end, period_cash, _)) = cash_ticks.last() {
-            cash_periods.push(json!({
-                "startTimestampMs": period_start,
-                "endTimestampMs": end,
-                "cashUsd": period_cash,
-                "sourceCoverage": "complete_replayed_arm_entry_exit_census",
-            }));
+            if *end > period_start {
+                cash_periods.push(json!({
+                    "startTimestampMs": period_start,
+                    "endTimestampMs": end,
+                    "cashUsd": period_cash,
+                    "sourceCoverage": "complete_replayed_arm_entry_exit_census",
+                }));
+            }
         }
     }
     let daily_returns = daily_portfolio_returns(&equity_curve, capital);
@@ -1687,11 +2069,88 @@ fn build_rolling_origin_folds(
     pairs: &[Value],
     config: &crate::ScoutWalkForwardReplayConfig,
 ) -> Value {
+    build_rolling_origin_folds_with_days(pairs, config, None)
+}
+
+/// Production fold boundaries come from the exact aligned candidate and
+/// baseline portfolio streams. Pair timestamps remain useful for assigning
+/// their source events to folds, but cannot establish calendar coverage.
+pub(super) fn build_portfolio_rolling_origin_folds(
+    replay: &Value,
+    portfolio_evidence: &Value,
+    config: &crate::ScoutWalkForwardReplayConfig,
+) -> Value {
+    let unavailable = |reason: &str| {
+        json!({
+            "status":"incomplete",
+            "configVersion":config.config_version,
+            "configHash":config.config_hash(),
+            "reason":reason,
+            "boundarySource":"aligned_fee_aware_daily_portfolio_returns",
+            "folds":[],
+            "finalHoldout":Value::Null,
+            "finalHoldoutUsedForSelection":false,
+            "selectionAvailable":false,
+        })
+    };
+    let Some(scopes) = portfolio_evidence["scopes"].as_array() else {
+        return unavailable("portfolio_scopes_missing");
+    };
+    if scopes.is_empty() {
+        return unavailable("portfolio_scopes_empty");
+    }
+    let mut expected_days: Option<Vec<u64>> = None;
+    for scope in scopes {
+        if scope["status"] != "complete" {
+            return unavailable("portfolio_scope_incomplete");
+        }
+        let (Some(candidate_rows), Some(baseline_rows)) = (
+            scope["candidate"]["dailyPortfolioReturns"].as_array(),
+            scope["baseline"]["dailyPortfolioReturns"].as_array(),
+        ) else {
+            return unavailable("portfolio_daily_returns_missing");
+        };
+        let candidate = daily_return_map(candidate_rows);
+        let baseline = daily_return_map(baseline_rows);
+        if candidate.len() != candidate_rows.len()
+            || baseline.len() != baseline_rows.len()
+            || candidate.is_empty()
+            || candidate.keys().ne(baseline.keys())
+        {
+            return unavailable("portfolio_daily_returns_malformed_or_unaligned");
+        }
+        let days = candidate.keys().copied().collect::<Vec<_>>();
+        if expected_days.as_ref().is_some_and(|expected| expected != &days) {
+            return unavailable("portfolio_scope_days_not_aligned");
+        }
+        expected_days.get_or_insert(days);
+    }
+    let days = expected_days.expect("nonempty scopes establish portfolio days");
+    if days.windows(2).any(|pair| pair[1] != pair[0].saturating_add(1)) {
+        return unavailable("portfolio_daily_returns_gapped");
+    }
+    let mut folds = build_rolling_origin_folds_with_days(
+        replay["pairedObservations"].as_array().map_or(&[], Vec::as_slice),
+        config,
+        Some(days),
+    );
+    folds["boundarySource"] = json!("aligned_fee_aware_daily_portfolio_returns");
+    folds["cashPeriodStatus"] = json!("included_in_daily_portfolio_returns");
+    folds
+}
+
+fn build_rolling_origin_folds_with_days(
+    pairs: &[Value],
+    config: &crate::ScoutWalkForwardReplayConfig,
+    portfolio_days: Option<Vec<u64>>,
+) -> Value {
     const DAY_MS: u64 = 86_400_000;
-    let mut days = pairs
-        .iter()
-        .filter_map(|pair| pair["utc_day"].as_u64())
-        .collect::<Vec<_>>();
+    let mut days = portfolio_days.unwrap_or_else(|| {
+        pairs
+            .iter()
+            .filter_map(|pair| pair["utc_day"].as_u64())
+            .collect::<Vec<_>>()
+    });
     days.sort_unstable();
     days.dedup();
     let Some(first_day) = days.first().copied() else {
@@ -2498,7 +2957,10 @@ pub(super) fn build_rolling_origin_certificates(
             "oosSourceEventIdsSha256":oos_ids_digest,
             "oosFoldRangesSha256":format!("sha256:{:x}",<sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(&fold_ranges).unwrap_or_default())),
             "oosStartTimestampMs":oos_ranges.first().map(|(start,_)| start.saturating_mul(DAY_MS)),
-            "oosEndTimestampMs":oos_ranges.last().map(|(_,end)| end.saturating_mul(DAY_MS)),
+            // Persist the final included OOS millisecond. The next UTC day is
+            // an exclusive boundary, and may equal the holdout start without
+            // any temporal overlap.
+            "oosEndTimestampMs":oos_ranges.last().map(|(_,end)| end.saturating_mul(DAY_MS).saturating_sub(1)),
             "finalHoldoutSourceEventCount":holdout_ids.len(),
             "finalHoldoutSourceEventIdsSha256":holdout_ids_digest,
             "finalHoldoutStartTimestampMs":holdout_start_ms,
@@ -2666,6 +3128,74 @@ fn selected_search_contains_group(
 mod tests {
     use super::*;
 
+    fn scout_cash_identity_fixture() -> (Value, Value, Value) {
+        let source_lineage = json!({
+            "outcomes":{"workers":[{"strategy":"live-momentum","sourceLineage":{
+                "sourceEpoch":"outcomes-epoch","sourceCursorStart":10,"sourceCursorEnd":12,
+                "sourceEventCount":3,"sourceRecordCount":3,"sourceInsertCount":3,"sourceDeletes":0,
+                "archiveCoverageComplete":true,"archivedRecordsUnscanned":0,
+                "archivedRecordsUnavailable":0,"historyStartAtMs":100
+            }}]},
+            "searches":{"workers":[{"strategy":"live-momentum","sourceLineage":{
+                "sourceEpoch":"searches-epoch","sourceCursorStart":20,"sourceCursorEnd":22,
+                "sourceEventCount":3,"sourceRecordCount":3,"sourceInsertCount":3,"sourceDeletes":0,
+                "archiveCoverageComplete":true,"archivedRecordsUnscanned":0,
+                "archivedRecordsUnavailable":0,"historyStartAtMs":100
+            }}]},
+            "instances":{"workers":[{"strategy":"live-momentum","sourceLineage":{
+                "sourceEpoch":"instances-epoch","sourceCursorStart":30,"sourceCursorEnd":32,
+                "sourceEventCount":3,"sourceRecordCount":3,"sourceInsertCount":3,"sourceDeletes":0,
+                "archiveCoverageComplete":true,"archivedRecordsUnscanned":0,
+                "archivedRecordsUnavailable":0,"historyStartAtMs":100
+            }}]}
+        });
+        let source_lineage_sha256 = format!(
+            "sha256:{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(&source_lineage).unwrap())
+        );
+        let source_coverage = json!({
+            "sourceRunId":"run-1","sourceDatasetHash":"dataset-1",
+            "workerHistoryComplete":true,"searchHistoryComplete":true,
+            "sourceEpochCursorArchiveLineageComplete":true,"censusTruncated":false,
+            "sourceLineage":source_lineage,"sourceLineageSha256":source_lineage_sha256
+        });
+        let cohort = json!({
+            "historyCoverage":"complete","costCoverage":"complete","searchFamilyCoverage":"complete",
+            "profileId":"candidate-profile","profileVersion":2,
+            "sourceProfileId":"baseline-profile","sourceProfileVersion":1,
+            "sourceOutcomeCount":3,"sourceOutcomeIdsSha256":"sha256:outcomes",
+            "searchEvidenceRecordCount":3,"searchEvidenceSourceIdsSha256":"sha256:searches",
+            "strategy":"live-momentum","symbol":"BTC-USDT","marketRegime":"trend",
+            "direction":"long","horizonSeconds":null,"horizonScope":"strategy_exit_unconditioned",
+            "historyStartAtMs":100
+        });
+        let configuration = json!({
+            "max_active_positions":2,"max_sample_notional":500.0,
+            "order_type":"limit"
+        });
+        let config_hash = format!(
+            "sha256:{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(&configuration).unwrap())
+        );
+        let capital_configuration = json!({
+            "schemaVersion":1,"status":"complete",
+            "capitalModel":"max_active_positions_x_max_sample_notional_usd_v1",
+            "capitalUsd":1_000.0,"maxActivePositions":2,"maxSampleNotionalUsd":500.0,
+            "configHash":config_hash,"configuration":configuration
+        });
+        (source_coverage, cohort, capital_configuration)
+    }
+
+    fn refresh_scout_cash_lineage_digest(source_coverage: &mut Value) {
+        let digest = format!(
+            "sha256:{:x}",
+            <sha2::Sha256 as sha2::Digest>::digest(
+                serde_json::to_vec(&source_coverage["sourceLineage"]).unwrap()
+            )
+        );
+        source_coverage["sourceLineageSha256"] = json!(digest);
+    }
+
     #[test]
     fn exact_candidate_selection_uses_only_training_daily_portfolio_rows() {
         const DAY_MS: u64 = 86_400_000;
@@ -2742,6 +3272,10 @@ mod tests {
         );
 
         replay["armScopedPortfolioEvidence"]["scopes"][1]["status"] = json!("partial");
+        replay["armScopedPortfolioEvidence"]["scopes"][1]["candidate"]["status"] = json!("partial");
+        replay["armScopedPortfolioEvidence"]["scopes"][1]["candidate"]["cashPeriods"] = json!([]);
+        replay["armScopedPortfolioEvidence"]["scopes"][1]["candidate"]["dailyPortfolioReturns"] =
+            json!([]);
         let incomplete = select_rolling_origin_candidate_families(&replay);
         assert_eq!(incomplete[0]["status"], "incomplete_arm_source_coverage");
         assert!(incomplete[0]["folds"].as_array().unwrap().is_empty());
@@ -2764,7 +3298,7 @@ mod tests {
             crate::test_support::persisted_certificate_handoff(active_profile, crate::now_ms())
                 .await;
         assert_eq!(handoff.certificate["status"], "validated");
-        assert_eq!(handoff.certificate["oosDistinctEvidenceGroups"], 35);
+        assert_eq!(handoff.certificate["oosDistinctEvidenceGroups"], 42);
         assert_eq!(handoff.certificate["holdoutDistinctEvidenceGroups"], 28);
         let published = handoff
             .snapshot
@@ -2842,6 +3376,219 @@ mod tests {
         assert_eq!(
             ledger["positionPeriods"][0]["entryFeeSourceRecordId"],
             "fee-source-entry"
+        );
+    }
+
+    #[test]
+    fn scout_cash_identity_rejects_missing_incomplete_and_ambiguous_source_lineage() {
+        for source_name in ["outcomes", "searches", "instances"] {
+            for failure in ["missing", "incomplete", "ambiguous"] {
+                let (mut source_coverage, cohort, configuration) = scout_cash_identity_fixture();
+                let workers = source_coverage["sourceLineage"][source_name]["workers"]
+                    .as_array_mut()
+                    .unwrap();
+                match failure {
+                    "missing" => workers.clear(),
+                    "incomplete" => {
+                        workers[0]["sourceLineage"]["archiveCoverageComplete"] = json!(false);
+                    }
+                    "ambiguous" => {
+                        let duplicate = workers[0].clone();
+                        workers.push(duplicate);
+                    }
+                    _ => unreachable!(),
+                }
+                refresh_scout_cash_lineage_digest(&mut source_coverage);
+
+                assert!(
+                    scout_arm_cash_period_identity(
+                        &source_coverage,
+                        &cohort,
+                        "candidate",
+                        &configuration,
+                        "candidate-profile",
+                        2,
+                    )
+                    .is_none(),
+                    "{source_name} lineage must reject {failure} worker source coverage"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn scout_cash_identity_rejects_incomplete_outcome_search_and_scope_identity() {
+        let (source_coverage, cohort, configuration) = scout_cash_identity_fixture();
+        let valid = scout_arm_cash_period_identity(
+            &source_coverage,
+            &cohort,
+            "candidate",
+            &configuration,
+            "candidate-profile",
+            2,
+        );
+        assert!(valid.is_some());
+
+        for (field, value) in [
+            ("historyCoverage", json!("partial")),
+            ("sourceOutcomeCount", json!(0)),
+            ("sourceOutcomeIdsSha256", Value::Null),
+            ("searchFamilyCoverage", json!("partial")),
+            ("searchEvidenceRecordCount", json!(0)),
+            ("searchEvidenceSourceIdsSha256", Value::Null),
+        ] {
+            let mut invalid_cohort = cohort.clone();
+            invalid_cohort[field] = value;
+            assert!(
+                scout_arm_cash_period_identity(
+                    &source_coverage,
+                    &invalid_cohort,
+                    "candidate",
+                    &configuration,
+                    "candidate-profile",
+                    2,
+                )
+                .is_none(),
+                "{field} must block cash identity"
+            );
+        }
+
+        assert!(
+            scout_arm_cash_period_identity(
+                &source_coverage,
+                &cohort,
+                "candidate",
+                &configuration,
+                "different-profile",
+                2,
+            )
+            .is_none()
+        );
+        assert!(
+            scout_arm_cash_period_identity(
+                &source_coverage,
+                &cohort,
+                "candidate",
+                &configuration,
+                "candidate-profile",
+                3,
+            )
+            .is_none()
+        );
+        let mut invalid_configuration = configuration.clone();
+        invalid_configuration["configHash"] = json!("sha256:wrong-config");
+        assert!(
+            scout_arm_cash_period_identity(
+                &source_coverage,
+                &cohort,
+                "candidate",
+                &invalid_configuration,
+                "candidate-profile",
+                2,
+            )
+            .is_none()
+        );
+    }
+
+    #[test]
+    fn partial_scout_cash_state_suppresses_intervals_and_selection() {
+        let (source_coverage, cohort, configuration) = scout_cash_identity_fixture();
+        let identity = scout_arm_cash_period_identity(
+            &source_coverage,
+            &cohort,
+            "candidate",
+            &configuration,
+            "candidate-profile",
+            2,
+        )
+        .unwrap();
+        let mut partial_ledger = json!({
+            "status":"partial",
+            "cashPeriods":[{"startTimestampMs":1,"endTimestampMs":10,"cashUsd":100.0}]
+        });
+        assert!(!bind_scout_cash_periods(&mut partial_ledger, &identity));
+        assert!(partial_ledger["cashPeriods"].as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn scout_cash_periods_are_bound_to_arm_lineage_and_split_at_utc_day_boundaries() {
+        const DAY_MS: u64 = 86_400_000;
+        let (source_coverage, cohort, configuration) = scout_cash_identity_fixture();
+        let identity = scout_arm_cash_period_identity(
+            &source_coverage,
+            &cohort,
+            "candidate",
+            &configuration,
+            "candidate-profile",
+            2,
+        )
+        .unwrap();
+        let mut ledger = json!({
+            "status":"complete",
+            "cashPeriods":[{
+                "startTimestampMs":DAY_MS - 5,
+                "endTimestampMs":DAY_MS + 5,
+                "cashUsd":1_000.0,
+                "sourceCoverage":"complete_replayed_arm_entry_exit_census"
+            }]
+        });
+
+        assert!(bind_scout_cash_periods(&mut ledger, &identity));
+        let periods = ledger["cashPeriods"].as_array().unwrap();
+        assert_eq!(periods.len(), 2);
+        assert_eq!(periods[0]["periodStartAtMs"], DAY_MS - 5);
+        assert_eq!(periods[0]["periodEndAtMs"], DAY_MS);
+        assert_eq!(periods[1]["periodStartAtMs"], DAY_MS);
+        assert_eq!(periods[1]["periodEndAtMs"], DAY_MS + 5);
+        assert_eq!(
+            periods[0]["intervalSemantics"],
+            "[periodStartAtMs,periodEndAtMs)"
+        );
+        assert!(periods[0]["portfolioScopeId"].is_string());
+        assert_eq!(
+            periods[0]["sourceCursorRanges"][0]["sourceEpoch"],
+            "outcomes-epoch"
+        );
+        assert_eq!(periods[0]["sourceCursorRanges"][0]["sourceCursorEnd"], 12);
+        assert_eq!(periods[0]["sourceOutcomeCount"], 3);
+        assert_eq!(periods[0]["arm"], "candidate");
+        assert_eq!(periods[0]["activePositionCount"], 0);
+        assert!(
+            periods
+                .iter()
+                .all(|period| period["evidenceId"].is_string())
+        );
+        assert_eq!(ledger["cashPeriodCoverage"]["status"], "complete");
+    }
+
+    #[test]
+    fn scout_cash_periods_reject_overlapping_or_nonpositive_ranges() {
+        let (source_coverage, cohort, configuration) = scout_cash_identity_fixture();
+        let identity = scout_arm_cash_period_identity(
+            &source_coverage,
+            &cohort,
+            "candidate",
+            &configuration,
+            "candidate-profile",
+            2,
+        )
+        .unwrap();
+        let mut ledger = json!({
+            "status":"complete",
+            "cashPeriods":[
+                {"startTimestampMs":1,"endTimestampMs":10,"cashUsd":100.0},
+                {"startTimestampMs":9,"endTimestampMs":20,"cashUsd":100.0}
+            ]
+        });
+
+        assert!(!bind_scout_cash_periods(&mut ledger, &identity));
+        assert!(ledger["cashPeriods"].as_array().unwrap().is_empty());
+        assert_eq!(
+            bind_scout_cash_periods(
+                &mut json!({"status":"complete","cashPeriods":[{"startTimestampMs":2,"endTimestampMs":2,"cashUsd":100.0}]}),
+                &identity,
+            ),
+            false
         );
     }
 
@@ -3716,5 +4463,58 @@ mod tests {
                 .iter()
                 .all(|id| !holdout_ids.contains(id.as_str().unwrap()))
         }));
+    }
+
+    #[test]
+    fn production_rolling_origin_boundaries_require_complete_aligned_portfolio_days() {
+        const DAY_MS: u64 = 86_400_000;
+        let daily = (0..80_u64)
+            .map(|day| json!({
+                "utcDay":day,
+                "portfolioReturnPercent":0.01,
+            }))
+            .collect::<Vec<_>>();
+        let pairs = (30..80_u64)
+            .map(|day| json!({
+                "pair_id":format!("pair-{day}"),
+                "utc_day":day,
+                "signal_timestamp_ms":day * DAY_MS + 1,
+                "evaluated_timestamp_ms":(day + 1) * DAY_MS,
+                "label_window_end_timestamp_ms":(day + 1) * DAY_MS,
+            }))
+            .collect::<Vec<_>>();
+        let portfolio = json!({
+            "status":"complete",
+            "scopes":[{
+                "status":"complete",
+                "candidate":{"dailyPortfolioReturns":daily},
+                "baseline":{"dailyPortfolioReturns":daily},
+            }],
+        });
+        let replay = json!({"pairedObservations":pairs});
+        let config = crate::ScoutWalkForwardReplayConfig::default();
+        let folds = build_portfolio_rolling_origin_folds(&replay, &portfolio, &config);
+        assert_eq!(
+            folds["boundarySource"],
+            "aligned_fee_aware_daily_portfolio_returns"
+        );
+        assert_eq!(folds["holdoutStartAtMs"], 52 * DAY_MS);
+        assert_eq!(folds["folds"][0]["originAtMs"], 31 * DAY_MS);
+        assert_eq!(
+            folds["cashPeriodStatus"],
+            "included_in_daily_portfolio_returns"
+        );
+
+        let mut gapped = portfolio.clone();
+        for arm in ["candidate", "baseline"] {
+            gapped["scopes"][0][arm]["dailyPortfolioReturns"]
+                .as_array_mut()
+                .unwrap()
+                .retain(|row| row["utcDay"] != 10);
+        }
+        let unavailable = build_portfolio_rolling_origin_folds(&replay, &gapped, &config);
+        assert_eq!(unavailable["reason"], "portfolio_daily_returns_gapped");
+        assert_eq!(unavailable["selectionAvailable"], false);
+        assert!(unavailable["folds"].as_array().unwrap().is_empty());
     }
 }

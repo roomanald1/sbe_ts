@@ -2,8 +2,6 @@ struct ServerResponder {
     daily_candle_service: Arc<crate::binance_daily_candles::DailyCandleService>,
     price_updates: tokio::sync::broadcast::Sender<Bytes>,
     instrument_lookup: Arc<HashSet<Arc<str>>>,
-    signal_feeds: Arc<DashMap<String, broadcast::Sender<Bytes>>>,
-    signal_price_feeds: Arc<DashMap<String, broadcast::Sender<Bytes>>>,
     signal_events: broadcast::Sender<Bytes>,
     usd_rate_snapshot: watch::Sender<Bytes>,
 }
@@ -32,10 +30,13 @@ impl RSocket for ServerResponder {
                             Ok(data) => {
                                 crate::metrics::record_queue_depth("ticker_batches", updates.len());
                                 break Some((Ok(Payload::new(Some(data), None)), updates));
-                            },
+                            }
                             Err(broadcast::error::RecvError::Lagged(skipped)) => {
                                 crate::metrics::record_queue_lagged("ticker_batches", skipped);
-                                crate::service_log!("WARN", "RSocket ticker subscriber lagged; skipped {skipped} updates");
+                                crate::service_log!(
+                                    "WARN",
+                                    "RSocket ticker subscriber lagged; skipped {skipped} updates"
+                                );
                                 continue;
                             }
                             Err(broadcast::error::RecvError::Closed) => break None,
@@ -50,19 +51,33 @@ impl RSocket for ServerResponder {
             );
         }
 
-        if payload.data().and_then(|data| std::str::from_utf8(data.as_ref()).ok()) == Some("usd-rates:*") {
+        if payload
+            .data()
+            .and_then(|data| std::str::from_utf8(data.as_ref()).ok())
+            == Some("usd-rates:*")
+        {
             let stream = futures_util::stream::unfold(
                 (self.usd_rate_snapshot.subscribe(), true),
                 |(mut snapshot, initial)| async move {
-                    if !initial && snapshot.changed().await.is_err() { return None; }
+                    if !initial && snapshot.changed().await.is_err() {
+                        return None;
+                    }
                     let data = snapshot.borrow_and_update().clone();
                     Some((Ok(Payload::new(Some(data), None)), (snapshot, false)))
                 },
-            ).boxed();
-            return log_stream_end(stream, "FeedHandlers USD rate stream disconnected".to_owned());
+            )
+            .boxed();
+            return log_stream_end(
+                stream,
+                "FeedHandlers USD rate stream disconnected".to_owned(),
+            );
         }
 
-        if payload.data().and_then(|data| std::str::from_utf8(data.as_ref()).ok()) == Some("signal-events:*") {
+        if payload
+            .data()
+            .and_then(|data| std::str::from_utf8(data.as_ref()).ok())
+            == Some("signal-events:*")
+        {
             let stream = futures_util::stream::unfold(
                 self.signal_events.subscribe(),
                 |mut events| async move {
@@ -82,67 +97,31 @@ impl RSocket for ServerResponder {
                     }
                 },
             ).boxed();
-            return log_stream_end(stream, "Insights signal-event stream disconnected".to_owned());
-        }
-
-        if let Some(instrument) = requested_signal_instrument(&payload) {
-            if !instrument.is_ascii() || instrument.is_empty() || instrument.len() > SYMBOL_LENGTH {
-                return Box::pin(futures_util::stream::once(async {
-                    Err(anyhow::anyhow!("invalid signal instrument request"))
-                }));
-            }
-            let Some(instrument) = self.instrument_lookup.get(instrument) else {
-                let missing = instrument.to_owned();
-                return Box::pin(futures_util::stream::once(async move {
-                    Err(anyhow::anyhow!("instrument is unavailable: {missing}"))
-                }));
-            };
-            let instrument = instrument.to_string();
-            let sender = start_signal_feed(&instrument, &self.signal_feeds, &self.signal_price_feeds, &self.signal_events);
-            let stream =
-                futures_util::stream::unfold(sender.subscribe(), |mut receiver| async move {
-                    loop {
-                        match receiver.recv().await {
-                            Ok(data) => {
-                                crate::metrics::record_queue_depth("signal_feeds", receiver.len());
-                                break Some((Ok(Payload::new(Some(data), None)), receiver));
-                            },
-                            Err(broadcast::error::RecvError::Lagged(skipped)) => {
-                                crate::metrics::record_queue_lagged("signal_feeds", skipped);
-                                continue;
-                            },
-                            Err(broadcast::error::RecvError::Closed) => break None,
-                        }
-                    }
-                })
-                .boxed();
             return log_stream_end(
                 stream,
-                format!("RSocket client disconnected from signal stream for {instrument}"),
+                "Insights signal-event stream disconnected".to_owned(),
             );
         }
 
-        if let Some(instrument) = requested_trade_instrument(&payload) {
-            if !instrument.is_ascii() || instrument.is_empty() || instrument.len() > SYMBOL_LENGTH {
+        if payload
+            .data()
+            .and_then(|data| std::str::from_utf8(data.as_ref()).ok())
+            .is_some_and(|request| request.starts_with("dated-book:"))
+        {
+            let Some((contract, expiry_ms)) = requested_dated_contract(&payload) else {
                 return Box::pin(futures_util::stream::once(async {
-                    Err(anyhow::anyhow!("invalid OKX trades instrument request"))
-                }));
-            }
-            let Some(instrument) = self.instrument_lookup.get(instrument) else {
-                let instrument = instrument.to_owned();
-                return Box::pin(futures_util::stream::once(async move {
                     Err(anyhow::anyhow!(
-                        "instrument is not available in the current OKX subscription: {instrument}"
+                        "invalid exact dated USD-M contract or expiry"
                     ))
                 }));
             };
-            crate::service_log!("INFO", "Subscribing to OKX trades for {instrument}");
-            return log_stream_end(
-                trade_request_stream(instrument.to_string()),
-                format!(
-                    "RSocket UI disconnected or cancelled the OKX trades stream for {instrument}"
+            return match dated_book_request_stream(contract, expiry_ms) {
+                Ok(stream) => log_stream_end(
+                    stream,
+                    format!("RSocket client disconnected from dated USD-M book {contract}"),
                 ),
-            );
+                Err(error) => Box::pin(futures_util::stream::once(async move { Err(error) })),
+            };
         }
 
         if let Some(instrument) = requested_book_instrument(&payload) {
@@ -169,30 +148,31 @@ impl RSocket for ServerResponder {
         }
 
         let synthetic = is_synthetic_request(&payload);
-        crate::service_log!("INFO", 
+        crate::service_log!(
+            "INFO",
             "RSocket request stream source: {}",
             if synthetic { "synthetic" } else { "OKX" }
         );
         let stream = if synthetic {
             futures_util::stream::unfold((0_u64, 0_usize), |(round, symbol_index)| async move {
-                    if symbol_index == 0 {
-                        sleep(Duration::from_millis(10)).await;
-                    }
+                if symbol_index == 0 {
+                    sleep(Duration::from_millis(10)).await;
+                }
 
-                    let (symbol, price) = synthetic_price_update(round, symbol_index);
-                    let result = Ok(Payload::builder()
-                        .set_data(encode_symbol_price_bytes(
-                            &symbol,
-                            price,
-                            round.saturating_mul(1_000),
-                        ))
-                        .build());
-                    let next_state = if symbol_index == 99 {
-                        (round.wrapping_add(1), 0)
-                    } else {
-                        (round, symbol_index + 1)
-                    };
-                    Some((result, next_state))
+                let (symbol, price) = synthetic_price_update(round, symbol_index);
+                let result = Ok(Payload::builder()
+                    .set_data(encode_symbol_price_bytes(
+                        &symbol,
+                        price,
+                        round.saturating_mul(1_000),
+                    ))
+                    .build());
+                let next_state = if symbol_index == 99 {
+                    (round.wrapping_add(1), 0)
+                } else {
+                    (round, symbol_index + 1)
+                };
+                Some((result, next_state))
             })
             .boxed()
         } else {
@@ -205,7 +185,8 @@ impl RSocket for ServerResponder {
                         }
                         Err(broadcast::error::RecvError::Lagged(skipped)) => {
                             crate::metrics::record_queue_lagged("price_updates", skipped);
-                            crate::service_log!("ERROR", 
+                            crate::service_log!(
+                                "ERROR",
                                 "RSocket price stream recovered after skipping {skipped} updates"
                             );
                         }
@@ -295,43 +276,6 @@ impl RSocket for ServerResponder {
                             let response = self.daily_candle_service.daily_candles(request).await?;
                             (200, serde_json::to_value(response)?)
                         }
-                        "/internal/signals/snapshot" => {
-                            let symbol = command.payload["symbol"]
-                                .as_str()
-                                .ok_or_else(|| anyhow::anyhow!("signal snapshot is missing symbol"))?;
-                            let bytes = serde_json::to_vec(&command.payload)?;
-                            let published = crate::websocket::publish_signal_snapshot(
-                                symbol,
-                                Bytes::from(bytes),
-                            );
-                            (
-                                if published { 202 } else { 404 },
-                                serde_json::Value::Null,
-                            )
-                        }
-                        "/internal/signals/snapshots" => {
-                            let snapshots = command.payload["snapshots"]
-                                .as_array()
-                                .ok_or_else(|| anyhow::anyhow!("signal snapshots must be an array"))?;
-                            let total = snapshots.len();
-                            let mut published = 0usize;
-                            for snapshot in snapshots {
-                                let symbol = snapshot["symbol"]
-                                    .as_str()
-                                    .ok_or_else(|| anyhow::anyhow!("signal snapshot is missing symbol"))?;
-                                let bytes = serde_json::to_vec(snapshot)?;
-                                if crate::websocket::publish_signal_snapshot(
-                                    symbol,
-                                    Bytes::from(bytes),
-                                ) {
-                                    published += 1;
-                                }
-                            }
-                            (
-                                if published > 0 || total == 0 { 202 } else { 404 },
-                                serde_json::json!({ "published": published, "total": total }),
-                            )
-                        }
                         _ => anyhow::bail!(
                             "unsupported FeedHandlers RSocket route: {}",
                             command.path
@@ -361,14 +305,19 @@ impl RSocket for ServerResponder {
             let symbols = match get_all_spot_instruments().await {
                 Ok(symbols) => symbols,
                 Err(error) => {
-                    crate::service_log!("ERROR", "Unable to load full spot instrument list: {error:#}; using ticker symbols");
+                    crate::service_log!(
+                        "ERROR",
+                        "Unable to load full spot instrument list: {error:#}; using ticker symbols"
+                    );
                     get_instrument_data().await.unwrap_or_default()
                 }
             };
             let instruments = crate::okx::connectivity::get_spot_instrument_precisions()
                 .await
                 .unwrap_or_default();
-            let data = serde_json::to_vec(&serde_json::json!({"symbols": symbols, "instruments": instruments}))?;
+            let data = serde_json::to_vec(
+                &serde_json::json!({"symbols": symbols, "instruments": instruments}),
+            )?;
             Ok(Some(Payload::new(Some(Bytes::from(data)), None)))
         })
     }
@@ -396,12 +345,10 @@ mod daily_candle_route_tests {
     use tokio::net::TcpListener;
 
     async fn mock_klines() -> Json<Vec<Vec<serde_json::Value>>> {
-        let row = serde_json::json!([
-            0, "1", "3", "0.5", "2", "10", 1, "20", 5, "4", "8", "0"
-        ])
-        .as_array()
-        .unwrap()
-        .clone();
+        let row = serde_json::json!([0, "1", "3", "0.5", "2", "10", 1, "20", 5, "4", "8", "0"])
+            .as_array()
+            .unwrap()
+            .clone();
         Json(vec![row])
     }
 
@@ -425,8 +372,6 @@ mod daily_candle_route_tests {
             ),
             price_updates,
             instrument_lookup: Arc::new(HashSet::new()),
-            signal_feeds: Arc::new(DashMap::new()),
-            signal_price_feeds: Arc::new(DashMap::new()),
             signal_events,
             usd_rate_snapshot,
         };
@@ -460,4 +405,3 @@ mod daily_candle_route_tests {
         upstream_server.abort();
     }
 }
-

@@ -63,6 +63,10 @@ struct EntryDiagnosticHistoryRetention {
     time_window_ms: Option<u64>,
     oldest_timestamp_ms: Option<u64>,
     newest_timestamp_ms: Option<u64>,
+    checkpoint_requested_through_timestamp_ms: Option<u64>,
+    checkpoint_requested_cycles: usize,
+    checkpoint_requested_bytes: usize,
+    maximum_checkpoint_bytes: usize,
 }
 #[derive(Deserialize)]
 struct DailyStrategyDiagnosticsUpdate {
@@ -133,7 +137,7 @@ struct GapReason {
     reason: String,
     count: u64,
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 struct GateHit {
     gate: String,
     count: u64,
@@ -148,7 +152,7 @@ struct SymbolGateHit {
     last_seen_ms: u64,
     distance_to_pass: Option<f64>,
 }
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum EntryCycleOutcome {
     NoSignals,
@@ -162,13 +166,13 @@ enum EntryCycleOutcome {
     GlobalRiskBlock,
     CycleError,
 }
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum EntryDiagnosticTimestampBasis {
     AutoTraderObservedAt,
     WorkerEventTime,
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct LatestEntryDiagnostic {
     cycle_id: String,
@@ -202,7 +206,7 @@ struct LatestEntryDiagnostic {
     primary_blocker: Option<String>,
     detail: String,
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct CandidateDiagnosticCoverage {
     state: CandidateDiagnosticCoverageState,
@@ -214,14 +218,14 @@ struct CandidateDiagnosticCoverage {
     observed: Option<usize>,
     truncated: bool,
 }
-#[derive(Clone, Copy, Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum CandidateDiagnosticCoverageState {
     Complete,
     Bounded,
     Unavailable,
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EntryCandidateDiagnostic {
     decision_id: String,
@@ -243,7 +247,7 @@ struct EntryCandidateDiagnostic {
     measurements: Vec<EntryGateMeasurement>,
     reasons: Vec<String>,
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EntryGateMeasurement {
     gate_id: String,
@@ -254,7 +258,7 @@ struct EntryGateMeasurement {
     status: String,
     detail: String,
 }
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct EntryGateCandidateCount {
     gate_id: String,
@@ -378,4 +382,13 @@ struct GapSummary {
     latest_detail: String,
     latest_entry_diagnostic: Option<LatestEntryDiagnostic>,
     entry_diagnostic_history: Vec<LatestEntryDiagnostic>,
+}
+
+impl GapSummary {
+    fn with_entry_diagnostic_history(history: Vec<LatestEntryDiagnostic>) -> Self {
+        Self {
+            entry_diagnostic_history: history,
+            ..Self::default()
+        }
+    }
 }

@@ -58,44 +58,6 @@ fn compress_live_strategy_update(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
     encoder.finish()
 }
 
-fn ui_snapshot_json(snapshot: &SignalSnapshot) -> serde_json::Value {
-    let components = &snapshot.components;
-    serde_json::json!({
-        "symbol": &snapshot.symbol,
-        "timestamp": snapshot.timestamp,
-        "direction": &snapshot.direction,
-        "score": snapshot.score,
-        "strength": snapshot.strength,
-        "components": {
-            "trend_1m_percent": components.trend_1m_percent,
-            "momentum_10s_percent": components.momentum_10s_percent,
-            "trade_flow_imbalance": components.trade_flow_imbalance,
-            "book_imbalance": components.book_imbalance,
-            "volatility_1m_percent": components.volatility_1m_percent,
-            "trend_5m_percent": components.trend_5m_percent,
-            "trend_5m_volatility_units": components.trend_5m_volatility_units,
-            "mispricing_vs_vwap_bps": components.mispricing_vs_vwap_bps,
-            "pressure_without_price_move": components.pressure_without_price_move,
-            "aggressor_cost_bps": components.aggressor_cost_bps,
-            "momentum_by_window": [],
-            "trend_volatility_units_by_window": [],
-            "trade_flow_by_window": [],
-            "book_imbalance_by_depth": [],
-            "vwap_dislocation_by_window": [],
-            "absorption_pressure_by_window": [],
-        },
-        "reasons": &snapshot.reasons,
-        "news_attribution": &snapshot.news_attribution,
-        "stale": snapshot.stale,
-        "ranging_probability": snapshot.ranging_probability,
-        "range_lower_bound": snapshot.range_lower_bound,
-        "range_upper_bound": snapshot.range_upper_bound,
-        "range_location": snapshot.range_location,
-        "evidence_coverage": snapshot.evidence_coverage,
-        "estimated_accuracy": snapshot.estimated_accuracy,
-    })
-}
-
 fn encode_market_levels(levels: &[(f64, f64)]) -> Vec<serde_json::Value> {
     levels
         .iter()
@@ -1076,11 +1038,6 @@ async fn ingest_signal_event(
                 ),
             }
         }
-        let snapshot_json = ui_snapshot_json(snapshot);
-        runtime
-            .ui_snapshot_cache
-            .insert(snapshot.symbol.clone(), snapshot_json);
-        runtime.ui_snapshot_notify.notify_one();
     }
     crate::latency::record_event_processing(event_kind, event_processing_started.elapsed());
     Ok(Json(snapshot))
@@ -1161,7 +1118,11 @@ async fn publish_scout_markouts(outcomes: Vec<(String, SignalEvaluation, bool, O
             ),
         });
         for attempt in 0..3 {
-            let response = strategy::request_scout_worker_route(
+            // A markout can synchronously collect the retained quote path and
+            // FX/cost evidence before the strategy worker acknowledges it.
+            // The generic two-second route budget expired during this bounded
+            // evidence scan, causing retries and dropped observations.
+            let response = strategy::request_scout_worker_route_with_timeouts(
                 &learning_rsocket_url,
                 &strategy::ScoutCoordinatorRouteCommand {
                     request_id: format!(
@@ -1173,6 +1134,8 @@ async fn publish_scout_markouts(outcomes: Vec<(String, SignalEvaluation, bool, O
                     path: "/scout-markout".into(),
                     payload: payload.clone(),
                 },
+                Duration::from_secs(35),
+                Duration::from_secs(35),
             )
             .await;
             match response {
@@ -1197,7 +1160,7 @@ async fn publish_scout_markouts(outcomes: Vec<(String, SignalEvaluation, bool, O
                 ),
                 Err(error) if attempt == 2 => crate::service_log!(
                     "ERROR",
-                    "Could not deliver scout markout sample_id={} symbol={}: {error}",
+                    "Could not deliver scout markout sample_id={} symbol={}: {error:#}",
                     decision_id,
                     evaluation.symbol
                 ),
@@ -1640,8 +1603,6 @@ mod signal_ingestion_tests {
                 signal_event_sender,
                 signal_event_shards: Arc::new(std::sync::RwLock::new(Vec::new())),
                 market_cache: Arc::new(DashMap::new()),
-                ui_snapshot_cache: Arc::new(DashMap::new()),
-                ui_snapshot_notify: Arc::new(Notify::new()),
                 news,
                 news_learning: Mutex::new(NewsLearning::default()),
                 snapshot_diagnostic_at: DashMap::new(),

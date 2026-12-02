@@ -2,6 +2,7 @@ import unittest
 import copy
 import hashlib
 import json
+import subprocess
 from types import SimpleNamespace
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -23,6 +24,7 @@ from financial import (
 )
 from financial_snapshot import (
     collect_market_mark_history,
+    collect_match_evidence_ledger,
     collect_paged_source,
     valid_financial_snapshot_body,
 )
@@ -55,6 +57,49 @@ class FinancialSnapshotContractTests(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, "Endpoint excluded"):
                 diagnostic_api("paper_exchange", "market-mark-evidence-all")
             run_mock.assert_not_called()
+
+    def test_diagnostic_allowlist_permits_bounded_match_ledger_paging(self):
+        params = {"after_cursor": 500, "limit": 500}
+        response = {
+            "application_status": 200,
+            "bytes": 12,
+            "body": {"rows": []},
+        }
+        process = SimpleNamespace(
+            returncode=0,
+            stderr="",
+            stdout=json.dumps(response),
+        )
+        with patch("common.subprocess.run", return_value=process) as run_mock:
+            collected = diagnostic_api(
+                "paper_exchange", "match-evidence-ledger", params,
+                max_bytes=1_000_000,
+            )
+        self.assertEqual(collected, response)
+        command = run_mock.call_args.args[0]
+        self.assertEqual(command[-1], "1000000")
+        self.assertEqual(json.loads(command[-2]), params)
+        with patch("common.subprocess.run") as run_mock:
+            with self.assertRaisesRegex(RuntimeError, "Endpoint excluded"):
+                diagnostic_api(
+                    "paper_exchange", "match-evidence-ledger-unbounded",
+                )
+            run_mock.assert_not_called()
+
+        client = Path(__file__).resolve().parents[1] / "api" / "rsocket_client.cjs"
+        bounded = subprocess.run(
+            ["node", str(client)],
+            input=json.dumps({
+                "service": "paper_exchange",
+                "route": "/internal/orders/match/ledger",
+                "params": {"after_cursor": 0, "limit": 501},
+            }),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertNotEqual(bounded.returncode, 0)
+        self.assertIn("page limit must be 1-500", bounded.stderr)
 
     def pm_epoch_coverage(self, **overrides):
         return {
@@ -420,6 +465,92 @@ class FinancialSnapshotContractTests(unittest.TestCase):
         self.assertEqual([row["source_cursor"] for row in collected["body"]["events"]],
                          [1, 2])
         self.assertEqual(len(collected["page_evidence"]), 2)
+
+    def test_match_ledger_collector_pins_cursor_and_preserves_incomplete_evidence(self):
+        def row(cursor):
+            return {
+                "source_cursor": cursor,
+                "source_execution_id": f"execution-{cursor}",
+                "order_id": f"order-{cursor}",
+            }
+
+        common = {
+            "schema_version": "paper_exchange_match_ledger:v1",
+            "evidence_kind": "paper_exchange_match_evidence",
+            "capture_scope": "matches_with_caller_supplied_order_id_only",
+            "reconciliation_eligible": False,
+            "source_epoch": "a" * 32,
+            "cursor_kind": "match_fill",
+            "history_complete": False,
+            "max_cursor": 2,
+            "identity_complete": True,
+        }
+        pages = [
+            {**common, "after_cursor": 0, "next_cursor": 1,
+             "page_size": 1, "page_complete": False, "rows": [row(1)]},
+            {**common, "after_cursor": 1, "next_cursor": 2,
+             "page_size": 1, "page_complete": True, "rows": [row(2)]},
+        ]
+        responses = [
+            {"service": "paper_exchange", "route": "/internal/orders/match/ledger",
+             "application_status": 200, "bytes": 100, "body": page}
+            for page in pages
+        ]
+        with patch("financial_snapshot.api", side_effect=responses) as api_mock, \
+                patch("financial_snapshot.save", side_effect=[
+                    "/tmp/match-page-1.json", "/tmp/match-page-2.json",
+                    "/tmp/match-bundle.json",
+                ]), \
+                patch("financial_snapshot.Path.stat") as stat_mock:
+            stat_mock.return_value.st_size = 1_000
+            collected = collect_match_evidence_ledger()
+
+        calls = [call.kwargs["params"] for call in api_mock.call_args_list]
+        self.assertEqual(calls, [
+            {"after_cursor": 0, "limit": 500},
+            {"after_cursor": 1, "limit": 500},
+        ])
+        body = collected["body"]
+        self.assertEqual([item["source_cursor"] for item in body["rows"]], [1, 2])
+        self.assertEqual(body["max_cursor"], 2)
+        self.assertTrue(body["collector_pagination_complete"])
+        self.assertTrue(body["page_complete"])
+        self.assertIsNone(body["next_cursor"])
+        self.assertFalse(body["history_complete"])
+        self.assertFalse(body["reconciliation_eligible"])
+        self.assertEqual(len(collected["page_evidence"]), 2)
+
+    def test_match_ledger_collector_rejects_epoch_or_max_cursor_drift(self):
+        common = {
+            "schema_version": "paper_exchange_match_ledger:v1",
+            "evidence_kind": "paper_exchange_match_evidence",
+            "capture_scope": "matches_with_caller_supplied_order_id_only",
+            "reconciliation_eligible": False,
+            "source_epoch": "a" * 32,
+            "cursor_kind": "match_fill",
+            "history_complete": False,
+            "max_cursor": 2,
+            "identity_complete": True,
+        }
+        pages = [
+            {**common, "after_cursor": 0, "next_cursor": 1,
+             "page_size": 1, "page_complete": False,
+             "rows": [{"source_cursor": 1}]},
+            {**common, "source_epoch": "b" * 32, "after_cursor": 1,
+             "next_cursor": 2, "page_size": 1, "page_complete": True,
+             "rows": [{"source_cursor": 2}]},
+        ]
+        responses = [
+            {"service": "paper_exchange", "route": "/internal/orders/match/ledger",
+             "application_status": 200, "bytes": 100, "body": page}
+            for page in pages
+        ]
+        with patch("financial_snapshot.api", side_effect=responses), \
+                patch("financial_snapshot.save", side_effect=[
+                    "/tmp/match-page-1.json", "/tmp/match-page-2.json",
+                ]):
+            with self.assertRaisesRegex(ValueError, "epoch or maximum cursor changed"):
+                collect_match_evidence_ledger()
 
     def test_interval_collector_manifests_complete_rows_before_empty_terminal_page(self):
         pages = [

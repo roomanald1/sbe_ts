@@ -41,6 +41,47 @@ struct SignalSettingsSnapshot {
     exploratory_event_key: Option<String>,
 }
 
+fn execution_decision_mark(
+    symbol: &str,
+    market: &serde_json::Value,
+    expected_bid: f64,
+    expected_ask: f64,
+) -> Option<strategy::ExecutionMarketMark> {
+    let quote_timestamp_ms = market["updated_at_ms"].as_u64()?;
+    let bid = market["bids"].as_array()?.first()?["price"].as_f64()?;
+    let ask = market["asks"].as_array()?.first()?["price"].as_f64()?;
+    let source_epoch = market["source_epoch"].as_str()?;
+    let source_cursor = market["source_cursor"].as_u64()?;
+    let source_record_id = market["source_record_id"].as_str()?;
+    if quote_timestamp_ms == 0
+        || !bid.is_finite()
+        || !ask.is_finite()
+        || bid <= 0.0
+        || ask < bid
+        || (bid - expected_bid).abs() > f64::EPSILON * bid.abs().max(1.0)
+        || (ask - expected_ask).abs() > f64::EPSILON * ask.abs().max(1.0)
+        || source_epoch.trim().is_empty()
+        || source_cursor == 0
+        || source_record_id
+            != format!("paper-book:v1:{source_epoch}:{symbol}:{source_cursor}")
+    {
+        return None;
+    }
+    Some(strategy::ExecutionMarketMark {
+        symbol: symbol.to_owned(),
+        quote_timestamp_ms,
+        bid,
+        ask,
+        source_system: "paper_exchange.market_data_cache".to_owned(),
+        source_epoch: source_epoch.to_owned(),
+        source_cursor,
+        source_record_id: source_record_id.to_owned(),
+    })
+}
+
+// Bump whenever the P0/P1/P2 parameter mapping or its profile meaning changes.
+const EXECUTION_POLICY_PROFILE_VERSION: u64 = 1;
+
 const MAX_RETAINED_EXPLORATORY_EVENT_RESERVATIONS: usize = 10_000;
 
 fn source_episode_id_for_decision(
@@ -814,6 +855,7 @@ async fn submit_selected_signal(
             path: request_path.to_owned(),
             body: request_body,
         };
+        let decision_mark = execution_decision_mark(&signal.symbol, &market, bid, ask);
         let recovery_context = serde_json::json!({
             "schema_version": 1,
             "signal": signal,
@@ -903,8 +945,11 @@ async fn submit_selected_signal(
                 strategy: strategy_key.to_owned(),
                 direction: signal.direction.clone(),
                 signal_timestamp_ms: signal.timestamp,
+                opportunity_id: Some(lifecycle_identity.opportunity_id.clone()),
                 profile_id: profile_id.clone(),
                 profile_version,
+                execution_profile_id: Some(format!("{order_type:?}:P{profile}")),
+                execution_profile_version: Some(EXECUTION_POLICY_PROFILE_VERSION),
                 // Live worker reports currently echo the canonical profile ID
                 // in `parameter_hash`; retain that exact contract value.
                 parameter_hash: profile_id.clone(),
@@ -946,6 +991,7 @@ async fn submit_selected_signal(
             decision_bid: Some(bid),
             decision_ask: Some(ask),
             decision_mid: Some(mid),
+            decision_mark,
             submitted_limit_price,
             target_price: None,
             horizon_take_profit_percent,
@@ -1187,6 +1233,28 @@ fn exploratory_round_trip_fee_bps(maker_rate: f64, taker_rate: f64) -> f64 {
 #[cfg(test)]
 mod selected_signal_order_fee_tests {
     use super::*;
+
+    #[test]
+    fn execution_decision_mark_requires_exact_paper_exchange_book_lineage() {
+        let market = serde_json::json!({
+            "updated_at_ms": 1_000,
+            "bids": [{"price": 99.0, "size": 2.0}],
+            "asks": [{"price": 101.0, "size": 3.0}],
+            "source_epoch": "epoch-1",
+            "source_cursor": 7,
+            "source_record_id": "paper-book:v1:epoch-1:BTC-USDT:7"
+        });
+        let mark = execution_decision_mark("BTC-USDT", &market, 99.0, 101.0).unwrap();
+        assert_eq!(mark.symbol, "BTC-USDT");
+        assert_eq!(mark.quote_timestamp_ms, 1_000);
+        assert_eq!(mark.source_cursor, 7);
+        assert_eq!(mark.source_system, "paper_exchange.market_data_cache");
+
+        let mut missing_identity = market.clone();
+        missing_identity["source_cursor"] = serde_json::Value::Null;
+        assert!(execution_decision_mark("BTC-USDT", &missing_identity, 99.0, 101.0).is_none());
+        assert!(execution_decision_mark("BTC-USDT", &market, 98.0, 101.0).is_none());
+    }
 
     #[test]
     fn strict_entries_do_not_use_take_profit_distance_as_expected_net_edge() {

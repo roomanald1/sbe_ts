@@ -17,23 +17,23 @@ CACHE = Path.home() / ".cache/sbe-diagnostics"
 LOCAL = ROOT / "scripts/local"
 
 PLAN = ROOT / (
-    "src/rust/auto_trader/TRADING_IMPROVEMENTS.MD"
+    "research/AUTONOMOUS_TRADING_PLAN_V35.5.md"
 )
 
 ORIGINAL_BASELINE = (
     CACHE / "regression_baseline-xqvl04fb.json"
 )
 
+OBJECTIVE_COUNT = 12
 WP_MAP = {
-    "strategy": [1, 3, 5, 10, 11, 14, 15],
-    "learning": [3, 4, 6, 10, 11, 12, 13, 14, 15],
-    "insights": [1, 3, 4, 6, 11, 13, 14],
-    "auto_trader": list(range(1, 17)),
-    "position_management": [2, 5, 6, 7, 9, 12, 16],
-    "paper_exchange": [2, 4, 6, 7, 12, 16],
-    "feed_handlers": [1, 4, 6, 7, 10],
-    "binance_feed": [1, 4, 6, 7, 10],
-    "typescript": [6, 13],
+    "strategy": [2, 4, 5, 7, 9, 12],
+    "learning": [3, 4, 7, 8, 9, 12],
+    "insights": [2, 3, 5, 9],
+    "auto_trader": list(range(1, 13)),
+    "position_management": [1, 6, 7, 8, 12],
+    "paper_exchange": [1, 6, 11],
+    "feed_handlers": [1, 2, 11],
+    "typescript": [10],
 }
 
 TOOL_MAP = {
@@ -208,7 +208,7 @@ def impact(old, new):
             ])
 
         if category == "master_plan":
-            packages.update(range(1, 17))
+            packages.update(range(1, OBJECTIVE_COUNT + 1))
             mapped = True
 
         if category == "diagnostic_tooling":
@@ -219,7 +219,7 @@ def impact(old, new):
             unmapped.append(name)
 
     if unmapped:
-        packages.update(range(1, 17))
+        packages.update(range(1, OBJECTIVE_COUNT + 1))
 
     return {
         "status": delta["status"],
@@ -446,7 +446,7 @@ def handoff(path):
             "Missing handoff fields: " + ", ".join(missing)
         )
 
-    if data["work_package"] not in range(1, 17):
+    if data["work_package"] not in range(1, OBJECTIVE_COUNT + 1):
         raise ValueError("Invalid work package")
 
     if data["status"] not in {
@@ -560,7 +560,7 @@ def prepare(args):
         impact(read_json(previous), current)
         if previous else {
             "status": "INITIAL_BASELINE",
-            "affected_packages": list(range(1, 17)),
+            "affected_packages": list(range(1, OBJECTIVE_COUNT + 1)),
             "diagnostic_review": [],
             "contract_candidates": [],
             "changed_files": []

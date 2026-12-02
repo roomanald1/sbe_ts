@@ -74,7 +74,10 @@ def api(service, endpoint, params=None, max_bytes=4_000_000):
             "financial-snapshot", "barriers", "persistence-timing", "trades",
             "portfolio-evidence-intervals"
         },
-        "paper_exchange": {"financial-evidence", "market-mark-evidence"},
+        "paper_exchange": {
+            "financial-evidence", "market-mark-evidence",
+            "match-evidence-ledger",
+        },
     }
     if endpoint not in allowed.get(service, set()):
         raise RuntimeError("Endpoint excluded from routine diagnostics")

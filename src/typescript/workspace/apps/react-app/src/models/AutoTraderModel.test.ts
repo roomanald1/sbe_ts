@@ -13,6 +13,39 @@ import {
 } from '../auto_trader_rsocket';
 
 describe('AutoTraderModel', () => {
+  it('does not publish identical successful worker decision status polls', async () => {
+    const model = new AutoTraderModel();
+    setAutoTraderRpcRequesterForTests(
+      async () =>
+        new Response(
+          JSON.stringify({
+            last_decision_at: 0,
+            latest_symbol_entry_results: [],
+            latest_strategy_blockers: [],
+            latest_entry_diagnostic: null,
+            entry_diagnostic_history: [],
+            entry_diagnostic_history_retention: null,
+          }),
+        ),
+    );
+    let emissions = 0;
+    const subscription = model.state$.subscribe(() => emissions++);
+    try {
+      await model.refreshWorkerDecisionStatus();
+      const afterFirstSuccessfulPoll = emissions;
+      await model.refreshWorkerDecisionStatus();
+      assert.equal(
+        emissions,
+        afterFirstSuccessfulPoll,
+        'an unchanged 2s status poll must not emit a new UI state',
+      );
+    } finally {
+      subscription.unsubscribe();
+      model.stop();
+      setAutoTraderRpcRequesterForTests();
+    }
+  });
+
   it('preserves exact zero activity outcome buckets only when all fields exist', () => {
     assert.equal(
       hasCompleteActivityClosedOutcomeCounts({

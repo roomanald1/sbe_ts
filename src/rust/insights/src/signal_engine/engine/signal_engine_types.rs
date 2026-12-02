@@ -172,21 +172,6 @@ struct ScoutPathAccumulator {
     retained_samples: VecDeque<ScoutPathSample>,
     latest_sample: Option<ScoutPathSample>,
 }
-#[derive(Default)]
-struct PerformanceTotals {
-    sample_count: usize,
-    directional_count: usize,
-    neutral_count: usize,
-    bullish_count: usize,
-    bullish_matches: usize,
-    bearish_count: usize,
-    bearish_matches: usize,
-    directional_matches: usize,
-    raw_return_total: f64,
-    net_count: usize,
-    net_return_total: f64,
-}
-
 #[derive(Clone, Copy)]
 struct AbsorptionTrade {
     timestamp: u64,

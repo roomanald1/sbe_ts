@@ -31,7 +31,7 @@ use std::{
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    sync::{broadcast, watch, Mutex, Notify, Semaphore},
+    sync::{broadcast, watch, Mutex, Semaphore},
     time::{Duration, Instant},
 };
 
@@ -96,8 +96,6 @@ struct SignalRuntime {
     signal_event_sender: tokio::sync::mpsc::Sender<SignalEventRequest>,
     signal_event_shards: Arc<std::sync::RwLock<Vec<tokio::sync::mpsc::Sender<SignalEventRequest>>>>,
     market_cache: Arc<DashMap<String, CachedMarket>>,
-    ui_snapshot_cache: Arc<DashMap<String, serde_json::Value>>,
-    ui_snapshot_notify: Arc<Notify>,
     news: watch::Receiver<Arc<NewsFeedSnapshot>>,
     news_learning: Mutex<NewsLearning>,
     snapshot_diagnostic_at: DashMap<String, u64>,
@@ -326,7 +324,6 @@ async fn admit_runtime_symbol(runtime: &SignalRuntime, symbol: &str) -> Result<(
             .latest_compressed_strategy_signal_updates
             .remove(&stale_symbol);
         runtime.market_cache.remove(&stale_symbol);
-        runtime.ui_snapshot_cache.remove(&stale_symbol);
         runtime.snapshot_diagnostic_at.remove(&stale_symbol);
         runtime.latest_prices.remove(&stale_symbol);
         runtime.rolling_volatility.remove(&stale_symbol);

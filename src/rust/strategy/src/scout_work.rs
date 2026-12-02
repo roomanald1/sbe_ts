@@ -18,6 +18,7 @@ use std::{
 use crate::{Strategy, StrategyMarketSignal};
 
 pub const MAX_REPLAY_SIGNALS: usize = 512;
+pub const MAX_SCOUT_CANDIDATE_BATCH_RECONCILIATION_IDS: usize = 4_096;
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
 pub struct StrategyReplayPoint {
@@ -300,6 +301,9 @@ pub struct ScoutFeedbackAcknowledgement {
 pub enum ScoutCoordinatorRequest {
     CandidateBatch(ScoutCandidateBatch),
     CandidateBatchDurable(ScoutCandidateBatch),
+    CandidateBatchReceiptsReconcile {
+        pending_request_ids: Vec<String>,
+    },
     CandidateBatchAcknowledged {
         request_id: String,
         payload_hash: String,
@@ -332,6 +336,7 @@ pub enum ScoutCoordinatorRequest {
 pub enum ScoutCoordinatorResponse {
     CandidateBatch(ScoutCandidateBatchResult),
     CandidateBatchDurable(ScoutCandidateBatchDurableResult),
+    CandidateBatchReceiptsReconciled { acknowledged_receipts: usize },
     CandidateBatchAcknowledged { request_id: String },
     StrategyReplay(StrategyReplayResponse),
     WorkerRoute(ScoutCoordinatorRouteResult),
@@ -412,6 +417,9 @@ pub async fn request_scout_candidate_batch(
         ScoutCoordinatorResponse::CandidateBatchAcknowledged { .. } => {
             bail!("Learning returned the wrong Scout operation response")
         }
+        ScoutCoordinatorResponse::CandidateBatchReceiptsReconciled { .. } => {
+            bail!("Learning returned the wrong Scout operation response")
+        }
         ScoutCoordinatorResponse::ReplayAcknowledged { .. } => {
             bail!("Learning returned the wrong Scout operation response")
         }
@@ -454,6 +462,51 @@ pub async fn acknowledge_scout_candidate_batch(
     }
 }
 
+pub async fn reconcile_scout_candidate_batch_receipts(
+    learning_rsocket_url: &str,
+    pending_request_ids: &[String],
+) -> anyhow::Result<usize> {
+    validate_learning_rsocket_url(learning_rsocket_url)?;
+    anyhow::ensure!(
+        pending_request_ids.len() <= MAX_SCOUT_CANDIDATE_BATCH_RECONCILIATION_IDS,
+        "too many pending Scout candidate batch IDs to reconcile"
+    );
+    let mut unique = std::collections::HashSet::with_capacity(pending_request_ids.len());
+    for request_id in pending_request_ids {
+        anyhow::ensure!(
+            !request_id.trim().is_empty() && request_id.len() <= 256,
+            "invalid pending Scout candidate batch ID"
+        );
+        anyhow::ensure!(
+            unique.insert(request_id),
+            "duplicate pending Scout candidate batch ID"
+        );
+    }
+    let request = ScoutCoordinatorRequest::CandidateBatchReceiptsReconcile {
+        pending_request_ids: pending_request_ids.to_vec(),
+    };
+    let response = pooled_request(
+        learning_rsocket_url,
+        Payload::builder()
+            .set_data(serde_json::to_vec(&request)?)
+            .build(),
+    )
+    .await
+    .context("Learning Scout candidate receipt reconciliation failed")?;
+    match serde_json::from_slice::<ScoutCoordinatorResponse>(
+        response
+            .data()
+            .context("Learning coordinator response had no data")?,
+    )
+    .context("Learning coordinator response was not a valid reconciliation result")?
+    {
+        ScoutCoordinatorResponse::CandidateBatchReceiptsReconciled {
+            acknowledged_receipts,
+        } => Ok(acknowledged_receipts),
+        _ => bail!("Learning returned the wrong Scout receipt reconciliation response"),
+    }
+}
+
 pub async fn request_scout_strategy_replay(
     learning_rsocket_url: &str,
     request: &StrategyReplayRequest,
@@ -488,11 +541,26 @@ pub async fn request_scout_worker_route(
     learning_rsocket_url: &str,
     request: &ScoutCoordinatorRouteCommand,
 ) -> anyhow::Result<ScoutCoordinatorRouteResult> {
-    request_scout_service_route_with_timeouts(
+    request_scout_worker_route_with_timeouts(
         learning_rsocket_url,
         request,
         std::time::Duration::from_secs(2),
         std::time::Duration::from_secs(2),
+    )
+    .await
+}
+
+pub async fn request_scout_worker_route_with_timeouts(
+    learning_rsocket_url: &str,
+    request: &ScoutCoordinatorRouteCommand,
+    connection_timeout: std::time::Duration,
+    request_timeout: std::time::Duration,
+) -> anyhow::Result<ScoutCoordinatorRouteResult> {
+    request_scout_service_route_with_timeouts(
+        learning_rsocket_url,
+        request,
+        connection_timeout,
+        request_timeout,
     )
     .await
     .context("Learning Scout worker route request failed")
@@ -982,6 +1050,22 @@ mod tests {
         let decoded: ScoutCoordinatorResponse =
             serde_json::from_slice(&serde_json::to_vec(&response).unwrap()).unwrap();
         assert_eq!(decoded, response);
+
+        let reconciliation = ScoutCoordinatorRequest::CandidateBatchReceiptsReconcile {
+            pending_request_ids: vec![
+                "insights-scout-evaluate-v1:pending-1".into(),
+                "insights-scout-evaluate-v1:pending-2".into(),
+            ],
+        };
+        let decoded: ScoutCoordinatorRequest =
+            serde_json::from_slice(&serde_json::to_vec(&reconciliation).unwrap()).unwrap();
+        assert_eq!(decoded, reconciliation);
+        let reconciled = ScoutCoordinatorResponse::CandidateBatchReceiptsReconciled {
+            acknowledged_receipts: 12,
+        };
+        let decoded: ScoutCoordinatorResponse =
+            serde_json::from_slice(&serde_json::to_vec(&reconciled).unwrap()).unwrap();
+        assert_eq!(decoded, reconciled);
     }
 
     #[test]

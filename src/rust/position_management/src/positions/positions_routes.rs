@@ -472,6 +472,7 @@ fn dated_carry_fill(
         paper_exchange_fee_schedule_version: None,
         paper_exchange_fee_order_class: None,
         paper_exchange_fee_schedule_evidence: None,
+        paper_exchange_settled_execution_evidence: None,
         symbol: symbol.to_owned(),
         side,
         quantity: position.quantity,

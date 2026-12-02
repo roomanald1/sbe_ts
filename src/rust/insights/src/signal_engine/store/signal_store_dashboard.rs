@@ -4,54 +4,9 @@ impl SignalStore {
         Ok(AutoTraderDashboard { best })
     }
 
-    pub async fn dashboard(&self) -> Result<SignalDashboard> {
-        let (best, history, performance) = tokio::try_join!(
-            self.best(10),
-            self.recent(200),
-            self.performance(),
-        )?;
-        Ok(SignalDashboard {
-            best,
-            history,
-            performance,
-        })
-    }
-
-    pub async fn recent(&self, limit: usize) -> Result<Vec<SignalSnapshot>> {
-        if limit > 200 {
-            return self.load_recent(limit).await;
-        }
-        let mut cache = self.recent_cache.lock().await;
-        if let Some((created, items)) = cache.as_ref() {
-            if created.elapsed() < Duration::from_secs(60) {
-                let start = items.len().saturating_sub(limit);
-                return Ok(items[start..].to_vec());
-            }
-        }
-        let items = self.load_recent(200).await?;
-        let start = items.len().saturating_sub(limit);
-        *cache = Some((Instant::now(), items.clone()));
-        Ok(items[start..].to_vec())
-    }
-
-    async fn load_recent(&self, limit: usize) -> Result<Vec<SignalSnapshot>> {
-        let records = self.read_calibration_records().await?;
-        let mut items = records
-            .iter()
-            .filter_map(|record| match record {
-                StoredSignalRecord::Snapshot(snapshot) => Some(snapshot.clone()),
-                _ => None,
-            })
-            .collect::<Vec<_>>();
-        calibrate_signal_scores(&mut items, &records);
-        let start = items.len().saturating_sub(limit);
-        Ok(items.drain(start..).collect())
-    }
-
     pub async fn best(&self, limit: usize) -> Result<Vec<SignalSnapshot>> {
-        // The AutoTrader asks for more than the UI's ten rows. Keep a wider
-        // cache so its five-second cycle does not repeatedly decompress and
-        // recalibrate the entire signal history.
+        // Keep a wider cache for the AutoTrader's five-second cycle so it
+        // does not repeatedly decompress and recalibrate signal history.
         if limit > 100 {
             return self.load_best(limit).await;
         }

@@ -159,6 +159,54 @@ async fn refresh_market_mark_from_paper_exchange(
     Ok(())
 }
 
+fn ingest_execution_market_mark(
+    store: &Arc<PositionStore>,
+    symbol: &str,
+    bytes: &[u8],
+) -> anyhow::Result<bool> {
+    let mut mark: MarketMark = serde_json::from_slice(bytes)?;
+    let symbol = symbol.to_ascii_uppercase();
+    anyhow::ensure!(
+        mark.symbol.as_deref() == Some(symbol.as_str()),
+        "stream symbol mismatch"
+    );
+    anyhow::ensure!(
+        mark.updated_at_ms > 0,
+        "stream mark has no source timestamp"
+    );
+    anyhow::ensure!(
+        mark.bid
+            .is_some_and(|price| price.is_finite() && price > 0.0)
+            && mark
+                .ask
+                .is_some_and(|price| price.is_finite() && price >= mark.bid.unwrap()),
+        "stream mark has invalid executable bid/ask"
+    );
+    let now = store.now_ms()?;
+    anyhow::ensure!(
+        now.saturating_sub(mark.updated_at_ms) <= MARKET_MARK_EVIDENCE_FRESHNESS_MS,
+        "stream mark is stale"
+    );
+    mark.source_evidence_checked = false;
+    mark.source_evidence_verified = false;
+    let mut marks = store
+        .execution_market_marks
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(previous) = marks.get(&symbol) {
+        if previous.updated_at_ms > mark.updated_at_ms
+            || (previous.updated_at_ms == mark.updated_at_ms
+                && (previous.source_record_id.is_some() || mark.source_record_id.is_none()))
+        {
+            return Ok(false);
+        }
+    }
+    marks.insert(symbol, mark);
+    drop(marks);
+    let _ = store.state_updates.send(());
+    Ok(true)
+}
+
 impl PositionStore {
     fn ensure_market_mark_polling(self: &Arc<Self>, symbol: &str) {
         let _ = self.start_market_mark_polling(symbol);
@@ -191,14 +239,44 @@ impl PositionStore {
         }
         let store = Arc::clone(self);
         Some(tokio::spawn(async move {
+            let mut market_mark_stream =
+                paper_exchange_client::paper_exchange_market_mark_stream(&symbol)
+                    .await
+                    .ok();
             loop {
-                if let Err(error) = refresh_market_mark_from_paper_exchange(&store, &symbol).await {
-                    crate::service_log!(
-                        "WARN",
-                        "Unable to refresh market mark for {symbol}: {error:#}"
-                    );
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_secs(1)) => {
+                        if let Err(error) = refresh_market_mark_from_paper_exchange(&store, &symbol).await {
+                            crate::service_log!("WARN", "Unable to refresh verified market mark for {symbol}: {error:#}");
+                        }
+                    }
+                    item = async {
+                        match market_mark_stream.as_mut() {
+                            Some(stream) => stream.next().await,
+                            None => std::future::pending().await,
+                        }
+                    } => {
+                        match item {
+                            Some(Ok(bytes)) => {
+                                if let Err(error) = ingest_execution_market_mark(&store, &symbol, &bytes) {
+                                    crate::service_log!("WARN", "Rejected streamed executable mark for {symbol}: {error:#}");
+                                }
+                            }
+                            Some(Err(error)) => {
+                                crate::service_log!("WARN", "Paper Exchange mark stream failed for {symbol}: {error:#}");
+                                market_mark_stream = None;
+                            }
+                            None => market_mark_stream = None,
+                        }
+                    }
                 }
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                if market_mark_stream.is_none() {
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    market_mark_stream =
+                        paper_exchange_client::paper_exchange_market_mark_stream(&symbol)
+                            .await
+                            .ok();
+                }
             }
         }))
     }
@@ -294,7 +372,7 @@ impl PositionStore {
                 continue;
             }
             let book_timestamp = self
-                .market_mark(&order.symbol)
+                .execution_market_mark(&order.symbol)
                 .map(|mark| mark.updated_at_ms)
                 .unwrap_or(now);
             let attempt_order_id = format!("{}:resting:{book_timestamp}", order.id);
@@ -470,6 +548,7 @@ impl PositionStore {
                     paper_exchange_fee_schedule_version: source_evidence.fee_schedule_version,
                     paper_exchange_fee_order_class: source_evidence.fee_order_class,
                     paper_exchange_fee_schedule_evidence: source_evidence.fee_schedule_evidence,
+                    paper_exchange_settled_execution_evidence: None,
                     symbol: symbol.to_owned(),
                     side,
                     quantity,

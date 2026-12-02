@@ -49,8 +49,6 @@ SAFE_PROBES = {
         "/internal/persistence-timing",
     },
     "insights": {
-        "/signals/dashboard",
-        "/signals/best",
         "/signals/auto-trader-dashboard",
     },
     "learning": set(),

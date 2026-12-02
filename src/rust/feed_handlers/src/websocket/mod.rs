@@ -27,7 +27,6 @@ const TICKER_BATCH_CAPACITY: usize = SYMBOL_PRICE_MESSAGE_LENGTH * MAX_TICKER_BA
 // Generate signals across the full top-volume spot universe so Auto Trader can
 // find fresh candidates beyond the first 30 instruments.
 const SIGNAL_INSTRUMENT_LIMIT: usize = 100;
-static SIGNAL_FEEDS: OnceLock<Arc<DashMap<String, broadcast::Sender<Bytes>>>> = OnceLock::new();
 static SIGNAL_PRICE_FEEDS: OnceLock<Arc<DashMap<String, broadcast::Sender<Bytes>>>> =
     OnceLock::new();
 
@@ -37,15 +36,14 @@ include!("stream_lifecycle.rs");
 include!("publishers.rs");
 include!("trade_stream_requests.rs");
 include!("book_stream_requests.rs");
+include!("dated_future_stream_requests.rs");
 include!("synthetic_feed.rs");
 
 #[cfg(test)]
 mod websocket_request_tests {
     use super::{
-        is_instrument_list_request, publish_signal_snapshot, requested_book_instrument,
-        requested_signal_instrument, requested_trade_instrument,
+        is_instrument_list_request, requested_book_instrument, requested_dated_contract,
     };
-    use bytes::Bytes;
     use rsocket_rust::prelude::Payload;
 
     #[tokio::test]
@@ -64,26 +62,18 @@ mod websocket_request_tests {
     }
 
     #[test]
-    fn request_parsers_accept_only_their_own_utf8_prefixes() {
-        let signal = Payload::builder()
-            .set_data(b"signals:BTC-USDT".to_vec())
-            .build();
-        let trades = Payload::builder()
-            .set_data(b"trades:ETH-USDT".to_vec())
-            .build();
+    fn book_and_dated_contract_request_parsers_validate_their_prefixes() {
         let book = Payload::builder()
             .set_data(b"book:SOL-USDT".to_vec())
             .build();
-        let invalid_utf8 = Payload::builder().set_data(vec![0xff]).build();
-
-        assert_eq!(requested_signal_instrument(&signal), Some("BTC-USDT"));
-        assert_eq!(requested_trade_instrument(&trades), Some("ETH-USDT"));
         assert_eq!(requested_book_instrument(&book), Some("SOL-USDT"));
-        assert_eq!(requested_signal_instrument(&trades), None);
-        assert_eq!(requested_trade_instrument(&book), None);
-        assert_eq!(requested_book_instrument(&signal), None);
-        assert_eq!(requested_signal_instrument(&invalid_utf8), None);
-        assert_eq!(requested_trade_instrument(&Payload::new(None, None)), None);
+        let dated = Payload::builder()
+            .set_data(b"dated-book:BTCUSDT_261225:1798156800000".to_vec())
+            .build();
+        assert_eq!(
+            requested_dated_contract(&dated).map(|(symbol, _)| symbol),
+            Some("BTCUSDT_261225")
+        );
     }
 
     #[test]
@@ -100,8 +90,4 @@ mod websocket_request_tests {
         ));
     }
 
-    #[test]
-    fn publishers_report_unavailable_before_server_initialization() {
-        assert!(!publish_signal_snapshot("BTC-USDT", Bytes::new()));
-    }
 }

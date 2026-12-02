@@ -151,20 +151,6 @@ pub struct SignalOutcome {
     #[serde(default)]
     pub features: Option<[f64; 4]>,
 }
-#[derive(Clone, Debug, Serialize)]
-pub struct SignalPerformance {
-    pub symbol: String,
-    pub horizon_seconds: u64,
-    pub sample_count: usize,
-    pub directional_sample_count: usize,
-    pub neutral_sample_count: usize,
-    pub bullish_match_rate: Option<f64>,
-    pub bearish_match_rate: Option<f64>,
-    pub direction_match_rate: Option<f64>,
-    pub average_return_percent: f64,
-    pub net_sample_count: usize,
-    pub average_net_return_percent: Option<f64>,
-}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SignalResearchFeatures {
     pub symbol: String,
@@ -190,6 +176,39 @@ pub struct SignalResearchFeatures {
     pub btc_return_5m_percent: Option<f64>,
     pub eth_return_1m_percent: Option<f64>,
     pub eth_return_5m_percent: Option<f64>,
+    /// At most one current stage observation per implemented setup detector.
+    /// Repeated `setup_id` values in later samples are stage observations, not
+    /// distinct setup events. Omitted when no setup is currently detected.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub setup_candidates: Vec<ResearchSetupCandidate>,
+}
+
+/// Read-only market-structure candidate included in the existing bounded
+/// research feature stream. It is deliberately not a StrategySignal.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ResearchSetupCandidate {
+    pub setup_id: String,
+    pub setup_type: String,
+    pub version: String,
+    pub symbol: String,
+    pub direction: String,
+    pub interval_seconds: u16,
+    pub decision_bar_timestamp_ms: u64,
+    pub stage: String,
+    /// Current SignalBar has no durable source-record identity. Keep this
+    /// absent rather than implying complete lineage.
+    pub source_record_ids: Option<Vec<String>>,
+    pub source_coverage: String,
+    pub details: ResearchSetupDetails,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ResearchSetupDetails {
+    SweepReclaim(SetupCandidate),
+    CompressionBreakout(CompressionBreakoutCandidate),
+    ImpulsePullback(ImpulsePullbackCandidate),
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

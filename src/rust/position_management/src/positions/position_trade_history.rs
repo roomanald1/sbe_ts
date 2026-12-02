@@ -34,6 +34,8 @@ async fn get_position_trades(
     for trade in &mut page {
         trade.fee = signed_fee_cashflow(trade.fee);
     }
+    drop(ledger);
+    attach_exact_settled_fee_evidence(&mut page).await;
     let next_offset = limit.filter(|_| offset + page.len() < total).map(|_| offset + page.len());
     Json(TradesResponse { trades: page, total: limit.map(|_| total), next_offset, has_older })
 }

@@ -317,34 +317,6 @@
   flex-direction: column;
   gap: 10px;
 }
-.signal-replay-controls {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: end;
-  gap: 10px 16px;
-  color: #a0a6ad;
-  font-size: 12px;
-}
-.signal-replay-controls label {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-.signal-replay-controls input,
-.signal-replay-controls select {
-  min-height: 28px;
-  padding: 4px 7px;
-  border: 1px solid #343b45;
-  border-radius: 4px;
-  background: #11151a;
-  color: #e7e7e7;
-}
-.signal-replay-controls input {
-  width: 130px;
-}
-.signal-replay-controls span {
-  padding-bottom: 7px;
-}
 .signal-info-grid {
   width: 100%;
   overflow: auto;
@@ -409,55 +381,6 @@
   border-radius: inherit;
   background: #8996a5;
 }
-.signal-info-grid .signal-strength-low b {
-  color: #a0a6ad;
-}
-.signal-info-grid .signal-strength-medium b {
-  color: #d9b45d;
-}
-.signal-info-grid .signal-strength-medium .signal-strength-track > span {
-  background-color: #d9b45d;
-}
-.signal-info-grid .signal-strength-high b {
-  color: #45c989;
-}
-.signal-info-grid .signal-strength-high .signal-strength-track > span {
-  background-color: #45c989;
-}
-.signal-info-grid .signal-value-positive {
-  color: #45c989;
-}
-.signal-info-grid .signal-value-negative {
-  color: #f06e72;
-}
-.signal-info-grid .signal-performance-good {
-  color: #45c989;
-}
-.signal-info-grid .signal-performance-poor {
-  color: #f06e72;
-}
-
-.signal-info-grid .signal-symbol-link {
-  padding: 0;
-  border: 0;
-  background: transparent;
-  color: #8ab8e8;
-  font: inherit;
-  text-decoration: underline;
-  text-decoration-color: #8ab8e866;
-  text-underline-offset: 3px;
-  cursor: pointer;
-}
-.signal-info-grid .signal-symbol-link:hover {
-  color: #b7d7fb;
-  text-decoration-color: currentColor;
-}
-.signal-info-grid .signal-symbol-link:focus-visible {
-  outline: 2px solid #8ab8e8;
-  outline-offset: 2px;
-  border-radius: 2px;
-}
-
 .close-profit-target {
   display: inline-flex;
   align-items: center;

@@ -15,10 +15,10 @@ use std::{
     time::{Duration, Instant},
 };
 use strategy::{
-    MAX_REPLAY_SIGNALS, ScoutCandidateBatch, ScoutCandidateBatchDurableResult,
-    ScoutCandidateBatchResult, ScoutCoordinatorRequest, ScoutCoordinatorResponse,
-    ScoutCoordinatorRouteCommand, ScoutCoordinatorRouteResult, ScoutDataUpdate,
-    ScoutFeedbackAcknowledgement, ScoutStreamEnvelope, ScoutStreamSubscription,
+    MAX_REPLAY_SIGNALS, MAX_SCOUT_CANDIDATE_BATCH_RECONCILIATION_IDS, ScoutCandidateBatch,
+    ScoutCandidateBatchDurableResult, ScoutCandidateBatchResult, ScoutCoordinatorRequest,
+    ScoutCoordinatorResponse, ScoutCoordinatorRouteCommand, ScoutCoordinatorRouteResult,
+    ScoutDataUpdate, ScoutFeedbackAcknowledgement, ScoutStreamEnvelope, ScoutStreamSubscription,
     ScoutWorkAssignment, ScoutWorkDecision, ScoutWorkMode, ScoutWorkResult, ScoutWorkerHttpMethod,
     ScoutWorkerRequest, ScoutWorkerResponse, ScoutWorkerRouteCommand, ScoutWorkerRouteResult,
     Strategy, StrategyProfile, StrategyReplayPoint, StrategyReplayRequest, StrategyReplayResponse,
@@ -50,6 +50,7 @@ const DEFAULT_DECISION_FUNNEL_WORKER_TIMEOUT_MS: usize = 20_000;
 // waves while still keeping an explicit upper bound on concurrent requests.
 const MAX_SCOUT_WORKER_ROUTE_FANOUT: usize = 32;
 const MAX_REPLAY_TOTAL_SIGNALS: usize = 10_000;
+const MAX_MISSED_OPPORTUNITY_HISTORY_PAGES_PER_TURN: usize = 1;
 const MAX_REPLAY_TOTAL_PAGES: usize = 128;
 const MAX_REPLAY_TOTAL_RECORDS_SCANNED: usize = 524_288;
 const MAX_REPLAY_TOTAL_MS: u64 = 24 * 60 * 60 * 1_000;
@@ -91,7 +92,123 @@ fn ensure_candidate_receipt_source_event_column(
             [],
         )?;
     }
+    let has_acknowledged_at = columns.iter().any(|column| column == "acknowledged_at_ms");
+    if !has_acknowledged_at {
+        connection.execute(
+            "ALTER TABLE learning_scout_candidate_receipts
+             ADD COLUMN acknowledged_at_ms INTEGER",
+            [],
+        )?;
+    }
     Ok(())
+}
+
+fn prune_acknowledged_candidate_receipts(
+    connection: &rusqlite::Connection,
+    required_rows: usize,
+    required_bytes: usize,
+    row_limit: usize,
+    byte_limit: usize,
+) -> anyhow::Result<()> {
+    let (mut row_count, mut stored_bytes) = connection.query_row(
+        "SELECT COUNT(*), COALESCE(SUM(COALESCE(length(result_json), 0) + length(source_event_ids_json) + length(source_signals_json)), 0)
+         FROM learning_scout_candidate_receipts",
+        [],
+        |row| Ok((row.get::<_, i64>(0)? as usize, row.get::<_, i64>(1)? as usize)),
+    )?;
+    while row_count.saturating_add(required_rows) > row_limit
+        || stored_bytes.saturating_add(required_bytes) > byte_limit
+    {
+        let oldest_acknowledged = connection
+            .query_row(
+                "SELECT request_id, COALESCE(length(result_json), 0) + length(source_event_ids_json) + length(source_signals_json)
+                 FROM learning_scout_candidate_receipts
+                 WHERE acknowledged_at_ms IS NOT NULL
+                 ORDER BY acknowledged_at_ms ASC, completed_at_ms ASC
+                 LIMIT 1",
+                [],
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize)),
+            )
+            .optional()?;
+        let Some((request_id, receipt_bytes)) = oldest_acknowledged else {
+            break;
+        };
+        let deleted = connection.execute(
+            "DELETE FROM learning_scout_candidate_receipts
+             WHERE request_id = ?1 AND acknowledged_at_ms IS NOT NULL",
+            [&request_id],
+        )?;
+        if deleted == 1 {
+            row_count = row_count.saturating_sub(1);
+            stored_bytes = stored_bytes.saturating_sub(receipt_bytes);
+        }
+    }
+    Ok(())
+}
+
+fn reconcile_completed_candidate_receipt_acknowledgements(
+    connection: &mut rusqlite::Connection,
+    pending_request_ids: &[String],
+    acknowledged_at_ms: i64,
+) -> anyhow::Result<usize> {
+    anyhow::ensure!(
+        pending_request_ids.len() <= MAX_SCOUT_CANDIDATE_BATCH_RECONCILIATION_IDS,
+        "too many pending Scout candidate batch IDs to reconcile"
+    );
+    let mut unique_ids = BTreeSet::new();
+    for request_id in pending_request_ids {
+        anyhow::ensure!(
+            !request_id.trim().is_empty() && request_id.len() <= 256,
+            "invalid pending Scout candidate batch ID"
+        );
+        anyhow::ensure!(
+            unique_ids.insert(request_id.as_str()),
+            "duplicate pending Scout candidate batch ID"
+        );
+    }
+
+    let transaction =
+        connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    transaction.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS scout_candidate_receipt_reconcile_pending_ids (
+             request_id TEXT PRIMARY KEY
+         );
+         DELETE FROM scout_candidate_receipt_reconcile_pending_ids;",
+    )?;
+    for request_id in pending_request_ids {
+        transaction.execute(
+            "INSERT INTO scout_candidate_receipt_reconcile_pending_ids(request_id)
+             VALUES (?1)",
+            [request_id],
+        )?;
+    }
+    let acknowledged = transaction.execute(
+        "UPDATE learning_scout_candidate_receipts
+         SET acknowledged_at_ms = COALESCE(acknowledged_at_ms, ?1)
+         WHERE result_json IS NOT NULL
+           AND acknowledged_at_ms IS NULL
+           AND NOT EXISTS (
+               SELECT 1 FROM scout_candidate_receipt_reconcile_pending_ids pending
+               WHERE pending.request_id = learning_scout_candidate_receipts.request_id
+           )",
+        [acknowledged_at_ms],
+    )?;
+    transaction.execute(
+        "UPDATE learning_scout_candidate_receipts
+         SET acknowledged_at_ms = NULL
+         WHERE result_json IS NOT NULL
+           AND EXISTS (
+               SELECT 1 FROM scout_candidate_receipt_reconcile_pending_ids pending
+               WHERE pending.request_id = learning_scout_candidate_receipts.request_id
+           )",
+        [],
+    )?;
+    transaction.execute(
+        "DELETE FROM scout_candidate_receipt_reconcile_pending_ids",
+        [],
+    )?;
+    transaction.commit()?;
+    Ok(acknowledged)
 }
 
 fn candidate_source_event_ids_json(signals: &[serde_json::Value]) -> anyhow::Result<Vec<u8>> {
@@ -731,6 +848,17 @@ fn replay_retry_ready(
     }
 }
 
+fn missed_opportunity_scan_should_yield(more_available: bool, pages_this_turn: usize) -> bool {
+    more_available && pages_this_turn >= MAX_MISSED_OPPORTUNITY_HISTORY_PAGES_PER_TURN
+}
+
+fn missed_opportunity_job_is_resumable(status: crate::StrategyReplayStatus) -> bool {
+    matches!(
+        status,
+        crate::StrategyReplayStatus::Pending | crate::StrategyReplayStatus::Running
+    )
+}
+
 fn evidence_gap_priority(freshness_status: Option<&str>) -> u8 {
     match freshness_status {
         Some("fresh") => 2,
@@ -914,7 +1042,8 @@ impl ScoutCoordinator {
                     source_event_ids_json BLOB NOT NULL DEFAULT X'5B5D',
                     source_signals_json BLOB NOT NULL DEFAULT X'5B5D',
                     result_json BLOB,
-                    completed_at_ms INTEGER
+                    completed_at_ms INTEGER,
+                    acknowledged_at_ms INTEGER
                 );
                 CREATE INDEX IF NOT EXISTS learning_scout_candidate_receipts_completed
                     ON learning_scout_candidate_receipts(completed_at_ms);",
@@ -1115,12 +1244,7 @@ impl ScoutCoordinator {
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             loop {
                 ticker.tick().await;
-                if let Err(error) = replay_coordinator.process_next_strategy_replay().await {
-                    eprintln!("Learning strategy replay worker failed: {error:#}");
-                }
-                if let Err(error) = replay_coordinator.process_next_missed_opportunity().await {
-                    eprintln!("Learning missed-opportunity worker failed: {error:#}");
-                }
+                replay_coordinator.process_replay_worker_turn().await;
             }
         });
         eprintln!("Learning Scout coordinator listening on ws://{address}");
@@ -1267,7 +1391,9 @@ impl ScoutCoordinator {
         let ttl_cutoff = now_ms.saturating_sub(CANDIDATE_BATCH_RECEIPT_TTL_MS);
         transaction.execute(
             "DELETE FROM learning_scout_candidate_receipts
-             WHERE completed_at_ms IS NOT NULL AND completed_at_ms < ?1",
+             WHERE completed_at_ms IS NOT NULL
+               AND acknowledged_at_ms IS NOT NULL
+               AND completed_at_ms < ?1",
             [ttl_cutoff.min(i64::MAX as u64) as i64],
         )?;
         let existing_hash = transaction
@@ -1285,6 +1411,15 @@ impl ScoutCoordinator {
             transaction.commit()?;
             return Ok(existing_hash);
         }
+        prune_acknowledged_candidate_receipts(
+            &transaction,
+            1,
+            source_event_ids_json
+                .len()
+                .saturating_add(source_signals_json.len()),
+            MAX_CANDIDATE_BATCH_RECEIPTS,
+            MAX_CANDIDATE_BATCH_RECEIPT_BYTES,
+        )?;
         let (row_count, response_bytes) = transaction.query_row(
             "SELECT COUNT(*), COALESCE(SUM(COALESCE(length(result_json), 0) + length(source_event_ids_json) + length(source_signals_json)), 0)
              FROM learning_scout_candidate_receipts",
@@ -1292,7 +1427,10 @@ impl ScoutCoordinator {
             |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?)),
         )?;
         if row_count as usize >= MAX_CANDIDATE_BATCH_RECEIPTS
-            || response_bytes as usize >= MAX_CANDIDATE_BATCH_RECEIPT_BYTES
+            || (response_bytes as usize)
+                .saturating_add(source_event_ids_json.len())
+                .saturating_add(source_signals_json.len())
+                > MAX_CANDIDATE_BATCH_RECEIPT_BYTES
         {
             bail!("Learning Scout candidate receipt store is full; retry remains pending");
         }
@@ -1317,14 +1455,22 @@ impl ScoutCoordinator {
             result_json.len() <= MAX_CANDIDATE_BATCH_RECEIPT_BYTES,
             "Learning Scout candidate result exceeds its durable receipt byte bound"
         );
-        let connection = self.candidate_batch_receipts.lock().await;
-        let other_response_bytes = connection.query_row(
+        let mut connection = self.candidate_batch_receipts.lock().await;
+        let transaction = connection.transaction()?;
+        prune_acknowledged_candidate_receipts(
+            &transaction,
+            0,
+            result_json.len(),
+            MAX_CANDIDATE_BATCH_RECEIPTS,
+            MAX_CANDIDATE_BATCH_RECEIPT_BYTES,
+        )?;
+        let other_response_bytes = transaction.query_row(
             "SELECT COALESCE(SUM(COALESCE(length(result_json), 0) + length(source_event_ids_json) + length(source_signals_json)), 0)
              FROM learning_scout_candidate_receipts WHERE request_id != ?1",
             [request_id],
             |row| row.get::<_, i64>(0),
         )? as usize;
-        let source_event_ids_bytes = connection.query_row(
+        let source_event_ids_bytes = transaction.query_row(
             "SELECT length(source_event_ids_json) + length(source_signals_json) FROM learning_scout_candidate_receipts
              WHERE request_id = ?1 AND payload_hash = ?2",
             rusqlite::params![request_id, payload_hash],
@@ -1337,7 +1483,7 @@ impl ScoutCoordinator {
                 <= MAX_CANDIDATE_BATCH_RECEIPT_BYTES,
             "Learning Scout candidate receipt store is full; retry remains pending"
         );
-        let updated = connection.execute(
+        let updated = transaction.execute(
             "UPDATE learning_scout_candidate_receipts
              SET result_json = ?3, completed_at_ms = ?4
              WHERE request_id = ?1 AND payload_hash = ?2",
@@ -1352,6 +1498,7 @@ impl ScoutCoordinator {
             updated == 1,
             "Learning Scout candidate receipt changed before completion"
         );
+        transaction.commit()?;
         Ok(())
     }
 
@@ -1374,21 +1521,46 @@ impl ScoutCoordinator {
         let connection = self.candidate_batch_receipts.lock().await;
         let stored_hash = connection
             .query_row(
-                "SELECT payload_hash FROM learning_scout_candidate_receipts WHERE request_id = ?1",
+                "SELECT payload_hash, result_json IS NOT NULL
+                 FROM learning_scout_candidate_receipts WHERE request_id = ?1",
                 [request_id],
-                |row| row.get::<_, Vec<u8>>(0),
+                |row| Ok((row.get::<_, Vec<u8>>(0)?, row.get::<_, bool>(1)?)),
             )
             .optional()?;
-        if let Some(stored_hash) = stored_hash {
+        if let Some((stored_hash, completed)) = stored_hash {
             anyhow::ensure!(
                 stored_hash == payload_hash,
                 "Learning Scout candidate acknowledgement payload hash does not match"
             );
-            // Keep the bounded, TTL-pruned receipt after acknowledgement so
-            // the stable request retains its source-event map for correlation.
+            anyhow::ensure!(
+                completed,
+                "Learning Scout candidate receipt is not complete"
+            );
+            connection.execute(
+                "UPDATE learning_scout_candidate_receipts
+                 SET acknowledged_at_ms = COALESCE(acknowledged_at_ms, ?2)
+                 WHERE request_id = ?1 AND payload_hash = ?3",
+                rusqlite::params![
+                    request_id,
+                    crate::now_ms().min(i64::MAX as u64) as i64,
+                    payload_hash
+                ],
+            )?;
         }
         // An acknowledgement for an already expired receipt is idempotent.
         Ok(())
+    }
+
+    async fn reconcile_candidate_batch_receipts(
+        &self,
+        pending_request_ids: &[String],
+    ) -> anyhow::Result<usize> {
+        let mut connection = self.candidate_batch_receipts.lock().await;
+        reconcile_completed_candidate_receipt_acknowledgements(
+            &mut connection,
+            pending_request_ids,
+            crate::now_ms().min(i64::MAX as u64) as i64,
+        )
     }
 
     async fn coordinate_candidate_batch(
@@ -1888,6 +2060,15 @@ impl ScoutCoordinator {
         Ok(())
     }
 
+    async fn process_replay_worker_turn(&self) {
+        if let Err(error) = self.process_next_strategy_replay().await {
+            eprintln!("Learning strategy replay worker failed: {error:#}");
+        }
+        if let Err(error) = self.process_next_missed_opportunity().await {
+            eprintln!("Learning missed-opportunity worker failed: {error:#}");
+        }
+    }
+
     async fn process_next_missed_opportunity(&self) -> anyhow::Result<()> {
         if !self.enabled {
             return Ok(());
@@ -1899,14 +2080,20 @@ impl ScoutCoordinator {
                 .missed_opportunity_jobs
                 .values()
                 .filter(|job| {
-                    job.status == crate::StrategyReplayStatus::Pending
+                    missed_opportunity_job_is_resumable(job.status)
                         && strategy_replay_horizons_ms(&job.strategy).is_some_and(|horizons| {
                             horizons
                                 .last()
                                 .is_some_and(|last| now >= job.observed_at_ms.saturating_add(*last))
                         })
                 })
-                .min_by_key(|job| (job.observed_at_ms, job.event_id.clone()))
+                .min_by_key(|job| {
+                    (
+                        job.status != crate::StrategyReplayStatus::Running,
+                        job.observed_at_ms,
+                        job.event_id.clone(),
+                    )
+                })
                 .map(|job| job.event_id.clone())
             else {
                 return Ok(());
@@ -1926,9 +2113,13 @@ impl ScoutCoordinator {
             .run_missed_opportunity_history(&mut job, &horizons)
             .await;
         match result {
-            Ok(()) => {
+            Ok(true) => {
                 job.status = crate::StrategyReplayStatus::Completed;
                 job.reason = None;
+            }
+            Ok(false) => {
+                job.status = crate::StrategyReplayStatus::Pending;
+                job.reason = Some("history scan yielded after a bounded page; cursor saved".into());
             }
             Err(error) => {
                 job.status = crate::StrategyReplayStatus::Unsupported;
@@ -1968,11 +2159,12 @@ impl ScoutCoordinator {
         &self,
         job: &mut crate::MissedOpportunityJob,
         horizons: &[u64],
-    ) -> anyhow::Result<()> {
+    ) -> anyhow::Result<bool> {
         let through_ms = job
             .observed_at_ms
             .saturating_add(*horizons.last().context("horizons are empty")?);
         let mut more = true;
+        let mut pages_this_turn = 0;
         let mut last_signal = job.coverage_through_ms;
         while more {
             if job.pages_scanned >= 20 {
@@ -2093,12 +2285,16 @@ impl ScoutCoordinator {
             more = page.body["moreAvailable"].as_bool().unwrap_or(false);
             job.history_cursor = page.body["nextCursor"].as_str().map(str::to_owned);
             job.pages_scanned += 1;
+            pages_this_turn += 1;
             job.reason = Some("history scan in progress".into());
             let mut state = self.state.state.lock().await;
             state
                 .missed_opportunity_jobs
                 .insert(job.event_id.clone(), job.clone());
             crate::persist(&self.state.path, &state).map_err(|error| anyhow::anyhow!(error.1))?;
+            if missed_opportunity_scan_should_yield(more, pages_this_turn) {
+                return Ok(false);
+            }
         }
         let coverage_complete = job.reference_price.is_some()
             && job.coverage_start_ms.is_some_and(|start| {
@@ -2122,7 +2318,7 @@ impl ScoutCoordinator {
             job.reason =
                 Some("history or book-mark coverage was incomplete; no band was learned".into());
         }
-        Ok(())
+        Ok(true)
     }
 
     async fn save_strategy_replay_job(&self, job: &crate::StrategyReplayJob) -> anyhow::Result<()> {
@@ -2596,7 +2792,14 @@ impl ScoutCoordinator {
                 path: worker_path,
                 payload,
             };
-            let result = self.dispatch_route(endpoint, worker_command).await?;
+            // Markout handling may synchronously gather a retained quote path
+            // plus FX and modeled-cost evidence. Give that bounded scan more
+            // time than ordinary interactive Scout routes, whose three-second
+            // budget caused Insights to retry and eventually drop valid marks.
+            let timeout = worker_route_timeout(&command.path, self.worker_timeout);
+            let result = self
+                .dispatch_route_with_timeout(endpoint, worker_command, timeout)
+                .await?;
             if command.path == "/configuration" {
                 self.scout_updates.publish(
                     strategy,
@@ -3136,6 +3339,11 @@ impl ScoutCoordinator {
         replay["coverage"]["portfolioReturnEstimatesAvailable"] =
             serde_json::json!(portfolio_complete);
         replay["armScopedPortfolioEvidence"] = arm_portfolios;
+        replay["rollingOrigin"] = crate::scout_replay::build_portfolio_rolling_origin_folds(
+            &replay,
+            &replay["armScopedPortfolioEvidence"],
+            &crate::ScoutWalkForwardReplayConfig::default(),
+        );
         replay["rollingOrigin"]["exactProfileSelections"] =
             crate::scout_replay::select_rolling_origin_candidate_families(&replay);
         let certificates = crate::scout_replay::build_rolling_origin_certificates(
@@ -3548,6 +3756,14 @@ fn learning_route_allowed(path: &str, method: ScoutWorkerHttpMethod) -> bool {
             | (ScoutWorkerHttpMethod::Post, "/execution-decision")
             | (ScoutWorkerHttpMethod::Post, "/execution-outcomes")
     )
+}
+
+fn worker_route_timeout(path: &str, default: Duration) -> Duration {
+    if path.split('?').next() == Some("/scout-markout") {
+        Duration::from_secs(30)
+    } else {
+        default
+    }
 }
 
 fn route_strategy_names(command: &ScoutCoordinatorRouteCommand) -> Vec<String> {
@@ -4954,6 +5170,14 @@ impl RSocket for CoordinatorResponder {
                     self.0.coordinate_durable(request).await?,
                 )
             }
+            ScoutCoordinatorRequest::CandidateBatchReceiptsReconcile {
+                pending_request_ids,
+            } => ScoutCoordinatorResponse::CandidateBatchReceiptsReconciled {
+                acknowledged_receipts: self
+                    .0
+                    .reconcile_candidate_batch_receipts(&pending_request_ids)
+                    .await?,
+            },
             ScoutCoordinatorRequest::CandidateBatchAcknowledged {
                 request_id,
                 payload_hash,
@@ -5904,8 +6128,8 @@ mod tests {
             connection
                 .execute(
                     "INSERT INTO learning_scout_candidate_receipts
-                         (request_id, payload_hash, result_json, completed_at_ms)
-                     VALUES ('expired', ?1, X'7B7D', 1)",
+                         (request_id, payload_hash, result_json, completed_at_ms, acknowledged_at_ms)
+                     VALUES ('expired', ?1, X'7B7D', 1, 1)",
                     [vec![7_u8; 32]],
                 )
                 .unwrap();
@@ -5951,6 +6175,95 @@ mod tests {
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn candidate_receipt_capacity_prunes_only_acknowledged_rows() {
+        let connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE learning_scout_candidate_receipts (
+                    request_id TEXT PRIMARY KEY,
+                    payload_hash BLOB NOT NULL,
+                    source_event_ids_json BLOB NOT NULL,
+                    source_signals_json BLOB NOT NULL,
+                    result_json BLOB,
+                    completed_at_ms INTEGER,
+                    acknowledged_at_ms INTEGER
+                );
+                INSERT INTO learning_scout_candidate_receipts VALUES
+                    ('acknowledged', X'01', X'5B5D', X'5B5D', X'7B7D', 1, 1),
+                    ('pending', X'02', X'5B5D', X'5B5D', NULL, NULL, NULL);",
+            )
+            .unwrap();
+
+        prune_acknowledged_candidate_receipts(&connection, 1, 0, 2, usize::MAX).unwrap();
+
+        let remaining = connection
+            .prepare("SELECT request_id FROM learning_scout_candidate_receipts ORDER BY request_id")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(remaining, vec!["pending"]);
+    }
+
+    #[test]
+    fn candidate_receipt_reconciliation_preserves_rows_in_durable_outbox() {
+        let mut connection = rusqlite::Connection::open_in_memory().unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE learning_scout_candidate_receipts (
+                    request_id TEXT PRIMARY KEY,
+                    payload_hash BLOB NOT NULL,
+                    source_event_ids_json BLOB NOT NULL,
+                    source_signals_json BLOB NOT NULL,
+                    result_json BLOB,
+                    completed_at_ms INTEGER,
+                    acknowledged_at_ms INTEGER
+                );
+                INSERT INTO learning_scout_candidate_receipts VALUES
+                    ('legacy-consumed', X'01', X'5B5D', X'5B5D', X'7B7D', 1, NULL),
+                    ('pending-consumed', X'02', X'5B5D', X'5B5D', X'7B7D', 1, NULL),
+                    ('pending-incomplete', X'03', X'5B5D', X'5B5D', NULL, NULL, NULL),
+                    ('already-acknowledged', X'04', X'5B5D', X'5B5D', X'7B7D', 1, 10);",
+            )
+            .unwrap();
+
+        let pending_ids = vec![
+            "pending-consumed".to_owned(),
+            "pending-incomplete".to_owned(),
+        ];
+        let newly_acknowledged = reconcile_completed_candidate_receipt_acknowledgements(
+            &mut connection,
+            &pending_ids,
+            100,
+        )
+        .unwrap();
+
+        assert_eq!(newly_acknowledged, 1);
+        let acknowledgements = connection
+            .prepare(
+                "SELECT request_id, acknowledged_at_ms
+                 FROM learning_scout_candidate_receipts ORDER BY request_id",
+            )
+            .unwrap()
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, Option<i64>>(1)?))
+            })
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(
+            acknowledgements,
+            vec![
+                ("already-acknowledged".into(), Some(10)),
+                ("legacy-consumed".into(), Some(100)),
+                ("pending-consumed".into(), None),
+                ("pending-incomplete".into(), None),
+            ]
+        );
     }
 
     #[test]
@@ -6901,6 +7214,18 @@ mod tests {
         };
 
         assert_eq!(route_strategy_names(&command), vec!["live-trade-flow"]);
+    }
+
+    #[test]
+    fn scout_markout_route_gets_evidence_scan_timeout_without_changing_other_routes() {
+        assert_eq!(
+            worker_route_timeout("/scout-markout?source=live", Duration::from_secs(3)),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            worker_route_timeout("/scout-outcome", Duration::from_secs(3)),
+            Duration::from_secs(3)
+        );
     }
 
     #[test]
@@ -7920,6 +8245,289 @@ mod tests {
             u64::MAX
         ));
         assert!(!replay_retry_ready(Status::Completed, 0, 0, u64::MAX));
+    }
+
+    #[tokio::test]
+    async fn missed_opportunity_replay_yields_between_pages_and_resumes_saved_cursor() {
+        use crate::StrategyReplayStatus as Status;
+
+        assert!(missed_opportunity_scan_should_yield(true, 1));
+        assert!(!missed_opportunity_scan_should_yield(false, 1));
+        assert!(!missed_opportunity_scan_should_yield(true, 0));
+        assert!(missed_opportunity_job_is_resumable(Status::Running));
+        assert!(missed_opportunity_job_is_resumable(Status::Pending));
+        assert!(!missed_opportunity_job_is_resumable(Status::Completed));
+
+        let event_id = format!("missed-resume-test-{}", crate::now_ms());
+        let mut state = crate::LearningState::default();
+        state.missed_opportunity_jobs.insert(
+            event_id.clone(),
+            crate::MissedOpportunityJob {
+                event_id: event_id.clone(),
+                observed_at_ms: 1_000,
+                symbol: "BTC-USDT".into(),
+                strategy: "live-momentum".into(),
+                profile_id: "profile-1".into(),
+                parameters: BTreeMap::new(),
+                direction: "bullish".into(),
+                strength: 0.5,
+                score: 0.2,
+                learning_context: "resume-test".into(),
+                status: Status::Running,
+                reason: Some("history scan in progress".into()),
+                horizons: BTreeMap::new(),
+                history_cursor: Some("next-page-cursor".into()),
+                pages_scanned: 1,
+                coverage_start_ms: Some(1_000),
+                coverage_through_ms: Some(2_000),
+                corrupt_records: 0,
+                archived_days_unscanned: 0,
+                archived_days_unavailable: 0,
+                cadence_gap_detected: false,
+                cadence_gap_at_ms: None,
+                reference_price: Some(100.0),
+            },
+        );
+        let learning_path = std::env::temp_dir().join(format!(
+            "learning-missed-opportunity-resume-{}-{}.sqlite",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        crate::persist(&learning_path, &state).unwrap();
+
+        let recovered = crate::service_state(learning_path.clone()).unwrap();
+        let recovered_state = recovered.state.lock().await;
+        let job = &recovered_state.missed_opportunity_jobs[&event_id];
+        assert_eq!(job.status, Status::Pending);
+        assert!(missed_opportunity_job_is_resumable(job.status));
+        assert_eq!(job.history_cursor.as_deref(), Some("next-page-cursor"));
+        assert_eq!(job.pages_scanned, 1);
+        assert_eq!(job.coverage_through_ms, Some(2_000));
+        drop(recovered_state);
+
+        let _ = std::fs::remove_file(&learning_path);
+        let _ = std::fs::remove_file(learning_path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(learning_path.with_extension("sqlite-shm"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn missed_opportunity_history_persists_page_and_shared_turn_resumes_cursor() {
+        #[derive(Clone)]
+        struct TwoPageInsights {
+            paths: Arc<StdMutex<Vec<String>>>,
+        }
+
+        #[rsocket_rust::async_trait]
+        impl RSocket for TwoPageInsights {
+            async fn metadata_push(&self, _request: Payload) -> anyhow::Result<()> {
+                bail!("unsupported")
+            }
+
+            async fn fire_and_forget(&self, _request: Payload) -> anyhow::Result<()> {
+                bail!("unsupported")
+            }
+
+            async fn request_response(&self, request: Payload) -> anyhow::Result<Option<Payload>> {
+                let request: ScoutCoordinatorRequest =
+                    serde_json::from_slice(request.data().context("missing request data")?)?;
+                let ScoutCoordinatorRequest::WorkerRoute(route) = request else {
+                    bail!("expected Insights worker route")
+                };
+                self.paths.lock().unwrap().push(route.path.clone());
+                let observed_at_ms = route
+                    .path
+                    .split("fromMs=")
+                    .nth(1)
+                    .and_then(|value| value.split('&').next())
+                    .context("history request omitted fromMs")?
+                    .parse::<u64>()?;
+                let row = |timestamp| {
+                    serde_json::json!({
+                        "snapshot": {"timestamp": timestamp},
+                        "topBid": 99.99,
+                        "topAsk": 100.01
+                    })
+                };
+                let page_two = route.path.contains("cursor=page-two");
+                let (first_index, end_index, more_available, next_cursor) = if page_two {
+                    (512, 960, false, serde_json::Value::Null)
+                } else {
+                    (0, 511, true, serde_json::json!("page-two"))
+                };
+                let records = (first_index..=end_index)
+                    .map(|index| row(observed_at_ms + index * MAX_REPLAY_SIGNAL_GAP_MS))
+                    .collect::<Vec<_>>();
+                let response = ScoutCoordinatorResponse::WorkerRoute(ScoutCoordinatorRouteResult {
+                        request_id: route.request_id,
+                        status: 200,
+                        body: serde_json::json!({
+                            "records": records,
+                            "moreAvailable": more_available,
+                            "nextCursor": next_cursor,
+                            "corruptRecords": 0,
+                            "archivedDaysUnscanned": 0,
+                            "archivedDaysUnavailable": 0
+                        }),
+                    });
+                Ok(Some(
+                    Payload::builder()
+                        .set_data(serde_json::to_vec(&response)?)
+                        .build(),
+                ))
+            }
+
+            fn request_stream(&self, _request: Payload) -> Flux<rsocket_rust::Result<Payload>> {
+                Box::pin(stream::empty())
+            }
+
+            fn request_channel(
+                &self,
+                requests: Flux<rsocket_rust::Result<Payload>>,
+            ) -> Flux<rsocket_rust::Result<Payload>> {
+                requests
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let paths = Arc::new(StdMutex::new(Vec::new()));
+        let worker = TwoPageInsights {
+            paths: Arc::clone(&paths),
+        };
+        let server = RSocketFactory::receive()
+            .transport(WebsocketServerTransport::from(address.to_string()))
+            .acceptor(Box::new(move |_setup, _socket| {
+                Ok(Box::new(worker.clone()))
+            }))
+            .serve();
+        let server_task = tokio::spawn(async move { server.await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let observed_at_ms = crate::now_ms().saturating_sub(9 * 60 * 60 * 1_000);
+        let event_id = format!("missed-two-page-{}", crate::now_ms());
+        let mut state = LearningState::default();
+        state.missed_opportunity_jobs.insert(
+            event_id.clone(),
+            crate::MissedOpportunityJob {
+                event_id: event_id.clone(),
+                observed_at_ms,
+                symbol: "BTC-USDT".into(),
+                strategy: "live-momentum".into(),
+                profile_id: "profile-1".into(),
+                parameters: BTreeMap::new(),
+                direction: "bullish".into(),
+                strength: 0.5,
+                score: 0.2,
+                learning_context: "two-page-test".into(),
+                status: crate::StrategyReplayStatus::Pending,
+                reason: None,
+                horizons: BTreeMap::new(),
+                history_cursor: None,
+                pages_scanned: 0,
+                coverage_start_ms: None,
+                coverage_through_ms: None,
+                corrupt_records: 0,
+                archived_days_unscanned: 0,
+                archived_days_unavailable: 0,
+                cadence_gap_detected: false,
+                cadence_gap_at_ms: None,
+                reference_price: None,
+            },
+        );
+        let make_strategy_job = |event_id: &str, created_at_ms| {
+            serde_json::from_value::<crate::StrategyReplayJob>(serde_json::json!({
+                "event_id": event_id,
+                "symbol": "BTC-USDT",
+                "strategy": "unknown-test-strategy",
+                "profile_id": "profile-1",
+                "parameters": {},
+                "context": {
+                    "market_symbol": "BTC-USDT",
+                    "entry_timestamp_ms": 1,
+                    "exit_timestamp_ms": 2,
+                    "side": "long",
+                    "entry_price": 100.0,
+                    "exit_price": 100.0,
+                    "quantity": 1.0,
+                    "entry_fees": 0.0,
+                    "exit_fees": 0.0
+                },
+                "status": "pending",
+                "attempts": 0,
+                "created_at_ms": created_at_ms,
+                "updated_at_ms": created_at_ms,
+                "reason": null,
+                "result": null
+            }))
+            .unwrap()
+        };
+        state.strategy_replay_jobs.insert(
+            "strategy-turn-one".into(),
+            make_strategy_job("strategy-turn-one", 1),
+        );
+        state.strategy_replay_jobs.insert(
+            "strategy-turn-two".into(),
+            make_strategy_job("strategy-turn-two", 2),
+        );
+        let state_path = std::env::temp_dir().join(format!(
+            "learning-missed-two-page-{}-{}.sqlite",
+            std::process::id(),
+            crate::now_ms()
+        ));
+        crate::persist(&state_path, &state).unwrap();
+        let service = ServiceState {
+            state: Arc::new(Mutex::new(state)),
+            path: state_path.clone(),
+            state_updates: Arc::new(tokio::sync::Notify::new()),
+        };
+        let mut coordinator = ScoutCoordinator::new(service.clone(), "", Router::new()).unwrap();
+        coordinator.insights_rsocket_url = format!("ws://{address}");
+        coordinator.enabled = true;
+
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            coordinator.process_replay_worker_turn(),
+        )
+        .await
+        .expect("first worker turn must persist and yield after page one");
+        {
+            let state = service.state.lock().await;
+            let job = &state.missed_opportunity_jobs[&event_id];
+            assert_eq!(job.status, crate::StrategyReplayStatus::Pending);
+            assert_eq!(job.pages_scanned, 1);
+            assert_eq!(job.history_cursor.as_deref(), Some("page-two"));
+            assert!(state.strategy_replay_jobs["strategy-turn-one"].attempts == 1);
+            assert!(state.strategy_replay_jobs["strategy-turn-two"].attempts == 0);
+        }
+        assert_eq!(paths.lock().unwrap().len(), 1);
+        assert!(!paths.lock().unwrap()[0].contains("cursor="));
+
+        tokio::time::timeout(
+            Duration::from_secs(3),
+            coordinator.process_replay_worker_turn(),
+        )
+        .await
+        .expect("second worker turn must resume at page two and complete");
+        {
+            let state = service.state.lock().await;
+            let job = &state.missed_opportunity_jobs[&event_id];
+            assert_eq!(job.status, crate::StrategyReplayStatus::Completed);
+            assert_eq!(job.pages_scanned, 2);
+            assert_eq!(job.history_cursor, None);
+            assert!(job.horizons.values().any(|horizon| horizon.complete));
+            assert!(state.strategy_replay_jobs["strategy-turn-two"].attempts == 1);
+        }
+        let requested_paths = paths.lock().unwrap();
+        assert_eq!(requested_paths.len(), 2);
+        assert!(requested_paths[1].contains("cursor=page-two"));
+        drop(requested_paths);
+
+        server_task.abort();
+        let _ = server_task.await;
+        let _ = std::fs::remove_file(&state_path);
+        let _ = std::fs::remove_file(state_path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(state_path.with_extension("sqlite-shm"));
     }
 
     #[test]

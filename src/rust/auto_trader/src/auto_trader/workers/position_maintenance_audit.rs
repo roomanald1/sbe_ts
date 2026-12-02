@@ -334,6 +334,7 @@ fn external_close_order(payload: &serde_json::Value) -> Option<TraderOrder> {
         decision_bid: None,
         decision_ask: None,
         decision_mid: None,
+        decision_mark: None,
         submitted_limit_price: None,
         target_price: None,
         horizon_take_profit_percent: None,

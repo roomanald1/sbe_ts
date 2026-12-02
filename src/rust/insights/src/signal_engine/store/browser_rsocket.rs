@@ -42,11 +42,6 @@ impl InsightsBrowserResponder {
                     .map_err(|(_, message)| anyhow::anyhow!(message))?;
                 serde_json::to_value(response.0)?
             }
-            ("GET", "/signals/dashboard") => serde_json::to_value(self.store.dashboard().await?)?,
-            ("GET", "/signals/history") => serde_json::to_value(self.store.recent(200).await?)?,
-            ("GET", "/signals/performance") => {
-                serde_json::to_value(self.store.performance().await?)?
-            }
             ("GET", "/signals/auto-trader-dashboard") => {
                 serde_json::to_value(self.store.auto_trader_dashboard().await?)?
             }
@@ -133,7 +128,6 @@ impl InsightsBrowserResponder {
                     body: Value::Null,
                 });
             }
-            ("GET", "/signals/best") => serde_json::to_value(self.store.best(10).await?)?,
             ("GET", "/signals/evaluations") => {
                 let horizons = query.get("horizons").map(|value| {
                     value
@@ -476,9 +470,7 @@ mod auto_trader_funnel_browser_tests {
             audit_path: path.clone(),
             writer,
             audit_writer,
-            recent_cache: Arc::new(tokio::sync::Mutex::new(None)),
             best_cache: Arc::new(tokio::sync::Mutex::new(None)),
-            performance_cache: Arc::new(tokio::sync::Mutex::new(None)),
             execution_quality_cache: Arc::new(tokio::sync::Mutex::new(None)),
             decision_quality_cache: Arc::new(tokio::sync::Mutex::new(None)),
             calibration_records_cache: Arc::new(tokio::sync::Mutex::new(None)),

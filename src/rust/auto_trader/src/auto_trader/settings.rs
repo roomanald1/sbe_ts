@@ -179,6 +179,11 @@ struct Settings {
     execution_learning_order_ids: BTreeSet<String>,
     #[serde(default)]
     execution_feedback_outbox: Vec<strategy::ExecutionOutcomeEvent>,
+    /// Per-order source fill evidence retained until the matching execution
+    /// outcome enters the durable outbox. The raw PEx/PM evidence is preserved
+    /// alongside an AutoTrader binding envelope; legacy settings omit it.
+    #[serde(default)]
+    execution_fill_evidence_by_order: BTreeMap<u64, Vec<serde_json::Value>>,
     /// Durable delivery lifecycle counters keyed by feedback event class.
     #[serde(default)]
     learning_feedback_stats: BTreeMap<String, LearningFeedbackQueueStats>,
@@ -192,6 +197,15 @@ struct Settings {
     last_decision: String,
     #[serde(default)]
     last_decision_at: u64,
+    /// Last bounded funnel window; updated only through the coalesced snapshot worker.
+    #[serde(default)]
+    entry_diagnostic_history: Vec<LatestEntryDiagnostic>,
+    #[serde(default)]
+    entry_diagnostic_history_checkpoint_requested_through_ms: Option<u64>,
+    #[serde(default)]
+    entry_diagnostic_history_checkpoint_requested_cycles: usize,
+    #[serde(default)]
+    entry_diagnostic_history_checkpoint_requested_bytes: usize,
     #[serde(default)]
     last_risk_note: String,
     #[serde(default)]
@@ -460,11 +474,16 @@ impl Default for Settings {
             execution_learning_imported: false,
             execution_learning_order_ids: BTreeSet::new(),
             execution_feedback_outbox: Vec::new(),
+            execution_fill_evidence_by_order: BTreeMap::new(),
             learning_feedback_stats: BTreeMap::new(),
             strategy_parameter_overrides: BTreeMap::new(),
             last_hedge_at: BTreeMap::new(),
             last_decision: String::new(),
             last_decision_at: 0,
+            entry_diagnostic_history: Vec::new(),
+            entry_diagnostic_history_checkpoint_requested_through_ms: None,
+            entry_diagnostic_history_checkpoint_requested_cycles: 0,
+            entry_diagnostic_history_checkpoint_requested_bytes: 0,
             last_risk_note: String::new(),
             risk_limited_sizing: false,
             last_signal_at: BTreeMap::new(),

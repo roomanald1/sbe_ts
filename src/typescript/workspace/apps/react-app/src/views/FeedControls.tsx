@@ -12,7 +12,6 @@ import {
 import type { Connection, ConnectionState, FeedSource } from '../connection';
 import { Users } from './Users';
 import { TradeTicketPopup } from './TradeTicketPopup';
-import { RangeOrderPopup } from './RangeOrderPopup';
 import { PriceChangesModel } from '../price_change_data';
 import { DashboardWidgetContent } from './DashboardWidgetContent';
 import { DashboardWidgetFrame } from '@workspace/ui-platform';
@@ -51,11 +50,6 @@ export function FeedControls({
   const [tradeRequest, setTradeRequest] = useState<{
     symbol: string;
     side: 'buy' | 'sell';
-  }>();
-  const [rangeOrderRequest, setRangeOrderRequest] = useState<{
-    symbol: string;
-    lower: number;
-    upper: number;
   }>();
   const openTrade = useCallback(
     (symbol: string, side: 'buy' | 'sell' = 'buy') =>
@@ -144,7 +138,6 @@ export function FeedControls({
     renameLayout,
     addWidget,
     removeWidget,
-    updateWidgetSymbol,
     moveWidget,
     resizeWidget,
     getLandingPosition,
@@ -159,7 +152,6 @@ export function FeedControls({
     const content = (
       <DashboardWidgetContent
         widget={widget}
-        symbol={symbol}
         prices={
           [
             'auto-trader-outcomes',
@@ -175,8 +167,6 @@ export function FeedControls({
         selectionSymbols={selectionSymbols}
         paused={draggingWidgetId !== null}
         onTrade={openTrade}
-        onRangeOrders={setRangeOrderRequest}
-        onSymbolChange={updateWidgetSymbol}
       />
     );
     if (!compact) return content;
@@ -184,11 +174,9 @@ export function FeedControls({
       WIDGET_LABELS[widget.type] ?? `Unavailable widget · ${widget.type}`;
     const description =
       widgetLabel +
-      (widget.type === 'chart' ||
-      widget.type === 'book' ||
-      widget.type === 'trades' ||
-      widget.type === 'liquidity' ||
-      widget.type === 'signals'
+      (widget.type === 'auto-trader-outcomes' ||
+      widget.type === 'auto-trader-live-positions' ||
+      widget.type === 'auto-trader-scout-positions'
         ? ' for ' + symbol
         : '');
     return (
@@ -482,12 +470,6 @@ export function FeedControls({
           </div>,
           document.body,
         )}
-      {rangeOrderRequest && (
-        <RangeOrderPopup
-          request={rangeOrderRequest}
-          onClose={() => setRangeOrderRequest(undefined)}
-        />
-      )}
       {tradeRequest && (
         <TradeTicketPopup
           key={tradeRequest.symbol + tradeRequest.side}

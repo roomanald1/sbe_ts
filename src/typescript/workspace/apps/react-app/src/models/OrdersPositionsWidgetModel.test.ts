@@ -121,6 +121,48 @@ describe('OrdersPositionsWidgetModel', () => {
     assert.equal(grouped[2].rowId, 'ledger-trade:legacy-fill');
   });
 
+  it('projects exit VWAP only from exact-trade linked fills on the closing side', () => {
+    const summary = outcome({
+      rowId: 'ledger-summary:trade-vwap',
+      status: 'Closed',
+      tradeId: 'trade-vwap',
+      side: 'buy',
+    });
+    const fill = (
+      id: string,
+      side: 'buy' | 'sell',
+      quantity: number,
+      execution_price: number,
+    ) =>
+      outcome({
+        rowId: `ledger-trade:${id}`,
+        status: 'Closed',
+        tradeId: 'trade-vwap',
+        ledgerTrade: {
+          id,
+          symbol: 'BTC-USDT',
+          side,
+          quantity,
+          execution_price,
+          timestamp: 1_000,
+          lifecycle: { trade_id: 'trade-vwap' },
+        },
+      });
+    const [closed] = groupClosedPositionRows([
+      summary,
+      fill('entry', 'buy', 2, 100),
+      fill('exit-1', 'sell', 1, 101),
+      fill('exit-2', 'sell', 1, 103),
+    ]);
+    assert.equal(closed.exitExecutionPrice, 102);
+
+    const [entryOnly] = groupClosedPositionRows([
+      summary,
+      fill('entry-only', 'buy', 2, 100),
+    ]);
+    assert.equal(entryOnly.exitExecutionPrice, undefined);
+  });
+
   it('parses PM history without defaulting missing contracts or numeric fields', () => {
     assert.equal(parseLifecycleHistory({ orders: [] }), null);
     const parsed = parseLifecycleHistory({

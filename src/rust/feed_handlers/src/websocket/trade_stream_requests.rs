@@ -1,9 +1,3 @@
-fn requested_trade_instrument(payload: &Payload) -> Option<&str> {
-    let data = payload.data()?;
-    let request = std::str::from_utf8(data.as_ref()).ok()?;
-    request.strip_prefix("trades:")
-}
-
 fn trade_request_stream(
     instrument: String,
 ) -> Pin<Box<dyn Stream<Item = Result<Payload, anyhow::Error>> + Send + 'static>> {

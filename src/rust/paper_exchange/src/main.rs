@@ -9,7 +9,7 @@ use axum::{
     response::Response,
     routing::{any, get},
 };
-use futures_util::StreamExt;
+use futures_util::{StreamExt, TryStreamExt};
 use rsocket_rust::{prelude::*, utils::EchoRSocket};
 use rsocket_rust_transport_websocket::{WebsocketClientTransport, WebsocketServerTransport};
 use serde::{Deserialize, Serialize};
@@ -116,7 +116,7 @@ async fn main() -> anyhow::Result<()> {
         .merge(paper_exchange::vwap_api::router())
         .merge(order_routes.clone())
         .merge(market_routes.clone());
-    start_paper_exchange_rsocket(application_router);
+    start_paper_exchange_rsocket(application_router, Arc::clone(&market));
     let app = Router::new()
         .merge(service_docs::routes(
             "Paper Exchange",
@@ -136,6 +136,7 @@ async fn main() -> anyhow::Result<()> {
 
 struct PaperExchangeRSocketResponder {
     router: Router,
+    market: Arc<paper_exchange::market_data::MarketData>,
 }
 
 impl RSocket for PaperExchangeRSocketResponder {
@@ -230,14 +231,35 @@ impl RSocket for PaperExchangeRSocketResponder {
 
     fn request_stream(
         &self,
-        _request: Payload,
+        request: Payload,
     ) -> Pin<Box<dyn futures_util::Stream<Item = Result<Payload, anyhow::Error>> + Send + 'static>>
     {
-        Box::pin(futures_util::stream::once(async {
-            Err(anyhow::anyhow!(
-                "Paper Exchange RSocket streams are unsupported"
-            ))
-        }))
+        let market = Arc::clone(&self.market);
+        let symbol = request
+            .data()
+            .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(bytes.as_ref()).ok())
+            .and_then(|value| value.get("symbol")?.as_str().map(str::to_owned));
+        let updates = async move {
+            let symbol =
+                symbol.ok_or_else(|| anyhow::anyhow!("market mark stream requires symbol"))?;
+            let receiver = market.subscribe_executable_marks(&symbol).await?;
+            let stream = futures_util::stream::unfold(receiver, |mut receiver| async move {
+                loop {
+                    match receiver.recv().await {
+                        Ok(mark) => {
+                            let payload = serde_json::to_vec(&mark)
+                                .map(|bytes| Payload::builder().set_data(bytes).build())
+                                .map_err(anyhow::Error::from);
+                            return Some((payload, receiver));
+                        }
+                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                    }
+                }
+            });
+            Ok::<_, anyhow::Error>(stream)
+        };
+        Box::pin(futures_util::stream::once(updates).try_flatten())
     }
 
     fn request_channel(
@@ -253,7 +275,10 @@ impl RSocket for PaperExchangeRSocketResponder {
     }
 }
 
-fn start_paper_exchange_rsocket(router: Router) {
+fn start_paper_exchange_rsocket(
+    router: Router,
+    market: Arc<paper_exchange::market_data::MarketData>,
+) {
     let port = std::env::var("PAPER_EXCHANGE_RSOCKET_PORT").unwrap_or_else(|_| "10006".to_owned());
     tokio::spawn(async move {
         let address = format!("0.0.0.0:{port}");
@@ -266,6 +291,7 @@ fn start_paper_exchange_rsocket(router: Router) {
             .acceptor(Box::new(move |_setup, _socket| {
                 Ok(Box::new(PaperExchangeRSocketResponder {
                     router: router.clone(),
+                    market: Arc::clone(&market),
                 }))
             }))
             .serve()
@@ -345,7 +371,10 @@ mod tests {
             "/positions/orders",
             get(|| async { axum::Json(serde_json::json!({ "orders": [] })) }),
         );
-        let responder = PaperExchangeRSocketResponder { router };
+        let responder = PaperExchangeRSocketResponder {
+            router,
+            market: paper_exchange::market_data::MarketData::new(),
+        };
         let request = Payload::builder()
             .set_data(
                 serde_json::to_vec(&PositionManagementRequest {
@@ -396,7 +425,10 @@ mod tests {
                 }))
             }),
         );
-        let responder = PaperExchangeRSocketResponder { router };
+        let responder = PaperExchangeRSocketResponder {
+            router,
+            market: paper_exchange::market_data::MarketData::new(),
+        };
         let request = Payload::builder()
             .set_data(
                 serde_json::to_vec(&PositionManagementRequest {

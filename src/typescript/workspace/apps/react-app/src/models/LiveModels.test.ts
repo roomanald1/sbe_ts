@@ -4,9 +4,7 @@ import { BehaviorSubject } from 'rxjs';
 import { AutoTraderScoutModel } from './AutoTraderScoutModel';
 import { setScoutWorkerRpcRequesterForTests } from '../learning_rsocket';
 import { CloseInsightsModel } from './CloseInsightsModel';
-import { OrderBookModel } from './OrderBookModel';
 import { OrderManagerBookFeeds } from './OrderManagerBookFeeds';
-import { SignalsModel } from './SignalsModel';
 import type { Connection } from '../connection';
 
 async function withFetch(impl: typeof fetch, run: () => Promise<void>) {
@@ -216,12 +214,6 @@ function createFeedConnection() {
     data: BehaviorSubject<unknown | undefined>;
     error: BehaviorSubject<string | undefined>;
   }> = [];
-  const openedSignals: Array<{
-    key: string;
-    symbol: string;
-    data: BehaviorSubject<unknown | undefined>;
-    error: BehaviorSubject<string | undefined>;
-  }> = [];
   const closed: string[] = [];
   return {
     connection: {
@@ -238,81 +230,11 @@ function createFeedConnection() {
       closeBook: (key: string) => {
         closed.push(key);
       },
-      openSignals: (key: string, symbol: string) => {
-        const feed = {
-          key,
-          symbol,
-          data: new BehaviorSubject<unknown | undefined>(undefined),
-          error: new BehaviorSubject<string | undefined>(undefined),
-        };
-        openedSignals.push(feed);
-        return feed;
-      },
-      closeSignals: (key: string) => {
-        closed.push(key);
-      },
     } as unknown as Connection,
     openedBooks,
-    openedSignals,
     closed,
   };
 }
-
-describe('SignalsModel', () => {
-  it('decodes matching JSON updates, reports malformed input and closes its feed', () => {
-    const mock = createFeedConnection();
-    const model = new SignalsModel({
-      connection: mock.connection,
-      symbol: 'BTC-USDT',
-      streamKey: 'signal-1',
-    });
-    model.start();
-    const feed = mock.openedSignals[0];
-    const signal = {
-      symbol: 'BTC-USDT',
-      timestamp: 1,
-      direction: 'bullish',
-      score: 0.5,
-      strength: 0.7,
-      components: {},
-      reasons: [],
-      stale: false,
-    };
-    feed.data.next(JSON.stringify(signal));
-    assert.deepEqual(model.state$.value.snapshot, signal);
-    feed.data.next('{bad json');
-    assert.equal(
-      model.state$.value.error,
-      'Received an invalid signal update.',
-    );
-    feed.error.next('offline');
-    assert.equal(model.state$.value.error, 'offline');
-    model.stop();
-    assert.deepEqual(mock.closed, ['signal-1']);
-  });
-});
-
-describe('OrderBookModel', () => {
-  it('handles feed errors and closes and reopens its subscription when frozen state toggles', () => {
-    const mock = createFeedConnection();
-    const model = new OrderBookModel({
-      connection: mock.connection,
-      symbol: 'BTC-USDT',
-      streamKey: 'book-1',
-    });
-    model.start();
-    mock.openedBooks[0].error.next('disconnected');
-    assert.equal(model.state$.value.error, 'disconnected');
-    model.toggleFrozen();
-    assert.equal(model.state$.value.frozen, true);
-    assert.equal(mock.openedBooks.length, 2);
-    model.toggleFrozen();
-    assert.equal(model.state$.value.frozen, false);
-    assert.equal(mock.openedBooks.length, 3);
-    model.stop();
-    assert.deepEqual(mock.closed, ['book-1', 'book-1', 'book-1']);
-  });
-});
 
 describe('OrderManagerBookFeeds', () => {
   it('subscribes once per symbol, forwards errors, and clears removed symbols', () => {

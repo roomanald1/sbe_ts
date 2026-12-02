@@ -18,11 +18,3 @@ where
         |(mut stream, end_log)| async move { stream.next().await.map(|item| (item, (stream, end_log))) },
     ))
 }
-
-fn requested_signal_instrument(payload: &Payload) -> Option<&str> {
-    let data = payload.data()?;
-    std::str::from_utf8(data.as_ref())
-        .ok()?
-        .strip_prefix("signals:")
-}
-

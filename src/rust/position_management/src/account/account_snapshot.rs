@@ -186,6 +186,7 @@ mod account_snapshot_tests {
             trade_index: StdMutex::new(LedgerTradeIndex::default()),
             realized_pnl_cache: StdMutex::new(None),
             market_marks: StdRwLock::new(HashMap::new()),
+            execution_market_marks: StdRwLock::new(HashMap::new()),
             market_mark_pollers: StdMutex::new(HashSet::new()),
             vwap_runs: Mutex::new(HashMap::new()),
             #[cfg(feature = "test-support")]

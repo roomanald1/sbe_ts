@@ -1,4 +1,4 @@
-use anyhow::{Context, Result, ensure};
+use anyhow::{ensure, Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::{
@@ -13,17 +13,102 @@ use tokio::{
 
 const DAILY_INTERVAL: &str = "1d";
 const DAILY_LIMIT_MAX: usize = 260;
+const HISTORICAL_LIMIT_MAX: usize = 1000;
+const MAX_RANGE_MS: u64 = 366 * 24 * 60 * 60 * 1000;
 const SYMBOL_LIMIT: usize = 16;
 const CACHE_ENTRY_LIMIT: usize = 16;
 const CACHE_TTL: Duration = Duration::from_secs(5 * 60);
 const QUERY_CONCURRENCY: usize = 16;
 const HTTP_CONCURRENCY: usize = 8;
+const DAY_MS: u64 = 86_400_000;
+const WEEK_MS: u64 = 7 * DAY_MS;
+
+fn interval_millis(interval: &str) -> Option<u64> {
+    Some(match interval {
+        "1m" => 60_000,
+        "3m" => 180_000,
+        "5m" => 300_000,
+        "15m" => 900_000,
+        "30m" => 1_800_000,
+        "1h" => 3_600_000,
+        "2h" => 7_200_000,
+        "4h" => 14_400_000,
+        "6h" => 21_600_000,
+        "8h" => 28_800_000,
+        "12h" => 43_200_000,
+        "1d" => 86_400_000,
+        "3d" => 259_200_000,
+        "1w" => WEEK_MS,
+        _ => return None,
+    })
+}
+
+// Binance calendar intervals are UTC Monday weeks and UTC calendar months. A month
+// must not be represented as a fixed number of milliseconds (especially in leap years).
+fn civil_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
+    let z = days_since_epoch + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let mut year = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = mp + if mp < 10 { 3 } else { -9 };
+    year += i64::from(month <= 2);
+    (year, month as u32, day as u32)
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let year = year - i64::from(month <= 2);
+    let era = if year >= 0 { year } else { year - 399 } / 400;
+    let yoe = year - era * 400;
+    let month = month as i64;
+    let doy = (153 * (month + if month > 2 { -3 } else { 9 }) + 2) / 5 + day as i64 - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+fn interval_aligned(interval: &str, timestamp_ms: u64) -> bool {
+    match interval {
+        "1w" => timestamp_ms % WEEK_MS == 4 * DAY_MS,
+        "1M" => {
+            let days = (timestamp_ms / DAY_MS) as i64;
+            timestamp_ms % DAY_MS == 0 && civil_from_days(days).2 == 1
+        }
+        _ => interval_millis(interval).is_some_and(|width| timestamp_ms % width == 0),
+    }
+}
+
+fn calendar_interval_close(interval: &str, open_time_ms: u64) -> Option<u64> {
+    if interval == "1w" {
+        return Some(open_time_ms.checked_add(WEEK_MS)?.checked_sub(1)?);
+    }
+    if interval != "1M" {
+        return None;
+    }
+    let (year, month, _) = civil_from_days((open_time_ms / DAY_MS) as i64);
+    let (next_year, next_month) = if month == 12 {
+        (year + 1, 1)
+    } else {
+        (year, month + 1)
+    };
+    let next_open = (days_from_civil(next_year, next_month, 1) as u64).checked_mul(DAY_MS)?;
+    next_open.checked_sub(1)
+}
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct DailyCandleRequest {
     pub symbols: Vec<String>,
     pub interval: String,
     pub limit: usize,
+    #[serde(default)]
+    pub start_time_ms: Option<u64>,
+    #[serde(default)]
+    pub end_time_ms: Option<u64>,
+    /// Exclusive upper bound on open time; use the response cursor to fetch older bars.
+    #[serde(default)]
+    pub older_than_open_time_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
@@ -46,6 +131,9 @@ pub struct DailyCandleResponse {
     pub schema_version: u16,
     pub source: String,
     pub interval: String,
+    pub start_time_ms: Option<u64>,
+    pub end_time_ms: Option<u64>,
+    pub older_cursor_open_time_ms: Option<u64>,
     pub fetched_at_ms: u64,
     pub candles: std::collections::BTreeMap<String, Vec<DailyCandle>>,
 }
@@ -81,9 +169,12 @@ impl DailyCandleService {
         let _query_permit = self.query_limiter.acquire().await?;
         let symbols = validate_request(&request)?;
         let key = format!(
-            "{}:{}:{}",
+            "{}:{}:{:?}:{:?}:{:?}:{}",
             request.interval,
             request.limit,
+            request.start_time_ms,
+            request.end_time_ms,
+            request.older_than_open_time_ms,
             symbols
                 .iter()
                 .map(|(symbol, _)| symbol.as_str())
@@ -98,7 +189,7 @@ impl DailyCandleService {
                 return Ok(entry.response.clone());
             }
         }
-        let response = match self.fetch_daily_candles(symbols, request.limit).await {
+        let response = match self.fetch_daily_candles(&request, symbols).await {
             Ok(response) => response,
             Err(error) => {
                 drop(cached);
@@ -159,19 +250,31 @@ impl DailyCandleService {
 
     async fn fetch_daily_candles(
         &self,
+        request: &DailyCandleRequest,
         symbols: Vec<(String, String)>,
-        limit: usize,
     ) -> Result<DailyCandleResponse> {
         let responses =
             futures_util::future::join_all(symbols.into_iter().map(|(symbol, pair)| {
                 let client = self.client.clone();
                 let base_url = self.base_url.clone();
+                let interval = request.interval.clone();
+                let limit = request.limit;
+                let start = request.start_time_ms;
+                let end = request.end_time_ms;
+                let cursor = request.older_than_open_time_ms;
                 let limiter = &self.http_limiter;
                 async move {
                     let _http_permit =
                         limiter.acquire().await.map_err(|error| error.to_string())?;
-                    let url =
-                        format!("{base_url}?symbol={pair}&interval={DAILY_INTERVAL}&limit={limit}");
+                    let mut url =
+                        format!("{base_url}?symbol={pair}&interval={interval}&limit={limit}");
+                    if let Some(start) = start {
+                        url.push_str(&format!("&startTime={start}"));
+                    }
+                    let effective_end = cursor.map(|value| value.saturating_sub(1)).or(end);
+                    if let Some(end) = effective_end {
+                        url.push_str(&format!("&endTime={end}"));
+                    }
                     let rows = client
                         .get(url)
                         .send()
@@ -186,7 +289,7 @@ impl DailyCandleService {
                 }
             }))
             .await;
-        parse_daily_candle_responses(responses)
+        parse_candle_responses(responses, request)
     }
 }
 
@@ -215,13 +318,53 @@ fn symbol_map() -> [(&'static str, &'static str); SYMBOL_LIMIT] {
 
 fn validate_request(request: &DailyCandleRequest) -> Result<Vec<(String, String)>> {
     ensure!(
-        request.interval == DAILY_INTERVAL,
+        interval_millis(&request.interval).is_some() || request.interval == "1M",
         "unsupported candle interval"
     );
+    let legacy_daily = request.interval == DAILY_INTERVAL
+        && request.start_time_ms.is_none()
+        && request.end_time_ms.is_none()
+        && request.older_than_open_time_ms.is_none();
     ensure!(
-        (1..=DAILY_LIMIT_MAX).contains(&request.limit),
-        "daily candle limit must be between 1 and {DAILY_LIMIT_MAX}"
+        request.limit > 0
+            && request.limit
+                <= if legacy_daily {
+                    DAILY_LIMIT_MAX
+                } else {
+                    HISTORICAL_LIMIT_MAX
+                },
+        "candle page limit is out of bounds"
     );
+    ensure!(
+        request.start_time_ms.is_some() == request.end_time_ms.is_some(),
+        "candle range requires both UTC bounds"
+    );
+    ensure!(
+        legacy_daily || request.start_time_ms.is_some(),
+        "historical candle requests require explicit UTC range bounds"
+    );
+    if let (Some(start), Some(end)) = (request.start_time_ms, request.end_time_ms) {
+        ensure!(
+            start <= end && end - start <= MAX_RANGE_MS,
+            "candle UTC range is invalid or exceeds one year"
+        );
+        ensure!(
+            interval_aligned(&request.interval, start) && interval_aligned(&request.interval, end),
+            "candle UTC range is not aligned to UTC interval boundaries"
+        );
+    }
+    if let Some(cursor) = request.older_than_open_time_ms {
+        ensure!(
+            request.end_time_ms.is_some() && interval_aligned(&request.interval, cursor),
+            "older-page cursor requires an aligned bounded range"
+        );
+        if let Some(start) = request.start_time_ms {
+            ensure!(cursor > start, "older-page cursor has no range progress");
+        }
+        if let Some(end) = request.end_time_ms {
+            ensure!(cursor <= end, "older-page cursor exceeds range");
+        }
+    }
     ensure!(
         !request.symbols.is_empty() && request.symbols.len() <= SYMBOL_LIMIT,
         "daily candle symbol count must be between 1 and {SYMBOL_LIMIT}"
@@ -254,8 +397,9 @@ pub fn shared_daily_candle_service() -> Arc<DailyCandleService> {
     }))
 }
 
-fn parse_daily_candle_responses(
+fn parse_candle_responses(
     responses: Vec<std::result::Result<(String, Vec<Vec<Value>>), String>>,
+    request: &DailyCandleRequest,
 ) -> Result<DailyCandleResponse> {
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)?
@@ -263,7 +407,12 @@ fn parse_daily_candle_responses(
     let mut candles_by_symbol = std::collections::BTreeMap::new();
     for response in responses {
         let (symbol, rows) = response.map_err(|error| anyhow::anyhow!(error))?;
+        ensure!(
+            rows.len() <= request.limit,
+            "Binance returned more candles than requested"
+        );
         let mut candles = Vec::with_capacity(rows.len());
+        let mut previous_open = None;
         for row in rows {
             ensure!(row.len() >= 11, "malformed Binance daily kline row");
             let candle = DailyCandle {
@@ -279,6 +428,41 @@ fn parse_daily_candle_responses(
                 taker_buy_base_volume: json_f64_string(&row, 9)?,
                 taker_buy_quote_volume: json_f64_string(&row, 10)?,
             };
+            ensure!(
+                interval_aligned(&request.interval, candle.open_time_ms),
+                "Binance candle identity is not UTC interval aligned"
+            );
+            if let Some(expected_close) =
+                calendar_interval_close(&request.interval, candle.open_time_ms)
+            {
+                ensure!(
+                    candle.close_time_ms == expected_close,
+                    "Binance calendar candle has an invalid close boundary"
+                );
+            }
+            ensure!(
+                previous_open.is_none_or(|previous| previous < candle.open_time_ms),
+                "duplicate or out-of-order Binance candles"
+            );
+            previous_open = Some(candle.open_time_ms);
+            if let Some(start) = request.start_time_ms {
+                ensure!(
+                    candle.open_time_ms >= start,
+                    "Binance candle precedes requested UTC range"
+                );
+            }
+            if let Some(end) = request.end_time_ms {
+                ensure!(
+                    candle.open_time_ms <= end,
+                    "Binance candle exceeds requested UTC range"
+                );
+            }
+            if let Some(cursor) = request.older_than_open_time_ms {
+                ensure!(
+                    candle.open_time_ms < cursor,
+                    "Binance candle violates older-page cursor"
+                );
+            }
             ensure!(
                 candle.close_time_ms >= candle.open_time_ms
                     && candle.high >= candle.open.max(candle.close)
@@ -299,19 +483,25 @@ fn parse_daily_candle_responses(
                 candles.push(candle);
             }
         }
-        candles.sort_by_key(|candle| candle.close_time_ms);
         ensure!(
             candles
                 .windows(2)
                 .all(|pair| pair[0].close_time_ms < pair[1].close_time_ms),
-            "duplicate or out-of-order Binance daily candles"
+            "duplicate or out-of-order Binance candle close times"
         );
         candles_by_symbol.insert(symbol, candles);
     }
     Ok(DailyCandleResponse {
         schema_version: 1,
         source: "binance_spot_rest".to_owned(),
-        interval: DAILY_INTERVAL.to_owned(),
+        interval: request.interval.clone(),
+        start_time_ms: request.start_time_ms,
+        end_time_ms: request.end_time_ms,
+        older_cursor_open_time_ms: candles_by_symbol
+            .values()
+            .filter_map(|candles| candles.first().map(|candle| candle.open_time_ms))
+            .min()
+            .filter(|cursor| request.start_time_ms.is_none_or(|start| *cursor > start)),
         fetched_at_ms: now_ms,
         candles: candles_by_symbol,
     })
@@ -340,9 +530,9 @@ fn json_f64_string(row: &[Value], index: usize) -> Result<f64> {
 mod tests {
     use super::*;
     use axum::{
-        Json, Router,
         extract::{Query, State},
         routing::get,
+        Json, Router,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -351,12 +541,19 @@ mod tests {
             symbols: symbols.iter().map(|symbol| (*symbol).to_owned()).collect(),
             interval: DAILY_INTERVAL.to_owned(),
             limit,
+            start_time_ms: None,
+            end_time_ms: None,
+            older_than_open_time_ms: None,
         }
     }
 
     fn kline(close_time_ms: u64) -> Vec<Value> {
+        kline_at(0, close_time_ms)
+    }
+
+    fn kline_at(open_time_ms: u64, close_time_ms: u64) -> Vec<Value> {
         serde_json::json!([
-            0,
+            open_time_ms,
             "1",
             "3",
             "0.5",
@@ -393,15 +590,184 @@ mod tests {
     }
 
     #[test]
+    fn validates_bounded_historical_ranges_page_size_and_cursor_progress() {
+        let mut historical = request(&["BTCUSDT"], 1000);
+        historical.interval = "1h".into();
+        historical.start_time_ms = Some(0);
+        historical.end_time_ms = Some(7_200_000);
+        assert!(validate_request(&historical).is_ok());
+        historical.older_than_open_time_ms = Some(3_600_000);
+        assert!(validate_request(&historical).is_ok());
+        historical.older_than_open_time_ms = Some(0);
+        assert!(validate_request(&historical).is_err());
+        historical.older_than_open_time_ms = None;
+        historical.limit = 1001;
+        assert!(validate_request(&historical).is_err());
+        historical.limit = 10;
+        historical.end_time_ms = Some(MAX_RANGE_MS + 3_600_000);
+        assert!(validate_request(&historical).is_err());
+        historical.end_time_ms = Some(7_200_000);
+        historical.start_time_ms = Some(1);
+        assert!(validate_request(&historical).is_err());
+        historical.start_time_ms = None;
+        assert!(validate_request(&historical).is_err());
+        historical.start_time_ms = None;
+        historical.end_time_ms = None;
+        historical.interval = "5m".into();
+        assert!(validate_request(&historical).is_err());
+    }
+
+    #[test]
+    fn calendar_intervals_align_to_utc_weeks_and_real_month_boundaries() {
+        let feb_2020 = days_from_civil(2020, 2, 1) as u64 * DAY_MS;
+        let mar_2020 = days_from_civil(2020, 3, 1) as u64 * DAY_MS;
+        let apr_2020 = days_from_civil(2020, 4, 1) as u64 * DAY_MS;
+        assert_eq!(civil_from_days((feb_2020 / DAY_MS) as i64), (2020, 2, 1));
+        assert!(interval_aligned("1M", feb_2020));
+        assert!(!interval_aligned("1M", feb_2020 + DAY_MS));
+        assert_eq!(calendar_interval_close("1M", feb_2020), Some(mar_2020 - 1));
+
+        let monday = days_from_civil(2021, 3, 1) as u64 * DAY_MS;
+        assert!(interval_aligned("1w", monday));
+        assert!(!interval_aligned("1w", monday + DAY_MS));
+        assert_eq!(
+            calendar_interval_close("1w", monday),
+            Some(monday + WEEK_MS - 1)
+        );
+
+        let mut monthly = request(&["BTCUSDT"], 10);
+        monthly.interval = "1M".into();
+        monthly.start_time_ms = Some(feb_2020);
+        monthly.end_time_ms = Some(apr_2020);
+        assert!(validate_request(&monthly).is_ok());
+        monthly.older_than_open_time_ms = Some(mar_2020);
+        assert!(validate_request(&monthly).is_ok());
+        monthly.older_than_open_time_ms = Some(feb_2020 + DAY_MS);
+        assert!(validate_request(&monthly).is_err());
+    }
+
+    #[test]
+    fn monthly_cursor_pages_cross_leap_month_using_calendar_close_times() {
+        let feb_2020 = days_from_civil(2020, 2, 1) as u64 * DAY_MS;
+        let mar_2020 = days_from_civil(2020, 3, 1) as u64 * DAY_MS;
+        let apr_2020 = days_from_civil(2020, 4, 1) as u64 * DAY_MS;
+        let mut monthly = request(&["BTCUSDT"], 2);
+        monthly.interval = "1M".into();
+        monthly.start_time_ms = Some(feb_2020);
+        monthly.end_time_ms = Some(apr_2020);
+        let first = parse_candle_responses(
+            vec![Ok((
+                "BTCUSDT".into(),
+                vec![kline_at(mar_2020, apr_2020 - 1)],
+            ))],
+            &monthly,
+        )
+        .unwrap();
+        assert_eq!(first.older_cursor_open_time_ms, Some(mar_2020));
+
+        monthly.older_than_open_time_ms = Some(mar_2020);
+        let previous = parse_candle_responses(
+            vec![Ok((
+                "BTCUSDT".into(),
+                vec![kline_at(feb_2020, mar_2020 - 1)],
+            ))],
+            &monthly,
+        )
+        .unwrap();
+        assert_eq!(previous.older_cursor_open_time_ms, None);
+        assert!(
+            parse_candle_responses(
+                vec![Ok((
+                    "BTCUSDT".into(),
+                    vec![kline_at(feb_2020, mar_2020 - 2)]
+                ))],
+                &monthly,
+            )
+            .is_err(),
+            "calendar source close times must match exact UTC month end"
+        );
+    }
+
+    #[test]
+    fn historical_pages_keep_exchange_order_identity_and_reject_bad_rows() {
+        let mut request = request(&["BTCUSDT"], 2);
+        request.interval = "1h".into();
+        request.start_time_ms = Some(0);
+        request.end_time_ms = Some(7_200_000);
+        let parsed = parse_candle_responses(
+            vec![Ok((
+                "BTCUSDT".into(),
+                vec![kline_at(3_600_000, 7_199_999), kline_at(0, 3_599_999)],
+            ))],
+            &request,
+        );
+        assert!(
+            parsed.is_err(),
+            "out-of-order exchange rows must fail closed"
+        );
+        let first_page = parse_candle_responses(
+            vec![Ok(("BTCUSDT".into(), vec![kline_at(3_600_000, 7_199_999)]))],
+            &request,
+        )
+        .unwrap();
+        assert_eq!(first_page.older_cursor_open_time_ms, Some(3_600_000));
+
+        request.older_than_open_time_ms = Some(3_600_000);
+        let page = parse_candle_responses(
+            vec![Ok(("BTCUSDT".into(), vec![kline_at(0, 3_599_999)]))],
+            &request,
+        )
+        .unwrap();
+        assert_eq!(page.interval, "1h");
+        assert_eq!(
+            page.older_cursor_open_time_ms, None,
+            "range start is the terminal page boundary"
+        );
+        assert_eq!(page.candles["BTCUSDT"][0].open_time_ms, 0);
+        assert!(parse_candle_responses(
+            vec![Ok((
+                "BTCUSDT".into(),
+                vec![kline_at(0, 3_599_999), kline_at(0, 3_599_999)]
+            ))],
+            &request
+        )
+        .is_err());
+        assert!(parse_candle_responses(
+            vec![Ok(("BTCUSDT".into(), vec![kline_at(3_600_000, 7_199_999)]))],
+            &request
+        )
+        .is_err());
+        assert!(parse_candle_responses(
+            vec![Ok((
+                "BTCUSDT".into(),
+                vec![
+                    kline_at(0, 3_599_999),
+                    kline_at(3_600_000, 7_199_999),
+                    kline_at(7_200_000, 10_799_999)
+                ]
+            ))],
+            &request
+        )
+        .is_err());
+    }
+
+    #[test]
     fn daily_parser_keeps_only_completed_full_ohlcv_candles_and_fails_closed() {
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap()
             .as_millis() as u64;
-        let response = parse_daily_candle_responses(vec![Ok((
-            "BTCUSDT".to_owned(),
-            vec![kline(1), kline(now + 60_000)],
-        ))])
+        let future_open = (now / 86_400_000 + 1) * 86_400_000;
+        let response = parse_candle_responses(
+            vec![Ok((
+                "BTCUSDT".to_owned(),
+                vec![
+                    kline_at(0, 1),
+                    kline_at(future_open, future_open + 86_399_999),
+                ],
+            ))],
+            &request(&["BTCUSDT"], 260),
+        )
         .unwrap();
         assert_eq!(response.candles["BTCUSDT"].len(), 1);
         let candle = &response.candles["BTCUSDT"][0];
@@ -414,10 +780,16 @@ mod tests {
         assert_eq!(candle.trade_count, 5);
         assert_eq!(candle.taker_buy_base_volume, 4.0);
         assert_eq!(candle.taker_buy_quote_volume, 8.0);
-        assert!(
-            parse_daily_candle_responses(vec![Ok(("BTCUSDT".to_owned(), vec![vec![]]))]).is_err()
-        );
-        assert!(parse_daily_candle_responses(vec![Err("upstream failed".to_owned())]).is_err());
+        assert!(parse_candle_responses(
+            vec![Ok(("BTCUSDT".to_owned(), vec![vec![]]))],
+            &request(&["BTCUSDT"], 260)
+        )
+        .is_err());
+        assert!(parse_candle_responses(
+            vec![Err("upstream failed".to_owned())],
+            &request(&["BTCUSDT"], 260)
+        )
+        .is_err());
     }
 
     async fn mock_klines(
@@ -427,6 +799,53 @@ mod tests {
         hits.fetch_add(1, Ordering::Relaxed);
         tokio::time::sleep(Duration::from_millis(20)).await;
         Json(vec![kline(1)])
+    }
+
+    async fn mock_historical_klines(
+        State(queries): State<Arc<Mutex<Vec<HashMap<String, String>>>>>,
+        Query(query): Query<HashMap<String, String>>,
+    ) -> Json<Vec<Vec<Value>>> {
+        queries.lock().unwrap().push(query);
+        Json(vec![kline_at(0, 3_599_999)])
+    }
+
+    async fn mock_exchange_error() -> axum::http::StatusCode {
+        axum::http::StatusCode::SERVICE_UNAVAILABLE
+    }
+
+    #[tokio::test]
+    async fn historical_service_sends_older_cursor_and_propagates_exchange_errors() {
+        let queries = Arc::new(Mutex::new(Vec::new()));
+        let app = Router::new()
+            .route("/klines", get(mock_historical_klines))
+            .with_state(Arc::clone(&queries));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let service = DailyCandleService::new(format!("http://{address}/klines")).unwrap();
+        let mut historical = request(&["BTCUSDT"], 10);
+        historical.interval = "1h".into();
+        historical.start_time_ms = Some(0);
+        historical.end_time_ms = Some(7_200_000);
+        historical.older_than_open_time_ms = Some(3_600_000);
+        let page = service.daily_candles(historical).await.unwrap();
+        assert_eq!(page.older_cursor_open_time_ms, None);
+        let query = queries.lock().unwrap()[0].clone();
+        assert_eq!(query.get("interval").map(String::as_str), Some("1h"));
+        assert_eq!(query.get("startTime").map(String::as_str), Some("0"));
+        assert_eq!(query.get("endTime").map(String::as_str), Some("3599999"));
+        server.abort();
+
+        let app = Router::new().route("/klines", get(mock_exchange_error));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let service = DailyCandleService::new(format!("http://{address}/klines")).unwrap();
+        assert!(service
+            .daily_candles(request(&["BTCUSDT"], 10))
+            .await
+            .is_err());
+        server.abort();
     }
 
     #[tokio::test]
@@ -449,7 +868,7 @@ mod tests {
         service.daily_candles(same).await.unwrap();
         assert_eq!(hits.load(Ordering::Relaxed), 1);
 
-        let slot = service.cache_slot("1d:260:BTCUSDT");
+        let slot = service.cache_slot("1d:260:None:None:None:BTCUSDT");
         slot.lock().await.as_mut().unwrap().cached_at = Instant::now() - CACHE_TTL;
         service
             .daily_candles(request(&["BTCUSDT"], 260))

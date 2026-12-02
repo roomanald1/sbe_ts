@@ -111,14 +111,6 @@ async fn execute_portfolio_hedge(
         .unwrap_or(0.0)
         .abs();
     let fill_rate = if quantity > 0.0 { (filled / quantity).clamp(0.0, 1.0) } else { 0.0 };
-    let hedge_cost_bps = average_price.map_or(0.0, |execution| {
-        let slippage = if side == "buy" {
-            (execution / price - 1.0) * 10_000.0
-        } else {
-            (1.0 - execution / price) * 10_000.0
-        };
-        slippage * filled * execution
-    });
     settings.execution_feedback_outbox.push(strategy::ExecutionOutcomeEvent {
         event_id: format!("portfolio-hedge:{timestamp}"),
         observed_at_ms: timestamp,
@@ -126,8 +118,13 @@ async fn execute_portfolio_hedge(
         order_type: "Ioc".into(),
         filled: filled > 0.0,
         fill_rate,
-        cost_notional: filled * average_price.unwrap_or(price),
-        all_in_cost_notional_bps: hedge_cost_bps,
+        // This route has no durable source quote identity or complete fee
+        // marker, so legacy cost slots must not claim inferred completeness.
+        cost_notional: 0.0,
+        all_in_cost_notional_bps: 0.0,
+        horizon_ms: Some(5_000),
+        horizon_status: Some(strategy::ExecutionOutcomeHorizonStatus::Unavailable),
+        ..Default::default()
     });
     let (realized_pnl, _) = if filled > 0.0 {
         average_price
@@ -232,6 +229,7 @@ fn new_portfolio_hedge_order(
         decision_bid: None,
         decision_ask: None,
         decision_mid: None,
+        decision_mark: None,
         submitted_limit_price: None,
         target_price: None,
         horizon_take_profit_percent: None,

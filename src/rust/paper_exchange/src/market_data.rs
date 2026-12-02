@@ -15,12 +15,12 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
-        Arc, RwLock,
+        Arc, Mutex as StdMutex, RwLock,
         atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, broadcast};
 
 const BOOK_DEPTH: usize = 7;
 const BOOK_MESSAGE_LENGTH: usize = 272;
@@ -143,6 +143,7 @@ impl BookSubscriptionState {
 
 pub struct MarketData {
     books: RwLock<HashMap<String, Arc<BookSnapshot>>>,
+    executable_mark_subscribers: StdMutex<HashMap<String, broadcast::Sender<serde_json::Value>>>,
     histories: Mutex<Histories>,
     subscriptions: Mutex<HashMap<String, Arc<BookSubscriptionState>>>,
     feed_client: Mutex<Option<Arc<Client>>>,
@@ -173,6 +174,7 @@ impl MarketData {
         let source_timestamp = now_ms().ok();
         let data = Arc::new(Self {
             books: RwLock::new(HashMap::new()),
+            executable_mark_subscribers: StdMutex::new(HashMap::new()),
             histories: Mutex::new(Histories::default()),
             subscriptions: Mutex::new(HashMap::new()),
             feed_client: Mutex::new(None),
@@ -287,6 +289,9 @@ impl MarketData {
                                             data.source_epoch.as_deref(),
                                             source_cursor,
                                         );
+                                        let mut live_mark = book.clone();
+                                        clear_book_source_identity(&mut live_mark);
+                                        data.publish_executable_mark(&symbol, &live_mark);
                                         data.record_executable_path_sample(&symbol, &book).await;
                                         let mut source_evidence_persisted = false;
                                         if let Some(sample) = book_history_sample(&book) {
@@ -329,7 +334,8 @@ impl MarketData {
                                         data.books
                                             .write()
                                             .unwrap_or_else(|p| p.into_inner())
-                                            .insert(symbol.clone(), Arc::new(book));
+                                            .insert(symbol.clone(), Arc::new(book.clone()));
+                                        data.publish_executable_mark(&symbol, &book);
                                         subscription
                                             .0
                                             .store(SUBSCRIPTION_ACTIVE, Ordering::Release);
@@ -459,6 +465,43 @@ impl MarketData {
             .unwrap_or_else(|p| p.into_inner())
             .get(symbol)
             .cloned()
+    }
+
+    pub async fn subscribe_executable_marks(
+        self: &Arc<Self>,
+        symbol: &str,
+    ) -> Result<broadcast::Receiver<serde_json::Value>> {
+        let symbol = symbol.to_ascii_uppercase();
+        anyhow::ensure!(valid_symbol(&symbol), "invalid market symbol");
+        self.ensure_book_subscription(&symbol).await?;
+        let mut subscribers = self
+            .executable_mark_subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let sender = subscribers
+            .entry(symbol.clone())
+            .or_insert_with(|| broadcast::channel(32).0)
+            .clone();
+        let receiver = sender.subscribe();
+        drop(subscribers);
+        if let Some(book) = self.book(&symbol) {
+            if let Some(mark) = executable_mark_json(&symbol, &book) {
+                let _ = sender.send(mark);
+            }
+        }
+        Ok(receiver)
+    }
+
+    fn publish_executable_mark(&self, symbol: &str, book: &BookSnapshot) {
+        let subscribers = self
+            .executable_mark_subscribers
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if let Some(sender) = subscribers.get(symbol) {
+            if let Some(mark) = executable_mark_json(symbol, book) {
+                let _ = sender.send(mark);
+            }
+        }
     }
 
     async fn latest_executable_book(&self, symbol: &str) -> Option<BookSnapshot> {
@@ -1109,6 +1152,33 @@ fn market_mark_snapshot(book: &BookSnapshot) -> MarketMarkSnapshot {
         source_cursor: book.source_cursor,
         source_record_id: book.source_record_id.clone(),
     }
+}
+
+fn executable_mark_json(symbol: &str, book: &BookSnapshot) -> Option<serde_json::Value> {
+    let bid = book.bids.first()?.price;
+    let ask = book.asks.first()?.price;
+    if !bid.is_finite() || bid <= 0.0 || !ask.is_finite() || ask < bid {
+        return None;
+    }
+    Some(serde_json::json!({
+        "symbol": symbol,
+        "bid": bid,
+        "ask": ask,
+        "mid": (bid + ask) / 2.0,
+        "worst_ask": book.asks.last().map(|level| level.price),
+        "updated_at_ms": book.updated_at_ms,
+        "source_system": "paper_exchange.market_data_cache",
+        "source_epoch": book.source_epoch,
+        "source_cursor": book.source_cursor,
+        "source_record_id": book.source_record_id,
+        "symbol_freshness": {
+            "contract_version": 1,
+            "scope": "symbol",
+            "state": "feed_update",
+            "max_age_ms": MARKET_MARK_FRESHNESS.as_millis() as u64,
+            "timestamp_field": "updated_at_ms"
+        }
+    }))
 }
 
 fn parse_held_symbols(input: Option<&str>) -> Result<Vec<String>, String> {

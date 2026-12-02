@@ -20,7 +20,7 @@ async fn submit_barrier_order(
                         .into(),
                 ));
             }
-            let mark = store.market_mark(&symbol).ok_or((
+            let mark = store.execution_market_mark(&symbol).ok_or((
                 StatusCode::SERVICE_UNAVAILABLE,
                 "Live book required to arm trailing stop".into(),
             ))?;

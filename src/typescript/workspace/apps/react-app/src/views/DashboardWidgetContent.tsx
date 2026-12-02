@@ -1,13 +1,10 @@
-import { memo, useCallback, type ReactNode } from 'react';
+import { memo, type ReactNode } from 'react';
 import type { Connection, ConnectionState, FeedSource } from '../connection';
 import type { PriceChanges } from '../price_change_data';
 import {
   UnavailableDashboardWidget,
   type DashboardWidget,
 } from '@workspace/ui-platform';
-import { SymbolPriceGrid } from './SymbolPriceGrid';
-import { SymbolPriceTable } from './SymbolPriceTable';
-import { PriceChangeChart } from './PriceChangeChart';
 import { Positions } from './Positions';
 import { Fills } from './Fills';
 import { Pnl } from './Pnl';
@@ -31,23 +28,11 @@ import { AutoTraderScouts } from './AutoTraderScouts';
 import { LearningScoutActivityWidget } from './LearningScoutActivityWidget';
 import { AutoTraderScoutReplay } from './AutoTraderScoutReplay';
 import { ExecutionFees } from './ExecutionFees';
-import { OrderBookPopup } from './OrderBookPopup';
-import { TradesView } from './TradesView';
 import { NewsTicker } from './NewsTicker';
-import { MarketLiquidity } from './MarketLiquidity';
 import { WalkForwardWidget } from './WalkForwardWidget';
-import {
-  BestSignalsView,
-  MissedOpportunityBandsView,
-  SignalHistoryView,
-  SignalPerformanceView,
-  SignalReplayWidget,
-  SkippedSignalAuditView,
-} from './SignalInfoViews';
 
 type Props = {
   widget: DashboardWidget;
-  symbol: string;
   prices: PriceChanges;
   connection: Connection;
   feedSource: FeedSource;
@@ -55,61 +40,12 @@ type Props = {
   selectionSymbols: string[];
   paused: boolean;
   onTrade: (symbol: string, side?: 'buy' | 'sell') => void;
-  onRangeOrders: (request: {
-    symbol: string;
-    lower: number;
-    upper: number;
-  }) => void;
-  onSymbolChange: (widgetId: string, symbol: string) => void;
 };
 
 function DashboardWidgetContentComponent(props: Props): ReactNode {
-  const {
-    widget,
-    symbol,
-    prices,
-    connection,
-    feedSource,
-    connectionState,
-    selectionSymbols,
-    paused,
-    onTrade,
-    onRangeOrders,
-    onSymbolChange,
-  } = props;
-  const updateSymbol = useCallback(
-    (value: string) => onSymbolChange(widget.id, value),
-    [onSymbolChange, widget.id],
-  );
+  const { widget, prices, connection, selectionSymbols, paused, onTrade } =
+    props;
   switch (widget.type) {
-    case 'grid':
-      return (
-        <SymbolPriceGrid
-          ticks={prices.ticks}
-          feedSource={feedSource}
-          compact
-          onSelectSymbol={onTrade}
-        />
-      );
-    case 'table':
-      return (
-        <SymbolPriceTable
-          ticks={prices.ticks}
-          histories={prices.histories}
-          state={connectionState}
-          onSelectSymbol={onTrade}
-        />
-      );
-    case 'chart':
-      return (
-        <PriceChangeChart
-          changes={prices}
-          selectedSymbol={symbol}
-          onSymbolChange={updateSymbol}
-          showSymbolSelector
-          onTrade={(side) => symbol && onTrade(symbol, side)}
-        />
-      );
     case 'positions':
       return (
         <Positions
@@ -178,98 +114,14 @@ function DashboardWidgetContentComponent(props: Props): ReactNode {
       return <ExecutionFees />;
     case 'walk-forward':
       return <WalkForwardWidget />;
-    case 'trades':
-      return feedSource === 'okx' ? (
-        <TradesView
-          streamKey={widget.id}
-          symbol={symbol}
-          symbols={selectionSymbols}
-          onSymbolChange={updateSymbol}
-          connection={connection}
-          paused={paused}
-        />
-      ) : (
-        <UnavailableFeed
-          label="Recent trades"
-          message="Recent trade data is available with the OKX feed."
-        />
-      );
-    case 'liquidity':
-      return feedSource === 'okx' ? (
-        <MarketLiquidity
-          streamKey={widget.id}
-          symbol={symbol}
-          symbols={selectionSymbols}
-          onSymbolChange={updateSymbol}
-          connection={connection}
-          paused={paused}
-        />
-      ) : (
-        <UnavailableFeed
-          label="Market liquidity"
-          message="Market liquidity indicators are available with the OKX feed."
-        />
-      );
-    case 'signals':
-      return (
-        <BestSignalsView
-          onTradeSymbol={onTrade}
-          onRangeOrders={onRangeOrders}
-        />
-      );
     case 'news':
       return <NewsTicker streamKey={widget.id} />;
-    case 'signal-history':
-      return <SignalHistoryView paused={paused} onTradeSymbol={onTrade} />;
-    case 'signal-replay':
-      return <SignalReplayWidget paused={paused} />;
-    case 'signal-performance':
-      return <SignalPerformanceView paused={paused} onTradeSymbol={onTrade} />;
-    case 'missed-opportunity-bands':
-      return <MissedOpportunityBandsView paused={paused} />;
-    case 'skipped-signal-audit':
-      return <SkippedSignalAuditView paused={paused} />;
-    case 'book':
-      return feedSource === 'okx' ? (
-        <OrderBookPopup
-          streamKey={widget.id}
-          mode="view"
-          symbol={symbol}
-          symbols={selectionSymbols}
-          onSymbolChange={updateSymbol}
-          showSymbolSelector
-          onTrade={onTrade}
-          connection={connection}
-        />
-      ) : (
-        <UnavailableFeed
-          label="Order book"
-          message="Order book depth is available with the OKX feed."
-        />
-      );
     default:
       return <UnavailableDashboardWidget type={widget.type} />;
   }
 }
 
-function UnavailableFeed({
-  label,
-  message,
-}: {
-  label: string;
-  message: string;
-}) {
-  return (
-    <section className="feed-section" aria-label={label}>
-      <div className="book-popup-message">{message}</div>
-    </section>
-  );
-}
-
 const priceDrivenWidgets = new Set<DashboardWidget['type']>([
-  'grid',
-  'table',
-  'chart',
   'close-insights',
   'auto-trader-outcomes',
   'auto-trader-live-positions',
@@ -280,15 +132,12 @@ export const DashboardWidgetContent = memo(
   DashboardWidgetContentComponent,
   (previous, next) =>
     previous.widget === next.widget &&
-    previous.symbol === next.symbol &&
     previous.connection === next.connection &&
     previous.feedSource === next.feedSource &&
     previous.connectionState === next.connectionState &&
     previous.selectionSymbols === next.selectionSymbols &&
     previous.paused === next.paused &&
     previous.onTrade === next.onTrade &&
-    previous.onRangeOrders === next.onRangeOrders &&
-    previous.onSymbolChange === next.onSymbolChange &&
     (!priceDrivenWidgets.has(next.widget.type) ||
       previous.prices === next.prices),
 );

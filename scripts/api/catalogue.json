@@ -20,8 +20,6 @@
     "trade-price-path": "/positions/auto-trader/trade-price-path"
   },
   "insights": {
-    "dashboard": "/signals/dashboard",
-    "best": "/signals/best",
     "decision-quality": "/signals/auto-trader-decision-quality",
     "execution-quality": "/signals/auto-trader-execution-quality",
     "auto-trader-audit": "/signals/auto-trader-audit",
@@ -45,6 +43,7 @@
   "paper_exchange": {
     "financial-evidence": "/internal/financial/evidence",
     "market-mark": "/internal/market-mark",
-    "market-mark-evidence": "/internal/market-mark-evidence"
+    "market-mark-evidence": "/internal/market-mark-evidence",
+    "match-evidence-ledger": "/internal/orders/match/ledger"
   }
 }

@@ -559,7 +559,7 @@ describe('DecisionFunnelPanel', () => {
     );
     assert.match(
       cycleMarkup,
-      /stage populations may be non-monotonic and the source contract establishes no shared denominator/,
+      /Counts are independent stage reports; no conversion is inferred/,
     );
     const persistedMarkup = render('auto_trader', '24h');
     assert.match(
@@ -1060,7 +1060,7 @@ describe('DecisionFunnelPanel', () => {
     assert.match(staleMarkup, /Stale persisted watermark/);
   });
 
-  it('renders a compact per-cycle funnel with explicit denominator and attribution limits', () => {
+  it('renders a compact cumulative funnel with source attribution details', () => {
     const markup = renderToStaticMarkup(
       createElement(DecisionFunnelPanel, {
         nowMs: 1_800_000_000_000,
@@ -1116,15 +1116,15 @@ describe('DecisionFunnelPanel', () => {
       /class="operator-panel__body operator-panel__body--flow"/,
     );
     const headlineMetrics = markup.match(
-      /<dl class="operator-metrics" aria-label="Latest cycle summary">([\s\S]*?)<\/dl>/,
+      /<dl class="operator-metrics" aria-label="Cumulative retained cycle totals">([\s\S]*?)<\/dl>/,
     )?.[1];
     assert.match(
       headlineMetrics ?? '',
-      /Raw signals[\s\S]*Fresh directional[\s\S]*Eligible \(measured\)[\s\S]*Selected[\s\S]*Submitted/,
+      /Raw signals[\s\S]*Fresh directional[\s\S]*Eligible \(reported\)[\s\S]*Selected[\s\S]*Submitted/,
     );
     assert.match(
       markup,
-      /Range 1 · 1\/1 retained · retention metadata unavailable/,
+      /Totals across 1\/1 retained reports · retention metadata unavailable/,
     );
     assert.match(markup, /partial; 2 retained of 3 observed; truncated/);
     assert.match(markup, /Raw signals[\s\S]*?2/);
@@ -1135,19 +1135,12 @@ describe('DecisionFunnelPanel', () => {
     assert.match(markup, /Risk\/capital eligibility[\s\S]*?Unavailable/);
     assert.match(markup, /Reconciled trade outcomes[\s\S]*?Unavailable/);
     assert.match(markup, /Eligible[\s\S]*?2/);
-    assert.match(markup, /<th scope="col">Conversion<\/th>/);
     assert.match(
       markup,
-      /Conversion is unavailable across these independently reported stage populations/,
+      /<summary>Latest-cycle definitions and execution detail<\/summary>/,
     );
-    assert.equal(
-      (
-        markup.match(
-          /aria-label="Unavailable: source populations are not reconciled"/g,
-        ) ?? []
-      ).length,
-      20,
-    );
+    assert.match(markup, /<th scope="col">Total<\/th>/);
+    assert.match(markup, /Most common blocker[\s\S]*market data stale/);
     assert.doesNotMatch(markup, /No common opportunity denominator/);
     assert.match(
       markup,
@@ -1157,7 +1150,7 @@ describe('DecisionFunnelPanel', () => {
       markup,
       /Not measured by this AutoTrader source; emitted candidate counts are not total evaluations/,
     );
-    assert.match(markup, /Cycle-level blocker[\s\S]*?capital unavailable/);
+    assert.match(markup, /Most common blocker[\s\S]*market data stale/);
     assert.doesNotMatch(markup, /<th[^>]*>cycle-42<\/th>/);
     assert.match(markup, /Cycle identity<\/dt><dd>cycle-42/);
     assert.match(markup, /BTC-USDT · trend-50-200/);
@@ -1198,7 +1191,7 @@ describe('DecisionFunnelPanel', () => {
     assert.match(unavailable, /Fresh directional[\s\S]*?—/);
     assert.match(
       unavailable,
-      /Range 0 · 0\/0 retained · retention metadata unavailable/,
+      /Totals across 0\/0 retained reports · retention metadata unavailable/,
     );
   });
 
@@ -1852,7 +1845,7 @@ describe('DecisionFunnelPanel', () => {
         },
       }),
     );
-    assert.match(markup, /Eligible \(measured\)[\s\S]*?—/);
+    assert.match(markup, /Eligible \(reported\)[\s\S]*?—/);
     assert.match(markup, /Eligible candidates[\s\S]*?Unmeasured/);
     assert.match(markup, /1 cycle reports retained locally from 2 API reports/);
     assert.match(markup, /maximum 100, observed 2; no time-window guarantee/);
@@ -1900,7 +1893,7 @@ describe('DecisionFunnelPanel', () => {
               decisionId: 'decision-c',
               symbol: 'ETH-USDT',
               strategy: 'momentum',
-              stage: 'rejected',
+              stage: 'prepared_candidate',
               observed: {},
               required: {},
               checks: {},
@@ -1918,9 +1911,9 @@ describe('DecisionFunnelPanel', () => {
       markup,
       /aria-label="Symbol and strategy eligibility heatmap"/,
     );
-    assert.match(markup, /50% · 1\/2/);
+    assert.match(markup, /1\/2/);
     assert.match(markup, /data-eligibility="unknown"/);
-    assert.match(markup, /Unknown classifications are excluded/);
+    assert.match(markup, /no classifiable records/);
     assert.match(markup, /Exploratory/);
     assert.doesNotMatch(markup, /100% · 1\/1/);
   });
@@ -2050,8 +2043,8 @@ describe('DecisionFunnelPanel', () => {
       eligibilityMode: 'strictEligibility',
       sourceMode: 'auto_trader',
       timeRange: '24h',
-      symbolFilter: '',
-      strategyFilter: '',
+      symbolFilter: 'BTC-USDT',
+      strategyFilter: 'live-momentum',
       profileIdFilter: 'profile-kept',
       policyFilter: 'strict',
       cycleFilter: selectedCycle.cycleId,
@@ -2074,14 +2067,194 @@ describe('DecisionFunnelPanel', () => {
         /data-drill-symbol="BTC-USDT" data-drill-strategy="live-momentum"/,
         `${dimension} heatmap should expose the exact observed pair`,
       );
-      assert.match(markup, /100% · 1\/1/);
+      assert.match(
+        markup,
+        /data-drill-symbol="ETH-USDT" data-drill-strategy="live-momentum"/,
+        `${dimension} heatmap should keep other symbols visible despite funnel filters`,
+      );
+      assert.match(
+        markup,
+        /data-drill-symbol="BTC-USDT" data-drill-strategy="live-order-book"/,
+        `${dimension} heatmap should keep other strategies visible despite funnel filters`,
+      );
+      assert.doesNotMatch(markup, /aria-label="Filter by symbol"/);
+      assert.doesNotMatch(markup, /aria-label="Filter by strategy"/);
+      assert.match(markup, /0\/1/);
       assert.match(markup, /aria-disabled="true"/);
-      assert.match(markup, /unknown symbol or strategy key and cannot drill/i);
+      assert.match(
+        markup,
+        /This cell cannot drill into an exact candidate population/i,
+      );
       assert.doesNotMatch(markup, /data-drill-symbol="Unknown symbol"/);
       assert.doesNotMatch(markup, /wrong-profile-btc-momentum/);
       assert.doesNotMatch(markup, /wrong-policy-btc-momentum/);
       assert.doesNotMatch(markup, /older-cycle-btc-momentum/);
     }
+
+    const latestCycleHeatmap = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [olderCycle, selectedCycle],
+        nowMs: selectedCycle.timestampMs,
+        viewState: {
+          ...commonViewState,
+          timeRange: 'latest',
+          cycleFilter: 'all',
+        },
+        onSetSymbolFilter: () => {},
+        onSetStrategyFilter: () => {},
+        onSetTab: () => {},
+      }),
+    );
+    assert.match(
+      latestCycleHeatmap,
+      /All 2 retained reports; top totals use the same scope\./,
+    );
+    assert.match(
+      latestCycleHeatmap,
+      /data-drill-symbol="BTC-USDT" data-drill-strategy="live-momentum"/,
+      'latest-cycle mode keeps the historical symbol/strategy pair in the matrix',
+    );
+    assert.match(latestCycleHeatmap, /0\/2/);
+  });
+
+  it('shows retained-cycle totals and candidate counts when eligibility is unclassified', () => {
+    const candidate = {
+      decisionId: 'candidate-1',
+      symbol: 'BTC-USDT',
+      strategy: 'live-momentum',
+      profileId: 'profile-1',
+      stage: 'strategy_candidate',
+      observed: {},
+      required: {},
+      checks: {},
+      evidenceContract: null,
+      reasons: [],
+      selectionMode: 'strict',
+    } satisfies NonNullable<FunnelCycle['candidateDetails']>[number];
+    const olderCycle = {
+      ...cycle([candidate]),
+      cycleId: 'cycle-older',
+      timestampMs: 1_799_999_000_000,
+      rawSignalCount: 3,
+      freshDirectionalCandidateCount: 2,
+      eligibleCandidateCount: 4,
+      selectedCandidateCount: 2,
+      submittedOrderCount: 2,
+    };
+    const latestCycle = {
+      ...cycle([candidate]),
+      cycleId: 'cycle-latest',
+      rawSignalCount: 2,
+      freshDirectionalCandidateCount: 1,
+      eligibleCandidateCount: 2,
+      selectedCandidateCount: 1,
+      submittedOrderCount: 1,
+    };
+    const markup = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [olderCycle, latestCycle],
+        nowMs: latestCycle.timestampMs,
+        viewState: {
+          tab: 'heatmap',
+          dimension: 'strategy',
+          eligibilityMode: 'strictEligibility',
+          sourceMode: 'auto_trader',
+          timeRange: 'latest',
+          symbolFilter: '',
+          strategyFilter: '',
+          profileIdFilter: '',
+          policyFilter: 'all',
+          cycleFilter: 'all',
+          selectedStage: null,
+        },
+      }),
+    );
+
+    assert.match(
+      markup,
+      /aria-label="Cumulative retained cycle totals"[\s\S]*Raw signals[\s\S]*?>5</,
+    );
+    assert.match(markup, /Fresh directional[\s\S]*?>3</);
+    assert.match(markup, /Eligible \(reported\)[\s\S]*?>6</);
+    assert.match(markup, /Selected[\s\S]*?>3</);
+    assert.match(markup, /Submitted[\s\S]*?>3</);
+    assert.match(markup, /Stage totals sum 2 retained cycle reports/);
+    assert.match(
+      markup,
+      /title="0 blocked \/ 0 classified; 2 unclassified of 2 candidate records/,
+    );
+  });
+
+  it('colors retained strategy cells by cumulative block status and names the dominant blocker', () => {
+    const blockedBtc = {
+      decisionId: 'btc-block-1',
+      symbol: 'BTC-USDT',
+      strategy: 'trend-50-200',
+      profileId: 'profile-1',
+      stage: 'strategy_rejected',
+      observed: {},
+      required: {},
+      checks: {},
+      evidenceContract: null,
+      reasons: ['BTC close below SMA200'],
+      selectionMode: 'strict',
+      strictEligibility: true,
+    } satisfies NonNullable<FunnelCycle['candidateDetails']>[number];
+    const blockedEth = {
+      ...blockedBtc,
+      decisionId: 'eth-block-1',
+      symbol: 'ETH-USDT',
+      reasons: ['No walk-forward edge'],
+    };
+    const progressedEth = {
+      ...blockedBtc,
+      decisionId: 'eth-selected',
+      symbol: 'ETH-USDT',
+      stage: 'selected',
+      reasons: [],
+    };
+    const earlier = {
+      ...cycle([blockedBtc]),
+      cycleId: 'cycle-older',
+      timestampMs: 1_799_999_000_000,
+    };
+    const latest = {
+      ...cycle([blockedBtc, blockedEth, progressedEth]),
+      cycleId: 'cycle-latest',
+    };
+    const markup = renderToStaticMarkup(
+      createElement(DecisionFunnelPanel, {
+        cycles: [earlier, latest],
+        nowMs: latest.timestampMs,
+        viewState: {
+          tab: 'heatmap',
+          dimension: 'strategy',
+          eligibilityMode: 'strictEligibility',
+          sourceMode: 'auto_trader',
+          timeRange: 'latest',
+          symbolFilter: '',
+          strategyFilter: '',
+          profileIdFilter: '',
+          policyFilter: 'all',
+          cycleFilter: 'all',
+          selectedStage: null,
+        },
+        onSetSymbolFilter: () => {},
+        onSetStrategyFilter: () => {},
+        onSetTab: () => {},
+      }),
+    );
+
+    assert.match(markup, /All 2 retained reports/);
+    assert.match(
+      markup,
+      /aria-label="Cumulative retained cycle totals"[\s\S]*Raw signals[\s\S]*?>4</,
+    );
+    assert.match(markup, /data-eligibility="blocked"/);
+    assert.match(markup, /data-eligibility="mixed"/);
+    assert.match(markup, /Dominant blocker/);
+    assert.match(markup, /BTC close below SMA200 · 2/);
+    assert.match(markup, /2 blocked \/ 2 classified/);
   });
 
   it('drills only exact source-backed keys and preserves unrelated funnel filters', () => {

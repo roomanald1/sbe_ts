@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef } from 'react';
+import { memo, useEffect, useMemo, useRef } from 'react';
 import { createPortal } from 'react-dom';
 import { AgGridReact } from 'ag-grid-react';
 import {
@@ -25,13 +25,14 @@ import {
 import { FeedToolbar } from './FeedToolbar';
 import {
   AutoTraderDiagnosticsModel,
+  candidateBlockerLabel,
+  candidateFunnelDisposition,
   candidateDetailsForReportedStage,
   candidateFunnelRecords,
   filterCandidateFunnelRecords,
   groupCandidateFunnelRecords,
   STRATEGY_REJECTION_AUDIT_LIMIT,
   STRATEGY_REJECTION_AUDIT_PAGE_SIZE,
-  type FunnelCandidate,
   type DecisionFunnelViewState,
   type FunnelCycle,
   type CandidateFunnelRecord,
@@ -677,7 +678,6 @@ const activityOrderFilterByStage: Record<string, ActivityOrderFilter> = {
   'Signal-purpose partial fills': 'partial',
   'Signal-purpose terminal unfilled': 'terminal_unfilled',
 };
-
 function activityOrderFilterLabel(filter: ActivityOrderFilter): string {
   switch (filter) {
     case 'signal':
@@ -1530,7 +1530,7 @@ export function drillCandidateHeatmapCell(
   return true;
 }
 
-export function DecisionFunnelPanel({
+function DecisionFunnelPanelContent({
   cycles,
   availableFromApiCount = cycles.length,
   displayedCycleCount = cycles.length,
@@ -1716,6 +1716,49 @@ export function DecisionFunnelPanel({
       ? orderedCycles
       : orderedCycles.filter((cycle) => cycle.cycleId === cycleFilter);
   const funnelCycle = selectedCycles.at(-1);
+  const cumulativeCycles =
+    timeRange === 'latest' && cycleFilter === 'all'
+      ? [...cycles]
+      : selectedCycles;
+  const sumCycleCount = (
+    valueFor: (cycle: FunnelCycle) => number | null | undefined,
+  ): number | null => {
+    if (cumulativeCycles.length === 0) return null;
+    let total = 0;
+    for (const cycle of cumulativeCycles) {
+      const value = valueFor(cycle);
+      if (
+        typeof value !== 'number' ||
+        !Number.isSafeInteger(value) ||
+        value < 0
+      )
+        return null;
+      total += value;
+    }
+    return total;
+  };
+  const cumulativeRawSignals = sumCycleCount((cycle) => cycle.rawSignalCount);
+  const cumulativeAllowedSignals = sumCycleCount(
+    (cycle) => cycle.allowedSignalCount,
+  );
+  const cumulativeStrategyCandidates = sumCycleCount(
+    (cycle) => cycle.strategyCandidateCount,
+  );
+  const cumulativeFreshDirectional = sumCycleCount(
+    (cycle) => cycle.freshDirectionalCandidateCount,
+  );
+  const cumulativeEligible = sumCycleCount(
+    (cycle) => cycle.eligibleCandidateCount,
+  );
+  const cumulativeSelected = sumCycleCount(
+    (cycle) => cycle.selectedCandidateCount,
+  );
+  const cumulativeOrderAttempts = sumCycleCount(
+    (cycle) => cycle.orderAttemptCount,
+  );
+  const cumulativeSubmitted = sumCycleCount(
+    (cycle) => cycle.submittedOrderCount,
+  );
   const records = filterCandidateFunnelRecords(allRecords, {
     symbolFilter,
     strategyFilter,
@@ -1731,11 +1774,9 @@ export function DecisionFunnelPanel({
   const rangeScopeNote =
     timeRange === 'latest'
       ? cycleFilter === 'all'
-        ? 'Latest cycle selection · stage counts below apply to that one report.'
-        : 'Selected cycle · stage counts below apply to that one report.'
-      : cycleFilter === 'all'
-        ? `Selected ${timeRange} window · ${rangeCycles.length} retained cycle reports fall in range. The stage table shows only the latest report; the expanded per-cycle table lists each retained report separately. This is not a full-window aggregate; source history is count-bounded and has no time-window completeness guarantee.`
-        : `Selected ${timeRange} window · ${rangeCycles.length} retained cycle reports fall in range. The stage table shows only the selected report. This is not a full-window aggregate; source history is count-bounded and has no time-window completeness guarantee.`;
+        ? `Latest cycle: ${asOf}.`
+        : `Selected cycle ${asOf}.`
+      : `Selected ${timeRange} · ${rangeCycles.length} retained reports.`;
   const metricValue = (value: number | null | undefined) =>
     typeof value === 'number' && Number.isFinite(value)
       ? value.toLocaleString()
@@ -1750,36 +1791,24 @@ export function DecisionFunnelPanel({
     sourceMode === 'auto_trader'
       ? [
           {
-            label: 'Market events',
-            value: 'Unavailable',
-            detail:
-              'Not measured by this AutoTrader source; raw signals are not market-event totals.',
-          },
-          {
             label: 'Raw signals',
-            value: metricValue(funnelCycle?.rawSignalCount),
-          },
-          {
-            label: 'Strategy evaluations',
-            value: 'Unavailable',
-            detail:
-              'Not measured by this AutoTrader source; emitted candidate counts are not total evaluations.',
+            value: metricValue(cumulativeRawSignals),
           },
           {
             label: 'Fresh directional',
-            value: metricValue(funnelCycle?.freshDirectionalCandidateCount),
+            value: metricValue(cumulativeFreshDirectional),
           },
           {
-            label: 'Eligible (measured)',
-            value: metricValue(funnelCycle?.eligibleCandidateCount),
+            label: 'Eligible (reported)',
+            value: metricValue(cumulativeEligible),
           },
           {
             label: 'Selected',
-            value: metricValue(funnelCycle?.selectedCandidateCount),
+            value: metricValue(cumulativeSelected),
           },
           {
             label: 'Submitted',
-            value: metricValue(funnelCycle?.submittedOrderCount),
+            value: metricValue(cumulativeSubmitted),
           },
         ]
       : [
@@ -1806,12 +1835,23 @@ export function DecisionFunnelPanel({
               'At least one per-source population is incomplete or truncated',
           },
         ];
-  const candidateGroups = groupCandidateFunnelRecords(
-    records,
-    dimension === 'pair' ? 'symbol_strategy' : dimension,
-  );
+  const heatmapCycles =
+    timeRange === 'latest' ? [...cycles] : [...orderedCycles];
+  const heatmapSourceRecords = candidateFunnelRecords(heatmapCycles);
+  const heatmapRecords = filterCandidateFunnelRecords(heatmapSourceRecords, {
+    // Symbol and strategy are the matrix axes. Their single-select funnel
+    // filters must not collapse the heatmap to one row and column.
+    symbolFilter: '',
+    strategyFilter: '',
+    profileIdFilter,
+    policyFilter,
+  }).filter(({ cycleId }) => cycleFilter === 'all' || cycleId === cycleFilter);
+  const heatmapScopeNote =
+    timeRange === 'latest' && cycleFilter === 'all'
+      ? `All ${heatmapCycles.length} retained reports; top totals use the same scope.`
+      : `Heatmap uses ${heatmapRecords.length ? new Set(heatmapRecords.map(({ cycleId }) => cycleId)).size : 0} retained cycles in the selected time and cycle scope.`;
   const candidatePairGroups = groupCandidateFunnelRecords(
-    records,
+    heatmapRecords,
     'symbol_strategy',
   );
   const pairGroupsByKeys = new Map(
@@ -1838,31 +1878,69 @@ export function DecisionFunnelPanel({
     candidatePairGroups.map((group) => group.strategy),
     'Unknown strategy',
   );
-  const eligibility = (group: CandidateFunnelRecord[]) => {
-    const classified = group.filter(
-      ({ candidate }) => candidate[eligibilityMode] != null,
-    );
-    const eligible = classified.filter(
-      ({ candidate }) => candidate[eligibilityMode] === true,
-    ).length;
-    const count = classified.length;
-    return {
-      eligible,
-      count,
-      label:
-        count === 0
-          ? '—'
-          : `${Math.round((eligible / count) * 100)}% · ${eligible}/${count}`,
-      tone:
-        count === 0
+  const heatmapStats = (group: CandidateFunnelRecord[]) => {
+    let blocked = 0;
+    let notBlocked = 0;
+    let unknown = 0;
+    const blockerCounts = new Map<string, number>();
+    for (const { candidate } of group) {
+      const disposition = candidateFunnelDisposition(
+        candidate,
+        eligibilityMode,
+      );
+      if (disposition === 'blocked') {
+        blocked += 1;
+        const blocker = candidateBlockerLabel(candidate);
+        if (blocker)
+          blockerCounts.set(blocker, (blockerCounts.get(blocker) ?? 0) + 1);
+      } else if (disposition === 'not_blocked') {
+        notBlocked += 1;
+      } else {
+        unknown += 1;
+      }
+    }
+    const classified = blocked + notBlocked;
+    const dominantBlocker = [...blockerCounts.entries()].sort(
+      ([left, leftCount], [right, rightCount]) =>
+        rightCount - leftCount || left.localeCompare(right),
+    )[0];
+    const tone =
+      group.length === 0
+        ? 'empty'
+        : classified === 0
           ? 'unknown'
-          : eligible === count
-            ? 'eligible'
-            : eligible === 0
+          : unknown > 0
+            ? 'partial'
+            : blocked === classified
               ? 'blocked'
-              : 'mixed',
+              : blocked === 0
+                ? 'eligible'
+                : 'mixed';
+    return {
+      total: group.length,
+      blocked,
+      notBlocked,
+      unknown,
+      classified,
+      tone,
+      label:
+        group.length === 0
+          ? '—'
+          : classified === 0
+            ? '?'
+            : `${blocked}/${classified}`,
+      dominantBlocker: dominantBlocker?.[0] ?? null,
+      dominantBlockerCount: dominantBlocker?.[1] ?? 0,
     };
   };
+  const retainedBlockageStats = heatmapStats(heatmapRecords);
+  const retainedDominantBlocker =
+    retainedBlockageStats.dominantBlocker ??
+    (retainedBlockageStats.blocked > 0
+      ? 'Blocked candidates; reason unavailable'
+      : retainedBlockageStats.unknown > 0
+        ? 'Blocker attribution unknown'
+        : 'No blocked candidates reported');
   const failedMeasurements = new Map<string, number>();
   const reasonMentions = new Map<string, number>();
   for (const { candidate } of records) {
@@ -1894,8 +1972,54 @@ export function DecisionFunnelPanel({
         right.count - left.count || left.label.localeCompare(right.label),
     )
     .slice(0, 6);
-  const candidateDetails = (funnelCycle?.candidateDetails ??
-    []) as FunnelCandidate[];
+  const stageSummaryRows: Array<
+    [string, number | string | null | undefined, string]
+  > =
+    funnelCycle && sourceMode === 'auto_trader'
+      ? [
+          [
+            'Raw signals',
+            cumulativeRawSignals,
+            'Sum of producer-reported raw-signal counts across retained cycle reports.',
+          ],
+          [
+            'Allowed signals',
+            cumulativeAllowedSignals,
+            'Sum of producer-reported allowed-signal counts across retained cycle reports.',
+          ],
+          [
+            'Strategy candidates',
+            cumulativeStrategyCandidates,
+            'Sum of producer-reported strategy-candidate counts across retained cycle reports.',
+          ],
+          [
+            'Fresh directional',
+            cumulativeFreshDirectional,
+            'Sum of producer-reported fresh directional candidate counts.',
+          ],
+          [
+            'Eligible candidates',
+            cumulativeEligible,
+            'Sum of producer-reported eligible-candidate counts; unavailable if any report omitted the count.',
+          ],
+          [
+            'Selected',
+            cumulativeSelected,
+            'Sum of producer-reported selected-candidate counts.',
+          ],
+          [
+            'Order attempts',
+            cumulativeOrderAttempts,
+            'Sum of producer-reported entry order attempts.',
+          ],
+          [
+            'Submitted',
+            cumulativeSubmitted,
+            'Sum of producer-reported submitted-order counts.',
+          ],
+        ]
+      : [];
+  const candidateDetails = funnelCycle?.candidateDetails ?? [];
   const coverageIsComplete =
     funnelCycle?.candidateCoverage?.state === 'complete' &&
     funnelCycle.candidateCoverage.truncated === false &&
@@ -1930,7 +2054,7 @@ export function DecisionFunnelPanel({
           [
             'Raw signals',
             funnelCycle.rawSignalCount,
-            'Producer-reported raw signals in this cycle.',
+            'Producer-reported raw signals in the latest cycle.',
           ],
           [
             'Strategy evaluations',
@@ -1940,7 +2064,7 @@ export function DecisionFunnelPanel({
           [
             'Allowed signals',
             funnelCycle.allowedSignalCount,
-            'Producer-reported signals allowed into the AutoTrader strategy path.',
+            'Producer-reported signals allowed into the strategy path.',
           ],
           [
             'Strategy candidates',
@@ -1955,22 +2079,22 @@ export function DecisionFunnelPanel({
           [
             'Eligible candidates',
             funnelCycle.eligibleCandidateCount,
-            `Exact selection-stage eligible count when measured; otherwise unmeasured. Retention: ${retentionNote}.`,
+            `Unmeasured if omitted by the source. ${retentionNote}.`,
           ],
           [
             'Strict-eligible candidates',
             explicitEligibilityCount('strictEligibility'),
-            `Explicit true values only when candidate coverage is complete. Coverage: ${funnelCycle.candidateCoverage?.state ?? 'unavailable'}; ${funnelCycle.candidateCoverage?.retained ?? 0}/${funnelCycle.candidateCoverage?.observed ?? 'unknown'} retained; truncated=${String(funnelCycle.candidateCoverage?.truncated ?? 'unknown')}.`,
+            `Explicit classifications only with complete candidate coverage (${funnelCycle.candidateCoverage?.retained ?? 0}/${funnelCycle.candidateCoverage?.observed ?? 'unknown'} retained).`,
           ],
           [
             'Exploratory-eligible candidates',
             explicitEligibilityCount('exploratoryEligibility'),
-            `Explicit true values only when candidate coverage is complete. Coverage: ${funnelCycle.candidateCoverage?.state ?? 'unavailable'}; ${funnelCycle.candidateCoverage?.retained ?? 0}/${funnelCycle.candidateCoverage?.observed ?? 'unknown'} retained; truncated=${String(funnelCycle.candidateCoverage?.truncated ?? 'unknown')}.`,
+            `Explicit classifications only with complete candidate coverage (${funnelCycle.candidateCoverage?.retained ?? 0}/${funnelCycle.candidateCoverage?.observed ?? 'unknown'} retained).`,
           ],
           [
             'Risk/capital eligibility',
             'Unavailable',
-            `No exact risk/capital eligibility counter or candidate boolean exists in this DTO. Coverage: ${funnelCycle.candidateCoverage?.state ?? 'unavailable'}; ${funnelCycle.candidateCoverage?.retained ?? 0}/${funnelCycle.candidateCoverage?.observed ?? 'unknown'} retained; truncated=${String(funnelCycle.candidateCoverage?.truncated ?? 'unknown')}.`,
+            'No exact risk/capital eligibility counter is present in this source.',
           ],
           [
             'Selected',
@@ -1985,43 +2109,43 @@ export function DecisionFunnelPanel({
           [
             'Submitted',
             funnelCycle.submittedOrderCount,
-            'Entry-cycle producer submitted-order count; separate from AutoTrader activity order rows below.',
+            'Entry-cycle producer submitted-order count.',
           ],
           [
             'Signal-purpose activity order rows',
             activityOrderValue(activityOrders?.signalOrderRowCount ?? 0),
-            `AutoTrader activity source · ${activityOrders?.selectedRange ?? 'selected range'}; ${activityOrders?.returnedRowCount ?? 0} rows returned, row cap unknown and coverage unknown. Not reconciled to this cycle count.`,
+            `Activity source · ${activityOrders?.selectedRange ?? 'selected range'}; coverage unknown. Not reconciled to this cycle count.`,
           ],
           [
             'Signal-purpose filled orders',
             activityOrderValue(activityOrders?.signalFilledOrderCount ?? 0),
-            'AutoTrader activity signal-purpose rows classified by the shared execution outcome helper.',
+            'Activity rows classified as filled.',
           ],
           [
             'Signal-purpose partial fills',
             activityOrderValue(
               activityOrders?.signalPartialFillOrderCount ?? 0,
             ),
-            'AutoTrader activity signal-purpose rows classified by the shared execution outcome helper.',
+            'Activity rows classified as partially filled.',
           ],
           [
             'Signal-purpose terminal unfilled',
             activityOrderValue(
               activityOrders?.signalTerminalUnfilledOrderCount ?? 0,
             ),
-            'AutoTrader activity signal-purpose rows classified by the shared execution outcome helper.',
+            'Activity rows classified as terminal unfilled.',
           ],
           [
             'Closed outcome counters · today',
             downstreamRuntime?.autoTraderActivity.closedOutcomeCounts
               ? `${metricValue(downstreamRuntime.autoTraderActivity.closedOutcomeCounts.wins)} wins / ${metricValue(downstreamRuntime.autoTraderActivity.closedOutcomeCounts.losses)} losses / ${metricValue(downstreamRuntime.autoTraderActivity.closedOutcomeCounts.flat)} flat`
               : 'Unavailable',
-            "Today's audit-eligible AutoTrader activity outcome counters; not a cycle-stage denominator or reconciliation result.",
+            'Activity counters; not a cycle-stage denominator.',
           ],
           [
             'Reconciled trade outcomes',
             'Unavailable',
-            'No authoritative reconciled outcome population is joined to this funnel source.',
+            'No authoritative reconciled outcome population is joined to this source.',
           ],
           [
             'Fill confirmation',
@@ -2030,7 +2154,7 @@ export function DecisionFunnelPanel({
               : funnelCycle.fillConfirmed
                 ? 'Confirmed'
                 : 'Not confirmed',
-            'Cycle-level fill confirmation only; distinct from per-order activity counts above.',
+            'Cycle-level confirmation; distinct from per-order activity counts.',
           ],
         ]
       : [];
@@ -2040,8 +2164,8 @@ export function DecisionFunnelPanel({
   const coverage = funnelCycle?.candidateCoverage;
   const historyNote =
     historyRetention?.basis === 'bounded_cycle_count'
-      ? `Range ${orderedCycles.length} · ${displayedCycleCount}/${availableFromApiCount} retained · cap ${historyRetention.maximumCycles} cycles; no time guarantee`
-      : `Range ${orderedCycles.length} · ${displayedCycleCount}/${availableFromApiCount} retained · retention metadata unavailable`;
+      ? `Totals across ${cumulativeCycles.length}/${availableFromApiCount} retained reports · cap ${historyRetention.maximumCycles} cycles; no time guarantee`
+      : `Totals across ${cumulativeCycles.length}/${availableFromApiCount} retained reports · retention metadata unavailable`;
   const heatmapCell = (
     label: string,
     symbol: string | null,
@@ -2067,7 +2191,7 @@ export function DecisionFunnelPanel({
     }>;
   }> =
     dimension === 'pair'
-      ? candidateGroups.map((group) => ({
+      ? candidatePairGroups.map((group) => ({
           label: group.key,
           cells: [
             heatmapCell(
@@ -2092,6 +2216,24 @@ export function DecisionFunnelPanel({
               heatmapCell(strategy.label, symbol.key, strategy.key),
             ),
           }));
+  const heatmapColumnHeaders =
+    dimension === 'strategy'
+      ? heatmapSymbols.map((symbol) => symbol.label)
+      : dimension === 'symbol'
+        ? heatmapStrategies.map((strategy) => strategy.label)
+        : ['Eligibility'];
+  const heatmapRowHeader =
+    dimension === 'strategy'
+      ? 'Strategy'
+      : dimension === 'symbol'
+        ? 'Symbol'
+        : 'Symbol / strategy';
+  const heatmapRowStats = new Map(
+    heatmapRows.map((row) => [
+      row.label,
+      heatmapStats(row.cells.flatMap((cell) => cell.records)),
+    ]),
+  );
 
   return (
     <div className="operator-decision-funnel">
@@ -2201,10 +2343,16 @@ export function DecisionFunnelPanel({
             metrics={metrics}
             label={
               sourceMode === 'auto_trader'
-                ? 'Latest cycle summary'
+                ? 'Cumulative retained cycle totals'
                 : 'Scout source populations'
             }
           />
+        )}
+        {sourceMode === 'auto_trader' && !persistedMode && (
+          <p className="decision-funnel-caveat">
+            Stage totals sum {cumulativeCycles.length} retained cycle reports;
+            the same activity may appear more than once.
+          </p>
         )}
         <div
           className="decision-funnel-filters"
@@ -2276,40 +2424,46 @@ export function DecisionFunnelPanel({
               <option value="pair">Symbol / strategy</option>
             </select>
           </label>
-          {sourceMode === 'auto_trader' && !persistedMode && (
-            <label>
-              Symbol
-              <select
-                aria-label="Filter by symbol"
-                value={symbolFilter}
-                onChange={(event) => onSetSymbolFilter?.(event.target.value)}
-              >
-                <option value="">All recorded symbols</option>
-                {symbols.map((symbol) => (
-                  <option key={symbol} value={symbol}>
-                    {symbol}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
-          {sourceMode === 'auto_trader' && !persistedMode && (
-            <label>
-              Strategy
-              <select
-                aria-label="Filter by strategy"
-                value={strategyFilter}
-                onChange={(event) => onSetStrategyFilter?.(event.target.value)}
-              >
-                <option value="">All recorded strategies</option>
-                {strategies.map((strategy) => (
-                  <option key={strategy} value={strategy}>
-                    {strategy}
-                  </option>
-                ))}
-              </select>
-            </label>
-          )}
+          {sourceMode === 'auto_trader' &&
+            !persistedMode &&
+            tab !== 'heatmap' && (
+              <label>
+                Symbol
+                <select
+                  aria-label="Filter by symbol"
+                  value={symbolFilter}
+                  onChange={(event) => onSetSymbolFilter?.(event.target.value)}
+                >
+                  <option value="">All recorded symbols</option>
+                  {symbols.map((symbol) => (
+                    <option key={symbol} value={symbol}>
+                      {symbol}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
+          {sourceMode === 'auto_trader' &&
+            !persistedMode &&
+            tab !== 'heatmap' && (
+              <label>
+                Strategy
+                <select
+                  aria-label="Filter by strategy"
+                  value={strategyFilter}
+                  onChange={(event) =>
+                    onSetStrategyFilter?.(event.target.value)
+                  }
+                >
+                  <option value="">All recorded strategies</option>
+                  {strategies.map((strategy) => (
+                    <option key={strategy} value={strategy}>
+                      {strategy}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            )}
           {sourceMode === 'auto_trader' && !persistedMode && (
             <label>
               Profile ID
@@ -2407,108 +2561,129 @@ export function DecisionFunnelPanel({
             ) : (
               <>
                 <p className="decision-funnel-caveat">
-                  {rangeScopeNote} As of {asOf}. Counts are reported by stage;
-                  stage populations may be non-monotonic and the source contract
-                  establishes no shared denominator. Conversion is unavailable
-                  across these independently reported stage populations.
+                  {rangeScopeNote} Counts are independent stage reports; no
+                  conversion is inferred.
                 </p>
                 {funnelCycle ? (
                   <>
-                    <CompactTable label="Latest cycle decision funnel">
+                    <div className="decision-funnel-primary-blocker">
+                      <strong>Most common blocker</strong>
+                      <span>{retainedDominantBlocker}</span>
+                    </div>
+                    <CompactTable label="Cumulative decision funnel">
                       <caption>
-                        Reported stage counts from one entry cycle
+                        {cumulativeCycles.length} retained cycle reports ·
+                        counts may repeat
                       </caption>
                       <thead>
                         <tr>
                           <th scope="col">Stage</th>
-                          <th scope="col">Count / status</th>
-                          <th scope="col">Conversion</th>
-                          <th scope="col">Source definition / limitation</th>
+                          <th scope="col">Total</th>
                         </tr>
                       </thead>
                       <tbody>
-                        {stageRows.map(([stage, count]) => (
+                        {stageSummaryRows.map(([stage, count, definition]) => (
                           <tr key={stage}>
-                            <th scope="row">{stage}</th>
+                            <th scope="row" title={definition}>
+                              {stage}
+                            </th>
                             <td>
                               {typeof count === 'number' &&
                               Number.isFinite(count) ? (
-                                <button
-                                  type="button"
-                                  aria-label={
-                                    activityOrderFilterByStage[stage]
-                                      ? `Show matching rows for ${stage}`
-                                      : `Drill into ${stage}`
-                                  }
-                                  aria-pressed={
-                                    activityOrderFilterByStage[stage]
-                                      ? selectedActivityOrderFilter ===
-                                        activityOrderFilterByStage[stage]
-                                      : undefined
-                                  }
-                                  title={
-                                    stageRows.find(
-                                      (row) => row[0] === stage,
-                                    )?.[2]
-                                  }
-                                  onClick={() => {
-                                    const orderFilter =
-                                      activityOrderFilterByStage[stage];
-                                    if (orderFilter)
-                                      onSelectActivityOrderFilter?.(
-                                        orderFilter,
-                                      );
-                                    else
+                                cumulativeCycles.length === 1 ? (
+                                  <button
+                                    type="button"
+                                    aria-label={`Drill into ${stage}`}
+                                    title={definition}
+                                    onClick={() =>
                                       onSelectStageForCycle?.(
                                         funnelCycle.cycleId,
                                         stage,
-                                      );
-                                  }}
-                                >
-                                  {count.toLocaleString()}
-                                </button>
+                                      )
+                                    }
+                                  >
+                                    {count.toLocaleString()}
+                                  </button>
+                                ) : (
+                                  <span title={definition}>
+                                    {count.toLocaleString()}
+                                  </span>
+                                )
                               ) : (
-                                <span
-                                  title={
-                                    stageRows.find(
-                                      (row) => row[0] === stage,
-                                    )?.[2]
-                                  }
-                                >
-                                  {count ?? '—'}
-                                </span>
+                                <span title={definition}>Unavailable</span>
                               )}
-                              {count == null &&
-                              stage === 'Eligible candidates' ? (
-                                <small>Unmeasured · {retentionNote}</small>
-                              ) : null}
-                            </td>
-                            <td>
-                              <span
-                                className="decision-funnel-no-conversion"
-                                aria-label="Unavailable: source populations are not reconciled"
-                              >
-                                —
-                              </span>
-                            </td>
-                            <td>
-                              {stageRows.find((row) => row[0] === stage)?.[2] ??
-                                'No source definition is available for this stage.'}
                             </td>
                           </tr>
                         ))}
-                        <tr>
-                          <th scope="row">Cycle-level blocker</th>
-                          <td>—</td>
-                          <td>—</td>
-                          <td>
-                            {funnelCycle.primaryBlocker ??
-                              funnelCycle.primaryGateId ??
-                              'None reported'}
-                          </td>
-                        </tr>
                       </tbody>
                     </CompactTable>
+                    <details className="decision-funnel-details">
+                      <summary>How to read these totals</summary>
+                      <p>
+                        Values sum producer-reported stage counts. Activity can
+                        repeat across reports; stage populations do not share a
+                        denominator, so conversion is not inferred.
+                      </p>
+                    </details>
+                    <details className="decision-funnel-details">
+                      <summary>
+                        Latest-cycle definitions and execution detail
+                      </summary>
+                      <CompactTable label="Latest cycle stage definitions">
+                        <thead>
+                          <tr>
+                            <th scope="col">Stage</th>
+                            <th scope="col">Latest cycle</th>
+                            <th scope="col">Source detail</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {stageRows.map(([stage, count, definition]) => (
+                            <tr key={stage}>
+                              <th scope="row">{stage}</th>
+                              <td>
+                                {typeof count === 'number' &&
+                                Number.isFinite(count) ? (
+                                  <button
+                                    type="button"
+                                    aria-label={
+                                      activityOrderFilterByStage[stage]
+                                        ? `Show matching rows for ${stage}`
+                                        : `Drill into latest-cycle ${stage}`
+                                    }
+                                    aria-pressed={
+                                      activityOrderFilterByStage[stage]
+                                        ? selectedActivityOrderFilter ===
+                                          activityOrderFilterByStage[stage]
+                                        : undefined
+                                    }
+                                    title={definition}
+                                    onClick={() => {
+                                      const orderFilter =
+                                        activityOrderFilterByStage[stage];
+                                      if (orderFilter)
+                                        onSelectActivityOrderFilter?.(
+                                          orderFilter,
+                                        );
+                                      else
+                                        onSelectStageForCycle?.(
+                                          funnelCycle.cycleId,
+                                          stage,
+                                        );
+                                    }}
+                                  >
+                                    {count.toLocaleString()}
+                                  </button>
+                                ) : (
+                                  <span title={definition}>{count ?? '—'}</span>
+                                )}
+                              </td>
+                              <td>{definition}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </CompactTable>
+                    </details>
                     {selectedActivityOrderFilter && downstreamRuntime && (
                       <section aria-label="AutoTrader signal-order decision drilldown">
                         <h3>
@@ -3053,105 +3228,135 @@ export function DecisionFunnelPanel({
               </button>
             </div>
             <p className="decision-funnel-caveat">
-              Eligible / classified candidate-detail records. Unknown
-              classifications are excluded from cell denominators; records may
-              repeat across retained cycles. Not outcome probability.
+              {heatmapScopeNote} Cells show blocked/known candidates; red means
+              blocked, amber mixed/partial, green unblocked, gray unknown. “?”
+              means no classifiable records. The final column names the dominant
+              blocker; totals may repeat across cycles.
             </p>
-            <div
-              className="operator-funnel-heatmap"
-              role="table"
-              aria-label="Symbol and strategy eligibility heatmap"
-            >
+            <div className="decision-funnel-heatmap-scroll">
               <div
-                className="operator-funnel-heatmap__row is-header"
-                role="row"
+                className="operator-funnel-heatmap"
+                role="table"
+                aria-label="Symbol and strategy eligibility heatmap"
               >
-                <span role="columnheader">
-                  {dimension === 'strategy'
-                    ? 'Strategy'
-                    : dimension === 'symbol'
-                      ? 'Symbol'
-                      : 'Symbol / strategy'}
-                </span>
-                <span role="columnheader">
-                  {dimension === 'pair'
-                    ? 'Eligibility'
-                    : 'Symbol / strategy classifications'}
-                </span>
-              </div>
-              {heatmapRows.map((row) => (
                 <div
-                  className="operator-funnel-heatmap__row"
+                  className="operator-funnel-heatmap__row is-header"
                   role="row"
-                  key={row.label}
+                  style={{
+                    gridTemplateColumns: `minmax(120px, 1.25fr) repeat(${heatmapColumnHeaders.length}, minmax(0, 1fr)) minmax(140px, 1.7fr)`,
+                  }}
                 >
-                  <strong role="rowheader">{row.label}</strong>
-                  <div className="operator-funnel-heatmap__cells" role="cell">
-                    {row.cells.map((cell) => {
-                      const result = eligibility(cell.records);
-                      const drillable =
-                        cell.sourceBacked &&
-                        Boolean(cell.symbol) &&
-                        Boolean(cell.strategy) &&
-                        Boolean(onSetSymbolFilter) &&
-                        Boolean(onSetStrategyFilter) &&
-                        Boolean(onSetTab);
-                      const cellTitle = drillable
-                        ? `${result.eligible} eligible of ${result.count} classified records. Open exact ${cell.symbol} / ${cell.strategy} candidates.`
-                        : cell.symbol && cell.strategy
-                          ? 'No source-backed candidate records exist for this exact symbol/strategy pair.'
-                          : 'This cell has an unknown symbol or strategy key and cannot drill into an exact candidate population.';
-                      const selectCell = () =>
-                        drillCandidateHeatmapCell(cell, {
-                          onSetSymbolFilter,
-                          onSetStrategyFilter,
-                          onSetTab,
-                        });
-                      return (
-                        <span
-                          className="operator-funnel-heatmap__cell"
-                          key={`${row.label}:${cell.label}`}
-                          data-eligibility={result.tone}
-                          data-drill-symbol={
-                            drillable ? cell.symbol : undefined
-                          }
-                          data-drill-strategy={
-                            drillable ? cell.strategy : undefined
-                          }
-                          role="button"
-                          aria-disabled={!drillable}
-                          aria-label={
-                            drillable
-                              ? `Open exact candidate population for ${cell.symbol} / ${cell.strategy}`
-                              : `Not drillable. ${cellTitle}`
-                          }
-                          tabIndex={drillable ? 0 : -1}
-                          title={cellTitle}
-                          onClick={drillable ? selectCell : undefined}
-                          onKeyDown={
-                            drillable
-                              ? (event) => {
-                                  if (
-                                    event.key === 'Enter' ||
-                                    event.key === ' '
-                                  ) {
-                                    event.preventDefault();
-                                    selectCell();
-                                  }
-                                }
-                              : undefined
-                          }
-                        >
-                          <small>{cell.label}</small>
-                          <b>{result.label}</b>
-                        </span>
-                      );
-                    })}
-                  </div>
+                  <span role="columnheader">{heatmapRowHeader}</span>
+                  {heatmapColumnHeaders.map((header) => (
+                    <span role="columnheader" key={header}>
+                      {header}
+                    </span>
+                  ))}
+                  <span role="columnheader">Dominant blocker</span>
                 </div>
-              ))}
+                {heatmapRows.map((row) => {
+                  const rowStats = heatmapRowStats.get(row.label)!;
+                  const blockerLabel =
+                    rowStats.dominantBlocker ??
+                    (rowStats.blocked > 0
+                      ? 'Reason unavailable'
+                      : rowStats.unknown > 0
+                        ? 'Attribution unknown'
+                        : rowStats.total > 0
+                          ? 'No blocked candidates'
+                          : '—');
+                  return (
+                    <div
+                      className="operator-funnel-heatmap__row"
+                      role="row"
+                      key={row.label}
+                      style={{
+                        gridTemplateColumns: `minmax(120px, 1.25fr) repeat(${heatmapColumnHeaders.length}, minmax(0, 1fr)) minmax(140px, 1.7fr)`,
+                      }}
+                    >
+                      <strong role="rowheader">{row.label}</strong>
+                      {row.cells.map((cell) => {
+                        const result = heatmapStats(cell.records);
+                        const drillable =
+                          cell.sourceBacked &&
+                          Boolean(cell.symbol) &&
+                          Boolean(cell.strategy) &&
+                          Boolean(onSetSymbolFilter) &&
+                          Boolean(onSetStrategyFilter) &&
+                          Boolean(onSetTab);
+                        const cellTitle =
+                          `${result.blocked} blocked / ${result.classified} classified; ${result.unknown} unclassified of ${result.total} candidate records. ` +
+                          (result.dominantBlocker
+                            ? `Dominant blocker: ${result.dominantBlocker}. `
+                            : '') +
+                          (drillable
+                            ? `Open exact ${cell.symbol} / ${cell.strategy} candidates.`
+                            : cell.records.length === 0
+                              ? 'No candidate records for this exact pair.'
+                              : 'This cell cannot drill into an exact candidate population.');
+                        const selectCell = () =>
+                          drillCandidateHeatmapCell(cell, {
+                            onSetSymbolFilter,
+                            onSetStrategyFilter,
+                            onSetTab,
+                          });
+                        return (
+                          <span
+                            className="operator-funnel-heatmap__cell"
+                            key={`${row.label}:${cell.label}`}
+                            data-eligibility={result.tone}
+                            data-drill-symbol={
+                              drillable ? cell.symbol : undefined
+                            }
+                            data-drill-strategy={
+                              drillable ? cell.strategy : undefined
+                            }
+                            role="button"
+                            aria-disabled={!drillable}
+                            aria-label={
+                              drillable
+                                ? `${cell.symbol} / ${cell.strategy}: ${result.blocked} blocked of ${result.classified} classified candidates; ${result.unknown} unclassified; open candidates`
+                                : `Not drillable. ${cellTitle}`
+                            }
+                            tabIndex={drillable ? 0 : -1}
+                            title={cellTitle}
+                            onClick={drillable ? selectCell : undefined}
+                            onKeyDown={
+                              drillable
+                                ? (event) => {
+                                    if (
+                                      event.key === 'Enter' ||
+                                      event.key === ' '
+                                    ) {
+                                      event.preventDefault();
+                                      selectCell();
+                                    }
+                                  }
+                                : undefined
+                            }
+                          >
+                            <b>{result.label}</b>
+                          </span>
+                        );
+                      })}
+                      <span
+                        className="operator-funnel-heatmap__blocker"
+                        title={
+                          rowStats.dominantBlocker
+                            ? `${rowStats.dominantBlocker} · ${rowStats.dominantBlockerCount} blocked records`
+                            : blockerLabel
+                        }
+                      >
+                        {rowStats.dominantBlocker
+                          ? `${blockerLabel} · ${rowStats.dominantBlockerCount}`
+                          : blockerLabel}
+                      </span>
+                    </div>
+                  );
+                })}
+              </div>
             </div>
-            {!records.length && (
+            {!heatmapRecords.length && (
               <p role="status">
                 No candidate detail records for these heatmap filters.
               </p>
@@ -3943,6 +4148,47 @@ function DownstreamRuntimeSection({
   );
 }
 
+function equalDecisionFunnelValue(left: unknown, right: unknown): boolean {
+  if (Object.is(left, right)) return true;
+  if (
+    left === null ||
+    right === null ||
+    typeof left !== 'object' ||
+    typeof right !== 'object'
+  )
+    return false;
+  if (Array.isArray(left) !== Array.isArray(right)) return false;
+  const leftRecord = left as Record<string, unknown>;
+  const rightRecord = right as Record<string, unknown>;
+  const leftKeys = Object.keys(leftRecord);
+  if (leftKeys.length !== Object.keys(rightRecord).length) return false;
+  return leftKeys.every(
+    (key) =>
+      Object.hasOwn(rightRecord, key) &&
+      equalDecisionFunnelValue(leftRecord[key], rightRecord[key]),
+  );
+}
+
+export const DecisionFunnelPanel = memo(
+  DecisionFunnelPanelContent,
+  (previous, next) => {
+    const previousProps = previous as Record<string, unknown>;
+    const nextProps = next as Record<string, unknown>;
+    const keys = Object.keys(previousProps);
+    return (
+      keys.length === Object.keys(nextProps).length &&
+      keys.every((key) => {
+        if (key === 'nowMs') {
+          const previousTick = Math.floor(Number(previousProps[key]) / 5_000);
+          const nextTick = Math.floor(Number(nextProps[key]) / 5_000);
+          return previousTick === nextTick;
+        }
+        return equalDecisionFunnelValue(previousProps[key], nextProps[key]);
+      })
+    );
+  },
+);
+
 export function AutoTraderDiagnostics() {
   const model = useMemo(() => new AutoTraderDiagnosticsModel(), []);
   useEffect(() => {
@@ -3950,6 +4196,59 @@ export function AutoTraderDiagnostics() {
     return () => model.stop();
   }, [model]);
   const state = useBehaviorSnapshot(model.state$);
+  const funnelCallbacks = useMemo(
+    () => ({
+      onSetTab: (tab: DecisionFunnelViewState['tab']) =>
+        model.setFunnelTab(tab),
+      onSetDimension: (dimension: DecisionFunnelViewState['dimension']) =>
+        model.setFunnelDimension(dimension),
+      onSetEligibilityMode: (
+        mode: DecisionFunnelViewState['eligibilityMode'],
+      ) => model.setEligibilityMode(mode),
+      onSetSymbolFilter: (symbol: string) => model.setSymbolFilter(symbol),
+      onSetStrategyFilter: (strategy: string) =>
+        model.setStrategyFilter(strategy),
+      onSetProfileIdFilter: (profileId: string) =>
+        model.setProfileIdFilter(profileId),
+      onSetPolicyFilter: (policy: DecisionFunnelViewState['policyFilter']) =>
+        model.setPolicyFilter(policy),
+      onSetCycleFilter: (cycleId: string) => model.setCycleFilter(cycleId),
+      onSelectStageForCycle: (cycleId: string, stage: string) =>
+        model.selectFunnelStageForCycle(cycleId, stage),
+      onSetSourceMode: (mode: DecisionFunnelViewState['sourceMode']) =>
+        model.setFunnelSourceMode(mode),
+      onSetTimeRange: (range: DecisionFunnelViewState['timeRange']) =>
+        model.setFunnelTimeRange(range),
+      onSelectPersistedFunnelStage: (stageFamily: string) =>
+        model.selectPersistedFunnelStage(stageFamily),
+      onSelectPersistedFunnelGroup: (
+        selection: PersistedAutoTraderFunnelDetailSelection,
+      ) => model.selectPersistedFunnelGroup(selection),
+      onLoadMorePersistedFunnelDetails: () =>
+        model.loadMorePersistedFunnelDetails(),
+      onRefreshPersistedAutoTraderFunnel: () =>
+        model.refreshPersistedAutoTraderFunnel(),
+      onSelectActivityOrderFilter: (filter: ActivityOrderFilter) =>
+        model.selectActivityOrderFilter(filter),
+      onToggleStrategyRejectionAudit: () =>
+        model.toggleStrategyRejectionAudit(),
+      onLoadMoreStrategyRejectionAudit: () =>
+        model.loadMoreStrategyRejectionAudit(),
+      onSelectStrategyRejectionAuditRecord: (recordKey: string) =>
+        model.selectStrategyRejectionAuditRecord(recordKey),
+      onCloseStrategyRejectionAudit: () => model.closeStrategyRejectionAudit(),
+      onSetScoutFunnelDetailSource: (
+        source: NonNullable<DecisionFunnelViewState['scoutDetailSource']>,
+      ) => model.setScoutFunnelDetailSource(source),
+      onSetScoutFunnelPage: (page: number) => model.setScoutFunnelPage(page),
+      onSelectScoutFunnelPopulation: (
+        strategy: string,
+        source: NonNullable<DecisionFunnelViewState['scoutDetailSource']>,
+      ) => model.selectScoutFunnelPopulation(strategy, source),
+      onRefreshScoutFunnel: () => model.refreshScoutFunnel(),
+    }),
+    [model],
+  );
   const nowMs = state.nowMs;
   const {
     diagnosticRows: gridRows,
@@ -4140,26 +4439,12 @@ export function AutoTraderDiagnostics() {
       <FeedToolbar title="Auto Trader diagnostics" />
       <div className="auto-trader-diagnostics-content">
         <DecisionFunnelPanel
+          {...funnelCallbacks}
           cycles={funnelHistory}
           availableFromApiCount={state.availableFromApiCount}
           displayedCycleCount={state.displayedCycleCount}
           nowMs={nowMs}
           viewState={funnelView}
-          onSetTab={(tab) => model.setFunnelTab(tab)}
-          onSetDimension={(dimension) => model.setFunnelDimension(dimension)}
-          onSetEligibilityMode={(mode) => model.setEligibilityMode(mode)}
-          onSetSymbolFilter={(symbol) => model.setSymbolFilter(symbol)}
-          onSetStrategyFilter={(strategy) => model.setStrategyFilter(strategy)}
-          onSetProfileIdFilter={(profileId) =>
-            model.setProfileIdFilter(profileId)
-          }
-          onSetPolicyFilter={(policy) => model.setPolicyFilter(policy)}
-          onSetCycleFilter={(cycleId) => model.setCycleFilter(cycleId)}
-          onSelectStageForCycle={(cycleId, stage) =>
-            model.selectFunnelStageForCycle(cycleId, stage)
-          }
-          onSetSourceMode={(mode) => model.setFunnelSourceMode(mode)}
-          onSetTimeRange={(range) => model.setFunnelTimeRange(range)}
           historyRetention={state.entryDiagnosticHistoryRetention}
           downstreamRuntime={state.downstreamRuntime}
           autoTraderStatusRefreshError={state.autoTraderStatusRefreshError}
@@ -4168,22 +4453,7 @@ export function AutoTraderDiagnostics() {
           persistedDecisionAuditLossWatermark={
             state.persistedDecisionAuditLossWatermark
           }
-          onSelectPersistedFunnelStage={(stageFamily) =>
-            model.selectPersistedFunnelStage(stageFamily)
-          }
-          onSelectPersistedFunnelGroup={(selection) =>
-            model.selectPersistedFunnelGroup(selection)
-          }
-          onLoadMorePersistedFunnelDetails={() =>
-            model.loadMorePersistedFunnelDetails()
-          }
-          onRefreshPersistedAutoTraderFunnel={() =>
-            model.refreshPersistedAutoTraderFunnel()
-          }
           selectedActivityOrderFilter={state.selectedActivityOrderFilter}
-          onSelectActivityOrderFilter={(filter) =>
-            model.selectActivityOrderFilter(filter)
-          }
           strategyRejectionAudit={state.strategyRejectionAudit}
           strategyRejectionAuditExpanded={state.strategyRejectionAuditExpanded}
           strategyRejectionAuditVisibleLimit={
@@ -4192,27 +4462,7 @@ export function AutoTraderDiagnostics() {
           selectedStrategyRejectionAuditRecord={
             state.selectedStrategyRejectionAuditRecord
           }
-          onToggleStrategyRejectionAudit={() =>
-            model.toggleStrategyRejectionAudit()
-          }
-          onLoadMoreStrategyRejectionAudit={() =>
-            model.loadMoreStrategyRejectionAudit()
-          }
-          onSelectStrategyRejectionAuditRecord={(recordKey) =>
-            model.selectStrategyRejectionAuditRecord(recordKey)
-          }
-          onCloseStrategyRejectionAudit={() =>
-            model.closeStrategyRejectionAudit()
-          }
           scoutDecisionFunnel={state.scoutDecisionFunnel}
-          onSetScoutFunnelDetailSource={(source) =>
-            model.setScoutFunnelDetailSource(source)
-          }
-          onSetScoutFunnelPage={(page) => model.setScoutFunnelPage(page)}
-          onSelectScoutFunnelPopulation={(strategy, source) =>
-            model.selectScoutFunnelPopulation(strategy, source)
-          }
-          onRefreshScoutFunnel={() => model.refreshScoutFunnel()}
         />
         <details className="auto-trader-diagnostics-block">
           <summary className="auto-trader-diagnostics-heading">

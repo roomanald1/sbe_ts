@@ -1,8 +1,11 @@
 use anyhow::Context;
+use bytes::Bytes;
+use futures_util::{Stream, StreamExt};
 use rsocket_rust::{Client, prelude::*, utils::EchoRSocket};
 use rsocket_rust_transport_websocket::WebsocketClientTransport;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::pin::Pin;
 use std::{
     sync::{Arc, Mutex as StdMutex, OnceLock},
     time::Duration,
@@ -135,4 +138,28 @@ pub(super) async fn paper_exchange_get(path: &str) -> anyhow::Result<Value> {
 
 pub(super) async fn paper_exchange_post(path: &str, body: Value) -> anyhow::Result<Value> {
     paper_exchange_request("POST", path, Some(body)).await
+}
+
+pub(super) async fn paper_exchange_market_mark_stream(
+    symbol: &str,
+) -> anyhow::Result<Pin<Box<dyn Stream<Item = anyhow::Result<Bytes>> + Send>>> {
+    let client = get_paper_exchange_client().await?;
+    let request = Payload::builder()
+        .set_data(serde_json::to_vec(
+            &serde_json::json!({ "symbol": symbol }),
+        )?)
+        .build();
+    let source = client.request_stream(request);
+    Ok(Box::pin(source.map(move |item| {
+        let _client = &client;
+        item.map_err(|error| {
+            invalidate_paper_exchange_client(&client);
+            anyhow::Error::from(error)
+        })
+        .and_then(|payload| {
+            payload.data().cloned().ok_or_else(|| {
+                anyhow::anyhow!("Paper Exchange market mark stream returned an empty payload")
+            })
+        })
+    })))
 }

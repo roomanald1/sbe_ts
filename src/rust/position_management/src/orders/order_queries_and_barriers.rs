@@ -22,6 +22,14 @@ struct AdjustBarrierTriggerRequest {
     target_net_return_percent: f64,
     expected_trigger_price: f64,
     new_trigger_price: f64,
+    #[serde(default)]
+    observed_source_epoch: Option<String>,
+    #[serde(default)]
+    observed_source_cursor: Option<u64>,
+    #[serde(default)]
+    observed_source_record_id: Option<String>,
+    #[serde(default)]
+    observed_source_timestamp_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -90,6 +98,10 @@ async fn adjust_barrier_trigger(
         target_net_return_percent: request.target_net_return_percent,
         expected_trigger_price: request.expected_trigger_price,
         new_trigger_price: request.new_trigger_price,
+        observed_source_epoch: request.observed_source_epoch.clone(),
+        observed_source_cursor: request.observed_source_cursor,
+        observed_source_record_id: request.observed_source_record_id.clone(),
+        observed_source_timestamp_ms: request.observed_source_timestamp_ms,
     };
 
     if let Some(existing) = ledger
@@ -177,6 +189,12 @@ async fn adjust_barrier_trigger(
             "Trigger adjustment identity does not match the armed barrier".into(),
         ));
     }
+    if !valid_adjustment_source_lineage(&proposed_record) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Trigger adjustment source lineage must be complete and valid".into(),
+        ));
+    }
     let current_trigger = barrier.trigger_price;
     if current_trigger.to_bits() != request.expected_trigger_price.to_bits() {
         return Err((
@@ -203,7 +221,18 @@ async fn adjust_barrier_trigger(
         ));
     }
 
-    let observed_at_ms = now_ms().map_err(internal_error)?;
+    let observed_at_ms = store.now_ms().map_err(internal_error)?;
+    if request
+        .observed_source_timestamp_ms
+        .is_none_or(|timestamp| {
+            timestamp > observed_at_ms || observed_at_ms.saturating_sub(timestamp) > 5_000
+        })
+    {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Trigger adjustment source quote timestamp is stale or in the future".into(),
+        ));
+    }
     proposed_record.adjusted_at_ms = observed_at_ms;
     ledger.barrier_orders[index].trigger_price = request.new_trigger_price;
     ledger.barrier_orders[index]
@@ -228,6 +257,29 @@ async fn adjust_barrier_trigger(
         trigger_price: request.new_trigger_price,
         idempotent_replay: false,
     }))
+}
+
+fn valid_adjustment_source_lineage(record: &TriggerAdjustmentRecord) -> bool {
+    match (
+        &record.observed_source_epoch,
+        record.observed_source_cursor,
+        &record.observed_source_record_id,
+        record.observed_source_timestamp_ms,
+    ) {
+        (None, None, None, None) => false,
+        (Some(epoch), Some(cursor), Some(record_id), Some(timestamp)) => {
+            valid_adjustment_label(epoch, 256)
+                && epoch
+                    .bytes()
+                    .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
+                && cursor > 0
+                && cursor <= i64::MAX as u64
+                && record_id == &format!("paper-book:v1:{epoch}:{}:{cursor}", record.symbol)
+                && valid_adjustment_label(record_id, 256)
+                && timestamp > 0
+        }
+        _ => false,
+    }
 }
 
 async fn persist_trigger_adjustment_snapshot(
@@ -282,6 +334,14 @@ fn same_trigger_adjustment_request(
             == proposed.target_net_return_percent.to_bits()
         && stored.expected_trigger_price.to_bits() == proposed.expected_trigger_price.to_bits()
         && stored.new_trigger_price.to_bits() == proposed.new_trigger_price.to_bits()
+        && (stored.observed_source_epoch.is_none()
+            && stored.observed_source_cursor.is_none()
+            && stored.observed_source_record_id.is_none()
+            && stored.observed_source_timestamp_ms.is_none()
+            || (stored.observed_source_epoch == proposed.observed_source_epoch
+                && stored.observed_source_cursor == proposed.observed_source_cursor
+                && stored.observed_source_record_id == proposed.observed_source_record_id
+                && stored.observed_source_timestamp_ms == proposed.observed_source_timestamp_ms))
 }
 
 const DEFAULT_ORDERS_HISTORY_LIMIT: usize = 50;
@@ -701,6 +761,7 @@ mod orders_history_tests {
             trade_index: StdMutex::new(LedgerTradeIndex::default()),
             realized_pnl_cache: StdMutex::new(None),
             market_marks: StdRwLock::new(HashMap::new()),
+            execution_market_marks: StdRwLock::new(HashMap::new()),
             market_mark_pollers: StdMutex::new(HashSet::new()),
             vwap_runs: Mutex::new(HashMap::new()),
             #[cfg(feature = "test-support")]
@@ -772,7 +833,11 @@ mod orders_history_tests {
             "reason": "trailing-stop",
             "target_net_return_percent": 0.25,
             "expected_trigger_price": expected,
-            "new_trigger_price": new
+            "new_trigger_price": new,
+            "observed_source_epoch": "test-epoch",
+            "observed_source_cursor": 1,
+            "observed_source_record_id": format!("paper-book:v1:test-epoch:{symbol}:1"),
+            "observed_source_timestamp_ms": now_ms().unwrap()
         })
     }
 
@@ -851,6 +916,16 @@ mod orders_history_tests {
                 persisted.trigger_adjustments[0].adjusted_at_ms,
                 adjustment_timestamp
             );
+            assert_eq!(
+                persisted.trigger_adjustments[0]
+                    .observed_source_epoch
+                    .as_deref(),
+                Some("test-epoch")
+            );
+            assert_eq!(
+                persisted.trigger_adjustments[0].observed_source_cursor,
+                Some(1)
+            );
 
             let _ = std::fs::remove_file(&path);
             let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
@@ -918,6 +993,77 @@ mod orders_history_tests {
         );
         let (stale_status, _) = post_trigger_adjustment(store, &barrier.id, stale).await;
         assert_eq!(stale_status, StatusCode::CONFLICT);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn trigger_adjustment_requires_complete_source_lineage_and_binds_retry_identity() {
+        let barrier = stop_market_barrier("stop-lineage", TradeSide::Sell);
+        let path = trigger_test_path("lineage");
+        let store = trigger_test_store(barrier.clone(), path.clone());
+        let mut partial = trigger_request(
+            "partial",
+            &barrier,
+            "BTC-USDT",
+            Some("parent-1"),
+            90.0,
+            95.0,
+        );
+        partial["observed_source_epoch"] = serde_json::json!("epoch-1");
+        let (status, _) = post_trigger_adjustment(Arc::clone(&store), &barrier.id, partial).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+
+        let mut request = trigger_request(
+            "lineage-request",
+            &barrier,
+            "BTC-USDT",
+            Some("parent-1"),
+            90.0,
+            95.0,
+        );
+        request["observed_source_epoch"] = serde_json::json!("epoch-1");
+        request["observed_source_cursor"] = serde_json::json!(12);
+        request["observed_source_record_id"] =
+            serde_json::json!("paper-book:v1:epoch-1:BTC-USDT:12");
+        request["observed_source_timestamp_ms"] = serde_json::json!(now_ms().unwrap());
+        let (first, _) =
+            post_trigger_adjustment(Arc::clone(&store), &barrier.id, request.clone()).await;
+        assert_eq!(first, StatusCode::OK);
+        let (retry, body) =
+            post_trigger_adjustment(Arc::clone(&store), &barrier.id, request.clone()).await;
+        assert_eq!(retry, StatusCode::OK);
+        assert_eq!(body["idempotent_replay"], true);
+        request["observed_source_cursor"] = serde_json::json!(13);
+        request["observed_source_record_id"] =
+            serde_json::json!("paper-book:v1:epoch-1:BTC-USDT:13");
+        let (changed, _) = post_trigger_adjustment(store, &barrier.id, request).await;
+        assert_eq!(changed, StatusCode::CONFLICT);
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[tokio::test]
+    async fn trigger_adjustment_rejects_stale_and_future_source_quotes() {
+        let barrier = stop_market_barrier("stop-quote-time", TradeSide::Sell);
+        let path = trigger_test_path("quote-time");
+        let store = trigger_test_store(barrier.clone(), path.clone());
+        let now = now_ms().unwrap();
+        for (request_id, timestamp) in [
+            ("stale-quote", now.saturating_sub(5_001)),
+            ("future-quote", now.saturating_add(1_000)),
+        ] {
+            let mut request = trigger_request(
+                request_id,
+                &barrier,
+                "BTC-USDT",
+                Some("parent-1"),
+                90.0,
+                95.0,
+            );
+            request["observed_source_timestamp_ms"] = serde_json::json!(timestamp);
+            let (status, _) =
+                post_trigger_adjustment(Arc::clone(&store), &barrier.id, request).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST);
+        }
         let _ = std::fs::remove_file(path);
     }
 
@@ -1052,6 +1198,10 @@ mod orders_history_tests {
             target_net_return_percent: 0.25,
             expected_trigger_price: 89.0,
             new_trigger_price: 90.0,
+            observed_source_epoch: None,
+            observed_source_cursor: None,
+            observed_source_record_id: None,
+            observed_source_timestamp_ms: None,
         };
         barrier.trigger_adjustments.push(prior.clone());
         for index in 1..MAX_TRIGGER_ADJUSTMENTS_PER_BARRIER {

@@ -1187,6 +1187,7 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
     });
     let (state_updates, _) = tokio::sync::broadcast::channel(64);
     let (live_profile_updates, _) = tokio::sync::broadcast::channel(16);
+    let persisted_entry_diagnostic_history = settings.entry_diagnostic_history.clone();
     let state = AutoTraderState {
         #[cfg(any(feature = "benchmark-support", test))]
         benchmark_clock: None,
@@ -1211,6 +1212,8 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
         price_path_sampler_last_error: Arc::new(Mutex::new(None)),
         settings_persist_notify: Arc::new(Notify::new()),
         settings_persist_write_lock: Arc::new(Mutex::new(())),
+        entry_diagnostic_history_last_checkpoint_requested_at:
+            Arc::new(std::sync::Mutex::new(None)),
         settings_persist_revision: Arc::new(AtomicU64::new(0)),
         settings_persist_durable_revision: Arc::new(AtomicU64::new(0)),
         settings_persist_durable_waiters: Arc::new(AtomicU64::new(0)),
@@ -1234,7 +1237,9 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
         execution_audit_tx,
         audit_health,
         audit_failure_latched,
-        gap_summary: Arc::new(std::sync::Mutex::new(GapSummary::default())),
+        gap_summary: Arc::new(std::sync::Mutex::new(
+            GapSummary::with_entry_diagnostic_history(persisted_entry_diagnostic_history),
+        )),
         stale_signal_candidates_total: Arc::new(AtomicU64::new(0)),
         stale_signal_cycles_total: Arc::new(AtomicU64::new(0)),
         insight_processing_ms: Arc::new(Mutex::new(Vec::new())),
@@ -2154,7 +2159,81 @@ fn start_learning_feedback_worker(state: &AutoTraderState) {
                     .execution_feedback_outbox
                     .first()
                     .cloned();
-                if let Some(event) = execution_event {
+                if let Some(mut event) = execution_event {
+                    if event.horizon_status
+                        == Some(strategy::ExecutionOutcomeHorizonStatus::Pending)
+                    {
+                        let horizon_observed_at_ms = current_time_ms();
+                        match resolve_execution_outcome_horizon(&mut event, horizon_observed_at_ms).await {
+                            Ok(true) => {
+                                event.observed_at_ms = horizon_observed_at_ms;
+                                if let Err(error) = persist_resolved_execution_outcome(
+                                    &publisher_state,
+                                    &event,
+                                )
+                                .await
+                                {
+                                    crate::service_log!(
+                                        "WARN",
+                                        "Could not commit execution horizon before delivery: {}",
+                                        error.1
+                                    );
+                                    continue;
+                                }
+                            }
+                            Ok(false) => {
+                                if let Err(error) = rotate_execution_outcome_durably(
+                                    &publisher_state,
+                                    &event.event_id,
+                                )
+                                .await
+                                {
+                                    crate::service_log!(
+                                        "WARN",
+                                        "Could not rotate pending execution horizon: {}",
+                                        error.1
+                                    );
+                                }
+                                continue;
+                            }
+                            Err(error) => {
+                                crate::service_log!(
+                                    "WARN",
+                                    "Could not resolve Paper Exchange execution outcome horizon: {error:#}"
+                                );
+                                if let Err(rotate_error) = rotate_execution_outcome_durably(
+                                    &publisher_state,
+                                    &event.event_id,
+                                )
+                                .await
+                                {
+                                    crate::service_log!(
+                                        "WARN",
+                                        "Could not rotate temporarily unresolved execution outcome: {}",
+                                        rotate_error.1
+                                    );
+                                }
+                                continue;
+                            }
+                        }
+                    }
+                    let prior_after_cost_status = event.after_cost_status;
+                    update_execution_after_cost_status(&mut event);
+                    if event.after_cost_status != prior_after_cost_status {
+                        if let Err(error) = persist_resolved_execution_outcome(
+                            &publisher_state,
+                            &event,
+                        )
+                        .await
+                        {
+                            crate::service_log!(
+                                "WARN",
+                                "Could not commit execution after-cost coverage before delivery: {}",
+                                error.1
+                            );
+                            continue;
+                        }
+                    }
                     match deliver_learning_payload(
                         &publisher_state,
                         "execution_outcome",
@@ -2194,12 +2273,302 @@ fn start_learning_feedback_worker(state: &AutoTraderState) {
                             drop(settings);
                             let _ = request_settings_persist(&publisher_state);
                         }
-                        FeedbackDeliveryOutcome::Retained => {}
+                        FeedbackDeliveryOutcome::Retained => {
+                            if let Err(error) = rotate_execution_outcome_durably(
+                                &publisher_state,
+                                &event.event_id,
+                            )
+                            .await
+                            {
+                                crate::service_log!(
+                                    "WARN",
+                                    "Could not rotate retained execution outcome: {}",
+                                    error.1
+                                );
+                            }
+                        }
                     }
                 }
             }
         }
     });
+}
+
+const EXECUTION_OUTCOME_HORIZON_MS: u64 = 5_000;
+const EXECUTION_MARK_SAMPLE_INTERVAL_MS: u64 = 4_000;
+const EXECUTION_MARK_MAX_GAP_MS: u64 = 8_000;
+const EXECUTION_MARK_RETENTION_MS: u64 = 30 * 60 * 1_000;
+
+fn rotate_execution_outcome_to_back(
+    outbox: &mut Vec<strategy::ExecutionOutcomeEvent>,
+    event_id: &str,
+) -> bool {
+    let Some(index) = outbox.iter().position(|event| event.event_id == event_id) else {
+        return false;
+    };
+    if index + 1 >= outbox.len() {
+        return false;
+    }
+    let pending = outbox.remove(index);
+    outbox.push(pending);
+    true
+}
+
+async fn rotate_execution_outcome_durably(
+    state: &AutoTraderState,
+    event_id: &str,
+) -> Result<(), (StatusCode, String)> {
+    let mut settings = state.settings.lock().await;
+    let rotated = rotate_execution_outcome_to_back(
+        &mut settings.execution_feedback_outbox,
+        event_id,
+    );
+    drop(settings);
+    if rotated {
+        request_settings_persist(state)?;
+        persist_settings_snapshot_durable(state).await?;
+    }
+    Ok(())
+}
+
+async fn persist_resolved_execution_outcome(
+    state: &AutoTraderState,
+    event: &strategy::ExecutionOutcomeEvent,
+) -> Result<(), (StatusCode, String)> {
+    let mut settings = state.settings.lock().await;
+    let Some(pending) = settings
+        .execution_feedback_outbox
+        .iter_mut()
+        .find(|pending| pending.event_id == event.event_id)
+    else {
+        return Err((StatusCode::CONFLICT, "execution outcome left outbox".into()));
+    };
+    *pending = event.clone();
+    drop(settings);
+    request_settings_persist(state)?;
+    persist_settings_snapshot_durable(state).await
+}
+
+fn execution_market_mark_valid(mark: &strategy::ExecutionMarketMark) -> bool {
+    mark.source_system == "paper_exchange.market_data_cache"
+        && !mark.symbol.trim().is_empty()
+        && mark.symbol.len() <= 64
+        && mark
+            .symbol
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
+        && mark.quote_timestamp_ms > 0
+        && mark.bid.is_finite()
+        && mark.bid > 0.0
+        && mark.ask.is_finite()
+        && mark.ask >= mark.bid
+        && !mark.source_epoch.trim().is_empty()
+        && mark.source_epoch.len() <= 256
+        && mark.source_cursor > 0
+        && !mark.source_record_id.trim().is_empty()
+        && mark.source_record_id.len() <= 512
+        && mark.source_record_id
+            == format!(
+                "paper-book:v1:{}:{}:{}",
+                mark.source_epoch, mark.symbol, mark.source_cursor
+            )
+}
+
+fn update_execution_after_cost_status(event: &mut strategy::ExecutionOutcomeEvent) {
+    event.after_cost_status = Some(match event.horizon_status {
+        Some(strategy::ExecutionOutcomeHorizonStatus::Pending) | None => {
+            strategy::ExecutionAfterCostStatus::Pending
+        }
+        Some(strategy::ExecutionOutcomeHorizonStatus::Unavailable) => {
+            strategy::ExecutionAfterCostStatus::UnknownHorizon
+        }
+        Some(strategy::ExecutionOutcomeHorizonStatus::Complete)
+            if event.fee_data_complete != Some(true) =>
+        {
+            strategy::ExecutionAfterCostStatus::UnknownFeeEvidence
+        }
+        Some(strategy::ExecutionOutcomeHorizonStatus::Complete)
+            if event.cost_data_complete != Some(true) =>
+        {
+            strategy::ExecutionAfterCostStatus::UnknownCostEvidence
+        }
+        Some(strategy::ExecutionOutcomeHorizonStatus::Complete) => {
+            // Current execution-order records do not carry the authoritative
+            // quote-currency fee total required to produce net values.
+            strategy::ExecutionAfterCostStatus::UnknownOutcomeMetric
+        }
+    });
+}
+
+fn execution_outcome_mark_from_value(
+    value: &serde_json::Value,
+    symbol: &str,
+) -> Option<strategy::ExecutionMarketMark> {
+    let mark = strategy::ExecutionMarketMark {
+        symbol: value["symbol"].as_str()?.to_owned(),
+        quote_timestamp_ms: value["quote_timestamp_ms"].as_u64()?,
+        bid: value["bid"].as_f64()?,
+        ask: value["ask"].as_f64()?,
+        source_system: "paper_exchange.market_data_cache".to_owned(),
+        source_epoch: value["source_epoch"].as_str()?.to_owned(),
+        source_cursor: value["source_cursor"].as_u64()?,
+        source_record_id: value["source_record_id"].as_str()?.to_owned(),
+    };
+    (mark.symbol == symbol && execution_market_mark_valid(&mark)).then_some(mark)
+}
+
+#[derive(Debug, PartialEq)]
+enum ExecutionHorizonResolution {
+    Pending,
+    Complete(strategy::ExecutionMarketMark),
+    Unavailable,
+}
+
+/// Resolve a bounded, ordered page set without network or persistence effects.
+/// Rows are kept in source order so cursor/time disorder is treated as a gap.
+fn resolve_execution_horizon_pages(
+    decision: &strategy::ExecutionMarketMark,
+    horizon_ms: u64,
+    now_ms: u64,
+    pages: &[serde_json::Value],
+) -> ExecutionHorizonResolution {
+    if !execution_market_mark_valid(decision)
+        || horizon_ms != EXECUTION_OUTCOME_HORIZON_MS
+    {
+        return ExecutionHorizonResolution::Unavailable;
+    }
+    let target_ms = decision.quote_timestamp_ms.saturating_add(horizon_ms);
+    if now_ms < target_ms {
+        return ExecutionHorizonResolution::Pending;
+    }
+    if now_ms.saturating_sub(decision.quote_timestamp_ms) > EXECUTION_MARK_RETENTION_MS {
+        return ExecutionHorizonResolution::Unavailable;
+    }
+
+    let mut previous_timestamp = decision.quote_timestamp_ms;
+    let mut previous_cursor = decision.source_cursor;
+    for page in pages {
+        let Some(evidence) = page["evidence"].as_array() else {
+            return ExecutionHorizonResolution::Unavailable;
+        };
+        for value in evidence {
+            let Some(timestamp) = value["quote_timestamp_ms"].as_u64() else {
+                return ExecutionHorizonResolution::Unavailable;
+            };
+            if timestamp <= decision.quote_timestamp_ms {
+                continue;
+            }
+            let Some(mark) = execution_outcome_mark_from_value(value, &decision.symbol) else {
+                return ExecutionHorizonResolution::Unavailable;
+            };
+            if mark.source_epoch != decision.source_epoch
+                || mark.source_cursor <= previous_cursor
+                || mark.quote_timestamp_ms <= previous_timestamp
+                || mark.quote_timestamp_ms.saturating_sub(previous_timestamp)
+                    > EXECUTION_MARK_MAX_GAP_MS
+            {
+                return ExecutionHorizonResolution::Unavailable;
+            }
+            previous_timestamp = mark.quote_timestamp_ms;
+            previous_cursor = mark.source_cursor;
+            if mark.quote_timestamp_ms >= target_ms {
+                let latest_allowed_ms = target_ms.saturating_add(EXECUTION_MARK_SAMPLE_INTERVAL_MS);
+                return if mark.quote_timestamp_ms <= latest_allowed_ms {
+                    ExecutionHorizonResolution::Complete(mark)
+                } else {
+                    ExecutionHorizonResolution::Unavailable
+                };
+            }
+        }
+    }
+    if now_ms > target_ms.saturating_add(EXECUTION_MARK_MAX_GAP_MS) {
+        ExecutionHorizonResolution::Unavailable
+    } else {
+        ExecutionHorizonResolution::Pending
+    }
+}
+
+/// Resolve only a real Paper Exchange mark after the declared horizon. Pending
+/// events remain durable in AutoTrader's existing outbox until complete or late.
+async fn resolve_execution_outcome_horizon(
+    event: &mut strategy::ExecutionOutcomeEvent,
+    now_ms: u64,
+) -> anyhow::Result<bool> {
+    if event.horizon_status != Some(strategy::ExecutionOutcomeHorizonStatus::Pending) {
+        return Ok(true);
+    }
+    let Some(decision) = event.decision_mark.as_ref() else {
+        event.horizon_status = Some(strategy::ExecutionOutcomeHorizonStatus::Unavailable);
+        return Ok(true);
+    };
+    if event.horizon_ms != Some(EXECUTION_OUTCOME_HORIZON_MS)
+        || !execution_market_mark_valid(decision)
+    {
+        event.horizon_status = Some(strategy::ExecutionOutcomeHorizonStatus::Unavailable);
+        return Ok(true);
+    }
+    let target_ms = decision
+        .quote_timestamp_ms
+        .saturating_add(EXECUTION_OUTCOME_HORIZON_MS);
+    if now_ms < target_ms {
+        return Ok(false);
+    }
+    if now_ms.saturating_sub(decision.quote_timestamp_ms) > EXECUTION_MARK_RETENTION_MS {
+        event.horizon_status = Some(strategy::ExecutionOutcomeHorizonStatus::Unavailable);
+        return Ok(true);
+    }
+    let mut after_cursor = 0i64;
+    let mut pages = Vec::new();
+    let mut all_pages_read = false;
+    for _ in 0..4 {
+        let path = format!(
+            "/internal/market-mark-evidence?symbol={}&after_cursor={after_cursor}&limit=500",
+            decision.symbol
+        );
+        let page = crate::service_rpc::execution_get(&path).await?;
+        if page["contract_version"].as_u64() != Some(1)
+            || page["sample_interval_ms"].as_u64() != Some(EXECUTION_MARK_SAMPLE_INTERVAL_MS)
+            || page["retention_ms"].as_u64() != Some(EXECUTION_MARK_RETENTION_MS)
+        {
+            event.horizon_status = Some(strategy::ExecutionOutcomeHorizonStatus::Unavailable);
+            return Ok(true);
+        }
+        page["evidence"].as_array().ok_or_else(|| {
+            anyhow::anyhow!("Paper Exchange market-mark page omitted evidence rows")
+        })?;
+        pages.push(page.clone());
+        if page["has_more"].as_bool() != Some(true) {
+            all_pages_read = true;
+            break;
+        }
+        let Some(next_cursor) = page["next_cursor"].as_i64().filter(|cursor| *cursor > after_cursor)
+        else {
+            event.horizon_status = Some(strategy::ExecutionOutcomeHorizonStatus::Unavailable);
+            return Ok(true);
+        };
+        after_cursor = next_cursor;
+    }
+    if !all_pages_read {
+        event.horizon_status = Some(strategy::ExecutionOutcomeHorizonStatus::Unavailable);
+        return Ok(true);
+    }
+    match resolve_execution_horizon_pages(
+        decision,
+        event.horizon_ms.unwrap_or_default(),
+        now_ms,
+        &pages,
+    ) {
+        ExecutionHorizonResolution::Complete(mark) => {
+            event.outcome_mark = Some(mark);
+            event.horizon_status = Some(strategy::ExecutionOutcomeHorizonStatus::Complete);
+            Ok(true)
+        }
+        ExecutionHorizonResolution::Unavailable => {
+            event.horizon_status = Some(strategy::ExecutionOutcomeHorizonStatus::Unavailable);
+            Ok(true)
+        }
+        ExecutionHorizonResolution::Pending => Ok(false),
+    }
 }
 
 async fn receive_strategy_decision(
@@ -2932,6 +3301,311 @@ fn migrate_closed_trade_metrics(settings: &mut Settings) {
         }
     }
     settings.closed_trade_metrics_version = 4;
+}
+
+#[cfg(test)]
+mod execution_horizon_contract_tests {
+    use super::*;
+
+    fn decision_mark() -> strategy::ExecutionMarketMark {
+        strategy::ExecutionMarketMark {
+            symbol: "BTC-USDT".into(),
+            quote_timestamp_ms: 10_000,
+            bid: 99.0,
+            ask: 101.0,
+            source_system: "paper_exchange.market_data_cache".into(),
+            source_epoch: "epoch-1".into(),
+            source_cursor: 5,
+            source_record_id: "paper-book:v1:epoch-1:BTC-USDT:5".into(),
+        }
+    }
+
+    fn evidence(timestamp: u64, cursor: u64) -> serde_json::Value {
+        serde_json::json!({
+            "symbol":"BTC-USDT",
+            "quote_timestamp_ms":timestamp,
+            "bid":99.0,
+            "ask":101.0,
+            "source_epoch":"epoch-1",
+            "source_cursor":cursor,
+            "source_record_id":format!("paper-book:v1:epoch-1:BTC-USDT:{cursor}")
+        })
+    }
+
+    fn page(rows: Vec<serde_json::Value>) -> serde_json::Value {
+        serde_json::json!({"evidence":rows})
+    }
+
+    #[test]
+    fn mark_evidence_requires_exact_identity_and_executable_quotes() {
+        let value = serde_json::json!({
+            "symbol":"BTC-USDT",
+            "quote_timestamp_ms":10_000,
+            "bid":99.0,
+            "ask":101.0,
+            "source_epoch":"epoch-1",
+            "source_cursor":8,
+            "source_record_id":"paper-book:v1:epoch-1:BTC-USDT:8"
+        });
+        let mark = execution_outcome_mark_from_value(&value, "BTC-USDT").unwrap();
+        assert_eq!(mark.quote_timestamp_ms, 10_000);
+        assert!(execution_market_mark_valid(&mark));
+
+        let mut crossed = value.clone();
+        crossed["ask"] = serde_json::json!(98.0);
+        assert!(execution_outcome_mark_from_value(&crossed, "BTC-USDT").is_none());
+        let mut wrong_source_id = value;
+        wrong_source_id["source_record_id"] = serde_json::json!("quote-8");
+        assert!(execution_outcome_mark_from_value(&wrong_source_id, "BTC-USDT").is_none());
+    }
+
+    #[test]
+    fn first_real_mark_after_five_seconds_is_accepted_only_within_sampling_tolerance() {
+        let decision = decision_mark();
+        let pages = vec![page(vec![evidence(14_000, 6), evidence(18_000, 7)])];
+        let result = resolve_execution_horizon_pages(&decision, 5_000, 20_000, &pages);
+        let ExecutionHorizonResolution::Complete(mark) = result else {
+            panic!("source-backed mark inside the 4s tolerance should complete the horizon")
+        };
+        assert_eq!(mark.quote_timestamp_ms, 18_000);
+        assert_eq!(mark.source_cursor, 7);
+
+        let late_pages = vec![page(vec![evidence(14_000, 6), evidence(20_000, 7)])];
+        assert_eq!(
+            resolve_execution_horizon_pages(&decision, 5_000, 21_000, &late_pages),
+            ExecutionHorizonResolution::Unavailable
+        );
+    }
+
+    #[test]
+    fn no_pending_horizon_completes_before_target_even_if_a_future_mark_is_present() {
+        let decision = decision_mark();
+        let pages = vec![page(vec![evidence(15_000, 6)])];
+        assert_eq!(
+            resolve_execution_horizon_pages(&decision, 5_000, 14_999, &pages),
+            ExecutionHorizonResolution::Pending
+        );
+        assert_eq!(
+            resolve_execution_horizon_pages(&decision, 5_000, 23_001, &[]),
+            ExecutionHorizonResolution::Unavailable
+        );
+    }
+
+    #[test]
+    fn malformed_epoch_disorder_and_large_gaps_are_unavailable() {
+        let decision = decision_mark();
+
+        let mut malformed = evidence(15_000, 6);
+        malformed["source_record_id"] = serde_json::json!("wrong-id");
+        assert_eq!(
+            resolve_execution_horizon_pages(
+                &decision,
+                5_000,
+                20_000,
+                &[page(vec![malformed])]
+            ),
+            ExecutionHorizonResolution::Unavailable
+        );
+
+        let mut reset = evidence(14_000, 6);
+        reset["source_epoch"] = serde_json::json!("epoch-2");
+        reset["source_record_id"] = serde_json::json!("paper-book:v1:epoch-2:BTC-USDT:6");
+        assert_eq!(
+            resolve_execution_horizon_pages(
+                &decision,
+                5_000,
+                20_000,
+                &[page(vec![reset])]
+            ),
+            ExecutionHorizonResolution::Unavailable
+        );
+
+        assert_eq!(
+            resolve_execution_horizon_pages(
+                &decision,
+                5_000,
+                20_000,
+                &[page(vec![evidence(14_000, 7), evidence(15_000, 6)])]
+            ),
+            ExecutionHorizonResolution::Unavailable
+        );
+        assert_eq!(
+            resolve_execution_horizon_pages(
+                &decision,
+                5_000,
+                20_000,
+                &[page(vec![evidence(14_000, 6), evidence(13_000, 7)])]
+            ),
+            ExecutionHorizonResolution::Unavailable
+        );
+        assert_eq!(
+            resolve_execution_horizon_pages(
+                &decision,
+                5_000,
+                23_000,
+                &[page(vec![evidence(14_000, 6), evidence(23_000, 7)])]
+            ),
+            ExecutionHorizonResolution::Unavailable
+        );
+    }
+
+    #[tokio::test]
+    async fn pending_front_rotates_and_later_complete_event_can_progress() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "auto-trader-execution-horizon-fairness-{}-{nonce}.sqlite",
+            std::process::id(),
+        ));
+        let mut state = benchmark_snapshot_state(Settings::default());
+        state.settings_path = path.clone();
+        let mut first = strategy::ExecutionOutcomeEvent {
+            event_id: "pending-first".into(),
+            horizon_status: Some(strategy::ExecutionOutcomeHorizonStatus::Pending),
+            ..Default::default()
+        };
+        first.decision_mark = Some(decision_mark());
+        let second = strategy::ExecutionOutcomeEvent {
+            event_id: "complete-second".into(),
+            horizon_status: Some(strategy::ExecutionOutcomeHorizonStatus::Complete),
+            ..Default::default()
+        };
+        state
+            .settings
+            .lock()
+            .await
+            .execution_feedback_outbox
+            .extend([first, second]);
+
+        rotate_execution_outcome_durably(&state, "pending-first")
+            .await
+            .unwrap();
+        let selected = state
+            .settings
+            .lock()
+            .await
+            .execution_feedback_outbox
+            .first()
+            .cloned()
+            .unwrap();
+        assert_eq!(selected.event_id, "complete-second");
+        assert!(resolve_execution_outcome_horizon(&mut selected.clone(), 20_000)
+            .await
+            .unwrap());
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[tokio::test]
+    async fn retained_complete_outcome_rotates_durably_for_later_event() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "auto-trader-execution-horizon-retained-{}-{nonce}.sqlite",
+            std::process::id(),
+        ));
+        let mut state = benchmark_snapshot_state(Settings::default());
+        state.settings_path = path.clone();
+        state
+            .settings
+            .lock()
+            .await
+            .execution_feedback_outbox
+            .extend([
+                strategy::ExecutionOutcomeEvent {
+                    event_id: "learning-503-first".into(),
+                    horizon_status: Some(strategy::ExecutionOutcomeHorizonStatus::Complete),
+                    ..Default::default()
+                },
+                strategy::ExecutionOutcomeEvent {
+                    event_id: "later-second".into(),
+                    horizon_status: Some(strategy::ExecutionOutcomeHorizonStatus::Complete),
+                    ..Default::default()
+                },
+            ]);
+
+        // FeedbackDeliveryOutcome::Retained follows this same durable rotation.
+        rotate_execution_outcome_durably(&state, "learning-503-first")
+            .await
+            .unwrap();
+        let restored = read_settings_database(&path).unwrap().unwrap();
+        assert_eq!(
+            restored.execution_feedback_outbox[0].event_id,
+            "later-second"
+        );
+        assert_eq!(
+            restored.execution_feedback_outbox[1].event_id,
+            "learning-503-first"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[tokio::test]
+    async fn resolved_horizon_is_committed_in_outbox_before_delivery_can_follow() {
+        let nonce = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "auto-trader-execution-horizon-durable-{}-{nonce}.sqlite",
+            std::process::id(),
+        ));
+        let mut state = benchmark_snapshot_state(Settings::default());
+        state.settings_path = path.clone();
+        let pending = strategy::ExecutionOutcomeEvent {
+            event_id: "horizon-durable".into(),
+            horizon_status: Some(strategy::ExecutionOutcomeHorizonStatus::Pending),
+            decision_mark: Some(decision_mark()),
+            ..Default::default()
+        };
+        state
+            .settings
+            .lock()
+            .await
+            .execution_feedback_outbox
+            .push(pending.clone());
+        let mut resolved = pending;
+        resolved.horizon_status = Some(strategy::ExecutionOutcomeHorizonStatus::Complete);
+        resolved.observed_at_ms = 20_000;
+        resolved.outcome_mark = Some(serde_json::from_value(serde_json::json!({
+            "symbol":"BTC-USDT",
+            "quote_timestamp_ms":18_000,
+            "bid":99.0,
+            "ask":101.0,
+            "source_system":"paper_exchange.market_data_cache",
+            "source_epoch":"epoch-1",
+            "source_cursor":7,
+            "source_record_id":"paper-book:v1:epoch-1:BTC-USDT:7"
+        })).unwrap());
+
+        persist_resolved_execution_outcome(&state, &resolved)
+            .await
+            .unwrap();
+        let restored = read_settings_database(&path).unwrap().unwrap();
+        let persisted = restored
+            .execution_feedback_outbox
+            .iter()
+            .find(|event| event.event_id == "horizon-durable")
+            .unwrap();
+        assert_eq!(
+            persisted.horizon_status,
+            Some(strategy::ExecutionOutcomeHorizonStatus::Complete)
+        );
+        assert_eq!(persisted.outcome_mark.as_ref().unwrap().source_cursor, 7);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
 }
 
 #[cfg(test)]

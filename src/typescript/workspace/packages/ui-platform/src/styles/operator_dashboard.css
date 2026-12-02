@@ -787,7 +787,7 @@
 }
 
 .operator-decision-funnel .operator-compact-table th {
-  padding: 7px 8px;
+  padding: 4px 6px;
   color: #91a4b8;
   background: #192431;
   font-size: 10px;
@@ -797,7 +797,7 @@
 
 .operator-decision-funnel .operator-compact-table td {
   min-width: 0;
-  padding: 7px 8px;
+  padding: 4px 6px;
   border-top: 1px solid #293747;
   white-space: normal;
   overflow-wrap: anywhere;
@@ -817,6 +817,27 @@
 
 .operator-decision-funnel .operator-compact-table td:has(> button) {
   white-space: nowrap;
+}
+
+.decision-funnel-primary-blocker {
+  display: flex;
+  min-width: 0;
+  align-items: baseline;
+  gap: 8px;
+  padding: 6px 8px;
+  border-left: 3px solid #e9b76c;
+  background: #192431;
+  font-size: 11px;
+}
+
+.decision-funnel-primary-blocker strong {
+  flex: 0 0 auto;
+  color: #e9b76c;
+}
+
+.decision-funnel-primary-blocker span {
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 
 .decision-funnel-lower-grid {
@@ -866,72 +887,90 @@
   background: #1c2b3c;
 }
 
+.decision-funnel-heatmap-scroll {
+  width: 100%;
+  min-width: 0;
+  overflow-x: hidden;
+}
+
 .operator-funnel-heatmap {
   display: grid;
+  width: 100%;
   min-width: 0;
   border-top: 1px solid #293747;
 }
 
 .operator-funnel-heatmap__row {
   display: grid;
-  grid-template-columns: minmax(120px, 22%) minmax(0, 1fr);
-  gap: 8px;
+  gap: 4px;
   min-width: 0;
-  padding: 7px;
+  padding: 3px 5px;
   border-bottom: 1px solid #293747;
 }
 
 .operator-funnel-heatmap__row.is-header {
   color: #91a4b8;
   background: #192431;
-  font-size: 10px;
+  font-size: 9px;
+  text-align: center;
 }
 
-.operator-funnel-heatmap__row > strong {
+.operator-funnel-heatmap__row > * {
   min-width: 0;
-  color: #dce5ef;
-  font-size: 11px;
   overflow-wrap: anywhere;
 }
 
-.operator-funnel-heatmap__cells {
-  display: flex;
-  min-width: 0;
-  flex-wrap: wrap;
-  gap: 5px;
+.operator-funnel-heatmap__row > strong {
+  color: #dce5ef;
+  font-size: 10px;
 }
 
 .operator-funnel-heatmap__cell {
   display: grid;
-  min-width: 88px;
-  flex: 1 1 88px;
-  gap: 2px;
-  padding: 5px 7px;
+  min-height: 24px;
+  min-width: 0;
+  place-items: center;
+  padding: 2px;
   color: #dce5ef;
   background: #192431;
-  font-size: 10px;
-  text-align: right;
-}
-
-.operator-funnel-heatmap__cell small {
-  color: #91a4b8;
-  font-size: 9px;
-  text-align: left;
-  overflow-wrap: anywhere;
+  font-size: 11px;
+  text-align: center;
+  cursor: pointer;
 }
 
 .operator-funnel-heatmap__cell[data-eligibility='eligible'] {
-  background: #21483e;
+  color: #d5f1e5;
+  background: #1c513e;
 }
 .operator-funnel-heatmap__cell[data-eligibility='blocked'] {
-  background: #59373c;
+  color: #ffe0e0;
+  background: #813c42;
 }
 .operator-funnel-heatmap__cell[data-eligibility='mixed'] {
-  background: #4a4230;
+  color: #fff0c9;
+  background: #75602d;
+}
+.operator-funnel-heatmap__cell[data-eligibility='partial'] {
+  color: #ffedc2;
+  background: #66522b;
 }
 .operator-funnel-heatmap__cell[data-eligibility='unknown'] {
-  color: #b3bdc8;
-  background: #263243;
+  color: #d1d5da;
+  background: #3c4148;
+}
+.operator-funnel-heatmap__cell[data-eligibility='empty'] {
+  color: #a0a6ad;
+  background: #22272d;
+}
+
+.operator-funnel-heatmap__blocker {
+  min-width: 0;
+  align-self: center;
+  color: #c4d4e5;
+  font-size: 9px;
+  line-height: 1.2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
 }
 
 .decision-funnel-details {
@@ -996,15 +1035,13 @@
   }
 }
 
+
 @media (max-width: 420px) {
   .operator-decision-funnel .operator-metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
   .decision-funnel-filters {
     grid-template-columns: 1fr;
-  }
-  .operator-funnel-heatmap__row {
-    grid-template-columns: minmax(0, 1fr);
   }
 }
 

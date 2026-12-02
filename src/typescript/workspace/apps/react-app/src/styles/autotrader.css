@@ -1111,6 +1111,75 @@
   line-height: 1.3;
 }
 
+.position-details-summary {
+  padding-bottom: 6px;
+}
+
+.position-more-details {
+  margin: 0 16px 12px;
+  border: 1px solid #244968;
+  border-radius: 4px;
+  background: #0d2237;
+}
+
+.position-more-details > summary {
+  padding: 8px 10px;
+  color: #9bcafa;
+  cursor: pointer;
+  font-size: 11px;
+}
+
+.position-more-details .position-details-grid {
+  display: block;
+  padding-top: 4px;
+}
+
+.position-more-details .position-details-grid > div {
+  display: grid;
+  grid-template-columns: minmax(180px, 26%) minmax(0, 1fr);
+  align-items: start;
+  gap: 12px;
+  padding: 8px 10px;
+  border: 0;
+  border-bottom: 1px solid #244968;
+  border-radius: 0;
+  background: transparent;
+}
+
+.position-more-details .position-details-grid > div:last-child {
+  border-bottom: 0;
+}
+
+.position-more-details .position-details-grid dt {
+  margin: 0;
+}
+
+@media (max-width: 560px) {
+  .position-more-details .position-details-grid > div {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 3px;
+  }
+}
+
+.position-details-path {
+  margin: 0 16px 8px;
+  padding: 7px 8px;
+  border: 1px solid #244968;
+  border-radius: 4px;
+  background: #102b43;
+  font-size: 11px;
+}
+
+.position-details-path dt {
+  margin-bottom: 3px;
+  color: #83b6e2;
+  font-size: 10px;
+}
+
+.position-details-path dd {
+  margin: 0;
+}
+
 .position-excursion-path-cell {
   grid-column: 1 / -1;
 }
@@ -1187,6 +1256,24 @@
   color: #d4e7f8;
   font-size: 10px;
   overflow-wrap: anywhere;
+}
+
+.closed-position-fill-list {
+  display: grid;
+  gap: 5px;
+  margin-top: 7px;
+}
+
+.closed-position-fill-list > div {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(130px, 1fr));
+  gap: 3px 8px;
+  padding-top: 5px;
+  border-top: 1px solid #31516e;
+}
+
+.closed-position-fill-list code {
+  grid-column: 1 / -1;
 }
 
 .orders-positions-redesign .operator-details-grid {
@@ -1286,7 +1373,6 @@
   .closed-excursion-chart-controls {
     align-items: flex-start;
   }
-
 }
 
 .orders-positions-redesign .closed-extended-progress progress {
@@ -2760,12 +2846,16 @@
   font-variant-numeric: tabular-nums;
 }
 
-.v35-strategy-performance .operator-metric[data-tone='positive'] .operator-metric__value,
+.v35-strategy-performance
+  .operator-metric[data-tone='positive']
+  .operator-metric__value,
 .v35-strategy-performance .operator-compact-table td[data-tone='positive'] {
   color: #54d49a;
 }
 
-.v35-strategy-performance .operator-metric[data-tone='negative'] .operator-metric__value,
+.v35-strategy-performance
+  .operator-metric[data-tone='negative']
+  .operator-metric__value,
 .v35-strategy-performance .operator-compact-table td[data-tone='negative'] {
   color: #ff7777;
 }
@@ -2804,36 +2894,68 @@
   cursor: pointer;
 }
 
-.v35-strategy-performance .v35-strategy-performance__exit-policies .operator-compact-table {
+.v35-strategy-performance
+  .v35-strategy-performance__exit-policies
+  .operator-compact-table {
   table-layout: fixed;
   width: 100%;
 }
 
-.v35-strategy-performance .v35-strategy-performance__exit-policies .operator-compact-table th,
-.v35-strategy-performance .v35-strategy-performance__exit-policies .operator-compact-table td {
+.v35-strategy-performance
+  .v35-strategy-performance__exit-policies
+  .operator-compact-table
+  th,
+.v35-strategy-performance
+  .v35-strategy-performance__exit-policies
+  .operator-compact-table
+  td {
   white-space: normal;
   overflow-wrap: anywhere;
   vertical-align: top;
   line-height: 1.45;
 }
 
-.v35-strategy-performance .v35-strategy-performance__exit-policies .operator-compact-table th:nth-child(1),
-.v35-strategy-performance .v35-strategy-performance__exit-policies .operator-compact-table td:nth-child(1) {
+.v35-strategy-performance
+  .v35-strategy-performance__exit-policies
+  .operator-compact-table
+  th:nth-child(1),
+.v35-strategy-performance
+  .v35-strategy-performance__exit-policies
+  .operator-compact-table
+  td:nth-child(1) {
   width: 9%;
 }
 
-.v35-strategy-performance .v35-strategy-performance__exit-policies .operator-compact-table th:nth-child(2),
-.v35-strategy-performance .v35-strategy-performance__exit-policies .operator-compact-table td:nth-child(2) {
+.v35-strategy-performance
+  .v35-strategy-performance__exit-policies
+  .operator-compact-table
+  th:nth-child(2),
+.v35-strategy-performance
+  .v35-strategy-performance__exit-policies
+  .operator-compact-table
+  td:nth-child(2) {
   width: 15%;
 }
 
-.v35-strategy-performance .v35-strategy-performance__exit-policies .operator-compact-table th:nth-child(3),
-.v35-strategy-performance .v35-strategy-performance__exit-policies .operator-compact-table td:nth-child(3) {
+.v35-strategy-performance
+  .v35-strategy-performance__exit-policies
+  .operator-compact-table
+  th:nth-child(3),
+.v35-strategy-performance
+  .v35-strategy-performance__exit-policies
+  .operator-compact-table
+  td:nth-child(3) {
   width: 15%;
 }
 
-.v35-strategy-performance .v35-strategy-performance__exit-policies .operator-compact-table th:nth-child(4),
-.v35-strategy-performance .v35-strategy-performance__exit-policies .operator-compact-table td:nth-child(4) {
+.v35-strategy-performance
+  .v35-strategy-performance__exit-policies
+  .operator-compact-table
+  th:nth-child(4),
+.v35-strategy-performance
+  .v35-strategy-performance__exit-policies
+  .operator-compact-table
+  td:nth-child(4) {
   width: 39%;
 }
 

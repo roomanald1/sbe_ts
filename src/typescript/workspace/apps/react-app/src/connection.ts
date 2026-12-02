@@ -10,18 +10,10 @@ import * as WebSocketClient from 'rsocket-websocket-client';
 import {
   ConnectionFeedManager,
   createBookFeed,
-  createTradeFeed,
 } from './connection_feed_manager';
 
 export type ConnectionState = 'connecting' | 'connected' | 'reconnecting';
 export type FeedSource = 'okx' | 'synthetic';
-
-export type TradeFeed = {
-  key: string;
-  symbol: string;
-  data: BehaviorSubject<unknown | undefined>;
-  error: BehaviorSubject<string | undefined>;
-};
 
 export type BookFeed = {
   key: string;
@@ -30,7 +22,6 @@ export type BookFeed = {
   error: BehaviorSubject<string | undefined>;
 };
 
-export type SignalFeed = BookFeed;
 const REQUEST_BATCH_SIZE = 500;
 const INSIGHTS_TICKER_IDLE_TIMEOUT_MS = 45_000;
 
@@ -72,9 +63,7 @@ export class Connection {
   private insightsRetryTimer: ReturnType<typeof setTimeout> | undefined;
   private insightsIdleTimer: ReturnType<typeof setTimeout> | undefined;
   private insightsRetryAttempt = 0;
-  private readonly bookFeeds = this.createBookManager('book');
-  private readonly tradeFeeds = this.createTradeManager();
-  private readonly signalFeeds = this.createBookManager('signals');
+  private readonly bookFeeds = this.createBookManager();
   private retryTimer: ReturnType<typeof setTimeout> | undefined;
   private retryAttempt = 0;
 
@@ -114,8 +103,6 @@ export class Connection {
       this.subscription = undefined;
       this.closeInsightsSocket();
       this.bookFeeds.cancelAll();
-      this.tradeFeeds.cancelAll();
-      this.signalFeeds.cancelAll();
       this.socket?.close();
       this.socket = undefined;
 
@@ -158,8 +145,6 @@ export class Connection {
             this.error_message.next(undefined);
             if (this.source === 'okx') void this.connectInsights(generation);
             this.bookFeeds.resumeAll();
-            this.tradeFeeds.resumeAll();
-            this.signalFeeds.resumeAll();
             if (this.source === 'synthetic') {
               requestNext = () => sub.request(REQUEST_BATCH_SIZE);
               sub.request(1000);
@@ -197,32 +182,10 @@ export class Connection {
   public closeBook(key: string, feed: BookFeed): void {
     this.bookFeeds.close(key, feed as BookFeed & { active: boolean });
   }
-  public openSignals(key: string, symbol: string): SignalFeed {
-    return this.signalFeeds.open(key, symbol);
-  }
-  public closeSignals(key: string, feed: SignalFeed): void {
-    this.signalFeeds.close(key, feed as SignalFeed & { active: boolean });
-  }
-  public openTrades(key: string, symbol: string): TradeFeed {
-    return this.tradeFeeds.open(key, symbol);
-  }
-  public closeTrades(key: string, feed: TradeFeed): void {
-    this.tradeFeeds.close(key, feed as TradeFeed & { active: boolean });
-  }
-  private createBookManager(requestType: 'book' | 'signals') {
+  private createBookManager() {
     return new ConnectionFeedManager({
       create: createBookFeed,
-      request: (feed) => requestType + ':' + feed.symbol,
-      demand: REQUEST_BATCH_SIZE,
-      getSocket: () => this.socket as never,
-      getGeneration: () => this.lifecycleGeneration,
-    });
-  }
-
-  private createTradeManager() {
-    return new ConnectionFeedManager({
-      create: createTradeFeed,
-      request: (feed) => 'trades:' + feed.symbol,
+      request: (feed) => 'book:' + feed.symbol,
       demand: REQUEST_BATCH_SIZE,
       getSocket: () => this.socket as never,
       getGeneration: () => this.lifecycleGeneration,
@@ -388,8 +351,6 @@ export class Connection {
     this.subscription?.cancel();
     this.closeInsightsSocket();
     this.bookFeeds.closeAll();
-    this.tradeFeeds.closeAll();
-    this.signalFeeds.closeAll();
     this.socket?.close();
   }
 }

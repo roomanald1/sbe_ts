@@ -1689,6 +1689,15 @@ export class AutoTraderModel {
       const status = (await response.json()) as WorkerDecisionStatus;
       const current = this.state$.value;
       const projected = projectWorkerDecisionStatus(current, status);
+      // The authoritative endpoint is polled every two seconds. Don't publish
+      // an otherwise identical state just to advance an unused success clock;
+      // every subscriber would redraw the full diagnostics page.
+      if (
+        projected === undefined &&
+        current.autoTraderStatusRefreshError === null &&
+        current.autoTraderStatusLastSuccessAtMs !== null
+      )
+        return;
       this.state$.next({
         ...current,
         ...(projected ?? {}),
@@ -1697,12 +1706,14 @@ export class AutoTraderModel {
       });
     } catch (error) {
       const current = this.state$.value;
+      const refreshError =
+        error instanceof Error
+          ? error.message
+          : 'AutoTrader status request failed';
+      if (current.autoTraderStatusRefreshError === refreshError) return;
       this.state$.next({
         ...current,
-        autoTraderStatusRefreshError:
-          error instanceof Error
-            ? error.message
-            : 'AutoTrader status request failed',
+        autoTraderStatusRefreshError: refreshError,
       });
     } finally {
       this.workerDecisionStatusRefreshInFlight = false;

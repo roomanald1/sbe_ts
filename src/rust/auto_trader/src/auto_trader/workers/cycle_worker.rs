@@ -54,6 +54,9 @@ async fn run_cycle(
         .unwrap_or_default()
         .as_millis() as u64;
     record_cycle_gap_summary(state, &result);
+    if let Err((_, error)) = request_entry_diagnostic_history_persist_if_due(state).await {
+        crate::service_log!("WARN", "Entry diagnostic history checkpoint was not queued: {error}");
+    }
     let mut message = cycle_decision_message(&result);
     let mut settings = state.settings.lock().await;
     if !settings.last_risk_note.is_empty() {

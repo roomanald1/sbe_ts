@@ -9,14 +9,10 @@ import { CloseInsightsModel } from './CloseInsightsModel';
 import { DatedCarryModel } from './DatedCarryModel';
 import { ExecutionFeesModel } from './ExecutionFeesModel';
 import { FillsModel } from './FillsModel';
-import { MarketLiquidityModel } from './MarketLiquidityModel';
-import { OrderBookModel } from './OrderBookModel';
 import { OrderManagerBookFeeds } from './OrderManagerBookFeeds';
 import { OrderManagerModel } from './OrderManagerModel';
 import { PnlModel } from './PnlModel';
 import { PriceChangeChartModel } from './PriceChangeChartModel';
-import { SignalInfoModel } from './SignalInfoModel';
-import { SignalsModel } from './SignalsModel';
 import { TradeTicketModel } from './TradeTicketModel';
 import { UsersModel } from './UsersModel';
 import { deriveOrderManagerState } from './OrderManagerDerived';
@@ -92,28 +88,9 @@ describe('model initial state and simple actions', () => {
     fills.stop();
   });
 
-  it('initializes liquidity and order book models for the selected symbol', () => {
-    const liquidity = new MarketLiquidityModel({
-      symbol: 'BTC-USDT',
-      connection,
-      streamKey: 'test',
-    });
-    assert.equal(liquidity.state$.value.symbol, 'BTC-USDT');
-    assert.deepEqual(liquidity.state$.value.bands, []);
-    const book = new OrderBookModel({
-      symbol: 'ETH-USDT',
-      connection,
-      streamKey: 'test',
-    });
-    assert.equal(book.getSnapshot().symbol, 'ETH-USDT');
-    assert.equal(book.state$.value.frozen, false);
-    book.stop();
-    liquidity.stop();
-  });
-
   it('constructs book feeds and order manager state from symbols', () => {
     const feeds = new OrderManagerBookFeeds(
-      connection,
+      bookConnection(),
       () => undefined,
       () => undefined,
     );
@@ -153,19 +130,6 @@ describe('model initial state and simple actions', () => {
     });
     model.selectSymbol('ETH-USDT');
     assert.equal(model.props$.value.initialSymbol, 'BTC-USDT');
-  });
-
-  it('initializes signal information and connects signal model to its symbol', () => {
-    const info = new SignalInfoModel();
-    assert.deepEqual(info.state$.value.best, []);
-    info.stop();
-    const signals = new SignalsModel({
-      connection,
-      symbol: 'BTC-USDT',
-      streamKey: 'test',
-    });
-    assert.deepEqual(signals.state$.value, { symbol: 'BTC-USDT' });
-    signals.stop();
   });
 
   it('initializes trade ticket and updates order fields', () => {

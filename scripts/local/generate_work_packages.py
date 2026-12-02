@@ -11,7 +11,7 @@ from common import ROOT
 from orchestration import package
 
 DEFAULT_PLAN = (
-    "src/rust/auto_trader/TRADING_IMPROVEMENTS.MD"
+    "research/AUTONOMOUS_TRADING_PLAN_V35.5.md"
 )
 
 CACHE = Path.home() / ".cache/sbe-diagnostics"
@@ -19,54 +19,18 @@ CACHE = Path.home() / ".cache/sbe-diagnostics"
 # Advisory navigation hints, not ownership assignments.
 # Actual requirements and dependencies come from the plan.
 MAP = {
-    1: ("rust_worker", ["auto_trader", "insights", "learning"],
-        ["entry", "candidate", "gate", "explor"],
-        ["learning_readiness", "profile_inventory", "trading_health"]),
-    2: ("financial", ["position_management", "auto_trader", "paper_exchange"],
-        ["fee", "profit", "stop", "reconcil"],
-        ["financial_snapshot", "financial_reconciliation", "fee_analysis"]),
-    3: ("quantitative", ["position_management", "insights", "learning"],
-        ["realized", "outcome", "performance", "return"],
-        ["realized_pnl_analysis", "financial_reconciliation"]),
-    4: ("architect", ["learning", "auto_trader", "insights"],
-        ["feedback", "scout", "replay", "audit"],
-        ["feedback_analysis", "queue_source_trace", "profile_inventory"]),
-    5: ("architect", ["auto_trader", "strategy", "position_management"],
-        ["allocation", "capital", "capacity", "timeframe"],
-        ["position_analysis", "account_analysis", "trading_health"]),
-    6: ("integration", ["insights", "auto_trader", "learning"],
-        ["monitoring", "dashboard", "reporting", "metrics", "audit"],
-        ["contract_check", "trading_health", "feedback_analysis"]),
-    7: ("rust_worker", ["auto_trader", "position_management", "paper_exchange"],
-        ["maker", "revalid", "resting", "execution"],
-        ["fee_analysis", "financial_snapshot"]),
-    8: ("rust_worker", ["auto_trader", "learning"],
-        ["cooldown", "explor", "candidate", "feedback"],
-        ["feedback_analysis", "learning_readiness"]),
-    9: ("architect", ["auto_trader", "strategy"],
-        ["correlation", "portfolio", "risk", "allocation"],
-        ["position_analysis", "account_analysis"]),
-    10: ("quantitative", ["learning", "strategy", "auto_trader"],
-         ["edge", "return", "profit", "ranking"],
-         ["learning_readiness", "profile_inventory", "fee_analysis"]),
-    11: ("quantitative", ["learning", "strategy", "auto_trader"],
-         ["threshold", "parameter", "filter", "optim"],
-         ["learning_readiness", "profile_inventory"]),
-    12: ("quantitative", ["auto_trader", "learning", "position_management"],
-         ["exit", "holding", "duration", "outcome"],
-         ["realized_pnl_analysis", "fee_analysis"]),
-    13: ("architect", ["learning", "auto_trader", "insights"],
-         ["profile", "promotion", "evidence", "sample", "scout"],
-         ["learning_readiness", "profile_inventory", "feedback_analysis"]),
-    14: ("quantitative", ["learning", "auto_trader"],
-         ["explor", "scout", "opportunity"],
-         ["profile_inventory", "feedback_analysis"]),
-    15: ("quantitative", ["strategy", "auto_trader", "learning"],
-         ["volatility", "stop", "barrier", "threshold"],
-         ["learning_readiness", "fee_analysis"]),
-    16: ("architect", ["auto_trader", "position_management", "paper_exchange"],
-         ["stop", "maker", "barrier", "execution"],
-         ["fee_analysis", "financial_reconciliation"]),
+    1: ("financial", ["paper_exchange", "position_management", "auto_trader"], ["fee", "ledger", "mark", "trade", "reconcil"], ["financial_snapshot", "financial_reconciliation"]),
+    2: ("rust_worker", ["feed_handlers", "insights", "strategy"], ["candle", "signal", "market", "setup"], ["contract_check"]),
+    3: ("architect", ["learning", "auto_trader", "insights"], ["feedback", "profile", "learn", "promotion"], ["learning_readiness", "feedback_analysis"]),
+    4: ("quantitative", ["strategy", "auto_trader", "learning"], ["scout", "evidence", "sample", "opportunity"], ["profile_inventory", "feedback_analysis"]),
+    5: ("quantitative", ["strategy", "insights", "auto_trader"], ["entry", "opportunity", "setup", "return"], ["strategy_performance", "missed_opportunities"]),
+    6: ("rust_worker", ["auto_trader", "position_management", "paper_exchange"], ["order", "fill", "maker", "execution"], ["fee_analysis", "financial_snapshot"]),
+    7: ("quantitative", ["auto_trader", "position_management", "learning"], ["exit", "excursion", "holding", "barrier"], ["realized_pnl_analysis", "fee_analysis"]),
+    8: ("financial", ["auto_trader", "position_management", "learning"], ["capital", "risk", "allocation", "portfolio"], ["account_analysis", "position_analysis"]),
+    9: ("quantitative", ["strategy", "auto_trader", "learning"], ["strategy", "performance", "outcome", "return"], ["strategy_performance", "walk_forward_validation"]),
+    10: ("react_worker", ["auto_trader"], ["chart", "position", "order", "operator"], ["contract_check"]),
+    11: ("integration", ["feed_handlers", "auto_trader", "paper_exchange"], ["latency", "resilien", "metric", "monitor"], ["performance_gate", "latency_summary"]),
+    12: ("architect", ["auto_trader", "learning", "position_management"], ["autonom", "profit", "return", "end-to-end"], ["financial_reconciliation", "strategy_performance"]),
 }
 
 def git(*args):
@@ -164,7 +128,7 @@ def source_map(files, crates, terms, number):
 def symbol_map(crates, terms, number):
     scopes = ["src/rust/" + c for c in crates]
 
-    if number in (6, 13):
+    if number == 10:
         scopes += [
             "src/typescript/workspace/apps/react-app/src",
             "src/typescript/workspace/packages/ui-platform/src"
@@ -281,36 +245,18 @@ def main():
                 raise ValueError("Duplicate package number")
             numbered[number] = (heading, block)
 
-    if set(numbered) != set(range(1, 17)):
-        raise ValueError("Expected exactly packages 1 through 16")
+    count = len(numbered)
+    if count != 12 or set(numbered) != set(range(1, count + 1)):
+        raise ValueError("Expected exactly objectives 1 through 12")
 
-    required = [
-        "Objective",
-        "Step 0",
-        "Operational ownership",
-        "Mandatory cross-system",
-        "Shared hot-path",
-        "Phase 0",
-        "Execution waves",
-        "Delivery and acceptance"
-    ]
+    shared_text = "\n\n".join(
+        block for heading, block in blocks.items()
+        if heading in {"Operating rules", "Architecture and non-negotiable invariants"}
+    ) + "\n"
 
-    shared = []
-    for prefix in required:
-        matches = [
-            block for heading, block in blocks.items()
-            if heading.startswith(prefix)
-        ]
-        if len(matches) != 1:
-            raise ValueError("Missing or ambiguous policy: " + prefix)
-        shared.append(matches[0])
-
-    shared_text = "\n\n".join(shared) + "\n"
-
-    # Cross-check existing extractor, including WP16.
     for number, (_, block) in numbered.items():
         if package(plan, number).strip() != block:
-            raise ValueError("Extractor mismatch: WP" + str(number))
+            raise ValueError("Extractor mismatch: objective " + str(number))
 
     head = git("rev-parse", "HEAD").decode().strip()
     files = git("ls-files", "-z").decode().split("\0")
@@ -340,7 +286,7 @@ def main():
         "implementation_authorized": False
     }
 
-    for number in range(1, 17):
+    for number in range(1, count + 1):
         heading, requirements = numbered[number]
         role, crates, terms, evidence = MAP[number]
 
@@ -394,16 +340,14 @@ def main():
         for crate in crates:
             tests.append("- `just test " + crate + "`")
 
-        if number in (6, 13):
+        if number == 10:
             tests.append("- `just typecheck`")
             tests.append("- Verify rendered UI and API contracts.")
 
         tests.extend([
             "- `just diff-check`",
             "",
-            "Apply all relevant mandatory integration and "
-            "cumulative wave gates from shared-invariants.md.",
-            "This list is not an exhaustive acceptance test suite."
+            "This is advisory test selection, not acceptance evidence."
         ])
 
         write(folder / "test-plan.md", "\n".join(tests) + "\n")
@@ -426,9 +370,7 @@ Role suggestion does not override ENG/QUANT ownership.
 - Repository AGENTS.md
 
 ## Execution constraints
-- Step 0 and applicable preceding wave gates are mandatory.
-- Do not start implementation merely because this bundle exists.
-- WP16 remains deferred unless explicitly authorised.
+- Follow the active plan prerequisites and acceptance requirements.
 - Preserve existing Paper execution and off-exchange scouting.
 - No live trading activation or new shadow/paper engine.
 - Use RTK and existing SQL, RSocket and local diagnostic tools.
@@ -456,16 +398,9 @@ Do not claim acceptance from a dry run or static inspection.
 
         write(
             folder / "acceptance.md",
-            "# Acceptance status: NOT_EVALUATED\n\n"
-            "Apply the exact work-package requirements and "
-            "applicable canonical gates in ../shared-invariants.md.\n\n"
-            "- [ ] Prerequisite waves and ownership verified\n"
-            "- [ ] Baseline scope and freshness verified\n"
-            "- [ ] Requirements implemented and reviewed\n"
-            "- [ ] Targeted regression tests passed\n"
-            "- [ ] Applicable integration gates passed\n"
-            "- [ ] Financial and performance invariants preserved\n"
-            "- [ ] Coordinator acceptance recorded\n"
+            "# Objective acceptance\n\n"
+            "See the objective-specific requirements above and the active "
+            "plan. This generated bundle does not assess acceptance.\n"
         )
 
         manifest["packages"].append({
@@ -482,7 +417,7 @@ Do not claim acceptance from a dry run or static inspection.
             "missing_evidence": sum(
                 r["status"] == "MISSING" for r in refs
             ),
-            "status": "DEFERRED" if number == 16 else "PREPARED",
+            "status": "PREPARED",
             "acceptance": "NOT_EVALUATED"
         })
 

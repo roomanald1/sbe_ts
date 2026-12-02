@@ -466,10 +466,10 @@ async fn fetch_ledger_realized_pnl() -> Result<LedgerRealizedPnl, (StatusCode, S
 #[derive(Deserialize)]
 struct SourcePositionRecord {
     symbol: String,
-    quantity: f64,
-    average_entry_price: f64,
-    realized_pnl: f64,
-    entry_fees: f64,
+    quantity: Option<f64>,
+    average_entry_price: Option<f64>,
+    realized_pnl: Option<f64>,
+    entry_fees: Option<f64>,
 }
 
 async fn sync_auto_positions(state: &AutoTraderState) -> Result<(), (StatusCode, String)> {
@@ -544,13 +544,38 @@ async fn sync_auto_positions(state: &AutoTraderState) -> Result<(), (StatusCode,
     // each changed position while the global settings and cycle locks are held.
     let mut known_exit_order_ids = None;
     for source_position in positions {
-        if !source_position.quantity.is_finite()
-            || !source_position.average_entry_price.is_finite()
-            || !source_position.realized_pnl.is_finite()
-        {
+        // A non-finite ledger value is serialized as JSON null. Keep such a
+        // row from blocking maintenance for every other position, but only
+        // reconcile it when all execution-critical values are available.
+        source_symbols.insert(source_position.symbol.clone());
+        let (Some(quantity), Some(average_entry_price), Some(entry_fees)) = (
+            source_position.quantity.filter(|value| value.is_finite()),
+            source_position
+                .average_entry_price
+                .filter(|value| value.is_finite()),
+            source_position.entry_fees.filter(|value| value.is_finite()),
+        ) else {
+            crate::service_log!(
+                "WARN",
+                "Skipping AutoTrader ledger reconciliation for {} because quantity, entry price, or entry fees are unavailable",
+                source_position.symbol
+            );
+            continue;
+        };
+        let realized_pnl = source_position
+            .realized_pnl
+            .filter(|value| value.is_finite());
+        // A flat row without realized P&L cannot safely confirm an external
+        // close. Leave its prior lifecycle intact until the ledger supplies
+        // complete close evidence; this does not stop checks for other trades.
+        if quantity.abs() <= 1e-12 && realized_pnl.is_none() {
+            crate::service_log!(
+                "WARN",
+                "Deferring AutoTrader flat-position reconciliation for {} because realized P&L is unavailable",
+                source_position.symbol
+            );
             continue;
         }
-        source_symbols.insert(source_position.symbol.clone());
         if pending_signal_symbols.contains(&source_position.symbol) {
             continue;
         }
@@ -561,9 +586,13 @@ async fn sync_auto_positions(state: &AutoTraderState) -> Result<(), (StatusCode,
                 .or_default();
             let prior_quantity = position.quantity;
             let prior_average_entry_price = position.average_entry_price;
+            // Missing realized P&L is not zero evidence. Preserve the last
+            // known baseline so it cannot invent a close delta or make this
+            // sync fail before market-based exits are evaluated.
+            let realized_pnl = realized_pnl.unwrap_or(position.realized_pnl);
             let scout_entry = position.scout_entry;
-            let realized_delta = source_position.realized_pnl - position.realized_pnl;
-            let closed_quantity = external_close_quantity(prior_quantity, source_position.quantity);
+            let realized_delta = realized_pnl - position.realized_pnl;
+            let closed_quantity = external_close_quantity(prior_quantity, quantity);
             let close_audit = (prior_quantity.abs() > 1e-12
                 && closed_quantity > 1e-12
                 && realized_delta.abs() > 1e-12)
@@ -577,19 +606,19 @@ async fn sync_auto_positions(state: &AutoTraderState) -> Result<(), (StatusCode,
                     )
                 });
             let closed_out =
-                prior_quantity.abs() > 1e-12 && source_position.quantity.abs() <= 1e-12;
-            if (position.quantity - source_position.quantity).abs() > 1e-12
-                || (position.average_entry_price - source_position.average_entry_price).abs()
+                prior_quantity.abs() > 1e-12 && quantity.abs() <= 1e-12;
+            if (position.quantity - quantity).abs() > 1e-12
+                || (position.average_entry_price - average_entry_price).abs()
                     > 1e-12
-                || (position.entry_fees - source_position.entry_fees.abs()).abs() > 1e-12
-                || (position.realized_pnl - source_position.realized_pnl).abs() > 1e-12
+                || (position.entry_fees - entry_fees.abs()).abs() > 1e-12
+                || (position.realized_pnl - realized_pnl).abs() > 1e-12
             {
-                position.quantity = source_position.quantity;
-                position.average_entry_price = source_position.average_entry_price;
-                position.entry_fees = source_position.entry_fees.abs();
+                position.quantity = quantity;
+                position.average_entry_price = average_entry_price;
+                position.entry_fees = entry_fees.abs();
                 changed = true;
             }
-            position.realized_pnl = source_position.realized_pnl;
+            position.realized_pnl = realized_pnl;
             (realized_delta, close_audit, closed_out, scout_entry)
         };
         if let Some(audit) = close_audit {
@@ -904,6 +933,50 @@ fn inactive_execution_order_status(filled_quantity: f64) -> &'static str {
         "partially_filled_closed"
     } else {
         "expired_or_cancelled"
+    }
+}
+
+#[cfg(test)]
+mod source_position_record_tests {
+    use super::SourcePositionRecord;
+
+    #[test]
+    fn null_realized_pnl_does_not_reject_the_position_snapshot() {
+        let records: Vec<SourcePositionRecord> = serde_json::from_value(serde_json::json!([
+            {
+                "symbol": "ADA-USDT",
+                "quantity": 3.0,
+                "average_entry_price": 0.5,
+                "realized_pnl": null,
+                "entry_fees": 0.001
+            },
+            {
+                "symbol": "DOGE-USDT",
+                "quantity": 8.0,
+                "average_entry_price": 0.06,
+                "realized_pnl": 0.02,
+                "entry_fees": 0.001
+            }
+        ]))
+        .expect("one incomplete P&L value must not reject all position records");
+
+        assert_eq!(records.len(), 2);
+        assert_eq!(records[0].realized_pnl, None);
+        assert_eq!(records[1].realized_pnl, Some(0.02));
+    }
+
+    #[test]
+    fn null_execution_values_are_represented_as_unavailable() {
+        let record: SourcePositionRecord = serde_json::from_value(serde_json::json!({
+            "symbol": "BNB-USDT",
+            "quantity": null,
+            "average_entry_price": 600.0,
+            "realized_pnl": 0.0,
+            "entry_fees": 0.0
+        }))
+        .expect("nullable ledger values should be handled per record");
+
+        assert_eq!(record.quantity, None);
     }
 }
 

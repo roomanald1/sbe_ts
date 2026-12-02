@@ -730,6 +730,73 @@ struct ActivePositionIdentity {
     entry_fee_currency_is_quote: bool,
 }
 
+struct ActiveFillLot<'a> {
+    signed_quantity: f64,
+    trade: &'a PositionTrade,
+}
+
+fn active_position_open_fill_lots<'a>(
+    trades: &'a [PositionTrade],
+    symbol: &str,
+    source: Option<&str>,
+) -> Vec<ActiveFillLot<'a>> {
+    let mut lots: Vec<ActiveFillLot<'_>> = Vec::new();
+    let mut relevant_trades = trades
+        .iter()
+        .filter(|trade| {
+            trade.symbol == symbol && source.is_none_or(|source| trade.source == source)
+        })
+        .collect::<Vec<_>>();
+    relevant_trades.sort_by(|left, right| {
+        left.timestamp
+            .cmp(&right.timestamp)
+            .then_with(|| left.id.cmp(&right.id))
+    });
+    for trade in relevant_trades {
+        let incoming_sign = if matches!(&trade.side, TradeSide::Buy) {
+            1.0
+        } else {
+            -1.0
+        };
+        let explicit_trade_id = trade
+            .lifecycle
+            .as_ref()
+            .map(|lifecycle| lifecycle.trade_id.as_str())
+            .filter(|trade_id| !trade_id.trim().is_empty());
+        let mut remaining = trade.quantity.abs();
+        while remaining > EPSILON {
+            let close_index = lots.iter().position(|lot| {
+                lot.signed_quantity.signum() != incoming_sign
+                    && explicit_trade_id.is_none_or(|trade_id| {
+                        lot.trade
+                            .lifecycle
+                            .as_ref()
+                            .is_some_and(|lifecycle| lifecycle.trade_id == trade_id)
+                    })
+            });
+            let Some(close_index) = close_index else {
+                break;
+            };
+            let old_remaining = lots[close_index].signed_quantity.abs();
+            let closed = old_remaining.min(remaining);
+            remaining -= closed;
+            if old_remaining - closed <= EPSILON {
+                lots.remove(close_index);
+            } else {
+                lots[close_index].signed_quantity =
+                    lots[close_index].signed_quantity.signum() * (old_remaining - closed);
+            }
+        }
+        if remaining > EPSILON {
+            lots.push(ActiveFillLot {
+                signed_quantity: incoming_sign * remaining,
+                trade,
+            });
+        }
+    }
+    lots
+}
+
 fn barrier_matches_active_position(
     barrier_symbol: &str,
     barrier_source: &str,
@@ -767,85 +834,42 @@ fn active_position_fill_identities(
     symbol: &str,
     source: Option<&str>,
 ) -> ActivePositionIdentity {
-    struct ActiveLot<'a> {
-        signed_quantity: f64,
-        fill_id: Option<String>,
-        trade_id: Option<String>,
-        parent_order_id: Option<String>,
-        source: String,
-        fee_known: bool,
-        fee_currency: &'a str,
-    }
-    let mut lots: Vec<ActiveLot<'_>> = Vec::new();
-    for trade in trades.iter().filter(|trade| {
-        trade.symbol == symbol && source.is_none_or(|source| trade.source == source)
-    }) {
-        let incoming_sign = if matches!(&trade.side, TradeSide::Buy) {
-            1.0
-        } else {
-            -1.0
-        };
-        let mut remaining = trade.quantity.abs();
-        while remaining > EPSILON
-            && lots
-                .first()
-                .is_some_and(|lot| lot.signed_quantity.signum() != incoming_sign)
-        {
-            let old_remaining = lots[0].signed_quantity.abs();
-            let closed = old_remaining.min(remaining);
-            remaining -= closed;
-            if old_remaining - closed <= EPSILON {
-                lots.remove(0);
-            } else {
-                lots[0].signed_quantity =
-                    lots[0].signed_quantity.signum() * (old_remaining - closed);
-            }
-        }
-        if remaining > EPSILON {
-            lots.push(ActiveLot {
-                signed_quantity: incoming_sign * remaining,
-                fill_id: trade.fill_id.clone(),
-                trade_id: trade
-                    .lifecycle
-                    .as_ref()
-                    .map(|lifecycle| lifecycle.trade_id.clone()),
-                parent_order_id: trade.parent_order_id.clone(),
-                source: trade.source.clone(),
-                fee_known: trade.fee_known,
-                fee_currency: &trade.fee_currency,
-            });
-        }
-    }
+    let lots = active_position_open_fill_lots(trades, symbol, source);
     let fill_ids = lots
         .iter()
-        .filter_map(|lot| lot.fill_id.clone())
+        .filter_map(|lot| lot.trade.fill_id.clone())
         .collect::<Vec<_>>();
     let identity = (!lots.is_empty() && fill_ids.len() == lots.len())
         .then(|| format!("pm-position:v1:{}", fill_ids.join(",")));
     let canonical_ids = lots
         .iter()
-        .filter_map(|lot| lot.trade_id.clone())
+        .filter_map(|lot| {
+            lot.trade
+                .lifecycle
+                .as_ref()
+                .map(|lifecycle| lifecycle.trade_id.clone())
+        })
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
     let parent_order_ids = lots
         .iter()
-        .filter_map(|lot| lot.parent_order_id.clone())
+        .filter_map(|lot| lot.trade.parent_order_id.clone())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
     let sources = lots
         .iter()
-        .map(|lot| lot.source.clone())
+        .map(|lot| lot.trade.source.clone())
         .collect::<std::collections::BTreeSet<_>>()
         .into_iter()
         .collect::<Vec<_>>();
-    let all_entry_fills_known = !lots.is_empty() && lots.iter().all(|lot| lot.fee_known);
+    let all_entry_fills_known = !lots.is_empty() && lots.iter().all(|lot| lot.trade.fee_known);
     let entry_fee_currency_is_quote = !lots.is_empty()
         && lots.iter().all(|lot| {
             symbol
                 .split_once('-')
-                .is_some_and(|(_, quote)| lot.fee_currency == quote)
+                .is_some_and(|(_, quote)| lot.trade.fee_currency == quote)
         });
     ActivePositionIdentity {
         position_identity: identity,
@@ -864,61 +888,116 @@ struct ActiveTradePosition {
     identity: ActivePositionIdentity,
 }
 
-/// Rebuild per-trade live positions from exact lifecycle flows, then verify
-/// their net quantity against the symbol aggregate. Unattributed open fills
-/// keep the scoped projection unavailable.
+/// Rebuild per-trade live positions from the exact fills that remain open
+/// after chronological netting. This lets a later fill without lifecycle
+/// metadata close an earlier lot without poisoning a different, exactly
+/// identified active lifecycle.
 fn active_trade_positions(
     trades: &[PositionTrade],
     aggregate: &Position,
     source: Option<&str>,
 ) -> Option<Vec<ActiveTradePosition>> {
-    let mut trades_by_id = BTreeMap::<String, Vec<PositionTrade>>::new();
-    let relevant_trades = trades.iter().filter(|trade| {
-        trade.symbol == aggregate.symbol && source.is_none_or(|source| trade.source == source)
-    });
-    let mut unattributed_trades = Vec::new();
-    for trade in relevant_trades {
-        if let Some(trade_id) = trade
-            .lifecycle
-            .as_ref()
-            .map(|lifecycle| lifecycle.trade_id.as_str())
-        {
-            trades_by_id
-                .entry(trade_id.to_owned())
-                .or_default()
-                .push(trade.clone());
-        } else {
-            unattributed_trades.push(trade.clone());
-        }
-    }
-    if summarize_positions_from(unattributed_trades.iter())
-        .positions
-        .iter()
-        .any(|position| position.quantity.abs() > EPSILON)
-    {
+    let lots = active_position_open_fill_lots(trades, &aggregate.symbol, source);
+    if lots.iter().any(|lot| {
+        lot.trade.fill_id.as_deref().is_none_or(str::is_empty)
+            || lot
+                .trade
+                .lifecycle
+                .as_ref()
+                .is_none_or(|lifecycle| lifecycle.trade_id.trim().is_empty())
+    }) {
         return None;
     }
+    let mut lots_by_id = BTreeMap::<String, Vec<&ActiveFillLot<'_>>>::new();
+    for lot in &lots {
+        let trade_id = lot.trade.lifecycle.as_ref()?.trade_id.clone();
+        lots_by_id.entry(trade_id).or_default().push(lot);
+    }
     let mut active = Vec::new();
-    for (trade_id, scoped_trades) in &trades_by_id {
-        let scoped_identity =
-            active_position_fill_identities(scoped_trades, &aggregate.symbol, source);
-        let scoped_position = summarize_positions_from(scoped_trades.iter())
+    for (trade_id, active_lots) in lots_by_id {
+        let scoped_trades = trades
+            .iter()
+            .filter(|trade| {
+                trade.symbol == aggregate.symbol
+                    && source.is_none_or(|source| trade.source == source)
+                    && trade
+                        .lifecycle
+                        .as_ref()
+                        .is_some_and(|lifecycle| lifecycle.trade_id == trade_id)
+            })
+            .cloned()
+            .collect::<Vec<_>>();
+        let mut scoped_position = summarize_positions_from(scoped_trades.iter())
             .positions
             .into_iter()
             .find(|position| position.symbol == aggregate.symbol)?;
-        if !scoped_position.quantity.is_finite() {
-            return None;
-        }
-        if scoped_position.quantity.abs() <= EPSILON {
-            continue;
-        }
-        if scoped_identity.canonical_trade_ids != [trade_id.clone()]
-            || scoped_identity.position_identity.is_none()
+        let quantity = active_lots
+            .iter()
+            .map(|lot| lot.signed_quantity)
+            .sum::<f64>();
+        if !quantity.is_finite()
+            || quantity.abs() <= EPSILON
+            || active_lots.iter().any(|lot| {
+                !lot.signed_quantity.is_finite()
+                    || !lot.trade.execution_price.is_finite()
+                    || lot.trade.execution_price <= 0.0
+                    || !lot.trade.quantity.is_finite()
+                    || lot.trade.quantity <= 0.0
+                    || (lot.trade.fee_known && !lot.trade.fee.is_finite())
+            })
         {
             return None;
         }
+        let absolute_quantity = active_lots
+            .iter()
+            .map(|lot| lot.signed_quantity.abs())
+            .sum::<f64>();
+        scoped_position.quantity = quantity;
+        scoped_position.average_entry_price = active_lots
+            .iter()
+            .map(|lot| lot.signed_quantity.abs() * lot.trade.execution_price)
+            .sum::<f64>()
+            / absolute_quantity;
+        scoped_position.entry_fees = active_lots
+            .iter()
+            .map(|lot| {
+                if lot.trade.fee_known {
+                    signed_fee_cashflow(lot.trade.fee)
+                        * (lot.signed_quantity.abs() / lot.trade.quantity.abs())
+                } else {
+                    0.0
+                }
+            })
+            .sum();
+        scoped_position.known_fee_fills =
+            active_lots.iter().filter(|lot| lot.trade.fee_known).count();
+        scoped_position.unknown_fee_fills = active_lots
+            .iter()
+            .filter(|lot| !lot.trade.fee_known)
+            .count();
+        let mut scoped_identity =
+            active_position_fill_identities(&scoped_trades, &aggregate.symbol, source);
+        // The scoped lifecycle replay can retain a fill that was closed by an
+        // unlinked ledger fill. The global active lots are authoritative for
+        // current identity and fee coverage.
+        scoped_identity.entry_fill_ids = active_lots
+            .iter()
+            .filter_map(|lot| lot.trade.fill_id.clone())
+            .collect();
+        scoped_identity.canonical_trade_ids = vec![trade_id.clone()];
+        scoped_identity.position_identity = Some(format!(
+            "pm-position:v1:{}",
+            scoped_identity.entry_fill_ids.join(",")
+        ));
+        scoped_identity.all_entry_fills_known = active_lots.iter().all(|lot| lot.trade.fee_known);
+        scoped_identity.entry_fee_currency_is_quote = active_lots.iter().all(|lot| {
+            aggregate
+                .symbol
+                .split_once('-')
+                .is_some_and(|(_, quote)| lot.trade.fee_currency == quote)
+        });
         active.push(ActiveTradePosition {
-            trade_id: trade_id.clone(),
+            trade_id,
             position: scoped_position,
             identity: scoped_identity,
         });
@@ -928,6 +1007,9 @@ fn active_trade_positions(
     }
     let quantity = active.iter().map(|row| row.position.quantity).sum::<f64>();
     let tolerance = EPSILON * aggregate.quantity.abs().max(1.0);
+    // Never expose a scoped row when unidentified active fills could change
+    // the aggregate exposure. A matching sum proves complete active fill
+    // coverage even when some historical closes lacked lifecycle metadata.
     ((quantity - aggregate.quantity).abs() <= tolerance).then_some(active)
 }
 
@@ -1539,6 +1621,62 @@ async fn current_operational_settled_execution_evidence(
     }
     result
 }
+
+#[cfg(not(test))]
+async fn attach_exact_settled_fee_evidence(trades: &mut [PositionTrade]) {
+    const MAX_TRADE_ROWS: usize = 500;
+    if trades.is_empty() || trades.len() > MAX_TRADE_ROWS {
+        return;
+    }
+    let execution_ids = trades
+        .iter()
+        .filter_map(|trade| trade.paper_exchange_execution_id.clone())
+        .collect::<Vec<_>>();
+    if execution_ids.len() != trades.len() {
+        return;
+    }
+    let unique = execution_ids
+        .iter()
+        .collect::<std::collections::BTreeSet<_>>();
+    if unique.len() != execution_ids.len() {
+        return;
+    }
+    let mut settled = std::collections::HashMap::new();
+    for chunk in execution_ids.chunks(128) {
+        settled.extend(current_operational_settled_execution_evidence(chunk).await);
+    }
+    for trade in trades {
+        let Some(execution_id) = trade.paper_exchange_execution_id.as_deref() else {
+            continue;
+        };
+        let Some(evidence) = settled.get(execution_id) else {
+            continue;
+        };
+        let Some((_, quote_currency)) = trade.symbol.split_once('-') else {
+            continue;
+        };
+        let validation_status = if exact_settled_entry_execution_valid(
+            trade,
+            &trade.symbol,
+            quote_currency,
+            Some(evidence),
+        ) {
+            "verified"
+        } else {
+            "mismatch"
+        };
+        // This response-level flag means settled authoritative fee evidence,
+        // not merely a finite match-reported fee in the PM ledger.
+        trade.fee_known = validation_status == "verified";
+        trade.paper_exchange_settled_execution_evidence = Some(serde_json::json!({
+            "validation_status": validation_status,
+            "lookup": evidence,
+        }));
+    }
+}
+
+#[cfg(test)]
+async fn attach_exact_settled_fee_evidence(_trades: &mut [PositionTrade]) {}
 
 #[derive(Deserialize)]
 struct ClosedTradeReconciliationQuery {
@@ -2970,6 +3108,7 @@ mod financial_snapshot_tests {
             trade_index: StdMutex::new(LedgerTradeIndex::default()),
             realized_pnl_cache: StdMutex::new(None),
             market_marks: StdRwLock::new(HashMap::new()),
+            execution_market_marks: StdRwLock::new(HashMap::new()),
             market_mark_pollers: StdMutex::new(HashSet::new()),
             vwap_runs: Mutex::new(HashMap::new()),
             #[cfg(feature = "test-support")]
@@ -2996,7 +3135,6 @@ mod financial_snapshot_tests {
             executable_breakeven_price(2.0, 100.0, -2.0, 0.01, false),
             None
         );
-
     }
 
     fn trade(
@@ -3026,6 +3164,7 @@ mod financial_snapshot_tests {
             paper_exchange_fee_schedule_version: None,
             paper_exchange_fee_order_class: None,
             paper_exchange_fee_schedule_evidence: None,
+            paper_exchange_settled_execution_evidence: None,
             symbol: "BTC-USDT".to_owned(),
             side,
             quantity,
@@ -3096,7 +3235,7 @@ mod financial_snapshot_tests {
     }
 
     #[test]
-    fn active_trade_positions_split_same_symbol_lots_and_fail_closed_on_unlinked_close() {
+    fn active_trade_positions_split_same_symbol_lots_and_net_unlinked_closes() {
         let mut first = trade(
             "trade-one-open",
             TradeSide::Buy,
@@ -3195,9 +3334,51 @@ mod financial_snapshot_tests {
         let aggregate = summarize_positions_from(trades_with_unlinked_close.iter())
             .positions
             .remove(0);
-        assert!(
-            active_trade_positions(&trades_with_unlinked_close, &aggregate, Some("auto")).is_none()
+        let active = active_trade_positions(&trades_with_unlinked_close, &aggregate, Some("auto"))
+            .expect("chronologically netted fills retain an exact active identity");
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].trade_id, "trade-one");
+        assert_eq!(active[0].position.quantity, 1.25);
+        assert_eq!(active[0].identity.entry_fill_ids, vec!["fill-one"]);
+    }
+
+    #[test]
+    fn active_trade_projection_uses_remaining_exact_fill_after_unlinked_lifecycle_closes() {
+        let mut short_open = trade(
+            "short-open",
+            TradeSide::Sell,
+            2.0,
+            100.0,
+            1,
+            0.2,
+            true,
+            Some("short-open"),
         );
+        short_open.fill_id = Some("short-fill".into());
+        short_open.lifecycle = Some(CanonicalLifecycleLink {
+            trade_id: "short-trade".into(),
+            ..complete_lifecycle_link()
+        });
+        let mut unlinked_buy = trade(
+            "unlinked-buy",
+            TradeSide::Buy,
+            0.5,
+            90.0,
+            2,
+            0.05,
+            true,
+            Some("unlinked-buy"),
+        );
+        unlinked_buy.fill_id = Some("buy-fill".into());
+        let trades = vec![short_open, unlinked_buy];
+        let aggregate = summarize_positions_from(trades.iter()).positions.remove(0);
+        let active = active_trade_positions(&trades, &aggregate, Some("auto")).unwrap();
+        assert_eq!(active.len(), 1);
+        assert_eq!(active[0].trade_id, "short-trade");
+        assert_eq!(active[0].position.quantity, -1.5);
+        assert_eq!(active[0].position.average_entry_price, 100.0);
+        assert_eq!(active[0].identity.entry_fill_ids, vec!["short-fill"]);
+        assert_eq!(active[0].identity.canonical_trade_ids, vec!["short-trade"]);
     }
 
     #[test]
@@ -3676,11 +3857,9 @@ mod financial_snapshot_tests {
         assert_eq!(position.gross_unrealized_quote, Some(8.0));
         assert_eq!(position.net_unrealized_quote, None);
         assert_eq!(position.net_edge_vs_breakeven_percent, None);
-        assert!(
-            position
-                .valuation_reasons
-                .contains(&"active_entry_fee_source_evidence_missing_or_mismatched")
-        );
+        assert!(position
+            .valuation_reasons
+            .contains(&"active_entry_fee_source_evidence_missing_or_mismatched"));
         assert_eq!(
             position.mark_source_record_id.as_deref(),
             Some("pex-mark:9")

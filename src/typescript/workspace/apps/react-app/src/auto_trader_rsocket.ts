@@ -138,6 +138,7 @@ async function performAutoTraderRpc(
   method: string,
   path: string,
   body?: unknown,
+  timeoutMs = AUTO_TRADER_RPC_TIMEOUT_MS,
 ): Promise<Response> {
   const socket = getSocket();
   const client = await socket;
@@ -183,10 +184,10 @@ async function performAutoTraderRpc(
         cancelRequest?.();
         reject(
           new Error(
-            `AutoTrader ${method} ${path} timed out after ${AUTO_TRADER_RPC_TIMEOUT_MS} ms`,
+            `AutoTrader ${method} ${path} timed out after ${timeoutMs} ms`,
           ),
         );
-      }, AUTO_TRADER_RPC_TIMEOUT_MS);
+      }, timeoutMs);
     });
   } catch (error) {
     if (sharedSocket === socket) sharedSocket = undefined;
@@ -213,19 +214,22 @@ export function autoTraderRpc(
   method: string,
   path: string,
   body?: unknown,
+  timeoutMs = AUTO_TRADER_RPC_TIMEOUT_MS,
 ): Promise<Response> {
   const request = requestAutoTrader;
-  return request(method, path, body).catch(async (error: unknown) => {
-    // GETs are safe to retry. A transiently closed browser socket otherwise
-    // leaves every panel in an unavailable state until its next UI refresh.
-    // Writes must remain single-shot because a lost response cannot tell us
-    // whether the server applied the command.
-    if (method.toUpperCase() !== 'GET' || request !== performAutoTraderRpc) {
-      throw error;
-    }
-    await new Promise((resolve) => setTimeout(resolve, 250));
-    return request(method, path, body);
-  });
+  return request(method, path, body, timeoutMs).catch(
+    async (error: unknown) => {
+      // GETs are safe to retry. A transiently closed browser socket otherwise
+      // leaves every panel in an unavailable state until its next UI refresh.
+      // Writes must remain single-shot because a lost response cannot tell us
+      // whether the server applied the command.
+      if (method.toUpperCase() !== 'GET' || request !== performAutoTraderRpc) {
+        throw error;
+      }
+      await new Promise((resolve) => setTimeout(resolve, 250));
+      return request(method, path, body, timeoutMs);
+    },
+  );
 }
 
 export async function autoTraderRequestStream(

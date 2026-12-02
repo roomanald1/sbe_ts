@@ -1,22 +1,9 @@
-pub fn publish_signal_snapshot(symbol: &str, snapshot: Bytes) -> bool {
-    let Some(feeds) = SIGNAL_FEEDS.get() else {
-        return false;
-    };
-    let sender = feeds.get(symbol).map(|entry| entry.value().clone());
-    if let Some(sender) = sender {
-        let _ = sender.send(snapshot);
-        true
-    } else {
-        false
-    }
-}
-
 fn start_signal_feed(
     instrument: &str,
-    feeds: &Arc<DashMap<String, broadcast::Sender<Bytes>>>,
+    active_workers: &Arc<DashMap<String, ()>>,
     price_feeds: &Arc<DashMap<String, broadcast::Sender<Bytes>>>,
     events: &broadcast::Sender<Bytes>,
-) -> broadcast::Sender<Bytes> {
+) {
     let price_sender = price_feeds
         .entry(instrument.to_owned())
         .or_insert_with(|| {
@@ -30,13 +17,11 @@ fn start_signal_feed(
 
     // Reserve the symbol entry first, then start its task after releasing the
     // DashMap shard guard. The task may itself access shared feed maps.
-    let (sender, should_start) = match feeds.entry(instrument.to_owned()) {
-        dashmap::mapref::entry::Entry::Occupied(entry) => (entry.get().clone(), false),
+    let should_start = match active_workers.entry(instrument.to_owned()) {
+        dashmap::mapref::entry::Entry::Occupied(_) => false,
         dashmap::mapref::entry::Entry::Vacant(entry) => {
-            let (sender, _) = broadcast::channel(64);
-            crate::metrics::record_queue_depth("signal_feeds", 0);
-            entry.insert(sender.clone());
-            (sender, true)
+            entry.insert(());
+            true
         }
     };
     if should_start {
@@ -46,7 +31,6 @@ fn start_signal_feed(
             events.clone(),
         ));
     }
-    sender
 }
 
 async fn run_signal_feed(

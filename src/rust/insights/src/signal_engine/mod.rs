@@ -147,7 +147,6 @@ include!("store/signal_store_market_data.rs");
 include!("store/signal_store_research_history.rs");
 include!("store/signal_store_snapshot_history.rs");
 include!("store/signal_store_dashboard.rs");
-include!("store/signal_store_performance.rs");
 include!("store/signal_store_record_writes.rs");
 
 #[path = "store/browser_rsocket.rs"]

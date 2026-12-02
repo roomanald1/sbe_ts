@@ -311,6 +311,7 @@ struct PositionStore {
     trade_index: StdMutex<LedgerTradeIndex>,
     realized_pnl_cache: StdMutex<Option<RealizedPnlLedgerSnapshot>>,
     market_marks: StdRwLock<HashMap<String, MarketMark>>,
+    execution_market_marks: StdRwLock<HashMap<String, MarketMark>>,
     market_mark_pollers: StdMutex<HashSet<String>>,
     vwap_runs: Mutex<HashMap<String, VwapRunEntry>>,
     #[cfg(feature = "test-support")]
@@ -318,6 +319,21 @@ struct PositionStore {
 }
 
 impl PositionStore {
+    fn execution_market_mark(&self, symbol: &str) -> Option<MarketMark> {
+        self.execution_market_marks
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&symbol.to_ascii_uppercase())
+            .cloned()
+    }
+
+    fn execution_market_marks_snapshot(&self) -> HashMap<String, MarketMark> {
+        self.execution_market_marks
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
     fn now_ms(&self) -> anyhow::Result<u64> {
         #[cfg(feature = "test-support")]
         if let Some(clock) = &self.test_clock {

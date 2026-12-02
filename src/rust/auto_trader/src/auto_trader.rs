@@ -142,6 +142,9 @@ mod strategy_cleanup_integration_tests {
             price_path_sampler_last_error: Arc::new(Mutex::new(None)),
             settings_persist_notify: Arc::new(Notify::new()),
             settings_persist_write_lock: Arc::new(Mutex::new(())),
+            entry_diagnostic_history_last_checkpoint_requested_at: Arc::new(std::sync::Mutex::new(
+                None,
+            )),
             settings_persist_revision: Arc::new(AtomicU64::new(0)),
             settings_persist_durable_revision: Arc::new(AtomicU64::new(0)),
             settings_persist_durable_waiters: Arc::new(AtomicU64::new(0)),
@@ -543,6 +546,7 @@ mod strategy_cleanup_integration_tests {
             decision_bid: None,
             decision_ask: None,
             decision_mid: None,
+            decision_mark: None,
             submitted_limit_price: None,
             target_price: None,
             horizon_take_profit_percent: None,

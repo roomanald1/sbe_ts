@@ -98,6 +98,12 @@ describe('AutoTraderOutcomesModel', () => {
       },
     } as unknown as Parameters<typeof projectClosedExcursionEvidence>[0];
     const projected = projectClosedExcursionEvidence(row, {
+      net_return_percent: 0.42,
+      realized_r_evidence: { net_realized_r_multiple: 0.8 },
+      independent_reconciliation: {
+        status: 'reconciled',
+        source: 'paper_exchange_receipt',
+      },
       price_path_evidence: {
         gross_executable_mfe_percent: 9.9,
         gross_executable_mae_percent: -8.8,
@@ -124,6 +130,12 @@ describe('AutoTraderOutcomesModel', () => {
       'unavailable_until_sample_size_and_partial_fill_costs_are_attributed',
     );
     assert.equal(projected.lifetimeExcursionEvidence?.sampleCount, 40);
+    assert.equal(projected.realizedNetReturnPercent, 0.42);
+    assert.equal(projected.realizedRMultiple, 0.8);
+    assert.deepEqual(projected.independentReconciliation, {
+      status: 'reconciled',
+      source: 'paper_exchange_receipt',
+    });
     assert.equal(projected.lifetimeExcursionEvidence?.grossMfeAtMs, 1_200);
     assert.equal(projected.extendedPathStatus, 'collecting');
     assert.deepEqual(projected.extendedPathMissingReasons, [

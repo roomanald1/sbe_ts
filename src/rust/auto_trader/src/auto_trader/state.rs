@@ -25,6 +25,8 @@ struct AutoTraderState {
     price_path_sampler_last_error: Arc<Mutex<Option<String>>>,
     settings_persist_notify: Arc<Notify>,
     settings_persist_write_lock: Arc<Mutex<()>>,
+    entry_diagnostic_history_last_checkpoint_requested_at:
+        Arc<std::sync::Mutex<Option<Instant>>>,
     /// Mutation generation acknowledged by a serialized SQLite snapshot.
     settings_persist_revision: Arc<AtomicU64>,
     settings_persist_durable_revision: Arc<AtomicU64>,
@@ -696,6 +698,9 @@ struct TraderOrder {
     decision_ask: Option<f64>,
     #[serde(default)]
     decision_mid: Option<f64>,
+    /// Exact Paper Exchange decision quote used for causal execution markout.
+    #[serde(default)]
+    decision_mark: Option<strategy::ExecutionMarketMark>,
     #[serde(default)]
     submitted_limit_price: Option<f64>,
     #[serde(default)]
@@ -736,8 +741,16 @@ struct RestingOrderRevalidationSnapshot {
     strategy: String,
     direction: String,
     signal_timestamp_ms: u64,
+    /// Exact accepted lifecycle opportunity. Legacy orders intentionally omit it.
+    #[serde(default)]
+    opportunity_id: Option<String>,
     profile_id: Option<String>,
     profile_version: Option<u64>,
+    /// Selected execution parameter cohort and its explicit mapping version.
+    #[serde(default)]
+    execution_profile_id: Option<String>,
+    #[serde(default)]
+    execution_profile_version: Option<u64>,
     parameter_hash: Option<String>,
     #[serde(default)]
     event_identity_version: Option<u16>,

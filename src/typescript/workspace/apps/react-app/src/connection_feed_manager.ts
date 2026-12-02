@@ -1,7 +1,7 @@
 import { BehaviorSubject } from 'rxjs';
-import type { BookFeed, TradeFeed } from './connection';
+import type { BookFeed } from './connection';
 
-type Feed = (BookFeed | TradeFeed) & {
+type Feed = BookFeed & {
   symbol?: string;
   active: boolean;
   subscription?: StreamSubscription;
@@ -161,19 +161,6 @@ export function createBookFeed(
   key: string,
   symbol = '',
 ): BookFeed & { active: boolean } {
-  return {
-    key,
-    symbol,
-    data: new BehaviorSubject<unknown | undefined>(undefined),
-    error: new BehaviorSubject<string | undefined>(undefined),
-    active: false,
-  };
-}
-
-export function createTradeFeed(
-  key: string,
-  symbol = '',
-): TradeFeed & { active: boolean } {
   return {
     key,
     symbol,

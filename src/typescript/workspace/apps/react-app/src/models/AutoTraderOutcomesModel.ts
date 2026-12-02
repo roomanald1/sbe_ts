@@ -422,6 +422,9 @@ export type AutoTraderOutcome = {
   estimatedExitSlippageBps: number;
   feesUsd?: number;
   netPnlUsd?: number;
+  realizedNetReturnPercent?: number;
+  realizedRMultiple?: number;
+  independentReconciliation?: { status?: string; source?: string };
   todayRealizedUsd?: number;
   strategyInstanceId?: string;
   ledgerSource?: string;
@@ -703,6 +706,13 @@ type AuditRecord = {
   price_path_evidence?: RawPricePathEvidence;
   pre_exit_price_path_evidence?: RawPricePathEvidence;
   net_return_percent?: number;
+  realized_r_evidence?: {
+    net_realized_r_multiple?: number | null;
+  };
+  independent_reconciliation?: {
+    status?: string | null;
+    source?: string | null;
+  } | null;
   exit_rule_trace?: {
     reason?: string;
     profit_protection?: {
@@ -943,6 +953,23 @@ export function projectClosedExcursionEvidence(
   );
   return {
     ...row,
+    realizedNetReturnPercent:
+      typeof exitAudit?.net_return_percent === 'number' &&
+      Number.isFinite(exitAudit.net_return_percent)
+        ? exitAudit.net_return_percent
+        : undefined,
+    realizedRMultiple:
+      typeof exitAudit?.realized_r_evidence?.net_realized_r_multiple ===
+        'number' &&
+      Number.isFinite(exitAudit.realized_r_evidence.net_realized_r_multiple)
+        ? exitAudit.realized_r_evidence.net_realized_r_multiple
+        : undefined,
+    independentReconciliation: exitAudit?.independent_reconciliation
+      ? {
+          status: exitAudit.independent_reconciliation.status ?? undefined,
+          source: exitAudit.independent_reconciliation.source ?? undefined,
+        }
+      : undefined,
     executablePricePathEvidence,
     lifetimeExcursionEvidence: hasCanonicalSummary
       ? {

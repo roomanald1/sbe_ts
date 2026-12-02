@@ -13,7 +13,9 @@ import {
 import {
   AutoTraderDiagnosticsModel,
   boundedFunnelHistory,
+  candidateBlockerLabel,
   candidateDetailsForReportedStage,
+  candidateFunnelDisposition,
   candidateFunnelRecords,
   filterCandidateFunnelRecords,
   filterFunnelCycles,
@@ -27,6 +29,7 @@ import {
   parseLearningEvidenceGainWindow,
   STRATEGY_REJECTION_AUDIT_LIMIT,
   type FunnelCycle,
+  type FunnelCandidate,
   buildAutoTraderDiagnosticRows,
 } from './AutoTraderDiagnosticsModel';
 
@@ -508,6 +511,43 @@ describe('buildAutoTraderDiagnosticRows', () => {
 });
 
 describe('AutoTraderDiagnosticsModel', () => {
+  it('classifies blocked candidates from explicit stage and selected eligibility evidence', () => {
+    const candidate: FunnelCandidate = {
+      decisionId: 'blocked-1',
+      symbol: 'BTC-USDT',
+      strategy: 'trend-50-200',
+      stage: 'strategy_rejected',
+      observed: {},
+      required: {},
+      checks: {},
+      evidenceContract: null,
+      reasons: ['BTC close below SMA200'],
+      selectionMode: null,
+      strictEligibility: true,
+      exploratoryEligibility: null,
+    };
+    assert.equal(
+      candidateFunnelDisposition(candidate, 'strictEligibility'),
+      'blocked',
+      'an explicit rejection stage takes precedence over eligibility metadata',
+    );
+    assert.equal(candidateBlockerLabel(candidate), 'BTC close below SMA200');
+    assert.equal(
+      candidateFunnelDisposition(
+        { ...candidate, stage: 'selected', strictEligibility: true },
+        'strictEligibility',
+      ),
+      'not_blocked',
+    );
+    assert.equal(
+      candidateFunnelDisposition(
+        { ...candidate, stage: 'prepared_candidate', strictEligibility: null },
+        'strictEligibility',
+      ),
+      'unknown',
+    );
+  });
+
   it('parses persisted loss watermarks from the bounded audit stage without treating them as decisions', () => {
     const observedAtMs = 1_800_000_000_000;
     const window = (windowMs: number) => {

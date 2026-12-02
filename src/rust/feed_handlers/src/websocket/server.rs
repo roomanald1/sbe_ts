@@ -21,9 +21,7 @@ pub async fn serve() -> Result<()> {
     );
     let (usd_rate_snapshot, _) = watch::channel(initial_usd_rates);
     tokio::spawn(run_usd_rate_stream(usd_rate_snapshot.clone()));
-    let signal_feeds = SIGNAL_FEEDS
-        .get_or_init(|| Arc::new(DashMap::new()))
-        .clone();
+    let active_signal_workers = Arc::new(DashMap::new());
     let signal_price_feeds = SIGNAL_PRICE_FEEDS
         .get_or_init(|| Arc::new(DashMap::new()))
         .clone();
@@ -104,7 +102,7 @@ pub async fn serve() -> Result<()> {
     for instrument in instrument_data.iter().take(SIGNAL_INSTRUMENT_LIMIT) {
         start_signal_feed(
             instrument,
-            &signal_feeds,
+            &active_signal_workers,
             &signal_price_feeds,
             &signal_events,
         );
@@ -122,8 +120,6 @@ pub async fn serve() -> Result<()> {
                 daily_candle_service: crate::binance_daily_candles::shared_daily_candle_service(),
                 price_updates: ticker_batches.clone(),
                 instrument_lookup: Arc::clone(&instrument_lookup),
-                signal_feeds: Arc::clone(&signal_feeds),
-                signal_price_feeds: Arc::clone(&signal_price_feeds),
                 signal_events: signal_events.clone(),
                 usd_rate_snapshot: usd_rate_snapshot.clone(),
             }))

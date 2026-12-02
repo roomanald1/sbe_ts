@@ -50,8 +50,6 @@ const allowedRoutes = {
     "/positions/auto-trader/trade-price-path"
   ],
   "insights": [
-    "/signals/dashboard",
-    "/signals/best",
     "/signals/auto-trader-decision-quality",
     "/signals/auto-trader-execution-quality",
     "/signals/auto-trader-audit",
@@ -77,7 +75,8 @@ const allowedRoutes = {
     "/internal/financial/fee-schedules",
     "/internal/financial/settled-executions",
     "/internal/market-mark",
-    "/internal/market-mark-evidence"
+    "/internal/market-mark-evidence",
+    "/internal/orders/match/ledger"
   ]
 };
 const allowed = Object.fromEntries(Object.entries(allowedRoutes).map(([k,v]) => [k,new Set(v)]));
@@ -131,7 +130,7 @@ async function main() {
               (service === 'autotrader' && routePath === '/positions/auto-trader/dated-carry/path') ||
               (service === 'positions' && ['/positions/trades', '/positions/portfolio-evidence/intervals', '/positions/operational'].includes(routePath)) ||
               (service === 'insights' && ['/signals/auto-trader-audit', '/signals/auto-trader-funnel-details'].includes(routePath)) ||
-              (service === 'paper_exchange' && ['/internal/financial/evidence', '/internal/financial/fee-schedules', '/internal/financial/settled-executions', '/internal/market-mark', '/internal/market-mark-evidence'].includes(routePath))) ||
+              (service === 'paper_exchange' && ['/internal/financial/evidence', '/internal/financial/fee-schedules', '/internal/financial/settled-executions', '/internal/market-mark', '/internal/market-mark-evidence', '/internal/orders/match/ledger'].includes(routePath))) ||
             input.params === null || typeof input.params !== 'object' ||
             Array.isArray(input.params)) {
             throw new Error('Query parameters unsupported for this route');
@@ -159,6 +158,8 @@ async function main() {
                 ? new Set(['symbol'])
                 : routePath === '/internal/market-mark-evidence'
                     ? new Set(['symbol', 'after_cursor', 'limit'])
+                : routePath === '/internal/orders/match/ledger'
+                    ? new Set(['after_cursor', 'limit'])
                 : routePath === '/internal/financial/fee-schedules'
                     ? new Set(['symbols', 'at_utc_ms'])
                 : routePath === '/internal/financial/settled-executions'
@@ -272,7 +273,8 @@ async function main() {
                 if (!Number.isSafeInteger(value) || value < 0) {
                     throw new Error(`Invalid positions.trades ${key}`);
                 }
-                const routeLimit = service === 'autotrader' && routePath === '/positions/auto-trader/dated-carry/path' ? 500 :
+                const routeLimit = service === 'paper_exchange' && routePath === '/internal/orders/match/ledger' ? 500 :
+                    service === 'autotrader' && routePath === '/positions/auto-trader/dated-carry/path' ? 500 :
                     service === 'insights' && routePath === '/signals/auto-trader-audit' ? 10000 :
                     service === 'insights' && routePath === '/signals/auto-trader-funnel-details' ? 64 : 1000;
                 if (key === 'limit' && (value < 1 || value > routeLimit)) {

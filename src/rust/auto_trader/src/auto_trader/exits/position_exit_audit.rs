@@ -2072,6 +2072,7 @@ fn new_position_exit_order(
         decision_bid: None,
         decision_ask: None,
         decision_mid: None,
+        decision_mark: None,
         submitted_limit_price: None,
         target_price: None,
         horizon_take_profit_percent: None,

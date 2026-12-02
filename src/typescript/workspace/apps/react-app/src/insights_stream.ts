@@ -2,7 +2,6 @@ import { BehaviorSubject } from 'rxjs';
 import { insightsRequestStream } from './insights_rsocket';
 
 export type InsightsUiSnapshot = {
-  signal_dashboard?: Record<string, unknown>;
   auto_trader_dashboard?: Record<string, unknown>;
   execution_audit?: {
     items: Array<Record<string, unknown>>;

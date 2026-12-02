@@ -71,7 +71,6 @@ static PRICE_ENGINE_WORK: Histogram = Histogram::new();
 static TRADE_ENGINE_WORK: Histogram = Histogram::new();
 static BOOK_ENGINE_WORK: Histogram = Histogram::new();
 static STRATEGY_UPDATE_ENCODING: Histogram = Histogram::new();
-static UI_SNAPSHOT_PUSH: Histogram = Histogram::new();
 static STRATEGY_UPDATE_RAW_BYTES: AtomicU64 = AtomicU64::new(0);
 static STRATEGY_UPDATE_COMPRESSED_BYTES: AtomicU64 = AtomicU64::new(0);
 static DROPPED_RESEARCH_RECORDS: AtomicU64 = AtomicU64::new(0);
@@ -175,10 +174,6 @@ pub fn record_strategy_update_encoding(
     STRATEGY_UPDATE_COMPRESSED_BYTES.fetch_add(compressed_bytes as u64, Ordering::Relaxed);
 }
 
-pub fn record_ui_snapshot_push(duration: Duration) {
-    UI_SNAPSHOT_PUSH.record(duration);
-}
-
 #[allow(dead_code)]
 pub fn record_dropped_research_records(count: usize) {
     DROPPED_RESEARCH_RECORDS.fetch_add(count as u64, Ordering::Relaxed);
@@ -230,7 +225,6 @@ pub fn snapshot() -> Value {
         "strategy_update_encoding": STRATEGY_UPDATE_ENCODING.snapshot(),
         "strategy_update_raw_bytes": STRATEGY_UPDATE_RAW_BYTES.load(Ordering::Relaxed),
         "strategy_update_compressed_bytes": STRATEGY_UPDATE_COMPRESSED_BYTES.load(Ordering::Relaxed),
-        "ui_snapshot_push": UI_SNAPSHOT_PUSH.snapshot(),
         "dropped_research_records": DROPPED_RESEARCH_RECORDS.load(Ordering::Relaxed),
         "late_scout_observation_only_drops_by_horizon_seconds": late_scout_observation_drops,
     })

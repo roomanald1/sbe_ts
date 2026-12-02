@@ -209,6 +209,12 @@ struct LearningState {
     missed_opportunity_bands: Vec<ContextMissedOpportunityBand>,
     #[serde(default)]
     execution_learning: BTreeMap<String, ExecutionLearningStat>,
+    /// Per exact strategy/execution profile outcome coverage. Legacy state
+    /// starts empty; incomplete fee or outcome rows never become returns.
+    #[serde(default)]
+    execution_outcome_cohorts: BTreeMap<String, execution::ExecutionOutcomeCohortState>,
+    #[serde(default)]
+    execution_outcome_cohorts_overflowed: bool,
     #[serde(default)]
     threshold_samples: Vec<ThresholdTrainingSample>,
     #[serde(default)]
@@ -1212,6 +1218,8 @@ impl Default for LearningState {
             context_learning: BTreeMap::new(),
             missed_opportunity_bands: Vec::new(),
             execution_learning: BTreeMap::new(),
+            execution_outcome_cohorts: BTreeMap::new(),
+            execution_outcome_cohorts_overflowed: false,
             threshold_samples: Vec::new(),
             seen_execution_event_ids: BTreeSet::new(),
             exit_timing_observations: BTreeMap::new(),
@@ -2206,6 +2214,7 @@ fn open_state_db(path: &Path) -> Result<rusqlite::Connection, String> {
              CREATE TABLE IF NOT EXISTS learning_active_profiles (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS learning_context_stats (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS learning_execution_stats (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+             CREATE TABLE IF NOT EXISTS learning_execution_outcome_cohorts (id TEXT PRIMARY KEY, payload TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS learning_threshold_samples (id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
              CREATE TABLE IF NOT EXISTS learning_seen_event_ids (id TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS learning_seen_execution_event_ids (id TEXT PRIMARY KEY);
@@ -3678,6 +3687,21 @@ fn load_state(path: &Path) -> Result<LearningState, String> {
             retention::MAX_EXECUTION_STATS,
             &mut state.execution_learning,
         )?;
+        load_map(
+            &connection,
+            "learning_execution_outcome_cohorts",
+            &mut state.execution_outcome_cohorts,
+        )?;
+        state.execution_outcome_cohorts_overflowed |= connection
+            .query_row(
+                "SELECT value FROM learning_config WHERE key = 'execution_outcome_cohorts_overflowed'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()
+            .map_err(|error| format!("could not read execution-outcome cohort overflow flag: {error}"))?
+            .unwrap_or_default()
+            != 0;
         state.threshold_samples =
             load_recent_rows(&connection, "learning_threshold_samples", 100_000)?;
         state.seen_event_ids = load_ids(&connection, "learning_seen_event_ids")?;
@@ -3895,6 +3919,15 @@ pub(crate) fn persist_normalized(
         [if state.seen_execution_event_ids_overflowed { 1_i64 } else { 0_i64 }],
     )?;
     transaction.execute(
+        "INSERT INTO learning_config (key, value) VALUES ('execution_outcome_cohorts_overflowed', ?1)
+         ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value)",
+        [if state.execution_outcome_cohorts_overflowed {
+            1_i64
+        } else {
+            0_i64
+        }],
+    )?;
+    transaction.execute(
         "INSERT INTO learning_config (key, value) VALUES ('evidence_gain_records_overflowed', ?1)
          ON CONFLICT(key) DO UPDATE SET value = MAX(value, excluded.value)",
         [if state.evidence_gain_records_overflowed {
@@ -3929,6 +3962,11 @@ pub(crate) fn persist_normalized(
         &transaction,
         "learning_execution_stats",
         &state.execution_learning,
+    )?;
+    write_map_preserving_history(
+        &transaction,
+        "learning_execution_outcome_cohorts",
+        &state.execution_outcome_cohorts,
     )?;
     {
         let rows = state

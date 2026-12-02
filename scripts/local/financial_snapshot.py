@@ -20,6 +20,10 @@ PORTFOLIO_INTERVAL_PAGE_SIZE = 500
 PORTFOLIO_INTERVAL_MAX_PAGES = 200
 PORTFOLIO_INTERVAL_MAX_ROWS = PORTFOLIO_INTERVAL_PAGE_SIZE * PORTFOLIO_INTERVAL_MAX_PAGES
 PORTFOLIO_INTERVAL_PAGE_MAX_BYTES = 32_000_000
+MATCH_LEDGER_PAGE_SIZE = 500
+MATCH_LEDGER_MAX_PAGES = 200
+MATCH_LEDGER_MAX_ROWS = MATCH_LEDGER_PAGE_SIZE * MATCH_LEDGER_MAX_PAGES
+MATCH_LEDGER_MAX_BYTES = 32_000_000
 
 
 def _canonical_sha256(value):
@@ -191,6 +195,141 @@ def collect_market_mark_history(position_intervals):
         "records": len(marks),
         "symbols": len(symbols),
         "evidence": aggregate_path,
+        "body": body,
+        "collector_bundle": True,
+        "page_evidence": pages,
+    }
+
+
+def collect_match_evidence_ledger():
+    """Collect the bounded observed PEx match ledger without upgrading its evidence."""
+    pages = []
+    rows = []
+    cursor = 0
+    pinned_epoch = None
+    pinned_max_cursor = None
+    cumulative_row_bytes = 0
+    identity_complete = True
+
+    for _ in range(MATCH_LEDGER_MAX_PAGES):
+        params = {"after_cursor": cursor, "limit": MATCH_LEDGER_PAGE_SIZE}
+        response = api(
+            "paper_exchange", "match-evidence-ledger", params=params,
+            max_bytes=1_000_000,
+        )
+        path = save(response, "paper_exchange-match-evidence-ledger-page")
+        page = response.get("body")
+        if not isinstance(page, dict):
+            raise ValueError("Paper Exchange match-evidence page is malformed")
+        source_epoch = page.get("source_epoch")
+        max_cursor = page.get("max_cursor")
+        page_rows = page.get("rows")
+        if (
+            page.get("schema_version") != "paper_exchange_match_ledger:v1"
+            or page.get("evidence_kind") != "paper_exchange_match_evidence"
+            or page.get("capture_scope") != "matches_with_caller_supplied_order_id_only"
+            or page.get("reconciliation_eligible") is not False
+            or page.get("history_complete") is not False
+            or page.get("cursor_kind") != "match_fill"
+            or not isinstance(source_epoch, str)
+            or re.fullmatch(r"[0-9a-f]{32}", source_epoch) is None
+            or type(page.get("identity_complete")) is not bool
+            or type(page.get("page_complete")) is not bool
+            or type(page.get("after_cursor")) is not int
+            or page.get("after_cursor") != cursor
+            or type(max_cursor) is not int
+            or max_cursor < cursor
+            or not isinstance(page_rows, list)
+            or type(page.get("page_size")) is not int
+            or page.get("page_size") != len(page_rows)
+            or len(page_rows) > MATCH_LEDGER_PAGE_SIZE
+        ):
+            raise ValueError("Paper Exchange match-evidence page contract is invalid")
+        if pinned_epoch is None:
+            pinned_epoch = source_epoch
+            pinned_max_cursor = max_cursor
+            if pinned_max_cursor > MATCH_LEDGER_MAX_ROWS:
+                raise ValueError("Paper Exchange match-evidence row count exceeds its fixed bound")
+        elif source_epoch != pinned_epoch or max_cursor != pinned_max_cursor:
+            raise ValueError("Paper Exchange match-evidence epoch or maximum cursor changed during collection")
+
+        expected_cursors = list(range(cursor + 1, cursor + len(page_rows) + 1))
+        actual_cursors = []
+        for row in page_rows:
+            if not isinstance(row, dict):
+                raise ValueError("Paper Exchange match-evidence row is malformed")
+            source_cursor = row.get("source_cursor")
+            if type(source_cursor) is not int or source_cursor <= 0:
+                raise ValueError("Paper Exchange match-evidence row cursor is invalid")
+            actual_cursors.append(source_cursor)
+            row_size = len(json.dumps(row, separators=(",", ":"), allow_nan=False).encode())
+            cumulative_row_bytes += row_size
+            if cumulative_row_bytes > MATCH_LEDGER_MAX_BYTES:
+                raise ValueError("Paper Exchange match-evidence rows exceeded their fixed byte bound")
+        if actual_cursors != expected_cursors:
+            raise ValueError("Paper Exchange match-evidence pages contain a cursor gap")
+        identity_complete = identity_complete and page["identity_complete"]
+        rows.extend(page_rows)
+        if len(rows) > MATCH_LEDGER_MAX_ROWS:
+            raise ValueError("Paper Exchange match-evidence row count exceeds its fixed bound")
+        next_cursor = page.get("next_cursor")
+        pages.append({
+            "evidence": path,
+            "bytes": response.get("bytes"),
+            "route": response.get("route"),
+            "after_cursor": cursor,
+            "next_cursor": next_cursor,
+            "max_cursor": max_cursor,
+            "row_count": len(page_rows),
+        })
+
+        if page["page_complete"]:
+            if cursor + len(page_rows) != pinned_max_cursor:
+                raise ValueError("Paper Exchange match-evidence terminal page does not reach the pinned maximum cursor")
+            body = dict(page)
+            body.update({
+                "after_cursor": 0,
+                "next_cursor": None,
+                "max_cursor": pinned_max_cursor,
+                "page_size": len(rows),
+                "page_complete": True,
+                "identity_complete": identity_complete,
+                "history_complete": False,
+                "reconciliation_eligible": False,
+                "rows": rows,
+                "collector_pagination_complete": True,
+                "collector_page_count": len(pages),
+                "page_evidence": pages,
+            })
+            break
+        if type(next_cursor) is not int or next_cursor != cursor + len(page_rows) or not page_rows:
+            raise ValueError("Paper Exchange match-evidence cursor did not advance consistently")
+        cursor = next_cursor
+    else:
+        raise ValueError("Paper Exchange match-evidence exceeded its bounded page count")
+
+    encoded = json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
+    if len(encoded) > MATCH_LEDGER_MAX_BYTES:
+        raise ValueError("Paper Exchange match-evidence bundle exceeded its fixed byte bound")
+    aggregate = {
+        "service": "paper_exchange",
+        "route": "/internal/orders/match/ledger",
+        "application_status": 200,
+        "bytes": len(encoded),
+        "body": body,
+        "collector_bundle": True,
+    }
+    evidence = save(aggregate, "paper_exchange-match-evidence-ledger-complete")
+    if Path(evidence).stat().st_size > 64_000_000:
+        raise ValueError("Paper Exchange match-evidence source exceeded the 64 MB evidence-file cap")
+    return {
+        "status": "COLLECTED",
+        "service": "paper_exchange",
+        "endpoint": "match-evidence-ledger",
+        "timestamp": now(),
+        "bytes": len(encoded),
+        "records": len(rows),
+        "evidence": evidence,
         "body": body,
         "collector_bundle": True,
         "page_evidence": pages,
@@ -507,11 +646,18 @@ def main():
             ("positions", "trades", "offset", 500),
             ("positions", "portfolio-evidence-intervals", "after_cursor", 500),
             ("paper_exchange", "financial-evidence", "after_cursor", 500),
+            ("paper_exchange", "match-evidence-ledger", "after_cursor", 500),
         ):
             try:
-                reconciliation_sources.append(
-                    collect_paged_source(service, endpoint, cursor_name, size)
-                )
+                if (service, endpoint) == (
+                    "paper_exchange", "match-evidence-ledger"
+                ):
+                    collected_source = collect_match_evidence_ledger()
+                else:
+                    collected_source = collect_paged_source(
+                        service, endpoint, cursor_name, size
+                    )
+                reconciliation_sources.append(collected_source)
             except Exception as error:
                 reconciliation_sources.append({
                     "status": "BLOCKED", "service": service,

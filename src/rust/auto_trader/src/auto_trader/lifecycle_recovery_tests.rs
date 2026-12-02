@@ -1775,6 +1775,7 @@ async fn profile_trailing_barrier_update_survives_lost_ack_and_keeps_initial_ris
         entry_policy: "strict".into(),
         source: "auto_trader_entry_reservation".into(),
     };
+    let decision_mark_timestamp_ms = current_time_ms();
     let mut position = TraderPosition {
         quantity: 1.0,
         average_entry_price: 100.0,
@@ -1817,6 +1818,13 @@ async fn profile_trailing_barrier_update_survives_lost_ack_and_keeps_initial_ris
         }),
         trailing_peak_return_percent: Some(0.40),
         entry_timestamp_ms: 100,
+        price_path_last_event_timestamp_ms: Some(decision_mark_timestamp_ms),
+        price_path_last_event_quote_source_system: Some("paper_exchange.market_data_cache".into()),
+        price_path_last_event_quote_source_epoch: Some("paper-epoch-1".into()),
+        price_path_last_event_quote_source_cursor: Some(7),
+        price_path_last_event_quote_source_record_id: Some(
+            "paper-book:v1:paper-epoch-1:BTC-USDT:7".into(),
+        ),
         ..TraderPosition::default()
     };
     position.protective_stops.push(ProtectiveStop {
@@ -2915,7 +2923,8 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     );
     assert!(
         strict_rejection.is_none(),
-        "controlled producer-contract certificate must clear strict validation: {strict_rejection:?}"
+        "controlled producer-contract certificate must clear strict validation: {strict_rejection:?}; evidence={}",
+        serde_json::to_string(&exact_evidence).unwrap_or_else(|_| "<serialization failed>".into())
     );
     {
         let mut settings = state.settings.lock().await;

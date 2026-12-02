@@ -30,8 +30,7 @@
 .dashboard-widget-frame,
 .auto-trader-settings-popup,
 .order-book-popup,
-.price-history-popup,
-.range-order-popup {
+.price-history-popup {
   border-color: var(--line);
   background-color: rgb(19 28 48 / 92%);
 }

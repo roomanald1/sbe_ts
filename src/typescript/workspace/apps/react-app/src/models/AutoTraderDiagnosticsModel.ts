@@ -45,6 +45,66 @@ export type CandidateFunnelRecord = {
   candidate: FunnelCandidate;
 };
 
+export type CandidateFunnelDisposition = 'blocked' | 'not_blocked' | 'unknown';
+
+const BLOCKED_CANDIDATE_STAGES = new Set([
+  'strategy_rejected',
+  'selection_rejected',
+  'execution_blocked',
+  'execution_failed',
+  'not_selected',
+  'rejected',
+]);
+const PROGRESSED_CANDIDATE_STAGES = new Set([
+  'selected',
+  'selected_for_rebalance',
+  'order_queued',
+]);
+
+export function candidateFunnelDisposition(
+  candidate: FunnelCandidate,
+  eligibilityField: 'strictEligibility' | 'exploratoryEligibility',
+): CandidateFunnelDisposition {
+  const stage = candidate.stage.trim().toLowerCase();
+  if (BLOCKED_CANDIDATE_STAGES.has(stage)) return 'blocked';
+  const eligible = candidate[eligibilityField];
+  if (typeof eligible === 'boolean')
+    return eligible ? 'not_blocked' : 'blocked';
+  if (PROGRESSED_CANDIDATE_STAGES.has(stage)) return 'not_blocked';
+  return 'unknown';
+}
+
+export function candidateBlockerLabel(
+  candidate: FunnelCandidate,
+): string | null {
+  const reason = candidate.reasons.find((value) => value.trim().length > 0);
+  if (reason) return reason.trim();
+  const failedMeasurement = candidate.measurements?.find(
+    (measurement) => measurement.passed === false,
+  );
+  if (failedMeasurement) return failedMeasurement.gateId;
+  const failedCheck = Object.entries(candidate.checks).find(
+    ([, passed]) => passed === false,
+  );
+  if (failedCheck) return failedCheck[0];
+  switch (candidate.stage.trim().toLowerCase()) {
+    case 'strategy_rejected':
+      return 'Strategy rejection';
+    case 'selection_rejected':
+      return 'Selection gate';
+    case 'execution_blocked':
+      return 'Execution or risk gate';
+    case 'execution_failed':
+      return 'Order submission failed';
+    case 'not_selected':
+      return 'Not selected';
+    case 'rejected':
+      return 'Rejected';
+    default:
+      return null;
+  }
+}
+
 export type CandidateFunnelGroup = {
   key: string;
   symbol: string | null;
@@ -2228,6 +2288,9 @@ export class AutoTraderDiagnosticsModel {
   private readonly source: AutoTraderModel;
   private readonly scoutSource: ScoutSource;
   private readonly now: () => number;
+  private lastFunnelHistorySource?: readonly LatestEntryDiagnostic[];
+  private lastFunnelLatestSource?: LatestEntryDiagnostic | null;
+  private cachedFunnelHistory: FunnelCycle[] = [];
   private readonly fetchStrategyRejectionAudit: () => Promise<Response>;
   private readonly scheduleInterval: IntervalScheduler;
   private readonly cancelInterval: IntervalCanceller;
@@ -3101,14 +3164,25 @@ export class AutoTraderDiagnosticsModel {
     scoutState: typeof autoTraderScoutModel.state$.value,
   ): AutoTraderDiagnosticsState {
     const nowMs = this.now();
+    // Downstream freshness is displayed at a five-second cadence. Keep its
+    // projection stable between those ticks when unrelated sources emit.
+    const freshnessNowMs = Math.floor(nowMs / 5_000) * 5_000;
     const diagnosticRows = buildAutoTraderDiagnosticRows(
       state.symbolGateHits,
       this.expandedGroups,
     );
-    const funnelHistory = boundedFunnelHistory(
-      state.entryDiagnosticHistory,
-      state.latestEntryDiagnostic,
-    );
+    if (
+      state.entryDiagnosticHistory !== this.lastFunnelHistorySource ||
+      state.latestEntryDiagnostic !== this.lastFunnelLatestSource
+    ) {
+      this.cachedFunnelHistory = boundedFunnelHistory(
+        state.entryDiagnosticHistory,
+        state.latestEntryDiagnostic,
+      );
+      this.lastFunnelHistorySource = state.entryDiagnosticHistory;
+      this.lastFunnelLatestSource = state.latestEntryDiagnostic;
+    }
+    const funnelHistory = this.cachedFunnelHistory;
     return {
       ...state,
       diagnosticRows,
@@ -3140,7 +3214,7 @@ export class AutoTraderDiagnosticsModel {
         this.persistedDecisionAuditLossWatermark,
       downstreamRuntime: projectDownstreamRuntime(
         state,
-        nowMs,
+        freshnessNowMs,
         scoutState,
         this.funnelView.timeRange,
         this.selectedActivityOrderFilter,

@@ -5,6 +5,351 @@ const MIN_EXECUTION_QUALITY_FILLS: usize = 5;
 fn execution_quality_key(context: &str, order_type: &str) -> String {
     format!("{context}:exec:{order_type}")
 }
+
+fn terminal_execution_status(order: &TraderOrder) -> strategy::ExecutionTerminalStatus {
+    let requested = order.quantity;
+    let filled = order.filled_quantity;
+    let quantities_valid =
+        requested.is_finite() && requested > 0.0 && filled.is_finite() && filled >= 0.0;
+    if !quantities_valid {
+        return strategy::ExecutionTerminalStatus::Unknown;
+    }
+    if filled > requested {
+        return strategy::ExecutionTerminalStatus::Unknown;
+    }
+    match order.status.as_str() {
+        "filled" | "partially_filled_closed" if filled == requested => {
+            strategy::ExecutionTerminalStatus::Filled
+        }
+        "filled" | "partially_filled_closed" if filled > 0.0 && filled < requested => {
+            strategy::ExecutionTerminalStatus::PartiallyFilled
+        }
+        "expired_or_cancelled" | "cancelled" | "failed" | "interrupted" if filled == 0.0 => {
+            strategy::ExecutionTerminalStatus::NoFill
+        }
+        "expired_or_cancelled" | "cancelled" | "failed" | "interrupted" if filled > 0.0 => {
+            if filled >= requested {
+                strategy::ExecutionTerminalStatus::Filled
+            } else {
+                strategy::ExecutionTerminalStatus::PartiallyFilled
+            }
+        }
+        _ => strategy::ExecutionTerminalStatus::Unknown,
+    }
+}
+
+fn execution_outcome_event_id(order: &TraderOrder) -> String {
+    let opportunity_id = order
+        .revalidation_snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.opportunity_id.as_deref())
+        .filter(|value| !value.trim().is_empty() && value.len() <= 512);
+    let decision_id = order
+        .decision_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty() && value.len() <= 512);
+    let execution_order_id = order
+        .execution_order_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty() && value.len() <= 512);
+    let primary_identity = opportunity_id
+        .map(|value| format!("opportunity:{value}"))
+        .or_else(|| decision_id.map(|value| format!("decision:{value}")));
+    let identity = primary_identity
+        .map(|primary| {
+            let order_identity = execution_order_id
+                .map(|value| format!("order:{value}"))
+                .unwrap_or_else(|| format!("timestamp:{}", order.timestamp));
+            format!("{primary}|{order_identity}")
+        })
+        .or_else(|| execution_order_id.map(|value| format!("order:{value}")));
+    let Some(identity) = identity else {
+        // Preserve the old deterministic ID for legacy orders with no lineage.
+        return order.timestamp.to_string();
+    };
+
+    // Learning deduplicates event IDs globally and caps them at 240 bytes.
+    // Hash the exact identity plus the durable AutoTrader order timestamp.
+    use sha2::Digest;
+    let input = format!("execution-outcome:v1:{identity}");
+    format!("sha256:v1:{:x}", sha2::Sha256::digest(input.as_bytes()))
+}
+
+fn record_order_fill_fee_evidence(
+    evidence_by_order: &mut BTreeMap<u64, Vec<serde_json::Value>>,
+    order: &TraderOrder,
+    fills: &[serde_json::Value],
+) {
+    let opportunity_id = order
+        .revalidation_snapshot
+        .as_ref()
+        .and_then(|snapshot| snapshot.opportunity_id.clone());
+    let execution_order_id = order.execution_order_id.clone();
+    let rows = evidence_by_order.entry(order.timestamp).or_default();
+    for fill in fills {
+        let fill_id = fill.get("fill_id").and_then(serde_json::Value::as_str);
+        let amount = fill.get("fee").and_then(serde_json::Value::as_f64);
+        let currency = fill
+            .get("fee_currency")
+            .and_then(serde_json::Value::as_str);
+        let pex_amount = fill
+            .get("paper_exchange_fee_amount")
+            .and_then(serde_json::Value::as_f64);
+        let pex_currency = fill
+            .get("paper_exchange_fee_currency")
+            .and_then(serde_json::Value::as_str);
+        let schedule = fill.get("paper_exchange_fee_schedule_evidence");
+        let schedule_id = fill
+            .get("paper_exchange_fee_schedule_id")
+            .and_then(serde_json::Value::as_str);
+        let schedule_version = fill
+            .get("paper_exchange_fee_schedule_version")
+            .and_then(serde_json::Value::as_str);
+        let schedule_valid = schedule.is_some_and(|event| {
+            event["event_type"].as_str() == Some("fee_schedule")
+                && event["source_system"].as_str().is_some_and(|value| !value.trim().is_empty())
+                && event["source_epoch"].as_str().is_some_and(|value| !value.trim().is_empty())
+                && event["source_cursor"].as_u64().is_some_and(|value| value > 0)
+                && event["source_record_id"].as_str().is_some_and(|value| !value.trim().is_empty())
+                && event["fee_schedule_id"].as_str() == schedule_id
+                && event["fee_schedule_version"].as_str() == schedule_version
+                && event["symbol"].as_str() == Some(order.symbol.as_str())
+        });
+        let values_match = |left: Option<f64>, right: Option<f64>| {
+            left.zip(right).is_some_and(|(left, right)| {
+                left.is_finite()
+                    && right.is_finite()
+                    && (left - right).abs() <= 1e-9 * left.abs().max(right.abs()).max(1.0)
+            })
+        };
+        let quantity = fill["quantity"].as_f64();
+        let execution_price = fill["execution_price"].as_f64();
+        let timestamp = fill["timestamp"].as_u64();
+        let order_class = fill["paper_exchange_fee_order_class"].as_str();
+        let schedule_rate = schedule.and_then(|event| match order_class {
+            Some("maker") => event["maker_rate"].as_f64(),
+            Some("taker") => event["taker_rate"].as_f64(),
+            _ => None,
+        });
+        let expected_fee = quantity.zip(execution_price).zip(schedule_rate).map(
+            |((quantity, price), rate)| -(quantity * price * rate),
+        );
+        let source_fee_matches = values_match(amount, expected_fee);
+        let opportunity_matches = opportunity_id.as_deref().is_some_and(|opportunity_id| {
+            fill["parent_order_id"].as_str() == Some(opportunity_id)
+                && fill["client_order_id"].as_str() == Some(opportunity_id)
+        });
+        let symbol_side_match = fill["symbol"].as_str() == Some(order.symbol.as_str())
+            && fill["side"].as_str() == Some(order.side.as_str());
+        let stable_fill_id = fill_id.is_some_and(|value| {
+            value
+                .strip_prefix("pm-fill:v1:")
+                .and_then(|rest| rest.split_once(':'))
+                .is_some_and(|(epoch, sequence)| {
+                    !epoch.trim().is_empty() && sequence.parse::<u64>().is_ok()
+                })
+        });
+        let source_amounts_match = values_match(
+            quantity,
+            fill["paper_exchange_source_quantity"].as_f64(),
+        ) && values_match(
+            execution_price,
+            fill["paper_exchange_source_price"].as_f64(),
+        );
+        let schedule_time_matches = timestamp.is_some_and(|timestamp| {
+            schedule.is_some_and(|event| {
+                event["effective_from_utc_ms"]
+                    .as_u64()
+                    .is_some_and(|start| start <= timestamp)
+                    && event["effective_to_utc_ms"]
+                        .as_u64()
+                        .is_none_or(|end| timestamp < end)
+            })
+        });
+        let quote_currency = order.symbol.split_once('-').map(|(_, quote)| quote);
+        let settled_evidence = fill.get("paper_exchange_settled_execution_evidence");
+        let settled_lookup = settled_evidence.and_then(|value| value.get("lookup"));
+        let settled_entry = settled_lookup.and_then(|value| value.get("entry"));
+        let settlement = settled_entry.and_then(|entry| entry.get("settlement"));
+        let settlement_event = settlement.and_then(|receipt| receipt.get("event"));
+        let settled_id = fill["paper_exchange_execution_id"].as_str();
+        let settled_receipt_valid = settled_evidence.is_some_and(|evidence| {
+            let schedule_receipt = settled_entry.and_then(|entry| entry.get("fee_schedule"));
+            let schedule_receipt_event = schedule_receipt.and_then(|receipt| receipt.get("event"));
+            evidence["validation_status"].as_str() == Some("verified")
+                && settled_lookup.is_some_and(|lookup| {
+                    lookup["match_ledger_epoch"].as_str()
+                        == fill["paper_exchange_source_epoch"].as_str()
+                        && lookup["entry"]["execution_id"].as_str() == settled_id
+                        && lookup["entry"]["execution_status"].as_str() == Some("matched")
+                        && lookup["entry"]["fee_schedule_status"].as_str() == Some("matched")
+                        && lookup["entry"]["match_fill_cursor"].as_u64()
+                            == fill["paper_exchange_source_cursor"].as_u64()
+                        && lookup["entry"]["match_symbol"].as_str()
+                            == Some(order.symbol.as_str())
+                        && lookup["entry"]["match_side"].as_str()
+                            == Some(order.side.as_str())
+                        && values_match(lookup["entry"]["match_quantity"].as_f64(), quantity)
+                        && values_match(lookup["entry"]["match_price"].as_f64(), execution_price)
+                })
+                && settlement.is_some_and(|receipt| {
+                    receipt["source_system"].as_str() == Some("paper_exchange_simulator")
+                        && receipt["source_epoch"].as_str().is_some_and(|value| !value.trim().is_empty())
+                        && receipt["provider_cursor"].as_u64()
+                            == fill["paper_exchange_source_cursor"].as_u64()
+                        && receipt["source_record_id"].as_str() == settled_id
+                        && receipt["local_cursor"].as_u64().is_some_and(|value| value > 0)
+                        && receipt["source_timestamp_utc_ms"].as_u64().is_some_and(|value| value > 0)
+                })
+                && settlement_event.is_some_and(|event| {
+                    event["event_type"].as_str() == Some("settled_execution")
+                        && event["schema_version"].as_str()
+                            == Some("paper_exchange_financial_evidence:v1")
+                        && event["source_system"].as_str()
+                            == Some("paper_exchange_simulator")
+                        && event["source_epoch"].as_str()
+                            == settlement
+                                .and_then(|receipt| receipt.get("source_epoch"))
+                                .and_then(serde_json::Value::as_str)
+                        && event["source_cursor"].as_u64()
+                            == settlement
+                                .and_then(|receipt| receipt.get("provider_cursor"))
+                                .and_then(serde_json::Value::as_u64)
+                        && event["source_record_id"].as_str() == settled_id
+                        && event["source_timestamp_utc_ms"].as_u64()
+                            == settlement
+                                .and_then(|receipt| receipt.get("source_timestamp_utc_ms"))
+                                .and_then(serde_json::Value::as_u64)
+                        && event["execution_id"].as_str() == settled_id
+                        && event["order_id"].as_str() == fill["parent_order_id"].as_str()
+                        && event["symbol"].as_str() == Some(order.symbol.as_str())
+                        && event["side"].as_str() == Some(order.side.as_str())
+                        && values_match(event["quantity"].as_f64(), quantity)
+                        && values_match(event["price"].as_f64(), execution_price)
+                        && values_match(event["fee"].as_f64(), amount)
+                        && event["fee_currency"].as_str() == currency
+                        && event["fee_schedule_id"].as_str() == schedule_id
+                        && event["fee_schedule_version"].as_str() == schedule_version
+                })
+                && schedule_receipt.is_some_and(|receipt| {
+                    receipt["source_system"].as_str()
+                        == schedule.and_then(|event| event["source_system"].as_str())
+                        && receipt["source_epoch"].as_str()
+                            == schedule.and_then(|event| event["source_epoch"].as_str())
+                        && receipt["provider_cursor"].as_u64()
+                            == schedule.and_then(|event| event["source_cursor"].as_u64())
+                        && receipt["source_record_id"].as_str()
+                            == schedule.and_then(|event| event["source_record_id"].as_str())
+                        && receipt["source_timestamp_utc_ms"].as_u64()
+                            == schedule.and_then(|event| event["source_timestamp_utc_ms"].as_u64())
+                        && receipt["local_cursor"].as_u64().is_some_and(|value| value > 0)
+                })
+                && schedule_receipt_event.is_some_and(|event| Some(event) == schedule)
+        });
+        let fee_known = fill["fee_known"].as_bool() == Some(true)
+            && fill["paper_exchange_source_complete"].as_bool() == Some(true)
+            && fill["paper_exchange_schema_version"].as_str() == Some("paper_exchange_match:v1")
+            && fill["paper_exchange_source_epoch"].as_str().is_some_and(|value| !value.trim().is_empty())
+            && fill["paper_exchange_source_cursor"].as_u64().is_some_and(|value| value > 0)
+            && fill["paper_exchange_execution_id"].as_str().is_some_and(|value| !value.trim().is_empty())
+            && fill["paper_exchange_request_fingerprint"].as_str().is_some_and(|value| !value.trim().is_empty())
+            && amount.is_some_and(f64::is_finite)
+            && currency.is_some_and(|value| !value.trim().is_empty())
+            && values_match(amount, pex_amount)
+            && currency == pex_currency
+            && currency == quote_currency
+            && schedule_valid
+            && schedule_time_matches
+            && settled_receipt_valid
+            && source_fee_matches
+            && source_amounts_match
+            && opportunity_matches
+            && symbol_side_match
+            && stable_fill_id;
+        let raw = serde_json::json!({
+            "schema_version": 1,
+            "autotrader_order_timestamp": order.timestamp,
+            "execution_order_id": execution_order_id,
+            "opportunity_id": opportunity_id,
+            "decision_id": order.decision_id,
+            "fill_id": fill_id,
+            "settled_pex_fill_id": if settled_receipt_valid { settled_id } else { None },
+            "paper_exchange_execution_id": fill["paper_exchange_execution_id"],
+            "fee_known": fee_known && settled_receipt_valid,
+            "fee_amount": if fee_known && settled_receipt_valid { amount } else { None },
+            "fee_currency": currency,
+            "fee_schedule_event": schedule,
+            "source_receipt_identity": {
+                "source_schema_version": fill["paper_exchange_schema_version"],
+                "source_epoch": fill["paper_exchange_source_epoch"],
+                "source_cursor": fill["paper_exchange_source_cursor"],
+                "request_fingerprint": fill["paper_exchange_request_fingerprint"],
+                "execution_id": fill["paper_exchange_execution_id"],
+                "settlement_receipt": settlement,
+                "fee_schedule_receipt": settled_entry.and_then(|entry| entry.get("fee_schedule")),
+            },
+            "same_fill_fx_evidence": fill.get("paper_exchange_fx_evidence"),
+            "quote_currency": quote_currency,
+            "cost_data_complete": false,
+            "source_fill": fill,
+        });
+        if !rows.iter().any(|existing| existing == &raw) {
+            rows.push(raw);
+        }
+    }
+}
+
+fn attach_order_fill_fee_evidence(
+    feedback_outbox: &mut [strategy::ExecutionOutcomeEvent],
+    evidence_by_order: &mut BTreeMap<u64, Vec<serde_json::Value>>,
+    order: &TraderOrder,
+) {
+    let id = execution_outcome_event_id(order);
+    let Some(event) = feedback_outbox.iter_mut().find(|event| event.event_id == id) else {
+        return;
+    };
+    let Some(evidence) = evidence_by_order.remove(&order.timestamp) else {
+        return;
+    };
+    for row in evidence {
+        if !event.per_fill_fee_evidence.iter().any(|existing| existing == &row) {
+            event.per_fill_fee_evidence.push(row);
+        }
+    }
+    let mut fill_ids = BTreeSet::new();
+    let mut settled_fill_ids = BTreeSet::new();
+    let mut total_quantity = 0.0;
+    let fee_evidence_complete = !event.per_fill_fee_evidence.is_empty()
+        && event.per_fill_fee_evidence.iter().all(|row| {
+            let valid_id = row["fill_id"].as_str().is_some_and(|id| {
+                id.starts_with("pm-fill:v1:") && fill_ids.insert(id.to_owned())
+            });
+            let settled_id_is_unique = row["settled_pex_fill_id"]
+                .as_str()
+                .is_some_and(|id| settled_fill_ids.insert(id.to_owned()));
+            if let Some(quantity) = row["source_fill"]["quantity"]
+                .as_f64()
+                .filter(|quantity| quantity.is_finite() && *quantity > 0.0)
+            {
+                total_quantity += quantity;
+            }
+            valid_id
+                && row["autotrader_order_timestamp"].as_u64() == Some(order.timestamp)
+                && row["execution_order_id"].as_str() == order.execution_order_id.as_deref()
+                && row["opportunity_id"].as_str()
+                    == order.revalidation_snapshot.as_ref().and_then(|snapshot| snapshot.opportunity_id.as_deref())
+                && row["fee_known"].as_bool() == Some(true)
+                && settled_id_is_unique
+        })
+        && order.filled_quantity.is_finite()
+        && (total_quantity - order.filled_quantity).abs()
+            <= 1e-9 * total_quantity.abs().max(order.filled_quantity.abs()).max(1.0);
+    event.fee_data_complete = Some(fee_evidence_complete);
+    // The current PEx/PM contract has no same-fill FX source. Fee evidence can
+    // be complete while quote-denominated cost conversion remains pending.
+    event.cost_data_complete = Some(false);
+}
+
 fn decay_execution_quality(stats: &mut ExecutionLearningStats, now_ms: u64) {
     if stats.updated_at_ms == 0 {
         stats.updated_at_ms = now_ms;
@@ -29,14 +374,19 @@ fn record_execution_order_quality(
     recorded_order_ids: &mut BTreeSet<String>,
     order: &TraderOrder,
 ) {
-    let id = order.timestamp.to_string();
+    let id = execution_outcome_event_id(order);
+    let legacy_id = order.timestamp.to_string();
     if recorded_order_ids.contains(&id)
         || feedback_outbox.iter().any(|event| event.event_id == id)
+        || (id != legacy_id
+            && (recorded_order_ids.contains(&legacy_id)
+                || feedback_outbox
+                    .iter()
+                    .any(|event| event.event_id == legacy_id)))
         || !matches!(
             order.status.as_str(),
-            "filled" | "partially_filled_closed" | "expired_or_cancelled" | "cancelled" | "failed" | "interrupted" | "accepted"
+            "filled" | "partially_filled_closed" | "expired_or_cancelled" | "cancelled" | "failed" | "interrupted"
         )
-        || (order.status == "accepted" && order.execution_order_id.is_some())
         || !matches!(order.purpose.as_str(), "signal" | "scout")
     {
         return;
@@ -45,38 +395,77 @@ fn record_execution_order_quality(
         return;
     };
     let order_type = order.order_type.split(" · ").next().unwrap_or(&order.order_type);
-    let mut cost_notional = 0.0;
-    let mut all_in_cost_notional_bps = 0.0;
-    if order.filled_quantity > 0.0 {
-        if let (Some(price), Some(mid)) = (
-            order.average_price.filter(|value| value.is_finite() && *value > 0.0),
-            order.decision_mid.filter(|value| value.is_finite() && *value > 0.0),
-        ) {
-            let notional = order.filled_quantity * price;
-            if notional.is_finite() && notional > 0.0 {
-                let shortfall_bps = if order.side == "buy" {
-                    (price / mid - 1.0) * 10_000.0
-                } else {
-                    (1.0 - price / mid) * 10_000.0
-                };
-                let fee_bps = order.fees_paid.abs() / notional * 10_000.0;
-                let cost_bps = shortfall_bps + fee_bps;
-                if cost_bps.is_finite() {
-                    cost_notional = notional;
-                    all_in_cost_notional_bps = cost_bps * notional;
-                }
-            }
-        }
-    }
+    // `fees_paid` defaults to zero for legacy settings and has no durable
+    // completeness bit, while decision_mid has no source quote identity. Keep
+    // legacy cost aggregates empty instead of presenting either default as a
+    // complete after-cost observation.
+    let cost_notional = 0.0;
+    let all_in_cost_notional_bps = 0.0;
+    let lineage = order.revalidation_snapshot.as_ref();
+    let decision_mark = order.decision_mark.clone();
+    let terminal_status = terminal_execution_status(order);
+    let filled = matches!(
+        terminal_status,
+        strategy::ExecutionTerminalStatus::Filled
+            | strategy::ExecutionTerminalStatus::PartiallyFilled
+    );
     feedback_outbox.push(strategy::ExecutionOutcomeEvent {
         event_id: id.clone(),
         observed_at_ms: current_time_ms(),
         context: context.to_owned(),
         order_type: order_type.to_owned(),
-        filled: order.filled_quantity > 0.0,
+        filled,
         fill_rate: order.fill_rate.clamp(0.0, 1.0),
         cost_notional,
         all_in_cost_notional_bps,
+        opportunity_id: lineage.and_then(|snapshot| snapshot.opportunity_id.clone()),
+        strategy_profile_id: lineage.and_then(|snapshot| snapshot.profile_id.clone()),
+        strategy_profile_version: lineage.and_then(|snapshot| snapshot.profile_version),
+        execution_profile_id: lineage.and_then(|snapshot| snapshot.execution_profile_id.clone()),
+        execution_profile_version: lineage.and_then(|snapshot| snapshot.execution_profile_version),
+        // Keep the legacy single-quote alias empty; decision_mark below carries
+        // the exact source identity. Fees still have no authoritative completeness bit.
+        source_quote_id: None,
+        source_quote_timestamp_ms: None,
+        fee_data_complete: None,
+        cost_data_complete: None,
+        requested_quantity: order
+            .quantity
+            .is_finite()
+            .then_some(order.quantity)
+            .filter(|quantity| *quantity > 0.0),
+        filled_quantity: order
+            .filled_quantity
+            .is_finite()
+            .then_some(order.filled_quantity)
+            .filter(|quantity| *quantity >= 0.0),
+        side: matches!(order.side.as_str(), "buy" | "sell").then(|| order.side.clone()),
+        signed_filled_quantity: if !order.filled_quantity.is_finite()
+            || order.filled_quantity < 0.0
+        {
+            None
+        } else {
+            match order.side.as_str() {
+                "buy" => Some(order.filled_quantity),
+                "sell" => Some(-order.filled_quantity),
+                _ => None,
+            }
+        },
+        terminal_status: Some(terminal_status),
+        horizon_ms: Some(5_000),
+        horizon_status: Some(if decision_mark.is_some() {
+            strategy::ExecutionOutcomeHorizonStatus::Pending
+        } else {
+            strategy::ExecutionOutcomeHorizonStatus::Unavailable
+        }),
+        decision_mark,
+        outcome_mark: None,
+        after_cost_status: Some(if order.decision_mark.is_some() {
+            strategy::ExecutionAfterCostStatus::Pending
+        } else {
+            strategy::ExecutionAfterCostStatus::UnknownHorizon
+        }),
+        per_fill_fee_evidence: Vec::new(),
     });
     recorded_order_ids.insert(id);
     while recorded_order_ids.len() > 20_000 {
@@ -401,6 +790,168 @@ mod exploration_risk_tests {
             weighted_exploration_net_return_lcb_percent(&mixed, now)
                 .is_some_and(|lower_bound| lower_bound < 0.0)
         );
+    }
+}
+
+#[cfg(test)]
+mod execution_outcome_feedback_tests {
+    use super::*;
+
+    fn order(status: &str, filled_quantity: f64) -> TraderOrder {
+        order_with_quantities(status, 3.0, filled_quantity)
+    }
+
+    fn order_with_quantities(
+        status: &str,
+        requested_quantity: f64,
+        filled_quantity: f64,
+    ) -> TraderOrder {
+        order_with_lineage(
+            status,
+            requested_quantity,
+            filled_quantity,
+            Some("opportunity-7"),
+        )
+    }
+
+    fn order_with_lineage(
+        status: &str,
+        requested_quantity: f64,
+        filled_quantity: f64,
+        opportunity_id: Option<&str>,
+    ) -> TraderOrder {
+        serde_json::from_value(serde_json::json!({
+            "timestamp": 42,
+            "symbol": "ETH-USDT",
+            "side": "buy",
+            "order_type": "Limit · P1",
+            "purpose": "signal",
+            "quantity": requested_quantity,
+            "filled_quantity": filled_quantity,
+            "status": status,
+            "realized_pnl": 0.0,
+            "decision_mark": {
+                "symbol":"ETH-USDT",
+                "quote_timestamp_ms":120,
+                "bid":99.0,
+                "ask":101.0,
+                "source_system":"paper_exchange.market_data_cache",
+                "source_epoch":"paper-epoch-1",
+                "source_cursor":8,
+                "source_record_id":"paper-book:v1:paper-epoch-1:ETH-USDT:8"
+            },
+            "learning_context": "context:P1:depth:medium",
+            "revalidation_snapshot": {
+                "symbol": "ETH-USDT",
+                "strategy": "trend",
+                "direction": "bullish",
+                "signal_timestamp_ms": 123,
+                "opportunity_id": opportunity_id,
+                "profile_id": "strategy-profile-2",
+                "profile_version": 4,
+                "execution_profile_id": "Limit:P1",
+                "execution_profile_version": 1,
+                "parameter_hash": "strategy-profile-2"
+            }
+        }))
+        .unwrap()
+    }
+
+    fn record(status: &str, filled: f64) -> Vec<strategy::ExecutionOutcomeEvent> {
+        let mut events = Vec::new();
+        record_execution_order_quality(&mut events, &mut BTreeSet::new(), &order(status, filled));
+        events
+    }
+
+    #[test]
+    fn event_keeps_exact_lineage_and_unknown_fee_and_quote_coverage() {
+        let events = record("partially_filled_closed", 1.0);
+        let event = &events[0];
+        assert!(event.event_id.starts_with("sha256:v1:"));
+        assert_eq!(event.opportunity_id.as_deref(), Some("opportunity-7"));
+        assert_eq!(
+            event.strategy_profile_id.as_deref(),
+            Some("strategy-profile-2")
+        );
+        assert_eq!(event.strategy_profile_version, Some(4));
+        assert_eq!(event.execution_profile_id.as_deref(), Some("Limit:P1"));
+        assert_eq!(event.execution_profile_version, Some(1));
+        assert_eq!(event.requested_quantity, Some(3.0));
+        assert_eq!(event.filled_quantity, Some(1.0));
+        assert_eq!(event.side.as_deref(), Some("buy"));
+        assert_eq!(event.signed_filled_quantity, Some(1.0));
+        assert_eq!(
+            event.terminal_status,
+            Some(strategy::ExecutionTerminalStatus::PartiallyFilled)
+        );
+        assert_eq!(event.source_quote_id, None);
+        assert_eq!(event.source_quote_timestamp_ms, None);
+        assert_eq!(event.fee_data_complete, None);
+        assert_eq!(event.cost_data_complete, None);
+        assert_eq!(event.cost_notional, 0.0);
+        assert_eq!(event.all_in_cost_notional_bps, 0.0);
+        assert_eq!(event.horizon_ms, Some(5_000));
+        assert_eq!(
+            event.horizon_status,
+            Some(strategy::ExecutionOutcomeHorizonStatus::Pending)
+        );
+        assert_eq!(
+            event.after_cost_status,
+            Some(strategy::ExecutionAfterCostStatus::Pending)
+        );
+        assert_eq!(event.decision_mark.as_ref().unwrap().source_cursor, 8);
+        assert_eq!(event.outcome_mark, None);
+    }
+
+    #[test]
+    fn terminal_outcomes_distinguish_no_fill_unknown_and_retry() {
+        assert_eq!(
+            record("cancelled", 0.0)[0].terminal_status,
+            Some(strategy::ExecutionTerminalStatus::NoFill)
+        );
+        assert!(record("accepted", 0.0).is_empty());
+        assert!(record("pending", 0.0).is_empty());
+
+        let mut events = Vec::new();
+        let mut recorded = BTreeSet::new();
+        let order = order("cancelled", 0.0);
+        record_execution_order_quality(&mut events, &mut recorded, &order);
+        record_execution_order_quality(&mut events, &mut recorded, &order);
+        assert_eq!(events.len(), 1);
+    }
+
+    #[test]
+    fn overfill_and_malformed_quantities_are_unknown_and_not_legacy_filled() {
+        for order in [
+            order_with_quantities("filled", 3.0, 4.0),
+            order_with_quantities("filled", 0.0, 1.0),
+        ] {
+            let mut events = Vec::new();
+            record_execution_order_quality(&mut events, &mut BTreeSet::new(), &order);
+            assert_eq!(
+                events[0].terminal_status,
+                Some(strategy::ExecutionTerminalStatus::Unknown)
+            );
+            assert!(!events[0].filled);
+        }
+    }
+
+    #[test]
+    fn same_time_distinct_opportunities_have_distinct_stable_event_ids() {
+        let first = order_with_lineage("cancelled", 3.0, 0.0, Some("opportunity-a"));
+        let second = order_with_lineage("cancelled", 3.0, 0.0, Some("opportunity-b"));
+        let mut events = Vec::new();
+        let mut recorded = BTreeSet::new();
+
+        record_execution_order_quality(&mut events, &mut recorded, &first);
+        record_execution_order_quality(&mut events, &mut recorded, &second);
+        record_execution_order_quality(&mut events, &mut recorded, &first);
+
+        assert_eq!(events.len(), 2);
+        assert_ne!(events[0].event_id, events[1].event_id);
+        assert_eq!(events[0].event_id, execution_outcome_event_id(&first));
+        assert_eq!(events[1].event_id, execution_outcome_event_id(&second));
+        assert!(events.iter().all(|event| event.event_id.len() <= 240));
     }
 }
 

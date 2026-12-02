@@ -217,6 +217,7 @@ async fn execute_vwap_child(
             paper_exchange_fee_schedule_version: source_evidence.fee_schedule_version,
             paper_exchange_fee_order_class: source_evidence.fee_order_class,
             paper_exchange_fee_schedule_evidence: source_evidence.fee_schedule_evidence,
+            paper_exchange_settled_execution_evidence: None,
             symbol: symbol.to_owned(),
             side: side.clone(),
             quantity: qty,

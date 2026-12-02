@@ -163,21 +163,6 @@
   color: var(--coral);
 }
 
-.dashboard-widget-content
-  > .feed-section[aria-label='Pair volatility ranking'] {
-  display: flex;
-  height: auto;
-  min-height: 0;
-  flex: 1;
-  flex-direction: column;
-}
-
-.dashboard-widget [aria-label='Pair volatility ranking'] .tick-grid-wrap {
-  height: 0;
-  min-height: 0;
-  flex: 1;
-}
-
 .data-grid-wrap {
   width: 100%;
   min-width: 0;

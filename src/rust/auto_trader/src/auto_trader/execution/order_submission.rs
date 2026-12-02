@@ -499,14 +499,27 @@ async fn submit_and_record_selected_order(
         .find(|order| order.timestamp == timestamp)
         .cloned()
     {
+        if let Some(fills) = response["fill_evidence"].as_array() {
+            record_order_fill_fee_evidence(
+                &mut settings.execution_fill_evidence_by_order,
+                &order,
+                fills,
+            );
+        }
         let Settings {
             execution_feedback_outbox,
             execution_learning_order_ids,
+            execution_fill_evidence_by_order,
             ..
         } = &mut *settings;
         record_execution_order_quality(
             execution_feedback_outbox,
             execution_learning_order_ids,
+            &order,
+        );
+        attach_order_fill_fee_evidence(
+            execution_feedback_outbox,
+            execution_fill_evidence_by_order,
             &order,
         );
     }

@@ -1676,12 +1676,50 @@ fn selected_exit_percent(
     }
 }
 
+fn execution_parameter_profile(
+    context: &str,
+    kind: AutoOrderType,
+    signal: &Signal,
+    learning: &BTreeMap<String, ExecutionLearningStats>,
+    exploratory: bool,
+) -> usize {
+    if !matches!(
+        kind,
+        AutoOrderType::Limit
+            | AutoOrderType::Gtd
+            | AutoOrderType::StopMarket
+            | AutoOrderType::StopLimit
+            | AutoOrderType::TrailingStop
+            | AutoOrderType::Barrier
+            | AutoOrderType::Vwap
+            | AutoOrderType::Twap
+    ) {
+        return 0;
+    }
+    // The current feedback aggregates fills and execution cost, but does not
+    // establish net opportunity outcomes. Keep strict entries on baseline;
+    // use only the deterministic exploratory cohort to balance observations.
+    if !(exploratory || should_explore_execution_profile(signal, kind)) {
+        return 0;
+    }
+
+    let suffix = format!(":exec:{kind:?}");
+    (0..PARAMETER_PROFILE_COUNT)
+        .map(|profile| {
+            let prefix = format!("{context}:P{profile}:");
+            let stats = aggregate_execution_quality(learning, &prefix, &suffix);
+            (profile, stats.samples)
+        })
+        .min_by_key(|(profile, samples)| (*samples, *profile))
+        .map(|(profile, _)| profile)
+        .unwrap_or(0)
+}
+
 fn execution_learning_decision(
     context: &str,
     baseline: AutoOrderType,
     signal: &Signal,
     _risk_appetite: f64,
-    allow_adaptation: bool,
     exploratory: bool,
     learning: &BTreeMap<String, ExecutionLearningStats>,
     pushed_learning: &BTreeMap<String, strategy::ExecutionLearningStat>,
@@ -1705,8 +1743,10 @@ fn execution_learning_decision(
             );
         }
     }
-    let learned_order_type =
-        learned_execution_order_type(context, baseline, &learning, allow_adaptation);
+    // Aggregate fill and cost evidence is not validated net opportunity
+    // evidence. Keep order-type choice on the configured baseline until the
+    // authoritative per-opportunity contract is available.
+    let learned_order_type = learned_execution_order_type(context, baseline, &learning, false);
     let (schedule_depth_threshold, schedule_threshold_samples) =
         learned_schedule_depth_threshold(&learning, context);
     let parameter_profiles = ALL_ORDER_TYPES
@@ -1718,12 +1758,7 @@ fn execution_learning_decision(
                 .unwrap_or_default();
             (
                 name,
-                choose_parameter_profile(
-                    *kind,
-                    context,
-                    &learning,
-                    exploratory || should_explore_execution_profile(signal, *kind),
-                ),
+                execution_parameter_profile(context, *kind, signal, &learning, exploratory),
             )
         })
         .collect();
@@ -1732,6 +1767,8 @@ fn execution_learning_decision(
         schedule_depth_threshold,
         schedule_threshold_samples,
         parameter_profiles,
+        execution_outcome_cohorts: BTreeMap::new(),
+        execution_outcome_cohorts_overflowed: false,
     }
 }
 
@@ -2074,7 +2111,6 @@ async fn prepare_signal_execution_plan(
         baseline_type,
         signal,
         settings.risk_appetite,
-        true,
         exploratory,
         &settings.execution_learning,
         &settings.learned_execution_stats,
@@ -2455,6 +2491,123 @@ mod signal_execution_budget_tests {
             news_attribution: None,
             entry_gate: Some(serde_json::json!({"selection_mode":"exploratory"})),
         }
+    }
+
+    #[test]
+    fn execution_parameter_selection_fails_closed_and_exploration_balances_profiles() {
+        let now = current_time_ms();
+        let candidate = (now..now + 100)
+            .map(|timestamp| signal(Strategy::Donchian20Btc200.as_str(), 0.8, timestamp))
+            .find(|candidate| !should_explore_execution_profile(candidate, AutoOrderType::Limit))
+            .expect("bounded search finds a signal outside the 1-in-10 exploration cohort");
+
+        let context = "long:trend:ETH-USDT";
+        let mut learning = BTreeMap::new();
+        for (profile, samples, fills, cost) in
+            [(0, 20, 20, 10.0), (1, 20, 20, -10.0), (2, 20, 20, -20.0)]
+        {
+            learning.insert(
+                format!("{context}:P{profile}:ETH-USDT:exec:Limit"),
+                ExecutionLearningStats {
+                    samples,
+                    filled_samples: fills,
+                    fill_rate_total: fills as f64,
+                    cost_notional: 1_000.0,
+                    all_in_cost_notional_bps: cost,
+                    updated_at_ms: now,
+                },
+            );
+        }
+
+        assert_eq!(
+            execution_parameter_profile(
+                context,
+                AutoOrderType::Limit,
+                &candidate,
+                &learning,
+                false,
+            ),
+            0,
+            "fill and cost aggregates cannot promote a learned profile"
+        );
+        assert_eq!(
+            execution_parameter_profile(
+                context,
+                AutoOrderType::Ioc,
+                &candidate,
+                &learning,
+                true,
+            ),
+            0,
+            "profile exploration cannot alter IOC or emergency execution priority"
+        );
+
+        learning.insert(
+            format!("{context}:P0:ETH-USDT:exec:Limit"),
+            ExecutionLearningStats {
+                samples: 30,
+                ..learning[&format!("{context}:P0:ETH-USDT:exec:Limit")].clone()
+            },
+        );
+        assert_eq!(
+            execution_parameter_profile(context, AutoOrderType::Limit, &candidate, &learning, true,),
+            1,
+            "bounded exploration deterministically assigns the least-observed profile"
+        );
+        assert_eq!(
+            execution_parameter_profile(context, AutoOrderType::Limit, &candidate, &learning, true,),
+            1,
+            "retries preserve the same assignment for the same evidence snapshot"
+        );
+    }
+
+    #[test]
+    fn execution_learning_decision_keeps_order_type_baseline_without_net_outcomes() {
+        let now = current_time_ms();
+        let context = "long:trend:ETH-USDT";
+        let candidate = (now..now + 100)
+            .map(|timestamp| signal(Strategy::Donchian20Btc200.as_str(), 0.8, timestamp))
+            .find(|candidate| !should_explore_execution_profile(candidate, AutoOrderType::Limit))
+            .expect("bounded search finds a signal outside the 1-in-10 exploration cohort");
+        let mut learning = BTreeMap::new();
+        for (kind, cost_bps) in [
+            (AutoOrderType::Limit, 100.0),
+            (AutoOrderType::Market, -1.0),
+        ] {
+            for profile in 0..PARAMETER_PROFILE_COUNT {
+                learning.insert(
+                    format!("{context}:P{profile}:ETH-USDT:exec:{kind:?}"),
+                    ExecutionLearningStats {
+                        samples: 100,
+                        filled_samples: 100,
+                        fill_rate_total: 100.0,
+                        cost_notional: 10_000.0,
+                        all_in_cost_notional_bps: cost_bps * 10_000.0,
+                        updated_at_ms: now,
+                    },
+                );
+            }
+        }
+
+        assert_eq!(
+            learned_execution_order_type(context, AutoOrderType::Limit, &learning, true),
+            Some("Market".to_owned()),
+            "the synthetic aggregate evidence would otherwise promote the cheaper order type"
+        );
+        let decision = execution_learning_decision(
+            context,
+            AutoOrderType::Limit,
+            &candidate,
+            0.5,
+            false,
+            &learning,
+            &BTreeMap::new(),
+        );
+        assert_eq!(
+            decision.learned_order_type,
+            Some("Limit".to_owned()),
+            "production learning decision must stay at baseline without net opportunity outcomes"
+        );
     }
 
     fn signal_with_edge(

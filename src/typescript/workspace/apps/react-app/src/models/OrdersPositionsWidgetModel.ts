@@ -211,6 +211,7 @@ export type ClosedSort = {
 
 export type ClosedPositionRecord = AutoTraderOutcome & {
   fillDetails: AutoTraderOutcome[];
+  exitExecutionPrice?: number;
 };
 
 export type OpenPositionPnlMarker = {
@@ -437,12 +438,43 @@ export function groupClosedPositionRows(
   }
   return rows
     .filter((row) => !groupedFillIds.has(row.rowId))
-    .map((row) => ({
-      ...row,
-      fillDetails: row.rowId.startsWith('ledger-summary:')
+    .map((row) => {
+      const fillDetails = row.rowId.startsWith('ledger-summary:')
         ? (fillsByTradeId.get(stableOutcomeTradeId(row) ?? '') ?? [])
-        : [],
-    }));
+        : [];
+      const entrySide = row.side.toLowerCase();
+      const closeSide =
+        entrySide === 'buy' ? 'sell' : entrySide === 'sell' ? 'buy' : null;
+      const closingFills = closeSide
+        ? fillDetails
+            .map((fill) => fill.ledgerTrade)
+            .filter(
+              (trade) =>
+                trade?.side === closeSide &&
+                finiteNumber(trade.quantity) &&
+                trade.quantity > 0 &&
+                finiteNumber(trade.execution_price) &&
+                trade.execution_price > 0,
+            )
+        : [];
+      const closingQuantity = closingFills.reduce(
+        (total, trade) => total + trade.quantity,
+        0,
+      );
+      const exitExecutionPrice =
+        closingQuantity > 0
+          ? closingFills.reduce(
+              (notional, trade) =>
+                notional + trade.quantity * trade.execution_price,
+              0,
+            ) / closingQuantity
+          : undefined;
+      return {
+        ...row,
+        fillDetails,
+        exitExecutionPrice,
+      };
+    });
 }
 
 function compareNullable(left: unknown, right: unknown): number {

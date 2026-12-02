@@ -23,12 +23,47 @@ fn reconstructed_unattributed_lot(
     }
 }
 
+fn position_record_can_reconcile_lifecycle(position: &serde_json::Value) -> bool {
+    let Some(quantity) = position["quantity"].as_f64().filter(|value| value.is_finite()) else {
+        return false;
+    };
+    quantity.abs() > 1e-12
+        || position["realized_pnl"]
+            .as_f64()
+            .is_some_and(f64::is_finite)
+}
+
+fn position_is_ledger_flat(
+    symbol: &str,
+    ledger_positions: &BTreeMap<String, (f64, f64, f64, u64)>,
+    nonflat_or_unknown_symbols: &BTreeSet<String>,
+) -> bool {
+    match ledger_positions.get(symbol) {
+        Some((quantity, _, _, _)) => quantity.abs() <= 1e-12,
+        None => !nonflat_or_unknown_symbols.contains(symbol),
+    }
+}
+
 async fn reconcile_auto_positions_with_ledger(
     state: &AutoTraderState,
 ) -> Result<(), (StatusCode, String)> {
     let response = crate::service_rpc::position_get("/positions?source=auto")
         .await
         .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+    // A finite zero quantity is authoritative flat evidence even when other
+    // valuation fields (such as average_entry_price) are null. Preserve
+    // symbols only when the ledger reports a non-flat or unknown quantity.
+    let nonflat_or_unknown_symbols = response["positions"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|position| {
+            let symbol = position["symbol"].as_str()?;
+            let quantity = position["quantity"].as_f64();
+            (quantity.is_none_or(|quantity| !quantity.is_finite() || quantity.abs() > 1e-12))
+                .then(|| symbol.to_owned())
+        })
+        .collect::<BTreeSet<_>>();
     let ledger_positions = response["positions"]
         .as_array()
         .ok_or((
@@ -36,6 +71,7 @@ async fn reconcile_auto_positions_with_ledger(
             "Position manager response did not contain positions".into(),
         ))?
         .iter()
+        .filter(|position| position_record_can_reconcile_lifecycle(position))
         .filter_map(|position| {
             Some((
                 position["symbol"].as_str()?.to_owned(),
@@ -66,9 +102,7 @@ async fn reconcile_auto_positions_with_ledger(
                 .map(|order| &order.symbol),
         )
         .filter(|symbol| {
-            ledger_positions
-                .get(*symbol)
-                .is_none_or(|(quantity, _, _, _)| quantity.abs() <= 1e-12)
+            position_is_ledger_flat(symbol, &ledger_positions, &nonflat_or_unknown_symbols)
         })
         .cloned()
         .collect::<BTreeSet<_>>();
@@ -199,6 +233,37 @@ async fn reconcile_auto_positions_with_ledger(
 #[cfg(test)]
 mod reconstructed_position_tests {
     use super::*;
+
+    #[test]
+    fn incomplete_observed_ledger_row_does_not_flatten_cached_position() {
+        assert!(!position_record_can_reconcile_lifecycle(
+            &serde_json::json!({"quantity": 0.0, "realized_pnl": null})
+        ));
+        assert!(position_record_can_reconcile_lifecycle(
+            &serde_json::json!({"quantity": 1.0, "realized_pnl": null})
+        ));
+
+        let ledger_positions = BTreeMap::new();
+        let observed_symbols = BTreeSet::from(["ADA-USDT".to_owned()]);
+
+        assert!(!position_is_ledger_flat(
+            "ADA-USDT",
+            &ledger_positions,
+            &observed_symbols,
+        ));
+        assert!(position_is_ledger_flat(
+            "DOGE-USDT",
+            &ledger_positions,
+            &observed_symbols,
+        ));
+
+        let ledger_positions = BTreeMap::from([("ADA-USDT".to_owned(), (0.0, 0.0, 0.0, 0))]);
+        assert!(position_is_ledger_flat(
+            "ADA-USDT",
+            &ledger_positions,
+            &observed_symbols,
+        ));
+    }
 
     #[test]
     fn recovered_lot_starts_a_fresh_unattributed_trade_without_changing_account_pnl() {

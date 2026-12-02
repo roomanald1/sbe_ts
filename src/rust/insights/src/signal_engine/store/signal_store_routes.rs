@@ -1,8 +1,5 @@
 impl SignalStore {
     pub fn router(self) -> Router {
-        let dashboard_store = self.clone();
-        let history_store = self.clone();
-        let performance_store = self.clone();
         let raw_evaluation_store = self.clone();
         let book_snapshot_store = self.clone();
         let research_feature_store = self.clone();
@@ -14,8 +11,6 @@ impl SignalStore {
         let auto_trader_funnel_detail_store = self.clone();
         let audit_store = self.clone();
         let execution_audit_store = self.clone();
-        let ui_stream_store = self.clone();
-        let best_store = self;
         Router::new()
             .route(
                 "/internal/strategy-snapshot-history",
@@ -41,84 +36,7 @@ impl SignalStore {
                     }
                 }),
             )
-            .route("/signals/stream", get(move |websocket: axum::extract::ws::WebSocketUpgrade| {
-                let store = ui_stream_store.clone();
-                async move {
-                    websocket.on_upgrade(move |socket| async move {
-                        use axum::extract::ws::Message;
-                        use futures_util::{SinkExt, StreamExt};
-                        let (mut sender, mut receiver) = socket.split();
-                        let mut refresh = tokio::time::interval(std::time::Duration::from_secs(15));
-                        refresh.tick().await;
-                        let mut previous = signal_ui_snapshot(&store).await;
-                        let initial = serde_json::json!({ "type": "snapshot", "state": previous }).to_string();
-                        if sender.send(Message::Text(initial.into())).await.is_err() { return; }
-                        loop {
-                            let should_refresh = tokio::select! {
-                                _ = refresh.tick() => true,
-                                incoming = receiver.next() => if incoming.is_none() { break } else { false },
-                            };
-                            if should_refresh {
-                                let state = signal_ui_snapshot(&store).await;
-                                let mut changes = serde_json::Map::new();
-                                if let (Some(current), Some(old)) = (state.as_object(), previous.as_object()) {
-                                    for (key, value) in current {
-                                        if old.get(key) != Some(value) { changes.insert(key.clone(), value.clone()); }
-                                    }
-                                }
-                                previous = state;
-                                if !changes.is_empty() {
-                                    let payload = serde_json::json!({ "type": "delta", "changes": changes }).to_string();
-                                    if sender.send(Message::Text(payload.into())).await.is_err() { break; }
-                                }
-                            }
-                        }
-                    })
-                }
-            }))
             .route("/positions/insights", get(get_position_insights))
-            .route(
-                "/signals/dashboard",
-                get(move || {
-                    let store = dashboard_store.clone();
-                    async move {
-                        match store.dashboard().await {
-                            Ok(items) => Ok(Json(items)),
-                            Err(error) => {
-                                Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
-                            }
-                        }
-                    }
-                }),
-            )
-            .route(
-                "/signals/history",
-                get(move || {
-                    let store = history_store.clone();
-                    async move {
-                        match store.recent(200).await {
-                            Ok(items) => Ok(Json(items)),
-                            Err(error) => {
-                                Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
-                            }
-                        }
-                    }
-                }),
-            )
-            .route(
-                "/signals/performance",
-                get(move || {
-                    let store = performance_store.clone();
-                    async move {
-                        match store.performance().await {
-                            Ok(items) => Ok(Json(items)),
-                            Err(error) => {
-                                Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
-                            }
-                        }
-                    }
-                }),
-            )
             .route(
                 "/signals/auto-trader-dashboard",
                 get(move || {
@@ -267,20 +185,6 @@ impl SignalStore {
                 }),
             )
             .route(
-                "/signals/best",
-                get(move || {
-                    let store = best_store.clone();
-                    async move {
-                        match store.best(10).await {
-                            Ok(items) => Ok(Json(items)),
-                            Err(error) => {
-                                Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
-                            }
-                        }
-                    }
-                }),
-            )
-            .route(
                 "/signals/evaluations",
                 get(
                     move |axum::extract::Query(query): axum::extract::Query<EvaluationQuery>| {
@@ -381,7 +285,6 @@ async fn signal_ui_snapshot(store: &SignalStore) -> serde_json::Value {
         .unwrap_or_default()
         .as_millis() as u64;
     let since = Some(now / 86_400_000 * 86_400_000);
-    let signal_dashboard = store.dashboard().await.ok();
     let auto_trader_dashboard = store.auto_trader_dashboard().await.ok();
     let execution_audit = store
         .load_auto_trader_execution_audit_page(None, None, 500)
@@ -404,7 +307,6 @@ async fn signal_ui_snapshot(store: &SignalStore) -> serde_json::Value {
         .ok()
         .map(|Json(response)| response);
     serde_json::json!({
-        "signal_dashboard": signal_dashboard,
         "auto_trader_dashboard": auto_trader_dashboard,
         "execution_audit": execution_audit,
         "decision_audit": decision_audit,
@@ -441,9 +343,7 @@ mod auto_trader_funnel_route_tests {
                 audit_path: path.clone(),
                 writer,
                 audit_writer,
-                recent_cache: Arc::new(Mutex::new(None)),
                 best_cache: Arc::new(Mutex::new(None)),
-                performance_cache: Arc::new(Mutex::new(None)),
                 execution_quality_cache: Arc::new(Mutex::new(None)),
                 decision_quality_cache: Arc::new(Mutex::new(None)),
                 calibration_records_cache: Arc::new(Mutex::new(None)),

@@ -566,6 +566,10 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     );
     assert.match(html, /Holding duration/);
     assert.match(html, /Symbol \/ strategy[\s\S]*?BTC-USDT \/ trend-50-200/);
+    assert.match(
+      html,
+      /<details class="position-more-details"><summary>More closed trade details<\/summary><dl class="operator-details-grid position-details-grid">/,
+    );
     assert.match(html, /decision-1/);
     assert.match(html, /btc-trend-v2 \/ — \/ exploratory/);
     assert.doesNotMatch(html, /Position context for BTC-USDT/);
@@ -1089,6 +1093,17 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
         feesUsd: 0.03,
         totalFees: 0.03,
         entryNotionalUsd: 100,
+        realizedNetReturnPercent: 1.25,
+        entryProfileId: 'profile-a',
+        entryProfileVersion: 3,
+        executionMode: 'paper',
+        entryOrderType: 'Limit',
+        exitReason: 'strategy_exit',
+        realizedRMultiple: 0.8,
+        independentReconciliation: {
+          status: 'reconciled',
+          source: 'paper_exchange_receipt',
+        },
         executablePricePathEvidence: {
           complete: false,
           retainedSampleCount: 2,
@@ -1149,6 +1164,10 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.match(html, /Learning ingestion/);
     assert.match(html, /acknowledged/);
     assert.match(html, /Entry through exit and extended path/);
+    assert.ok(
+      html.indexOf('Entry through exit and extended path') <
+        html.indexOf('<details class="position-more-details">'),
+    );
     assert.match(html, /Ext\. MFE/);
     assert.match(html, /potential missed profit 0\.71%/);
     assert.match(html, /avoided loss 0\.12%/);
@@ -1173,10 +1192,12 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.ok(
       html.includes(`<time>${new Date(1_500).toLocaleString()}</time>`),
     );
-    assert.match(
-      html,
-      /Net return[\s\S]*?Unavailable in this position contract/,
-    );
+    assert.match(html, /profile-a \/ 3 \/ paper/);
+    assert.match(html, /1\.25% · exit audit/);
+    assert.match(html, /reconciled · paper_exchange_receipt/);
+    assert.match(html, /0\.8R/);
+    assert.match(html, /\$100\.000/);
+    assert.match(html, /Limit \/ strategy_exit/);
     assert.match(html, /Realised R multiple/);
     assert.match(html, /Executable path evidence/);
     assert.match(html, /Symbol \/ strategy[\s\S]*?BTC-USDT \/ trend-50-200/);
@@ -1187,6 +1208,59 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     );
     assert.match(html, /trade-1/);
     assert.match(html, /Incomplete executable path/);
+  });
+
+  it('shows source fill prices and fees inside closed position details', () => {
+    const closed = {
+      ...position({
+        rowId: 'ledger-summary:filled-trade',
+        status: 'Closed',
+        closedAt: 1_500,
+        tradeId: 'filled-trade',
+        exitExecutionPrice: 101,
+      }),
+      fillDetails: [
+        position({
+          rowId: 'ledger-trade:fill-1',
+          status: 'Closed',
+          tradeId: 'filled-trade',
+          ledgerTrade: {
+            id: 'fill-1',
+            symbol: 'BTC-USDT',
+            side: 'buy',
+            quantity: 0.5,
+            execution_price: 100,
+            timestamp: 1_000,
+            fee: 0.025,
+            fee_currency: 'USDT',
+            fee_liquidity: 'maker',
+          },
+        }),
+        position({
+          rowId: 'ledger-trade:fill-2',
+          status: 'Closed',
+          tradeId: 'filled-trade',
+          ledgerTrade: {
+            id: 'fill-2',
+            symbol: 'BTC-USDT',
+            side: 'sell',
+            quantity: 0.5,
+            execution_price: 101,
+            timestamp: 1_500,
+            fee: 0.025,
+            fee_currency: 'USDT',
+            fee_liquidity: 'taker',
+          },
+        }),
+      ],
+    };
+    const html = render({ ...emptyState, closedPositions: [closed] }, 'closed');
+    assert.match(html, /Show fill prices and fees/);
+    assert.match(html, /BUY 0\.5 @ 100/);
+    assert.match(html, /100 \/ 101/);
+    assert.match(html, /SELL 0\.5 @ 101/);
+    assert.match(html, /0\.025 USDT · maker/);
+    assert.match(html, /fill-1/);
   });
 
   it('keeps small nonzero USD P&L and fee values visible to three decimals', () => {

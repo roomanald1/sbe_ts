@@ -9,12 +9,6 @@ async fn main() -> anyhow::Result<()> {
         research_record_receiver,
     ));
     let market_cache = Arc::new(DashMap::new());
-    let ui_snapshot_cache = Arc::new(DashMap::new());
-    let ui_snapshot_notify = Arc::new(Notify::new());
-    tokio::spawn(run_ui_snapshot_push_worker(
-        Arc::clone(&ui_snapshot_cache),
-        Arc::clone(&ui_snapshot_notify),
-    ));
     let initial_news = Arc::new(NewsFeedSnapshot {
         source: "CoinDesk RSS".to_owned(),
         stale: true,
@@ -66,8 +60,6 @@ async fn main() -> anyhow::Result<()> {
         signal_event_sender: signal_event_sender.clone(),
         signal_event_shards,
         market_cache,
-        ui_snapshot_cache,
-        ui_snapshot_notify,
         news: news_rx,
         news_learning: Mutex::new(NewsLearning {
             weight: 0.20,

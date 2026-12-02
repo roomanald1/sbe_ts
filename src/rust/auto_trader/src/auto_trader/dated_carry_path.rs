@@ -3,11 +3,10 @@
 // Missing or interrupted source coverage is persisted as an explicit gap and
 // remains non-replayable for the rest of that position's lifetime.
 
-use feed_handlers::{
-    binance_dated_futures::{DatedFutureDepthEvent, subscribe_dated_future_depth},
-    dated_future_book::{DatedFutureBook, DatedFutureExecutableQuote},
-};
+use feed_handlers::dated_future_book::DatedFutureExecutableQuote;
 use futures_util::StreamExt;
+use rsocket_rust::{prelude::*, utils::EchoRSocket};
+use rsocket_rust_transport_websocket::WebsocketClientTransport;
 use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
@@ -59,13 +58,13 @@ struct DatedCarryEntryPathCapture {
     future: Option<(f64, DatedCarryPathSource)>,
 }
 
-type DatedFutureEventStream = std::pin::Pin<
-    Box<dyn futures_util::Stream<Item = anyhow::Result<DatedFutureDepthEvent>> + Send>,
+type DatedFutureQuoteStream = std::pin::Pin<
+    Box<dyn futures_util::Stream<Item = anyhow::Result<Option<DatedFutureExecutableQuote>>> + Send>,
 >;
 
 struct DatedFutureBookSession {
-    book: DatedFutureBook,
-    stream: DatedFutureEventStream,
+    initial_quote: DatedFutureExecutableQuote,
+    stream: DatedFutureQuoteStream,
 }
 
 struct DatedFutureSourceEntry {
@@ -239,13 +238,30 @@ async fn connect_dated_future_book_session(
     expiry_ms: u64,
 ) -> Option<DatedFutureBookSession> {
     tokio::time::timeout(std::time::Duration::from_secs(5), async move {
-        let mut book = DatedFutureBook::new(&future_symbol, expiry_ms).ok()?;
-        let stream = subscribe_dated_future_depth(&future_symbol).await.ok()?;
-        let mut stream: DatedFutureEventStream = Box::pin(stream);
-        while let Some(event) = stream.next().await {
-            let event = event.ok()?;
-            if book.apply(&event).is_ok() && book.is_synchronized() {
-                return Some(DatedFutureBookSession { book, stream });
+        let endpoint = std::env::var("FEED_HANDLERS_RSOCKET_URL")
+            .unwrap_or_else(|_| "ws://127.0.0.1:10001".to_owned());
+        let client = RSocketFactory::connect()
+            .transport(WebsocketClientTransport::from(endpoint.as_str()))
+            .acceptor(Box::new(|| Box::new(EchoRSocket)))
+            .start()
+            .await
+            .ok()?;
+        let request = format!("dated-book:{future_symbol}:{expiry_ms}");
+        let source = client.request_stream(Payload::builder().set_data_utf8(&request).build());
+        let mut stream: DatedFutureQuoteStream = Box::pin(source.map(move |item| {
+            let _client = &client;
+            let payload = item.map_err(anyhow::Error::from)?;
+            let data = payload
+                .data()
+                .ok_or_else(|| anyhow::anyhow!("FeedHandlers dated book payload was empty"))?;
+            decode_dated_future_route_event(data.as_ref(), &future_symbol, expiry_ms)
+        }));
+        while let Some(item) = stream.next().await {
+            if let Some(initial_quote) = item.ok()? {
+                return Some(DatedFutureBookSession {
+                    initial_quote,
+                    stream,
+                });
             }
         }
         None
@@ -253,6 +269,33 @@ async fn connect_dated_future_book_session(
     .await
     .ok()
     .flatten()
+}
+
+fn decode_dated_future_route_event(
+    bytes: &[u8],
+    expected_contract: &str,
+    expected_expiry_ms: u64,
+) -> anyhow::Result<Option<DatedFutureExecutableQuote>> {
+    let event: serde_json::Value = serde_json::from_slice(bytes)?;
+    match event["status"].as_str() {
+        Some("quote") => {
+            let quote: DatedFutureExecutableQuote = serde_json::from_value(event["quote"].clone())?;
+            anyhow::ensure!(
+                quote.contract_symbol == expected_contract && quote.expiry_ms == expected_expiry_ms,
+                "FeedHandlers dated book quote identity mismatch"
+            );
+            Ok(Some(quote))
+        }
+        Some("unknown") => {
+            anyhow::ensure!(
+                event["contract_symbol"].as_str() == Some(expected_contract)
+                    && event["expiry_ms"].as_u64() == Some(expected_expiry_ms),
+                "FeedHandlers dated book unknown identity mismatch"
+            );
+            Ok(None)
+        }
+        _ => anyhow::bail!("FeedHandlers returned an unknown dated book event status"),
+    }
 }
 
 async fn run_dated_future_source_actor(
@@ -268,20 +311,14 @@ async fn run_dated_future_source_actor(
             tokio::time::sleep(std::time::Duration::from_secs(1)).await;
             continue;
         };
-        sender.send_replace(session.book.latest_quote().cloned());
+        sender.send_replace(Some(session.initial_quote));
         let mut interrupted = false;
         while let Some(event) = session.stream.next().await {
             match event {
-                Ok(event) => match session.book.apply(&event) {
-                    Ok(quote) => {
-                        sender.send_replace(Some(quote));
-                    }
-                    Err(_) => {
-                        interrupted = true;
-                        break;
-                    }
-                },
-                Err(_) => {
+                Ok(Some(quote)) => {
+                    sender.send_replace(Some(quote));
+                }
+                Ok(None) | Err(_) => {
                     interrupted = true;
                     break;
                 }
@@ -1120,6 +1157,67 @@ mod dated_carry_path_tests {
         );
         assert!(dated_carry_paper_symbol("BTCUSDT_261225").is_none());
         assert!(dated_carry_paper_symbol("BTC-USD").is_none());
+    }
+
+    #[test]
+    fn dated_book_route_parser_keeps_exact_contract_identity_and_fails_closed() {
+        let quote = serde_json::json!({
+            "status":"quote",
+            "quote": {
+                "venue":"BINANCE_USDM",
+                "contract_symbol":"BTCUSDT_261225",
+                "expiry_ms":1_797_580_800_000_u64,
+                "connection_epoch":"connection-7",
+                "source_event_time_ms":1_700_000_000_000_u64,
+                "update_id":42,
+                "record_id":"connection-7:42",
+                "bid_price":"99999.0",
+                "bid_quantity":"1.0",
+                "ask_price":"100001.0",
+                "ask_quantity":"2.0"
+            }
+        });
+        let decoded = decode_dated_future_route_event(
+            &serde_json::to_vec(&quote).unwrap(),
+            "BTCUSDT_261225",
+            1_797_580_800_000,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(decoded.contract_symbol, "BTCUSDT_261225");
+        assert_eq!(decoded.update_id, 42);
+
+        let unknown = serde_json::json!({
+            "status":"unknown",
+            "contract_symbol":"BTCUSDT_261225",
+            "expiry_ms":1_797_580_800_000_u64,
+            "reason":"stream_epoch_ended"
+        });
+        assert!(
+            decode_dated_future_route_event(
+                &serde_json::to_vec(&unknown).unwrap(),
+                "BTCUSDT_261225",
+                1_797_580_800_000,
+            )
+            .unwrap()
+            .is_none()
+        );
+        assert!(
+            decode_dated_future_route_event(
+                &serde_json::to_vec(&quote).unwrap(),
+                "BTCUSDT_270626",
+                1_797_580_800_000,
+            )
+            .is_err()
+        );
+        assert!(
+            decode_dated_future_route_event(
+                &serde_json::to_vec(&unknown).unwrap(),
+                "BTCUSDT_270626",
+                1_797_580_800_000,
+            )
+            .is_err()
+        );
     }
 
     fn test_position() -> DatedCarryPosition {

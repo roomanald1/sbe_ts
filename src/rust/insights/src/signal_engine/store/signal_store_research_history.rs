@@ -254,6 +254,7 @@ mod research_feature_history_tests {
             btc_return_5m_percent: None,
             eth_return_1m_percent: None,
             eth_return_5m_percent: None,
+            setup_candidates: Vec::new(),
         }
     }
 

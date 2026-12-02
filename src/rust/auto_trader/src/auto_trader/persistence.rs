@@ -5256,6 +5256,173 @@ fn request_settings_persist(state: &AutoTraderState) -> Result<(), (StatusCode, 
     Ok(())
 }
 
+#[cfg(test)]
+mod entry_diagnostic_history_persistence_tests {
+    use super::*;
+
+    fn diagnostic(cycle_id: &str, timestamp_ms: u64) -> LatestEntryDiagnostic {
+        serde_json::from_value(serde_json::json!({
+            "cycleId": cycle_id,
+            "timestampMs": timestamp_ms,
+            "timestampBasis": "auto_trader_observed_at",
+            "workerEventIds": [],
+            "candidateDecisionIds": [],
+            "gateCounts": [],
+            "candidateGateCounts": [],
+            "candidateCoverage": {
+                "state": "complete",
+                "retained": 0,
+                "observed": 0,
+                "truncated": false
+            },
+            "candidateDetails": [],
+            "outcome": "no_signals",
+            "rawSignalCount": 0,
+            "allowedSignalCount": 0,
+            "strategyCandidateCount": 0,
+            "freshDirectionalCandidateCount": 0,
+            "staleCandidateCount": 0,
+            "nonDirectionalCandidateCount": 0,
+            "positionBlockedCandidateCount": 0,
+            "strategyRejectedCandidateCount": 0,
+            "evidencePresentCandidateCount": 0,
+            "eligibleCandidateCount": null,
+            "rejectedCandidateCount": 0,
+            "selectedCandidateCount": 0,
+            "orderAttemptCount": 0,
+            "submittedOrderCount": 0,
+            "fillConfirmed": false,
+            "primaryGateId": null,
+            "primaryBlocker": null,
+            "detail": "test"
+        }))
+        .unwrap()
+    }
+
+    fn candidate(decision_id: &str, padding: &str) -> EntryCandidateDiagnostic {
+        serde_json::from_value(serde_json::json!({
+            "decisionId": decision_id,
+            "workerEventId": null,
+            "workerEventTimestampMs": null,
+            "profileId": "profile",
+            "symbol": "BTC-USDT",
+            "strategy": "live-momentum",
+            "stage": "prepared_candidate",
+            "selectionMode": null,
+            "strictEligibility": true,
+            "exploratoryEligibility": false,
+            "observed": {"padding": padding},
+            "required": {},
+            "checks": {},
+            "evidenceContract": {},
+            "measurements": [],
+            "reasons": []
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn bounded_entry_diagnostic_history_survives_settings_restart_round_trip() {
+        let path = std::env::temp_dir().join(format!(
+            "auto-trader-entry-diagnostics-{}.sqlite",
+            std::process::id()
+        ));
+        let mut settings = Settings::default();
+        settings.entry_diagnostic_history = vec![diagnostic("cycle-a", 10)];
+        persist_settings_snapshot(&path, &settings).unwrap();
+        let restored = read_settings_database(&path).unwrap().unwrap();
+        assert_eq!(restored.entry_diagnostic_history.len(), 1);
+        assert_eq!(restored.entry_diagnostic_history[0].cycle_id, "cycle-a");
+        let restored_summary =
+            GapSummary::with_entry_diagnostic_history(restored.entry_diagnostic_history);
+        assert_eq!(restored_summary.entry_diagnostic_history.len(), 1);
+
+        let mut legacy = serde_json::to_value(Settings::default()).unwrap();
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("entry_diagnostic_history");
+        let legacy: Settings = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.entry_diagnostic_history.is_empty());
+        assert_eq!(legacy.entry_diagnostic_history_checkpoint_requested_cycles, 0);
+        assert_eq!(legacy.entry_diagnostic_history_checkpoint_requested_bytes, 0);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[tokio::test]
+    async fn entry_diagnostic_checkpoint_is_throttled_and_uses_existing_persist_worker() {
+        let state = benchmark_snapshot_state(Settings::default());
+        *state.gap_summary.lock().unwrap() =
+            GapSummary::with_entry_diagnostic_history(vec![diagnostic("cycle-a", 10)]);
+        request_entry_diagnostic_history_persist_if_due(&state)
+            .await
+            .unwrap();
+        let first_revision = state.settings_persist_revision.load(Ordering::Acquire);
+        assert_eq!(first_revision, 1);
+        assert_eq!(
+            state.settings.lock().await.entry_diagnostic_history[0].cycle_id,
+            "cycle-a"
+        );
+        assert_eq!(
+            state
+                .settings
+                .lock()
+                .await
+                .entry_diagnostic_history_checkpoint_requested_through_ms,
+            Some(10)
+        );
+
+        *state.gap_summary.lock().unwrap() =
+            GapSummary::with_entry_diagnostic_history(vec![diagnostic("cycle-b", 20)]);
+        request_entry_diagnostic_history_persist_if_due(&state)
+            .await
+            .unwrap();
+        assert_eq!(
+            state.settings_persist_revision.load(Ordering::Acquire),
+            first_revision
+        );
+        assert_eq!(
+            state.settings.lock().await.entry_diagnostic_history[0].cycle_id,
+            "cycle-a"
+        );
+    }
+
+    #[test]
+    fn persisted_entry_history_is_byte_bounded_and_keeps_recent_cycles() {
+        let padding = "x".repeat(512);
+        let history = (0..20)
+            .map(|cycle| {
+                let mut item = diagnostic(&format!("cycle-{cycle}"), cycle + 1);
+                item.candidate_details = (0..128)
+                    .map(|candidate_index| {
+                        candidate(&format!("decision-{candidate_index}"), &padding)
+                    })
+                    .collect();
+                item.candidate_coverage = CandidateDiagnosticCoverage {
+                    state: CandidateDiagnosticCoverageState::Complete,
+                    retained: 128,
+                    observed: Some(128),
+                    truncated: false,
+                };
+                item
+            })
+            .collect::<Vec<_>>();
+        let persisted = bounded_persisted_entry_diagnostic_history(&history);
+        let bytes = serde_json::to_vec(&persisted).unwrap().len();
+
+        assert!(bytes <= MAX_PERSISTED_ENTRY_DIAGNOSTIC_HISTORY_BYTES);
+        assert!(persisted.len() < history.len());
+        assert_eq!(persisted.last().unwrap().cycle_id, "cycle-19");
+        assert!(persisted.iter().any(|item| {
+            item.candidate_coverage.truncated
+                && item.candidate_coverage.state == CandidateDiagnosticCoverageState::Bounded
+        }));
+    }
+}
+
 const SETTINGS_PERSIST_DURABLE_BATCH_WINDOW: Duration = Duration::from_micros(250);
 
 struct DurableSnapshotWaiter(Arc<AtomicU64>);
@@ -5338,6 +5505,92 @@ async fn persist_settings_snapshot_durable(
 const PRICE_PATH_PERSIST_INTERVAL: Duration = Duration::from_secs(5);
 const SETTINGS_PERSIST_COALESCE_WINDOW: Duration = Duration::from_millis(250);
 const SETTINGS_NORMALIZED_PROJECTION_INTERVAL: Duration = Duration::from_secs(60);
+
+const ENTRY_DIAGNOSTIC_HISTORY_PERSIST_INTERVAL: Duration = Duration::from_secs(60);
+const MAX_PERSISTED_ENTRY_DIAGNOSTIC_HISTORY_BYTES: usize = 1_000_000;
+
+fn bounded_persisted_entry_diagnostic_history(
+    history: &[LatestEntryDiagnostic],
+) -> Vec<LatestEntryDiagnostic> {
+    let mut selected = Vec::new();
+    let mut used_bytes: usize = 0;
+    'history: for diagnostic in history.iter().rev() {
+        let mut item = diagnostic.clone();
+        loop {
+            let encoded_size = serde_json::to_vec(&item).map_or(usize::MAX, |bytes| bytes.len());
+            if encoded_size <= MAX_PERSISTED_ENTRY_DIAGNOSTIC_HISTORY_BYTES
+                && used_bytes.saturating_add(encoded_size)
+                    <= MAX_PERSISTED_ENTRY_DIAGNOSTIC_HISTORY_BYTES
+            {
+                used_bytes += encoded_size;
+                selected.push(item);
+                break;
+            }
+            if item.candidate_details.is_empty() {
+                break 'history;
+            }
+            let retained = item.candidate_details.len() / 2;
+            item.candidate_details.truncate(retained);
+            item.candidate_coverage.retained = retained;
+            item.candidate_coverage.truncated = true;
+            item.candidate_coverage.state = CandidateDiagnosticCoverageState::Bounded;
+        }
+        if used_bytes >= MAX_PERSISTED_ENTRY_DIAGNOSTIC_HISTORY_BYTES {
+            break;
+        }
+    }
+    selected.reverse();
+    selected
+}
+
+async fn request_entry_diagnostic_history_persist_if_due(
+    state: &AutoTraderState,
+) -> Result<(), (StatusCode, String)> {
+    let now = Instant::now();
+    {
+        let mut last_requested = state
+            .entry_diagnostic_history_last_checkpoint_requested_at
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        if last_requested.is_some_and(|last| {
+            now.duration_since(last) < ENTRY_DIAGNOSTIC_HISTORY_PERSIST_INTERVAL
+        }) {
+            return Ok(());
+        }
+        *last_requested = Some(now);
+    }
+
+    let history = state
+        .gap_summary
+        .lock()
+        .map(|summary| summary.entry_diagnostic_history.clone())
+        .unwrap_or_default();
+    if history.is_empty() {
+        return Ok(());
+    }
+
+    let checkpoint_history = bounded_persisted_entry_diagnostic_history(&history);
+    let checkpoint_through_ms = checkpoint_history
+        .iter()
+        .map(|diagnostic| diagnostic.timestamp_ms)
+        .max();
+    let checkpoint_bytes = serde_json::to_vec(&checkpoint_history)
+        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let mut settings = state.settings.lock().await;
+    let unchanged = settings.entry_diagnostic_history_checkpoint_requested_through_ms
+        == checkpoint_through_ms
+        && serde_json::to_vec(&settings.entry_diagnostic_history)
+            .is_ok_and(|saved| saved == checkpoint_bytes);
+    if unchanged {
+        return Ok(());
+    }
+    settings.entry_diagnostic_history_checkpoint_requested_through_ms = checkpoint_through_ms;
+    settings.entry_diagnostic_history = checkpoint_history;
+    settings.entry_diagnostic_history_checkpoint_requested_cycles = settings.entry_diagnostic_history.len();
+    settings.entry_diagnostic_history_checkpoint_requested_bytes = checkpoint_bytes.len();
+    drop(settings);
+    request_settings_persist(state)
+}
 
 fn request_price_path_persist_if_due(state: &AutoTraderState) -> Result<(), (StatusCode, String)> {
     let now = Instant::now();
@@ -6950,7 +7203,20 @@ mod trade_price_path_persistence_tests {
                 sample
             })
             .collect();
-        append_snapshot(&connection, &position_with_samples(samples, true));
+        let mut settings = position_with_samples(samples, true);
+        let position = settings
+            .strategy_positions
+            .get_mut("BTC-USDT")
+            .unwrap()
+            .get_mut("live-momentum")
+            .unwrap();
+        position.quantity = 1.0;
+        position.average_entry_price = 100.0;
+        append_snapshot(&connection, &settings);
+        let transaction = connection.unchecked_transaction().unwrap();
+        let position = &settings.strategy_positions["BTC-USDT"]["live-momentum"];
+        persist_trade_price_path_event_summary(&transaction, "trade-path-test", position).unwrap();
+        transaction.commit().unwrap();
 
         let (graph, storage_key) = read_trade_price_path_graph_for_lifecycle(
             &path,

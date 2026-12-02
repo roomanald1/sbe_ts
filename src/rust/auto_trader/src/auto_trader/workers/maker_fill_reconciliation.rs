@@ -67,6 +67,8 @@ struct MakerFillRecord {
     paper_exchange_fee_order_class: Option<String>,
     #[serde(default)]
     paper_exchange_fee_schedule_evidence: Option<serde_json::Value>,
+    #[serde(default)]
+    paper_exchange_settled_execution_evidence: Option<serde_json::Value>,
 }
 
 fn maker_fill_lifecycle_matches(
@@ -162,6 +164,51 @@ fn authoritative_maker_entry_fill_response(
             .is_some_and(|rate| rate.is_finite() && (0.0..=0.1).contains(&rate))
         && expected_fee.is_finite()
         && amount_matches(Some(fill.fee), expected_fee);
+    let settlement = fill.paper_exchange_settled_execution_evidence.as_ref();
+    let settlement_lookup = settlement.and_then(|evidence| evidence.get("lookup"));
+    let settlement_entry = settlement_lookup.and_then(|evidence| evidence.get("entry"));
+    let settlement_receipt = settlement_entry.and_then(|entry| entry.get("settlement"));
+    let settlement_event = settlement_receipt.and_then(|receipt| receipt.get("event"));
+    let fee_schedule_receipt = settlement_entry.and_then(|entry| entry.get("fee_schedule"));
+    let settled_fee_is_exact = settlement.is_some_and(|evidence| {
+        evidence["validation_status"].as_str() == Some("verified")
+            && settlement_lookup.is_some_and(|lookup| {
+                lookup["match_ledger_epoch"].as_str()
+                    == fill.paper_exchange_source_epoch.as_deref()
+                    && lookup["entry"]["execution_id"].as_str()
+                        == fill.paper_exchange_execution_id.as_deref()
+                    && lookup["entry"]["execution_status"].as_str() == Some("matched")
+                    && lookup["entry"]["fee_schedule_status"].as_str() == Some("matched")
+            })
+            && settlement_receipt.is_some_and(|receipt| {
+                receipt["source_system"].as_str() == Some("paper_exchange_simulator")
+                    && receipt["source_epoch"].as_str().is_some_and(|value| !value.trim().is_empty())
+                    && receipt["provider_cursor"].as_u64() == fill.paper_exchange_source_cursor
+                    && receipt["source_record_id"].as_str() == fill.paper_exchange_execution_id.as_deref()
+                    && receipt["local_cursor"].as_u64().is_some_and(|value| value > 0)
+                    && receipt["source_timestamp_utc_ms"].as_u64().is_some_and(|value| value > 0)
+            })
+            && settlement_event.is_some_and(|event| {
+                event["event_type"].as_str() == Some("settled_execution")
+                    && event["execution_id"].as_str() == fill.paper_exchange_execution_id.as_deref()
+                    && event["order_id"].as_str() == fill.parent_order_id.as_deref()
+                    && event["symbol"].as_str() == Some(order.symbol.as_str())
+                    && event["side"].as_str() == Some(order.side.as_str())
+                    && amount_matches(event["quantity"].as_f64(), fill.quantity)
+                    && amount_matches(event["price"].as_f64(), fill.execution_price)
+                    && amount_matches(event["fee"].as_f64(), fill.fee)
+                    && event["fee_currency"].as_str() == fill.fee_currency.as_deref()
+                    && event["fee_schedule_id"].as_str() == fill.paper_exchange_fee_schedule_id.as_deref()
+                    && event["fee_schedule_version"].as_str() == fill.paper_exchange_fee_schedule_version.as_deref()
+            })
+            && fee_schedule_receipt.is_some_and(|receipt| {
+                receipt["source_epoch"].as_str().is_some_and(|value| !value.trim().is_empty())
+                    && receipt["provider_cursor"].as_u64().is_some_and(|value| value > 0)
+                    && receipt["source_record_id"].as_str().is_some_and(|value| !value.trim().is_empty())
+                    && receipt["local_cursor"].as_u64().is_some_and(|value| value > 0)
+            })
+            && fee_schedule_receipt.and_then(|receipt| receipt.get("event")) == Some(fee_schedule)
+    });
     let expected_notional = fill.quantity * fill.execution_price;
     let exact_fill = fill.id.trim() != ""
         && fill.source.as_deref() == Some("auto")
@@ -211,6 +258,7 @@ fn authoritative_maker_entry_fill_response(
             Some("maker" | "taker")
         )
         && schedule_has_source
+        && settled_fee_is_exact
         && fill.timestamp.is_some()
         && expected_notional.is_finite()
         && expected_notional > 0.0;
@@ -247,6 +295,7 @@ fn authoritative_maker_entry_fill_response(
         "paper_exchange_fee_schedule_version": fill.paper_exchange_fee_schedule_version,
         "paper_exchange_fee_order_class": fill.paper_exchange_fee_order_class,
         "paper_exchange_fee_schedule_evidence": fee_schedule,
+        "paper_exchange_settled_execution_evidence": fill.paper_exchange_settled_execution_evidence,
     });
     let response = serde_json::json!({
         "fee_complete": true,
@@ -471,6 +520,7 @@ async fn reconcile_maker_fills(
         strategy_positions,
         execution_feedback_outbox,
         execution_learning_order_ids,
+        execution_fill_evidence_by_order,
         ..
     } = &mut *settings;
     for order in orders
@@ -646,6 +696,15 @@ async fn reconcile_maker_fills(
             order.realized_pnl += realized;
             record_strategy_order_realized_pnl(order, strategy_realized);
             order.processed_fill_trade_ids.push(fill.id.clone());
+            if matches!(order.purpose.as_str(), "signal" | "scout") {
+                if let Ok(raw_fill) = serde_json::to_value(&fill) {
+                    record_order_fill_fee_evidence(
+                        execution_fill_evidence_by_order,
+                        &order,
+                        std::slice::from_ref(&raw_fill),
+                    );
+                }
+            }
             changed = true;
             fill_updated = true;
         }
@@ -737,6 +796,11 @@ async fn reconcile_maker_fills(
             execution_learning_order_ids,
             order,
         );
+        attach_order_fill_fee_evidence(
+            execution_feedback_outbox,
+            execution_fill_evidence_by_order,
+            order,
+        );
     }
     if changed {
         request_settings_persist(state)?;
@@ -765,6 +829,73 @@ mod maker_reconciliation_tests {
 
     fn test_maker_fill(quantity: f64, fee_currency: &str) -> MakerFillRecord {
         let identity = test_lifecycle_identity();
+        let fee_schedule = serde_json::json!({
+            "event_type":"fee_schedule",
+            "source_system":"paper_exchange_simulator_configuration",
+            "source_epoch":"fee-epoch-1",
+            "source_cursor":10,
+            "source_record_id":"fee-schedule-record-1",
+            "source_timestamp_utc_ms":500,
+            "symbol":"BTC-USDT",
+            "fee_schedule_id":"fee-schedule-1",
+            "fee_schedule_version":"v1",
+            "effective_from_utc_ms":1,
+            "effective_to_utc_ms":null,
+            "maker_rate":0.0008,
+            "taker_rate":0.001
+        });
+        let settled_execution = serde_json::json!({
+            "validation_status":"verified",
+            "lookup":{
+                "match_ledger_epoch":"paper-epoch-1",
+                "entry":{
+                    "execution_id":"paper-match-1",
+                    "execution_status":"matched",
+                    "fee_schedule_status":"matched",
+                    "match_fill_cursor":1,
+                    "match_symbol":"BTC-USDT",
+                    "match_side":"buy",
+                    "match_quantity":quantity,
+                    "match_price":100.0,
+                    "settlement":{
+                        "local_cursor":41,
+                        "source_system":"paper_exchange_simulator",
+                        "source_epoch":"financial-epoch-1",
+                        "provider_cursor":1,
+                        "source_record_id":"paper-match-1",
+                        "source_timestamp_utc_ms":900,
+                        "event":{
+                            "schema_version":"paper_exchange_financial_evidence:v1",
+                            "source_system":"paper_exchange_simulator",
+                            "source_epoch":"financial-epoch-1",
+                            "source_cursor":1,
+                            "source_record_id":"paper-match-1",
+                            "source_timestamp_utc_ms":900,
+                            "event_type":"settled_execution",
+                            "execution_id":"paper-match-1",
+                            "order_id":identity.opportunity_id,
+                            "symbol":"BTC-USDT",
+                            "side":"buy",
+                            "quantity":quantity,
+                            "price":100.0,
+                            "fee":-0.08,
+                            "fee_currency":fee_currency,
+                            "fee_schedule_id":"fee-schedule-1",
+                            "fee_schedule_version":"v1"
+                        }
+                    },
+                    "fee_schedule":{
+                        "local_cursor":40,
+                        "source_system":"paper_exchange_simulator_configuration",
+                        "source_epoch":"fee-epoch-1",
+                        "provider_cursor":10,
+                        "source_record_id":"fee-schedule-record-1",
+                        "source_timestamp_utc_ms":500,
+                        "event":fee_schedule
+                    }
+                }
+            }
+        });
         MakerFillRecord {
             id: "maker-fill-row-1".into(),
             fill_id: Some("pm-fill:v1:epoch-1:1".into()),
@@ -794,21 +925,8 @@ mod maker_reconciliation_tests {
             paper_exchange_fee_schedule_id: Some("fee-schedule-1".into()),
             paper_exchange_fee_schedule_version: Some("v1".into()),
             paper_exchange_fee_order_class: Some("maker".into()),
-            paper_exchange_fee_schedule_evidence: Some(serde_json::json!({
-                "event_type":"fee_schedule",
-                "source_system":"paper_exchange_simulator_configuration",
-                "source_epoch":"fee-epoch-1",
-                "source_cursor":10,
-                "source_record_id":"fee-schedule-record-1",
-                "source_timestamp_utc_ms":500,
-                "symbol":"BTC-USDT",
-                "fee_schedule_id":"fee-schedule-1",
-                "fee_schedule_version":"v1",
-                "effective_from_utc_ms":1,
-                "effective_to_utc_ms":null,
-                "maker_rate":0.0008,
-                "taker_rate":0.001
-            })),
+            paper_exchange_fee_schedule_evidence: Some(fee_schedule),
+            paper_exchange_settled_execution_evidence: Some(settled_execution),
         }
     }
 
@@ -1133,8 +1251,10 @@ mod maker_reconciliation_tests {
         let mut order = test_maker_order();
         order.strategy = Some(strategy.to_owned());
         order.decision_id = Some("current-entry".into());
+        order.learning_context = Some("BTC-USDT:live-momentum:P0".into());
         order.revalidation_snapshot = Some(
             serde_json::from_value(serde_json::json!({
+                "opportunity_id":"opportunity-1",
                 "symbol": "BTC-USDT",
                 "strategy": strategy,
                 "direction": "bullish",
@@ -1196,6 +1316,20 @@ mod maker_reconciliation_tests {
             settings.orders[0].processed_fill_trade_ids,
             vec!["maker-fill-row-1"]
         );
+        let execution_outcome = settings
+            .execution_feedback_outbox
+            .iter()
+            .find(|event| event.event_id == execution_outcome_event_id(&settings.orders[0]))
+            .expect("maker fill must retain its exact execution outcome");
+        assert_eq!(execution_outcome.per_fill_fee_evidence.len(), 1);
+        assert_eq!(
+            execution_outcome.per_fill_fee_evidence[0]["settled_pex_fill_id"],
+            "paper-match-1"
+        );
+        assert_eq!(execution_outcome.fee_data_complete, Some(true));
+        // Same-fill FX/close-cost evidence is not available in this fixture, so
+        // quote-currency after-cost completeness must remain fail-closed.
+        assert_eq!(execution_outcome.cost_data_complete, Some(false));
         let entry = &settings.strategy_positions["BTC-USDT"][strategy];
         assert_eq!(entry.entry_fill_ids, vec!["pm-fill:v1:epoch-1:1"]);
         assert_eq!(entry.entry_fee_currencies, vec!["USDT"]);

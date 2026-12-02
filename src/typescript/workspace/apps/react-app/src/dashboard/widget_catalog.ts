@@ -1,19 +1,7 @@
 import type { WorkspaceLayoutConfig } from '@workspace/ui-platform';
 
 export const DASHBOARD_WIDGET_TYPES = [
-  'grid',
-  'table',
-  'chart',
-  'book',
-  'trades',
-  'liquidity',
-  'signals',
   'news',
-  'signal-history',
-  'signal-replay',
-  'signal-performance',
-  'missed-opportunity-bands',
-  'skipped-signal-audit',
   'positions',
   'fills',
   'pnl',
@@ -52,18 +40,7 @@ export const DASHBOARD_WIDGET_GROUPS: {
 }[] = [
   {
     label: 'Markets',
-    types: ['grid', 'table', 'chart', 'book', 'trades', 'liquidity', 'news'],
-  },
-  {
-    label: 'Signals',
-    types: [
-      'signals',
-      'signal-history',
-      'signal-replay',
-      'signal-performance',
-      'missed-opportunity-bands',
-      'skipped-signal-audit',
-    ],
+    types: ['news'],
   },
   {
     label: 'Portfolio',
@@ -105,28 +82,10 @@ export const DASHBOARD_WIDGET_GROUPS: {
   },
 ];
 
-export const DEFAULT_WIDGET_TYPES: readonly DashboardWidgetType[] = [
-  'grid',
-  'table',
-  'chart',
-  'book',
-  'risk',
-];
+export const DEFAULT_WIDGET_TYPES: readonly DashboardWidgetType[] = ['risk'];
 
 export const WIDGET_LABELS: Record<DashboardWidgetType, string> = {
-  grid: 'Market overview',
-  table: 'Pair volatility',
-  chart: 'Price history',
-  book: 'Order book',
-  trades: 'Recent trades',
-  liquidity: 'Market liquidity',
-  signals: 'Best signals',
   news: 'Crypto news & signals',
-  'signal-history': 'Signal history',
-  'signal-replay': 'Trade-flow what-if',
-  'signal-performance': 'Signal performance',
-  'missed-opportunity-bands': 'Missed opportunity bands',
-  'skipped-signal-audit': 'Skipped signal audit',
   positions: 'Orders',
   fills: 'Fills',
   pnl: 'P&L',
@@ -167,6 +126,6 @@ export const WORKSPACE_LAYOUT_CONFIG: WorkspaceLayoutConfig<DashboardWidgetType>
   {
     widgetTypes: DASHBOARD_WIDGET_TYPES,
     defaultWidgetTypes: DEFAULT_WIDGET_TYPES,
-    symbolWidgetTypes: ['chart', 'book', 'trades'],
+    symbolWidgetTypes: [],
     storageKeys: DASHBOARD_STORAGE_KEYS,
   };

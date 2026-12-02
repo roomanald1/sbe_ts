@@ -10,17 +10,17 @@ use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::{io::Read, path::PathBuf, pin::Pin, sync::Arc};
 use strategies::{
-    MAX_REPLAY_SIGNALS, ScoutCandidateBatch, ScoutCoordinatorRequest, ScoutCoordinatorResponse,
-    ScoutDataUpdate, ScoutStreamEnvelope, ScoutStreamSubscription, ScoutWorkAssignment,
-    ScoutWorkDecision, ScoutWorkMode, ScoutWorkResult, ScoutWorkerHttpMethod, ScoutWorkerRequest,
-    ScoutWorkerResponse, ScoutWorkerRouteCommand, ScoutWorkerRouteResult, Strategy,
-    StrategyDecision, StrategyInput, StrategyReplayDecisionPoint, StrategyReplayRequest,
-    StrategyReplayResponse, canonical_scout_candidate_batch_payload_hash,
+    MAX_REPLAY_SIGNALS, MAX_SCOUT_CANDIDATE_BATCH_RECONCILIATION_IDS, ScoutCandidateBatch,
+    ScoutCoordinatorRequest, ScoutCoordinatorResponse, ScoutDataUpdate, ScoutStreamEnvelope,
+    ScoutStreamSubscription, ScoutWorkAssignment, ScoutWorkDecision, ScoutWorkMode,
+    ScoutWorkResult, ScoutWorkerHttpMethod, ScoutWorkerRequest, ScoutWorkerResponse,
+    ScoutWorkerRouteCommand, ScoutWorkerRouteResult, Strategy, StrategyDecision, StrategyInput,
+    StrategyReplayDecisionPoint, StrategyReplayRequest, StrategyReplayResponse,
     canonical_scout_candidate_batch_payload_hash_from_serialized,
-    hex_scout_candidate_batch_payload_hash, request_scout_candidate_batch,
-    serialize_scout_candidate_batch_durable,
+    hex_scout_candidate_batch_payload_hash, reconcile_scout_candidate_batch_receipts,
+    request_scout_candidate_batch, serialize_scout_candidate_batch_durable,
 };
-use tokio::sync::{Mutex, Notify, Semaphore};
+use tokio::sync::{Mutex, Notify, Semaphore, oneshot};
 use tower::ServiceExt;
 
 const SCOUT_LEARNING_CANDIDATE_BATCH_SIGNALS: usize = 8;
@@ -243,6 +243,21 @@ impl StrategyWorker {
     ) -> anyhow::Result<Option<(ScoutCandidateBatch, Vec<u8>, u64)>> {
         let mut connection = self.connection.lock().await;
         claim_oldest_learning_candidate_batch(&mut connection)
+    }
+
+    async fn pending_learning_candidate_request_ids(&self) -> anyhow::Result<Vec<String>> {
+        let connection = self.connection.lock().await;
+        let mut statement = connection.prepare(
+            "SELECT request_id FROM scout_learning_candidate_batches ORDER BY sequence ASC",
+        )?;
+        let ids = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        anyhow::ensure!(
+            ids.len() <= MAX_SCOUT_CANDIDATE_BATCH_RECONCILIATION_IDS,
+            "Scout Learning candidate outbox exceeds receipt reconciliation bound"
+        );
+        Ok(ids)
     }
 
     async fn acknowledge_learning_candidate_batch(
@@ -1369,9 +1384,18 @@ impl RSocket for WorkerResponder {
 pub async fn serve_strategy_worker(config: ScoutWorkerConfig) -> anyhow::Result<()> {
     let worker = Arc::new(StrategyWorker::open(config.clone())?);
     let learning_rsocket_url = worker.config.learning_stream_url.clone();
+    let owns_learning_candidate_ingress = scout_learning_candidate_ingress_owner(config.strategy);
     let metrics_server = serve_metrics(config.metrics_listen_addr, Arc::clone(&worker.metrics));
     let insights_worker = Arc::clone(&worker);
-    let insights_subscriber = run_scout_insights_subscription(insights_worker);
+    let (receipts_reconciled_tx, receipts_reconciled_rx) = oneshot::channel();
+    let insights_subscriber = async move {
+        if owns_learning_candidate_ingress {
+            receipts_reconciled_rx.await.context(
+                "Learning Scout receipt reconciliation stopped before Insights subscription",
+            )?;
+        }
+        run_scout_insights_subscription(insights_worker).await
+    };
     let address = config.listen_addr.clone();
     let learning_worker = Arc::clone(&worker);
     eprintln!(
@@ -1389,9 +1413,56 @@ pub async fn serve_strategy_worker(config: ScoutWorkerConfig) -> anyhow::Result<
         .serve();
     let learning_subscriber = run_learning_scout_subscription(Arc::clone(&learning_worker));
     let learning_candidate_batches = async move {
-        if scout_learning_candidate_ingress_owner(config.strategy) {
+        if owns_learning_candidate_ingress {
+            let mut retry_delay = std::time::Duration::from_millis(500);
+            loop {
+                let pending_request_ids = match learning_worker
+                    .pending_learning_candidate_request_ids()
+                    .await
+                {
+                    Ok(ids) => ids,
+                    Err(error) => {
+                        eprintln!(
+                            "WARN Learning Scout receipt reconciliation could not read durable outbox: {error:#}"
+                        );
+                        tokio::time::sleep(retry_delay).await;
+                        retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(30));
+                        continue;
+                    }
+                };
+                match tokio::time::timeout(
+                    SCOUT_LEARNING_CANDIDATE_REQUEST_TIMEOUT,
+                    reconcile_scout_candidate_batch_receipts(
+                        &learning_rsocket_url,
+                        &pending_request_ids,
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(acknowledged_receipts)) => {
+                        eprintln!(
+                            "INFO Learning Scout receipt reconciliation completed: pending_outbox={} legacy_receipts_marked_acknowledged={}",
+                            pending_request_ids.len(),
+                            acknowledged_receipts
+                        );
+                        break;
+                    }
+                    Ok(Err(error)) => eprintln!(
+                        "WARN Learning Scout receipt reconciliation will retry: pending_outbox={} error={error:#}",
+                        pending_request_ids.len()
+                    ),
+                    Err(_) => eprintln!(
+                        "WARN Learning Scout receipt reconciliation timed out: pending_outbox={}",
+                        pending_request_ids.len()
+                    ),
+                }
+                tokio::time::sleep(retry_delay).await;
+                retry_delay = (retry_delay * 2).min(std::time::Duration::from_secs(30));
+            }
+            let _ = receipts_reconciled_tx.send(());
             run_learning_candidate_batch_queue(learning_rsocket_url, learning_worker).await
         } else {
+            let _ = receipts_reconciled_tx.send(());
             std::future::pending::<anyhow::Result<()>>().await
         }
     };
@@ -1750,6 +1821,7 @@ async fn run_scout_insights_subscription(worker: Arc<StrategyWorker>) -> anyhow:
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::canonical_scout_candidate_batch_payload_hash;
     use crate::{StrategyMarketSignal, StrategyReplayPoint};
     use serde_json::json;
     use std::collections::BTreeMap;

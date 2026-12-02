@@ -43,6 +43,7 @@ def query(service, endpoint, max_bytes=4000000, since=None, params=None):
             ("paper_exchange", "financial-evidence"),
             ("paper_exchange", "market-mark"),
             ("paper_exchange", "market-mark-evidence"),
+            ("paper_exchange", "match-evidence-ledger"),
         }:
             raise RuntimeError("Query parameters are unsupported for this read-only route")
         request["params"] = params

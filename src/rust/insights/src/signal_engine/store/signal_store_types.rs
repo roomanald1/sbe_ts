@@ -1,13 +1,5 @@
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct SignalDashboard {
-    pub best: Vec<SignalSnapshot>,
-    pub history: Vec<SignalSnapshot>,
-    pub performance: Vec<SignalPerformance>,
-}
-
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
 pub struct AutoTraderDashboard {
     pub best: Vec<SignalSnapshot>,
 }
@@ -242,9 +234,7 @@ pub struct SignalStore {
     audit_path: PathBuf,
     writer: mpsc::Sender<WriteRequest>,
     audit_writer: mpsc::Sender<WriteRequest>,
-    recent_cache: Arc<Mutex<Option<(Instant, Vec<SignalSnapshot>)>>>,
     best_cache: Arc<Mutex<Option<(Instant, Vec<SignalSnapshot>)>>>,
-    performance_cache: Arc<Mutex<Option<(Instant, Vec<SignalPerformance>)>>>,
     execution_quality_cache:
         Arc<Mutex<Option<(Option<u64>, Instant, AutoTraderExecutionQualitySummary)>>>,
     decision_quality_cache:

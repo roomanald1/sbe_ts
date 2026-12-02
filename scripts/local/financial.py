@@ -3034,7 +3034,6 @@ def positions():
 
         quote = symbol.rsplit("-",1)[1]
         quantity = dec(row["quantity"])
-        price = dec(row["average_entry_price"])
         realized = dec(row["realized_pnl"])
         paid = dec(row["fees_paid"])
 
@@ -3043,9 +3042,14 @@ def positions():
         group["fees_paid"] += paid
 
         if quantity == 0:
+            # A flat ledger row may no longer have an entry price. Validate
+            # it when present, but do not require an open-position value.
+            if row.get("average_entry_price") is not None:
+                dec(row["average_entry_price"])
             group["flat_positions"] += 1
             continue
 
+        price = dec(row["average_entry_price"])
         if price <= 0:
             raise ValueError("Non-positive open entry price")
 

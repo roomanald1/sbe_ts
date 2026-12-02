@@ -1719,19 +1719,35 @@ mod tests {
             variant.outcomes[0].net_return_percent = 0.0;
         }
         let outcome_lineage = json!({
-            "schemaVersion":1, "sourceEpoch":"outcome-epoch",
-            "sourceCursorStart":1, "sourceCursorEnd":2,
+            "schemaVersion":1, "status":"complete", "sourceEpoch":"outcome-workers-epoch",
+            "sourceCursorStart":null, "sourceCursorEnd":null,
             "historyStartAtMs":100, "archiveCoverageComplete":true,
             "archivedRecordsUnscanned":0, "archivedRecordsUnavailable":0,
-            "sourceEventCount":2, "sourceRecordCount":2
+            "sourceEventCount":2, "sourceRecordCount":2,
+            "workers":[{"strategy":"live-momentum","sourceLineage":{
+                "sourceEpoch":"outcome-epoch",
+                "sourceCursorStart":1, "sourceCursorEnd":2,
+                "historyStartAtMs":100, "archiveCoverageComplete":true,
+                "archivedRecordsUnscanned":0, "archivedRecordsUnavailable":0,
+                "sourceEventCount":2, "sourceRecordCount":2,"sourceInsertCount":2,
+                "sourceDeletes":0
+            }}]
         });
         outcomes["coverage"]["sourceLineage"] = outcome_lineage;
         let search_lineage = json!({
-            "schemaVersion":1, "sourceEpoch":"search-epoch",
-            "sourceCursorStart":1, "sourceCursorEnd":1,
+            "schemaVersion":1, "status":"complete", "sourceEpoch":"search-workers-epoch",
+            "sourceCursorStart":null, "sourceCursorEnd":null,
             "historyStartAtMs":100, "archiveCoverageComplete":true,
             "archivedRecordsUnscanned":0, "archivedRecordsUnavailable":0,
-            "sourceEventCount":1, "sourceRecordCount":1
+            "sourceEventCount":1, "sourceRecordCount":1,
+            "workers":[{"strategy":"live-momentum","sourceLineage":{
+                "sourceEpoch":"search-epoch",
+                "sourceCursorStart":1, "sourceCursorEnd":1,
+                "historyStartAtMs":100, "archiveCoverageComplete":true,
+                "archivedRecordsUnscanned":0, "archivedRecordsUnavailable":0,
+                "sourceEventCount":1, "sourceRecordCount":1,"sourceInsertCount":1,
+                "sourceDeletes":0
+            }}]
         });
         searches["coverage"]["sourceLineage"] = search_lineage;
         searches["searches"][0]["as_of_timestamp_ms"] = json!(1_060);
@@ -1789,7 +1805,15 @@ mod tests {
             "coverage":{
                 "complete":true,"status":"complete", "totalDurableRecords":2,
                 "returnedRecords":2,"malformedRecords":0,
-                "sourceLineage":{"archiveCoverageComplete":true,"historyStartAtMs":100}
+                "sourceLineage":{
+                    "sourceEpoch":"instance-epoch",
+                    "sourceCursorStart":30,"sourceCursorEnd":31,
+                    "sourceEventCount":2,"sourceRecordCount":2,"sourceInsertCount":2,
+                    "sourceDeletes":0,
+                    "archiveCoverageComplete":true,
+                    "archivedRecordsUnscanned":0,"archivedRecordsUnavailable":0,
+                    "historyStartAtMs":100
+                }
             },
             "instances":instances
         });
@@ -1819,6 +1843,14 @@ mod tests {
         assert_eq!(scope["candidate"]["status"], "complete", "{scope:#}");
         assert_eq!(scope["baseline"]["status"], "complete", "{scope:#}");
         assert_eq!(scope["candidate"]["sourceOutcomeCount"], 1);
+        assert_eq!(
+            scope["baseline"]["cashPeriodEvidenceManifest"]["profileId"],
+            source_profile_id
+        );
+        assert_eq!(
+            scope["baseline"]["cashPeriodEvidenceManifest"]["searchProfileId"],
+            candidate_profile_id
+        );
         assert_eq!(
             scope["candidate"]["positionPeriods"]
                 .as_array()

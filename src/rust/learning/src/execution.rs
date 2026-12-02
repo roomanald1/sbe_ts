@@ -1,5 +1,12 @@
 use super::*;
 
+const MAX_EXECUTION_OUTCOME_COHORTS: usize = 512;
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+pub(super) struct ExecutionOutcomeCohortState {
+    pub summary: strategy::ExecutionOutcomeCohortSummary,
+}
+
 pub(super) async fn execution_decision(
     State(service): State<ServiceState>,
     Json(request): Json<ExecutionLearningRequest>,
@@ -49,6 +56,12 @@ pub(super) async fn execution_decision(
     }
     let mut request = request;
     request.learning = state.execution_learning.clone();
+    let execution_outcome_cohorts = state
+        .execution_outcome_cohorts
+        .iter()
+        .map(|(key, value)| (key.clone(), value.summary.clone()))
+        .collect();
+    let execution_outcome_cohorts_overflowed = state.execution_outcome_cohorts_overflowed;
     drop(state);
     let learned_order_type = learned_order_type(&request);
     let (schedule_depth_threshold, schedule_threshold_samples) =
@@ -72,6 +85,8 @@ pub(super) async fn execution_decision(
         schedule_depth_threshold,
         schedule_threshold_samples,
         parameter_profiles,
+        execution_outcome_cohorts,
+        execution_outcome_cohorts_overflowed,
     }))
 }
 
@@ -107,6 +122,32 @@ pub(super) async fn execution_outcome(
     {
         return Ok(StatusCode::NO_CONTENT);
     }
+    if let Some((cohort_key, opportunity_marker)) = execution_outcome_cohort_identity(&event) {
+        let opportunity_seen = state.seen_execution_event_ids.contains(&opportunity_marker)
+            || (state.seen_execution_event_ids_overflowed
+                && durable_event_id_exists(
+                    &service.path,
+                    "learning_seen_execution_event_ids",
+                    &opportunity_marker,
+                )
+                .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?);
+        if opportunity_seen {
+            remember_execution_event_id(&mut state, &event.event_id);
+            persist(&service.path, &state)?;
+            return Ok(StatusCode::NO_CONTENT);
+        }
+        record_execution_cohort_coverage(&mut state, &cohort_key, &event);
+        remember_execution_event_id(&mut state, &opportunity_marker);
+    }
+    // Keep durable idempotency for structurally valid producer events even
+    // when they do not carry enough authoritative lineage to affect a learned
+    // execution profile. Legacy snapshots remain readable, but new incomplete
+    // events must not add samples to promotable execution statistics.
+    if !eligible_execution_outcome(&event) {
+        remember_execution_event_id(&mut state, &event.event_id);
+        persist(&service.path, &state)?;
+        return Ok(StatusCode::NO_CONTENT);
+    }
     let key = format!("{}:exec:{}", event.context, event.order_type);
     retention::ensure_execution_room(&state, &key)?;
     let stats = state
@@ -140,22 +181,193 @@ pub(super) async fn execution_outcome(
         stats.all_in_cost_notional_bps += event.all_in_cost_notional_bps;
     }
     stats.updated_at_ms = event.observed_at_ms;
-    state
-        .seen_execution_event_ids
-        .insert(event.event_id.clone());
+    remember_execution_event_id(&mut state, &event.event_id);
+    persist(&service.path, &state)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+fn remember_execution_event_id(state: &mut LearningState, event_id: &str) {
+    state.seen_execution_event_ids.insert(event_id.to_owned());
     while state.seen_execution_event_ids.len() > 100_000 {
         if let Some(oldest) = state
             .seen_execution_event_ids
             .iter()
-            .find(|seen_id| seen_id.as_str() != event.event_id)
+            .find(|seen_id| seen_id.as_str() != event_id)
             .cloned()
         {
             state.seen_execution_event_ids.remove(&oldest);
             state.seen_execution_event_ids_overflowed = true;
         }
     }
-    persist(&service.path, &state)?;
-    Ok(StatusCode::NO_CONTENT)
+}
+
+fn execution_outcome_cohort_identity(event: &ExecutionOutcomeEvent) -> Option<(String, String)> {
+    if !valid_execution_terminal_quantities(event) {
+        return None;
+    }
+    let strategy_id = event
+        .strategy_profile_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty() && value.len() <= 512)?;
+    let strategy_version = event.strategy_profile_version.filter(|value| *value > 0)?;
+    let execution_id = event
+        .execution_profile_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty() && value.len() <= 512)?;
+    let execution_version = event.execution_profile_version.filter(|value| *value > 0)?;
+    let opportunity_id = event
+        .opportunity_id
+        .as_deref()
+        .filter(|value| !value.trim().is_empty() && value.len() <= 512)?;
+    let cohort_key = format!(
+        "strategy:{strategy_id}@{strategy_version}|execution:{execution_id}@{execution_version}"
+    );
+    use sha2::Digest;
+    let identity = format!("execution-opportunity:v1:{cohort_key}:{opportunity_id}");
+    let opportunity_marker = format!(
+        "execution-opportunity:v1:{:x}",
+        sha2::Sha256::digest(identity.as_bytes())
+    );
+    Some((cohort_key, opportunity_marker))
+}
+
+fn valid_execution_terminal_quantities(event: &ExecutionOutcomeEvent) -> bool {
+    let (Some(requested), Some(filled)) = (event.requested_quantity, event.filled_quantity) else {
+        return false;
+    };
+    if !requested.is_finite()
+        || requested <= 0.0
+        || !filled.is_finite()
+        || filled < 0.0
+        || filled > requested
+        || !event.fill_rate.is_finite()
+        || !(0.0..=1.0).contains(&event.fill_rate)
+        || (event.fill_rate - filled / requested).abs() > 1e-9
+    {
+        return false;
+    }
+    let signed_matches = match (event.side.as_deref(), event.signed_filled_quantity) {
+        (Some("buy"), Some(signed)) => signed.is_finite() && (signed - filled).abs() <= 1e-9,
+        (Some("sell"), Some(signed)) => signed.is_finite() && (signed + filled).abs() <= 1e-9,
+        _ => false,
+    };
+    let terminal_matches = match event.terminal_status {
+        Some(strategy::ExecutionTerminalStatus::Filled) => filled == requested && event.filled,
+        Some(strategy::ExecutionTerminalStatus::PartiallyFilled) => {
+            filled > 0.0 && filled < requested && event.filled
+        }
+        Some(strategy::ExecutionTerminalStatus::NoFill) => filled == 0.0 && !event.filled,
+        Some(strategy::ExecutionTerminalStatus::Unknown) | None => false,
+    };
+    signed_matches && terminal_matches
+}
+
+fn record_execution_cohort_coverage(
+    state: &mut LearningState,
+    cohort_key: &str,
+    event: &ExecutionOutcomeEvent,
+) {
+    if !state.execution_outcome_cohorts.contains_key(cohort_key)
+        && state.execution_outcome_cohorts.len() >= MAX_EXECUTION_OUTCOME_COHORTS
+    {
+        state.execution_outcome_cohorts_overflowed = true;
+        return;
+    }
+    let cohort = state
+        .execution_outcome_cohorts
+        .entry(cohort_key.to_owned())
+        .or_default();
+    let summary = &mut cohort.summary;
+    summary.opportunities = summary.opportunities.saturating_add(1);
+    if event.terminal_status == Some(strategy::ExecutionTerminalStatus::Filled)
+        || event.terminal_status == Some(strategy::ExecutionTerminalStatus::PartiallyFilled)
+    {
+        summary.filled_opportunities = summary.filled_opportunities.saturating_add(1);
+    } else if event.terminal_status == Some(strategy::ExecutionTerminalStatus::NoFill) {
+        summary.unfilled_opportunities = summary.unfilled_opportunities.saturating_add(1);
+    }
+    match event.horizon_status {
+        Some(strategy::ExecutionOutcomeHorizonStatus::Complete)
+            if valid_execution_horizon_marks(event) =>
+        {
+            summary.horizon_complete = summary.horizon_complete.saturating_add(1);
+        }
+        _ => {
+            summary.horizon_unavailable = summary.horizon_unavailable.saturating_add(1);
+        }
+    }
+    if event.fee_data_complete == Some(true) {
+        summary.fee_complete = summary.fee_complete.saturating_add(1);
+    } else {
+        summary.unknown_fee_evidence = summary.unknown_fee_evidence.saturating_add(1);
+    }
+    if event.cost_data_complete == Some(true) {
+        summary.cost_complete = summary.cost_complete.saturating_add(1);
+    } else {
+        summary.unknown_cost_evidence = summary.unknown_cost_evidence.saturating_add(1);
+    }
+    if event.after_cost_status == Some(strategy::ExecutionAfterCostStatus::Complete)
+        && event.fee_data_complete == Some(true)
+        && event.cost_data_complete == Some(true)
+    {
+        // No quote-currency after-cost return is currently in the event
+        // contract. Never count flags alone as a return observation.
+        summary.unknown_outcome_metric = summary.unknown_outcome_metric.saturating_add(1);
+    } else if event.after_cost_status == Some(strategy::ExecutionAfterCostStatus::UnknownOutcomeMetric)
+    {
+        summary.unknown_outcome_metric = summary.unknown_outcome_metric.saturating_add(1);
+    }
+    summary.effective_n = summary.complete_after_cost as f64;
+    summary.standard_error_quote = None;
+    summary.confidence_interval_95_quote = None;
+    summary.uncertainty_status = if summary.complete_after_cost == 0 {
+        "no_complete_after_cost_samples".to_owned()
+    } else {
+        "after_cost_return_series_unavailable".to_owned()
+    };
+}
+
+fn valid_execution_horizon_marks(event: &ExecutionOutcomeEvent) -> bool {
+    let (Some(decision), Some(outcome)) = (event.decision_mark.as_ref(), event.outcome_mark.as_ref())
+    else {
+        return false;
+    };
+    let valid = |mark: &strategy::ExecutionMarketMark| {
+        mark.source_system == "paper_exchange.market_data_cache"
+            && !mark.symbol.trim().is_empty()
+            && mark.symbol.len() <= 64
+            && mark.quote_timestamp_ms > 0
+            && mark.bid.is_finite()
+            && mark.bid > 0.0
+            && mark.ask.is_finite()
+            && mark.ask >= mark.bid
+            && !mark.source_epoch.trim().is_empty()
+            && mark.source_cursor > 0
+            && mark.source_record_id
+                == format!(
+                    "paper-book:v1:{}:{}:{}",
+                    mark.source_epoch, mark.symbol, mark.source_cursor
+                )
+    };
+    valid(decision)
+        && valid(outcome)
+        && decision.symbol == outcome.symbol
+        && decision.source_epoch == outcome.source_epoch
+        && outcome.source_cursor > decision.source_cursor
+        && decision
+            .quote_timestamp_ms
+            .checked_add(5_000)
+            .is_some_and(|target| {
+                outcome.quote_timestamp_ms >= target
+                    && outcome.quote_timestamp_ms <= target.saturating_add(4_000)
+            })
+}
+
+fn eligible_execution_outcome(_event: &ExecutionOutcomeEvent) -> bool {
+    // The current producer contract has no authoritative per-order
+    // quote-currency fee total or distinct actual/missed/avoided net outcome.
+    // Marks and completeness flags alone cannot be promoted into a return.
+    false
 }
 
 pub(super) fn decayed_execution_stat(
@@ -362,6 +574,8 @@ pub(super) fn learned_schedule_threshold(request: &ExecutionLearningRequest) -> 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
 
     fn request() -> ExecutionLearningRequest {
         ExecutionLearningRequest {
@@ -393,6 +607,80 @@ mod tests {
         }
     }
 
+    // This fixture intentionally has no fee or after-cost outcome evidence.
+    // It verifies coverage reporting and fail-closed aggregation only.
+    fn unknown_fee_event(event_id: &str, opportunity_id: &str) -> ExecutionOutcomeEvent {
+        let observed_at_ms = now_ms();
+        let source_mark = |quote_timestamp_ms, source_cursor| strategy::ExecutionMarketMark {
+            symbol: "BTC-USDT".into(),
+            quote_timestamp_ms,
+            bid: 49_999.0,
+            ask: 50_001.0,
+            source_system: "paper_exchange.market_data_cache".into(),
+            source_epoch: "paper-epoch-1".into(),
+            source_cursor,
+            source_record_id: format!("paper-book:v1:paper-epoch-1:BTC-USDT:{source_cursor}"),
+        };
+        ExecutionOutcomeEvent {
+            event_id: event_id.into(),
+            observed_at_ms,
+            context: "ctx:P0".into(),
+            order_type: "Limit".into(),
+            filled: true,
+            fill_rate: 0.5,
+            cost_notional: 0.0,
+            all_in_cost_notional_bps: 0.0,
+            opportunity_id: Some(opportunity_id.into()),
+            strategy_profile_id: Some("strategy-profile-1".into()),
+            strategy_profile_version: Some(4),
+            execution_profile_id: Some("execution-profile-1".into()),
+            execution_profile_version: Some(2),
+            source_quote_id: None,
+            source_quote_timestamp_ms: None,
+            fee_data_complete: None,
+            cost_data_complete: None,
+            requested_quantity: Some(2.0),
+            filled_quantity: Some(1.0),
+            side: Some("buy".into()),
+            signed_filled_quantity: Some(1.0),
+            terminal_status: Some(strategy::ExecutionTerminalStatus::PartiallyFilled),
+            horizon_ms: Some(5_000),
+            horizon_status: Some(strategy::ExecutionOutcomeHorizonStatus::Complete),
+            decision_mark: Some(source_mark(observed_at_ms.saturating_sub(10_000), 10)),
+            outcome_mark: Some(source_mark(observed_at_ms.saturating_sub(5_000), 12)),
+            after_cost_status: Some(strategy::ExecutionAfterCostStatus::UnknownFeeEvidence),
+            per_fill_fee_evidence: Vec::new(),
+        }
+    }
+
+    async fn post_outcome(path: &std::path::Path, event: serde_json::Value) -> StatusCode {
+        let response = crate::router(path.to_path_buf())
+            .unwrap()
+            .oneshot(
+                Request::post("/execution-outcomes")
+                    .header("content-type", "application/json")
+                    .body(Body::from(serde_json::to_vec(&event).unwrap()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        response.status()
+    }
+
+    fn route_test_path(label: &str) -> std::path::PathBuf {
+        std::env::temp_dir().join(format!(
+            "learning-execution-outcome-{label}-{}-{}.sqlite",
+            std::process::id(),
+            now_ms()
+        ))
+    }
+
+    fn remove_route_test_db(path: &std::path::Path) {
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
     #[test]
     fn execution_stat_decay_and_aggregation_preserve_recent_counts() {
         let decayed = decayed_execution_stat(stat(20, 10, 12.0, 100.0, 300.0), 0);
@@ -410,6 +698,109 @@ mod tests {
         assert_eq!(total.samples, 10);
         assert_eq!(total.filled_samples, 5);
         assert_eq!(total.cost_notional, 30.0);
+    }
+
+    #[test]
+    fn unavailable_fee_and_after_cost_contracts_are_never_eligible() {
+        let event = unknown_fee_event("unknown-fees", "opportunity-1");
+        assert!(!eligible_execution_outcome(&event));
+
+        let mut unknown = event.clone();
+        unknown.source_quote_id = None;
+        unknown.fee_data_complete = None;
+        assert!(!eligible_execution_outcome(&unknown));
+        let mut legacy_zero = event.clone();
+        legacy_zero.opportunity_id = None;
+        legacy_zero.fee_data_complete = None;
+        legacy_zero.cost_data_complete = None;
+        legacy_zero.cost_notional = 0.0;
+        legacy_zero.all_in_cost_notional_bps = 0.0;
+        assert!(!eligible_execution_outcome(&legacy_zero));
+
+        let mut malformed = event.clone();
+        malformed.terminal_status = Some(strategy::ExecutionTerminalStatus::Filled);
+        assert!(!eligible_execution_outcome(&malformed));
+        let mut wrong_epoch = event.clone();
+        wrong_epoch.outcome_mark.as_mut().unwrap().source_epoch = "paper-epoch-2".into();
+        wrong_epoch.outcome_mark.as_mut().unwrap().source_record_id =
+            "paper-book:v1:paper-epoch-2:BTC-USDT:12".into();
+        assert!(!eligible_execution_outcome(&wrong_epoch));
+        let mut late = event.clone();
+        late.outcome_mark.as_mut().unwrap().quote_timestamp_ms += 4_001;
+        assert!(!eligible_execution_outcome(&late));
+        let mut partial_mismatch = event;
+        partial_mismatch.fill_rate = 1.0;
+        assert!(!eligible_execution_outcome(&partial_mismatch));
+    }
+
+    #[tokio::test]
+    async fn execution_outcome_route_deduplicates_ineligible_rows_and_preserves_legacy_stats() {
+        let path = route_test_path("legacy");
+        let mut state = LearningState::default();
+        state
+            .execution_learning
+            .insert("legacy-snapshot:exec:Limit".into(), stat(12, 8, 10.0, 50.0, 75.0));
+        persist(&path, &state).unwrap();
+
+        let legacy = serde_json::json!({
+            "event_id": "legacy-event",
+            "observed_at_ms": now_ms(),
+            "context": "ctx:P0",
+            "order_type": "Limit",
+            "filled": false,
+            "fill_rate": 0.0,
+            "cost_notional": 0.0,
+            "all_in_cost_notional_bps": 0.0
+        });
+        assert_eq!(post_outcome(&path, legacy.clone()).await, StatusCode::NO_CONTENT);
+        assert_eq!(post_outcome(&path, legacy).await, StatusCode::NO_CONTENT);
+
+        let recovered = load_state(&path).unwrap();
+        assert_eq!(recovered.execution_learning["legacy-snapshot:exec:Limit"].samples, 12);
+        assert!(!recovered.execution_learning.contains_key("ctx:P0:exec:Limit"));
+        assert!(recovered.seen_execution_event_ids.contains("legacy-event"));
+        remove_route_test_db(&path);
+    }
+
+    #[tokio::test]
+    async fn execution_outcome_route_reports_exact_cohort_coverage_without_fake_returns() {
+        let path = route_test_path("boundary");
+        let mut unknown = serde_json::to_value(unknown_fee_event("unknown-event", "opp-1")).unwrap();
+        unknown["fee_data_complete"] = serde_json::Value::Null;
+        assert_eq!(post_outcome(&path, unknown).await, StatusCode::NO_CONTENT);
+
+        let mut malformed = serde_json::to_value(unknown_fee_event("malformed-event", "opp-2")).unwrap();
+        malformed["filled_quantity"] = serde_json::json!(3.0);
+        assert_eq!(post_outcome(&path, malformed).await, StatusCode::NO_CONTENT);
+
+        let mut partial = serde_json::to_value(unknown_fee_event("partial-event", "opp-3")).unwrap();
+        partial["cost_data_complete"] = serde_json::Value::Bool(false);
+        assert_eq!(post_outcome(&path, partial).await, StatusCode::NO_CONTENT);
+
+        let mut duplicate_opportunity = serde_json::to_value(
+            unknown_fee_event("duplicate-opportunity-event", "opp-1"),
+        )
+        .unwrap();
+        duplicate_opportunity["order_type"] = serde_json::json!("Market");
+        assert_eq!(post_outcome(&path, duplicate_opportunity).await, StatusCode::NO_CONTENT);
+        let recovered = load_state(&path).unwrap();
+        assert!(recovered.execution_learning.is_empty());
+        let cohort = &recovered.execution_outcome_cohorts[
+            "strategy:strategy-profile-1@4|execution:execution-profile-1@2"
+        ].summary;
+        assert_eq!(cohort.opportunities, 2);
+        assert_eq!(cohort.horizon_complete, 2);
+        assert_eq!(cohort.unknown_fee_evidence, 2);
+        assert_eq!(cohort.complete_after_cost, 0);
+        assert_eq!(cohort.effective_n, 0.0);
+        assert_eq!(cohort.standard_error_quote, None);
+        assert_eq!(cohort.confidence_interval_95_quote, None);
+        assert_eq!(cohort.uncertainty_status, "no_complete_after_cost_samples");
+        assert!(recovered.seen_execution_event_ids.contains("unknown-event"));
+        assert!(recovered.seen_execution_event_ids.contains("malformed-event"));
+        assert!(recovered.seen_execution_event_ids.contains("partial-event"));
+        assert!(recovered.seen_execution_event_ids.contains("duplicate-opportunity-event"));
+        remove_route_test_db(&path);
     }
 
     #[test]

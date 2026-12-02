@@ -11,7 +11,15 @@ async fn submit_order(
     State(store): State<Arc<PositionStore>>,
     Json(request): Json<NewOrder>,
 ) -> Result<Json<OrderResponse>, (StatusCode, String)> {
-    submit_order_inner(store, request, None).await
+    let mut response = submit_order_inner(store, request, None).await?;
+    attach_exact_settled_fee_evidence(&mut response.fill_evidence).await;
+    response.unknown_fee_fills = response
+        .fill_evidence
+        .iter()
+        .filter(|fill| !fill.fee_known)
+        .count();
+    response.fee_complete = response.unknown_fee_fills == 0;
+    Ok(response)
 }
 
 // The test route exercises the same handler and durable ledger path as the
@@ -307,6 +315,7 @@ async fn submit_order_inner(
             paper_exchange_fee_schedule_version: source_evidence.fee_schedule_version,
             paper_exchange_fee_order_class: source_evidence.fee_order_class,
             paper_exchange_fee_schedule_evidence: source_evidence.fee_schedule_evidence,
+            paper_exchange_settled_execution_evidence: None,
             symbol: symbol.clone(),
             side: request.side.clone(),
             quantity,
@@ -619,6 +628,7 @@ mod order_ledger_contention_tests {
             trade_index: StdMutex::new(LedgerTradeIndex::default()),
             realized_pnl_cache: StdMutex::new(None),
             market_marks: StdRwLock::new(HashMap::new()),
+            execution_market_marks: StdRwLock::new(HashMap::new()),
             market_mark_pollers: StdMutex::new(HashSet::new()),
             vwap_runs: Mutex::new(HashMap::new()),
             #[cfg(feature = "test-support")]

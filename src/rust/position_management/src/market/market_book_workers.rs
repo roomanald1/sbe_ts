@@ -28,8 +28,12 @@ async fn expire_orders_loop(store: Arc<PositionStore>) {
 }
 
 async fn barrier_order_loop(store: Arc<PositionStore>) {
+    let mut market_updates = store.state_updates.subscribe();
     loop {
-        tokio::time::sleep(Duration::from_millis(500)).await;
+        tokio::select! {
+            _ = market_updates.recv() => {},
+            _ = tokio::time::sleep(Duration::from_millis(500)) => {},
+        }
         let barriers = store
             .ledger
             .lock()
@@ -42,7 +46,7 @@ async fn barrier_order_loop(store: Arc<PositionStore>) {
         if barriers.is_empty() {
             continue;
         }
-        let marks = store.market_marks_snapshot();
+        let marks = store.execution_market_marks_snapshot();
         let Ok(now) = store.now_ms() else {
             continue;
         };
@@ -65,6 +69,10 @@ async fn barrier_order_loop(store: Arc<PositionStore>) {
                 continue;
             };
             let mut effective_barrier = barrier.clone();
+            // New trigger prices are bound to the exact source quote that
+            // produced them. Until this cache has consumed that quote, retain
+            // the earliest unsupported adjustment's prior protective level.
+            effective_barrier.trigger_price = supported_trigger_price(&barrier, mark);
             if barrier.trailing_amount.is_some() || barrier.trailing_percent.is_some() {
                 let prior = barrier.extreme_price.unwrap_or(current);
                 let favorable = if matches!(barrier.side, TradeSide::Sell) {
@@ -122,9 +130,16 @@ async fn barrier_order_loop(store: Arc<PositionStore>) {
                 // authoritative current ledger value while holding the same
                 // mutex used by the adjustment route and matcher.
                 let current_barrier = &ledger.barrier_orders[index];
+                let Some(current_mark) = store.execution_market_mark(&barrier.symbol) else {
+                    continue;
+                };
+                if !same_mark_observation(mark, &current_mark) {
+                    continue;
+                }
+                let current_threshold = supported_trigger_price(current_barrier, &current_mark);
                 let current_threshold_reached = match &current_barrier.trigger_direction {
-                    BarrierDirection::Above => current >= current_barrier.trigger_price,
-                    BarrierDirection::Below => current <= current_barrier.trigger_price,
+                    BarrierDirection::Above => current >= current_threshold,
+                    BarrierDirection::Below => current <= current_threshold,
                 };
                 if !current_threshold_reached {
                     continue;
@@ -270,5 +285,167 @@ async fn barrier_order_loop(store: Arc<PositionStore>) {
                 );
             }
         }
+    }
+}
+
+fn same_mark_observation(left: &MarketMark, right: &MarketMark) -> bool {
+    left.source_epoch == right.source_epoch
+        && left.source_cursor == right.source_cursor
+        && left.source_record_id == right.source_record_id
+        && left.updated_at_ms == right.updated_at_ms
+        && left.bid == right.bid
+        && left.ask == right.ask
+}
+
+fn supported_trigger_price(barrier: &BarrierOrder, mark: &MarketMark) -> f64 {
+    for adjustment in &barrier.trigger_adjustments {
+        let lineage = (
+            adjustment.observed_source_epoch.as_deref(),
+            adjustment.observed_source_cursor,
+            adjustment.observed_source_record_id.as_deref(),
+            adjustment.observed_source_timestamp_ms,
+        );
+        match lineage {
+            (None, None, None, None) => continue, // legacy behavior
+            (Some(epoch), Some(cursor), Some(record_id), Some(timestamp))
+                if !epoch.is_empty()
+                    && epoch
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"-_.:".contains(&byte))
+                    && !record_id.is_empty()
+                    && cursor > 0
+                    && timestamp > 0 =>
+            {
+                let supported = if mark.source_epoch.as_deref() == Some(epoch) {
+                    mark.source_cursor
+                        .is_some_and(|candidate| candidate >= cursor)
+                } else {
+                    mark.updated_at_ms > timestamp
+                };
+                if !supported {
+                    return adjustment.expected_trigger_price;
+                }
+                let expected_mark_id = mark.source_epoch.as_deref().zip(mark.source_cursor).map(
+                    |(mark_epoch, mark_cursor)| {
+                        format!(
+                            "paper-book:v1:{mark_epoch}:{}:{mark_cursor}",
+                            barrier.symbol
+                        )
+                    },
+                );
+                if record_id != format!("paper-book:v1:{epoch}:{}:{cursor}", barrier.symbol)
+                    || mark.symbol.as_deref() != Some(barrier.symbol.as_str())
+                    || mark.source_system.as_deref() != Some("paper_exchange.market_data_cache")
+                    || mark.source_record_id.as_deref() != expected_mark_id.as_deref()
+                    || expected_mark_id.is_none()
+                    || mark.source_epoch.as_deref().is_none_or(str::is_empty)
+                    || mark.source_cursor.is_none_or(|cursor| cursor == 0)
+                    || mark.updated_at_ms == 0
+                {
+                    return adjustment.expected_trigger_price;
+                }
+            }
+            _ => return adjustment.expected_trigger_price,
+        }
+    }
+    barrier.trigger_price
+}
+
+#[cfg(test)]
+mod barrier_lineage_tests {
+    use super::*;
+
+    fn barrier(adjustment: serde_json::Value) -> BarrierOrder {
+        serde_json::from_value(serde_json::json!({
+            "id":"b", "symbol":"BTC-USDT", "side":"sell", "quantity":1.0,
+            "remaining_quantity":1.0, "filled_quantity":0.0, "trigger_price":95.0,
+            "trigger_direction":"below", "created_at":1, "status":"armed",
+            "trigger_adjustments":[adjustment]
+        }))
+        .unwrap()
+    }
+
+    fn adjustment(epoch: &str, cursor: u64, timestamp: u64) -> serde_json::Value {
+        serde_json::json!({
+            "request_id":"r", "barrier_id":"b", "symbol":"BTC-USDT", "side":"sell",
+            "quantity":1.0, "parent_order_id":null, "lifecycle_trade_id":null,
+            "profile_id":"p", "profile_version":1, "policy_source":"p",
+            "reason":"trailing-stop", "target_net_return_percent":0.0,
+            "expected_trigger_price":90.0, "new_trigger_price":95.0,
+            "observed_source_epoch":epoch, "observed_source_cursor":cursor,
+            "observed_source_record_id":format!("paper-book:v1:{epoch}:BTC-USDT:{cursor}"),
+            "observed_source_timestamp_ms":timestamp
+        })
+    }
+
+    fn mark(epoch: &str, cursor: u64, timestamp: u64) -> MarketMark {
+        serde_json::from_value(serde_json::json!({
+            "updated_at_ms":timestamp, "bid":89.0, "ask":90.0,
+            "symbol":"BTC-USDT", "source_system":"paper_exchange.market_data_cache",
+            "source_epoch":epoch, "source_cursor":cursor,
+            "source_record_id":format!("paper-book:v1:{epoch}:BTC-USDT:{cursor}")
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn adjustment_threshold_waits_for_source_cursor_or_new_epoch_timestamp() {
+        let barrier = barrier(adjustment("e1", 12, 100));
+        let mut pending_mark = mark("e1", 11, 101);
+        pending_mark.bid = Some(92.0);
+        assert_eq!(supported_trigger_price(&barrier, &pending_mark), 90.0);
+        assert!(!(pending_mark.bid.unwrap() <= supported_trigger_price(&barrier, &pending_mark)));
+        pending_mark.bid = Some(89.0);
+        assert!(pending_mark.bid.unwrap() <= supported_trigger_price(&barrier, &pending_mark));
+        assert_eq!(
+            supported_trigger_price(&barrier, &mark("e1", 12, 100)),
+            95.0
+        );
+        assert_eq!(supported_trigger_price(&barrier, &mark("e1", 13, 99)), 95.0);
+        assert_eq!(supported_trigger_price(&barrier, &mark("e2", 1, 100)), 90.0);
+        assert_eq!(supported_trigger_price(&barrier, &mark("e2", 1, 101)), 95.0);
+    }
+
+    #[test]
+    fn claim_snapshot_comparison_rejects_changed_mark_identity_time_or_price() {
+        let snapshot = mark("e1", 12, 100);
+        assert!(same_mark_observation(&snapshot, &mark("e1", 12, 100)));
+        assert!(!same_mark_observation(&snapshot, &mark("e1", 13, 101)));
+        let mut changed_price = mark("e1", 12, 100);
+        changed_price.bid = Some(88.0);
+        assert!(!same_mark_observation(&snapshot, &changed_price));
+    }
+
+    #[test]
+    fn absent_legacy_lineage_preserves_threshold_and_partial_lineage_fails_closed() {
+        let legacy = barrier(serde_json::json!({
+            "request_id":"r", "barrier_id":"b", "symbol":"BTC-USDT", "side":"sell",
+            "quantity":1.0, "parent_order_id":null, "lifecycle_trade_id":null,
+            "profile_id":"p", "profile_version":1, "policy_source":"p",
+            "reason":"trailing-stop", "target_net_return_percent":0.0,
+            "expected_trigger_price":90.0, "new_trigger_price":95.0
+        }));
+        assert_eq!(supported_trigger_price(&legacy, &mark("e1", 1, 1)), 95.0);
+        let mut partial = adjustment("e1", 12, 100);
+        partial
+            .as_object_mut()
+            .unwrap()
+            .remove("observed_source_cursor");
+        assert_eq!(
+            supported_trigger_price(&barrier(partial), &mark("e1", 99, 200)),
+            90.0
+        );
+    }
+
+    #[test]
+    fn barrier_without_adjustments_keeps_initial_emergency_trigger() {
+        let barrier: BarrierOrder = serde_json::from_value(serde_json::json!({
+            "id":"emergency", "symbol":"BTC-USDT", "side":"sell", "quantity":1.0,
+            "remaining_quantity":1.0, "filled_quantity":0.0, "trigger_price":87.5,
+            "trigger_direction":"below", "created_at":1, "status":"armed"
+        }))
+        .unwrap();
+        assert!(barrier.trigger_adjustments.is_empty());
+        assert_eq!(supported_trigger_price(&barrier, &mark("e1", 1, 100)), 87.5);
     }
 }

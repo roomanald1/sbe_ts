@@ -118,6 +118,11 @@ struct PositionTrade {
     paper_exchange_fee_order_class: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     paper_exchange_fee_schedule_evidence: Option<serde_json::Value>,
+    /// Exact-ID settled execution receipt, attached to API response clones only.
+    /// The durable ledger retains its match identity and is revalidated against
+    /// Paper Exchange whenever an execution response is read.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paper_exchange_settled_execution_evidence: Option<serde_json::Value>,
     symbol: String,
     side: TradeSide,
     quantity: f64,
@@ -193,6 +198,8 @@ struct PositionTradeWire {
     paper_exchange_fee_order_class: Option<String>,
     #[serde(default)]
     paper_exchange_fee_schedule_evidence: Option<serde_json::Value>,
+    #[serde(default)]
+    paper_exchange_settled_execution_evidence: Option<serde_json::Value>,
     symbol: String,
     side: TradeSide,
     quantity: f64,
@@ -260,6 +267,7 @@ impl<'de> Deserialize<'de> for PositionTrade {
             paper_exchange_fee_schedule_version: wire.paper_exchange_fee_schedule_version,
             paper_exchange_fee_order_class: wire.paper_exchange_fee_order_class,
             paper_exchange_fee_schedule_evidence: wire.paper_exchange_fee_schedule_evidence,
+            paper_exchange_settled_execution_evidence: wire.paper_exchange_settled_execution_evidence,
             symbol: wire.symbol,
             side: wire.side,
             quantity: wire.quantity,
@@ -821,6 +829,15 @@ struct TriggerAdjustmentRecord {
     target_net_return_percent: f64,
     expected_trigger_price: f64,
     new_trigger_price: f64,
+    /// Optional source quote binding. All fields absent identifies a legacy row.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_source_epoch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_source_cursor: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_source_record_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    observed_source_timestamp_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]

@@ -3,7 +3,6 @@ import assert from 'node:assert/strict';
 import { BehaviorSubject } from 'rxjs';
 import { AutoTraderModel } from './AutoTraderModel';
 import { AutoTraderOutcomesModel } from './AutoTraderOutcomesModel';
-import { MarketLiquidityModel } from './MarketLiquidityModel';
 import { OrderManagerModel } from './OrderManagerModel';
 import { PnlModel } from './PnlModel';
 import { PriceChangeChartModel } from './PriceChangeChartModel';
@@ -124,46 +123,6 @@ function feedConnection() {
   } as unknown as Connection;
   return { connection, bookFeeds, closes };
 }
-
-describe('MarketLiquidityModel', () => {
-  it('surfaces feed errors and releases both feed subscriptions on stop', () => {
-    const mock = feedConnection();
-    const tradeFeeds: Array<{
-      key: string;
-      symbol: string;
-      data: BehaviorSubject<unknown | undefined>;
-      error: BehaviorSubject<string | undefined>;
-    }> = [];
-    const connection = {
-      ...mock.connection,
-      openTrades(key: string, symbol: string) {
-        const feed = {
-          key,
-          symbol,
-          data: new BehaviorSubject<unknown | undefined>(undefined),
-          error: new BehaviorSubject<string | undefined>(undefined),
-        };
-        tradeFeeds.push(feed);
-        return feed;
-      },
-      closeTrades(key: string) {
-        mock.closes.push(key);
-      },
-    } as unknown as Connection;
-    const model = new MarketLiquidityModel({
-      symbol: 'BTC-USDT',
-      connection,
-      streamKey: 'liq',
-    });
-    model.start();
-    mock.bookFeeds[0].error.next('book feed down');
-    assert.equal(model.state$.value.error, 'book feed down');
-    tradeFeeds[0].error.next('trade feed down');
-    assert.equal(model.state$.value.error, 'trade feed down');
-    model.stop();
-    assert.deepEqual(mock.closes.sort(), ['liq:book', 'liq:trades']);
-  });
-});
 
 describe('OrderManagerModel', () => {
   it('loads orders, derives prices, and reports server errors', async () => {
