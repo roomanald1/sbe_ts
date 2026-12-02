@@ -1,5 +1,7 @@
 use crate::Strategy;
-use crate::core::{StrategyDecision, StrategyParameterKey};
+use crate::core::{
+    StrategyDecision, StrategyParameterKey, StructureAttribution, StructureAttributionContext,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
@@ -59,6 +61,8 @@ pub struct StructureReversalProjection {
     pub observed_at_ms: Option<u64>,
     pub level: Option<f64>,
     pub sweep_extreme: Option<f64>,
+    pub target_level: Option<f64>,
+    pub atr_at_sweep: Option<f64>,
     pub penetration_atr: Option<f64>,
     pub occurred_at_ms: Option<u64>,
     pub detected_at_ms: Option<u64>,
@@ -100,6 +104,173 @@ pub struct StructureContinuationProjection {
     pub variant_id: Option<String>,
     pub parameters_sha256: Option<String>,
     pub parameters: Option<BTreeMap<String, f64>>,
+}
+
+impl StructureReversalProjection {
+    /// Convert only a complete source-issued detector occurrence into typed
+    /// attribution. Legacy or unverified projections remain unknown.
+    pub fn source_attribution(
+        &self,
+        market_regime: Option<&str>,
+        horizon_seconds: Option<u64>,
+    ) -> Option<StructureAttribution> {
+        source_structure_attribution(
+            &self.detector_id,
+            &self.result,
+            &self.availability,
+            &self.market_stream_status,
+            self.opportunity_cluster_id.as_deref(),
+            self.catalogue_id.as_deref(),
+            self.opportunity_identity_version,
+            self.detector_version.as_deref(),
+            self.variant_id.as_deref(),
+            self.parameters_sha256.as_deref(),
+            self.parameters.as_ref(),
+            StructureAttributionContext {
+                timeframe: Some(format!("{}ms", self.timeframe_ms)),
+                direction: self
+                    .direction
+                    .as_deref()
+                    .filter(|value| matches!(*value, "bullish" | "bearish"))
+                    .map(str::to_owned),
+                market_regime: market_regime
+                    .filter(|value| matches!(*value, "range" | "trend" | "volatile" | "mixed"))
+                    .map(str::to_owned),
+                horizon_seconds,
+                level: self.level,
+                sweep_extreme: self.sweep_extreme,
+                target_level: self.target_level,
+                atr_at_sweep: self.atr_at_sweep,
+                penetration_atr: self.penetration_atr,
+                occurred_at_ms: self.occurred_at_ms,
+                detected_at_ms: self.detected_at_ms,
+                confirmed_at_ms: self.confirmed_at_ms,
+                expiry_at_ms: self.expiry_at_ms,
+                confirmation_bars: self.confirmation_bars,
+                scout_arm_evidence: None,
+            },
+        )
+    }
+}
+
+impl StructureContinuationProjection {
+    /// Continuation equivalent of `StructureReversalProjection::source_attribution`.
+    pub fn source_attribution(
+        &self,
+        market_regime: Option<&str>,
+        horizon_seconds: Option<u64>,
+    ) -> Option<StructureAttribution> {
+        source_structure_attribution(
+            &self.detector_id,
+            &self.result,
+            &self.availability,
+            &self.market_stream_status,
+            self.opportunity_cluster_id.as_deref(),
+            self.catalogue_id.as_deref(),
+            self.opportunity_identity_version,
+            self.detector_version.as_deref(),
+            self.variant_id.as_deref(),
+            self.parameters_sha256.as_deref(),
+            self.parameters.as_ref(),
+            StructureAttributionContext {
+                timeframe: Some(format!("{}ms", self.timeframe_ms)),
+                direction: self
+                    .direction
+                    .as_deref()
+                    .filter(|value| matches!(*value, "bullish" | "bearish"))
+                    .map(str::to_owned),
+                market_regime: market_regime
+                    .filter(|value| matches!(*value, "range" | "trend" | "volatile" | "mixed"))
+                    .map(str::to_owned),
+                horizon_seconds,
+                ..Default::default()
+            },
+        )
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn source_structure_attribution(
+    detector_id: &str,
+    result: &str,
+    availability: &str,
+    market_stream_status: &str,
+    opportunity_cluster_id: Option<&str>,
+    catalogue_id: Option<&str>,
+    identity_version: Option<u16>,
+    detector_version: Option<&str>,
+    variant_id: Option<&str>,
+    parameters_sha256: Option<&str>,
+    parameters: Option<&BTreeMap<String, f64>>,
+    context: StructureAttributionContext,
+) -> Option<StructureAttribution> {
+    let (
+        Some(opportunity_cluster_id),
+        Some(catalogue_id),
+        Some(detector_version),
+        Some(variant_id),
+        Some(parameters_sha256),
+        Some(parameters),
+    ) = (
+        opportunity_cluster_id,
+        catalogue_id,
+        detector_version,
+        variant_id,
+        parameters_sha256,
+        parameters,
+    )
+    else {
+        return None;
+    };
+    if result != "match"
+        || availability != "available"
+        || market_stream_status != "continuous"
+        || identity_version != Some(1)
+        || detector_id != detector_version
+        || crate::structure_catalogue::structure_catalogue_id_for_detector(detector_version)
+            != Some(catalogue_id)
+        || crate::structure_catalogue::structure_catalogue_capability(catalogue_id)
+            != Some(crate::structure_catalogue::StructureCatalogueCapability::Supported)
+        || opportunity_cluster_id.len() != 36
+        || !opportunity_cluster_id.starts_with("op1-")
+        || !opportunity_cluster_id[4..]
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        || variant_id.trim().is_empty()
+        || variant_id.len() > 128
+        || context.timeframe.as_deref().is_none_or(str::is_empty)
+        || context.timeframe.as_deref() == Some("0ms")
+        || !matches!(context.direction.as_deref(), Some("bullish" | "bearish"))
+        || parameters.is_empty()
+        || parameters.len() > 64
+        || parameters
+            .iter()
+            .any(|(key, value)| key.trim().is_empty() || key.len() > 128 || !value.is_finite())
+        || parameters_sha256.len() != 64
+        || !parameters_sha256
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        || StructureAttribution::parameters_sha256_for(parameters).strip_prefix("sha256:")
+            != Some(parameters_sha256)
+    {
+        return None;
+    }
+    if !context.is_valid() {
+        return None;
+    }
+    let attribution = StructureAttribution {
+        schema_version: StructureAttribution::SCHEMA_VERSION.to_owned(),
+        catalogue_id: catalogue_id.to_owned(),
+        detector_id: detector_id.to_owned(),
+        detector_version: detector_version.to_owned(),
+        variant_id: variant_id.to_owned(),
+        parameters_sha256: format!("sha256:{parameters_sha256}"),
+        parameters: Some(parameters.clone()),
+        opportunity_cluster_id: opportunity_cluster_id.to_owned(),
+        arm_role: "context".to_owned(),
+        context: Some(context),
+    };
+    attribution.is_valid().then_some(attribution)
 }
 
 /// Return the canonical regime attached to a signal, deriving it from the
@@ -1108,6 +1279,8 @@ mod structure_projection_contract_tests {
                 "observed_at_ms": 1_800_000_000_123_u64,
                 "level": 100.0,
                 "sweep_extreme": 101.0,
+                "target_level": 90.0,
+                "atr_at_sweep": 2.0,
                 "penetration_atr": 0.2,
                 "occurred_at_ms": 1_800_000_000_000_u64,
                 "detected_at_ms": 1_800_000_000_020_u64,
@@ -1168,7 +1341,13 @@ mod structure_projection_contract_tests {
         );
         assert_eq!(serialized["candle_reversals"][0]["level"], 100.0);
         assert_eq!(serialized["candle_reversals"][0]["sweep_extreme"], 101.0);
+        assert_eq!(serialized["candle_reversals"][0]["target_level"], 90.0);
+        assert_eq!(serialized["candle_reversals"][0]["atr_at_sweep"], 2.0);
         assert_eq!(serialized["candle_reversals"][0]["penetration_atr"], 0.2);
+        assert_eq!(
+            scout_candidate_signal.candle_reversals[0].target_level,
+            Some(90.0)
+        );
         assert_eq!(
             serialized["candle_reversals"][0]["occurred_at_ms"],
             1_800_000_000_000_u64
@@ -1193,14 +1372,23 @@ mod structure_projection_contract_tests {
             "op1-test-fixture-01"
         );
         assert_eq!(serialized["candle_reversals"][0]["catalogue_id"], "REV-SFP");
-        assert_eq!(serialized["candle_reversals"][0]["opportunity_identity_version"], 1);
-        assert_eq!(serialized["candle_reversals"][0]["detector_version"], "REV-SFP:v1");
+        assert_eq!(
+            serialized["candle_reversals"][0]["opportunity_identity_version"],
+            1
+        );
+        assert_eq!(
+            serialized["candle_reversals"][0]["detector_version"],
+            "REV-SFP:v1"
+        );
         assert_eq!(serialized["candle_reversals"][0]["variant_id"], "default");
         assert_eq!(
             serialized["candle_reversals"][0]["parameters_sha256"],
             "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
         );
-        assert_eq!(serialized["candle_reversals"][0]["parameters"]["lookback_bars"], 20.0);
+        assert_eq!(
+            serialized["candle_reversals"][0]["parameters"]["lookback_bars"],
+            20.0
+        );
         assert!(serialized["candle_reversals"][1]["opportunity_cluster_id"].is_null());
         assert!(serialized["candle_reversals"][1]["level"].is_null());
         assert!(serialized["candle_reversals"][1]["penetration_atr"].is_null());

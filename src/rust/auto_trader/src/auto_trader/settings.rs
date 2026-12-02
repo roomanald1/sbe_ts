@@ -144,6 +144,8 @@ struct Settings {
     learned_profiles: BTreeMap<String, strategy::StrategyProfile>,
     #[serde(default)]
     learned_exit_protection_policies: BTreeMap<String, strategy::LearnedExitProtectionPolicy>,
+    #[serde(default)]
+    learned_structure_policies: BTreeMap<String, strategy::LearnedStructurePolicy>,
     /// Read-only exit candidate assessments are retained separately from
     /// validated policies and never drive an entry or position update.
     #[serde(default)]
@@ -459,6 +461,7 @@ impl Default for Settings {
             registered_profile_ids: BTreeSet::new(),
             learned_profiles: BTreeMap::new(),
             learned_exit_protection_policies: BTreeMap::new(),
+            learned_structure_policies: BTreeMap::new(),
             learned_exit_policy_assessments: BTreeMap::new(),
             learned_walk_forward_evidence: BTreeMap::new(),
             learned_context_thresholds: BTreeMap::new(),

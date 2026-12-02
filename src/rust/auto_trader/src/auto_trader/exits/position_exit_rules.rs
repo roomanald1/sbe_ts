@@ -679,10 +679,29 @@ async fn evaluate_position_exit(
         )
     };
     let stop_loss_percent = position.stop_loss_percent.unwrap_or(stop_loss_percent);
-    let (take_profit_percent, take_profit_source) =
+    let structural_take_profit_percent = validated_rev_sfp_policy_anchor(&position, "take_profit")
+        .map(|target_price| {
+            net_exit_return_fraction(&position, target_price, profit_exit_fee_rate) * 100.0
+        })
+        .filter(|value| value.is_finite());
+    let (fallback_take_profit_percent, fallback_take_profit_source) =
         position_take_profit_candidate(&position, configured_take_profit_percent);
+    let (take_profit_percent, take_profit_source, structural_policy_target) =
+        if let Some(target_percent) = structural_take_profit_percent {
+            (
+                target_percent,
+                "validated_rev_sfp_structure_policy",
+                true,
+            )
+        } else {
+            (
+                fallback_take_profit_percent,
+                fallback_take_profit_source,
+                false,
+            )
+        };
     let learned_exit_policy = position_uses_learned_exit_policy(&position);
-    let take_profit_percent = if learned_exit_policy {
+    let take_profit_percent = if learned_exit_policy || structural_policy_target {
         take_profit_percent
     } else {
         confidence_adjusted_take_profit_percent(
@@ -691,7 +710,7 @@ async fn evaluate_position_exit(
             stop_loss_percent,
         )
     };
-    let take_profit_percent = if learned_exit_policy {
+    let take_profit_percent = if learned_exit_policy || structural_policy_target {
         take_profit_percent
     } else {
         age_adjusted_take_profit_percent(

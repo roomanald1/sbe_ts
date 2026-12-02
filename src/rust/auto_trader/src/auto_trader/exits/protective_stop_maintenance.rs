@@ -81,6 +81,40 @@ struct ProfileTriggerOverride {
     profile_version: u64,
 }
 
+fn absolute_stop_anchor_within_initial_risk(
+    position: &TraderPosition,
+    trigger_price: f64,
+) -> bool {
+    let Some(authorized_risk) = position
+        .initial_risk_reference
+        .as_ref()
+        .filter(|risk| risk.schema_version == 1 && risk.status == "complete")
+        .and_then(|risk| risk.quote_amount)
+        .filter(|amount| amount.is_finite() && *amount > 0.0)
+    else {
+        return false;
+    };
+    let quantity = position.quantity.abs();
+    let entry_price = position.average_entry_price;
+    if !quantity.is_finite()
+        || quantity <= 0.0
+        || !entry_price.is_finite()
+        || entry_price <= 0.0
+        || !trigger_price.is_finite()
+        || trigger_price <= 0.0
+    {
+        return false;
+    }
+    let is_protective = if position.quantity > 0.0 {
+        trigger_price < entry_price
+    } else {
+        trigger_price > entry_price
+    };
+    let gross_risk = quantity * (entry_price - trigger_price).abs();
+    let tolerance = (authorized_risk * 1e-9).max(1e-9);
+    is_protective && gross_risk.is_finite() && gross_risk <= authorized_risk + tolerance
+}
+
 fn profile_protective_barrier_target_return_percent(
     position: &TraderPosition,
 ) -> Option<ProfileProtectionTarget> {
@@ -149,11 +183,50 @@ fn profile_trigger_override(
     position: &TraderPosition,
     target: ProfileProtectionTarget,
 ) -> Option<ProfileTriggerOverride> {
-    let trigger_price =
-        protective_barrier_trigger_for_net_return(position, target.net_return_percent)?;
     let provenance = position.exit_parameter_provenance.as_ref()?;
     let profile_id = provenance["profile_id"].as_str()?.to_owned();
     let profile_version = provenance["profile_version"].as_u64()?;
+    if target.reason == "initial-stop-floor"
+        && provenance["stop_loss"]["source"].as_str()
+            == Some("validated_rev_sfp_structure_policy")
+        && provenance["structure_policy_application"]["status"].as_str() == Some("applied")
+    {
+        let reference = serde_json::from_value::<strategy::StructurePolicyReference>(
+            provenance["structure_policy_application"]["policy_reference"].clone(),
+        )
+        .ok()?;
+        let lifecycle = position.lifecycle_identity.as_ref()?;
+        if lifecycle.structure_policy_reference.as_ref() != Some(&reference)
+            || lifecycle.profile_id.as_deref() != Some(profile_id.as_str())
+            || lifecycle.profile_version != Some(profile_version)
+        {
+            return None;
+        }
+        if provenance["structure_policy_application"]["catalogue_id"].as_str()
+            != Some("REV-SFP")
+        {
+            return None;
+        }
+        let trigger_price = validated_rev_sfp_policy_anchor(position, "stop_loss")?;
+        if !absolute_stop_anchor_within_initial_risk(position, trigger_price) {
+            return None;
+        }
+        let target_net_return_percent = net_exit_return_fraction(
+            position,
+            trigger_price,
+            position_exit_fee_rate(position, false),
+        ) * 100.0;
+        return Some(ProfileTriggerOverride {
+            trigger_price,
+            target_net_return_percent,
+            reason: target.reason,
+            policy_source: "validated_rev_sfp_structure_policy_absolute_stop_anchor".into(),
+            profile_id,
+            profile_version,
+        });
+    }
+    let trigger_price =
+        protective_barrier_trigger_for_net_return(position, target.net_return_percent)?;
     let source_key = if target.reason == "trailing-stop" {
         "trailing_protection"
     } else {
@@ -887,6 +960,28 @@ mod profile_protective_barrier_adjustment_tests {
             strategy: Some(strategy.to_owned()),
             ..TraderPosition::default()
         }
+    }
+
+    #[test]
+    fn absolute_stop_anchor_respects_fill_based_initial_risk_for_both_sides() {
+        let mut long = position(2.0, "live-momentum");
+        long.initial_risk_reference = Some(InitialRiskReference {
+            schema_version: 1,
+            quote_amount: Some(5.0),
+            status: "complete".into(),
+            ..InitialRiskReference::default()
+        });
+        assert!(absolute_stop_anchor_within_initial_risk(&long, 98.0));
+        assert!(!absolute_stop_anchor_within_initial_risk(&long, 97.0));
+        assert!(!absolute_stop_anchor_within_initial_risk(&long, 101.0));
+
+        let mut short = position(-2.0, "live-momentum");
+        short.initial_risk_reference = long.initial_risk_reference.clone();
+        assert!(absolute_stop_anchor_within_initial_risk(&short, 102.0));
+        assert!(!absolute_stop_anchor_within_initial_risk(&short, 103.0));
+        assert!(!absolute_stop_anchor_within_initial_risk(&short, 99.0));
+        short.initial_risk_reference.as_mut().unwrap().status = "incomplete".into();
+        assert!(!absolute_stop_anchor_within_initial_risk(&short, 102.0));
     }
 
     #[test]

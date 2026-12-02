@@ -226,14 +226,14 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
         if variant["structure_policy_reference"].is_object() {
             pair["candidate"]["structure_policy_reference"] =
                 variant["structure_policy_reference"].clone();
-            pair["structure_policy_reference"] =
-                variant["structure_policy_reference"].clone();
+            pair["structure_policy_reference"] = variant["structure_policy_reference"].clone();
         }
         pair["structure_attribution"] = variant["structure_attribution"].clone();
-        pair["structure_evidence_disposition"] = json!(variant
-            ["structure_evidence_disposition"]
-            .as_str()
-            .unwrap_or("untested"));
+        pair["structure_evidence_disposition"] = json!(
+            variant["structure_evidence_disposition"]
+                .as_str()
+                .unwrap_or("untested")
+        );
         pair["sourceEventIds"] = json!([baseline["source_event_id"], variant["source_event_id"]]);
         pair["baselineSourceEventId"] = baseline["source_event_id"].clone();
         pair["candidateSourceEventId"] = variant["source_event_id"].clone();
@@ -429,7 +429,13 @@ fn structure_policy_assessments(pairs: &[Value], run_id: &str) -> (Value, bool) 
     const MAX_ASSESSMENTS: usize = 2_048;
     let mut grouped = BTreeMap::<
         String,
-        (Value, BTreeMap<String, (bool, Option<f64>)>, BTreeSet<String>, u64),
+        (
+            Value,
+            BTreeMap<String, (bool, Option<f64>)>,
+            BTreeSet<String>,
+            u64,
+            BTreeMap<String, strategy::StructureScoutArmEvidence>,
+        ),
     >::new();
     for pair in pairs {
         let attribution = pair["candidate"]["structure_attribution"]
@@ -439,22 +445,46 @@ fn structure_policy_assessments(pairs: &[Value], run_id: &str) -> (Value, bool) 
         let Some(cluster) = attribution["opportunity_cluster_id"].as_str() else {
             continue;
         };
-        let (Some(catalogue_id), Some(detector_id), Some(detector_version), Some(variant_id), Some(parameters_hash)) = (
+        let (
+            Some(catalogue_id),
+            Some(detector_id),
+            Some(detector_version),
+            Some(variant_id),
+            Some(parameters_hash),
+        ) = (
             attribution["catalogue_id"].as_str(),
             attribution["detector_id"].as_str(),
             attribution["detector_version"].as_str(),
             attribution["variant_id"].as_str(),
             attribution["parameters_sha256"].as_str(),
-        ) else {
+        )
+        else {
             continue;
         };
         let profile_id = pair["candidate"]["profile_id"].as_str().unwrap_or_default();
-        let profile_version = pair["candidate"]["profile_version"].as_u64().unwrap_or_default();
+        let profile_version = pair["candidate"]["profile_version"]
+            .as_u64()
+            .unwrap_or_default();
         if profile_id.is_empty() || profile_version == 0 {
             continue;
         }
-        let Ok(parameters) = serde_json::from_value::<Option<BTreeMap<String, f64>>>(attribution["parameters"].clone()) else { continue };
-        let Ok(context) = serde_json::from_value::<Option<strategy::StructureAttributionContext>>(attribution["context"].clone()) else { continue };
+        let Ok(parameters) = serde_json::from_value::<Option<BTreeMap<String, f64>>>(
+            attribution["parameters"].clone(),
+        ) else {
+            continue;
+        };
+        let Ok(context) = serde_json::from_value::<Option<strategy::StructureAttributionContext>>(
+            attribution["context"].clone(),
+        ) else {
+            continue;
+        };
+        let arm_evidence = context
+            .as_ref()
+            .and_then(|context| context.scout_arm_evidence.clone())
+            .filter(strategy::StructureScoutArmEvidence::is_valid);
+        // Exact geometry remains on paired opportunity outcomes; policy
+        // grouping uses only reusable timeframe/direction/regime/horizon.
+        let context = context.map(|context| context.policy_scope());
         let identity_value = strategy::StructurePolicyIdentity {
             schema_version: strategy::StructurePolicyIdentity::SCHEMA_VERSION.into(),
             catalogue_id: catalogue_id.to_owned(),
@@ -481,24 +511,46 @@ fn structure_policy_assessments(pairs: &[Value], run_id: &str) -> (Value, bool) 
             "identity":identity,
         });
         let key = serde_json::to_string(&key_value).unwrap_or_default();
-        let entry = grouped
-            .entry(key)
-            .or_insert_with(|| (key_value, BTreeMap::new(), BTreeSet::new(), 0));
+        let entry = grouped.entry(key).or_insert_with(|| {
+            (
+                key_value,
+                BTreeMap::new(),
+                BTreeSet::new(),
+                0,
+                BTreeMap::new(),
+            )
+        });
+        if let Some(arm_evidence) = arm_evidence {
+            entry
+                .4
+                .entry(arm_evidence.arm_id.clone())
+                .or_insert(arm_evidence);
+        }
         // A cluster contributes once; incomplete cost evidence cannot be
         // counted as a complete observation for uncertainty calculations.
         let delta = pair["net_return_delta_percent"].as_f64();
-        let complete_observation = pair["cost_status"] == "complete_for_both_arms" && delta.is_some();
+        let complete_observation =
+            pair["cost_status"] == "complete_for_both_arms" && delta.is_some();
         let cluster_observation = entry.1.entry(cluster.to_owned()).or_insert((false, None));
         if complete_observation && !cluster_observation.0 {
             *cluster_observation = (true, delta);
         }
-        for source_event_id in pair["sourceEventIds"].as_array().into_iter().flatten().filter_map(Value::as_str) {
-            if entry.2.len() < 256 { entry.2.insert(source_event_id.to_owned()); }
+        for source_event_id in pair["sourceEventIds"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+        {
+            if entry.2.len() < 256 {
+                entry.2.insert(source_event_id.to_owned());
+            }
         }
-        entry.3 = entry.3.max(pair["evaluated_timestamp_ms"].as_u64().unwrap_or_default());
+        entry.3 = entry
+            .3
+            .max(pair["evaluated_timestamp_ms"].as_u64().unwrap_or_default());
     }
     let truncated = grouped.len() > MAX_ASSESSMENTS;
-    let assessments = grouped.into_values().take(MAX_ASSESSMENTS).map(|(key, clusters, source_event_ids, as_of_ms)| {
+    let assessments = grouped.into_values().take(MAX_ASSESSMENTS).map(|(key, clusters, source_event_ids, as_of_ms, arm_evidence)| {
         let values = clusters.values().filter_map(|(complete, delta)| (*complete).then_some(*delta).flatten()).collect::<Vec<_>>();
         let mean = (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64);
         let variance = (values.len() > 1).then(|| {
@@ -506,12 +558,28 @@ fn structure_policy_assessments(pairs: &[Value], run_id: &str) -> (Value, bool) 
             values.iter().map(|value| (value - mean).powi(2)).sum::<f64>() / (values.len() - 1) as f64
         });
         let identity = key["identity"].clone();
+        let is_rev_sfp = identity["catalogue_id"] == "REV-SFP";
         let disposition = if values.len() < 2 { "incomplete" } else if mean.unwrap_or_default() > 0.0 { "positive" } else if mean.unwrap_or_default() < 0.0 { "negative" } else { "incomplete" };
         let mut blockers = vec!["not_independently_certified".to_owned()];
+        if is_rev_sfp {
+            // Paired Scout replay supplies descriptive net-cost observations,
+            // not the independent verifier result or the entry/exit
+            // alternatives required to publish a policy. Keep baseline active
+            // until those source contracts are present.
+            blockers.push("independent_strict_validator_reference_missing".into());
+            blockers.push("strict_certificate_source_lineage_missing".into());
+            blockers.push("paired_entry_timing_alternative_evidence_missing".into());
+            blockers.push("stop_target_trailing_alternative_evidence_missing".into());
+            blockers.push("candidate_policy_not_selected_baseline_preserved".into());
+            blockers.push("policy_rejected_not_selected".into());
+        }
         if clusters.values().any(|(complete, _)| !complete) { blockers.push("incomplete_cost_clusters_present".into()); }
         if identity["parameters"].is_null() { blockers.push("detector_parameters_unverified_hash_only".into()); }
         if source_event_ids.len() == 256 { blockers.push("source_event_ids_may_be_truncated".into()); }
-        json!({
+        if arm_evidence.values().any(|arm| arm.status == "untested") {
+            blockers.push("structural_alternative_arm_unscored".into());
+        }
+        let mut assessment = json!({
             "symbol":key["symbol"], "strategy":key["strategy"],
             "profile_id":key["profile_id"], "profile_version":key["profile_version"],
             "direction":key["direction"], "market_regime":key["market_regime"],
@@ -525,8 +593,17 @@ fn structure_policy_assessments(pairs: &[Value], run_id: &str) -> (Value, bool) 
             "uncertainty_status":if variance.is_some(){"nominal_independent_unadjusted"}else{"insufficient_complete_clusters"},
             "evidence_run_id":run_id, "source_certificate_id":null,
             "source_certificate_hash":null, "source_event_ids":source_event_ids,
+            "alternative_arm_evidence":arm_evidence.into_values().take(64).collect::<Vec<_>>(),
             "blockers":blockers, "as_of_ms":as_of_ms
-        })
+        });
+        if is_rev_sfp {
+            assessment["policy_status"] = json!("rejected_not_selected");
+            assessment["publication_eligible"] = json!(false);
+            assessment["selected"] = json!(false);
+            assessment["baseline_preserved"] = json!(true);
+            assessment["qualified_policy_reference"] = Value::Null;
+        }
+        assessment
     }).collect::<Vec<_>>();
     (json!(assessments), truncated)
 }
@@ -593,11 +670,17 @@ fn structure_catalogue_coverage(pairs: &[Value]) -> Value {
                 .map(|(disposition, _)| *disposition)
                 .collect::<Vec<_>>();
             let pair_count = disposition_counts.values().copied().sum::<u64>();
-            let capability = strategy::structure_catalogue::structure_catalogue_capability(entry.id);
+            let capability =
+                strategy::structure_catalogue::structure_catalogue_capability(entry.id);
             let current_disposition = if observed.is_empty() {
                 match capability {
-                    Some(strategy::structure_catalogue::StructureCatalogueCapability::Unsupported) => "unsupported",
-                    Some(strategy::structure_catalogue::StructureCatalogueCapability::Supported) | None => "untested",
+                    Some(
+                        strategy::structure_catalogue::StructureCatalogueCapability::Unsupported,
+                    ) => "unsupported",
+                    Some(
+                        strategy::structure_catalogue::StructureCatalogueCapability::Supported,
+                    )
+                    | None => "untested",
                 }
             } else if observed.len() == 1 {
                 observed[0]
@@ -605,13 +688,20 @@ fn structure_catalogue_coverage(pairs: &[Value]) -> Value {
                 "mixed"
             };
             let capability_label = match capability {
-                Some(strategy::structure_catalogue::StructureCatalogueCapability::Supported) => "supported",
-                Some(strategy::structure_catalogue::StructureCatalogueCapability::Unsupported) => "unsupported",
+                Some(strategy::structure_catalogue::StructureCatalogueCapability::Supported) => {
+                    "supported"
+                }
+                Some(strategy::structure_catalogue::StructureCatalogueCapability::Unsupported) => {
+                    "unsupported"
+                }
                 None => "unknown",
             };
             let gap_reason = (pair_count == 0).then_some(match capability {
-                Some(strategy::structure_catalogue::StructureCatalogueCapability::Unsupported) => "detector_not_implemented",
-                Some(strategy::structure_catalogue::StructureCatalogueCapability::Supported) | None => "no_attributed_structure_pair_observed",
+                Some(strategy::structure_catalogue::StructureCatalogueCapability::Unsupported) => {
+                    "detector_not_implemented"
+                }
+                Some(strategy::structure_catalogue::StructureCatalogueCapability::Supported)
+                | None => "no_attributed_structure_pair_observed",
             });
             json!({
                 "catalogue_id":entry.id,
@@ -2395,17 +2485,25 @@ pub(super) fn build_portfolio_rolling_origin_folds(
             return unavailable("portfolio_daily_returns_malformed_or_unaligned");
         }
         let days = candidate.keys().copied().collect::<Vec<_>>();
-        if expected_days.as_ref().is_some_and(|expected| expected != &days) {
+        if expected_days
+            .as_ref()
+            .is_some_and(|expected| expected != &days)
+        {
             return unavailable("portfolio_scope_days_not_aligned");
         }
         expected_days.get_or_insert(days);
     }
     let days = expected_days.expect("nonempty scopes establish portfolio days");
-    if days.windows(2).any(|pair| pair[1] != pair[0].saturating_add(1)) {
+    if days
+        .windows(2)
+        .any(|pair| pair[1] != pair[0].saturating_add(1))
+    {
         return unavailable("portfolio_daily_returns_gapped");
     }
     let mut folds = build_rolling_origin_folds_with_days(
-        replay["pairedObservations"].as_array().map_or(&[], Vec::as_slice),
+        replay["pairedObservations"]
+            .as_array()
+            .map_or(&[], Vec::as_slice),
         config,
         Some(days),
     );
@@ -3424,6 +3522,24 @@ mod tests {
                     "structure_evidence_disposition":"positive"
                 }
             }),
+            json!({
+                "candidate": {
+                    "structure_attribution":{"catalogue_id":"REV-SFP"},
+                    "structure_evidence_disposition":"stale"
+                }
+            }),
+            json!({
+                "candidate": {
+                    "structure_attribution":{"catalogue_id":"REV-SFP"},
+                    "structure_evidence_disposition":"mismatched"
+                }
+            }),
+            json!({
+                "candidate": {
+                    "structure_attribution":{"catalogue_id":"REV-SFP"},
+                    "structure_evidence_disposition":"untested"
+                }
+            }),
         ]);
         let catalogue = coverage["catalogue"].as_array().unwrap();
         assert_eq!(coverage["registry_count"], 52);
@@ -3434,10 +3550,16 @@ mod tests {
                 .find(|entry| entry["catalogue_id"] == id)
                 .unwrap()
         };
-        assert_eq!(find("REV-SFP")["disposition"], "negative");
+        assert_eq!(find("REV-SFP")["disposition"], "mixed");
+        assert_eq!(find("REV-SFP")["disposition_counts"]["stale"], 1);
+        assert_eq!(find("REV-SFP")["disposition_counts"]["mismatched"], 1);
+        assert_eq!(find("REV-SFP")["disposition_counts"]["untested"], 1);
         assert_eq!(find("REV-SFP")["acquisition_capability"], "supported");
         assert_eq!(find("HARM-GARTLEY")["disposition"], "unsupported");
-        assert_eq!(find("HARM-GARTLEY")["acquisition_capability"], "unsupported");
+        assert_eq!(
+            find("HARM-GARTLEY")["acquisition_capability"],
+            "unsupported"
+        );
         assert_eq!(
             find("HARM-BAT")["acquisition_gap_reason"],
             "detector_not_implemented"
@@ -3453,31 +3575,62 @@ mod tests {
 
     #[test]
     fn structure_policy_assessments_use_unique_complete_cost_clusters() {
-        let attribution = |cluster: &str| json!({
-            "schema_version":"structure_attribution:v1", "catalogue_id":"REV-SFP",
-            "detector_id":"sfp", "detector_version":"1", "variant_id":"default",
-            "parameters_sha256":"sha256:fa33c6d5a4642c823229277068012ffa8a572e887153942876f06d33b9a0527c",
-            "parameters":{"lookback":3.0}, "opportunity_cluster_id":cluster,
-            "arm_role":"candidate", "context":{"timeframe":"5m"}
-        });
-        let pair = |cluster: &str, delta: f64, event_time| json!({
-            "candidate":{"structure_attribution":attribution(cluster),"profile_id":"p1","profile_version":2},
-            "symbol":"BTC-USDT","strategy":"momentum","direction":"long",
-            "market_regime":"trend","horizon_seconds":300,"net_return_delta_percent":delta,
-            "cost_status":"complete_for_both_arms","evaluated_timestamp_ms":event_time,
-            "sourceEventIds":[format!("candidate-{cluster}"),format!("baseline-{cluster}")]
-        });
-        let (assessments, truncated) = structure_policy_assessments(&[
-            pair("cluster-1", 0.3, 10),
-            pair("cluster-1", 0.3, 11),
-            pair("cluster-2", 0.1, 12),
+        let attribution = |cluster: &str| {
             json!({
-                "candidate":{"structure_attribution":attribution("cluster-3"),"profile_id":"p1","profile_version":2},
+                "schema_version":"structure_attribution:v1", "catalogue_id":"REV-SFP",
+                "detector_id":"sfp", "detector_version":"1", "variant_id":"default",
+                "parameters_sha256":"sha256:fa33c6d5a4642c823229277068012ffa8a572e887153942876f06d33b9a0527c",
+                "parameters":{"lookback":3.0}, "opportunity_cluster_id":cluster,
+                "arm_role":"candidate", "context":{"timeframe":"5m",
+                    "scout_arm_evidence":{
+                        "schema_version":1,"request_id":"rev-sfp-trial:v1:request-1",
+                        "comparison_id":"rev-sfp-comparison:v1:comparison-1",
+                        "arm_id":"rev-sfp-arm:stop-buffer-005","arm_role":"context",
+                        "hypothesis":"sweep_extreme_plus_0_05_atr_stop",
+                        "status":"untested","stop_anchor":"sweep_extreme",
+                        "stop_price":99.0,"stop_buffer_atr":0.05,
+                        "target_anchor":"confirmed_opposing_swing","target_price":105.0,
+                        "source_quote_path_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                        "quote_fx_path_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+                        "modeled_cost_status":"per_arm_exit_fee_schedule_unavailable",
+                        "counterfactual_path":{
+                            "status":"no_trigger","observation_window_complete":true,
+                            "fallback":"unchanged_baseline","trigger_kind":null,
+                            "executable_side":null,"trigger_timestamp_ms":null,
+                            "trigger_quote_price":null,"source_record_id":null,
+                            "observation_end_timestamp_ms":1200,"reason":null
+                        },
+                        "blockers":["market_depth_and_fill_evidence_unavailable"]
+                    }}
+            })
+        };
+        let pair = |cluster: &str, delta: f64, event_time| {
+            json!({
+                "candidate":{"structure_attribution":attribution(cluster),"profile_id":"p1","profile_version":2},
                 "symbol":"BTC-USDT","strategy":"momentum","direction":"long",
-                "market_regime":"trend","horizon_seconds":300,
-                "cost_status":"one_or_both_arms_missing_cost_breakdown","evaluated_timestamp_ms":13
-            }),
-        ], "run-1");
+                "market_regime":"trend","horizon_seconds":300,"net_return_delta_percent":delta,
+                "cost_status":"complete_for_both_arms","evaluated_timestamp_ms":event_time,
+                "sourceEventIds":[format!("candidate-{cluster}"),format!("baseline-{cluster}")]
+            })
+        };
+        let mut second_geometry = pair("cluster-2", 0.1, 12);
+        second_geometry["candidate"]["structure_attribution"]["context"]["level"] = json!(104.2);
+        second_geometry["candidate"]["structure_attribution"]["context"]["sweep_extreme"] =
+            json!(105.0);
+        let (assessments, truncated) = structure_policy_assessments(
+            &[
+                pair("cluster-1", 0.3, 10),
+                pair("cluster-1", 0.3, 11),
+                second_geometry,
+                json!({
+                    "candidate":{"structure_attribution":attribution("cluster-3"),"profile_id":"p1","profile_version":2},
+                    "symbol":"BTC-USDT","strategy":"momentum","direction":"long",
+                    "market_regime":"trend","horizon_seconds":300,
+                    "cost_status":"one_or_both_arms_missing_cost_breakdown","evaluated_timestamp_ms":13
+                }),
+            ],
+            "run-1",
+        );
         assert!(!truncated);
         assert_eq!(assessments.as_array().unwrap().len(), 1);
         let assessment = &assessments[0];
@@ -3487,9 +3640,103 @@ mod tests {
         assert_eq!(assessment["paired_net_delta_mean_percent"], 0.2);
         assert_eq!(assessment["disposition"], "positive");
         assert_eq!(assessment["source_certificate_id"], Value::Null);
+        assert_eq!(assessment["source_certificate_hash"], Value::Null);
+        assert_eq!(assessment["policy_status"], "rejected_not_selected");
+        assert_eq!(assessment["publication_eligible"], false);
+        assert_eq!(assessment["selected"], false);
+        assert_eq!(assessment["baseline_preserved"], true);
+        assert_eq!(assessment["qualified_policy_reference"], Value::Null);
+        assert_eq!(
+            assessment["alternative_arm_evidence"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            assessment["alternative_arm_evidence"][0]["status"],
+            "untested"
+        );
+        assert_eq!(
+            assessment["alternative_arm_evidence"][0]["stop_buffer_atr"],
+            0.05
+        );
+        assert_eq!(
+            assessment["alternative_arm_evidence"][0]["counterfactual_path"]["status"],
+            "no_trigger"
+        );
         assert_eq!(assessment["evidence_run_id"], "run-1");
         assert_eq!(assessment["source_event_ids"].as_array().unwrap().len(), 4);
-        assert!(assessment["blockers"].as_array().unwrap().iter().any(|b| b == "not_independently_certified"));
+        let blockers = assessment["blockers"].as_array().unwrap();
+        assert!(blockers.iter().any(|b| b == "not_independently_certified"));
+        assert!(
+            blockers
+                .iter()
+                .any(|b| b == "independent_strict_validator_reference_missing")
+        );
+        assert!(
+            blockers
+                .iter()
+                .any(|b| b == "strict_certificate_source_lineage_missing")
+        );
+        assert!(
+            blockers
+                .iter()
+                .any(|b| b == "paired_entry_timing_alternative_evidence_missing")
+        );
+        assert!(
+            blockers
+                .iter()
+                .any(|b| b == "stop_target_trailing_alternative_evidence_missing")
+        );
+        assert!(
+            blockers
+                .iter()
+                .any(|b| b == "candidate_policy_not_selected_baseline_preserved")
+        );
+        assert!(blockers.iter().any(|b| b == "policy_rejected_not_selected"));
+        assert!(
+            blockers
+                .iter()
+                .any(|b| b == "structural_alternative_arm_unscored")
+        );
+    }
+
+    #[test]
+    fn rev_sfp_negative_candidate_keeps_baseline_and_is_not_selected() {
+        let attribution = |cluster: &str| {
+            json!({
+                "schema_version":"structure_attribution:v1", "catalogue_id":"REV-SFP",
+                "detector_id":"sfp", "detector_version":"1", "variant_id":"default",
+                "parameters_sha256":"sha256:fa33c6d5a4642c823229277068012ffa8a572e887153942876f06d33b9a0527c",
+                "parameters":{"lookback":3.0}, "opportunity_cluster_id":cluster,
+                "arm_role":"candidate", "context":{"timeframe":"5m"}
+            })
+        };
+        let pair = |cluster: &str, delta: f64| {
+            json!({
+                "candidate":{"structure_attribution":attribution(cluster),"profile_id":"p1","profile_version":2},
+                "symbol":"BTC-USDT","strategy":"momentum","direction":"long",
+                "market_regime":"trend","horizon_seconds":300,"net_return_delta_percent":delta,
+                "cost_status":"complete_for_both_arms","sourceEventIds":[format!("candidate-{cluster}"),format!("baseline-{cluster}")]
+            })
+        };
+        let (assessments, _) = structure_policy_assessments(
+            &[pair("cluster-1", -0.2), pair("cluster-2", -0.1)],
+            "run-negative",
+        );
+        let assessment = &assessments[0];
+        assert_eq!(assessment["disposition"], "negative");
+        assert_eq!(assessment["policy_status"], "rejected_not_selected");
+        assert_eq!(assessment["selected"], false);
+        assert_eq!(assessment["baseline_preserved"], true);
+        assert!(
+            assessment["blockers"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|b| b == "policy_rejected_not_selected")
+        );
     }
 
     fn scout_cash_identity_fixture() -> (Value, Value, Value) {
@@ -4413,7 +4660,13 @@ mod tests {
         mismatched_opportunity["outcomes"][1]["opportunity_id"] = json!("opportunity-2");
         let rejected_pair = build_paired_return_stream(&mismatched_opportunity, &searches);
         assert_eq!(rejected_pair["coverage"]["matchedPairs"], 0);
-        assert_eq!(rejected_pair["pairedObservations"].as_array().unwrap().len(), 0);
+        assert_eq!(
+            rejected_pair["pairedObservations"]
+                .as_array()
+                .unwrap()
+                .len(),
+            0
+        );
         let candidate_row =
             &stream["alignedUtcPeriodRows"][0]["opportunityGroups"][0]["candidateReturnRows"][0];
         assert_eq!(
@@ -4868,19 +5121,23 @@ mod tests {
     fn production_rolling_origin_boundaries_require_complete_aligned_portfolio_days() {
         const DAY_MS: u64 = 86_400_000;
         let daily = (0..80_u64)
-            .map(|day| json!({
-                "utcDay":day,
-                "portfolioReturnPercent":0.01,
-            }))
+            .map(|day| {
+                json!({
+                    "utcDay":day,
+                    "portfolioReturnPercent":0.01,
+                })
+            })
             .collect::<Vec<_>>();
         let pairs = (30..80_u64)
-            .map(|day| json!({
-                "pair_id":format!("pair-{day}"),
-                "utc_day":day,
-                "signal_timestamp_ms":day * DAY_MS + 1,
-                "evaluated_timestamp_ms":(day + 1) * DAY_MS,
-                "label_window_end_timestamp_ms":(day + 1) * DAY_MS,
-            }))
+            .map(|day| {
+                json!({
+                    "pair_id":format!("pair-{day}"),
+                    "utc_day":day,
+                    "signal_timestamp_ms":day * DAY_MS + 1,
+                    "evaluated_timestamp_ms":(day + 1) * DAY_MS,
+                    "label_window_end_timestamp_ms":(day + 1) * DAY_MS,
+                })
+            })
             .collect::<Vec<_>>();
         let portfolio = json!({
             "status":"complete",

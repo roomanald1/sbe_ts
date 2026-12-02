@@ -26,15 +26,16 @@ struct FeedDailyCandleResponse {
     candles: BTreeMap<String, Vec<FeedDailyCandle>>,
 }
 
-pub async fn daily_candles(
-    symbols: &str,
-) -> Result<BTreeMap<String, Vec<crate::InsightDailyBar>>> {
+pub async fn daily_candles(symbols: &str) -> Result<BTreeMap<String, Vec<crate::InsightDailyBar>>> {
     let symbols = symbols
         .split(',')
         .filter(|symbol| !symbol.is_empty())
         .map(str::to_owned)
         .collect::<Vec<_>>();
-    ensure!(!symbols.is_empty(), "at least one daily candle symbol is required");
+    ensure!(
+        !symbols.is_empty(),
+        "at least one daily candle symbol is required"
+    );
     let url = std::env::var("FEED_HANDLERS_RSOCKET_URL")
         .unwrap_or_else(|_| "ws://127.0.0.1:10001".to_owned());
     let request = strategy::ScoutCoordinatorRouteCommand {
@@ -56,13 +57,26 @@ pub async fn daily_candles(
     )
     .await
     .context("FeedHandlers daily candle request failed")?;
-    ensure!(response.status == 200, "FeedHandlers daily candle route returned status {}", response.status);
+    ensure!(
+        response.status == 200,
+        "FeedHandlers daily candle route returned status {}",
+        response.status
+    );
     let envelope: FeedDailyCandleResponse = serde_json::from_value(response.body)
         .context("invalid FeedHandlers daily candle response")?;
     let captured_at = now_ms();
-    ensure!(envelope.schema_version == 1, "unsupported daily candle schema");
-    ensure!(envelope.source == "binance_spot_rest", "unexpected daily candle source");
-    ensure!(envelope.interval == "1d", "unexpected daily candle interval");
+    ensure!(
+        envelope.schema_version == 1,
+        "unsupported daily candle schema"
+    );
+    ensure!(
+        envelope.source == "binance_spot_rest",
+        "unexpected daily candle source"
+    );
+    ensure!(
+        envelope.interval == "1d",
+        "unexpected daily candle interval"
+    );
     ensure!(
         envelope.fetched_at_ms <= captured_at
             && captured_at.saturating_sub(envelope.fetched_at_ms) <= 301_000,
@@ -71,10 +85,9 @@ pub async fn daily_candles(
 
     let mut output = BTreeMap::new();
     for symbol in symbols {
-        let bars = envelope
-            .candles
-            .get(&symbol)
-            .with_context(|| format!("FeedHandlers omitted requested daily candles for {symbol}"))?;
+        let bars = envelope.candles.get(&symbol).with_context(|| {
+            format!("FeedHandlers omitted requested daily candles for {symbol}")
+        })?;
         let mut previous_close_time = None;
         let mut daily_bars = Vec::with_capacity(bars.len());
         for bar in bars {

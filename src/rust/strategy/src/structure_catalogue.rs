@@ -268,6 +268,24 @@ pub fn structure_catalogue_capability(id: &str) -> Option<StructureCatalogueCapa
     })
 }
 
+/// Exact producer detector-version to catalogue mapping. Unknown detector
+/// versions remain unmapped instead of inheriting a nearby catalogue label.
+pub fn structure_catalogue_id_for_detector(detector_version: &str) -> Option<&'static str> {
+    Some(match detector_version {
+        "REV-2BAR:v1" => "REV-2BAR",
+        "REV-3BAR:v1" => "REV-3BAR",
+        "REV-PIN:v1" => "REV-PIN",
+        "REV-OUTSIDE:v1" => "REV-OUTSIDE",
+        "REV-TWEEZER:v1" => "REV-TWEEZER",
+        "REV-SFP:v1" => "REV-SFP",
+        "CONT-IB:v1" => "CONT-IB",
+        "CONT-NR4:v1" => "CONT-NR4",
+        "NR7:v1" => "NR7",
+        "CONT-SQUEEZE:v1" => "CONT-SQUEEZE",
+        _ => return None,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -297,10 +315,17 @@ mod tests {
             structure_catalogue_capability("REV-3DRIVE"),
             Some(StructureCatalogueCapability::Unsupported)
         );
-        assert!(STRUCTURE_CATALOGUE
-            .iter()
-            .all(|entry| structure_catalogue_capability(entry.id).is_some()));
+        assert!(
+            STRUCTURE_CATALOGUE
+                .iter()
+                .all(|entry| structure_catalogue_capability(entry.id).is_some())
+        );
         assert_eq!(structure_catalogue_capability("UNREGISTERED"), None);
         assert!(structure_catalogue_entry("UNKNOWN-PATTERN").is_none());
+        assert_eq!(
+            structure_catalogue_id_for_detector("REV-SFP:v1"),
+            Some("REV-SFP")
+        );
+        assert_eq!(structure_catalogue_id_for_detector("HYP-ENGULF:v1"), None);
     }
 }

@@ -622,7 +622,7 @@ fn learning_candidate_batches(
     if signals.len() != source_event_ids.len() {
         return Vec::new();
     }
-    let valid = signals
+    let eligible = signals
         .iter()
         .zip(source_event_ids)
         .filter(|(_, event_id)| {
@@ -637,8 +637,37 @@ fn learning_candidate_batches(
                 .and_then(serde_json::Value::as_str)
                 == Some(event_id.as_str())
         })
-        .filter(|(signal, _)| learning_signal_can_create_directional_scope(signal))
+        .filter(|(signal, _)| {
+            learning_signal_can_create_directional_scope(signal)
+                || source_structure_attributions(signal)
+                    .iter()
+                    .any(|attribution| structure_attribution_can_create_scope(signal, attribution))
+        })
         .collect::<Vec<_>>();
+    let mut valid = Vec::new();
+    for (signal, event_id) in eligible {
+        let attributions = source_structure_attributions(signal);
+        if attributions.is_empty() {
+            valid.push((signal.clone(), event_id.clone()));
+            continue;
+        }
+        // Route one bounded Evaluate signal per exact source-issued detector
+        // occurrence. The existing durable candidate outbox and Learning
+        // receipt make retries idempotent; no identity is synthesized here.
+        for attribution in attributions {
+            let mut scoped_signal = signal.clone();
+            if let Some(direction) = attribution
+                .context
+                .as_ref()
+                .and_then(|context| context.direction.as_deref())
+            {
+                scoped_signal["direction"] = serde_json::json!(direction);
+            }
+            scoped_signal["structure_attribution"] =
+                serde_json::to_value(attribution).unwrap_or(serde_json::Value::Null);
+            valid.push((scoped_signal, event_id.clone()));
+        }
+    }
     valid
         .chunks(SCOUT_LEARNING_CANDIDATE_BATCH_SIGNALS)
         .map(|pairs| {
@@ -646,13 +675,54 @@ fn learning_candidate_batches(
                 .iter()
                 .map(|(_, event_id)| (*event_id).clone())
                 .collect::<Vec<_>>();
+            let batch_signals = pairs
+                .iter()
+                .map(|(signal, _)| (*signal).clone())
+                .collect::<Vec<_>>();
             ScoutCandidateBatch {
-                request_id: learning_candidate_batch_request_id(&event_ids),
+                request_id: learning_candidate_batch_request_id_for_signals(
+                    &event_ids,
+                    &batch_signals,
+                ),
                 mode: ScoutWorkMode::Evaluate,
-                signals: pairs.iter().map(|(signal, _)| (*signal).clone()).collect(),
+                signals: batch_signals,
             }
         })
         .collect()
+}
+
+fn source_structure_attributions(
+    signal: &serde_json::Value,
+) -> Vec<crate::core::feedback::StructureAttribution> {
+    let horizon_seconds = signal["horizon_seconds"].as_u64();
+    let Ok(signal) = serde_json::from_value::<crate::StrategyMarketSignal>(signal.clone()) else {
+        return Vec::new();
+    };
+    signal
+        .candle_reversals
+        .iter()
+        .filter_map(|projection| {
+            projection.source_attribution(signal.market_regime.as_deref(), horizon_seconds)
+        })
+        .chain(signal.continuations.iter().filter_map(|projection| {
+            projection.source_attribution(signal.market_regime.as_deref(), horizon_seconds)
+        }))
+        .collect()
+}
+
+fn structure_attribution_can_create_scope(
+    signal: &serde_json::Value,
+    attribution: &crate::core::feedback::StructureAttribution,
+) -> bool {
+    signal["strategy_candidate"].as_bool() != Some(true)
+        && signal["symbol"]
+            .as_str()
+            .is_some_and(crate::is_autotrader_symbol_allowed)
+        && attribution
+            .context
+            .as_ref()
+            .and_then(|context| context.direction.as_deref())
+            .is_some_and(|direction| matches!(direction, "bullish" | "bearish"))
 }
 
 /// Mirrors the Learning Evaluate preconditions that can be decided from the
@@ -721,6 +791,41 @@ fn learning_candidate_batch_request_id(source_event_ids: &[String]) -> String {
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
     format!("insights-scout-evaluate-v1:{fingerprint}")
+}
+
+fn learning_candidate_batch_request_id_for_signals(
+    source_event_ids: &[String],
+    signals: &[serde_json::Value],
+) -> String {
+    if signals
+        .iter()
+        .all(|signal| signal["structure_attribution"].is_null())
+    {
+        return learning_candidate_batch_request_id(source_event_ids);
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"insights-scout-evaluate-structure-batch:v1\0");
+    for (event_id, signal) in source_event_ids.iter().zip(signals) {
+        digest.update((event_id.len() as u64).to_be_bytes());
+        digest.update(event_id.as_bytes());
+        if signal["structure_attribution"].is_object() {
+            digest.update([1]);
+            for field in ["opportunity_cluster_id", "arm_role"] {
+                let value = signal["structure_attribution"][field]
+                    .as_str()
+                    .unwrap_or_default();
+                digest.update((value.len() as u64).to_be_bytes());
+                digest.update(value.as_bytes());
+            }
+        } else {
+            digest.update([0]);
+        }
+    }
+    let fingerprint = digest.finalize()[..16]
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    format!("insights-scout-evaluate-structure-v1:{fingerprint}")
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1900,6 +2005,142 @@ mod tests {
         assert!(learning_candidate_batches(&signals, &source_event_ids[..8]).is_empty());
     }
 
+    fn source_opportunity_fixture() -> serde_json::Value {
+        let parameters = BTreeMap::from([("bars_required".to_owned(), 2.0)]);
+        let parameters_sha256 =
+            crate::core::feedback::StructureAttribution::parameters_sha256_for(&parameters)
+                .strip_prefix("sha256:")
+                .unwrap()
+                .to_owned();
+        json!({
+            "symbol":"BTC-USDT",
+            "direction":"bearish",
+            "timestamp":1_800_000_000_000_u64,
+            "market_regime":"trend",
+            "source_insight_event_id":"insights-event:structure-1",
+            "candle_reversals":[{
+                "detector_id":"REV-2BAR:v1",
+                "result":"match",
+                "direction":"bearish",
+                "timeframe_ms":60_000,
+                "availability":"available",
+                "market_stream_status":"continuous",
+                "opportunity_cluster_id":"op1-00000000000000000000000000000001",
+                "catalogue_id":"REV-2BAR",
+                "opportunity_identity_version":1,
+                "detector_version":"REV-2BAR:v1",
+                "variant_id":"default",
+                "parameters_sha256":parameters_sha256,
+                "parameters":parameters
+            }]
+        })
+    }
+
+    #[test]
+    fn source_issued_opportunity_is_forwarded_with_exact_validated_lineage() {
+        let signal = source_opportunity_fixture();
+        let attributions = source_structure_attributions(&signal);
+        assert_eq!(attributions.len(), 1);
+        let attribution = &attributions[0];
+        assert!(attribution.is_valid());
+        assert_eq!(attribution.catalogue_id, "REV-2BAR");
+        assert_eq!(attribution.detector_id, "REV-2BAR:v1");
+        assert_eq!(attribution.variant_id, "default");
+        assert_eq!(attribution.arm_role, "context");
+        assert_eq!(
+            attribution.opportunity_cluster_id,
+            "op1-00000000000000000000000000000001"
+        );
+
+        let batches = learning_candidate_batches(
+            std::slice::from_ref(&signal),
+            &["insights-event:structure-1".to_owned()],
+        );
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0].signals[0]["structure_attribution"]["catalogue_id"],
+            "REV-2BAR"
+        );
+        assert_eq!(
+            batches[0].signals[0]["source_insight_event_id"],
+            "insights-event:structure-1"
+        );
+        let mut neutral_source = signal;
+        neutral_source["direction"] = json!("neutral");
+        let structure_scoped_batches = learning_candidate_batches(
+            &[neutral_source],
+            &["insights-event:structure-1".to_owned()],
+        );
+        assert_eq!(structure_scoped_batches.len(), 1);
+        assert_eq!(
+            structure_scoped_batches[0].signals[0]["direction"],
+            "bearish"
+        );
+    }
+
+    #[test]
+    fn unknown_or_unsupported_source_identity_never_becomes_structure_attribution() {
+        let mut signal = source_opportunity_fixture();
+        assert_eq!(source_structure_attributions(&signal).len(), 1);
+        signal["candle_reversals"][0]["opportunity_cluster_id"] = serde_json::Value::Null;
+        assert!(source_structure_attributions(&signal).is_empty());
+        signal["candle_reversals"][0]["opportunity_cluster_id"] =
+            json!("op1-00000000000000000000000000000001");
+        signal["candle_reversals"][0]["catalogue_id"] = json!("REV-3DRIVE");
+        assert!(source_structure_attributions(&signal).is_empty());
+        signal["candle_reversals"][0]["catalogue_id"] = json!("REV-2BAR");
+        signal["candle_reversals"][0]["detector_version"] = json!("REV-SFP:v1");
+        signal["candle_reversals"][0]["detector_id"] = json!("REV-SFP:v1");
+        assert!(source_structure_attributions(&signal).is_empty());
+        signal["candle_reversals"][0]["detector_version"] = json!("REV-2BAR:v1");
+        signal["candle_reversals"][0]["detector_id"] = json!("REV-2BAR:v1");
+        signal["candle_reversals"][0]["availability"] = json!("restarted");
+        assert!(source_structure_attributions(&signal).is_empty());
+    }
+
+    #[test]
+    fn source_opportunity_request_key_is_stable_and_payload_changes_are_detectable() {
+        let signal = source_opportunity_fixture();
+        let first = learning_candidate_batches(
+            std::slice::from_ref(&signal),
+            &["insights-event:structure-1".to_owned()],
+        )
+        .remove(0);
+        let mut changed = signal;
+        changed["candle_reversals"][0]["parameters"]["bars_required"] = json!(3.0);
+        let changed_parameters = BTreeMap::from([("bars_required".to_owned(), 3.0)]);
+        changed["candle_reversals"][0]["parameters_sha256"] = json!(
+            crate::core::feedback::StructureAttribution::parameters_sha256_for(&changed_parameters)
+                .strip_prefix("sha256:")
+                .unwrap()
+        );
+        let changed_batch =
+            learning_candidate_batches(&[changed], &["insights-event:structure-1".to_owned()])
+                .remove(0);
+        assert_eq!(first.request_id, changed_batch.request_id);
+        assert_ne!(
+            canonical_scout_candidate_batch_payload_hash(&first).unwrap(),
+            canonical_scout_candidate_batch_payload_hash(&changed_batch).unwrap()
+        );
+
+        let mut repeated_snapshot = source_opportunity_fixture();
+        repeated_snapshot["source_insight_event_id"] = json!("insights-event:structure-2");
+        repeated_snapshot["timestamp"] = json!(1_800_000_000_200_u64);
+        let repeated_batch = learning_candidate_batches(
+            &[repeated_snapshot],
+            &["insights-event:structure-2".to_owned()],
+        )
+        .remove(0);
+        // Distinct source events within one active cluster are separate
+        // observations; replay of each exact event/opportunity tuple remains
+        // idempotent, while Learning collapses cluster-level effective N.
+        assert_ne!(first.request_id, repeated_batch.request_id);
+        assert_ne!(
+            canonical_scout_candidate_batch_payload_hash(&first).unwrap(),
+            canonical_scout_candidate_batch_payload_hash(&repeated_batch).unwrap()
+        );
+    }
+
     #[test]
     fn learning_candidate_filter_skips_only_signals_without_directional_eligible_scope() {
         let mut signals = vec![
@@ -1985,11 +2226,36 @@ mod tests {
             insights_stream_url: "ws://127.0.0.1:1".into(),
             learning_stream_url: "ws://127.0.0.1:1".into(),
         };
-        let batch = ScoutCandidateBatch {
-            request_id: "stable-source-batch".into(),
-            mode: ScoutWorkMode::Evaluate,
-            signals: vec![json!({"symbol":"BTC-USDT","direction":"bullish"})],
+        let raw_structure_signal = source_opportunity_fixture();
+        let event_timestamp = raw_structure_signal["timestamp"].as_u64().unwrap();
+        let update = crate::StrategyInsightUpdate {
+            contract_version: crate::STRATEGY_INSIGHT_UPDATE_VERSION,
+            event_id: "insights-event:structure-1".into(),
+            event_time_ms: event_timestamp,
+            signal: Some(serde_json::from_value(raw_structure_signal).unwrap()),
+            market: Some(json!({
+                "bids":[{"price":99.0}],
+                "asks":[{"price":101.0}],
+                "updated_at_ms":event_timestamp
+            })),
+            taker_fee_rate: Some(0.001),
+            daily_snapshot: None,
+            dated_carry_scan: None,
+            dated_carry_candidate: None,
+            dated_carry_settlement: None,
         };
+        let source_signal = live_scout_signal(update).unwrap().unwrap();
+        assert_eq!(
+            source_signal["source_insight_event_id"],
+            "insights-event:structure-1"
+        );
+        assert_eq!(source_signal["best_bid"], 99.0);
+        assert_eq!(source_signal["best_ask"], 101.0);
+        let batch = learning_candidate_batches(
+            &[source_signal.clone()],
+            &["insights-event:structure-1".into()],
+        )
+        .remove(0);
         let worker = StrategyWorker::open(config()).unwrap();
         worker
             .enqueue_learning_candidate_batch(batch.clone())
@@ -1999,6 +2265,24 @@ mod tests {
             .enqueue_learning_candidate_batch(batch.clone())
             .await
             .expect("same durable request must be idempotent");
+        let mut changed_source = source_signal.clone();
+        changed_source["candle_reversals"][0]["parameters"]["bars_required"] = json!(3.0);
+        let changed_parameters = BTreeMap::from([("bars_required".to_owned(), 3.0)]);
+        changed_source["candle_reversals"][0]["parameters_sha256"] = json!(
+            crate::core::feedback::StructureAttribution::parameters_sha256_for(&changed_parameters)
+                .strip_prefix("sha256:")
+                .unwrap()
+        );
+        let changed_source_batch =
+            learning_candidate_batches(&[changed_source], &["insights-event:structure-1".into()])
+                .remove(0);
+        assert_eq!(batch.request_id, changed_source_batch.request_id);
+        assert!(
+            worker
+                .enqueue_learning_candidate_batch(changed_source_batch)
+                .await
+                .is_err()
+        );
         drop(worker);
 
         let restarted = StrategyWorker::open(config()).unwrap();

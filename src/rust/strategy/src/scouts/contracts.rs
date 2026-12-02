@@ -296,6 +296,84 @@ pub struct ScoutMarkoutRequest {
     pub scout_path_evidence: Option<serde_json::Value>,
 }
 
+/// Durable source-backed request for a bounded REV-SFP alternative arm.
+/// This records the experiment identity and its missing inputs; it is not an
+/// outcome and carries no generated return, fill, or policy-selection claim.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct RevSfpAlternativeArmRequest {
+    pub schema_version: u16,
+    pub request_id: String,
+    pub comparison_id: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_insight_event_id: Option<String>,
+    pub opportunity_cluster_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile_version: Option<u64>,
+    pub decision_time_ms: u64,
+    pub attribution: strategies::StructureAttribution,
+    pub baseline_arm: RevSfpAlternativeArm,
+    pub candidate_arm: RevSfpAlternativeArm,
+    pub source_quote_path_status: String,
+    pub quote_fx_path_status: String,
+    pub modeled_cost_status: String,
+    pub source_path_event_count: usize,
+    pub blockers: Vec<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct RevSfpAlternativeArm {
+    pub arm_id: String,
+    pub arm_role: String,
+    pub hypothesis: String,
+    pub status: String,
+    pub path_lineage_id: String,
+    pub source_quote_path_status: String,
+    pub quote_fx_path_status: String,
+    pub modeled_cost_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_quote_path_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quote_fx_path_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterfactual_path: Option<RevSfpCounterfactualPath>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_anchor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_buffer_atr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_anchor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_price: Option<f64>,
+    pub blockers: Vec<String>,
+}
+
+/// A quote-trigger projection only. This is not an order, fill, or return.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct RevSfpCounterfactualPath {
+    pub status: String,
+    pub observation_window_complete: bool,
+    pub fallback: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_side: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_timestamp_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_quote_price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_record_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_end_timestamp_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 struct ScoutPair {
     baseline: Option<ScoutOutcomeRequest>,

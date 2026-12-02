@@ -265,6 +265,11 @@ pub struct SwingFailureAssessment {
     pub observed_at_ms: Option<u64>,
     pub level: Option<f64>,
     pub sweep_extreme: Option<f64>,
+    /// Nearest confirmed opposing swing beyond the decision close. This is a
+    /// source-derived target candidate, not a selected policy target.
+    pub target_level: Option<f64>,
+    /// ATR used to measure the sweep penetration, as a source price unit.
+    pub atr_at_sweep: Option<f64>,
     pub penetration_atr: Option<f64>,
     pub occurred_at_ms: Option<u64>,
     pub detected_at_ms: Option<u64>,
@@ -491,6 +496,8 @@ impl MarketStructureModel {
                 assessment.observed_at_ms = None;
                 assessment.level = None;
                 assessment.sweep_extreme = None;
+                assessment.target_level = None;
+                assessment.atr_at_sweep = None;
                 assessment.penetration_atr = None;
                 assessment.occurred_at_ms = None;
                 assessment.detected_at_ms = None;
@@ -523,6 +530,8 @@ impl MarketStructureModel {
                 assessment.direction = None;
                 assessment.level = None;
                 assessment.sweep_extreme = None;
+                assessment.target_level = None;
+                assessment.atr_at_sweep = None;
                 assessment.penetration_atr = None;
                 assessment.occurred_at_ms = None;
                 assessment.detected_at_ms = None;
@@ -558,6 +567,8 @@ impl MarketStructureModel {
             observed_at_ms: self.status.observed_at_ms,
             level: None,
             sweep_extreme: None,
+            target_level: None,
+            atr_at_sweep: None,
             penetration_atr: None,
             occurred_at_ms: None,
             detected_at_ms: None,
@@ -677,6 +688,21 @@ impl MarketStructureModel {
             assessment.direction = matched.then_some(direction);
             assessment.level = Some(sweep.level);
             assessment.sweep_extreme = Some(extreme);
+            assessment.atr_at_sweep = Some(atr);
+            assessment.target_level = if matched {
+                bars.last().zip(self.status.observed_at_ms).and_then(
+                    |(decision_bar, observed_at_ms)| {
+                        nearest_opposing_swing_target(
+                            self.swings.iter(),
+                            direction,
+                            decision_bar.close,
+                            observed_at_ms,
+                        )
+                    },
+                )
+            } else {
+                None
+            };
             assessment.penetration_atr = Some(penetration);
             assessment.occurred_at_ms = Some(sweep.occurred_at_ms);
             assessment.detected_at_ms = Some(sweep.detected_at_ms);
@@ -1377,6 +1403,38 @@ fn atr_of(bars: &[Candle]) -> Option<f64> {
     Some(sum / sample.len() as f64)
 }
 
+fn nearest_opposing_swing_target<'a>(
+    swings: impl Iterator<Item = &'a Swing>,
+    direction: ReversalDirection,
+    decision_close: f64,
+    observed_at_ms: u64,
+) -> Option<f64> {
+    if !decision_close.is_finite() || decision_close <= 0.0 {
+        return None;
+    }
+    swings
+        .filter(|swing| {
+            !swing.developing
+                && swing.confirmed_at_ms.is_some_and(|at| at <= observed_at_ms)
+                && swing
+                    .invalidated_at_ms
+                    .is_none_or(|invalidated| invalidated > observed_at_ms)
+        })
+        .filter(|swing| match direction {
+            ReversalDirection::Bullish => {
+                swing.kind == SwingKind::High && swing.price > decision_close
+            }
+            ReversalDirection::Bearish => {
+                swing.kind == SwingKind::Low && swing.price < decision_close
+            }
+        })
+        .min_by(|left, right| match direction {
+            ReversalDirection::Bullish => left.price.total_cmp(&right.price),
+            ReversalDirection::Bearish => right.price.total_cmp(&left.price),
+        })
+        .map(|swing| swing.price)
+}
+
 fn sfp_penetration_matches(penetration_atr: f64) -> bool {
     (SFP_MIN_PENETRATION_ATR..=SFP_MAX_PENETRATION_ATR).contains(&penetration_atr)
 }
@@ -1837,6 +1895,13 @@ mod tests {
             assert_eq!(a.direction, Some(expected_direction));
             assert!(a.level.is_some());
             assert!(a.sweep_extreme.is_some());
+            assert!(
+                a.target_level
+                    .is_none_or(|target| match expected_direction {
+                        ReversalDirection::Bullish => target > sweep_bar.close,
+                        ReversalDirection::Bearish => target < sweep_bar.close,
+                    })
+            );
             assert!(a.penetration_atr.is_some_and(sfp_penetration_matches));
             assert_eq!(a.occurred_at_ms, Some(sweep_bar.open_time_ms));
             assert_eq!(a.detected_at_ms, Some(sweep_bar.close_time_ms));
@@ -1847,6 +1912,56 @@ mod tests {
                 .iter()
                 .any(|event| event.kind == expected_kind));
         }
+    }
+
+    #[test]
+    fn opposing_swing_target_is_nearest_confirmed_valid_level_known_at_decision() {
+        let swings = [
+            Swing {
+                kind: SwingKind::High,
+                class: SwingClass::HH,
+                price: 105.0,
+                occurrence_at_ms: 80,
+                detected_at_ms: 90,
+                confirmed_at_ms: Some(99),
+                invalidated_at_ms: None,
+                developing: false,
+            },
+            Swing {
+                kind: SwingKind::High,
+                class: SwingClass::HH,
+                price: 103.0,
+                occurrence_at_ms: 90,
+                detected_at_ms: 101,
+                confirmed_at_ms: Some(101),
+                invalidated_at_ms: None,
+                developing: false,
+            },
+            Swing {
+                kind: SwingKind::High,
+                class: SwingClass::HH,
+                price: 101.0,
+                occurrence_at_ms: 70,
+                detected_at_ms: 80,
+                confirmed_at_ms: Some(90),
+                invalidated_at_ms: Some(100),
+                developing: false,
+            },
+            Swing {
+                kind: SwingKind::High,
+                class: SwingClass::HH,
+                price: 110.0,
+                occurrence_at_ms: 60,
+                detected_at_ms: 70,
+                confirmed_at_ms: Some(80),
+                invalidated_at_ms: None,
+                developing: false,
+            },
+        ];
+        assert_eq!(
+            nearest_opposing_swing_target(swings.iter(), ReversalDirection::Bullish, 100.0, 100,),
+            Some(105.0)
+        );
     }
 
     #[test]

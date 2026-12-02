@@ -1322,6 +1322,7 @@ async fn selected_exit_profiles_survive_global_fallback_updates_and_reach_barrie
             &signal,
             &dashboard,
             &market,
+            100.05,
             now_ms,
             1.0,
             true,

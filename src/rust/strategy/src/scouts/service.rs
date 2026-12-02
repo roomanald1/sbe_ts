@@ -3724,15 +3724,18 @@ fn validate_scout_outcome(
         .structure_attribution
         .as_ref()
         .is_some_and(|attribution| !attribution.is_valid())
-        || outcome.structure_policy_reference.as_ref().is_some_and(|reference| {
-            outcome
-                .source_profile_id
-                .as_deref()
-                .zip(outcome.source_profile_version)
-                .is_none_or(|(profile_id, profile_version)| {
-                    !reference.matches_profile(profile_id, profile_version)
-                })
-        })
+        || outcome
+            .structure_policy_reference
+            .as_ref()
+            .is_some_and(|reference| {
+                outcome
+                    .source_profile_id
+                    .as_deref()
+                    .zip(outcome.source_profile_version)
+                    .is_none_or(|(profile_id, profile_version)| {
+                        !reference.matches_profile(profile_id, profile_version)
+                    })
+            })
     {
         return Err((
             StatusCode::BAD_REQUEST,
@@ -4145,7 +4148,10 @@ fn same_structure_attribution(
                 && baseline.is_valid()
                 && variant.is_valid()
                 && baseline.arm_role == "baseline"
-                && matches!(variant.arm_role.as_str(), "context" | "confirmation" | "abstain")
+                && matches!(
+                    variant.arm_role.as_str(),
+                    "context" | "confirmation" | "abstain"
+                )
         }
         _ => false,
     }
@@ -4154,8 +4160,12 @@ fn same_structure_attribution(
 #[cfg(test)]
 mod structure_attribution_pair_tests {
     use super::*;
+    use std::collections::BTreeMap;
 
-    fn attribution(arm_role: &str, opportunity_cluster_id: &str) -> strategies::StructureAttribution {
+    fn attribution(
+        arm_role: &str,
+        opportunity_cluster_id: &str,
+    ) -> strategies::StructureAttribution {
         strategies::StructureAttribution {
             schema_version: strategies::StructureAttribution::SCHEMA_VERSION.into(),
             catalogue_id: "REV-SFP".into(),
@@ -4170,14 +4180,154 @@ mod structure_attribution_pair_tests {
         }
     }
 
+    fn paired_outcome(
+        role: &str,
+        attribution: strategies::StructureAttribution,
+    ) -> ScoutOutcomeRequest {
+        let baseline = role == "baseline";
+        ScoutOutcomeRequest {
+            decision_id: format!("{role}-decision"),
+            source_insight_event_id: Some("insights-event:structure-pair".into()),
+            learning_context:
+                "scout:live:live-momentum:BTC-USDT:bearish:trend:profile:profile-btc-v1:trade"
+                    .into(),
+            simulated_net_pnl_usd: 0.1,
+            net_return_percent: if baseline { 0.1 } else { 0.2 },
+            signal_timestamp_ms: 1_800_000_000_000,
+            evaluated_timestamp_ms: 1_800_000_000_100,
+            market_regime: Some("trend".into()),
+            taker_fee_rate: 0.001,
+            symbol: "BTC-USDT".into(),
+            strategy: strategies::Strategy::LiveMomentum.as_str().into(),
+            source_profile_id: Some("profile-btc-v1".into()),
+            source_profile_version: Some(1),
+            structure_attribution: Some(attribution),
+            structure_policy_reference: None,
+            structure_evidence_disposition: Some("untested".into()),
+            horizon_seconds: Some(60),
+            strategy_parameters: BTreeMap::from([("minimum_momentum".into(), 0.5)]),
+            exit_scenario: "horizon-60".into(),
+            sample_group_id: "structure-sample".into(),
+            scout_parameter_key: (!baseline).then(|| "minimum_momentum".into()),
+            scout_parameter_value: (!baseline).then_some(0.6),
+            scout_parameter_profile_symbol: Some("BTC-USDT".into()),
+            scout_comparison_id: Some("structure-comparison".into()),
+            scout_comparison_ids: Vec::new(),
+            scout_comparison_zero_sides: Vec::new(),
+            scout_comparison_role: Some(role.into()),
+            scout_comparison_zero_role: None,
+            scout_comparison_parameter_key: (!baseline).then(|| "minimum_momentum".into()),
+            scout_comparison_parameter_value: (!baseline).then_some(0.6),
+            scout_comparison_parameter_profile_symbol: Some("BTC-USDT".into()),
+            strategy_parameter_specs: vec![strategies::ParameterSpec {
+                key: "minimum_momentum".into(),
+                label: "Minimum momentum".into(),
+                default: 0.5,
+                min: 0.1,
+                max: 1.0,
+                step: 0.1,
+                unit: "percent".into(),
+                learning_direction: 1.0,
+            }],
+        }
+    }
+
     #[test]
     fn structure_pair_requires_exact_cluster_and_catalogue_identity() {
         let baseline = attribution("baseline", "cluster-a");
         let candidate = attribution("context", "cluster-a");
         let other = attribution("context", "cluster-b");
-        assert!(same_structure_attribution(Some(&baseline), Some(&candidate)));
+        assert!(same_structure_attribution(
+            Some(&baseline),
+            Some(&candidate)
+        ));
         assert!(!same_structure_attribution(Some(&baseline), Some(&other)));
         assert!(!same_structure_attribution(Some(&baseline), None));
+
+        let mut mismatched = candidate.clone();
+        mismatched.catalogue_id = "REV-2BAR".into();
+        assert!(!same_structure_attribution(
+            Some(&baseline),
+            Some(&mismatched)
+        ));
+        mismatched = candidate.clone();
+        mismatched.detector_id = "REV-2BAR:v1".into();
+        assert!(!same_structure_attribution(
+            Some(&baseline),
+            Some(&mismatched)
+        ));
+        mismatched = candidate.clone();
+        mismatched.detector_version = "v2".into();
+        assert!(!same_structure_attribution(
+            Some(&baseline),
+            Some(&mismatched)
+        ));
+        mismatched = candidate.clone();
+        mismatched.variant_id = "different-variant".into();
+        assert!(!same_structure_attribution(
+            Some(&baseline),
+            Some(&mismatched)
+        ));
+        mismatched = candidate.clone();
+        mismatched.parameters_sha256 = format!("sha256:{}", "b".repeat(64));
+        assert!(!same_structure_attribution(
+            Some(&baseline),
+            Some(&mismatched)
+        ));
+        mismatched = candidate.clone();
+        mismatched.parameters = Some(BTreeMap::from([("bars_required".into(), 2.0)]));
+        assert!(!same_structure_attribution(
+            Some(&baseline),
+            Some(&mismatched)
+        ));
+        mismatched = candidate.clone();
+        mismatched.context = Some(strategies::StructureAttributionContext {
+            timeframe: Some("60000ms".into()),
+            ..Default::default()
+        });
+        assert!(!same_structure_attribution(
+            Some(&baseline),
+            Some(&mismatched)
+        ));
+    }
+
+    #[test]
+    fn paired_structure_outcome_requires_exact_source_detector_identity() {
+        let baseline = paired_outcome("baseline", attribution("baseline", "cluster-a"));
+        let candidate = paired_outcome("variant", attribution("context", "cluster-a"));
+        assert!(paired_event("structure-comparison", &baseline, &candidate).is_some());
+
+        let mut mismatched = candidate.clone();
+        mismatched
+            .structure_attribution
+            .as_mut()
+            .unwrap()
+            .opportunity_cluster_id = "cluster-b".into();
+        assert!(paired_event("structure-comparison", &baseline, &mismatched).is_none());
+        mismatched = candidate.clone();
+        mismatched
+            .structure_attribution
+            .as_mut()
+            .unwrap()
+            .detector_id = "REV-2BAR:v1".into();
+        assert!(paired_event("structure-comparison", &baseline, &mismatched).is_none());
+        mismatched = candidate.clone();
+        mismatched
+            .structure_attribution
+            .as_mut()
+            .unwrap()
+            .variant_id = "other".into();
+        assert!(paired_event("structure-comparison", &baseline, &mismatched).is_none());
+        mismatched = candidate.clone();
+        mismatched
+            .structure_attribution
+            .as_mut()
+            .unwrap()
+            .parameters_sha256 = format!("sha256:{}", "b".repeat(64));
+        assert!(paired_event("structure-comparison", &baseline, &mismatched).is_none());
+        mismatched = candidate;
+        mismatched.source_insight_event_id = Some("insights-event:other".into());
+        assert!(paired_event("structure-comparison", &baseline, &mismatched).is_none());
     }
 }
 

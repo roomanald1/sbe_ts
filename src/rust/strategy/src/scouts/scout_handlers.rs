@@ -14,6 +14,14 @@ async fn receive_scout_markout(
         return Ok(StatusCode::NO_CONTENT);
     };
     let mut observation = scout_markout_observation(&instance, &markout);
+    let markout_observation_valid = observation.is_some();
+    if observation.is_none() && instance["structure_attribution"]["catalogue_id"] == "REV-SFP" {
+        observation = Some(serde_json::json!({
+            "kind":"rev_sfp_trial",
+            "evaluated_timestamp_ms":markout.evaluated_timestamp_ms,
+            "scout_path_evidence":persisted_scout_path_evidence(markout.scout_path_evidence.as_ref())
+        }));
+    }
     if let Some(observation) = observation.as_mut() {
         let quote_path = fetch_scout_source_quote_path(&markout).await;
         let entry_at = quote_path["entryQuote"]["timestampMs"]
@@ -40,17 +48,40 @@ async fn receive_scout_markout(
         observation["quoteFxPath"] = quote_fx_path;
         observation["modeledExecutionCostEvidence"] =
             fetch_scout_modeled_fee_evidence(&markout.symbol, entry_at, exit_at).await;
+        if let Some(request) = rev_sfp_alternative_arm_request(&instance, &markout, observation) {
+            observation["revSfpAlternativeArmRequest"] =
+                serde_json::to_value(request).unwrap_or(serde_json::Value::Null);
+        }
     }
-    let observation_valid = observation.is_some();
+    let structure_cost_lineage_complete = observation
+        .as_ref()
+        .is_some_and(|observation| scout_structure_cost_lineage_complete(observation, &markout));
+    let rev_sfp_arm_attribution = observation.as_ref().and_then(|observation| {
+        serde_json::from_value::<RevSfpAlternativeArmRequest>(
+            observation["revSfpAlternativeArmRequest"].clone(),
+        )
+        .ok()
+        .map(|request| request.attribution)
+    });
     if let Some(observation) = observation {
         record_scout_markout_observation(&service, &markout.decision_id, observation).await?;
     }
-    if markout.observation_only && !observation_valid {
+    if markout.observation_only && !markout_observation_valid {
         return Ok(StatusCode::NO_CONTENT);
     }
-    let Some(outcome) = scout_outcome_from_markout(&instance, markout) else {
+    let Some(mut outcome) = scout_outcome_from_markout(&instance, markout) else {
         return Ok(StatusCode::NO_CONTENT);
     };
+    attach_rev_sfp_arm_attribution(&mut outcome, rev_sfp_arm_attribution);
+    if outcome.structure_attribution.is_some()
+        && !structure_cost_lineage_complete
+        && !matches!(
+            outcome.structure_evidence_disposition.as_deref(),
+            Some("stale" | "mismatched" | "unsupported")
+        )
+    {
+        outcome.structure_evidence_disposition = Some("incomplete".to_owned());
+    }
     if outcome.exit_scenario.starts_with("horizon-") {
         return receive_scout_horizon_outcome(&service, outcome).await;
     }
@@ -440,6 +471,733 @@ async fn fetch_scout_modeled_fee_evidence(
     })
 }
 
+fn scout_structure_cost_lineage_complete(
+    observation: &serde_json::Value,
+    markout: &ScoutMarkoutRequest,
+) -> bool {
+    let symbol = markout.symbol.as_str();
+    let quote_path = &observation["sourceQuotePath"];
+    let quote_event_complete = |quote: &serde_json::Value| {
+        quote["sourceSystem"].as_str().is_some_and(|value| !value.is_empty())
+            && quote["sourceEpoch"].as_str().is_some_and(|value| !value.is_empty())
+            && quote["sourceCursor"].as_u64().is_some_and(|cursor| cursor > 0)
+            && quote["sourceRecordId"].as_str().is_some_and(|value| !value.is_empty())
+            && quote["timestampMs"].as_u64().is_some()
+            && quote["bid"].as_f64().is_some_and(|value| value.is_finite() && value > 0.0)
+            && quote["ask"].as_f64().is_some_and(|value| {
+                value.is_finite() && value >= quote["bid"].as_f64().unwrap_or_default()
+            })
+    };
+    let source_quote_complete = quote_path["schemaVersion"] == 1
+        && quote_path["status"] == "complete"
+        && quote_path["symbol"].as_str() == Some(symbol)
+        && quote_path["sourceSystem"] == "paper_exchange.market_mark_evidence"
+        && quote_event_complete(&quote_path["entryQuote"])
+        && quote_event_complete(&quote_path["exitQuote"])
+        && quote_path["entryQuote"]["sourceEpoch"] == quote_path["exitQuote"]["sourceEpoch"]
+        && quote_path["entryQuote"]["timestampMs"]
+            .as_u64()
+            .zip(quote_path["exitQuote"]["timestampMs"].as_u64())
+            .is_some_and(|(entry, exit)| entry <= exit)
+        && quote_path["entryQuote"]["timestampMs"]
+            .as_u64()
+            .is_some_and(|entry| entry <= markout.signal_timestamp_ms)
+        && quote_path["exitQuote"]["timestampMs"]
+            .as_u64()
+            .is_some_and(|exit| exit <= markout.evaluated_timestamp_ms)
+        && quote_path["sourceEvents"].as_array().is_some_and(|events| {
+            !events.is_empty()
+                && quote_path["coverage"]["eventCount"].as_u64()
+                    == Some(events.len() as u64)
+                && events.iter().all(|event| {
+                    event["sourceSystem"] == "paper_exchange.market_mark_evidence"
+                        && event["sourceEpoch"] == quote_path["entryQuote"]["sourceEpoch"]
+                        && event["sourceCursor"].as_u64().is_some_and(|cursor| cursor > 0)
+                        && event["sourceRecordId"].as_str().is_some_and(|id| !id.is_empty())
+                        && event["timestampMs"].as_u64().is_some_and(|time| {
+                            quote_path["entryQuote"]["timestampMs"]
+                                .as_u64()
+                                .is_some_and(|entry| time >= entry)
+                                && quote_path["exitQuote"]["timestampMs"]
+                                    .as_u64()
+                                    .is_some_and(|exit| time <= exit)
+                        })
+                        && event["bid"].as_f64().is_some_and(|bid| bid.is_finite() && bid > 0.0)
+                        && event["ask"].as_f64().is_some_and(|ask| {
+                            ask.is_finite() && ask >= event["bid"].as_f64().unwrap_or_default()
+                        })
+                })
+                && events.windows(2).all(|pair| {
+                    pair[0]["timestampMs"]
+                        .as_u64()
+                        .zip(pair[1]["timestampMs"].as_u64())
+                        .is_some_and(|(left, right)| right >= left)
+                })
+        })
+        && quote_path["coverage"]["sourceEpoch"] == quote_path["entryQuote"]["sourceEpoch"]
+        && quote_path["coverage"]["sourceCursorStart"]
+            .as_u64()
+            .zip(quote_path["coverage"]["sourceCursorEnd"].as_u64())
+            .is_some_and(|(start, end)| start <= end)
+        && quote_path["coverage"]["eventCount"].as_u64().is_some_and(|count| count > 0)
+        && quote_path["coverage"]["maximumGapMs"]
+            .as_u64()
+            .zip(
+                quote_path["coverage"]["sampleIntervalMs"]
+                    .as_u64()
+                    .zip(quote_path["coverage"]["freshnessMaxAgeMs"].as_u64()),
+            )
+            .is_some_and(|(gap, (interval, freshness))| {
+                gap <= interval.saturating_add(freshness)
+            })
+        && quote_path["coverage"]["sourceEventIdsSha256"]
+            .as_str()
+            .is_some_and(|digest| digest.starts_with("sha256:") && digest.len() == 71);
+    let quote_currency = symbol.split_once('-').map(|(_, quote)| quote);
+    let fx_path = &observation["quoteFxPath"];
+    let fx_complete = match quote_currency {
+        Some("USD") => fx_path["status"] == "not_required",
+        Some(currency) => {
+            let expected_fx_symbol = format!("{currency}-USD");
+            fx_path["schemaVersion"] == 1
+                && fx_path["status"] == "complete"
+                && fx_path["symbol"].as_str() == Some(expected_fx_symbol.as_str())
+                && fx_path["sourceSystem"] == "paper_exchange.market_mark_evidence"
+                && quote_event_complete(&fx_path["entryQuote"])
+                && quote_event_complete(&fx_path["exitQuote"])
+                && fx_path["entryQuote"]["sourceEpoch"] == fx_path["exitQuote"]["sourceEpoch"]
+                && fx_path["entryQuote"]["timestampMs"]
+                    .as_u64()
+                    .zip(fx_path["exitQuote"]["timestampMs"].as_u64())
+                    .is_some_and(|(entry, exit)| entry <= exit)
+                && fx_path["entryQuote"]["timestampMs"]
+                    .as_u64()
+                    .is_some_and(|entry| entry <= markout.signal_timestamp_ms)
+                && fx_path["exitQuote"]["timestampMs"]
+                    .as_u64()
+                    .is_some_and(|exit| exit <= markout.evaluated_timestamp_ms)
+                && fx_path["coverage"]["sourceEpoch"] == fx_path["entryQuote"]["sourceEpoch"]
+                && fx_path["coverage"]["sourceCursorStart"]
+                    .as_u64()
+                    .zip(fx_path["coverage"]["sourceCursorEnd"].as_u64())
+                    .is_some_and(|(start, end)| start <= end)
+                && fx_path["coverage"]["eventCount"].as_u64().is_some_and(|count| count > 0)
+                && fx_path["sourceEvents"].as_array().is_some_and(|events| {
+                    !events.is_empty()
+                        && fx_path["coverage"]["eventCount"].as_u64()
+                            == Some(events.len() as u64)
+                        && events.iter().all(|event| {
+                            event["sourceEpoch"] == fx_path["entryQuote"]["sourceEpoch"]
+                                && event["timestampMs"].as_u64().is_some_and(|time| {
+                                    fx_path["entryQuote"]["timestampMs"]
+                                        .as_u64()
+                                        .is_some_and(|entry| time >= entry)
+                                        && fx_path["exitQuote"]["timestampMs"]
+                                            .as_u64()
+                                            .is_some_and(|exit| time <= exit)
+                                })
+                        })
+                        && events.windows(2).all(|pair| {
+                            pair[0]["timestampMs"]
+                                .as_u64()
+                                .zip(pair[1]["timestampMs"].as_u64())
+                                .is_some_and(|(left, right)| right >= left)
+                        })
+                })
+                && fx_path["coverage"]["maximumGapMs"]
+                    .as_u64()
+                    .zip(
+                        fx_path["coverage"]["sampleIntervalMs"]
+                            .as_u64()
+                            .zip(fx_path["coverage"]["freshnessMaxAgeMs"].as_u64()),
+                    )
+                    .is_some_and(|(gap, (interval, freshness))| {
+                        gap <= interval.saturating_add(freshness)
+                    })
+                && fx_path["coverage"]["sourceEventIdsSha256"]
+                    .as_str()
+                    .is_some_and(|digest| digest.starts_with("sha256:") && digest.len() == 71)
+        }
+        None => false,
+    };
+    let fees = &observation["modeledExecutionCostEvidence"];
+    let entry_fee = &fees["entry"]["schedule"];
+    let exit_fee = &fees["exit"]["schedule"];
+    let entry_fee_time = fees["entry"]["requestedAtUtcMs"].as_u64();
+    let exit_fee_time = fees["exit"]["requestedAtUtcMs"].as_u64();
+    let fee_lineage_complete = fees["schemaVersion"] == 1
+        && fees["status"] == "fee_schedule_lineage_complete"
+        && fees["entry"]["status"] == "matched"
+        && fees["exit"]["status"] == "matched"
+        && entry_fee["instrument_class"] == "spot"
+        && exit_fee["instrument_class"] == "spot"
+        && entry_fee["fee_currency_convention"] == "quote"
+        && exit_fee["fee_currency_convention"] == "quote"
+        && entry_fee["source_epoch"].as_str().is_some_and(|value| !value.is_empty())
+        && entry_fee["source_epoch"] == exit_fee["source_epoch"]
+        && entry_fee["source_cursor"].as_u64().is_some_and(|cursor| cursor > 0)
+        && exit_fee["source_cursor"].as_u64().is_some_and(|cursor| cursor > 0)
+        && entry_fee["source_record_id"].as_str().is_some_and(|value| !value.is_empty())
+        && exit_fee["source_record_id"].as_str().is_some_and(|value| !value.is_empty())
+        && entry_fee["fee_schedule_id"].as_str().is_some_and(|value| !value.is_empty())
+        && exit_fee["fee_schedule_id"].as_str().is_some_and(|value| !value.is_empty())
+        && entry_fee["fee_schedule_version"].as_str().is_some_and(|value| !value.is_empty())
+        && exit_fee["fee_schedule_version"].as_str().is_some_and(|value| !value.is_empty())
+        && entry_fee_time.is_some_and(|time| time <= markout.signal_timestamp_ms)
+        && exit_fee_time.is_some_and(|time| time <= markout.evaluated_timestamp_ms)
+        && entry_fee_time == quote_path["entryQuote"]["timestampMs"].as_u64()
+        && exit_fee_time == quote_path["exitQuote"]["timestampMs"].as_u64()
+        && entry_fee["source_timestamp_utc_ms"]
+            .as_u64()
+            .zip(entry_fee_time)
+            .is_some_and(|(source, requested)| source <= requested)
+        && exit_fee["source_timestamp_utc_ms"]
+            .as_u64()
+            .zip(exit_fee_time)
+            .is_some_and(|(source, requested)| source <= requested)
+        && entry_fee["effective_from_utc_ms"]
+            .as_u64()
+            .zip(entry_fee_time)
+            .is_some_and(|(start, requested)| start <= requested)
+        && exit_fee["effective_from_utc_ms"]
+            .as_u64()
+            .zip(exit_fee_time)
+            .is_some_and(|(start, requested)| start <= requested)
+        && entry_fee
+            .get("effective_to_utc_ms")
+            .zip(entry_fee_time)
+            .is_some_and(|(end, requested)| {
+                end.is_null() || end.as_u64().is_some_and(|end| requested < end)
+            })
+        && exit_fee
+            .get("effective_to_utc_ms")
+            .zip(exit_fee_time)
+            .is_some_and(|(end, requested)| {
+                end.is_null() || end.as_u64().is_some_and(|end| requested < end)
+            })
+        && entry_fee["taker_rate"].as_f64().is_some_and(|rate| rate.is_finite() && rate >= 0.0)
+        && exit_fee["taker_rate"].as_f64().is_some_and(|rate| rate.is_finite() && rate >= 0.0);
+    source_quote_complete && fx_complete && fee_lineage_complete
+}
+
+fn project_rev_sfp_counterfactual_path(
+    attribution: &strategies::StructureAttribution,
+    markout: &ScoutMarkoutRequest,
+    source_path: &serde_json::Value,
+    stop_price: Option<f64>,
+) -> RevSfpCounterfactualPath {
+    let unavailable = |status: &str, reason: &str| RevSfpCounterfactualPath {
+        status: status.to_owned(),
+        observation_window_complete: false,
+        fallback: "unchanged_baseline".to_owned(),
+        trigger_kind: None,
+        executable_side: None,
+        trigger_timestamp_ms: None,
+        trigger_quote_price: None,
+        source_record_id: None,
+        observation_end_timestamp_ms: None,
+        reason: Some(reason.to_owned()),
+    };
+    let Some(context) = attribution.context.as_ref() else {
+        return unavailable("incomplete", "source_geometry_missing");
+    };
+    let (Some(occurred), Some(detected), Some(confirmed), Some(expiry)) = (
+        context.occurred_at_ms,
+        context.detected_at_ms,
+        context.confirmed_at_ms,
+        context.expiry_at_ms,
+    ) else {
+        return unavailable("incomplete", "source_geometry_timeline_missing");
+    };
+    if markout.signal_timestamp_ms < occurred
+        || markout.signal_timestamp_ms < detected
+        || markout.signal_timestamp_ms < confirmed
+        || markout.signal_timestamp_ms > expiry
+    {
+        return unavailable("stale", "decision_time_outside_source_geometry_window");
+    }
+    let (Some(stop), Some(target), Some(direction)) = (
+        stop_price,
+        context.target_level,
+        context.direction.as_deref(),
+    ) else {
+        return unavailable("incomplete", "structural_stop_or_target_missing");
+    };
+    let (side, price_key) = match direction {
+        "bullish" | "long" => ("sell_bid_for_long", "bid"),
+        "bearish" | "short" => ("buy_ask_for_short", "ask"),
+        _ => return unavailable("incomplete", "source_direction_unsupported"),
+    };
+    let events = match source_path["sourceEvents"].as_array() {
+        Some(events) if !events.is_empty() => events,
+        _ => return unavailable("incomplete", "source_quote_events_missing"),
+    };
+    let event_ids = events
+        .iter()
+        .filter_map(|event| event["sourceRecordId"].as_str())
+        .collect::<Vec<_>>();
+    let event_ids_bytes = serde_json::to_vec(&event_ids).unwrap_or_default();
+    let event_ids_digest = format!("sha256:{:x}", sha2::Sha256::digest(event_ids_bytes));
+    let maximum_gap_ms = events
+        .windows(2)
+        .filter_map(|pair| {
+            pair[0]["timestampMs"]
+                .as_u64()
+                .zip(pair[1]["timestampMs"].as_u64())
+                .map(|(previous, current)| current.saturating_sub(previous))
+        })
+        .max()
+        .unwrap_or_default();
+    let entry = &source_path["entryQuote"];
+    let exit = &source_path["exitQuote"];
+    let Some((entry_time, exit_time, freshness)) = entry["timestampMs"]
+        .as_u64()
+        .zip(exit["timestampMs"].as_u64())
+        .zip(source_path["coverage"]["freshnessMaxAgeMs"].as_u64())
+        .map(|((entry, exit), freshness)| (entry, exit, freshness))
+    else {
+        return unavailable("incomplete", "source_quote_time_missing");
+    };
+    let barriers_causal = context.level.zip(context.sweep_extreme).is_some_and(|(level, sweep)| {
+        match direction {
+            "bullish" | "long" => {
+                stop < sweep
+                    && sweep < level
+                    && stop < entry["ask"].as_f64().unwrap_or_default()
+                    && target > level
+                    && target > entry["ask"].as_f64().unwrap_or_default()
+            }
+            "bearish" | "short" => {
+                stop > sweep
+                    && sweep > level
+                    && stop > entry["bid"].as_f64().unwrap_or_default()
+                    && target < level
+                    && target < entry["bid"].as_f64().unwrap_or_default()
+            }
+            _ => false,
+        }
+    });
+    let path_checks = [
+        ("path_schema_version_invalid", source_path["schemaVersion"] == 1),
+        ("path_status_not_complete", source_path["status"] == "complete"),
+        ("path_symbol_mismatch", source_path["symbol"].as_str() == Some(markout.symbol.as_str())),
+        ("path_source_system_invalid", source_path["sourceSystem"] == "paper_exchange.market_mark_evidence"),
+        ("entry_source_system_invalid", entry["sourceSystem"] == "paper_exchange.market_mark_evidence"),
+        ("exit_source_system_invalid", exit["sourceSystem"] == "paper_exchange.market_mark_evidence"),
+        ("quote_source_epoch_missing", entry["sourceEpoch"].as_str().is_some_and(|epoch| !epoch.is_empty())),
+        ("quote_source_epoch_mismatch", entry["sourceEpoch"] == exit["sourceEpoch"]),
+        ("entry_record_id_missing", entry["sourceRecordId"].as_str().is_some_and(|id| !id.is_empty())),
+        ("exit_record_id_missing", exit["sourceRecordId"].as_str().is_some_and(|id| !id.is_empty())),
+        ("entry_cursor_invalid", entry["sourceCursor"].as_u64().is_some_and(|cursor| cursor > 0)),
+        ("exit_cursor_invalid", exit["sourceCursor"].as_u64().is_some_and(|cursor| cursor > 0)),
+        ("entry_quote_invalid", entry["bid"].as_f64().is_some_and(|bid| bid.is_finite() && bid > 0.0)
+            && entry["ask"].as_f64().is_some_and(|ask| ask.is_finite() && ask >= entry["bid"].as_f64().unwrap_or_default())),
+        ("exit_quote_invalid", exit["bid"].as_f64().is_some_and(|bid| bid.is_finite() && bid > 0.0)
+            && exit["ask"].as_f64().is_some_and(|ask| ask.is_finite() && ask >= exit["bid"].as_f64().unwrap_or_default())),
+        ("entry_quote_stale_or_after_decision", entry_time <= markout.signal_timestamp_ms
+            && markout.signal_timestamp_ms.saturating_sub(entry_time) <= freshness),
+        ("exit_quote_stale_or_after_observation", exit_time <= markout.evaluated_timestamp_ms
+            && markout.evaluated_timestamp_ms.saturating_sub(exit_time) <= freshness),
+        ("barriers_not_causal", barriers_causal),
+        ("source_event_count_mismatch", source_path["coverage"]["eventCount"].as_u64() == Some(events.len() as u64)),
+        ("source_event_digest_mismatch", source_path["coverage"]["sourceEventIdsSha256"].as_str() == Some(event_ids_digest.as_str())),
+        ("coverage_epoch_mismatch", source_path["coverage"]["sourceEpoch"] == entry["sourceEpoch"]),
+        ("coverage_cursor_start_mismatch", source_path["coverage"]["sourceCursorStart"] == entry["sourceCursor"]),
+        ("coverage_cursor_end_mismatch", source_path["coverage"]["sourceCursorEnd"] == exit["sourceCursor"]),
+        ("first_event_cursor_mismatch", events.first().and_then(|event| event["sourceCursor"].as_u64()) == source_path["coverage"]["sourceCursorStart"].as_u64()),
+        ("last_event_cursor_mismatch", events.last().and_then(|event| event["sourceCursor"].as_u64()) == source_path["coverage"]["sourceCursorEnd"].as_u64()),
+        ("first_event_does_not_match_entry_quote", events.first().is_some_and(|event| event["sourceCursor"] == entry["sourceCursor"] && event["sourceRecordId"] == entry["sourceRecordId"] && event["timestampMs"] == entry["timestampMs"])),
+        ("last_event_does_not_match_exit_quote", events.last().is_some_and(|event| event["sourceCursor"] == exit["sourceCursor"] && event["sourceRecordId"] == exit["sourceRecordId"] && event["timestampMs"] == exit["timestampMs"])),
+        ("maximum_gap_mismatch", source_path["coverage"]["maximumGapMs"].as_u64() == Some(maximum_gap_ms)),
+        ("maximum_gap_exceeded", source_path["coverage"]["maximumGapMs"].as_u64()
+            .zip(source_path["coverage"]["sampleIntervalMs"].as_u64().zip(source_path["coverage"]["freshnessMaxAgeMs"].as_u64()))
+            .is_some_and(|(gap, (interval, freshness))| gap <= interval.saturating_add(freshness))),
+        ("source_event_invalid", !events.iter().any(|event| {
+            event["sourceSystem"] != "paper_exchange.market_mark_evidence"
+                || event["sourceEpoch"] != entry["sourceEpoch"]
+                || event["sourceCursor"].as_u64().is_none_or(|cursor| cursor == 0)
+                || event["sourceRecordId"].as_str().is_none_or(str::is_empty)
+                || event["timestampMs"].as_u64().is_none_or(|timestamp| timestamp < entry_time || timestamp > exit_time)
+                || event["bid"].as_f64().is_none_or(|price| !price.is_finite() || price <= 0.0)
+                || event["ask"].as_f64().is_none_or(|price| !price.is_finite() || price < event["bid"].as_f64().unwrap_or_default())
+        })),
+        ("source_events_out_of_order", !events.windows(2).any(|pair| {
+            pair[0]["timestampMs"].as_u64().zip(pair[1]["timestampMs"].as_u64()).is_none_or(|(previous, current)| current < previous)
+                || pair[0]["sourceCursor"].as_u64().zip(pair[1]["sourceCursor"].as_u64()).is_none_or(|(previous, current)| current <= previous)
+        })),
+    ];
+    if let Some((reason, _)) = path_checks.iter().find(|(_, valid)| !valid) {
+        return unavailable("incomplete", reason);
+    }
+    let observation_end = markout.evaluated_timestamp_ms.min(expiry);
+    let observation_window_complete = markout.evaluated_timestamp_ms >= expiry && exit_time >= expiry;
+    for event in events {
+        let Some(timestamp) = event["timestampMs"].as_u64() else {
+            continue;
+        };
+        if timestamp < markout.signal_timestamp_ms {
+            continue;
+        }
+        if timestamp > observation_end {
+            break;
+        }
+        let Some(price) = event[price_key].as_f64() else {
+            return unavailable("incomplete", "executable_side_quote_missing");
+        };
+        // Evaluate the stop first when one source quote crosses both barriers.
+        let trigger_kind = match direction {
+            "bullish" | "long" if price <= stop => Some("stop"),
+            "bullish" | "long" if price >= target => Some("target"),
+            "bearish" | "short" if price >= stop => Some("stop"),
+            "bearish" | "short" if price <= target => Some("target"),
+            _ => None,
+        };
+        if let Some(trigger_kind) = trigger_kind {
+            return RevSfpCounterfactualPath {
+                status: "triggered".to_owned(),
+                observation_window_complete,
+                fallback: "unchanged_baseline".to_owned(),
+                trigger_kind: Some(trigger_kind.to_owned()),
+                executable_side: Some(side.to_owned()),
+                trigger_timestamp_ms: Some(timestamp),
+                trigger_quote_price: Some(price),
+                source_record_id: event["sourceRecordId"].as_str().map(str::to_owned),
+                observation_end_timestamp_ms: Some(observation_end),
+                reason: None,
+            };
+        }
+    }
+    RevSfpCounterfactualPath {
+        status: "no_trigger".to_owned(),
+        observation_window_complete,
+        fallback: "unchanged_baseline".to_owned(),
+        trigger_kind: None,
+        executable_side: Some(side.to_owned()),
+        trigger_timestamp_ms: None,
+        trigger_quote_price: None,
+        source_record_id: None,
+        observation_end_timestamp_ms: Some(observation_end),
+        reason: Some(if observation_window_complete {
+            "no_barrier_crossing_through_source_expiry".to_owned()
+        } else {
+            "no_barrier_crossing_through_observed_path_end".to_owned()
+        }),
+    }
+}
+
+fn rev_sfp_alternative_arm_request(
+    instance: &serde_json::Value,
+    markout: &ScoutMarkoutRequest,
+    observation: &serde_json::Value,
+) -> Option<RevSfpAlternativeArmRequest> {
+    let mut attribution: strategies::StructureAttribution =
+        serde_json::from_value(instance.get("structure_attribution")?.clone()).ok()?;
+    if attribution.catalogue_id != "REV-SFP" || !attribution.is_valid() {
+        return None;
+    }
+    let source_event_id = instance["source_insight_event_id"]
+        .as_str()
+        .filter(|id| strategies::core::feedback::valid_source_insight_event_id(id))
+        .map(str::to_owned);
+    let profile_id = instance["source_learning_profile_id"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+        .map(str::to_owned);
+    let profile_version = instance["source_learning_profile_version"].as_u64();
+    let context = attribution.context.as_ref();
+    let geometry_complete = context.is_some_and(|context| {
+        context.level.is_some()
+            && context.sweep_extreme.is_some()
+            && context.atr_at_sweep.is_some()
+            && context.penetration_atr.is_some()
+            && context.target_level.is_some()
+            && context.occurred_at_ms.is_some()
+            && context.detected_at_ms.is_some()
+            && context.confirmed_at_ms.is_some()
+            && context.expiry_at_ms.is_some()
+            && context.confirmation_bars.is_some()
+    });
+    let decision_time_ms = markout.signal_timestamp_ms;
+    let stale = context.is_some_and(|context| {
+        context
+            .occurred_at_ms
+            .is_some_and(|time| time > decision_time_ms)
+            || context
+                .detected_at_ms
+                .is_some_and(|time| time > decision_time_ms)
+            || context
+                .confirmed_at_ms
+                .is_some_and(|time| time > decision_time_ms)
+            || context
+                .expiry_at_ms
+                .is_some_and(|time| decision_time_ms > time)
+    });
+    let chronology_valid = context.is_some_and(|context| {
+        context
+            .occurred_at_ms
+            .zip(context.detected_at_ms)
+            .zip(context.confirmed_at_ms)
+            .zip(context.expiry_at_ms)
+            .is_some_and(|(((occurred, detected), confirmed), expiry)| {
+                occurred <= detected
+                    && detected <= confirmed
+                    && confirmed <= decision_time_ms
+                    && decision_time_ms <= expiry
+            })
+    });
+    let source_path = &observation["sourceQuotePath"];
+    let fx_path = &observation["quoteFxPath"];
+    let costs = &observation["modeledExecutionCostEvidence"];
+    let entry_price = context.and_then(|context| match context.direction.as_deref() {
+        Some("bullish" | "long") => source_path["entryQuote"]["ask"].as_f64(),
+        Some("bearish" | "short") => source_path["entryQuote"]["bid"].as_f64(),
+        _ => None,
+    });
+    const MIN_STRUCTURE_STOP_BUFFER_ATR: f64 = 0.05;
+    let barriers_valid = context.is_some_and(|context| {
+        entry_price
+            .zip(context.sweep_extreme)
+            .zip(context.atr_at_sweep)
+            .zip(context.level)
+            .zip(context.target_level)
+            .is_some_and(|((((entry, sweep_extreme), atr), level), target)| {
+                let stop = match context.direction.as_deref() {
+                    Some("bullish" | "long") => sweep_extreme - MIN_STRUCTURE_STOP_BUFFER_ATR * atr,
+                    Some("bearish" | "short") => sweep_extreme + MIN_STRUCTURE_STOP_BUFFER_ATR * atr,
+                    _ => return false,
+                };
+                stop.is_finite() && match context.direction.as_deref() {
+                    Some("bullish" | "long") => stop < sweep_extreme && stop < level && stop < entry && target > level && target > entry,
+                    Some("bearish" | "short") => stop > sweep_extreme && stop > level && stop > entry && target < level && target < entry,
+                    _ => false,
+                }
+            })
+    });
+    let source_path_event_count = source_path["sourceEvents"]
+        .as_array()
+        .map_or(0, Vec::len);
+    let cost_lineage_complete = scout_structure_cost_lineage_complete(observation, markout);
+
+    let mut blockers = Vec::new();
+    if source_event_id.is_none() {
+        blockers.push("source_insight_event_id_missing".to_owned());
+    }
+    if profile_id.is_none() || profile_version.is_none_or(|version| version == 0) {
+        blockers.push("exact_learning_profile_identity_missing".to_owned());
+    }
+    if !attribution.has_verified_parameters() {
+        blockers.push("detector_parameter_hash_unverified".to_owned());
+    }
+    if !geometry_complete {
+        blockers.push("causal_decision_geometry_incomplete".to_owned());
+    }
+    if geometry_complete && !barriers_valid {
+        blockers.push("structural_barriers_not_beyond_decision_entry".to_owned());
+    }
+    if stale {
+        blockers.push("decision_time_outside_source_geometry_window".to_owned());
+    }
+    if geometry_complete && !chronology_valid && !stale {
+        blockers.push("source_geometry_timeline_invalid".to_owned());
+    }
+    if source_path_event_count == 0 || source_path["status"] != "complete" {
+        blockers.push("causal_executable_quote_series_unavailable".to_owned());
+    }
+    if !cost_lineage_complete {
+        blockers.push("quote_fx_or_modeled_fee_lineage_incomplete".to_owned());
+    }
+    // The source may identify a confirmed opposing swing, but current Scout
+    // marks do not provide size-aware fills or fee schedules at this arm's
+    // hypothetical exit time.
+    if context.and_then(|context| context.target_level).is_none() {
+        blockers.push("opposing_structure_target_geometry_unavailable".to_owned());
+    }
+    blockers.push("alternative_exit_fee_schedule_unavailable".to_owned());
+    blockers.push("market_depth_and_fill_evidence_unavailable".to_owned());
+
+    let status = if stale {
+        "stale"
+    } else if !geometry_complete
+        || !chronology_valid
+        || !barriers_valid
+        || source_event_id.is_none()
+        || profile_id.is_none()
+        || profile_version.is_none_or(|version| version == 0)
+        || !attribution.has_verified_parameters()
+        || source_path_event_count == 0
+        || source_path["status"] != "complete"
+        || !cost_lineage_complete
+    {
+        "incomplete"
+    } else {
+        "untested"
+    };
+    let identity = serde_json::to_vec(&(
+        source_event_id.as_deref(),
+        attribution.opportunity_cluster_id.as_str(),
+        profile_id.as_deref(),
+        profile_version,
+        decision_time_ms,
+        attribution.detector_id.as_str(),
+        attribution.detector_version.as_str(),
+        attribution.variant_id.as_str(),
+        attribution.parameters_sha256.as_str(),
+    ))
+    .unwrap_or_default();
+    let request_fingerprint = format!("{:x}", sha2::Sha256::digest(identity));
+    let source_quote_path_digest = source_path["coverage"]["sourceEventIdsSha256"]
+        .as_str()
+        .filter(|digest| digest.starts_with("sha256:") && digest.len() == 71)
+        .map(str::to_owned);
+    let quote_fx_path_digest = fx_path["coverage"]["sourceEventIdsSha256"]
+        .as_str()
+        .filter(|digest| digest.starts_with("sha256:") && digest.len() == 71)
+        .map(str::to_owned);
+    let baseline_arm_id = format!("rev-sfp-baseline:{}", &request_fingerprint[..24]);
+    let candidate_arm_id = format!("rev-sfp-structural-stop-target:{}", &request_fingerprint[..24]);
+    let baseline_arm = RevSfpAlternativeArm {
+        arm_id: baseline_arm_id.clone(),
+        arm_role: "baseline".to_owned(),
+        hypothesis: "unchanged_strategy".to_owned(),
+        status: "preserved".to_owned(),
+        path_lineage_id: format!("{baseline_arm_id}:path"),
+        source_quote_path_status: source_path["status"]
+            .as_str()
+            .unwrap_or("unavailable")
+            .to_owned(),
+        quote_fx_path_status: fx_path["status"]
+            .as_str()
+            .unwrap_or("unavailable")
+            .to_owned(),
+        modeled_cost_status: costs["status"]
+            .as_str()
+            .unwrap_or("unavailable")
+            .to_owned(),
+        source_quote_path_digest: source_quote_path_digest.clone(),
+        quote_fx_path_digest: quote_fx_path_digest.clone(),
+        counterfactual_path: None,
+        stop_anchor: None,
+        stop_price: None,
+        stop_buffer_atr: None,
+        target_anchor: None,
+        target_price: None,
+        blockers: Vec::new(),
+    };
+    let mut candidate_arm = RevSfpAlternativeArm {
+        arm_id: candidate_arm_id.clone(),
+        arm_role: "context".to_owned(),
+        hypothesis: "sweep_extreme_plus_0_05_atr_stop_confirmed_opposing_swing_target".to_owned(),
+        status: status.to_owned(),
+        path_lineage_id: format!("{candidate_arm_id}:path"),
+        source_quote_path_status: source_path["status"]
+            .as_str()
+            .unwrap_or("unavailable")
+            .to_owned(),
+        quote_fx_path_status: fx_path["status"]
+            .as_str()
+            .unwrap_or("unavailable")
+            .to_owned(),
+        modeled_cost_status: if cost_lineage_complete {
+            "per_arm_exit_fee_schedule_unavailable".to_owned()
+        } else {
+            "incomplete".to_owned()
+        },
+        source_quote_path_digest,
+        quote_fx_path_digest,
+        counterfactual_path: None,
+        stop_anchor: context
+            .and_then(|context| context.sweep_extreme.map(|_| "sweep_extreme".to_owned())),
+        stop_price: context.and_then(|context| {
+            context
+                .sweep_extreme
+                .zip(context.atr_at_sweep)
+                .map(|(extreme, atr)| match context.direction.as_deref() {
+                    Some("bullish" | "long") => extreme - MIN_STRUCTURE_STOP_BUFFER_ATR * atr,
+                    Some("bearish" | "short") => extreme + MIN_STRUCTURE_STOP_BUFFER_ATR * atr,
+                    _ => f64::NAN,
+                })
+                .filter(|price| price.is_finite() && *price > 0.0)
+        }),
+        stop_buffer_atr: Some(MIN_STRUCTURE_STOP_BUFFER_ATR),
+        target_anchor: context
+            .and_then(|context| context.target_level.map(|_| "confirmed_opposing_swing".to_owned())),
+        target_price: context.and_then(|context| context.target_level),
+        blockers: blockers.clone(),
+    };
+    candidate_arm.counterfactual_path = Some(project_rev_sfp_counterfactual_path(
+        &attribution,
+        markout,
+        source_path,
+        candidate_arm.stop_price,
+    ));
+    if let Some(context) = attribution.context.as_mut() {
+        context.scout_arm_evidence = Some(strategies::StructureScoutArmEvidence {
+            schema_version: 1,
+            request_id: format!("rev-sfp-trial:v1:{request_fingerprint}"),
+            comparison_id: format!("rev-sfp-comparison:v1:{request_fingerprint}"),
+            arm_id: candidate_arm.arm_id.clone(),
+            arm_role: candidate_arm.arm_role.clone(),
+            hypothesis: candidate_arm.hypothesis.clone(),
+            status: candidate_arm.status.clone(),
+            stop_anchor: candidate_arm.stop_anchor.clone(),
+            stop_price: candidate_arm.stop_price,
+            stop_buffer_atr: candidate_arm.stop_buffer_atr,
+            target_anchor: candidate_arm.target_anchor.clone(),
+            target_price: candidate_arm.target_price,
+            source_quote_path_digest: candidate_arm.source_quote_path_digest.clone(),
+            quote_fx_path_digest: candidate_arm.quote_fx_path_digest.clone(),
+            modeled_cost_status: candidate_arm.modeled_cost_status.clone(),
+            counterfactual_path: candidate_arm.counterfactual_path.as_ref().map(|path| {
+                strategies::StructureScoutCounterfactualPath {
+                    status: path.status.clone(),
+                    observation_window_complete: path.observation_window_complete,
+                    fallback: path.fallback.clone(),
+                    trigger_kind: path.trigger_kind.clone(),
+                    executable_side: path.executable_side.clone(),
+                    trigger_timestamp_ms: path.trigger_timestamp_ms,
+                    trigger_quote_price: path.trigger_quote_price,
+                    source_record_id: path.source_record_id.clone(),
+                    observation_end_timestamp_ms: path.observation_end_timestamp_ms,
+                    reason: path.reason.clone(),
+                }
+            }),
+            blockers: candidate_arm.blockers.clone(),
+        });
+    }
+    Some(RevSfpAlternativeArmRequest {
+        schema_version: 1,
+        request_id: format!("rev-sfp-trial:v1:{request_fingerprint}"),
+        comparison_id: format!("rev-sfp-comparison:v1:{request_fingerprint}"),
+        status: status.to_owned(),
+        source_insight_event_id: source_event_id,
+        opportunity_cluster_id: attribution.opportunity_cluster_id.clone(),
+        profile_id,
+        profile_version,
+        decision_time_ms,
+        attribution,
+        baseline_arm,
+        candidate_arm,
+        source_quote_path_status: source_path["status"].as_str().unwrap_or("unavailable").to_owned(),
+        quote_fx_path_status: fx_path["status"].as_str().unwrap_or("unavailable").to_owned(),
+        modeled_cost_status: costs["status"].as_str().unwrap_or("unavailable").to_owned(),
+        source_path_event_count,
+        blockers,
+    })
+}
+
+fn attach_rev_sfp_arm_attribution(
+    outcome: &mut ScoutOutcomeRequest,
+    request_attribution: Option<strategies::StructureAttribution>,
+) {
+    let Some(mut attribution) = request_attribution else {
+        return;
+    };
+    if let Some(existing) = outcome.structure_attribution.as_ref() {
+        attribution.arm_role = existing.arm_role.clone();
+    }
+    outcome.structure_attribution = Some(attribution);
+}
+
 fn scout_horizon_is_timely(markout: &ScoutMarkoutRequest) -> bool {
     let due_at = markout
         .signal_timestamp_ms
@@ -540,6 +1298,91 @@ fn persisted_scout_path_evidence(value: Option<&serde_json::Value>) -> serde_jso
     }
 }
 
+fn structure_outcome_disposition(
+    attribution: &strategies::StructureAttribution,
+    markout: &ScoutMarkoutRequest,
+    direction: &str,
+    existing: Option<&str>,
+) -> String {
+    // Preserve explicit negative/stale/mismatched states supplied by the
+    // source. Scout outcomes must not turn those into usable policy evidence.
+    if matches!(existing, Some("stale" | "mismatched" | "unsupported")) {
+        return existing.unwrap_or("incomplete").to_owned();
+    }
+    let context = attribution.context.as_ref();
+    let decision_time = markout.signal_timestamp_ms;
+    let stale = context.is_some_and(|context| {
+        context
+            .occurred_at_ms
+            .is_some_and(|occurred| occurred > decision_time)
+            || context
+                .detected_at_ms
+                .is_some_and(|detected| detected > decision_time)
+            || context
+                .confirmed_at_ms
+                .is_some_and(|confirmed| confirmed > decision_time)
+            || context
+                .expiry_at_ms
+                .is_some_and(|expiry| decision_time > expiry)
+    });
+    if stale {
+        return "stale".to_owned();
+    }
+    let geometry_complete = context.is_some_and(|context| {
+        context.level.is_some()
+            && context.sweep_extreme.is_some()
+            && context.penetration_atr.is_some()
+            && context.occurred_at_ms.is_some()
+            && context.detected_at_ms.is_some()
+            && context.confirmed_at_ms.is_some()
+            && context.expiry_at_ms.is_some()
+            && context.confirmation_bars.is_some()
+    });
+    let path_complete = markout.scout_path_evidence.as_ref().is_some_and(|path| {
+        path["schema_version"].as_u64() == Some(1)
+            && path["status"].as_str() == Some("complete")
+            && path["complete"].as_bool() == Some(true)
+            && path["source"].as_str() == Some("per_symbol_book_event")
+            && path["direction"].as_str() == Some(direction)
+            && path["executable_side"].as_str()
+                == Some(if direction == "bullish" {
+                    "sell_bid_for_long"
+                } else {
+                    "buy_ask_for_short"
+                })
+            && path["sample_count"].as_u64().is_some_and(|count| count > 0)
+            && path["source_timestamps_monotonic"].as_bool() == Some(true)
+    });
+    let prices_and_fees_present = markout.taker_fee_rate.is_finite()
+        && markout.taker_fee_rate >= 0.0
+        && [
+            markout.reference_entry_price,
+            markout.reference_exit_price,
+            markout.entry_bid,
+            markout.entry_ask,
+            markout.exit_bid,
+            markout.exit_ask,
+        ]
+        .into_iter()
+        .flatten()
+        .all(|price| price.is_finite() && price > 0.0)
+        && markout.reference_entry_price.is_some()
+        && markout.reference_exit_price.is_some()
+        && markout.entry_bid.is_some()
+        && markout.entry_ask.is_some()
+        && markout.exit_bid.is_some()
+        && markout.exit_ask.is_some();
+    if !attribution.has_verified_parameters()
+        || !geometry_complete
+        || !path_complete
+        || !prices_and_fees_present
+    {
+        "incomplete".to_owned()
+    } else {
+        existing.unwrap_or("untested").to_owned()
+    }
+}
+
 async fn record_scout_markout_observation(
     service: &ServiceState,
     decision_id: &str,
@@ -556,16 +1399,28 @@ async fn record_scout_markout_observation(
         .and_then(serde_json::Value::as_array)
         .cloned()
         .unwrap_or_default();
-    let duplicate = observations.iter().any(|existing| {
+    let duplicate_index = observations.iter().position(|existing| {
         existing["kind"] == observation["kind"]
             && (observation["kind"] == "strategy_exit"
                 || existing["horizon_seconds"] == observation["horizon_seconds"])
     });
-    if duplicate {
-        return Ok(());
-    }
     let mut observations = observations;
-    observations.push(observation);
+    if let Some(index) = duplicate_index {
+        let existing_trial = &observations[index]["revSfpAlternativeArmRequest"];
+        let new_trial = &observation["revSfpAlternativeArmRequest"];
+        let old_status = existing_trial["status"].as_str();
+        let new_status = new_trial["status"].as_str();
+        let should_upgrade = !new_trial.is_null()
+            && (existing_trial.is_null()
+                || (old_status == Some("incomplete")
+                    && matches!(new_status, Some("stale" | "untested"))));
+        if !should_upgrade {
+            return Ok(());
+        }
+        observations[index]["revSfpAlternativeArmRequest"] = new_trial.clone();
+    } else {
+        observations.push(observation);
+    }
     instance["scout_markout_observations"] = serde_json::json!(observations);
     state.scout_lifecycle_updated_at_ms = state.scout_lifecycle_updated_at_ms.max(scout_now_ms());
     persist_scout_state(
@@ -611,8 +1466,13 @@ fn scout_outcome_from_markout(
     let learning_context = instance["scout_learning_context"].as_str()?.to_owned();
     let structure_attribution = match instance.get("structure_attribution") {
         Some(value) if !value.is_null() => {
-            let attribution: strategies::StructureAttribution =
+            let mut attribution: strategies::StructureAttribution =
                 serde_json::from_value(value.clone()).ok()?;
+            match instance["scout_comparison_role"].as_str() {
+                Some("baseline") => attribution.arm_role = "baseline".to_owned(),
+                Some("variant") => attribution.arm_role = "context".to_owned(),
+                _ => {}
+            }
             if !attribution.is_valid() {
                 return None;
             }
@@ -633,16 +1493,18 @@ fn scout_outcome_from_markout(
         }
         _ => None,
     };
-    let structure_evidence_disposition = if structure_attribution
-        .as_ref()
-        .is_some_and(|attribution| !attribution.has_verified_parameters())
-    {
-        Some("incomplete".to_owned())
-    } else {
+    let structure_evidence_disposition = structure_attribution.as_ref().map(|attribution| {
+        structure_outcome_disposition(
+            attribution,
+            &markout,
+            direction,
+            instance["structure_evidence_disposition"].as_str(),
+        )
+    }).or_else(|| {
         instance["structure_evidence_disposition"]
             .as_str()
             .map(str::to_owned)
-    };
+    });
     if !notional.is_finite() || notional <= 0.0 {
         return None;
     }
@@ -2219,19 +3081,16 @@ impl ScoutSample {
                 .structure_policy_reference
                 .as_ref()
                 .is_some_and(|reference| {
-                    self.profile_version.is_none_or(|version| {
-                        !reference.matches_profile(&self.profile_id, version)
-                    })
+                    self.profile_version
+                        .is_none_or(|version| !reference.matches_profile(&self.profile_id, version))
                 })
         {
             return None;
         }
         let net_return_percent =
             ((exit_price / self.entry_price - 1.0) * f64::from(self.side) * 100.0) - cost_percent;
-        let structure_evidence_disposition = self
-            .structure_evidence_disposition
-            .clone()
-            .or_else(|| {
+        let structure_evidence_disposition =
+            self.structure_evidence_disposition.clone().or_else(|| {
                 self.structure_attribution
                     .as_ref()
                     .filter(|attribution| !attribution.has_verified_parameters())
@@ -2404,7 +3263,10 @@ async fn generate_live_candidates(
                 Some(value) if !value.is_null() => {
                     let attribution: strategies::StructureAttribution =
                         serde_json::from_value(value.clone()).map_err(|_| {
-                            (StatusCode::BAD_REQUEST, "invalid structure attribution".into())
+                            (
+                                StatusCode::BAD_REQUEST,
+                                "invalid structure attribution".into(),
+                            )
                         })?;
                     if !attribution.is_valid() {
                         return Err((
@@ -2420,13 +3282,22 @@ async fn generate_live_candidates(
                 Some(value) if !value.is_null() => {
                     let reference: strategies::StructurePolicyReference =
                         serde_json::from_value(value.clone()).map_err(|_| {
-                            (StatusCode::BAD_REQUEST, "invalid structure policy reference".into())
+                            (
+                                StatusCode::BAD_REQUEST,
+                                "invalid structure policy reference".into(),
+                            )
                         })?;
                     let profile_id = profile.profile_id.as_deref().ok_or_else(|| {
-                        (StatusCode::BAD_REQUEST, "structure policy profile identity missing".into())
+                        (
+                            StatusCode::BAD_REQUEST,
+                            "structure policy profile identity missing".into(),
+                        )
                     })?;
                     let profile_version = profile.profile_version.ok_or_else(|| {
-                        (StatusCode::BAD_REQUEST, "structure policy profile identity missing".into())
+                        (
+                            StatusCode::BAD_REQUEST,
+                            "structure policy profile identity missing".into(),
+                        )
                     })?;
                     if !reference.matches_profile(profile_id, profile_version) {
                         return Err((
@@ -2482,8 +3353,8 @@ async fn generate_live_candidates(
                     candidate["strategy"] = serde_json::json!(profile.strategy);
                     candidate["direction"] = serde_json::json!(direction);
                     if let Some(attribution) = &structure_attribution {
-                        candidate["structure_attribution"] = serde_json::to_value(attribution)
-                            .unwrap_or(serde_json::Value::Null);
+                        candidate["structure_attribution"] =
+                            serde_json::to_value(attribution).unwrap_or(serde_json::Value::Null);
                         if !attribution.has_verified_parameters() {
                             candidate["structure_evidence_disposition"] =
                                 serde_json::json!("incomplete");
@@ -2495,8 +3366,8 @@ async fn generate_live_candidates(
                         }
                     }
                     if let Some(reference) = &structure_policy_reference {
-                        candidate["structure_policy_reference"] = serde_json::to_value(reference)
-                            .unwrap_or(serde_json::Value::Null);
+                        candidate["structure_policy_reference"] =
+                            serde_json::to_value(reference).unwrap_or(serde_json::Value::Null);
                     }
                     if let Some(regime) = profile.market_regime.as_deref() {
                         candidate["market_regime"] = serde_json::json!(regime);
@@ -3353,7 +4224,7 @@ mod strategy_walk_forward_tests {
         assert!(unknown.get("market_regime").is_none());
     }
 
-    fn test_service(path: &std::path::Path, state: PersistedState) -> ServiceState {
+    pub(super) fn test_service(path: &std::path::Path, state: PersistedState) -> ServiceState {
         ServiceState {
             learning_rsocket_url: String::new(),
             insights_rsocket_url: String::new(),
@@ -4423,6 +5294,181 @@ fn live_scout_feature_signal(
 mod scout_markout_instance_tests {
     use super::*;
 
+    fn complete_structure_cost_observation() -> serde_json::Value {
+        let source_event_digest = format!(
+            "sha256:{:x}",
+            sha2::Sha256::digest(
+                serde_json::to_vec(&vec![
+                    "quote:BTC-USDT:1",
+                    "quote-event-2",
+                    "quote:BTC-USDT:3",
+                ])
+                .unwrap(),
+            )
+        );
+        let fx_event_digest = format!(
+            "sha256:{:x}",
+            sha2::Sha256::digest(
+                serde_json::to_vec(&vec!["quote:USDT-USD:3", "fx-event-4", "quote:USDT-USD:5"])
+                    .unwrap(),
+            )
+        );
+        let quote = |symbol: &str, epoch: &str, cursor: u64, timestamp: u64| {
+            serde_json::json!({
+                "sourceSystem":"paper_exchange.market_mark_evidence",
+                "sourceEpoch":epoch,"sourceCursor":cursor,
+                "sourceRecordId":format!("quote:{symbol}:{cursor}"),
+                "timestampMs":timestamp,"bid":100.0,"ask":100.1
+            })
+        };
+        let fee = |cursor: u64, requested_at: u64| {
+            serde_json::json!({
+                "requestedAtUtcMs":requested_at,
+                "status":"matched",
+                "schedule":{
+                    "instrument_class":"spot","fee_currency_convention":"quote",
+                    "source_epoch":"fee-epoch","source_cursor":cursor,
+                    "source_record_id":format!("fee:{cursor}"),"fee_schedule_id":"spot-fees",
+                    "fee_schedule_version":"v1","taker_rate":0.001,
+                    "source_timestamp_utc_ms":requested_at,"effective_from_utc_ms":1,
+                    "effective_to_utc_ms":null
+                }
+            })
+        };
+        serde_json::json!({
+            "sourceQuotePath":{
+                "schemaVersion":1,"status":"complete","symbol":"BTC-USDT",
+                "sourceSystem":"paper_exchange.market_mark_evidence",
+                "entryQuote":quote("BTC-USDT","market-epoch",1,100),
+                "exitQuote":quote("BTC-USDT","market-epoch",3,200),
+                "sourceEvents":[
+                    quote("BTC-USDT","market-epoch",1,100),
+                    {"sourceSystem":"paper_exchange.market_mark_evidence",
+                        "sourceEpoch":"market-epoch","sourceCursor":2,"sourceRecordId":"quote-event-2",
+                        "timestampMs":150,"bid":100.5,"ask":100.6},
+                    quote("BTC-USDT","market-epoch",3,200)
+                ],
+                "coverage":{"sourceEpoch":"market-epoch","sourceCursorStart":1,
+                    "sourceCursorEnd":3,"eventCount":3,"maximumGapMs":50,
+                    "sampleIntervalMs":100,"freshnessMaxAgeMs":10,
+                    "sourceEventIdsSha256":source_event_digest}
+            },
+            "quoteFxPath":{
+                "schemaVersion":1,"status":"complete","symbol":"USDT-USD",
+                "sourceSystem":"paper_exchange.market_mark_evidence",
+                "entryQuote":quote("USDT-USD","fx-epoch",3,100),
+                "exitQuote":quote("USDT-USD","fx-epoch",5,200),
+                "sourceEvents":[
+                    quote("USDT-USD","fx-epoch",3,100),
+                    {"sourceSystem":"paper_exchange.market_mark_evidence",
+                        "sourceEpoch":"fx-epoch","sourceCursor":4,"sourceRecordId":"fx-event-4",
+                        "timestampMs":150,"bid":0.9999,"ask":1.0001},
+                    quote("USDT-USD","fx-epoch",5,200)
+                ],
+                "coverage":{"sourceEpoch":"fx-epoch","sourceCursorStart":3,
+                    "sourceCursorEnd":5,"eventCount":3,"maximumGapMs":50,
+                    "sampleIntervalMs":100,"freshnessMaxAgeMs":10,
+                    "sourceEventIdsSha256":fx_event_digest}
+            },
+            "modeledExecutionCostEvidence":{
+                "schemaVersion":1,"status":"fee_schedule_lineage_complete",
+                "entry":fee(5,100),"exit":fee(6,200)
+            }
+        })
+    }
+
+    fn counterfactual_path_fixture(
+        direction: &str,
+        stop: f64,
+        target: f64,
+        expiry: u64,
+        path_status: &str,
+        events: Vec<serde_json::Value>,
+    ) -> (
+        strategies::StructureAttribution,
+        ScoutMarkoutRequest,
+        serde_json::Value,
+    ) {
+        let (instance, mut markout) = rev_sfp_trial_fixture();
+        let mut attribution: strategies::StructureAttribution =
+            serde_json::from_value(instance["structure_attribution"].clone()).unwrap();
+        let context = attribution.context.as_mut().unwrap();
+        context.direction = Some(direction.to_owned());
+        context.sweep_extreme = Some(stop);
+        context.target_level = Some(target);
+        context.expiry_at_ms = Some(expiry);
+        markout.signal_timestamp_ms = 100;
+        markout.evaluated_timestamp_ms = 200;
+        let entry_price = if matches!(direction, "bullish" | "long") {
+            serde_json::json!({
+                "sourceSystem":"paper_exchange.market_mark_evidence",
+                "sourceEpoch":"market","sourceCursor":1,"sourceRecordId":"entry",
+                "timestampMs":95,"bid":100.0,"ask":100.1
+            })
+        } else {
+            serde_json::json!({
+                "sourceSystem":"paper_exchange.market_mark_evidence",
+                "sourceEpoch":"market","sourceCursor":1,"sourceRecordId":"entry",
+                "timestampMs":95,"bid":99.9,"ask":100.0
+            })
+        };
+        let exit_price = serde_json::json!({
+            "sourceSystem":"paper_exchange.market_mark_evidence",
+            "sourceEpoch":"market","sourceCursor":999,"sourceRecordId":"exit",
+            "timestampMs":200,"bid":100.0,"ask":100.1
+        });
+        let mut source_events = vec![entry_price.clone()];
+        source_events.extend(events);
+        source_events.push(exit_price.clone());
+        let event_ids = source_events
+            .iter()
+            .filter_map(|event| event["sourceRecordId"].as_str())
+            .collect::<Vec<_>>();
+        let event_ids_digest = format!(
+            "sha256:{:x}",
+            sha2::Sha256::digest(serde_json::to_vec(&event_ids).unwrap())
+        );
+        let event_count = source_events.len();
+        let cursor_start = source_events
+            .first()
+            .and_then(|event| event["sourceCursor"].as_u64())
+            .unwrap_or(1);
+        let cursor_end = source_events
+            .last()
+            .and_then(|event| event["sourceCursor"].as_u64())
+            .unwrap_or(cursor_start);
+        let maximum_gap_ms = source_events
+            .windows(2)
+            .filter_map(|pair| {
+                pair[0]["timestampMs"]
+                    .as_u64()
+                    .zip(pair[1]["timestampMs"].as_u64())
+                    .map(|(previous, current)| current.saturating_sub(previous))
+            })
+            .max()
+            .unwrap_or_default();
+        let path = serde_json::json!({
+            "schemaVersion":1,"status":path_status,
+            "symbol":"BTC-USDT",
+            "sourceSystem":"paper_exchange.market_mark_evidence",
+            "entryQuote":entry_price,"exitQuote":exit_price,
+            "coverage":{"freshnessMaxAgeMs":10,"eventCount":event_count,
+                "maximumGapMs":maximum_gap_ms,"sampleIntervalMs":100,
+                "sourceEpoch":"market","sourceCursorStart":cursor_start,
+                "sourceCursorEnd":cursor_end,"sourceEventIdsSha256":event_ids_digest},
+            "sourceEvents":source_events
+        });
+        (attribution, markout, path)
+    }
+
+    fn path_event(timestamp: u64, bid: f64, ask: f64, id: &str) -> serde_json::Value {
+        serde_json::json!({
+            "sourceSystem":"paper_exchange.market_mark_evidence",
+            "sourceEpoch":"market","sourceCursor":timestamp,
+            "sourceRecordId":id,"timestampMs":timestamp,"bid":bid,"ask":ask
+        })
+    }
+
     #[test]
     fn scout_instance_binds_modeled_capital_to_exact_configuration_hash() {
         let mut state = PersistedState::default();
@@ -4898,6 +5944,583 @@ mod scout_markout_instance_tests {
             outcome.structure_attribution.as_ref().unwrap().catalogue_id,
             "REV-SFP"
         );
-        assert_eq!(outcome.structure_evidence_disposition.as_deref(), Some("incomplete"));
+        assert_eq!(
+            outcome.structure_evidence_disposition.as_deref(),
+            Some("incomplete")
+        );
+
+        let comparison_outcome = |arm_role: &str| {
+            let mut comparison_instance = instance.clone();
+            comparison_instance["scout_comparison_role"] = serde_json::json!(arm_role);
+            scout_outcome_from_markout(
+                &comparison_instance,
+                ScoutMarkoutRequest {
+                    decision_id: "structure-1".into(),
+                    symbol: "BTC-USDT".into(),
+                    signal_timestamp_ms: 100,
+                    evaluated_timestamp_ms: 200,
+                    taker_fee_rate: 0.001,
+                    long_net_percent: Some(0.25),
+                    ..ScoutMarkoutRequest::default()
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(
+            comparison_outcome("baseline")
+                .structure_attribution
+                .unwrap()
+                .arm_role,
+            "baseline"
+        );
+        assert_eq!(
+            comparison_outcome("variant")
+                .structure_attribution
+                .unwrap()
+                .arm_role,
+            "context"
+        );
+    }
+
+    #[test]
+    fn rev_sfp_outcome_stays_incomplete_without_complete_executable_path_and_geometry() {
+        let parameters = std::collections::BTreeMap::from([("penetration_atr".into(), 0.2)]);
+        let attribution = strategies::StructureAttribution {
+            schema_version: strategies::StructureAttribution::SCHEMA_VERSION.into(),
+            catalogue_id: "REV-SFP".into(),
+            detector_id: "sfp".into(),
+            detector_version: "v1".into(),
+            variant_id: "reclaim-close".into(),
+            parameters_sha256:
+                strategies::StructureAttribution::parameters_sha256_for(&parameters),
+            parameters: Some(parameters),
+            opportunity_cluster_id: "cluster-1".into(),
+            arm_role: "context".into(),
+            context: Some(strategies::StructureAttributionContext {
+                direction: Some("bullish".into()),
+                level: Some(100.0),
+                target_level: Some(105.0),
+                sweep_extreme: Some(99.0),
+                atr_at_sweep: Some(2.0),
+                penetration_atr: Some(0.2),
+                occurred_at_ms: Some(10),
+                detected_at_ms: Some(11),
+                confirmed_at_ms: Some(12),
+                expiry_at_ms: Some(100),
+                confirmation_bars: Some(1),
+                ..Default::default()
+            }),
+        };
+        let markout = ScoutMarkoutRequest {
+            signal_timestamp_ms: 20,
+            taker_fee_rate: 0.001,
+            reference_entry_price: Some(100.0),
+            reference_exit_price: Some(101.0),
+            scout_path_evidence: Some(serde_json::json!({
+                "schema_version":1,"status":"incomplete","complete":false,
+                "source":"per_symbol_book_event","direction":"bullish",
+                "executable_side":"sell_bid_for_long","sample_count":4,
+                "source_timestamps_monotonic":true
+            })),
+            ..ScoutMarkoutRequest::default()
+        };
+        assert_eq!(
+            structure_outcome_disposition(&attribution, &markout, "bullish", None),
+            "incomplete"
+        );
+
+        let mut complete_markout = markout.clone();
+        complete_markout.entry_bid = Some(99.9);
+        complete_markout.entry_ask = Some(100.1);
+        complete_markout.exit_bid = Some(100.9);
+        complete_markout.exit_ask = Some(101.1);
+        complete_markout.scout_path_evidence = Some(serde_json::json!({
+            "schema_version":1,"status":"complete","complete":true,
+            "source":"per_symbol_book_event","direction":"bullish",
+            "executable_side":"sell_bid_for_long","sample_count":4,
+            "source_timestamps_monotonic":true
+        }));
+        assert_eq!(
+            structure_outcome_disposition(&attribution, &complete_markout, "bullish", None),
+            "untested"
+        );
+
+        let stale = strategies::StructureAttribution {
+            context: Some(strategies::StructureAttributionContext {
+                expiry_at_ms: Some(19),
+                ..attribution.context.clone().unwrap()
+            }),
+            ..attribution
+        };
+        assert_eq!(
+            structure_outcome_disposition(&stale, &markout, "bullish", None),
+            "stale"
+        );
+    }
+
+    #[test]
+    fn rev_sfp_cost_lineage_requires_source_quotes_fx_and_fee_schedules() {
+        let observation = complete_structure_cost_observation();
+        let markout = ScoutMarkoutRequest {
+            symbol: "BTC-USDT".into(),
+            signal_timestamp_ms: 100,
+            evaluated_timestamp_ms: 200,
+            ..ScoutMarkoutRequest::default()
+        };
+        assert!(scout_structure_cost_lineage_complete(&observation, &markout));
+
+        let mut missing_fx = observation.clone();
+        missing_fx["quoteFxPath"]["status"] = serde_json::json!("partial");
+        assert!(!scout_structure_cost_lineage_complete(
+            &missing_fx,
+            &markout
+        ));
+        let mut missing_fees = observation;
+        missing_fees["modeledExecutionCostEvidence"]["status"] =
+            serde_json::json!("partial");
+        assert!(!scout_structure_cost_lineage_complete(
+            &missing_fees,
+            &markout
+        ));
+    }
+
+    fn rev_sfp_trial_fixture() -> (serde_json::Value, ScoutMarkoutRequest) {
+        let parameters = BTreeMap::from([("penetration_atr".into(), 0.2)]);
+        let attribution = strategies::StructureAttribution {
+            schema_version: strategies::StructureAttribution::SCHEMA_VERSION.into(),
+            catalogue_id: "REV-SFP".into(),
+            detector_id: "REV-SFP:v1".into(),
+            detector_version: "REV-SFP:v1".into(),
+            variant_id: "reclaim-close".into(),
+            parameters_sha256:
+                strategies::StructureAttribution::parameters_sha256_for(&parameters),
+            parameters: Some(parameters),
+            opportunity_cluster_id: "cluster-exact-1".into(),
+            arm_role: "context".into(),
+            context: Some(strategies::StructureAttributionContext {
+                timeframe: Some("1m".into()),
+                direction: Some("bullish".into()),
+                market_regime: Some("range".into()),
+                horizon_seconds: Some(60),
+                level: Some(100.0),
+                target_level: Some(105.0),
+                sweep_extreme: Some(99.0),
+                atr_at_sweep: Some(2.0),
+                penetration_atr: Some(0.2),
+                occurred_at_ms: Some(10),
+                detected_at_ms: Some(11),
+                confirmed_at_ms: Some(12),
+                expiry_at_ms: Some(100),
+                confirmation_bars: Some(1),
+                scout_arm_evidence: None,
+            }),
+        };
+        let instance = serde_json::json!({
+            "decision_id":"decision-rev-sfp",
+            "source_insight_event_id":"insights-event:rev-sfp-1",
+            "source_learning_profile_id":"profile-btc-live-v4",
+            "source_learning_profile_version":4,
+            "structure_attribution":attribution
+        });
+        let markout = ScoutMarkoutRequest {
+            decision_id: "decision-rev-sfp".into(),
+            symbol: "BTC-USDT".into(),
+            signal_timestamp_ms: 100,
+            evaluated_timestamp_ms: 200,
+            ..ScoutMarkoutRequest::default()
+        };
+        (instance, markout)
+    }
+
+    #[test]
+    fn rev_sfp_arm_request_is_exact_and_keeps_structural_candidate_untested() {
+        let (instance, markout) = rev_sfp_trial_fixture();
+        let observation = complete_structure_cost_observation();
+        let request = rev_sfp_alternative_arm_request(&instance, &markout, &observation).unwrap();
+        assert_eq!(request.schema_version, 1);
+        assert_eq!(request.status, "untested", "blockers={:?}", request.blockers);
+        assert_eq!(request.source_insight_event_id.as_deref(), Some("insights-event:rev-sfp-1"));
+        assert_eq!(request.opportunity_cluster_id, "cluster-exact-1");
+        assert_eq!(request.profile_id.as_deref(), Some("profile-btc-live-v4"));
+        assert_eq!(request.profile_version, Some(4));
+        assert_eq!(request.attribution.detector_id, "REV-SFP:v1");
+        assert_eq!(request.attribution.variant_id, "reclaim-close");
+        assert_eq!(request.baseline_arm.arm_role, "baseline");
+        assert_eq!(request.baseline_arm.status, "preserved");
+        assert_eq!(request.candidate_arm.arm_role, "context");
+        assert_eq!(request.candidate_arm.status, "untested");
+        assert_ne!(request.baseline_arm.path_lineage_id, request.candidate_arm.path_lineage_id);
+        assert_eq!(
+            request.baseline_arm.source_quote_path_digest,
+            request.candidate_arm.source_quote_path_digest
+        );
+        assert_eq!(request.baseline_arm.quote_fx_path_digest, request.candidate_arm.quote_fx_path_digest);
+        assert_eq!(request.baseline_arm.modeled_cost_status, "fee_schedule_lineage_complete");
+        assert_eq!(request.candidate_arm.modeled_cost_status, "per_arm_exit_fee_schedule_unavailable");
+        assert_eq!(request.candidate_arm.stop_anchor.as_deref(), Some("sweep_extreme"));
+        assert!(request
+            .candidate_arm
+            .stop_price
+            .is_some_and(|price| (price - 98.9).abs() < 1e-9));
+        assert_eq!(request.candidate_arm.stop_buffer_atr, Some(0.05));
+        assert_eq!(request.candidate_arm.target_anchor.as_deref(), Some("confirmed_opposing_swing"));
+        assert_eq!(request.candidate_arm.target_price, Some(105.0));
+        let projected_path = request.candidate_arm.counterfactual_path.as_ref().unwrap();
+        assert_eq!(projected_path.status, "no_trigger", "reason={:?}", projected_path.reason);
+        assert_eq!(projected_path.fallback, "unchanged_baseline");
+        let arm_evidence = request
+            .attribution
+            .context
+            .as_ref()
+            .unwrap()
+            .scout_arm_evidence
+            .as_ref()
+            .unwrap();
+        assert!(arm_evidence.is_valid(), "invalid arm evidence: {arm_evidence:#?}");
+        assert_eq!(arm_evidence.status, "untested");
+        assert_eq!(arm_evidence.stop_buffer_atr, Some(0.05));
+        assert_eq!(
+            arm_evidence.counterfactual_path.as_ref().map(|path| path.status.as_str()),
+            Some("no_trigger")
+        );
+        let mut fabricated_trigger = arm_evidence.clone();
+        fabricated_trigger
+            .counterfactual_path
+            .as_mut()
+            .unwrap()
+            .status = "triggered".to_owned();
+        assert!(!fabricated_trigger.is_valid());
+        assert!(request.blockers.contains(&"alternative_exit_fee_schedule_unavailable".into()));
+        assert!(request.blockers.contains(&"market_depth_and_fill_evidence_unavailable".into()));
+        let mut short_instance = instance.clone();
+        short_instance["structure_attribution"]["context"]["direction"] =
+            serde_json::json!("bearish");
+        short_instance["structure_attribution"]["context"]["sweep_extreme"] =
+            serde_json::json!(101.0);
+        short_instance["structure_attribution"]["context"]["target_level"] =
+            serde_json::json!(95.0);
+        let short_request = rev_sfp_alternative_arm_request(
+            &short_instance,
+            &markout,
+            &observation,
+        )
+        .unwrap();
+        assert!(short_request
+            .candidate_arm
+            .stop_price
+            .is_some_and(|price| (price - 101.1).abs() < 1e-9));
+        assert!(short_request.candidate_arm.stop_buffer_atr == Some(0.05));
+        let encoded = serde_json::to_value(&request).unwrap();
+        assert!(encoded.get("net_return_percent").is_none());
+        assert!(encoded["candidate_arm"].get("fill_price").is_none());
+        assert_eq!(serde_json::from_value::<RevSfpAlternativeArmRequest>(encoded).unwrap(), request);
+    }
+
+    #[test]
+    fn rev_sfp_arm_evidence_is_attached_to_learning_scout_outcome() {
+        let (instance, mut markout) = rev_sfp_trial_fixture();
+        let request = rev_sfp_alternative_arm_request(
+            &instance,
+            &markout,
+            &complete_structure_cost_observation(),
+        )
+        .unwrap();
+        let mut outcome_instance = serde_json::json!({
+            "decision_id":"decision-rev-sfp",
+            "symbol":"BTC-USDT",
+            "strategy":"live-momentum",
+            "direction":"bullish",
+            "signal_timestamp":100,
+            "scout_notional_usd":100.0,
+            "scout_learning_context":"scout:live-momentum:BTC-USDT:bullish:rev-sfp",
+            "scout_exit_scenario":"strategy",
+            "scout_comparison_role":"variant"
+        });
+        outcome_instance["structure_attribution"] =
+            serde_json::to_value(&request.attribution).unwrap();
+        markout.long_net_percent = Some(0.2);
+        let mut outcome = scout_outcome_from_markout(&outcome_instance, markout).unwrap();
+        attach_rev_sfp_arm_attribution(&mut outcome, Some(request.attribution));
+        let learning_event = serde_json::to_value(outcome).unwrap();
+        assert_eq!(
+            learning_event["structure_attribution"]["arm_role"],
+            "context"
+        );
+        assert_eq!(
+            learning_event["structure_attribution"]["context"]["scout_arm_evidence"]["status"],
+            "untested"
+        );
+        assert_eq!(
+            learning_event["structure_attribution"]["context"]["scout_arm_evidence"]["stop_buffer_atr"],
+            0.05
+        );
+        assert_eq!(
+            learning_event["structure_attribution"]["context"]["scout_arm_evidence"]["modeled_cost_status"],
+            "per_arm_exit_fee_schedule_unavailable"
+        );
+    }
+
+    #[test]
+    fn rev_sfp_arm_request_keeps_missing_costs_incomplete_and_expired_geometry_stale() {
+        let (instance, markout) = rev_sfp_trial_fixture();
+        let no_costs = serde_json::json!({
+            "sourceQuotePath":{"schemaVersion":1,"status":"unavailable"},
+            "quoteFxPath":{"schemaVersion":1,"status":"unavailable"},
+            "modeledExecutionCostEvidence":{"schemaVersion":1,"status":"partial"}
+        });
+        let incomplete = rev_sfp_alternative_arm_request(&instance, &markout, &no_costs).unwrap();
+        assert_eq!(incomplete.status, "incomplete");
+        assert_eq!(incomplete.baseline_arm.status, "preserved");
+        assert_eq!(incomplete.candidate_arm.target_price, Some(105.0));
+
+        let mut stale_instance = instance;
+        stale_instance["structure_attribution"]["context"]["expiry_at_ms"] =
+            serde_json::json!(19);
+        let stale = rev_sfp_alternative_arm_request(
+            &stale_instance,
+            &markout,
+            &complete_structure_cost_observation(),
+        )
+        .unwrap();
+        assert_eq!(stale.status, "stale");
+        assert_eq!(stale.baseline_arm.status, "preserved");
+    }
+
+    #[tokio::test]
+    async fn rev_sfp_arm_observation_survives_scout_state_restart() {
+        let path = std::env::temp_dir().join(format!(
+            "scout-rev-sfp-arm-restart-{}-{}.sqlite",
+            std::process::id(),
+            scout_now_ms()
+        ));
+        let (instance, markout) = rev_sfp_trial_fixture();
+        let incomplete_request = rev_sfp_alternative_arm_request(
+            &instance,
+            &markout,
+            &serde_json::json!({
+                "sourceQuotePath":{"schemaVersion":1,"status":"unavailable"},
+                "quoteFxPath":{"schemaVersion":1,"status":"unavailable"},
+                "modeledExecutionCostEvidence":{"schemaVersion":1,"status":"partial"}
+            }),
+        )
+        .unwrap();
+        let request = rev_sfp_alternative_arm_request(
+            &instance,
+            &markout,
+            &complete_structure_cost_observation(),
+        )
+        .unwrap();
+        let mut initial = PersistedState::default();
+        insert_scout_instance(&mut initial, "decision-rev-sfp", instance.clone());
+        persist_scout_state(&path, &initial, &["scout_instances@decision-rev-sfp"]).unwrap();
+        let first = super::strategy_walk_forward_tests::test_service(
+            &path,
+            load_scout_state(&path).unwrap(),
+        );
+        record_scout_markout_observation(
+            &first,
+            "decision-rev-sfp",
+            serde_json::json!({
+                "kind":"strategy_exit",
+                "revSfpAlternativeArmRequest":incomplete_request
+            }),
+        )
+        .await
+        .unwrap();
+        record_scout_markout_observation(
+            &first,
+            "decision-rev-sfp",
+            serde_json::json!({
+                "kind":"strategy_exit",
+                "revSfpAlternativeArmRequest":request
+            }),
+        )
+        .await
+        .unwrap();
+        let retry_incomplete = rev_sfp_alternative_arm_request(
+            &instance,
+            &markout,
+            &serde_json::json!({
+                "sourceQuotePath":{"schemaVersion":1,"status":"unavailable"},
+                "quoteFxPath":{"schemaVersion":1,"status":"unavailable"},
+                "modeledExecutionCostEvidence":{"schemaVersion":1,"status":"partial"}
+            }),
+        )
+        .unwrap();
+        record_scout_markout_observation(
+            &first,
+            "decision-rev-sfp",
+            serde_json::json!({
+                "kind":"strategy_exit",
+                "revSfpAlternativeArmRequest":retry_incomplete
+            }),
+        )
+        .await
+        .unwrap();
+        drop(first);
+
+        let mut restarted = load_scout_state(&path).unwrap();
+        let restored = ensure_scout_instance_loaded(
+            &mut restarted,
+            &path,
+            "decision-rev-sfp",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            restored["scout_markout_observations"][0]["revSfpAlternativeArmRequest"]["status"],
+            "untested"
+        );
+        assert_eq!(
+            restored["scout_markout_observations"][0]["revSfpAlternativeArmRequest"]["opportunity_cluster_id"],
+            "cluster-exact-1"
+        );
+        assert_eq!(
+            restored["scout_markout_observations"][0]["revSfpAlternativeArmRequest"]["candidate_arm"]["counterfactual_path"]["status"],
+            "no_trigger"
+        );
+        drop(restarted);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn rev_sfp_counterfactual_projection_uses_long_bid_and_short_ask_in_event_order() {
+        let long_events = vec![
+            path_event(96, 98.0, 98.1, "pre-decision-stop"),
+            path_event(110, 100.5, 100.6, "long-before-target"),
+            path_event(120, 105.2, 105.3, "long-target"),
+            path_event(130, 98.0, 98.1, "long-later-stop"),
+        ];
+        let (long_attribution, long_markout, long_path) =
+            counterfactual_path_fixture("bullish", 99.0, 105.0, 300, "complete", long_events);
+        let long = project_rev_sfp_counterfactual_path(
+            &long_attribution,
+            &long_markout,
+            &long_path,
+            Some(98.9),
+        );
+        assert_eq!(long.status, "triggered", "reason={:?}", long.reason);
+        assert_eq!(long.trigger_kind.as_deref(), Some("target"));
+        assert_eq!(long.executable_side.as_deref(), Some("sell_bid_for_long"));
+        assert_eq!(long.trigger_timestamp_ms, Some(120));
+        assert_eq!(long.trigger_quote_price, Some(105.2));
+        assert_eq!(long.source_record_id.as_deref(), Some("long-target"));
+
+        let (long_stop_attribution, long_stop_markout, long_stop_path) =
+            counterfactual_path_fixture(
+                "bullish",
+                99.0,
+                105.0,
+                300,
+                "complete",
+                vec![path_event(110, 98.8, 98.9, "long-stop")],
+            );
+        let long_stop = project_rev_sfp_counterfactual_path(
+            &long_stop_attribution,
+            &long_stop_markout,
+            &long_stop_path,
+            Some(98.9),
+        );
+        assert_eq!(long_stop.trigger_kind.as_deref(), Some("stop"));
+        assert_eq!(long_stop.executable_side.as_deref(), Some("sell_bid_for_long"));
+        assert_eq!(long_stop.trigger_timestamp_ms, Some(110));
+
+        let short_events = vec![
+            path_event(96, 101.9, 102.0, "pre-decision-stop"),
+            path_event(110, 100.9, 101.2, "short-stop"),
+            path_event(120, 94.8, 95.0, "short-later-target"),
+        ];
+        let (short_attribution, short_markout, short_path) =
+            counterfactual_path_fixture("bearish", 101.0, 95.0, 300, "complete", short_events);
+        let short = project_rev_sfp_counterfactual_path(
+            &short_attribution,
+            &short_markout,
+            &short_path,
+            Some(101.1),
+        );
+        assert_eq!(short.status, "triggered");
+        assert_eq!(short.trigger_kind.as_deref(), Some("stop"));
+        assert_eq!(short.executable_side.as_deref(), Some("buy_ask_for_short"));
+        assert_eq!(short.trigger_timestamp_ms, Some(110));
+        assert_eq!(short.trigger_quote_price, Some(101.2));
+        assert_eq!(short.source_record_id.as_deref(), Some("short-stop"));
+        assert_eq!(short.fallback, "unchanged_baseline");
+
+        let (short_target_attribution, short_target_markout, short_target_path) =
+            counterfactual_path_fixture(
+                "bearish",
+                101.0,
+                95.0,
+                300,
+                "complete",
+                vec![path_event(110, 94.9, 95.0, "short-target")],
+            );
+        let short_target = project_rev_sfp_counterfactual_path(
+            &short_target_attribution,
+            &short_target_markout,
+            &short_target_path,
+            Some(101.1),
+        );
+        assert_eq!(short_target.trigger_kind.as_deref(), Some("target"));
+        assert_eq!(short_target.executable_side.as_deref(), Some("buy_ask_for_short"));
+        assert_eq!(short_target.trigger_timestamp_ms, Some(110));
+    }
+
+    #[test]
+    fn rev_sfp_counterfactual_no_trigger_falls_back_and_bad_path_is_withheld() {
+        let events = vec![path_event(110, 100.5, 100.6, "no-trigger-1")];
+        let (attribution, markout, path) =
+            counterfactual_path_fixture("bullish", 99.0, 105.0, 300, "complete", events);
+        let no_trigger = project_rev_sfp_counterfactual_path(
+            &attribution,
+            &markout,
+            &path,
+            Some(98.9),
+        );
+        assert_eq!(no_trigger.status, "no_trigger");
+        assert!(!no_trigger.observation_window_complete);
+        assert_eq!(no_trigger.fallback, "unchanged_baseline");
+        assert_eq!(no_trigger.trigger_quote_price, None);
+
+        let mut stale_attribution = attribution.clone();
+        stale_attribution.context.as_mut().unwrap().expiry_at_ms = Some(99);
+        let stale = project_rev_sfp_counterfactual_path(
+            &stale_attribution,
+            &markout,
+            &path,
+            Some(98.9),
+        );
+        assert_eq!(stale.status, "stale");
+        assert_eq!(
+            stale.reason.as_deref(),
+            Some("decision_time_outside_source_geometry_window")
+        );
+
+        let mut incomplete_path = path.clone();
+        incomplete_path["status"] = serde_json::json!("partial");
+        let incomplete = project_rev_sfp_counterfactual_path(
+            &attribution,
+            &markout,
+            &incomplete_path,
+            Some(98.9),
+        );
+        assert_eq!(incomplete.status, "incomplete");
+        assert_eq!(incomplete.trigger_timestamp_ms, None);
+
+        let mut reordered_path = path;
+        reordered_path["sourceEvents"] = serde_json::json!([
+            path_event(120, 100.0, 100.1, "later"),
+            path_event(110, 105.2, 105.3, "out-of-order-target")
+        ]);
+        let reordered = project_rev_sfp_counterfactual_path(
+            &attribution,
+            &markout,
+            &reordered_path,
+            Some(98.9),
+        );
+        assert_eq!(reordered.status, "incomplete");
+        assert_eq!(reordered.trigger_timestamp_ms, None);
     }
 }

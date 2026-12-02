@@ -117,6 +117,7 @@ mod scout_outcome_tests {
                 direction: Some("bullish".into()),
                 market_regime: Some("trend".into()),
                 horizon_seconds: Some(60),
+                ..Default::default()
             }),
         });
         sample.structure_policy_reference = Some(strategies::StructurePolicyReference {

@@ -1,13 +1,13 @@
-#[path = "network/feed_handlers_candles.rs"]
-mod feed_handlers_candles;
 #[path = "network/feed_client.rs"]
 mod feed_client;
+#[path = "network/feed_handlers_candles.rs"]
+mod feed_handlers_candles;
 #[path = "observability/logging.rs"]
 mod logging;
 #[path = "feeds/rolling_volatility.rs"]
 mod rolling_volatility;
 use anyhow::Result;
-use axum::{extract::State, http::StatusCode, routing::get, Json, Router};
+use axum::{Json, Router, extract::State, http::StatusCode, routing::get};
 use bytes::Bytes;
 use dashmap::DashMap;
 use futures_util::StreamExt;
@@ -26,13 +26,13 @@ use std::{
     collections::{BTreeMap, HashMap},
     pin::Pin,
     sync::{
-        atomic::{AtomicU64, Ordering},
         Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
     },
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    sync::{broadcast, watch, Mutex, Semaphore},
+    sync::{Mutex, Semaphore, broadcast, watch},
     time::{Duration, Instant},
 };
 
@@ -423,9 +423,11 @@ mod active_symbol_tests {
     #[test]
     fn refreshes_existing_symbol_and_news_pending_is_age_bounded() {
         let mut active = HashMap::from([("BTC-USDT".to_owned(), 1)]);
-        assert!(admit_symbol(&mut active, "BTC-USDT", 100, 1, 10)
-            .unwrap()
-            .is_empty());
+        assert!(
+            admit_symbol(&mut active, "BTC-USDT", 100, 1, 10)
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(active.get("BTC-USDT"), Some(&100));
 
         let mut learning = NewsLearning::default();

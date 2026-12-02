@@ -62,8 +62,7 @@ fn execution_decision_mark(
         || (ask - expected_ask).abs() > f64::EPSILON * ask.abs().max(1.0)
         || source_epoch.trim().is_empty()
         || source_cursor == 0
-        || source_record_id
-            != format!("paper-book:v1:{source_epoch}:{symbol}:{source_cursor}")
+        || source_record_id != format!("paper-book:v1:{source_epoch}:{symbol}:{source_cursor}")
     {
         return None;
     }
@@ -211,6 +210,7 @@ fn exploratory_event_key_for_signal(signal: &Signal) -> Option<String> {
 }
 
 fn structure_lineage_for_decision(
+    signal: &Signal,
     decision: Option<&serde_json::Value>,
     profile_id: Option<&str>,
     profile_version: Option<u64>,
@@ -221,26 +221,57 @@ fn structure_lineage_for_decision(
     let Some(decision) = decision else {
         return (None, None);
     };
-    let attribution = decision
+    let explicit_attribution = decision
         .get("structure_attribution")
-        .and_then(|value| serde_json::from_value::<strategy::StructureAttribution>(value.clone()).ok())
+        .and_then(|value| {
+            serde_json::from_value::<strategy::StructureAttribution>(value.clone()).ok()
+        })
         .filter(strategy::StructureAttribution::is_valid);
+    let source_event_id_valid = decision
+        .get("source_insight_event_id")
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(strategy::core::feedback::valid_source_insight_event_id)
+        || (decision
+            .get("live_worker_event_identity_version")
+            .and_then(serde_json::Value::as_u64)
+            == Some(u64::from(strategy::LIVE_STRATEGY_EVENT_ID_VERSION))
+            && decision
+                .get("live_worker_event_id")
+                .and_then(serde_json::Value::as_str)
+                .is_some_and(strategy::core::feedback::valid_source_insight_event_id));
+    let attributed_source_patterns = signal
+        .candle_reversals
+        .iter()
+        .filter(|projection| projection.catalogue_id.as_deref() == Some("REV-SFP"))
+        .filter_map(|projection| {
+            projection.source_attribution(signal.market_regime.as_deref(), None)
+        })
+        .collect::<Vec<_>>();
+    let source_attribution = (source_event_id_valid && attributed_source_patterns.len() == 1)
+        .then(|| attributed_source_patterns.into_iter().next())
+        .flatten();
+    let attribution = explicit_attribution.or(source_attribution);
     let policy = decision
         .get("structure_policy_reference")
-        .and_then(|value| serde_json::from_value::<strategy::StructurePolicyReference>(value.clone()).ok())
+        .and_then(|value| {
+            serde_json::from_value::<strategy::StructurePolicyReference>(value.clone()).ok()
+        })
         .filter(|reference| {
             let nonempty = |value: &str| !value.trim().is_empty() && value.len() <= 512;
-            let hash_valid = reference.policy_hash.strip_prefix("sha256:").is_some_and(|digest| {
-                digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
-            });
+            let hash_valid = reference
+                .policy_hash
+                .strip_prefix("sha256:")
+                .is_some_and(|digest| {
+                    digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                });
             nonempty(&reference.policy_id)
                 && hash_valid
                 && nonempty(&reference.profile_id)
                 && reference.policy_version > 0
                 && reference.profile_version > 0
-                && profile_id.zip(profile_version).is_some_and(|(id, version)| {
-                    reference.matches_profile(id, version)
-                })
+                && profile_id
+                    .zip(profile_version)
+                    .is_some_and(|(id, version)| reference.matches_profile(id, version))
         });
     (attribution, policy)
 }
@@ -390,6 +421,7 @@ async fn submit_selected_signal(
         signal,
         dashboard,
         &market,
+        mid,
         now_ms,
         quote_rate,
         exploratory,
@@ -840,6 +872,7 @@ async fn submit_selected_signal(
             .and_then(serde_json::Value::as_u64)
             .or(learned_profile_version);
         let (structure_attribution, structure_policy_reference) = structure_lineage_for_decision(
+            signal,
             signal.strategy_decision.as_ref(),
             profile_id.as_deref(),
             profile_version,
@@ -1278,6 +1311,7 @@ mod selected_signal_order_fee_tests {
 
     #[test]
     fn entry_structure_lineage_requires_valid_attribution_and_exact_profile_reference() {
+        let signal = Signal::default();
         let mut parameters = std::collections::BTreeMap::new();
         parameters.insert("lookback".to_owned(), 12.0);
         let attribution = strategy::StructureAttribution {
@@ -1305,12 +1339,16 @@ mod selected_signal_order_fee_tests {
         });
 
         let (captured_attribution, captured_policy) =
-            structure_lineage_for_decision(Some(&decision), Some("profile-a"), Some(3));
+            structure_lineage_for_decision(&signal, Some(&decision), Some("profile-a"), Some(3));
         assert!(captured_attribution.unwrap().is_valid());
         assert_eq!(captured_policy.unwrap().policy_id, "policy-1");
 
-        let (attribution, policy) =
-            structure_lineage_for_decision(Some(&decision), Some("profile-other"), Some(3));
+        let (attribution, policy) = structure_lineage_for_decision(
+            &signal,
+            Some(&decision),
+            Some("profile-other"),
+            Some(3),
+        );
         assert!(attribution.is_some());
         assert!(policy.is_none());
 
@@ -1318,9 +1356,141 @@ mod selected_signal_order_fee_tests {
         invalid["structure_attribution"]["parameters_sha256"] =
             serde_json::Value::String("sha256:v1:wrong".into());
         let (attribution, _) =
-            structure_lineage_for_decision(Some(&invalid), Some("profile-a"), Some(3));
+            structure_lineage_for_decision(&signal, Some(&invalid), Some("profile-a"), Some(3));
         assert!(attribution.is_none());
-        assert_eq!(structure_lineage_for_decision(None, None, None), (None, None));
+        assert_eq!(
+            structure_lineage_for_decision(&signal, None, None, None),
+            (None, None)
+        );
+    }
+
+    #[test]
+    fn source_rev_sfp_identity_reaches_auto_trader_only_with_exact_current_event() {
+        let parameters =
+            std::collections::BTreeMap::from([("minimum_penetration_atr".to_owned(), 0.1)]);
+        let source_hash = strategy::StructureAttribution::parameters_sha256_for(&parameters)
+            .strip_prefix("sha256:")
+            .unwrap()
+            .to_owned();
+        let mut signal = Signal {
+            symbol: "BTC-USDT".into(),
+            direction: "bearish".into(),
+            market_regime: Some("trend".into()),
+            ..Signal::default()
+        };
+        signal.candle_reversals = vec![strategy::StructureReversalProjection {
+            detector_id: "REV-SFP:v1".into(),
+            result: "match".into(),
+            direction: Some("bearish".into()),
+            timeframe_ms: 60_000,
+            availability: "available".into(),
+            market_stream_status: "continuous".into(),
+            volume_status: "complete".into(),
+            opportunity_cluster_id: Some("op1-00000000000000000000000000000001".into()),
+            catalogue_id: Some("REV-SFP".into()),
+            opportunity_identity_version: Some(1),
+            detector_version: Some("REV-SFP:v1".into()),
+            variant_id: Some("REV-SFP".into()),
+            parameters_sha256: Some(source_hash),
+            parameters: Some(parameters),
+            level: Some(100.0),
+            sweep_extreme: Some(101.0),
+            penetration_atr: Some(0.2),
+            occurred_at_ms: Some(1_800_000_000_000),
+            detected_at_ms: Some(1_800_000_000_020),
+            confirmed_at_ms: Some(1_800_000_000_100),
+            expiry_at_ms: Some(1_800_000_000_700),
+            confirmation_bars: Some(2),
+            ..Default::default()
+        }];
+        let decision = serde_json::json!({
+            "live_worker_event_id":"insights-event:rev-sfp-1",
+            "live_worker_event_identity_version":strategy::LIVE_STRATEGY_EVENT_ID_VERSION,
+            "live_worker_episode_id":"strategy:v1:episode:rev-sfp-1",
+            "learning_profile_version":4
+        });
+        let (attribution, _) = structure_lineage_for_decision(
+            &signal,
+            Some(&decision),
+            Some("profile-btc-v4"),
+            Some(4),
+        );
+        let attribution = attribution.unwrap();
+        assert!(attribution.is_valid());
+        assert_eq!(attribution.catalogue_id, "REV-SFP");
+        assert_eq!(
+            attribution.opportunity_cluster_id,
+            "op1-00000000000000000000000000000001"
+        );
+        assert_eq!(attribution.arm_role, "context");
+        let context = attribution.context.as_ref().unwrap();
+        assert_eq!(context.level, Some(100.0));
+        assert_eq!(context.sweep_extreme, Some(101.0));
+        assert_eq!(context.penetration_atr, Some(0.2));
+        assert_eq!(context.occurred_at_ms, Some(1_800_000_000_000));
+        assert_eq!(context.confirmed_at_ms, Some(1_800_000_000_100));
+        assert_eq!(context.expiry_at_ms, Some(1_800_000_000_700));
+        assert_eq!(context.confirmation_bars, Some(2));
+
+        let mut settings = Settings::default();
+        let lifecycle = canonical_lifecycle_identity_for_reservation(
+            &mut settings,
+            "decision-rev-sfp-1",
+            Some("profile-btc-v4".into()),
+            None,
+            Some(4),
+            Some(attribution.clone()),
+            None,
+            true,
+            None,
+            source_episode_id_for_decision(Some(&decision)).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(lifecycle.structure_attribution, Some(attribution.clone()));
+        assert_eq!(lifecycle.episode_id, "strategy:v1:episode:rev-sfp-1");
+        let restored: Settings =
+            serde_json::from_value(serde_json::to_value(&settings).unwrap()).unwrap();
+        assert_eq!(
+            restored.canonical_lifecycle_links["decision-rev-sfp-1"].structure_attribution,
+            Some(attribution)
+        );
+
+        let stale_decision = serde_json::json!({"live_worker_event_id":"invalid\nevent"});
+        assert!(
+            structure_lineage_for_decision(
+                &signal,
+                Some(&stale_decision),
+                Some("profile-btc-v4"),
+                Some(4)
+            )
+            .0
+            .is_none()
+        );
+
+        signal.candle_reversals[0].detected_at_ms = Some(1_799_999_999_999);
+        assert!(
+            structure_lineage_for_decision(
+                &signal,
+                Some(&decision),
+                Some("profile-btc-v4"),
+                Some(4)
+            )
+            .0
+            .is_none()
+        );
+
+        signal.candle_reversals[0].detected_at_ms = Some(1_800_000_000_020);
+        signal.candle_reversals[0].market_stream_status = "stale".into();
+        assert!(
+            structure_lineage_for_decision(
+                &signal,
+                Some(&decision),
+                Some("profile-btc-v4"),
+                Some(4)
+            )
+            .0
+            .is_none()
+        );
     }
 
     #[test]

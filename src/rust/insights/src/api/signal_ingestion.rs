@@ -530,6 +530,8 @@ fn strategy_signal_from_snapshot(
                 observed_at_ms: value.observed_at_ms,
                 level: value.level,
                 sweep_extreme: value.sweep_extreme,
+                target_level: value.target_level,
+                atr_at_sweep: value.atr_at_sweep,
                 penetration_atr: value.penetration_atr,
                 occurred_at_ms: value.occurred_at_ms,
                 detected_at_ms: value.detected_at_ms,
@@ -635,7 +637,7 @@ async fn ingest_signal_event(
         .unwrap_or(0.0);
     let mut scout_markouts = Vec::<(String, SignalEvaluation, bool, Option<String>)>::new();
     let mut path_samples = Vec::new();
-    let (mut snapshot, records, identity_checkpoint) = {
+    let (mut snapshot, mut records, identity_checkpoint) = {
         let event_timestamp = match &request.event {
             SignalFeedEvent::Price { timestamp, .. }
             | SignalFeedEvent::Trade { timestamp, .. }
@@ -1011,6 +1013,11 @@ async fn ingest_signal_event(
                     if let Some(snapshot) = snapshot.as_mut() {
                         snapshot.withhold_structure_identity();
                     }
+                    for record in &mut records {
+                        if let StoredSignalRecord::Snapshot(persisted) = record {
+                            persisted.withhold_structure_identity();
+                        }
+                    }
                     crate::service_log!(
                         "ERROR",
                         "Structure occurrence identity checkpoint was not acknowledged; withholding IDs: symbol={} error={}",
@@ -1022,6 +1029,11 @@ async fn ingest_signal_event(
         }
     } else if let Some(snapshot) = snapshot.as_mut() {
         snapshot.withhold_structure_identity();
+        for record in &mut records {
+            if let StoredSignalRecord::Snapshot(persisted) = record {
+                persisted.withhold_structure_identity();
+            }
+        }
     }
     if !path_samples.is_empty() {
         let sample_ids = path_samples
@@ -1340,6 +1352,8 @@ mod signal_ingestion_tests {
                 observed_at_ms: Some(1_800_000_000_123),
                 level: Some(100.0),
                 sweep_extreme: Some(101.0),
+                target_level: Some(105.0),
+                atr_at_sweep: Some(2.0),
                 penetration_atr: Some(0.2),
                 occurred_at_ms: Some(1_800_000_000_000),
                 detected_at_ms: Some(1_800_000_000_020),
@@ -1351,10 +1365,13 @@ mod signal_ingestion_tests {
                 opportunity_identity_version: Some(1),
                 detector_version: Some("REV-SFP:v1".into()),
                 variant_id: Some("REV-SFP".into()),
-                parameters_sha256: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into()),
-                parameters: Some(std::collections::BTreeMap::from([
-                    ("lookback_bars".into(), 20.0),
-                ])),
+                parameters_sha256: Some(
+                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                ),
+                parameters: Some(std::collections::BTreeMap::from([(
+                    "lookback_bars".into(),
+                    20.0,
+                )])),
             }],
             continuations: vec![insights::signals::StructureContinuationProjection {
                 detector_id: "trend_pullback_v1".into(),
@@ -1405,6 +1422,8 @@ mod signal_ingestion_tests {
         );
         assert_eq!(signal.candle_reversals[0].level, Some(100.0));
         assert_eq!(signal.candle_reversals[0].sweep_extreme, Some(101.0));
+        assert_eq!(signal.candle_reversals[0].target_level, Some(105.0));
+        assert_eq!(signal.candle_reversals[0].atr_at_sweep, Some(2.0));
         assert_eq!(signal.candle_reversals[0].penetration_atr, Some(0.2));
         assert_eq!(
             signal.candle_reversals[0].occurred_at_ms,
@@ -1427,15 +1446,30 @@ mod signal_ingestion_tests {
             signal.candle_reversals[0].opportunity_cluster_id.as_deref(),
             Some("op1-test-fixture-01")
         );
-        assert_eq!(signal.candle_reversals[0].catalogue_id.as_deref(), Some("REV-SFP"));
-        assert_eq!(signal.candle_reversals[0].opportunity_identity_version, Some(1));
-        assert_eq!(signal.candle_reversals[0].detector_version.as_deref(), Some("REV-SFP:v1"));
-        assert_eq!(signal.candle_reversals[0].variant_id.as_deref(), Some("REV-SFP"));
+        assert_eq!(
+            signal.candle_reversals[0].catalogue_id.as_deref(),
+            Some("REV-SFP")
+        );
+        assert_eq!(
+            signal.candle_reversals[0].opportunity_identity_version,
+            Some(1)
+        );
+        assert_eq!(
+            signal.candle_reversals[0].detector_version.as_deref(),
+            Some("REV-SFP:v1")
+        );
+        assert_eq!(
+            signal.candle_reversals[0].variant_id.as_deref(),
+            Some("REV-SFP")
+        );
         assert_eq!(
             signal.candle_reversals[0].parameters_sha256.as_deref(),
             Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa")
         );
-        assert_eq!(signal.candle_reversals[0].parameters.as_ref().unwrap()["lookback_bars"], 20.0);
+        assert_eq!(
+            signal.candle_reversals[0].parameters.as_ref().unwrap()["lookback_bars"],
+            20.0
+        );
         assert_eq!(signal.continuations.len(), 1);
         assert_eq!(signal.continuations[0].detector_id, "trend_pullback_v1");
         assert_eq!(

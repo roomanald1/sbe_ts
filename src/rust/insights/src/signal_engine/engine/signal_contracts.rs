@@ -105,6 +105,8 @@ pub struct StructureReversalProjection {
     /// such as REV-SFP; ordinary candle hypotheses leave it absent.
     pub level: Option<f64>,
     pub sweep_extreme: Option<f64>,
+    pub target_level: Option<f64>,
+    pub atr_at_sweep: Option<f64>,
     pub penetration_atr: Option<f64>,
     pub occurred_at_ms: Option<u64>,
     pub detected_at_ms: Option<u64>,

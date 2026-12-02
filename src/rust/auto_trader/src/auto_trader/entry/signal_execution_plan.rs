@@ -1664,6 +1664,447 @@ fn selected_exit_policy_profile_identity<'a>(
     (profile_id, profile_version)
 }
 
+struct RevSfpEntryOverlay {
+    stop_loss_percent: f64,
+    take_profit_percent: f64,
+    stop_price: f64,
+    target_price: f64,
+    audit: serde_json::Value,
+}
+
+struct RevSfpPolicyResolution {
+    overlay: Option<RevSfpEntryOverlay>,
+    audit: serde_json::Value,
+}
+
+fn rev_sfp_anchor_exit_percents(
+    direction: &str,
+    entry_reference_price: f64,
+    attribution: &strategy::StructureAttribution,
+    action: &strategy::StructurePolicyAction,
+) -> Option<(f64, f64, f64, f64)> {
+    if !entry_reference_price.is_finite()
+        || entry_reference_price <= 0.0
+        || action.entry_timing != "confirmation_close"
+        || action.entry_buffer_atr.is_some_and(|buffer| buffer != 0.0)
+        || action.stop_anchor != "sweep_extreme_plus_atr_buffer"
+        || action.target_anchor != "confirmed_opposing_swing"
+        || action.trailing_activation_percent.is_some()
+        || action.trailing_distance_percent.is_some()
+    {
+        return None;
+    }
+    let context = attribution.context.as_ref()?;
+    let (level, sweep, atr, target) = context
+        .level
+        .zip(context.sweep_extreme)
+        .zip(context.atr_at_sweep)
+        .zip(context.target_level)
+        .map(|(((level, sweep), atr), target)| (level, sweep, atr, target))?;
+    let stop = match direction {
+        "bullish" | "long" if context.direction.as_deref() == Some("bullish") => {
+            sweep - action.stop_buffer_atr * atr
+        }
+        "bearish" | "short" if context.direction.as_deref() == Some("bearish") => {
+            sweep + action.stop_buffer_atr * atr
+        }
+        _ => return None,
+    };
+    let valid_ordering = match direction {
+        "bullish" | "long" => {
+            stop.is_finite()
+                && stop < sweep
+                && sweep < level
+                && stop < entry_reference_price
+                && target > level
+                && target > entry_reference_price
+        }
+        "bearish" | "short" => {
+            stop.is_finite()
+                && stop > sweep
+                && sweep > level
+                && stop > entry_reference_price
+                && target < level
+                && target < entry_reference_price
+        }
+        _ => false,
+    };
+    if !valid_ordering {
+        return None;
+    }
+    let stop_percent = (entry_reference_price - stop).abs() / entry_reference_price * 100.0;
+    let target_percent = (target - entry_reference_price).abs() / entry_reference_price * 100.0;
+    (stop_percent.is_finite()
+        && stop_percent > 0.0
+        && target_percent.is_finite()
+        && target_percent > 0.0)
+        .then_some((stop, target, stop_percent, target_percent))
+}
+
+fn rev_sfp_policy_reference_audit(
+    reference: Option<&strategy::StructurePolicyReference>,
+    status: &str,
+    reason: &str,
+) -> serde_json::Value {
+    serde_json::json!({
+        "schema_version": 1,
+        "status": status,
+        "reason": reason,
+        "baseline_preserved": status != "applied",
+        "policy_reference": reference,
+    })
+}
+
+fn canonical_rev_sfp_policy_direction(direction: Option<&str>) -> Option<&'static str> {
+    match direction {
+        Some("bullish" | "long") => Some("bullish"),
+        Some("bearish" | "short") => Some("bearish"),
+        _ => None,
+    }
+}
+
+fn rev_sfp_source_event_id(decision: Option<&serde_json::Value>) -> Option<&str> {
+    let direct = decision
+        .and_then(|decision| decision.get("source_insight_event_id"))
+        .and_then(serde_json::Value::as_str)
+        .filter(|event_id| strategy::core::feedback::valid_source_insight_event_id(event_id));
+    direct.or_else(|| {
+        decision
+            .filter(|decision| {
+                decision
+                    .get("live_worker_event_identity_version")
+                    .and_then(serde_json::Value::as_u64)
+                    == Some(u64::from(strategy::LIVE_STRATEGY_EVENT_ID_VERSION))
+            })
+            .and_then(|decision| decision.get("live_worker_event_id"))
+            .and_then(serde_json::Value::as_str)
+            .filter(|event_id| strategy::core::feedback::valid_source_insight_event_id(event_id))
+    })
+}
+
+fn resolve_rev_sfp_entry_policy(
+    settings: &Settings,
+    signal: &Signal,
+    strategy_profile: Option<&StrategyParameterProfile>,
+    strategy: Option<Strategy>,
+    entry_reference_price: f64,
+    immediate_entry_execution: bool,
+    now_ms: u64,
+    explicit_stop: bool,
+    explicit_target: bool,
+    has_validated_exit_policy: bool,
+    has_contextual_stop: bool,
+) -> RevSfpPolicyResolution {
+    let decision = signal.strategy_decision.as_ref();
+    let (attribution, reference) = structure_lineage_for_decision(
+        signal,
+        decision,
+        decision
+            .and_then(|decision| decision.get("learning_profile_id"))
+            .or_else(|| decision.and_then(|decision| decision.get("scout_parameter_profile_id")))
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| strategy_profile.and_then(|profile| profile.profile_id.as_deref())),
+        decision
+            .and_then(|decision| decision.get("learning_profile_version"))
+            .or_else(|| decision.and_then(|decision| decision.get("profile_version")))
+            .and_then(serde_json::Value::as_u64)
+            .or_else(|| strategy_profile.and_then(|profile| profile.profile_version)),
+    );
+    let Some(attribution) = attribution.filter(|value| value.catalogue_id == "REV-SFP") else {
+        return RevSfpPolicyResolution {
+            overlay: None,
+            audit: rev_sfp_policy_reference_audit(
+                reference.as_ref(),
+                "baseline_no_structure",
+                "no_valid_source_backed_rev_sfp_attribution",
+            ),
+        };
+    };
+    let Some(reference) = reference else {
+        return RevSfpPolicyResolution {
+            overlay: None,
+            audit: rev_sfp_policy_reference_audit(
+                None,
+                "baseline_no_policy_reference",
+                "no_exact_structure_policy_reference",
+            ),
+        };
+    };
+    let decision_profile_id = decision
+        .and_then(|decision| decision.get("learning_profile_id"))
+        .or_else(|| decision.and_then(|decision| decision.get("scout_parameter_profile_id")))
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| strategy_profile.and_then(|profile| profile.profile_id.as_deref()));
+    let decision_profile_version = decision
+        .and_then(|decision| decision.get("learning_profile_version"))
+        .or_else(|| decision.and_then(|decision| decision.get("profile_version")))
+        .and_then(serde_json::Value::as_u64)
+        .or_else(|| strategy_profile.and_then(|profile| profile.profile_version));
+    if decision_profile_id
+        .zip(decision_profile_version)
+        .is_none_or(|(profile_id, version)| !reference.matches_profile(profile_id, version))
+    {
+        return RevSfpPolicyResolution {
+            overlay: None,
+            audit: rev_sfp_policy_reference_audit(
+                Some(&reference),
+                "baseline_profile_mismatch",
+                "policy_reference_does_not_match_selected_profile_version",
+            ),
+        };
+    }
+    let key = format!("{}:v{}", reference.policy_id, reference.policy_version);
+    let Some(policy) = settings.learned_structure_policies.get(&key) else {
+        return RevSfpPolicyResolution {
+            overlay: None,
+            audit: rev_sfp_policy_reference_audit(
+                Some(&reference),
+                "baseline_unknown_policy",
+                "referenced_policy_is_not_in_the_validated_store",
+            ),
+        };
+    };
+    if policy.as_of_ms > now_ms.saturating_add(MAX_STRUCTURE_POLICY_CLOCK_SKEW_MS)
+        || now_ms.saturating_sub(policy.as_of_ms) > MAX_STRUCTURE_POLICY_AGE_MS
+    {
+        return RevSfpPolicyResolution {
+            overlay: None,
+            audit: rev_sfp_policy_reference_audit(
+                Some(&reference),
+                "baseline_stale_policy",
+                "structure_policy_is_outside_its_freshness_window",
+            ),
+        };
+    }
+    let expected_policy_scope = attribution
+        .context
+        .as_ref()
+        .map(strategy::StructureAttributionContext::policy_scope);
+    let source_context = attribution.context.as_ref();
+    if !valid_structure_policy(policy, now_ms)
+        || policy.policy_id != reference.policy_id
+        || policy.policy_version != reference.policy_version
+        || policy.policy_hash != reference.policy_hash
+        || policy.profile_id != reference.profile_id
+        || policy.profile_version != reference.profile_version
+        || policy.symbol != signal.symbol
+        || strategy.is_none_or(|strategy| policy.strategy != strategy.as_str())
+        || policy.identity.catalogue_id != attribution.catalogue_id
+        || policy.identity.detector_id != attribution.detector_id
+        || policy.identity.detector_version != attribution.detector_version
+        || policy.identity.variant_id != attribution.variant_id
+        || policy.identity.parameters_sha256 != attribution.parameters_sha256
+        || policy.identity.parameters != attribution.parameters
+        || expected_policy_scope.is_none()
+        || policy.identity.context.as_ref() != expected_policy_scope.as_ref()
+        || canonical_rev_sfp_policy_direction(policy.direction.as_deref())
+            != source_context
+                .and_then(|context| canonical_rev_sfp_policy_direction(context.direction.as_deref()))
+        || policy.market_regime.as_deref()
+            != source_context.and_then(|context| context.market_regime.as_deref())
+        || policy.timeframe.as_deref()
+            != source_context.and_then(|context| context.timeframe.as_deref())
+        || policy.horizon_seconds
+            != source_context.and_then(|context| context.horizon_seconds)
+    {
+        return RevSfpPolicyResolution {
+            overlay: None,
+            audit: rev_sfp_policy_reference_audit(
+                Some(&reference),
+                "baseline_rejected_policy",
+                "policy_certificate_action_or_source_scope_failed_validation",
+            ),
+        };
+    }
+    let Some(context) = attribution.context.as_ref() else {
+        return RevSfpPolicyResolution {
+            overlay: None,
+            audit: rev_sfp_policy_reference_audit(
+                Some(&reference),
+                "baseline_incomplete_geometry",
+                "source_structure_geometry_is_missing",
+            ),
+        };
+    };
+    let source_event_id = rev_sfp_source_event_id(decision);
+    let time_is_confirmation_close = context
+        .confirmed_at_ms
+        .is_some_and(|confirmed| signal.timestamp == confirmed)
+        && context.expiry_at_ms.is_some_and(|expiry| signal.timestamp <= expiry);
+    if source_event_id.is_none()
+        || !attribution.has_verified_parameters()
+        || !context.level.is_some_and(|value| value.is_finite() && value > 0.0)
+        || !context.sweep_extreme.is_some_and(|value| value.is_finite() && value > 0.0)
+        || !context.atr_at_sweep.is_some_and(|value| value.is_finite() && value > 0.0)
+        || !context.penetration_atr.is_some_and(|value| value.is_finite() && value >= 0.0)
+        || !context.target_level.is_some_and(|value| value.is_finite() && value > 0.0)
+        || context.occurred_at_ms.is_none()
+        || context.detected_at_ms.is_none()
+        || context.confirmation_bars.is_none_or(|bars| bars == 0)
+        || !time_is_confirmation_close
+    {
+        return RevSfpPolicyResolution {
+            overlay: None,
+            audit: rev_sfp_policy_reference_audit(
+                Some(&reference),
+                "baseline_stale_or_incomplete_source",
+                "source_event_geometry_or_confirmation_timestamp_is_missing_stale_or_mismatched",
+            ),
+        };
+    }
+    let Some(action) = policy.action.as_ref() else {
+        return RevSfpPolicyResolution {
+            overlay: None,
+            audit: rev_sfp_policy_reference_audit(
+                Some(&reference),
+                "baseline_rejected_policy",
+                "publishable_structure_policy_has_no_action",
+            ),
+        };
+    };
+    if explicit_stop || explicit_target || has_validated_exit_policy || has_contextual_stop {
+        return RevSfpPolicyResolution {
+            overlay: None,
+            audit: rev_sfp_policy_reference_audit(
+                Some(&reference),
+                "baseline_protection_precedence",
+                "configured_or_validated_protection_has_precedence",
+            ),
+        };
+    }
+    if !immediate_entry_execution {
+        return RevSfpPolicyResolution {
+            overlay: None,
+            audit: rev_sfp_policy_reference_audit(
+                Some(&reference),
+                "baseline_unsupported_entry_execution",
+                "confirmation_close_policy_requires_an_immediate_entry_order",
+            ),
+        };
+    }
+    if action.entry_timing != "confirmation_close"
+        || action.entry_buffer_atr.is_some_and(|buffer| buffer != 0.0)
+        || action.stop_anchor != "sweep_extreme_plus_atr_buffer"
+        || action.target_anchor != "confirmed_opposing_swing"
+        || action.trailing_activation_percent.is_some()
+        || action.trailing_distance_percent.is_some()
+    {
+        return RevSfpPolicyResolution {
+            overlay: None,
+            audit: rev_sfp_policy_reference_audit(
+                Some(&reference),
+                "baseline_unsupported_action",
+                "entry_or_exit_action_is_not_supported_by_existing_execution_protection_path",
+            ),
+        };
+    }
+    let Some(strategy) = strategy else {
+        return RevSfpPolicyResolution {
+            overlay: None,
+            audit: rev_sfp_policy_reference_audit(
+                Some(&reference),
+                "baseline_unsupported_strategy",
+                "structure_policy_strategy_is_not_supported",
+            ),
+        };
+    };
+    let Some((stop_price, target_price, stop_loss_percent, take_profit_percent)) =
+        rev_sfp_anchor_exit_percents(&signal.direction, entry_reference_price, &attribution, action)
+    else {
+        return RevSfpPolicyResolution {
+            overlay: None,
+            audit: rev_sfp_policy_reference_audit(
+                Some(&reference),
+                "baseline_unsupported_geometry",
+                "source_anchors_do_not_form_a_valid_directional_stop_target_pair",
+            ),
+        };
+    };
+    let parameter_specs = strategy.parameter_specs();
+    let Some(stop_spec) = parameter_specs
+        .iter()
+        .find(|spec| spec.key.as_str() == "stop_loss_percent")
+    else {
+        return RevSfpPolicyResolution {
+            overlay: None,
+            audit: rev_sfp_policy_reference_audit(
+                Some(&reference),
+                "baseline_unsupported_strategy",
+                "strategy_has_no_supported_stop_parameter",
+            ),
+        };
+    };
+    let Some(target_spec) = parameter_specs
+        .iter()
+        .find(|spec| spec.key.as_str() == "take_profit_percent")
+    else {
+        return RevSfpPolicyResolution {
+            overlay: None,
+            audit: rev_sfp_policy_reference_audit(
+                Some(&reference),
+                "baseline_unsupported_strategy",
+                "strategy_has_no_supported_target_parameter",
+            ),
+        };
+    };
+    if !strategy_parameter_value_is_valid(stop_loss_percent, stop_spec)
+        || !strategy_parameter_value_is_valid(take_profit_percent, target_spec)
+    {
+        return RevSfpPolicyResolution {
+            overlay: None,
+            audit: rev_sfp_policy_reference_audit(
+                Some(&reference),
+                "baseline_unsupported_geometry",
+                "anchor_derived_protection_levels_fall_outside_strategy_parameter_bounds",
+            ),
+        };
+    }
+    let action_sha256 = policy.action_sha256.clone();
+    let audit = serde_json::json!({
+        "schema_version": 1,
+        "status": "applied",
+        "reason": "validated_confirmation_close_and_static_anchor_protection_applied",
+        "baseline_preserved": false,
+        "policy_reference": reference,
+        "action_sha256": action_sha256,
+        "source_insight_event_id": source_event_id,
+        "opportunity_cluster_id": attribution.opportunity_cluster_id,
+        "detector_id": attribution.detector_id,
+        "detector_version": attribution.detector_version,
+        "variant_id": attribution.variant_id,
+        "parameters_sha256": attribution.parameters_sha256,
+        "profile_id": policy.profile_id,
+        "profile_version": policy.profile_version,
+        "decision_timestamp_ms": signal.timestamp,
+        "confirmed_at_ms": context.confirmed_at_ms,
+        "expiry_at_ms": context.expiry_at_ms,
+        "entry_timing": action.entry_timing,
+        "stop_anchor": action.stop_anchor,
+        "stop_buffer_atr": action.stop_buffer_atr,
+        "target_anchor": action.target_anchor,
+        "source_level": context.level,
+        "source_sweep_extreme": context.sweep_extreme,
+        "source_atr_at_sweep": context.atr_at_sweep,
+        "source_target_level": context.target_level,
+        "entry_reference_price": entry_reference_price,
+        "selected_stop_price": stop_price,
+        "selected_target_price": target_price,
+        "selected_stop_loss_percent": stop_loss_percent,
+        "selected_take_profit_percent": take_profit_percent,
+        "risk_bound": "existing_stop_risk_bounded_notional",
+    });
+    RevSfpPolicyResolution {
+        overlay: Some(RevSfpEntryOverlay {
+            stop_loss_percent,
+            take_profit_percent,
+            stop_price,
+            target_price,
+            audit: audit.clone(),
+        }),
+        audit,
+    }
+}
+
 fn selected_exit_percent(
     configured_value: f64,
     policy_value: Option<f64>,
@@ -1778,6 +2219,7 @@ async fn prepare_signal_execution_plan(
     signal: &Signal,
     dashboard: &Dashboard,
     market: &serde_json::Value,
+    mid: f64,
     now_ms: u64,
     quote_rate: f64,
     exploratory: bool,
@@ -1811,6 +2253,13 @@ async fn prepare_signal_execution_plan(
             reason,
         );
     }
+    let baseline_type = if force_ioc_fallback {
+        AutoOrderType::Ioc
+    } else if exploratory {
+        AutoOrderType::PostOnlyLimit
+    } else {
+        choose_order_type(&signal, settings.risk_appetite)
+    };
     let strategy_profile = strategy
         .map(|strategy| learned_strategy_parameter_profile(&settings, &signal.symbol, strategy));
     let is_portfolio_rebalance = is_portfolio_rebalance_signal(signal, strategy);
@@ -1897,25 +2346,35 @@ async fn prepare_signal_execution_plan(
                 })
         })
         .flatten();
-    let selected_stop_loss_percent = contextual_stop.unwrap_or_else(|| {
+    let structure_policy_resolution = resolve_rev_sfp_entry_policy(
+        &settings,
+        signal,
+        strategy_profile.as_ref(),
+        strategy,
+        mid,
+        matches!(baseline_type, AutoOrderType::Market | AutoOrderType::Ioc | AutoOrderType::Fok),
+        now_ms,
+        explicit_stop,
+        explicit_target,
+        learned_exit_policy,
+        contextual_stop.is_some(),
+    );
+    let selected_stop_loss_percent = structure_policy_resolution
+        .overlay
+        .as_ref()
+        .map(|overlay| overlay.stop_loss_percent)
+        .unwrap_or_else(|| contextual_stop.unwrap_or_else(|| {
         selected_exit_percent(
             configured_stop,
             active_policy.and_then(|policy| policy.stop_loss_percent),
             explicit_stop,
         )
-    });
+        }));
     let effective_stop_loss_percent = effective_entry_stop(
         strategy,
         selected_stop_loss_percent,
         signal.components.volatility_1m_percent,
     );
-    let baseline_type = if force_ioc_fallback {
-        AutoOrderType::Ioc
-    } else if exploratory {
-        AutoOrderType::PostOnlyLimit
-    } else {
-        choose_order_type(&signal, settings.risk_appetite)
-    };
     let risk_size_scale = risk_size_scale(settings.risk_appetite);
     let strategy_size_learning = strategy.filter(|kind| kind.is_dated_carry()).map(|kind| {
         settings
@@ -2079,7 +2538,9 @@ async fn prepare_signal_execution_plan(
     );
     let deep_book_ms = deep_book_started.elapsed().as_secs_f64() * 1000.0;
     let horizon_take_profit_percent = None;
-    let effective_take_profit_percent = if learned_exit_policy {
+    let effective_take_profit_percent = if let Some(overlay) = structure_policy_resolution.overlay.as_ref() {
+        overlay.take_profit_percent
+    } else if learned_exit_policy {
         selected_exit_percent(
             configured_target,
             active_policy.and_then(|policy| policy.take_profit_percent),
@@ -2092,7 +2553,7 @@ async fn prepare_signal_execution_plan(
             effective_stop_loss_percent,
         )
     };
-    let exit_parameter_provenance = exit_parameter_provenance(
+    let mut exit_parameter_provenance = exit_parameter_provenance(
         &settings,
         signal,
         strategy_profile.as_ref(),
@@ -2104,6 +2565,18 @@ async fn prepare_signal_execution_plan(
         configured_target,
         effective_take_profit_percent,
     );
+    exit_parameter_provenance["structure_policy_application"] =
+        structure_policy_resolution.audit.clone();
+    if let Some(overlay) = structure_policy_resolution.overlay.as_ref() {
+        exit_parameter_provenance["stop_loss"]["source"] =
+            serde_json::json!("validated_rev_sfp_structure_policy");
+        exit_parameter_provenance["stop_loss"]["absolute_anchor_price"] =
+            serde_json::json!(overlay.stop_price);
+        exit_parameter_provenance["take_profit"]["source"] =
+            serde_json::json!("validated_rev_sfp_structure_policy");
+        exit_parameter_provenance["take_profit"]["absolute_anchor_price"] =
+            serde_json::json!(overlay.target_price);
+    }
     let context = market_context(&signal);
     let execution_learning_started = Instant::now();
     let execution_learning = execution_learning_decision(
@@ -4407,5 +4880,251 @@ mod signal_execution_budget_tests {
             0.5
         );
         assert!(effective_entry_stop(None, 0.5, Some(0.5)) > 0.5);
+    }
+}
+
+#[cfg(test)]
+mod rev_sfp_entry_policy_consumer_tests {
+    use super::*;
+
+    fn source_attribution() -> strategy::StructureAttribution {
+        let parameters = BTreeMap::from([("minimum_penetration_atr".to_owned(), 0.1)]);
+        strategy::StructureAttribution {
+            schema_version: strategy::StructureAttribution::SCHEMA_VERSION.into(),
+            catalogue_id: "REV-SFP".into(),
+            detector_id: "REV-SFP:v1".into(),
+            detector_version: "REV-SFP:v1".into(),
+            variant_id: "reclaim-close".into(),
+            parameters_sha256: strategy::StructureAttribution::parameters_sha256_for(&parameters),
+            parameters: Some(parameters),
+            opportunity_cluster_id: "op1-00000000000000000000000000000001".into(),
+            arm_role: "context".into(),
+            context: Some(strategy::StructureAttributionContext {
+                timeframe: Some("1m".into()),
+                direction: Some("bullish".into()),
+                market_regime: Some("range".into()),
+                horizon_seconds: Some(60),
+                level: Some(100.0),
+                sweep_extreme: Some(99.0),
+                target_level: Some(105.0),
+                atr_at_sweep: Some(2.0),
+                penetration_atr: Some(0.2),
+                occurred_at_ms: Some(10),
+                detected_at_ms: Some(20),
+                confirmed_at_ms: Some(100),
+                expiry_at_ms: Some(200),
+                confirmation_bars: Some(1),
+                scout_arm_evidence: None,
+            }),
+        }
+    }
+
+    fn reference() -> strategy::StructurePolicyReference {
+        strategy::StructurePolicyReference {
+            policy_id: "rev-sfp-policy-1".into(),
+            policy_version: 2,
+            policy_hash: format!("sha256:{}", "b".repeat(64)),
+            profile_id: "profile-btc-v4".into(),
+            profile_version: 4,
+        }
+    }
+
+    fn policy(as_of_ms: u64) -> strategy::LearnedStructurePolicy {
+        let attribution = source_attribution();
+        strategy::LearnedStructurePolicy {
+            policy_id: "rev-sfp-policy-1".into(),
+            policy_version: 2,
+            policy_hash: reference().policy_hash,
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            profile_id: "profile-btc-v4".into(),
+            profile_version: 4,
+            direction: Some("bullish".into()),
+            market_regime: Some("range".into()),
+            timeframe: Some("1m".into()),
+            horizon_seconds: Some(60),
+            identity: strategy::StructurePolicyIdentity {
+                schema_version: strategy::StructurePolicyIdentity::SCHEMA_VERSION.into(),
+                catalogue_id: attribution.catalogue_id,
+                detector_id: attribution.detector_id,
+                detector_version: attribution.detector_version,
+                variant_id: attribution.variant_id,
+                parameters_sha256: attribution.parameters_sha256,
+                parameters: attribution.parameters,
+                context: attribution.context.map(|context| context.policy_scope()),
+            },
+            action: None,
+            action_sha256: None,
+            source_evidence_run_id: None,
+            source_certificate_id: String::new(),
+            source_certificate_hash: String::new(),
+            source_event_ids: Vec::new(),
+            publication_eligible: false,
+            blockers: vec!["fixture_is_not_a_qualified_policy".into()],
+            as_of_ms,
+        }
+    }
+
+    fn source_signal(with_reference: bool) -> Signal {
+        let mut signal = Signal {
+            symbol: "BTC-USDT".into(),
+            strategy: Some("live-momentum".into()),
+            direction: "bullish".into(),
+            market_regime: Some("range".into()),
+            timestamp: 100,
+            ..Signal::default()
+        };
+        let mut decision = serde_json::json!({
+            "learning_profile_id":"profile-btc-v4",
+            "learning_profile_version":4,
+            "source_insight_event_id":"insights-event:rev-sfp-consumer-1",
+            "structure_attribution":source_attribution()
+        });
+        if with_reference {
+            decision["structure_policy_reference"] = serde_json::to_value(reference()).unwrap();
+        }
+        signal.strategy_decision = Some(decision);
+        signal
+    }
+
+    #[test]
+    fn rev_sfp_missing_unknown_stale_and_unpublishable_policies_preserve_baseline() {
+        let signal = source_signal(false);
+        let mut settings = Settings::default();
+        let no_reference = resolve_rev_sfp_entry_policy(
+            &settings,
+            &signal,
+            None,
+            Some(Strategy::LiveMomentum),
+            100.5,
+            false,
+            100,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(no_reference.overlay.is_none());
+        assert_eq!(no_reference.audit["status"], "baseline_no_policy_reference");
+        assert_eq!(no_reference.audit["baseline_preserved"], true);
+
+        let with_reference = source_signal(true);
+        let unknown = resolve_rev_sfp_entry_policy(
+            &settings,
+            &with_reference,
+            None,
+            Some(Strategy::LiveMomentum),
+            100.5,
+            false,
+            100,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(unknown.overlay.is_none());
+        assert_eq!(unknown.audit["status"], "baseline_unknown_policy");
+
+        let reference = reference();
+        let key = format!("{}:v{}", reference.policy_id, reference.policy_version);
+        settings
+            .learned_structure_policies
+            .insert(key.clone(), policy(100));
+        let stale_now_ms = MAX_STRUCTURE_POLICY_AGE_MS + 1_000;
+        let stale = resolve_rev_sfp_entry_policy(
+            &settings,
+            &with_reference,
+            None,
+            Some(Strategy::LiveMomentum),
+            100.5,
+            false,
+            stale_now_ms,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(stale.overlay.is_none());
+        assert_eq!(stale.audit["status"], "baseline_stale_policy");
+
+        settings
+            .learned_structure_policies
+            .insert(key, policy(stale_now_ms));
+        let rejected = resolve_rev_sfp_entry_policy(
+            &settings,
+            &with_reference,
+            None,
+            Some(Strategy::LiveMomentum),
+            100.5,
+            false,
+            stale_now_ms,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(rejected.overlay.is_none());
+        assert_eq!(rejected.audit["status"], "baseline_rejected_policy");
+    }
+
+    #[test]
+    fn rev_sfp_anchor_geometry_and_stop_risk_preserve_reference_allowance() {
+        let attribution = source_attribution();
+        let action = strategy::StructurePolicyAction {
+            schema_version: 1,
+            entry_timing: "confirmation_close".into(),
+            entry_buffer_atr: None,
+            stop_anchor: "sweep_extreme_plus_atr_buffer".into(),
+            stop_buffer_atr: 0.1,
+            target_anchor: "confirmed_opposing_swing".into(),
+            trailing_activation_percent: None,
+            trailing_distance_percent: None,
+        };
+        let long = rev_sfp_anchor_exit_percents("bullish", 100.5, &attribution, &action).unwrap();
+        assert!((long.0 - 98.8).abs() < 1e-12);
+        assert!((long.1 - 105.0).abs() < 1e-12);
+        assert!(long.2.is_finite() && long.2 > 0.0);
+        assert!(long.3.is_finite() && long.3 > 0.0);
+
+        let mut short_attribution = attribution;
+        let context = short_attribution.context.as_mut().unwrap();
+        context.direction = Some("bearish".into());
+        context.level = Some(100.0);
+        context.sweep_extreme = Some(101.0);
+        context.target_level = Some(95.0);
+        let short = rev_sfp_anchor_exit_percents("bearish", 99.5, &short_attribution, &action).unwrap();
+        assert!((short.0 - 101.2).abs() < 1e-12);
+        assert!((short.1 - 95.0).abs() < 1e-12);
+        assert!(rev_sfp_anchor_exit_percents("bullish", 100.5, &short_attribution, &action).is_none());
+
+        let risk_cap = 100.0;
+        let round_trip_cost_bps = 8.0;
+        let bounded = stop_risk_bounded_notional(risk_cap, 0.5, long.2, round_trip_cost_bps);
+        assert!(bounded <= risk_cap);
+        let baseline_loss = risk_cap * (0.5 + round_trip_cost_bps / 100.0) / 100.0;
+        let selected_loss = bounded * (long.2 + round_trip_cost_bps / 100.0) / 100.0;
+        assert!(selected_loss <= baseline_loss + 1e-9);
+    }
+
+    #[test]
+    fn unsupported_retest_or_trailing_action_has_no_geometry_overlay() {
+        let attribution = source_attribution();
+        let mut action = strategy::StructurePolicyAction {
+            schema_version: 1,
+            entry_timing: "confirmation_close".into(),
+            entry_buffer_atr: None,
+            stop_anchor: "sweep_extreme_plus_atr_buffer".into(),
+            stop_buffer_atr: 0.1,
+            target_anchor: "confirmed_opposing_swing".into(),
+            trailing_activation_percent: None,
+            trailing_distance_percent: None,
+        };
+        action.entry_timing = "first_reclaim_retest".into();
+        assert!(rev_sfp_anchor_exit_percents("bullish", 100.5, &attribution, &action).is_none());
+
+        action.entry_timing = "confirmation_close".into();
+        action.trailing_activation_percent = Some(0.5);
+        action.trailing_distance_percent = Some(0.2);
+        assert!(rev_sfp_anchor_exit_percents("bullish", 100.5, &attribution, &action).is_none());
     }
 }

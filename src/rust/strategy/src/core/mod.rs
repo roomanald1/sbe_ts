@@ -30,8 +30,10 @@ pub use feedback::{
     LearnedExitProtectionPolicy, LearnedProfileSnapshot, LearnedStructurePolicy,
     LearnedStructurePolicyAssessment, ReconciledExecution, ReconciledExecutionRole,
     ScoutComparisonMetadata, ScoutParameterVariant, StrategyThresholdObservation,
-    StructureAttribution, StructureAttributionContext, StructurePolicyReference,
-    StructurePolicyIdentity, TradeOutcomeLineage, TradeReplayContext,
+    StructureAttribution, StructureAttributionContext, StructurePolicyAction,
+    StructurePolicyIdentity, StructurePolicyReference, StructureScoutArmEvidence,
+    StructureScoutCounterfactualPath,
+    TradeOutcomeLineage, TradeReplayContext,
 };
 pub use profiles::{ParameterSpec, StrategyProfile, StrategyProfileRegistration, profile_id};
 

@@ -343,9 +343,22 @@ impl SignalEngine {
                 )
             }))
         {
+            *identity_fields.0 = None;
+            *identity_fields.1 = None;
+            *identity_fields.2 = None;
+            *identity_fields.3 = None;
+            *identity_fields.4 = None;
+            *identity_fields.5 = None;
+            *identity_fields.6 = None;
             if result == "no_match" {
                 self.structure_occurrence_identities.remove(detector);
                 self.structure_occurrence_armed.insert(detector.clone());
+            } else if result == "unavailable" {
+                // A detector gap/reset makes continuity unknowable. Do not
+                // carry an old ID through unavailable state or arm a new ID
+                // until a clean no-match transition is observed.
+                self.structure_occurrence_identities.remove(detector);
+                self.structure_occurrence_armed.remove(detector);
             } else if result == "match" {
                 if !self.structure_occurrence_identities.contains_key(detector)
                     && self.structure_identity_checkpoint_ready
@@ -600,6 +613,8 @@ impl SignalEngine {
                         .saturating_add(self.structure_reset_generation),
                     level: None,
                     sweep_extreme: None,
+                    target_level: None,
+                    atr_at_sweep: None,
                     penetration_atr: None,
                     occurred_at_ms: None,
                     detected_at_ms: None,
@@ -661,6 +676,8 @@ impl SignalEngine {
                     .saturating_add(self.structure_reset_generation),
                 level: expose_geometry.then_some(a.level).flatten(),
                 sweep_extreme: expose_geometry.then_some(a.sweep_extreme).flatten(),
+                target_level: expose_geometry.then_some(a.target_level).flatten(),
+                atr_at_sweep: expose_geometry.then_some(a.atr_at_sweep).flatten(),
                 penetration_atr: expose_geometry.then_some(a.penetration_atr).flatten(),
                 occurred_at_ms: expose_geometry.then_some(a.occurred_at_ms).flatten(),
                 detected_at_ms: expose_geometry.then_some(a.detected_at_ms).flatten(),
@@ -1491,6 +1508,13 @@ mod live_bar_tests {
             Some(first_continuation.as_str())
         );
 
+        reversals[0].result = "unavailable".into();
+        engine.apply_structure_identities(&mut reversals, &mut continuations);
+        assert!(reversals[0].opportunity_cluster_id.is_none());
+        reversals[0].result = "match".into();
+        engine.apply_structure_identities(&mut reversals, &mut continuations);
+        assert!(reversals[0].opportunity_cluster_id.is_none());
+
         reversals[0].result = "no_match".into();
         engine.apply_structure_identities(&mut reversals, &mut continuations);
         reversals[0].result = "match".into();
@@ -1646,6 +1670,11 @@ mod live_bar_tests {
         assert_eq!(sfp.direction.as_deref(), Some("bearish"));
         assert!(sfp.level.is_some());
         assert!(sfp.sweep_extreme.is_some());
+        assert!(
+            sfp.atr_at_sweep
+                .is_some_and(|value| value.is_finite() && value > 0.0)
+        );
+        assert!(sfp.target_level.is_none_or(|target| target < 109.0));
         assert!(
             sfp.penetration_atr
                 .is_some_and(|value| (0.10..=0.50).contains(&value))

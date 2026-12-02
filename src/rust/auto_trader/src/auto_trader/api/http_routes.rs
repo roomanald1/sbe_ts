@@ -86,6 +86,8 @@ async fn apply_learning_snapshot(
     const MAX_EXIT_POLICY_ASSESSMENTS: usize = 512;
     let exit_protection_policies =
         apply_exit_protection_policies(snapshot.exit_protection_policies, current_time_ms());
+    let structure_policies =
+        apply_structure_policies(snapshot.structure_policies, current_time_ms());
     snapshot.exit_policy_assessments.retain(|assessment| {
         strategy::is_autotrader_symbol_allowed(&assessment.symbol)
             && Strategy::from_name(&assessment.strategy).is_some()
@@ -160,6 +162,10 @@ async fn apply_learning_snapshot(
     }
     if settings.learned_exit_protection_policies != exit_protection_policies {
         settings.learned_exit_protection_policies = exit_protection_policies;
+        changed = true;
+    }
+    if settings.learned_structure_policies != structure_policies {
+        settings.learned_structure_policies = structure_policies;
         changed = true;
     }
     if settings.learned_exit_policy_assessments != exit_policy_assessments {

@@ -101,6 +101,228 @@ pub struct StructureAttributionContext {
     pub market_regime: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub horizon_seconds: Option<u64>,
+    /// Decision-time geometry copied from the source detector, when available.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sweep_extreme: Option<f64>,
+    /// Nearest confirmed opposing swing known at the opportunity decision.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_level: Option<f64>,
+    /// Causal ATR price unit used to compute the sweep penetration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atr_at_sweep: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub penetration_atr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub occurred_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detected_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmed_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expiry_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confirmation_bars: Option<u8>,
+    /// Compact per-arm Scout lineage carried into Learning. Raw executable
+    /// paths remain in the durable Scout observation store.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scout_arm_evidence: Option<StructureScoutArmEvidence>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct StructureScoutArmEvidence {
+    pub schema_version: u16,
+    pub request_id: String,
+    pub comparison_id: String,
+    pub arm_id: String,
+    pub arm_role: String,
+    pub hypothesis: String,
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_anchor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stop_buffer_atr: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_anchor: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_price: Option<f64>,
+    pub source_quote_path_digest: Option<String>,
+    pub quote_fx_path_digest: Option<String>,
+    pub modeled_cost_status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub counterfactual_path: Option<StructureScoutCounterfactualPath>,
+    pub blockers: Vec<String>,
+}
+
+/// Quote-trigger evidence projected from a Scout arm. It does not represent
+/// an executable order, fill, or realized return.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct StructureScoutCounterfactualPath {
+    pub status: String,
+    pub observation_window_complete: bool,
+    pub fallback: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_side: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_timestamp_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trigger_quote_price: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_record_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observation_end_timestamp_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl StructureScoutArmEvidence {
+    pub fn is_valid(&self) -> bool {
+        let bounded_text = |value: &str| !value.trim().is_empty() && value.len() <= 256;
+        self.schema_version == 1
+            && [
+                self.request_id.as_str(),
+                self.comparison_id.as_str(),
+                self.arm_id.as_str(),
+                self.hypothesis.as_str(),
+                self.status.as_str(),
+                self.modeled_cost_status.as_str(),
+            ]
+            .into_iter()
+            .all(|value| !value.trim().is_empty() && value.len() <= 256)
+            && matches!(self.arm_role.as_str(), "baseline" | "context")
+            && matches!(self.status.as_str(), "incomplete" | "stale" | "untested")
+            && self
+                .stop_price
+                .is_none_or(|value| value.is_finite() && value > 0.0)
+            && self
+                .stop_buffer_atr
+                .is_none_or(|value| value.is_finite() && (0.05..=1.0).contains(&value))
+            && self
+                .target_price
+                .is_none_or(|value| value.is_finite() && value > 0.0)
+            && self
+                .source_quote_path_digest
+                .as_deref()
+                .is_none_or(is_sha256)
+            && self.quote_fx_path_digest.as_deref().is_none_or(is_sha256)
+            && self.counterfactual_path.as_ref().is_none_or(|path| {
+                let side_is_valid = path.executable_side.as_deref().is_none_or(|value| {
+                    matches!(value, "bid" | "ask" | "sell_bid_for_long" | "buy_ask_for_short")
+                });
+                let trigger_is_valid = path.trigger_timestamp_ms.is_none_or(|trigger| {
+                    path.observation_end_timestamp_ms.is_none_or(|end| trigger <= end)
+                });
+                let trigger_fields_are_valid = path
+                    .trigger_kind
+                    .as_deref()
+                    .is_some_and(|value| matches!(value, "stop" | "target"))
+                    && side_is_valid
+                    && path.trigger_timestamp_ms.is_some()
+                    && path
+                        .trigger_quote_price
+                        .is_some_and(|value| value.is_finite() && value > 0.0)
+                    && path
+                        .source_record_id
+                        .as_deref()
+                        .is_some_and(bounded_text)
+                    && path.observation_end_timestamp_ms.is_some()
+                    && trigger_is_valid;
+                matches!(path.fallback.as_str(), "unchanged_baseline" | "none")
+                    && path.reason.as_deref().is_none_or(bounded_text)
+                    && match path.status.as_str() {
+                        "triggered" => trigger_fields_are_valid,
+                        "no_trigger" => {
+                            side_is_valid
+                                && path.trigger_kind.is_none()
+                                && path.trigger_timestamp_ms.is_none()
+                                && path.trigger_quote_price.is_none()
+                                && path.source_record_id.is_none()
+                                && path.observation_end_timestamp_ms.is_some()
+                                && path.reason.as_deref().is_some_and(bounded_text)
+                        }
+                        "incomplete" | "stale" | "unavailable" => true,
+                        _ => false,
+                    }
+            })
+            && self.blockers.len() <= 64
+            && self
+                .blockers
+                .iter()
+                .all(|blocker| !blocker.trim().is_empty() && blocker.len() <= 256)
+    }
+}
+
+impl StructureAttributionContext {
+    /// Drop occurrence-specific geometry when grouping repeated opportunities
+    /// into a reusable policy identity. Full geometry stays on attribution.
+    pub fn policy_scope(&self) -> Self {
+        Self {
+            timeframe: self.timeframe.clone(),
+            direction: self.direction.clone(),
+            market_regime: self.market_regime.clone(),
+            horizon_seconds: self.horizon_seconds,
+            ..Self::default()
+        }
+    }
+
+    pub fn is_valid(&self) -> bool {
+        let nonempty = |value: &str| !value.trim().is_empty() && value.len() <= 256;
+        self.timeframe.as_deref().is_none_or(nonempty)
+            && self.direction.as_deref().is_none_or(|value| {
+                matches!(value, "long" | "short" | "bullish" | "bearish" | "neutral")
+            })
+            && self
+                .market_regime
+                .as_deref()
+                .is_none_or(|value| matches!(value, "range" | "trend" | "volatile" | "mixed"))
+            && self.horizon_seconds.is_none_or(|value| value > 0)
+            && self
+                .level
+                .is_none_or(|value| value.is_finite() && value > 0.0)
+            && self
+                .sweep_extreme
+                .is_none_or(|value| value.is_finite() && value > 0.0)
+            && self
+                .target_level
+                .is_none_or(|value| value.is_finite() && value > 0.0)
+            && self.target_level.is_none_or(|target| {
+                self.level
+                    .zip(self.direction.as_deref())
+                    .is_some_and(|(level, direction)| match direction {
+                        "bullish" | "long" => target > level,
+                        "bearish" | "short" => target < level,
+                        _ => false,
+                    })
+            })
+            && self
+                .atr_at_sweep
+                .is_none_or(|value| value.is_finite() && value > 0.0)
+            && self
+                .scout_arm_evidence
+                .as_ref()
+                .is_none_or(StructureScoutArmEvidence::is_valid)
+            && self
+                .penetration_atr
+                .is_none_or(|value| value.is_finite() && value >= 0.0)
+            && self.confirmation_bars.is_none_or(|value| value > 0)
+            && self
+                .detected_at_ms
+                .zip(self.occurred_at_ms)
+                .is_none_or(|(detected, occurred)| detected >= occurred)
+            && self
+                .confirmed_at_ms
+                .zip(self.detected_at_ms)
+                .is_none_or(|(confirmed, detected)| confirmed >= detected)
+            && self
+                .expiry_at_ms
+                .zip(self.confirmed_at_ms)
+                .is_none_or(|(expiry, confirmed)| expiry >= confirmed)
+    }
 }
 
 /// Pattern/detector identity for policy aggregates spanning many opportunities.
@@ -141,16 +363,10 @@ impl StructurePolicyIdentity {
                     && StructureAttribution::parameters_sha256_for(parameters)
                         == self.parameters_sha256
             })
-            && self.context.as_ref().is_none_or(|context| {
-                context.timeframe.as_deref().is_none_or(nonempty)
-                    && context.direction.as_deref().is_none_or(|value| {
-                        matches!(value, "long" | "short" | "bullish" | "bearish" | "neutral")
-                    })
-                    && context.market_regime.as_deref().is_none_or(|value| {
-                        matches!(value, "range" | "trend" | "volatile" | "mixed")
-                    })
-                    && context.horizon_seconds.is_none_or(|value| value > 0)
-            })
+            && self
+                .context
+                .as_ref()
+                .is_none_or(StructureAttributionContext::is_valid)
     }
 
     pub fn has_verified_parameters(&self) -> bool {
@@ -203,16 +419,10 @@ impl StructureAttribution {
                 self.arm_role.as_str(),
                 "baseline" | "context" | "confirmation" | "abstain"
             )
-            && self.context.as_ref().is_none_or(|context| {
-                context.timeframe.as_deref().is_none_or(nonempty)
-                    && context.direction.as_deref().is_none_or(|value| {
-                        matches!(value, "long" | "short" | "bullish" | "bearish" | "neutral")
-                    })
-                    && context.market_regime.as_deref().is_none_or(|value| {
-                        matches!(value, "range" | "trend" | "volatile" | "mixed")
-                    })
-                    && context.horizon_seconds.is_none_or(|value| value > 0)
-            })
+            && self
+                .context
+                .as_ref()
+                .is_none_or(StructureAttributionContext::is_valid)
     }
 
     pub fn has_verified_parameters(&self) -> bool {
@@ -297,6 +507,78 @@ mod structure_attribution_tests {
     }
 
     #[test]
+    fn structure_policy_readiness_round_trips_and_legacy_defaults_to_baseline() {
+        let source = attribution();
+        let assessment = LearnedStructurePolicyAssessment {
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            profile_id: "profile-btc-v4".into(),
+            profile_version: 4,
+            direction: Some("bearish".into()),
+            market_regime: Some("trend".into()),
+            timeframe: Some("60000ms".into()),
+            horizon_seconds: Some(60),
+            identity: StructurePolicyIdentity {
+                schema_version: StructurePolicyIdentity::SCHEMA_VERSION.into(),
+                catalogue_id: source.catalogue_id,
+                detector_id: source.detector_id,
+                detector_version: source.detector_version,
+                variant_id: source.variant_id,
+                parameters_sha256: source.parameters_sha256,
+                parameters: source.parameters,
+                context: None,
+            },
+            disposition: "positive".into(),
+            policy_status: Some("rejected_not_selected".into()),
+            publication_eligible: false,
+            selected: false,
+            baseline_preserved: true,
+            qualified_policy_reference: None,
+            sample_count: 2,
+            opportunity_cluster_count: 2,
+            policy_reference: None,
+            complete_cost_clusters: 2,
+            incomplete_cost_clusters: 0,
+            paired_net_delta_mean_percent: Some(0.2),
+            paired_net_delta_sample_variance_percent2: Some(0.01),
+            uncertainty_status: "nominal_independent_unadjusted".into(),
+            evidence_run_id: Some("run-sfp-1".into()),
+            source_certificate_id: None,
+            source_certificate_hash: None,
+            source_event_ids: vec!["insights:event-1".into()],
+            alternative_arm_evidence: Vec::new(),
+            blockers: vec!["not_independently_certified".into()],
+            as_of_ms: 1_800_000_000_000,
+        };
+        let encoded = serde_json::to_value(&assessment).unwrap();
+        let decoded: LearnedStructurePolicyAssessment =
+            serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(decoded, assessment);
+        assert_eq!(encoded["policy_status"], "rejected_not_selected");
+        assert_eq!(encoded["selected"], false);
+        assert_eq!(encoded["baseline_preserved"], true);
+
+        let mut legacy = encoded;
+        legacy.as_object_mut().unwrap().remove("policy_status");
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("publication_eligible");
+        legacy.as_object_mut().unwrap().remove("selected");
+        legacy.as_object_mut().unwrap().remove("baseline_preserved");
+        legacy
+            .as_object_mut()
+            .unwrap()
+            .remove("qualified_policy_reference");
+        let restored: LearnedStructurePolicyAssessment = serde_json::from_value(legacy).unwrap();
+        assert_eq!(restored.policy_status, None);
+        assert!(!restored.publication_eligible);
+        assert!(!restored.selected);
+        assert!(restored.baseline_preserved);
+        assert!(restored.qualified_policy_reference.is_none());
+    }
+
+    #[test]
     fn structure_policy_reference_keeps_profile_identity_separate() {
         let reference = StructurePolicyReference {
             policy_id: "structure-policy-7".into(),
@@ -314,6 +596,32 @@ mod structure_attribution_tests {
     }
 
     #[test]
+    fn structure_policy_action_rejects_unsupported_or_unbounded_choices() {
+        let action = StructurePolicyAction {
+            schema_version: 1,
+            entry_timing: "confirmation_close".into(),
+            entry_buffer_atr: Some(0.05),
+            stop_anchor: "sweep_extreme_plus_atr_buffer".into(),
+            stop_buffer_atr: 0.05,
+            target_anchor: "confirmed_opposing_swing".into(),
+            trailing_activation_percent: None,
+            trailing_distance_percent: None,
+        };
+        assert!(action.is_valid());
+        assert!(is_sha256(&action.sha256()));
+
+        let mut unsupported_entry = action.clone();
+        unsupported_entry.entry_timing = "intrabar_prediction".into();
+        assert!(!unsupported_entry.is_valid());
+        let mut excessive_buffer = action.clone();
+        excessive_buffer.stop_buffer_atr = 1.01;
+        assert!(!excessive_buffer.is_valid());
+        let mut missing_trailing_pair = action;
+        missing_trailing_pair.trailing_distance_percent = Some(0.1);
+        assert!(!missing_trailing_pair.is_valid());
+    }
+
+    #[test]
     fn policy_identity_is_cluster_and_arm_agnostic_but_parameter_exact() {
         let source = attribution();
         let identity = StructurePolicyIdentity {
@@ -328,6 +636,50 @@ mod structure_attribution_tests {
         };
         assert!(identity.is_valid());
         assert!(identity.has_verified_parameters());
+    }
+
+    #[test]
+    fn source_geometry_is_validated_per_opportunity_and_removed_from_policy_scope() {
+        let context = StructureAttributionContext {
+            timeframe: Some("60000ms".into()),
+            direction: Some("bearish".into()),
+            market_regime: Some("trend".into()),
+            horizon_seconds: Some(60),
+            level: Some(100.0),
+            sweep_extreme: Some(101.0),
+            target_level: Some(95.0),
+            atr_at_sweep: Some(2.0),
+            penetration_atr: Some(0.2),
+            occurred_at_ms: Some(1_000),
+            detected_at_ms: Some(1_020),
+            confirmed_at_ms: Some(1_100),
+            expiry_at_ms: Some(1_700),
+            confirmation_bars: Some(2),
+            scout_arm_evidence: None,
+        };
+        assert!(context.is_valid());
+        let policy_scope = context.policy_scope();
+        assert_eq!(policy_scope.timeframe, context.timeframe);
+        assert_eq!(policy_scope.direction, context.direction);
+        assert_eq!(policy_scope.market_regime, context.market_regime);
+        assert_eq!(policy_scope.horizon_seconds, context.horizon_seconds);
+        assert_eq!(policy_scope.level, None);
+        assert_eq!(policy_scope.sweep_extreme, None);
+        assert_eq!(policy_scope.occurred_at_ms, None);
+
+        let mut invalid = context;
+        invalid.confirmed_at_ms = Some(1_010);
+        assert!(!invalid.is_valid());
+
+        let mut wrong_side_target = StructureAttributionContext {
+            direction: Some("bearish".into()),
+            level: Some(100.0),
+            target_level: Some(101.0),
+            ..Default::default()
+        };
+        assert!(!wrong_side_target.is_valid());
+        wrong_side_target.target_level = Some(99.0);
+        assert!(wrong_side_target.is_valid());
     }
 }
 
@@ -359,6 +711,13 @@ pub struct LearnedStructurePolicy {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub horizon_seconds: Option<u64>,
     pub identity: StructurePolicyIdentity,
+    /// Executable action selected only after complete, independently
+    /// validated structure-arm evidence. Missing action keeps the policy
+    /// non-publishable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action: Option<StructurePolicyAction>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_sha256: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_evidence_run_id: Option<String>,
     pub source_certificate_id: String,
@@ -391,6 +750,65 @@ impl LearnedStructurePolicy {
                 .all(|event_id| !event_id.trim().is_empty() && event_id.len() <= 512)
             && self.identity.is_valid()
             && self.identity.has_verified_parameters()
+            && self
+                .action
+                .as_ref()
+                .is_some_and(StructurePolicyAction::is_valid)
+            && self
+                .action
+                .as_ref()
+                .zip(self.action_sha256.as_deref())
+                .is_some_and(|(action, digest)| action.sha256() == digest)
+    }
+}
+
+/// Versioned executable REV-SFP policy choices. They are data only until an
+/// independently qualified LearnedStructurePolicy publishes them.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct StructurePolicyAction {
+    pub schema_version: u16,
+    pub entry_timing: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_buffer_atr: Option<f64>,
+    pub stop_anchor: String,
+    pub stop_buffer_atr: f64,
+    pub target_anchor: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailing_activation_percent: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trailing_distance_percent: Option<f64>,
+}
+
+impl StructurePolicyAction {
+    pub fn is_valid(&self) -> bool {
+        self.schema_version == 1
+            && matches!(
+                self.entry_timing.as_str(),
+                "confirmation_close" | "first_reclaim_retest"
+            )
+            && self
+                .entry_buffer_atr
+                .is_none_or(|value| value.is_finite() && (0.0..=1.0).contains(&value))
+            && matches!(
+                self.stop_anchor.as_str(),
+                "sweep_extreme" | "sweep_extreme_plus_atr_buffer"
+            )
+            && self.stop_buffer_atr.is_finite()
+            && (0.05..=1.0).contains(&self.stop_buffer_atr)
+            && self.target_anchor == "confirmed_opposing_swing"
+            && self.trailing_activation_percent.is_some()
+                == self.trailing_distance_percent.is_some()
+            && self
+                .trailing_activation_percent
+                .is_none_or(|value| value.is_finite() && value > 0.0)
+            && self
+                .trailing_distance_percent
+                .is_none_or(|value| value.is_finite() && value > 0.0)
+    }
+
+    pub fn sha256(&self) -> String {
+        let bytes = serde_json::to_vec(self).unwrap_or_default();
+        format!("sha256:{:x}", <sha2::Sha256 as sha2::Digest>::digest(bytes))
     }
 }
 
@@ -416,6 +834,16 @@ pub struct LearnedStructurePolicyAssessment {
     pub horizon_seconds: Option<u64>,
     pub identity: StructurePolicyIdentity,
     pub disposition: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_status: Option<String>,
+    #[serde(default)]
+    pub publication_eligible: bool,
+    #[serde(default)]
+    pub selected: bool,
+    #[serde(default = "default_true")]
+    pub baseline_preserved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub qualified_policy_reference: Option<StructurePolicyReference>,
     pub sample_count: usize,
     #[serde(default)]
     pub opportunity_cluster_count: usize,
@@ -440,8 +868,14 @@ pub struct LearnedStructurePolicyAssessment {
     #[serde(default)]
     pub source_event_ids: Vec<String>,
     #[serde(default)]
+    pub alternative_arm_evidence: Vec<StructureScoutArmEvidence>,
+    #[serde(default)]
     pub blockers: Vec<String>,
     pub as_of_ms: u64,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
