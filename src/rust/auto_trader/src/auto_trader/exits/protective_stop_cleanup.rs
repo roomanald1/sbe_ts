@@ -16,7 +16,14 @@ async fn cancel_protective_stops_at(
         let settings = state.settings.lock().await;
         settings.positions.get(symbol)
             .map(|position| position.protective_stops.iter()
-                .filter(|stop| strategy.is_none_or(|key| stop.strategy.is_empty() || stop.strategy == key))
+                .filter(|stop| strategy.is_none_or(|key| {
+                    settings.strategy_positions.get(symbol).is_some_and(|lots| {
+                        lots.iter().any(|(position_key, lot)| {
+                            position_key == key
+                                && lot.protective_stops.iter().any(|tracked| tracked.barrier_id == stop.barrier_id)
+                        })
+                    }) || stop.strategy.is_empty() || stop.strategy == key
+                }))
                 .cloned().collect::<Vec<_>>())
             .unwrap_or_default()
     };

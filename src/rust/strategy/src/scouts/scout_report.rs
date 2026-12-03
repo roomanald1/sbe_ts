@@ -2546,6 +2546,11 @@ fn scout_replay_cost_breakdown(
         "markoutGrossReturnPercent": markout_gross_return_percent,
         "grossReturnPercent": source_gross_return_percent,
         "sourceQuotePathEvidence": quote_path,
+        "executable_arm_evidence": observation["executable_arm_evidence"],
+        "opportunity_cluster_id": outcome
+            .structure_attribution
+            .as_ref()
+            .map(|attribution| attribution.opportunity_cluster_id.clone()),
         "markoutNetReturnPercent": net_return_percent,
         "outcomeNetReturnPercent": outcome.net_return_percent,
         "executionCostPercent": execution_cost_percent,

@@ -205,16 +205,20 @@ async fn submit_configured_order(
     client_order_id: String,
     reduce_only: bool,
     lifecycle_identity: Option<&CanonicalLifecycleIdentity>,
+    action_arm_lineage: Option<serde_json::Value>,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
     let request_prepare_started = Instant::now();
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis() as u64;
-    let (endpoint, body) = build_order_request(
+    let (endpoint, mut body) = build_order_request(
         symbol, side, quantity, bid, ask, kind, params, &client_order_id, now_ms,
         reduce_only, lifecycle_identity,
     );
+    if let Some(lineage) = action_arm_lineage {
+        body["action_arm_lineage"] = lineage;
+    }
     let request_prepare_ms = request_prepare_started.elapsed().as_secs_f64() * 1_000.0;
     let request_started = Instant::now();
     let response = crate::service_rpc::position_request("POST", endpoint, Some(body))

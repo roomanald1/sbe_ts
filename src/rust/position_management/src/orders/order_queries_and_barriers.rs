@@ -580,6 +580,7 @@ mod orders_history_tests {
             parent_order_id: None,
             client_order_id: None,
             lifecycle: None,
+            action_arm_lineage: None,
             reduce_only: false,
             market_path: Vec::new(),
             market_path_completeness: default_market_path_completeness(),
@@ -614,6 +615,7 @@ mod orders_history_tests {
             parent_order_id: None,
             client_order_id: None,
             lifecycle: None,
+            action_arm_lineage: None,
             trigger_adjustments: Vec::new(),
         }
     }
@@ -812,6 +814,40 @@ mod orders_history_tests {
         barrier
     }
 
+    fn test_action_arm_lineage() -> super::ActionArmLineageV1 {
+        serde_json::from_value(serde_json::json!({
+            "schema_version": 1,
+            "family": "REV-SFP",
+            "comparison_id": "comparison-1",
+            "arm_id": "candidate-1",
+            "arm_role": "structural_candidate",
+            "action_sha256": "action-sha256",
+            "profile_id": "profile-1",
+            "profile_version": 2,
+            "source_profile_hash": "profile-hash",
+            "source_event_id": "strategy-event-1",
+            "source_insight_event_id": "insight-event-1",
+            "opportunity_id": "opportunity-1",
+            "opportunity_cluster_id": "cluster-1",
+            "assignment_id": "assignment-1",
+            "symbol": "BTC-USDT",
+            "strategy": "REV-SFP",
+            "detector_id": "swing-failure-reclaim",
+            "detector_version": "1",
+            "parameter_digest": "parameters",
+            "context_hash": "context",
+            "direction": "long",
+            "risk_cap_usd": 10.0,
+            "notional_cap_usd": 100.0,
+            "source_epoch": "epoch-1",
+            "source_cursor": 1,
+            "assigned_at_utc_ms": 1,
+            "expires_at_utc_ms": null,
+            "synthetic": false
+        }))
+        .unwrap()
+    }
+
     fn trigger_request(
         request_id: &str,
         barrier: &BarrierOrder,
@@ -871,7 +907,8 @@ mod orders_history_tests {
             ("long-stop", TradeSide::Sell, 90.0, 95.0),
             ("short-stop", TradeSide::Buy, 110.0, 105.0),
         ] {
-            let barrier = stop_market_barrier(id, side.clone());
+            let mut barrier = stop_market_barrier(id, side.clone());
+            barrier.action_arm_lineage = Some(test_action_arm_lineage());
             let path = trigger_test_path(id);
             let store = trigger_test_store(barrier.clone(), path.clone());
             let mut request = trigger_request(
@@ -911,6 +948,14 @@ mod orders_history_tests {
             assert_eq!(persisted.quantity, barrier.quantity);
             assert_eq!(persisted.side, barrier.side);
             assert_eq!(persisted.status, "armed");
+            assert_eq!(
+                persisted
+                    .action_arm_lineage
+                    .as_ref()
+                    .map(|lineage| lineage.assignment_id.as_str()),
+                Some("assignment-1"),
+                "trigger adjustment and restart must preserve exact action lineage"
+            );
             assert_eq!(persisted.trigger_adjustments.len(), 1);
             assert_eq!(
                 persisted.trigger_adjustments[0].adjusted_at_ms,
@@ -1377,6 +1422,7 @@ async fn create_profit_barrier(
         parent_order_id: None,
         client_order_id: None,
         lifecycle: None,
+        action_arm_lineage: None,
         trigger_adjustments: Vec::new(),
     };
     ledger.barrier_orders.push(barrier_order.clone());
@@ -1470,6 +1516,7 @@ async fn close_profitable(
             source,
             client_order_id,
             lifecycle: None,
+            action_arm_lineage: None,
             // A manual close must not reserve buying power or open/reverse a
             // position if inventory changed after the close quantity was read.
             reduce_only: true,

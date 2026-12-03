@@ -392,3 +392,92 @@ impl GapSummary {
         }
     }
 }
+/// Source-issued paper experiment assignment delivered by the existing Scout
+/// service. This contract authorizes only a bounded exploratory Paper order;
+/// it does not certify or promote the candidate action.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ScoutExecutionAssignment {
+    schema_version: u16,
+    request_id: String,
+    source_insight_event_id: String,
+    opportunity_cluster_id: String,
+    family_id: String,
+    comparison_id: String,
+    paired_action_sha256: String,
+    arm_id: String,
+    arm_role: String,
+    profile_id: String,
+    profile_version: u64,
+    decision_time_ms: u64,
+    expires_at_ms: u64,
+    pair_notional_budget_usd: f64,
+    pair_stop_risk_budget_usd: f64,
+    arm_notional_cap_usd: f64,
+    arm_stop_risk_cap_usd: f64,
+    symbol: String,
+    strategy: String,
+    direction: String,
+    source_signal: strategy::Signal,
+    attribution: strategy::StructureAttribution,
+    action: ScoutExecutionArmAction,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum ScoutExecutionArmAction {
+    Baseline,
+    Structural {
+        policy: strategy::StructurePolicyAction,
+        stop_anchor: String,
+        stop_price: f64,
+        stop_buffer_atr: f64,
+        target_anchor: String,
+        target_price: f64,
+        action_sha256: String,
+    },
+    Unsupported {
+        policy: strategy::StructurePolicyAction,
+        reason: String,
+        action_sha256: String,
+    },
+    Abstention {
+        reason: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+struct ScoutExecutionAssignmentReceipt {
+    request_id: String,
+    assignment_hash: String,
+    source_insight_event_id: String,
+    opportunity_cluster_id: String,
+    #[serde(default)]
+    family_id: String,
+    comparison_id: String,
+    #[serde(default)]
+    paired_action_sha256: String,
+    arm_id: String,
+    arm_role: String,
+    profile_id: String,
+    profile_version: u64,
+    #[serde(default)]
+    action: Option<ScoutExecutionArmAction>,
+    #[serde(default)]
+    symbol: String,
+    #[serde(default)]
+    signal_timestamp_ms: u64,
+    decision_time_ms: u64,
+    disposition: String,
+    reason: Option<String>,
+    reserved_notional_usd: f64,
+    reserved_stop_risk_usd: f64,
+    pair_notional_budget_usd: f64,
+    pair_stop_risk_budget_usd: f64,
+    #[serde(default)]
+    arm_notional_cap_usd: f64,
+    #[serde(default)]
+    arm_stop_risk_cap_usd: f64,
+    decision_id: Option<String>,
+    updated_at_ms: u64,
+}

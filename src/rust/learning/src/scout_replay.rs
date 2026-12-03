@@ -36,18 +36,49 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
                         .is_some_and(|timestamp| timestamp >= start)
             })
         })
+        .map(|row| {
+            let mut row = row.clone();
+            // Durable Learning outcomes now carry the generic arm contract
+            // directly. Project it into the replay's established cost slot;
+            // only source-complete actual execution can mark costs complete.
+            if let Some(evidence) = row["executable_arm_evidence"].as_object() {
+                let evidence = Value::Object(evidence.clone());
+                let eligible = serde_json::from_value::<
+                    strategy::ExecutableAlternativeEvidence,
+                >(evidence.clone())
+                .is_ok_and(|evidence| evidence.is_certification_eligible());
+                row["scout_comparison_id"] = evidence["comparison_id"].clone();
+                row["scout_comparison_role"] = evidence["arm_role"].clone();
+                row["cost_breakdown"]["executable_arm_evidence"] = evidence;
+                row["cost_breakdown"]["includesAllExecutionCosts"] = json!(eligible);
+                if row["signal_timestamp_ms"].as_u64().is_none() {
+                    row["signal_timestamp_ms"] = row["cost_breakdown"]
+                        ["executable_arm_evidence"]["signal_timestamp_ms"]
+                        .clone();
+                }
+                if row["evaluated_timestamp_ms"].as_u64().is_none() {
+                    row["evaluated_timestamp_ms"] = row["cost_breakdown"]
+                        ["executable_arm_evidence"]["evaluated_timestamp_ms"]
+                        .clone();
+                }
+            }
+            row
+        })
         .collect::<Vec<_>>();
     let outcomes_before_source_history_start =
         all_outcome_rows.len().saturating_sub(outcome_rows.len());
     let baseline_rows = outcome_rows
         .iter()
         .filter(|row| row["scout_comparison_role"].as_str() == Some("baseline"))
-        .copied()
         .collect::<Vec<_>>();
     let variant_rows = outcome_rows
         .iter()
-        .filter(|row| row["scout_comparison_role"].as_str() == Some("variant"))
-        .copied()
+        .filter(|row| {
+            matches!(
+                row["scout_comparison_role"].as_str(),
+                Some("variant" | "candidate" | "context" | "abstention")
+            )
+        })
         .collect::<Vec<_>>();
     let mut paired_variants = BTreeSet::new();
     let mut pair_identity = BTreeSet::new();
@@ -68,6 +99,21 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
                         .is_some_and(|ids| ids.iter().any(|id| id.as_str() == Some(comparison_id)));
                 let has_exact_profile_identity = baseline["profile_id"].as_str().is_some()
                     && variant["profile_id"].as_str().is_some();
+                let baseline_evidence = &baseline["executable_arm_evidence"];
+                let variant_evidence = &variant["executable_arm_evidence"];
+                let exact_structure_pair = !(baseline_evidence.is_object()
+                    && variant_evidence.is_object())
+                    || (baseline_evidence["comparison_id"]
+                        .as_str()
+                        .zip(variant_evidence["comparison_id"].as_str())
+                        .is_some_and(|(left, right)| left == right && left == comparison_id)
+                        && baseline_evidence["opportunity_cluster_id"]
+                            .as_str()
+                            .zip(variant_evidence["opportunity_cluster_id"].as_str())
+                            .is_some_and(|(left, right)| !left.is_empty() && left == right)
+                        && baseline["source_insight_event_id"].as_str().is_some()
+                        && baseline["source_insight_event_id"]
+                            == variant["source_insight_event_id"]);
                 let same_opportunity = has_exact_profile_identity
                     && baseline["symbol"] == variant["symbol"]
                     && baseline["strategy"] == variant["strategy"]
@@ -81,7 +127,8 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
                     && baseline["signal_timestamp_ms"]
                         .as_u64()
                         .zip(variant["signal_timestamp_ms"].as_u64())
-                        .is_some_and(|(left, right)| left.abs_diff(right) <= 10_000);
+                        .is_some_and(|(left, right)| left.abs_diff(right) <= 10_000)
+                    && exact_structure_pair;
                 baseline_has_comparison && same_opportunity
             })
             .collect::<Vec<_>>();
@@ -125,6 +172,15 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
         let candidate_path = executable_path_comparison(&variant["cost_breakdown"]);
         let paired_path_eligible =
             paired_executable_path_comparison_eligible(&baseline_path, &candidate_path);
+        let actual_execution_evidence_eligible = [
+            &baseline["cost_breakdown"]["executable_arm_evidence"],
+            &variant["cost_breakdown"]["executable_arm_evidence"],
+        ]
+        .into_iter()
+        .all(|value| {
+            serde_json::from_value::<strategy::ExecutableAlternativeEvidence>(value.clone())
+                .is_ok_and(|evidence| evidence.is_certification_eligible())
+        });
         let scout_parameter_key = variant["scout_parameter_key"].as_str();
         let scout_parameter_spec = variant["strategy_parameter_specs"]
             .as_array()
@@ -169,6 +225,7 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
                 ("notional_usd", "notional_usd"),
                 ("portfolio_weight", "portfolio_weight"),
                 ("cost_breakdown", "cost_breakdown"),
+                ("actual_net_return_percent", "actual_net_return_percent"),
                 (
                     "scout_portfolio_configuration",
                     "scout_portfolio_configuration",
@@ -208,8 +265,11 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
                 "candidate": candidate_path,
                 "comparisonEligible": paired_path_eligible,
             },
-            "net_return_delta_percent": candidate_return.zip(baseline_return).map(|(candidate, baseline)| candidate - baseline),
+            "net_return_delta_percent": (paired_path_eligible && baseline_cost_complete && candidate_cost_complete)
+                .then(|| candidate_return.zip(baseline_return).map(|(candidate, baseline)| candidate - baseline))
+                .flatten(),
             "cost_status": if baseline_cost_complete && candidate_cost_complete { "complete_for_both_arms" } else if both_cost_breakdowns_present { "partial_for_both_arms" } else { "one_or_both_arms_missing_cost_breakdown" },
+            "actual_execution_evidence_eligible": actual_execution_evidence_eligible,
         });
         if baseline["structure_attribution"].is_object() {
             pair["baseline"]["structure_attribution"] = baseline["structure_attribution"].clone();
@@ -409,6 +469,8 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
         "rollingOrigin": rolling_origin,
         "alignedUtcPeriodRows": period_rows,
         "pmPortfolioEvidenceIntervals": pm_portfolio_evidence_intervals,
+        "actionScopedPortfolioEvidence": portfolio_intervals_response
+            ["action_scoped_portfolio_evidence"].clone(),
         "pmPortfolioCashPeriods": flat_cash_periods,
         "pairedObservations": pairs,
     });
@@ -435,6 +497,7 @@ fn structure_policy_assessments(pairs: &[Value], run_id: &str) -> (Value, bool) 
             BTreeSet<String>,
             u64,
             BTreeMap<String, strategy::StructureScoutArmEvidence>,
+            BTreeMap<String, Value>,
         ),
     >::new();
     for pair in pairs {
@@ -508,6 +571,10 @@ fn structure_policy_assessments(pairs: &[Value], run_id: &str) -> (Value, bool) 
             "direction":pair["direction"], "market_regime":pair["market_regime"],
             "timeframe":context["timeframe"], "horizon_seconds":pair["horizon_seconds"],
             "policy_reference":pair["candidate"]["structure_policy_reference"],
+            "action_sha256":pair["candidate"]["cost_breakdown"]["executable_arm_evidence"]
+                ["actual_fill_disposition"]["evidence"]["scout_execution_assignment"]["action"]["action_sha256"],
+            "policy_action":pair["candidate"]["cost_breakdown"]["executable_arm_evidence"]
+                ["actual_fill_disposition"]["evidence"]["scout_execution_assignment"]["action"],
             "identity":identity,
         });
         let key = serde_json::to_string(&key_value).unwrap_or_default();
@@ -518,6 +585,7 @@ fn structure_policy_assessments(pairs: &[Value], run_id: &str) -> (Value, bool) 
                 BTreeSet::new(),
                 0,
                 BTreeMap::new(),
+                BTreeMap::new(),
             )
         });
         if let Some(arm_evidence) = arm_evidence {
@@ -526,11 +594,159 @@ fn structure_policy_assessments(pairs: &[Value], run_id: &str) -> (Value, bool) 
                 .entry(arm_evidence.arm_id.clone())
                 .or_insert(arm_evidence);
         }
+        for leg_name in ["baseline", "candidate"] {
+            let leg = &pair[leg_name];
+            let Some(raw_evidence) = leg["cost_breakdown"]["executable_arm_evidence"].as_object()
+            else {
+                continue;
+            };
+            let raw_evidence = Value::Object(raw_evidence.clone());
+            let contract = serde_json::from_value::<strategy::ExecutableAlternativeEvidence>(
+                raw_evidence.clone(),
+            );
+            let source_complete = contract
+                .as_ref()
+                .is_ok_and(|contract| contract.is_source_lineage_complete());
+            let abstention = contract.as_ref().is_ok_and(|contract| {
+                contract.disposition == strategy::ExecutableEvidenceDisposition::Abstention
+            });
+            let exact_profile = leg["profile_id"]
+                .as_str()
+                .is_some_and(|value| !value.trim().is_empty())
+                && leg["profile_version"]
+                    .as_u64()
+                    .is_some_and(|value| value > 0);
+            let exact_opportunity = leg["opportunity_id"]
+                .as_str()
+                .is_some_and(|value| !value.trim().is_empty());
+            let exact_trade = leg["trade_id"]
+                .as_str()
+                .is_some_and(|value| !value.trim().is_empty());
+            let expected_role_matches = match leg_name {
+                "baseline" => raw_evidence["arm_role"] == "baseline",
+                _ => matches!(
+                    raw_evidence["arm_role"].as_str(),
+                    Some("candidate" | "variant" | "context")
+                ),
+            };
+            let exact_comparison = pair["comparison_id"].as_str().is_some_and(|comparison| {
+                raw_evidence["comparison_id"].as_str() == Some(comparison)
+            });
+            let exact_symbol = raw_evidence["symbol"] == pair["symbol"];
+            let contract_eligible = contract
+                .as_ref()
+                .is_ok_and(|contract| contract.is_certification_eligible());
+            let eligible = exact_profile
+                && exact_opportunity
+                && exact_trade
+                && expected_role_matches
+                && exact_comparison
+                && exact_symbol
+                && contract_eligible;
+            let identity = json!({
+                "comparison_id":raw_evidence["comparison_id"],
+                "arm_id":raw_evidence["arm_id"],
+                "arm_role":raw_evidence["arm_role"],
+                "symbol":raw_evidence["symbol"],
+                "profile_id":leg["profile_id"],
+                "profile_version":leg["profile_version"],
+                "opportunity_id":leg["opportunity_id"],
+                "trade_id":leg["trade_id"],
+                "source_event_id":leg["source_event_id"],
+            });
+            let key = serde_json::to_string(&identity).unwrap_or_default();
+            let blockers = [
+                if abstention && source_complete {
+                    Some("explicit_no_order_has_no_realized_trade_return")
+                } else if !contract_eligible {
+                    Some("actual_arm_contract_incomplete_synthetic_or_stale")
+                } else {
+                    None
+                },
+                if !exact_comparison {
+                    Some("comparison_id_mismatch_or_missing")
+                } else {
+                    None
+                },
+                if !expected_role_matches {
+                    Some("arm_role_mismatch")
+                } else {
+                    None
+                },
+                if !exact_profile {
+                    Some("exact_profile_identity_missing")
+                } else {
+                    None
+                },
+                if !exact_opportunity {
+                    Some("exact_opportunity_identity_missing")
+                } else {
+                    None
+                },
+                if !exact_trade {
+                    Some("exact_trade_identity_missing")
+                } else {
+                    None
+                },
+                if !exact_symbol {
+                    Some("symbol_mismatch")
+                } else {
+                    None
+                },
+                if eligible && !leg["actual_net_return_percent"].is_number() {
+                    Some("actual_net_return_missing")
+                } else {
+                    None
+                },
+            ]
+            .into_iter()
+            .flatten()
+            .collect::<Vec<_>>();
+            entry.5.entry(key).or_insert_with(|| json!({
+                "identity":identity,
+                "evidence":raw_evidence,
+                "evidence_disposition":if eligible { "complete" } else if abstention && source_complete { "abstention_no_order" } else { "ineligible" },
+                "eligible_for_actual_outcome_pair":eligible,
+                "net_return_percent":if eligible { leg["actual_net_return_percent"].clone() } else { Value::Null },
+                "blockers":blockers,
+            }));
+        }
+        for decision in pair["abstentionDecisionEvidence"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let evidence = &decision["evidence"];
+            let receipt = &evidence["actual_fill_disposition"]["evidence"];
+            let identity = json!({
+                "comparison_id":evidence["comparison_id"],
+                "arm_id":evidence["arm_id"],
+                "arm_role":"abstention",
+                "symbol":evidence["symbol"],
+                "profile_id":receipt["profile_id"],
+                "profile_version":receipt["profile_version"],
+                "opportunity_cluster_id":evidence["opportunity_cluster_id"],
+                "source_event_id":receipt["source_insight_event_id"],
+            });
+            let key = serde_json::to_string(&identity).unwrap_or_default();
+            entry.5.entry(key).or_insert_with(|| json!({
+                "identity":identity,
+                "evidence":evidence,
+                "evidence_disposition":"abstention_no_order",
+                "eligible_for_actual_outcome_pair":false,
+                "net_return_percent":null,
+                "realized_pnl_usd":null,
+                "candidate_vs_abstention_after_cost_delta_percent":decision["candidate_vs_abstention_after_cost_delta_percent"],
+                "candidate_vs_abstention_status":decision["candidate_vs_abstention_status"],
+                "blockers":["explicit_no_order_has_no_realized_trade_return"]
+            }));
+        }
         // A cluster contributes once; incomplete cost evidence cannot be
         // counted as a complete observation for uncertainty calculations.
         let delta = pair["net_return_delta_percent"].as_f64();
-        let complete_observation =
-            pair["cost_status"] == "complete_for_both_arms" && delta.is_some();
+        let complete_observation = pair["cost_status"] == "complete_for_both_arms"
+            && pair["actual_execution_evidence_eligible"] == true
+            && delta.is_some();
         let cluster_observation = entry.1.entry(cluster.to_owned()).or_insert((false, None));
         if complete_observation && !cluster_observation.0 {
             *cluster_observation = (true, delta);
@@ -550,7 +766,7 @@ fn structure_policy_assessments(pairs: &[Value], run_id: &str) -> (Value, bool) 
             .max(pair["evaluated_timestamp_ms"].as_u64().unwrap_or_default());
     }
     let truncated = grouped.len() > MAX_ASSESSMENTS;
-    let assessments = grouped.into_values().take(MAX_ASSESSMENTS).map(|(key, clusters, source_event_ids, as_of_ms, arm_evidence)| {
+    let assessments = grouped.into_values().take(MAX_ASSESSMENTS).map(|(key, clusters, source_event_ids, as_of_ms, arm_evidence, actual_execution_evidence)| {
         let values = clusters.values().filter_map(|(complete, delta)| (*complete).then_some(*delta).flatten()).collect::<Vec<_>>();
         let mean = (!values.is_empty()).then(|| values.iter().sum::<f64>() / values.len() as f64);
         let variance = (values.len() > 1).then(|| {
@@ -568,6 +784,8 @@ fn structure_policy_assessments(pairs: &[Value], run_id: &str) -> (Value, bool) 
             // until those source contracts are present.
             blockers.push("independent_strict_validator_reference_missing".into());
             blockers.push("strict_certificate_source_lineage_missing".into());
+            blockers.push("action_specific_independent_certificate_missing".into());
+            blockers.push("generic_profile_walk_forward_certificate_not_action_qualified".into());
             blockers.push("paired_entry_timing_alternative_evidence_missing".into());
             blockers.push("stop_target_trailing_alternative_evidence_missing".into());
             blockers.push("candidate_policy_not_selected_baseline_preserved".into());
@@ -585,6 +803,8 @@ fn structure_policy_assessments(pairs: &[Value], run_id: &str) -> (Value, bool) 
             "direction":key["direction"], "market_regime":key["market_regime"],
             "timeframe":key["timeframe"], "horizon_seconds":key["horizon_seconds"],
             "identity":identity, "disposition":disposition,
+            "action_sha256":key["action_sha256"],
+            "policy_action":key["policy_action"],
             "sample_count":clusters.len(), "opportunity_cluster_count":clusters.len(),
             "policy_reference":key["policy_reference"],
             "complete_cost_clusters":values.len(), "incomplete_cost_clusters":clusters.len()-values.len(),
@@ -594,6 +814,7 @@ fn structure_policy_assessments(pairs: &[Value], run_id: &str) -> (Value, bool) 
             "evidence_run_id":run_id, "source_certificate_id":null,
             "source_certificate_hash":null, "source_event_ids":source_event_ids,
             "alternative_arm_evidence":arm_evidence.into_values().take(64).collect::<Vec<_>>(),
+            "actual_execution_evidence":actual_execution_evidence.into_values().take(128).collect::<Vec<_>>(),
             "blockers":blockers, "as_of_ms":as_of_ms
         });
         if is_rev_sfp {
@@ -606,6 +827,217 @@ fn structure_policy_assessments(pairs: &[Value], run_id: &str) -> (Value, bool) 
         assessment
     }).collect::<Vec<_>>();
     (json!(assessments), truncated)
+}
+
+pub(crate) fn refresh_structure_policy_assessments(replay: &mut Value) {
+    let run_id = replay["structureReplayId"]
+        .as_str()
+        .or_else(|| replay["runId"].as_str())
+        .unwrap_or_default();
+    let pairs = replay["pairedObservations"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    let (assessments, truncated) = structure_policy_assessments(pairs, run_id);
+    let action_portfolio_complete = action_scoped_portfolio_evidence_is_complete(
+        &replay["actionScopedPortfolioEvidence"],
+    );
+    let mut assessments = assessments;
+    if !action_portfolio_complete {
+        for assessment in assessments.as_array_mut().into_iter().flatten() {
+            if assessment["identity"]["catalogue_id"] == "REV-SFP" {
+                let blockers = assessment["blockers"].as_array_mut();
+                if let Some(blockers) = blockers {
+                    if !blockers.iter().any(|blocker| {
+                        blocker == "action_scoped_portfolio_cash_period_lineage_missing"
+                    }) {
+                        blockers.push(json!("action_scoped_portfolio_cash_period_lineage_missing"));
+                    }
+                }
+            }
+        }
+        replay["actionScopedPortfolioEvidenceStatus"] =
+            json!("incomplete_action_scoped_cash_period_evidence");
+    } else {
+        replay["actionScopedPortfolioEvidenceStatus"] = json!("complete");
+    }
+    replay["structurePolicyAssessments"] = assessments;
+    replay["structurePolicyAssessmentsTruncated"] = json!(truncated);
+}
+
+/// A producer status string is not a certificate input. Re-check the bounded
+/// PM projection before allowing the Learning action validator to consume it.
+/// In particular, complete account-level periods cannot stand in for an exact
+/// action portfolio, and a missing arm/flat day must remain incomplete.
+fn action_scoped_portfolio_evidence_is_complete(evidence: &Value) -> bool {
+    let nonempty = |value: &Value| value.as_str().is_some_and(|text| !text.trim().is_empty());
+    if evidence["schema_version"].as_u64() != Some(1)
+        || evidence["status"] != "complete"
+        || !nonempty(&evidence["source_epoch"])
+        || evidence["source_cursor_end"].as_u64().is_none_or(|cursor| cursor == 0)
+        || evidence["source_record_ids"]
+            .as_array()
+            .is_none_or(|ids| ids.is_empty() || ids.iter().any(|id| !nonempty(id)))
+        || evidence["blockers"]
+            .as_array()
+            .is_none_or(|blockers| !blockers.is_empty())
+    {
+        return false;
+    }
+    let Some(comparisons) = evidence["comparisons"].as_array() else {
+        return false;
+    };
+    !comparisons.is_empty()
+        && comparisons.iter().all(|comparison| {
+            let Some(source_events) = comparison["source_event_ids"].as_array() else {
+                return false;
+            };
+            let Some(insight_events) = comparison["source_insight_event_ids"].as_array() else {
+                return false;
+            };
+            let Some(clusters) = comparison["opportunity_cluster_ids"].as_array() else {
+                return false;
+            };
+            let Some(baseline_days) = comparison["baseline_daily_portfolio_returns"].as_array()
+            else {
+                return false;
+            };
+            let Some(candidate_days) = comparison["candidate_daily_portfolio_returns"].as_array()
+            else {
+                return false;
+            };
+            let arms_are_complete = |arms: &Value, expected_role: &str| {
+                arms.as_array().is_some_and(|arms| {
+                    !arms.is_empty()
+                        && arms.iter().all(|arm| {
+                            arm["arm_role"] == expected_role
+                                && nonempty(&arm["arm_id"])
+                                && nonempty(&arm["action_sha256"])
+                                && arm["complete"] == true
+                                && arm["synthetic"] == false
+                                && arm["fill_count"].as_u64().is_some_and(|count| count > 0)
+                                && arm["reconciled_fill_count"] == arm["fill_count"]
+                                && arm["known_fee_count"] == arm["fill_count"]
+                                && arm["paper_exchange_fee_match_count"] == arm["fill_count"]
+                                && arm["opening_cash_usd"].as_f64().is_some_and(f64::is_finite)
+                                && arm["closing_cash_usd"].as_f64().is_some_and(f64::is_finite)
+                                && arm["source_epoch"].as_str().is_some_and(|epoch| !epoch.is_empty())
+                                && arm["source_cursor_start"].as_u64().is_some()
+                                && arm["source_cursor_end"].as_u64().is_some_and(|cursor| cursor > 0)
+                                && arm["source_record_ids"].as_array().is_some_and(|ids| {
+                                    !ids.is_empty() && ids.iter().all(|id| nonempty(id))
+                                })
+                                && arm["flat_days_utc"].as_array().is_some()
+                                && arm["daily_portfolio_returns"].as_array().is_some_and(|days| {
+                                    !days.is_empty()
+                                        && days.iter().all(|day| {
+                                            day["complete"] == true
+                                                && day["blockers"].as_array().is_some_and(Vec::is_empty)
+                                                && day["source_record_ids"].as_array().is_some_and(|ids| {
+                                                    !ids.is_empty() && ids.iter().all(|id| nonempty(id))
+                                                })
+                                                && day["baseline_return_pct"].as_f64().is_some_and(f64::is_finite)
+                                                && day["candidate_return_pct"].as_f64().is_some_and(f64::is_finite)
+                                        })
+                                })
+                                && arm["blockers"].as_array().is_some_and(Vec::is_empty)
+                        })
+                })
+            };
+            !source_events.is_empty()
+                && source_events.iter().all(|id| nonempty(id))
+                && !insight_events.is_empty()
+                && insight_events.iter().all(|id| nonempty(id))
+                && !clusters.is_empty()
+                && clusters.iter().all(|id| nonempty(id))
+                && comparison["blockers"].as_array().is_some_and(Vec::is_empty)
+                && !baseline_days.is_empty()
+                && baseline_days == candidate_days
+                && arms_are_complete(&comparison["baseline_arms"], "baseline")
+                && arms_are_complete(&comparison["candidate_arms"], "candidate")
+        })
+}
+
+/// Attach source-backed no-order decisions to the exact paired opportunity.
+/// These records inform comparison against abstention but never contribute a
+/// realized return or an execution certificate.
+pub(crate) fn attach_scout_abstention_decisions(
+    replay: &mut Value,
+    abstentions: &[Value],
+) {
+    let Some(pairs) = replay["pairedObservations"].as_array_mut() else {
+        return;
+    };
+    for pair in pairs {
+        let comparison_id = pair["comparison_id"].as_str();
+        let cluster_id = pair["candidate"]["structure_attribution"]["opportunity_cluster_id"]
+            .as_str()
+            .or_else(|| pair["structure_attribution"]["opportunity_cluster_id"].as_str());
+        let symbol = pair["symbol"].as_str();
+        let source_events = pair["sourceEventIds"].as_array();
+        let mut matched = Vec::new();
+        for evidence in abstentions {
+            let receipt = &evidence["actual_fill_disposition"]["evidence"];
+            let receipt_profile = receipt["profile_id"].as_str();
+            let receipt_version = receipt["profile_version"].as_u64();
+            let pair_profile_matches = ["baseline", "candidate"].into_iter().any(|leg| {
+                pair[leg]["source_profile_id"].as_str() == receipt_profile
+                    && pair[leg]["source_profile_version"].as_u64() == receipt_version
+                    || pair[leg]["profile_id"].as_str() == receipt_profile
+                        && pair[leg]["profile_version"].as_u64() == receipt_version
+            });
+            let source_event_id = receipt["source_insight_event_id"].as_str();
+            let source_event_matches = source_event_id.is_some_and(|event_id| {
+                ["baseline", "candidate"].into_iter().any(|leg| {
+                    pair[leg]["source_insight_event_id"].as_str() == Some(event_id)
+                }) || source_events.is_some_and(|events| {
+                    events.iter().any(|event| event.as_str() == Some(event_id))
+                })
+            });
+            if evidence["arm_role"] == "abstention"
+                && evidence["symbol"].as_str() == symbol
+                && evidence["comparison_id"].as_str() == comparison_id
+                && evidence["opportunity_cluster_id"].as_str() == cluster_id
+                && pair_profile_matches
+                && source_event_matches
+                && serde_json::from_value::<strategy::ExecutableAlternativeEvidence>(
+                    evidence.clone(),
+                )
+                .is_ok_and(|evidence| {
+                    evidence.disposition == strategy::ExecutableEvidenceDisposition::Abstention
+                        && evidence.is_source_lineage_complete()
+                        && !evidence.is_certification_eligible()
+                })
+            {
+                matched.push(evidence.clone());
+            }
+        }
+        if !matched.is_empty() {
+            let mut pair_decisions = Vec::with_capacity(matched.len());
+            for evidence in matched {
+                let candidate = &pair["candidate"];
+                let candidate_evidence = serde_json::from_value::<
+                    strategy::ExecutableAlternativeEvidence,
+                >(candidate["cost_breakdown"]["executable_arm_evidence"].clone());
+                let candidate_actual_return = candidate["actual_net_return_percent"].as_f64();
+                let comparable_candidate = candidate_evidence.as_ref().is_ok_and(|evidence| {
+                    evidence.is_certification_eligible()
+                        && evidence.arm_role != "abstention"
+                });
+                pair_decisions.push(json!({
+                    "evidence":evidence,
+                    "status":"source_backed_no_order",
+                    "realized_return_percent":null,
+                    "realized_pnl_usd":null,
+                    "comparison_return_semantics":"no_order_zero_exposure_not_realized_pnl",
+                    "candidate_vs_abstention_after_cost_delta_percent":if comparable_candidate { candidate_actual_return } else { None },
+                    "candidate_vs_abstention_status":if comparable_candidate && candidate_actual_return.is_some() { "available_candidate_actual_vs_no_order_zero_exposure" } else { "candidate_actual_after_cost_return_unavailable" },
+                    "certification_eligible":false
+                }));
+            }
+            pair["abstentionDecisionEvidence"] = json!(pair_decisions);
+        }
+    }
 }
 
 fn structure_catalogue_coverage(pairs: &[Value]) -> Value {
@@ -1898,7 +2330,7 @@ fn executable_path_comparison(cost_breakdown: &Value) -> Value {
                 "maximum_adverse_excursion_percent": null,
             })
         });
-    let complete = (evidence["schemaVersion"] == 1
+    let quote_path_complete = (evidence["schemaVersion"] == 1
         && evidence["status"] == "complete"
         && evidence["coverage"]["eventCount"]
             .as_u64()
@@ -1906,8 +2338,30 @@ fn executable_path_comparison(cost_breakdown: &Value) -> Value {
         || (evidence["schema_version"] == 1
             && evidence["status"] == "complete"
             && evidence["complete"] == true);
+    let arm_evidence = cost_breakdown.get("executable_arm_evidence");
+    let arm_evidence_valid = arm_evidence
+        .cloned()
+        .and_then(|value| {
+            serde_json::from_value::<strategy::ExecutableAlternativeEvidence>(value).ok()
+        })
+        .is_some_and(|contract| {
+            contract.is_certification_eligible()
+                && cost_breakdown["opportunity_cluster_id"].as_str()
+                    == Some(contract.opportunity_cluster_id.as_str())
+        });
+    // Quote paths remain valid for counterfactual replay. Strict policy
+    // assessment separately requires the complete actual per-arm contract.
+    let complete = quote_path_complete;
+    let disposition = arm_evidence
+        .and_then(|value| value["disposition"].as_str())
+        .unwrap_or("missing");
     json!({
         "comparisonEligible": complete,
+        "quotePathComplete": quote_path_complete,
+        "armEvidenceDisposition": disposition,
+        "armEvidenceContractValid": arm_evidence_valid,
+        "quotePathIneligibilityReason": if !quote_path_complete { "complete_executable_quote_path_missing" } else { "" },
+        "armEvidenceIneligibilityReason": if !arm_evidence_valid { "executable_arm_evidence_missing_malformed_synthetic_incomplete_or_cluster_mismatched" } else { "" },
         "evidence": evidence,
         "maximumFavorableExcursionPercent": if complete { evidence["maximum_favorable_excursion_percent"].as_f64() } else { None },
         "maximumAdverseExcursionPercent": if complete { evidence["maximum_adverse_excursion_percent"].as_f64() } else { None },
@@ -3584,6 +4038,7 @@ mod tests {
                 "arm_role":"candidate", "context":{"timeframe":"5m",
                     "scout_arm_evidence":{
                         "schema_version":1,"request_id":"rev-sfp-trial:v1:request-1",
+                        "signal_timestamp_ms":10,"evaluated_timestamp_ms":20,
                         "comparison_id":"rev-sfp-comparison:v1:comparison-1",
                         "arm_id":"rev-sfp-arm:stop-buffer-005","arm_role":"context",
                         "hypothesis":"sweep_extreme_plus_0_05_atr_stop",
@@ -3598,7 +4053,7 @@ mod tests {
                             "fallback":"unchanged_baseline","trigger_kind":null,
                             "executable_side":null,"trigger_timestamp_ms":null,
                             "trigger_quote_price":null,"source_record_id":null,
-                            "observation_end_timestamp_ms":1200,"reason":null
+                            "observation_end_timestamp_ms":1200,"reason":"no trigger in sourced window"
                         },
                         "blockers":["market_depth_and_fill_evidence_unavailable"]
                     }}
@@ -3606,7 +4061,21 @@ mod tests {
         };
         let pair = |cluster: &str, delta: f64, event_time| {
             json!({
-                "candidate":{"structure_attribution":attribution(cluster),"profile_id":"p1","profile_version":2},
+                "comparison_id":"cmp-1",
+                "candidate":{
+                    "structure_attribution":attribution(cluster),"profile_id":"p1","profile_version":2,
+                    "opportunity_id":format!("opportunity-{cluster}"),"trade_id":format!("trade-{cluster}"),
+                    "source_event_id":format!("event-{cluster}"),
+                    "cost_breakdown":{"executable_arm_evidence":{
+                        "schema_version":1,"symbol":"BTC-USDT","comparison_id":"cmp-1",
+                        "arm_id":"arm-candidate","arm_role":"candidate","disposition":"complete",
+                        "certification_eligible":true,"synthetic":true,
+                        "quote_path_evidence":{},"depth_evidence":{},"modeled_fill_eligibility":{},
+                        "actual_fill_disposition":{},"fee_evidence":{},"slippage_evidence":{},
+                        "fx_evidence":{},"exit_trigger_execution":{},"exit_cost_evidence":{},"blockers":[]
+                    }},
+                    "actual_net_return_percent":0.25
+                },
                 "symbol":"BTC-USDT","strategy":"momentum","direction":"long",
                 "market_regime":"trend","horizon_seconds":300,"net_return_delta_percent":delta,
                 "cost_status":"complete_for_both_arms","evaluated_timestamp_ms":event_time,
@@ -3635,10 +4104,17 @@ mod tests {
         assert_eq!(assessments.as_array().unwrap().len(), 1);
         let assessment = &assessments[0];
         assert_eq!(assessment["opportunity_cluster_count"], 3);
-        assert_eq!(assessment["complete_cost_clusters"], 2);
-        assert_eq!(assessment["incomplete_cost_clusters"], 1);
-        assert_eq!(assessment["paired_net_delta_mean_percent"], 0.2);
-        assert_eq!(assessment["disposition"], "positive");
+        assert_eq!(assessment["complete_cost_clusters"], 0);
+        assert_eq!(assessment["incomplete_cost_clusters"], 3);
+        let actual_evidence = assessment["actual_execution_evidence"].as_array().unwrap();
+        assert_eq!(actual_evidence.len(), 2);
+        assert!(actual_evidence.iter().all(|row| {
+            row["evidence"]["synthetic"] == true
+                && row["eligible_for_actual_outcome_pair"] == false
+                && row["net_return_percent"].is_null()
+        }));
+        assert!(assessment["paired_net_delta_mean_percent"].is_null());
+        assert_eq!(assessment["disposition"], "incomplete");
         assert_eq!(assessment["source_certificate_id"], Value::Null);
         assert_eq!(assessment["source_certificate_hash"], Value::Null);
         assert_eq!(assessment["policy_status"], "rejected_not_selected");
@@ -3679,6 +4155,12 @@ mod tests {
                 .iter()
                 .any(|b| b == "strict_certificate_source_lineage_missing")
         );
+        assert!(blockers
+            .iter()
+            .any(|b| b == "action_specific_independent_certificate_missing"));
+        assert!(blockers
+            .iter()
+            .any(|b| b == "generic_profile_walk_forward_certificate_not_action_qualified"));
         assert!(
             blockers
                 .iter()
@@ -3700,6 +4182,65 @@ mod tests {
                 .iter()
                 .any(|b| b == "structural_alternative_arm_unscored")
         );
+    }
+
+    #[test]
+    fn action_scoped_portfolio_status_rejects_synthetic_or_unlined_daily_returns() {
+        let day = json!({
+            "utc_day":"2026-01-01",
+            "baseline_return_pct":0.0,
+            "candidate_return_pct":0.0,
+            "source_record_ids":["fixture-period"],
+            "complete":true,
+            "blockers":[]
+        });
+        let arm = |role: &str, synthetic: bool| json!({
+            "arm_role":role,
+            "arm_id":format!("{role}-arm"),
+            "action_sha256":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "complete":true,
+            "synthetic":synthetic,
+            "fill_count":1,
+            "reconciled_fill_count":1,
+            "known_fee_count":1,
+            "paper_exchange_fee_match_count":1,
+            "opening_cash_usd":100.0,
+            "closing_cash_usd":100.0,
+            "source_epoch":"fixture-epoch",
+            "source_cursor_start":1,
+            "source_cursor_end":2,
+            "source_record_ids":["fixture-fill","fixture-period"],
+            "flat_days_utc":["2026-01-01"],
+            "daily_portfolio_returns":[day],
+            "blockers":[]
+        });
+        let evidence = json!({
+            "schema_version":1,
+            "status":"complete",
+            "source_epoch":"fixture-epoch",
+            "source_cursor_start":1,
+            "source_cursor_end":2,
+            "source_record_ids":["fixture-fill","fixture-period"],
+            "blockers":[],
+            "comparisons":[{
+                "source_event_ids":["fixture-insight"],
+                "source_insight_event_ids":["fixture-insight"],
+                "opportunity_cluster_ids":["fixture-cluster"],
+                "baseline_daily_portfolio_returns":[day],
+                "candidate_daily_portfolio_returns":[day],
+                "baseline_arms":[arm("baseline", false)],
+                "candidate_arms":[arm("candidate", true)],
+                "blockers":[]
+            }]
+        });
+        assert!(!action_scoped_portfolio_evidence_is_complete(&evidence));
+
+        let mut non_synthetic_but_unlined = evidence;
+        non_synthetic_but_unlined["comparisons"][0]["candidate_arms"][0]["synthetic"] =
+            json!(false);
+        non_synthetic_but_unlined["comparisons"][0]["candidate_arms"][0]["daily_portfolio_returns"][0]["source_record_ids"] =
+            json!([]);
+        assert!(!action_scoped_portfolio_evidence_is_complete(&non_synthetic_but_unlined));
     }
 
     #[test]
@@ -3726,7 +4267,7 @@ mod tests {
             "run-negative",
         );
         let assessment = &assessments[0];
-        assert_eq!(assessment["disposition"], "negative");
+        assert_eq!(assessment["disposition"], "incomplete");
         assert_eq!(assessment["policy_status"], "rejected_not_selected");
         assert_eq!(assessment["selected"], false);
         assert_eq!(assessment["baseline_preserved"], true);
@@ -4286,7 +4827,118 @@ mod tests {
 
     #[test]
     fn executable_path_replay_exposes_mfe_mae_only_for_complete_v1_coverage() {
+        let source_slot = |mut evidence: Value| {
+            evidence["source_lineage"] = json!({
+                "source_epoch":"epoch-1","source_cursor":10,"source_record_id":"source-10"
+            });
+            json!({
+                "status":"available",
+                "source_system":"paper_exchange.test_source",
+                "evidence":evidence
+            })
+        };
+        let executable_arm_evidence = json!({
+            "schema_version":1,
+            "symbol":"BTC-USD",
+            "opportunity_cluster_id":"cluster-1",
+            "comparison_id":"comparison-1",
+            "arm_id":"arm-1",
+            "arm_role":"candidate",
+            "signal_timestamp_ms":100,
+            "decision_timestamp_ms":125,
+            "evaluated_timestamp_ms":200,
+            "disposition":"complete",
+            "certification_eligible":true,
+            "synthetic":true,
+            "entry_quote":{
+                "source_system":"paper_exchange.market_mark_evidence",
+                "source_epoch":"epoch-1","source_cursor":10,"source_record_id":"quote-10",
+                "timestamp_ms":120,"bid":99.0,"ask":100.0
+            },
+            "exit_quote":{
+                "source_system":"paper_exchange.market_mark_evidence",
+                "source_epoch":"epoch-1","source_cursor":11,"source_record_id":"quote-11",
+                "timestamp_ms":200,"bid":101.0,"ask":102.0
+            },
+            "quote_path_evidence":{
+                "schemaVersion":1,"status":"complete",
+                "symbol":"BTC-USD",
+                "sourceSystem":"paper_exchange.market_mark_evidence","sourceEpoch":"epoch-1",
+                "entryQuote":{"sourceSystem":"paper_exchange.market_mark_evidence","sourceEpoch":"epoch-1","sourceCursor":10,"sourceRecordId":"quote-10","timestampMs":120,"bid":99.0,"ask":100.0},
+                "exitQuote":{"sourceSystem":"paper_exchange.market_mark_evidence","sourceEpoch":"epoch-1","sourceCursor":11,"sourceRecordId":"quote-11","timestampMs":200,"bid":101.0,"ask":102.0},
+                "sourceEvents":[
+                    {"sourceSystem":"paper_exchange.market_mark_evidence","sourceEpoch":"epoch-1","sourceCursor":10,"sourceRecordId":"quote-10","timestampMs":120,"bid":99.0,"ask":100.0},
+                    {"sourceSystem":"paper_exchange.market_mark_evidence","sourceEpoch":"epoch-1","sourceCursor":11,"sourceRecordId":"quote-11","timestampMs":200,"bid":101.0,"ask":102.0}
+                ],
+                "coverage":{"sourceEpoch":"epoch-1","eventCount":2,"sourceCursorStart":10,"sourceCursorEnd":11,"maximumGapMs":80,"sampleIntervalMs":100,"freshnessMaxAgeMs":100,"sourceEventIdsSha256":format!("sha256:{}", "a".repeat(64))}
+            },
+            "depth_evidence":source_slot(json!({
+                "status":"complete","source_epoch":"epoch-1","source_cursor":10,
+                "source_record_id":"depth-10"
+            })),
+            "modeled_fill_eligibility":source_slot(json!({
+                "eligibility":"eligible","model_id":"fill-model-v1","source_lineage":{"source_epoch":"epoch-1","source_cursor":10,"source_record_id":"depth-10"}
+            })),
+            "actual_fill_disposition":source_slot(json!({
+                "execution_kind":"actual","disposition":"partially_filled","source_order_id":"order-1",
+                "source_lineage":{"source_epoch":"epoch-1","source_cursor":10,"source_record_id":"fill-10"}
+            })),
+            "fee_evidence":source_slot(json!({"fee_schedule_id":"fees-1"})),
+            "slippage_evidence":source_slot(json!({"execution_id":"execution-1"})),
+            "fx_evidence":{"status":"not_required","reason":"quote_currency_is_usd"},
+            "exit_trigger_execution":source_slot(json!({
+                "trigger_kind":"target","trigger_timestamp_ms":200,"source_record_id":"exit-1",
+                "source_lineage":{"source_epoch":"epoch-1","source_cursor":11,"source_record_id":"exit-1"}
+            })),
+            "exit_cost_evidence":source_slot(json!({"fee_schedule_id":"fees-1"})),
+            "blockers":[]
+        });
+        let typed_fixture: strategy::ExecutableAlternativeEvidence =
+            serde_json::from_value(executable_arm_evidence.clone()).unwrap();
+        assert!(typed_fixture.is_source_lineage_complete());
+        assert!(!typed_fixture.is_certification_eligible());
+
+        let mut missing_comparison_id = typed_fixture.clone();
+        missing_comparison_id.comparison_id.clear();
+        assert!(!missing_comparison_id.is_source_lineage_complete());
+        let mut missing_arm_id = typed_fixture.clone();
+        missing_arm_id.arm_id.clear();
+        assert!(!missing_arm_id.is_source_lineage_complete());
+        let mut missing_cluster_id = typed_fixture.clone();
+        missing_cluster_id.opportunity_cluster_id.clear();
+        assert!(!missing_cluster_id.is_source_lineage_complete());
+        let mut signal_time_used_as_entry_deadline = typed_fixture.clone();
+        signal_time_used_as_entry_deadline.decision_timestamp_ms =
+            signal_time_used_as_entry_deadline.signal_timestamp_ms;
+        assert!(!signal_time_used_as_entry_deadline.is_source_lineage_complete());
+        assert!(
+            typed_fixture.entry_quote.as_ref().unwrap().timestamp_ms
+                > typed_fixture.signal_timestamp_ms
+        );
+        assert!(
+            typed_fixture.entry_quote.as_ref().unwrap().timestamp_ms
+                <= typed_fixture.decision_timestamp_ms
+        );
+        let mut future_exit_trigger = typed_fixture.clone();
+        future_exit_trigger
+            .exit_trigger_execution
+            .evidence
+            .as_mut()
+            .unwrap()["trigger_timestamp_ms"] =
+            json!(future_exit_trigger.evaluated_timestamp_ms + 1);
+        assert!(!future_exit_trigger.is_source_lineage_complete());
+        let mut predecision_exit_trigger = typed_fixture.clone();
+        predecision_exit_trigger
+            .exit_trigger_execution
+            .evidence
+            .as_mut()
+            .unwrap()["trigger_timestamp_ms"] =
+            json!(predecision_exit_trigger.decision_timestamp_ms - 1);
+        assert!(!predecision_exit_trigger.is_source_lineage_complete());
+
         let complete = executable_path_comparison(&json!({
+            "executable_arm_evidence":executable_arm_evidence,
+            "opportunity_cluster_id":"cluster-1",
             "scoutPathEvidence": {
                 "schema_version": 1,
                 "status": "complete",
@@ -4297,8 +4949,60 @@ mod tests {
             }
         }));
         assert_eq!(complete["comparisonEligible"], true);
+        assert_eq!(complete["armEvidenceContractValid"], false);
         assert_eq!(complete["maximumFavorableExcursionPercent"], 0.8);
         assert_eq!(complete["maximumAdverseExcursionPercent"], -0.3);
+
+        let missing_lineage = executable_path_comparison(&json!({
+            "scoutPathEvidence":{"schema_version":1,"status":"complete","complete":true}
+        }));
+        assert_eq!(missing_lineage["comparisonEligible"], true);
+        assert_eq!(missing_lineage["armEvidenceContractValid"], false);
+
+        let mut synthetic_fixture = executable_arm_evidence.clone();
+        synthetic_fixture["synthetic"] = json!(true);
+        let synthetic = executable_path_comparison(&json!({
+            "executable_arm_evidence":synthetic_fixture,
+            "scoutPathEvidence":{"schema_version":1,"status":"complete","complete":true}
+        }));
+        assert_eq!(synthetic["comparisonEligible"], true);
+        assert_eq!(synthetic["armEvidenceContractValid"], false);
+
+        let mut malformed_lineage = executable_arm_evidence.clone();
+        malformed_lineage["entry_quote"]["source_cursor"] = json!(0);
+        let malformed = executable_path_comparison(&json!({
+            "executable_arm_evidence":malformed_lineage,
+            "scoutPathEvidence":{"schema_version":1,"status":"complete","complete":true}
+        }));
+        assert_eq!(malformed["comparisonEligible"], true);
+
+        let mut complete_no_trigger = executable_arm_evidence.clone();
+        complete_no_trigger["exit_trigger_execution"]["evidence"]["trigger_kind"] = json!("none");
+        complete_no_trigger["exit_trigger_execution"]["evidence"]["trigger_timestamp_ms"] =
+            Value::Null;
+        complete_no_trigger["exit_trigger_execution"]["evidence"]["observation_window_complete"] =
+            json!(true);
+        complete_no_trigger["exit_trigger_execution"]["evidence"]["path_status"] =
+            json!("complete");
+        let no_trigger = executable_path_comparison(&json!({
+            "executable_arm_evidence":complete_no_trigger,
+            "scoutPathEvidence":{"schema_version":1,"status":"complete","complete":true}
+        }));
+        assert_eq!(no_trigger["comparisonEligible"], true);
+
+        let not_required =
+            json!({"status":"not_required","reason":"source_confirms_no_execution_cost"});
+        let mut confirmed_nonfill = executable_arm_evidence;
+        confirmed_nonfill["actual_fill_disposition"]["evidence"]["disposition"] = json!("nonfill");
+        confirmed_nonfill["exit_trigger_execution"] = not_required.clone();
+        confirmed_nonfill["fee_evidence"] = not_required.clone();
+        confirmed_nonfill["slippage_evidence"] = not_required.clone();
+        confirmed_nonfill["exit_cost_evidence"] = not_required;
+        let nonfill = executable_path_comparison(&json!({
+            "executable_arm_evidence":confirmed_nonfill,
+            "scoutPathEvidence":{"schema_version":1,"status":"complete","complete":true}
+        }));
+        assert_eq!(nonfill["comparisonEligible"], true);
 
         let incomplete = executable_path_comparison(&json!({
             "scoutPathEvidence": {
@@ -4627,14 +5331,7 @@ mod tests {
         assert_eq!(pair["structure_attribution"]["catalogue_id"], "REV-SFP");
         assert_eq!(pair["structure_evidence_disposition"], "incomplete");
         assert_eq!(pair["candidate"]["opportunity_id"], "opportunity-1");
-        assert!(
-            (stream["pairedObservations"][0]["net_return_delta_percent"]
-                .as_f64()
-                .unwrap()
-                - 0.3)
-                .abs()
-                < 1e-12
-        );
+        assert!(stream["pairedObservations"][0]["net_return_delta_percent"].is_null());
         assert_eq!(
             stream["pairedObservations"][0]["candidate_search_found"],
             true
@@ -4700,6 +5397,54 @@ mod tests {
         );
         assert_eq!(stream["status"], "incomplete");
         assert_eq!(stream["selectionAvailable"], false);
+    }
+
+    #[test]
+    fn source_backed_abstention_attaches_to_exact_pair_without_realized_return() {
+        let evidence = json!({
+            "schema_version":1,"symbol":"BTC-USDT","opportunity_cluster_id":"cluster-1",
+            "comparison_id":"comparison-1","arm_id":"arm-abstain","arm_role":"abstention",
+            "signal_timestamp_ms":100,"decision_timestamp_ms":110,"evaluated_timestamp_ms":120,
+            "disposition":"abstention","certification_eligible":false,"synthetic":false,
+            "entry_quote":null,"exit_quote":null,"quote_path_evidence":{},
+            "depth_evidence":{"status":"not_required","reason":"explicit_no_order_no_depth_consumed"},
+            "modeled_fill_eligibility":{"status":"not_required","reason":"explicit_no_order_no_fill_model_run"},
+            "actual_fill_disposition":{"status":"available","source_system":"autotrader_scout_assignment",
+                "evidence":{"execution_kind":"assignment","disposition":"no_order","request_id":"request-1",
+                    "assignment_hash":format!("sha256:{}", "a".repeat(64)),
+                    "source_insight_event_id":"insights:event-1","profile_id":"profile-1","profile_version":1,
+                    "opportunity_cluster_id":"cluster-1","comparison_id":"comparison-1","arm_id":"arm-abstain",
+                    "arm_role":"abstention","decision_time_ms":110,"pair_notional_budget_usd":100.0,
+                    "pair_stop_risk_budget_usd":1.0,"reserved_notional_usd":0.0,"reserved_stop_risk_usd":0.0}},
+            "fee_evidence":{"status":"not_required","reason":"explicit_no_order_no_execution_cost"},
+            "slippage_evidence":{"status":"not_required","reason":"explicit_no_order_no_execution_cost"},
+            "fx_evidence":{"status":"not_required","reason":"explicit_no_order_no_execution_cost"},
+            "exit_trigger_execution":{"status":"not_required","reason":"explicit_no_order_no_execution_cost"},
+            "exit_cost_evidence":{"status":"not_required","reason":"explicit_no_order_no_execution_cost"},
+            "blockers":[]
+        });
+        let mut replay = json!({"pairedObservations":[{
+            "comparison_id":"comparison-1","symbol":"BTC-USDT","sourceEventIds":["insights:event-1"],
+            "candidate":{
+                "profile_id":"candidate-profile","profile_version":2,
+                "source_profile_id":"profile-1","source_profile_version":1,
+                "source_insight_event_id":"insights:event-1",
+                "structure_attribution":{"opportunity_cluster_id":"cluster-1"},
+                "actual_net_return_percent":0.25,
+                "cost_breakdown":{"executable_arm_evidence":{}}
+            }
+        }]});
+        attach_scout_abstention_decisions(&mut replay, std::slice::from_ref(&evidence));
+        let decision = &replay["pairedObservations"][0]["abstentionDecisionEvidence"][0];
+        assert_eq!(decision["status"], "source_backed_no_order");
+        assert_eq!(decision["realized_return_percent"], Value::Null);
+        assert_eq!(decision["realized_pnl_usd"], Value::Null);
+
+        let mut mismatched = evidence;
+        mismatched["actual_fill_disposition"]["evidence"]["source_insight_event_id"] =
+            json!("insights:event-other");
+        attach_scout_abstention_decisions(&mut replay, &[mismatched]);
+        assert_eq!(replay["pairedObservations"][0]["abstentionDecisionEvidence"].as_array().unwrap().len(), 1);
     }
 
     #[test]

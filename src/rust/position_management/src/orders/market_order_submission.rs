@@ -326,6 +326,9 @@ async fn submit_order_inner(
             parent_order_id: request.client_order_id.clone(),
             client_order_id: request.client_order_id.clone(),
             lifecycle: request.lifecycle.clone(),
+            // Keep only the exact optional Scout assignment supplied on this
+            // order. Legacy or non-Scout fills remain unattributed.
+            action_arm_lineage: request.action_arm_lineage.clone(),
             fee: -quantity * execution_price * taker_fee_rate.abs(),
             fee_known: true,
             fee_currency: symbol
@@ -403,6 +406,7 @@ async fn submit_order_inner(
             parent_order_id: request.client_order_id.clone(),
             client_order_id: request.client_order_id.clone(),
             lifecycle: request.lifecycle.clone(),
+            action_arm_lineage: request.action_arm_lineage.clone(),
             reduce_only: request.reduce_only,
             market_path: Vec::new(),
             market_path_completeness: default_market_path_completeness(),
@@ -797,6 +801,7 @@ mod order_ledger_contention_tests {
             parent_order_id: Some("protective-parent".to_owned()),
             client_order_id: Some("protective-parent".to_owned()),
             lifecycle: None,
+            action_arm_lineage: None,
             trigger_adjustments: Vec::new(),
         });
         ledger

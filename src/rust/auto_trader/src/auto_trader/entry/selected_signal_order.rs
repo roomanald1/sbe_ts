@@ -3,6 +3,7 @@ struct SelectedSignalOrderRequest<'a> {
     dashboard: &'a Dashboard,
     signal: &'a Signal,
     exploratory: bool,
+    scout_assignment: Option<ScoutExecutionAssignment>,
     counterfactual_stop_loss_percent: f64,
     counterfactual_take_profit_percent: f64,
     signal_selection_ms: f64,
@@ -76,6 +77,102 @@ fn execution_decision_mark(
         source_cursor,
         source_record_id: source_record_id.to_owned(),
     })
+}
+
+/// Build fill attribution only from the exact durable Scout assignment,
+/// canonical profile identity, and source-backed decision quote. If any input
+/// is absent, the fill remains unattributed and cannot enter action replay.
+fn scout_action_arm_lineage(
+    signal: &Signal,
+    lifecycle: &CanonicalLifecycleIdentity,
+    mark: Option<&strategy::ExecutionMarketMark>,
+    baseline_stop_loss_percent: f64,
+    baseline_take_profit_percent: f64,
+    baseline_order_type: &str,
+) -> Option<serde_json::Value> {
+    let assignment = scout_assignment_for_signal(signal)?;
+    let mark = mark?;
+    let attribution = &assignment.attribution;
+    let source_decision = assignment.source_signal.strategy_decision.as_ref()?;
+    let source_event_id = source_decision
+        .get("live_worker_event_id")
+        .and_then(serde_json::Value::as_str)?;
+    let source_profile_hash = lifecycle.profile_hash.as_deref()?;
+    let profile_id = lifecycle.profile_id.as_deref()?;
+    let profile_version = lifecycle.profile_version?;
+    let context = attribution.context.as_ref()?;
+    let context_hash_bytes = serde_json::to_vec(attribution).ok()?;
+    use sha2::Digest;
+    let context_hash = format!("sha256:{:x}", sha2::Sha256::digest(context_hash_bytes));
+    let action_sha256 = match &assignment.action {
+        ScoutExecutionArmAction::Structural { action_sha256, .. } => action_sha256.clone(),
+        ScoutExecutionArmAction::Baseline => {
+            let baseline = serde_json::to_vec(&serde_json::json!({
+                "schema_version": 1,
+                "kind": "existing_strategy_baseline",
+                "profile_id": profile_id,
+                "profile_version": profile_version,
+                "profile_hash": source_profile_hash,
+                "stop_loss_percent": baseline_stop_loss_percent,
+                "take_profit_percent": baseline_take_profit_percent,
+                "order_type": baseline_order_type,
+            }))
+            .ok()?;
+            format!("sha256:{:x}", sha2::Sha256::digest(baseline))
+        }
+        ScoutExecutionArmAction::Unsupported { .. }
+        | ScoutExecutionArmAction::Abstention { .. } => return None,
+    };
+    let (risk_cap_usd, notional_cap_usd) = (
+        assignment.arm_stop_risk_cap_usd,
+        assignment.arm_notional_cap_usd,
+    );
+    if source_event_id.trim().is_empty()
+        || source_profile_hash.trim().is_empty()
+        || profile_id != assignment.profile_id
+        || profile_version != assignment.profile_version
+        || mark.symbol != assignment.symbol
+        || mark.source_epoch.trim().is_empty()
+        || mark.source_cursor == 0
+        || risk_cap_usd <= 0.0
+        || notional_cap_usd <= 0.0
+        || !risk_cap_usd.is_finite()
+        || !notional_cap_usd.is_finite()
+    {
+        return None;
+    }
+    Some(serde_json::json!({
+        "schema_version": 1,
+        "family": assignment.family_id,
+        "comparison_id": assignment.comparison_id,
+        "arm_id": assignment.arm_id,
+        "arm_role": assignment.arm_role,
+        "action_sha256": action_sha256,
+        "profile_id": profile_id,
+        "profile_version": profile_version,
+        "source_profile_hash": source_profile_hash,
+        "source_event_id": source_event_id,
+        "source_insight_event_id": assignment.source_insight_event_id,
+        "opportunity_id": lifecycle.opportunity_id,
+        "opportunity_cluster_id": assignment.opportunity_cluster_id,
+        "assignment_id": assignment.request_id,
+        "symbol": assignment.symbol,
+        "strategy": assignment.strategy,
+        "detector_id": attribution.detector_id,
+        "detector_version": attribution.detector_version,
+        "parameter_digest": attribution.parameters_sha256,
+        "context_hash": context_hash,
+        "direction": context.direction,
+        "risk_cap_usd": risk_cap_usd,
+        "notional_cap_usd": notional_cap_usd,
+        "source_epoch": mark.source_epoch,
+        "source_cursor": mark.source_cursor,
+        "assigned_at_utc_ms": assignment.decision_time_ms,
+        "expires_at_utc_ms": assignment.expires_at_ms,
+        // Deterministic integration fixtures may exercise every route, but
+        // their assignment and fills can never become empirical evidence.
+        "synthetic": cfg!(any(test, feature = "benchmark-support"))
+    }))
 }
 
 // Bump whenever the P0/P1/P2 parameter mapping or its profile meaning changes.
@@ -277,9 +374,867 @@ fn structure_lineage_for_decision(
 }
 
 fn exploratory_event_key_for_entry(signal: &Signal, exploratory: bool) -> Option<String> {
-    exploratory
-        .then(|| exploratory_event_key_for_signal(signal))
-        .flatten()
+    if !exploratory {
+        return None;
+    }
+    if let Some(assignment) = scout_assignment_for_signal(signal) {
+        let identity = serde_json::to_vec(&(
+            assignment.source_insight_event_id.as_str(),
+            assignment.opportunity_cluster_id.as_str(),
+            assignment.comparison_id.as_str(),
+            assignment.arm_id.as_str(),
+            assignment.profile_id.as_str(),
+            assignment.profile_version,
+        ))
+        .ok()?;
+        use sha2::Digest;
+        return Some(format!(
+            "sha256:v1:{:x}",
+            sha2::Sha256::digest(identity)
+        ));
+    }
+    exploratory_event_key_for_signal(signal)
+}
+
+const SCOUT_ASSIGNMENT_PROCESSING_TIMEOUT_MS: u64 = 60_000;
+
+fn scout_assignment_hash(assignment: &ScoutExecutionAssignment) -> Option<String> {
+    let bytes = serde_json::to_vec(assignment).ok()?;
+    use sha2::Digest;
+    Some(format!("sha256:{:x}", sha2::Sha256::digest(bytes)))
+}
+
+fn scout_assignment_family_id(assignment: &ScoutExecutionAssignment) -> Option<String> {
+    let bytes = serde_json::to_vec(&(
+        assignment.source_insight_event_id.as_str(),
+        assignment.opportunity_cluster_id.as_str(),
+        assignment.profile_id.as_str(),
+        assignment.profile_version,
+        assignment.decision_time_ms,
+        assignment.symbol.as_str(),
+        assignment.strategy.as_str(),
+        assignment.direction.as_str(),
+    ))
+    .ok()?;
+    use sha2::Digest;
+    Some(format!("rev-sfp-family:v1:{:x}", sha2::Sha256::digest(bytes)))
+}
+
+fn scout_assignment_comparison_id(
+    family_id: &str,
+    paired_action_sha256: &str,
+) -> Option<String> {
+    let bytes = serde_json::to_vec(&(family_id, paired_action_sha256)).ok()?;
+    use sha2::Digest;
+    Some(format!("rev-sfp-pair:v1:{:x}", sha2::Sha256::digest(bytes)))
+}
+
+fn valid_sha256_text(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|hex| {
+        hex.len() == 64
+            && hex
+                .bytes()
+                .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+    })
+}
+
+fn validate_scout_execution_assignment(
+    assignment: &ScoutExecutionAssignment,
+    now_ms: u64,
+) -> Result<(), String> {
+    let bounded = |value: &str, max| {
+        !value.trim().is_empty()
+            && value.len() <= max
+            && !value.chars().any(char::is_control)
+    };
+    if assignment.schema_version != 1
+        || !bounded(&assignment.request_id, 512)
+        || !strategy::core::feedback::valid_source_insight_event_id(
+            &assignment.source_insight_event_id,
+        )
+        || !bounded(&assignment.opportunity_cluster_id, 256)
+        || !bounded(&assignment.family_id, 512)
+        || !bounded(&assignment.comparison_id, 512)
+        || !valid_sha256_text(&assignment.paired_action_sha256)
+        || !bounded(&assignment.arm_id, 512)
+        || !bounded(&assignment.profile_id, 512)
+        || assignment.profile_version == 0
+        || assignment.decision_time_ms == 0
+        || assignment.expires_at_ms < assignment.decision_time_ms
+        || assignment.expires_at_ms < now_ms
+        || !assignment.pair_notional_budget_usd.is_finite()
+        || assignment.pair_notional_budget_usd <= 0.0
+        || !assignment.pair_stop_risk_budget_usd.is_finite()
+        || assignment.pair_stop_risk_budget_usd <= 0.0
+        || assignment.pair_stop_risk_budget_usd > assignment.pair_notional_budget_usd
+        || !assignment.arm_notional_cap_usd.is_finite()
+        || assignment.arm_notional_cap_usd < 0.0
+        || assignment.arm_notional_cap_usd > assignment.pair_notional_budget_usd
+        || !assignment.arm_stop_risk_cap_usd.is_finite()
+        || assignment.arm_stop_risk_cap_usd < 0.0
+        || assignment.arm_stop_risk_cap_usd > assignment.pair_stop_risk_budget_usd
+        || !strategy::is_autotrader_symbol_allowed(&assignment.symbol)
+        || Strategy::from_name(&assignment.strategy)
+            .is_none_or(|strategy| !strategy.is_live_insight())
+        || !matches!(assignment.direction.as_str(), "bullish" | "bearish")
+        || !assignment.attribution.is_valid()
+        || assignment.attribution.catalogue_id != "REV-SFP"
+        || assignment.attribution.opportunity_cluster_id != assignment.opportunity_cluster_id
+        || !assignment.attribution.has_verified_parameters()
+    {
+        return Err("Scout execution assignment identity or budget is invalid".to_owned());
+    }
+    if scout_assignment_family_id(assignment).as_deref() != Some(assignment.family_id.as_str())
+        || scout_assignment_comparison_id(
+            &assignment.family_id,
+            &assignment.paired_action_sha256,
+        )
+        .as_deref()
+            != Some(assignment.comparison_id.as_str())
+    {
+        return Err("Scout execution assignment family or comparison identity mismatched".into());
+    }
+    if assignment.source_signal.symbol != assignment.symbol
+        || assignment.source_signal.strategy.as_deref() != Some(assignment.strategy.as_str())
+        || assignment.source_signal.direction != assignment.direction
+        || assignment.source_signal.timestamp > assignment.decision_time_ms
+        || assignment.decision_time_ms > now_ms
+        || assignment.source_signal.stale
+    {
+        return Err("Scout execution assignment does not match its source signal".to_owned());
+    }
+    let decision = assignment.source_signal.strategy_decision.as_ref();
+    let source_event = decision
+        .and_then(|decision| decision.get("source_insight_event_id"))
+        .or_else(|| decision.and_then(|decision| decision.get("live_worker_event_id")))
+        .and_then(serde_json::Value::as_str);
+    let profile = decision
+        .and_then(|decision| decision.get("learning_profile_id"))
+        .or_else(|| decision.and_then(|decision| decision.get("scout_parameter_profile_id")))
+        .and_then(serde_json::Value::as_str);
+    let profile_version = decision
+        .and_then(|decision| decision.get("learning_profile_version"))
+        .or_else(|| decision.and_then(|decision| decision.get("live_worker_profile_version")))
+        .and_then(serde_json::Value::as_u64);
+    if source_event != Some(assignment.source_insight_event_id.as_str())
+        || profile != Some(assignment.profile_id.as_str())
+        || profile_version != Some(assignment.profile_version)
+    {
+        return Err("Scout execution assignment source event or exact profile mismatched".into());
+    }
+    let source_projection_matches = assignment
+        .source_signal
+        .candle_reversals
+        .iter()
+        .filter(|projection| {
+            projection.catalogue_id.as_deref() == Some("REV-SFP")
+                && projection.opportunity_cluster_id.as_deref()
+                    == Some(assignment.opportunity_cluster_id.as_str())
+                && projection.source_attribution(
+                    assignment.source_signal.market_regime.as_deref(),
+                    None,
+                )
+                .is_some_and(|source| {
+                    source.detector_id == assignment.attribution.detector_id
+                        && source.detector_version == assignment.attribution.detector_version
+                        && source.variant_id == assignment.attribution.variant_id
+                        && source.parameters_sha256 == assignment.attribution.parameters_sha256
+                })
+        })
+        .count()
+        == 1;
+    if !source_projection_matches {
+        return Err("Scout execution assignment has no unique source REV-SFP occurrence".into());
+    }
+    let context = assignment.attribution.context.as_ref();
+    if context
+        .and_then(|context| context.expiry_at_ms)
+        .is_none_or(|expiry| assignment.expires_at_ms > expiry)
+        || now_ms < assignment.decision_time_ms
+    {
+        return Err("Scout execution assignment source geometry is stale or out of chronology".into());
+    }
+    match (&assignment.arm_role[..], &assignment.action) {
+        ("baseline", ScoutExecutionArmAction::Baseline)
+            if assignment.arm_notional_cap_usd > 0.0
+                && assignment.arm_stop_risk_cap_usd > 0.0 => {}
+        ("candidate", ScoutExecutionArmAction::Structural { action_sha256, policy, .. })
+            if valid_sha256_text(action_sha256) =>
+        {
+            let ScoutExecutionArmAction::Structural {
+                stop_anchor,
+                stop_price,
+                stop_buffer_atr,
+                target_anchor,
+                target_price,
+                action_sha256,
+                policy,
+            } = &assignment.action
+            else {
+                unreachable!()
+            };
+            if !policy.is_valid()
+                || policy.entry_timing != "confirmation_close"
+                || policy.entry_buffer_atr.is_some()
+                || policy.stop_anchor != "sweep_extreme_plus_atr_buffer"
+                || policy.stop_buffer_atr != *stop_buffer_atr
+                || policy.target_anchor != "confirmed_opposing_swing"
+                || policy.trailing_activation_percent.is_some()
+                || policy.trailing_distance_percent.is_some()
+                || stop_anchor != "sweep_extreme"
+                || target_anchor != "confirmed_opposing_swing"
+                || !stop_price.is_finite()
+                || *stop_price <= 0.0
+                || !target_price.is_finite()
+                || *target_price <= 0.0
+                || !stop_buffer_atr.is_finite()
+                || !(0.05..=1.0).contains(stop_buffer_atr)
+                || assignment.arm_notional_cap_usd <= 0.0
+                || assignment.arm_stop_risk_cap_usd <= 0.0
+            {
+                return Err("Scout structural assignment action is outside supported geometry".into());
+            }
+            let geometry = assignment
+                .attribution
+                .context
+                .as_ref()
+                .and_then(|context| {
+                    context
+                        .sweep_extreme
+                        .zip(context.atr_at_sweep)
+                        .zip(context.target_level)
+                        .map(|((sweep, atr), target)| (sweep, atr, target, context.direction.as_deref()))
+                })
+                .ok_or_else(|| "Scout structural action has no source geometry".to_owned())?;
+            let expected_stop = match geometry.3 {
+                Some("bullish" | "long") => geometry.0 - *stop_buffer_atr * geometry.1,
+                Some("bearish" | "short") => geometry.0 + *stop_buffer_atr * geometry.1,
+                _ => return Err("Scout structural action direction mismatches its source".into()),
+            };
+            let close_enough = |left: f64, right: f64| {
+                left.is_finite()
+                    && right.is_finite()
+                    && (left - right).abs() <= 1e-9 * left.abs().max(right.abs()).max(1.0)
+            };
+            if !close_enough(*stop_price, expected_stop)
+                || !close_enough(*target_price, geometry.2)
+            {
+                return Err("Scout structural action does not match the exact source anchors".into());
+            }
+            let expected = policy.sha256();
+            if action_sha256 != &expected || assignment.paired_action_sha256 != expected {
+                return Err("Scout structural assignment action hash mismatch".to_owned());
+            }
+        }
+        ("untested", ScoutExecutionArmAction::Unsupported { policy, reason, action_sha256 })
+            if bounded(reason, 512)
+                && valid_unsupported_scout_policy(policy)
+                && valid_sha256_text(action_sha256)
+                && action_sha256 == &policy.sha256()
+                && assignment.paired_action_sha256 == action_sha256.as_str()
+                && assignment.arm_notional_cap_usd == 0.0
+                && assignment.arm_stop_risk_cap_usd == 0.0 => {}
+        ("abstention", ScoutExecutionArmAction::Abstention { reason })
+            if bounded(reason, 512)
+                && is_supported_scout_candidate_action_hash(
+                    &assignment.paired_action_sha256,
+                )
+                && assignment.arm_notional_cap_usd == 0.0
+                && assignment.arm_stop_risk_cap_usd == 0.0 => {}
+        _ => return Err("Scout execution assignment role and action disagree".to_owned()),
+    }
+    Ok(())
+}
+
+fn valid_unsupported_scout_policy(policy: &strategy::StructurePolicyAction) -> bool {
+    policy.schema_version == 1
+        && matches!(policy.entry_timing.as_str(), "confirmation_close" | "first_reclaim_retest")
+        && policy.entry_buffer_atr.is_none_or(|value| value.is_finite() && (0.0..=1.0).contains(&value))
+        && matches!(
+            policy.stop_anchor.as_str(),
+            "sweep_extreme" | "sweep_extreme_plus_atr_buffer"
+        )
+        && policy.stop_buffer_atr.is_finite()
+        && (0.05..=1.0).contains(&policy.stop_buffer_atr)
+        && matches!(
+            policy.target_anchor.as_str(),
+            "confirmed_opposing_swing" | "next_structural_level"
+        )
+        && policy
+            .trailing_activation_percent
+            .is_none_or(|value| value.is_finite() && (0.0..=10.0).contains(&value))
+        && policy
+            .trailing_distance_percent
+            .is_none_or(|value| value.is_finite() && (0.0..=10.0).contains(&value))
+        && policy.trailing_activation_percent.is_some()
+            == policy.trailing_distance_percent.is_some()
+        && (policy.entry_timing == "first_reclaim_retest"
+            || policy.entry_buffer_atr.is_some()
+            || policy.target_anchor != "confirmed_opposing_swing"
+            || policy.stop_anchor != "sweep_extreme_plus_atr_buffer"
+            || policy.trailing_activation_percent.is_some())
+}
+
+fn default_scout_candidate_action_hash() -> String {
+    scout_structural_policy(0.05).sha256()
+}
+
+fn scout_structural_policy(stop_buffer_atr: f64) -> strategy::StructurePolicyAction {
+    strategy::StructurePolicyAction {
+        schema_version: 1,
+        entry_timing: "confirmation_close".into(),
+        entry_buffer_atr: None,
+        stop_anchor: "sweep_extreme_plus_atr_buffer".into(),
+        stop_buffer_atr,
+        target_anchor: "confirmed_opposing_swing".into(),
+        trailing_activation_percent: None,
+        trailing_distance_percent: None,
+    }
+}
+
+fn is_supported_scout_candidate_action_hash(value: &str) -> bool {
+    [0.05_f64, 0.10_f64]
+        .into_iter()
+        .any(|buffer| scout_structural_policy(buffer).sha256() == value)
+}
+
+async fn persist_scout_assignment_receipt(
+    state: &AutoTraderState,
+    receipt: ScoutExecutionAssignmentReceipt,
+) -> Result<(), (StatusCode, String)> {
+    {
+        let mut settings = state.settings.lock().await;
+        if !settings.scout_execution_assignments.contains_key(&receipt.request_id)
+            && settings.scout_execution_assignments.len() >= 10_000
+        {
+            return Err((
+                StatusCode::TOO_MANY_REQUESTS,
+                "Scout execution assignment ledger reached its bounded retention limit".into(),
+            ));
+        }
+        if matches!(receipt.arm_role.as_str(), "abstention" | "untested")
+            && receipt.disposition == "no_order"
+        {
+            let event_id = format!("scout-arm-no-order:v1:{}", receipt.request_id);
+            if !settings
+                .execution_feedback_outbox
+                .iter()
+                .any(|event| event.event_id == event_id)
+            {
+                settings.execution_feedback_outbox.push(
+                    scout_no_order_execution_outcome(&receipt, state.now_ms()),
+                );
+            }
+        }
+        settings
+            .scout_execution_assignments
+            .insert(receipt.request_id.clone(), receipt);
+        request_settings_persist(state)?;
+    }
+    persist_settings_snapshot_durable(state).await
+}
+
+fn scout_no_order_execution_outcome(
+    receipt: &ScoutExecutionAssignmentReceipt,
+    observed_at_ms: u64,
+) -> strategy::ExecutionOutcomeEvent {
+    use strategy::{
+        ExecutableAlternativeEvidence, ExecutableEvidenceDisposition,
+        ExecutableEvidenceSlot, ExecutableEvidenceSlotStatus,
+    };
+
+    let no_execution_cost = || ExecutableEvidenceSlot {
+        status: ExecutableEvidenceSlotStatus::NotRequired,
+        source_system: None,
+        evidence: None,
+        reason: Some("explicit_no_order_no_execution_cost".into()),
+    };
+    let assignment_receipt = serde_json::to_value(receipt).unwrap_or(serde_json::Value::Null);
+    let mut assignment_evidence = assignment_receipt;
+    if let Some(fields) = assignment_evidence.as_object_mut() {
+        fields.insert("execution_kind".into(), serde_json::json!("assignment"));
+        fields.insert("disposition".into(), serde_json::json!("no_order"));
+    }
+    let explicit_abstention = receipt.arm_role == "abstention";
+    let unsupported_reason = receipt.reason.clone().unwrap_or_else(|| {
+        "unsupported Scout action was recorded without an order".to_owned()
+    });
+    let evidence = ExecutableAlternativeEvidence {
+        schema_version: 1,
+        symbol: receipt.symbol.clone(),
+        opportunity_cluster_id: receipt.opportunity_cluster_id.clone(),
+        comparison_id: receipt.comparison_id.clone(),
+        arm_id: receipt.arm_id.clone(),
+        arm_role: receipt.arm_role.clone(),
+        signal_timestamp_ms: receipt.signal_timestamp_ms,
+        decision_timestamp_ms: receipt.decision_time_ms,
+        evaluated_timestamp_ms: observed_at_ms.max(receipt.decision_time_ms),
+        disposition: if explicit_abstention {
+            ExecutableEvidenceDisposition::Abstention
+        } else {
+            ExecutableEvidenceDisposition::Incomplete
+        },
+        certification_eligible: false,
+        synthetic: false,
+        entry_quote: None,
+        exit_quote: None,
+        quote_path_evidence: serde_json::json!({
+            "status": "not_available",
+            "reason": "no_order_assignment_has_no_execution_quote_path"
+        }),
+        depth_evidence: ExecutableEvidenceSlot {
+            status: ExecutableEvidenceSlotStatus::NotRequired,
+            source_system: None,
+            evidence: None,
+            reason: Some("explicit_no_order_no_depth_consumed".into()),
+        },
+        modeled_fill_eligibility: ExecutableEvidenceSlot {
+            status: ExecutableEvidenceSlotStatus::NotRequired,
+            source_system: None,
+            evidence: None,
+            reason: Some("explicit_no_order_no_fill_model_run".into()),
+        },
+        actual_fill_disposition: ExecutableEvidenceSlot {
+            status: ExecutableEvidenceSlotStatus::Available,
+            source_system: Some("autotrader_scout_assignment".into()),
+            evidence: Some(assignment_evidence),
+            reason: None,
+        },
+        fee_evidence: no_execution_cost(),
+        slippage_evidence: no_execution_cost(),
+        fx_evidence: no_execution_cost(),
+        exit_trigger_execution: no_execution_cost(),
+        exit_cost_evidence: no_execution_cost(),
+        blockers: if explicit_abstention {
+            Vec::new()
+        } else {
+            vec![format!("unsupported_action_no_order:{unsupported_reason}")]
+        },
+    };
+    strategy::ExecutionOutcomeEvent {
+        event_id: format!("scout-arm-no-order:v1:{}", receipt.request_id),
+        observed_at_ms,
+        context: "scout-arm-no-order".into(),
+        order_type: "none".into(),
+        filled: false,
+        fill_rate: 0.0,
+        cost_notional: 0.0,
+        all_in_cost_notional_bps: 0.0,
+        // The cluster is not a substitute for the source opportunity ID.
+        // Exact source event and cluster remain in the typed arm evidence.
+        opportunity_id: None,
+        symbol: Some(receipt.symbol.clone()),
+        execution_order_id: None,
+        strategy_profile_id: Some(receipt.profile_id.clone()),
+        strategy_profile_version: Some(receipt.profile_version),
+        execution_profile_id: None,
+        execution_profile_version: None,
+        source_quote_id: None,
+        source_quote_timestamp_ms: None,
+        fee_data_complete: None,
+        cost_data_complete: None,
+        requested_quantity: None,
+        filled_quantity: None,
+        side: None,
+        signed_filled_quantity: None,
+        terminal_status: None,
+        horizon_ms: None,
+        horizon_status: Some(strategy::ExecutionOutcomeHorizonStatus::Unavailable),
+        decision_mark: None,
+        outcome_mark: None,
+        after_cost_status: Some(strategy::ExecutionAfterCostStatus::UnknownHorizon),
+        per_fill_fee_evidence: Vec::new(),
+        executable_arm_evidence: Some(evidence),
+    }
+}
+
+fn scout_assignment_no_order_receipt(
+    assignment: &ScoutExecutionAssignment,
+    assignment_hash: String,
+    reason: impl Into<String>,
+    now_ms: u64,
+) -> ScoutExecutionAssignmentReceipt {
+    ScoutExecutionAssignmentReceipt {
+        request_id: assignment.request_id.clone(),
+        assignment_hash,
+        source_insight_event_id: assignment.source_insight_event_id.clone(),
+        symbol: assignment.symbol.clone(),
+        opportunity_cluster_id: assignment.opportunity_cluster_id.clone(),
+        family_id: assignment.family_id.clone(),
+        comparison_id: assignment.comparison_id.clone(),
+        paired_action_sha256: assignment.paired_action_sha256.clone(),
+        arm_id: assignment.arm_id.clone(),
+        arm_role: assignment.arm_role.clone(),
+        profile_id: assignment.profile_id.clone(),
+        profile_version: assignment.profile_version,
+        action: Some(assignment.action.clone()),
+        signal_timestamp_ms: assignment.source_signal.timestamp,
+        decision_time_ms: assignment.decision_time_ms,
+        disposition: "no_order".to_owned(),
+        reason: Some(reason.into()),
+        reserved_notional_usd: 0.0,
+        reserved_stop_risk_usd: 0.0,
+        pair_notional_budget_usd: assignment.pair_notional_budget_usd,
+        pair_stop_risk_budget_usd: assignment.pair_stop_risk_budget_usd,
+        arm_notional_cap_usd: assignment.arm_notional_cap_usd,
+        arm_stop_risk_cap_usd: assignment.arm_stop_risk_cap_usd,
+        decision_id: None,
+        updated_at_ms: now_ms,
+    }
+}
+
+async fn submit_scout_execution_assignment(
+    state: &AutoTraderState,
+    assignment: ScoutExecutionAssignment,
+) -> Result<ScoutExecutionAssignmentReceipt, (StatusCode, String)> {
+    let now_ms = state.now_ms();
+    let assignment_hash = scout_assignment_hash(&assignment).ok_or((
+        StatusCode::BAD_REQUEST,
+        "Scout execution assignment could not be canonically encoded".into(),
+    ))?;
+    if assignment.request_id.trim().is_empty() || assignment.request_id.len() > 512 {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "Scout execution assignment request ID is invalid".into(),
+        ));
+    }
+    let recovered_order_receipt = {
+        let settings = state.settings.lock().await;
+        let expected_decision_id = format!("scout-arm:v1:{}", assignment.request_id);
+        settings
+            .orders
+            .iter()
+            .find(|order| order.decision_id.as_deref() == Some(expected_decision_id.as_str()))
+            .and_then(|order| {
+                let recovery = order
+                    .revalidation_snapshot
+                    .as_ref()?
+                    .submission_recovery_context
+                    .as_ref()?;
+                let recorded: ScoutExecutionAssignment = serde_json::from_value(
+                    recovery["signal"]["strategy_decision"]["scout_execution_assignment"]
+                        .clone(),
+                )
+                .ok()?;
+                if scout_assignment_hash(&recorded).as_deref() != Some(assignment_hash.as_str()) {
+                    return None;
+                }
+                let stop_percent = recovery["effective_stop_loss_percent"]
+                    .as_f64()
+                    .filter(|value| value.is_finite() && *value > 0.0)
+                    .unwrap_or_default();
+                let no_fill_terminal = matches!(
+                    order.status.as_str(),
+                    "failed" | "cancelled_before_submit" | "expired_or_cancelled"
+                ) && order.filled_quantity <= 1e-12;
+                Some(ScoutExecutionAssignmentReceipt {
+                    request_id: assignment.request_id.clone(),
+                    assignment_hash: assignment_hash.clone(),
+                    source_insight_event_id: assignment.source_insight_event_id.clone(),
+                    symbol: assignment.symbol.clone(),
+                    opportunity_cluster_id: assignment.opportunity_cluster_id.clone(),
+                    family_id: assignment.family_id.clone(),
+                    comparison_id: assignment.comparison_id.clone(),
+                    paired_action_sha256: assignment.paired_action_sha256.clone(),
+                    arm_id: assignment.arm_id.clone(),
+                    arm_role: assignment.arm_role.clone(),
+                    profile_id: assignment.profile_id.clone(),
+                    profile_version: assignment.profile_version,
+                    action: Some(assignment.action.clone()),
+                    signal_timestamp_ms: assignment.source_signal.timestamp,
+                    decision_time_ms: assignment.decision_time_ms,
+                    disposition: if no_fill_terminal {
+                        "no_order"
+                    } else {
+                        "reserved"
+                    }
+                    .into(),
+                    reason: no_fill_terminal.then(|| {
+                        order
+                            .failure_reason
+                            .clone()
+                            .unwrap_or_else(|| "Scout arm order ended without a fill".into())
+                    }),
+                    reserved_notional_usd: if no_fill_terminal {
+                        0.0
+                    } else {
+                        order.reserved_notional.max(0.0)
+                    },
+                    reserved_stop_risk_usd: if no_fill_terminal {
+                        0.0
+                    } else {
+                        order.reserved_notional.max(0.0) * stop_percent / 100.0
+                    },
+                    pair_notional_budget_usd: assignment.pair_notional_budget_usd,
+                    pair_stop_risk_budget_usd: assignment.pair_stop_risk_budget_usd,
+                    arm_notional_cap_usd: assignment.arm_notional_cap_usd,
+                    arm_stop_risk_cap_usd: assignment.arm_stop_risk_cap_usd,
+                    decision_id: order.decision_id.clone(),
+                    updated_at_ms: state.now_ms(),
+                })
+            })
+    };
+    if let Some(receipt) = recovered_order_receipt {
+        persist_scout_assignment_receipt(state, receipt.clone()).await?;
+        return Ok(receipt);
+    }
+    {
+        let settings = state.settings.lock().await;
+        if let Some(existing) = settings.scout_execution_assignments.get(&assignment.request_id) {
+            if existing.assignment_hash != assignment_hash {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "Scout execution assignment request ID was reused with a different payload".into(),
+                ));
+            }
+            if existing.disposition != "processing"
+                || now_ms.saturating_sub(existing.updated_at_ms)
+                    < SCOUT_ASSIGNMENT_PROCESSING_TIMEOUT_MS
+            {
+                return Ok(existing.clone());
+            }
+        }
+        if settings.scout_execution_assignments.values().any(|existing| {
+            existing.family_id == assignment.family_id
+                && existing.arm_id == assignment.arm_id
+                && existing.request_id != assignment.request_id
+        }) {
+            return Err((
+                StatusCode::CONFLICT,
+                "Scout comparison arm already has a different durable assignment".into(),
+            ));
+        }
+        if settings.scout_execution_assignments.values().any(|existing| {
+            existing.family_id == assignment.family_id
+                && (existing.pair_notional_budget_usd != assignment.pair_notional_budget_usd
+                    || existing.pair_stop_risk_budget_usd
+                        != assignment.pair_stop_risk_budget_usd
+                    || (existing.arm_notional_cap_usd > 0.0
+                        && assignment.arm_notional_cap_usd > 0.0
+                        && existing.arm_notional_cap_usd != assignment.arm_notional_cap_usd)
+                    || (existing.arm_stop_risk_cap_usd > 0.0
+                        && assignment.arm_stop_risk_cap_usd > 0.0
+                        && existing.arm_stop_risk_cap_usd != assignment.arm_stop_risk_cap_usd))
+        }) {
+            return Err((
+                StatusCode::CONFLICT,
+                "Scout paired arms disagree on their shared risk budget".into(),
+            ));
+        }
+    }
+    if let Err(reason) = validate_scout_execution_assignment(&assignment, now_ms) {
+        let receipt = scout_assignment_no_order_receipt(
+            &assignment,
+            assignment_hash,
+            reason,
+            now_ms,
+        );
+        persist_scout_assignment_receipt(state, receipt.clone()).await?;
+        return Ok(receipt);
+    }
+    if let ScoutExecutionArmAction::Abstention { reason } = &assignment.action {
+        let receipt = scout_assignment_no_order_receipt(
+            &assignment,
+            assignment_hash,
+            reason.clone(),
+            now_ms,
+        );
+        persist_scout_assignment_receipt(state, receipt.clone()).await?;
+        return Ok(receipt);
+    }
+    if let ScoutExecutionArmAction::Unsupported { reason, .. } = &assignment.action {
+        let receipt = scout_assignment_no_order_receipt(
+            &assignment,
+            assignment_hash,
+            format!("untested unsupported action: {reason}"),
+            now_ms,
+        );
+        persist_scout_assignment_receipt(state, receipt.clone()).await?;
+        return Ok(receipt);
+    }
+    if !state.enabled.load(Ordering::Relaxed)
+        || state.audit_health.load(Ordering::Relaxed) != 3
+        || state.audit_failure_latched.load(Ordering::Relaxed)
+    {
+        let receipt = scout_assignment_no_order_receipt(
+            &assignment,
+            assignment_hash,
+            "AutoTrader or audit persistence is unavailable for Paper arm acquisition",
+            now_ms,
+        );
+        persist_scout_assignment_receipt(state, receipt.clone()).await?;
+        return Ok(receipt);
+    }
+    let processing = ScoutExecutionAssignmentReceipt {
+        request_id: assignment.request_id.clone(),
+        assignment_hash: assignment_hash.clone(),
+        source_insight_event_id: assignment.source_insight_event_id.clone(),
+        symbol: assignment.symbol.clone(),
+        opportunity_cluster_id: assignment.opportunity_cluster_id.clone(),
+        family_id: assignment.family_id.clone(),
+        comparison_id: assignment.comparison_id.clone(),
+        paired_action_sha256: assignment.paired_action_sha256.clone(),
+        arm_id: assignment.arm_id.clone(),
+        arm_role: assignment.arm_role.clone(),
+        profile_id: assignment.profile_id.clone(),
+        profile_version: assignment.profile_version,
+        action: Some(assignment.action.clone()),
+        signal_timestamp_ms: assignment.source_signal.timestamp,
+        decision_time_ms: assignment.decision_time_ms,
+        disposition: "processing".into(),
+        reason: None,
+        reserved_notional_usd: 0.0,
+        reserved_stop_risk_usd: 0.0,
+        pair_notional_budget_usd: assignment.pair_notional_budget_usd,
+        pair_stop_risk_budget_usd: assignment.pair_stop_risk_budget_usd,
+        arm_notional_cap_usd: assignment.arm_notional_cap_usd,
+        arm_stop_risk_cap_usd: assignment.arm_stop_risk_cap_usd,
+        decision_id: Some(format!("scout-arm:v1:{}", assignment.request_id)),
+        updated_at_ms: now_ms,
+    };
+    persist_scout_assignment_receipt(state, processing.clone()).await?;
+
+    let mut signal = assignment.source_signal.clone();
+    signal.strategy_decision.get_or_insert_with(|| serde_json::json!({}));
+    if let Some(decision) = signal
+        .strategy_decision
+        .as_mut()
+        .and_then(serde_json::Value::as_object_mut)
+    {
+        decision.insert(
+            "source_insight_event_id".into(),
+            serde_json::json!(assignment.source_insight_event_id),
+        );
+        decision.insert(
+            "structure_attribution".into(),
+            serde_json::to_value(&assignment.attribution).unwrap_or(serde_json::Value::Null),
+        );
+        decision.insert(
+            "learning_profile_id".into(),
+            serde_json::json!(assignment.profile_id),
+        );
+        decision.insert(
+            "learning_profile_version".into(),
+            serde_json::json!(assignment.profile_version),
+        );
+        decision.insert(
+            "entry_cycle_id".into(),
+            serde_json::json!(assignment.request_id),
+        );
+        decision.insert(
+            "scout_execution_assignment".into(),
+            serde_json::to_value(&assignment).unwrap_or(serde_json::Value::Null),
+        );
+    }
+    let dashboard = Dashboard {
+        best: vec![signal.clone()],
+        missed_opportunity_bands: Arc::new(Vec::new()),
+        markets: Arc::new(BTreeMap::new()),
+        queued_at: None,
+        queue_wait_ms: None,
+    };
+    let now = now_ms / 1_000;
+    let snapshot = match load_signal_market_snapshot(&dashboard, now, &signal).await {
+        Ok(snapshot) => snapshot,
+        Err(result) => {
+            let receipt = scout_assignment_no_order_receipt(
+                &assignment,
+                assignment_hash,
+                result.reason.unwrap_or_else(|| "Fresh executable market book unavailable".into()),
+                state.now_ms(),
+            );
+            persist_scout_assignment_receipt(state, receipt.clone()).await?;
+            return Ok(receipt);
+        }
+    };
+    let (stop_loss_percent, take_profit_percent) = {
+        let settings = state.settings.lock().await;
+        (settings.stop_loss_percent, settings.take_profit_percent)
+    };
+    let result = submit_selected_signal(SelectedSignalOrderRequest {
+        state,
+        dashboard: &dashboard,
+        signal: &signal,
+        exploratory: true,
+        scout_assignment: Some(assignment.clone()),
+        counterfactual_stop_loss_percent: stop_loss_percent,
+        counterfactual_take_profit_percent: take_profit_percent,
+        signal_selection_ms: 0.0,
+        context_threshold_refresh_ms: 0.0,
+        cycle_started_at: Instant::now(),
+        now,
+        now_ms,
+        market: snapshot.market,
+        bid: snapshot.bid,
+        ask: snapshot.ask,
+        mid: snapshot.mid,
+        market_cache_lookup_ms: snapshot.market_cache_lookup_ms,
+        market_http_fetch_ms: snapshot.market_http_fetch_ms,
+    })
+    .await
+    .map_err(|(status, reason)| (status, reason))?;
+    let receipt = if result.status == "order_submitting" {
+        let settings = state.settings.lock().await;
+        settings
+            .orders
+            .iter()
+            .find(|order| order.decision_id.as_deref() == processing.decision_id.as_deref())
+            .map(|order| {
+                let stop_percent = order
+                    .revalidation_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.submission_recovery_context.as_ref())
+                    .and_then(|context| context.get("effective_stop_loss_percent"))
+                    .and_then(serde_json::Value::as_f64)
+                    .unwrap_or_default();
+                ScoutExecutionAssignmentReceipt {
+                    request_id: assignment.request_id.clone(),
+                    assignment_hash: assignment_hash.clone(),
+                    source_insight_event_id: assignment.source_insight_event_id.clone(),
+                    symbol: assignment.symbol.clone(),
+                    opportunity_cluster_id: assignment.opportunity_cluster_id.clone(),
+                    family_id: assignment.family_id.clone(),
+                    comparison_id: assignment.comparison_id.clone(),
+                    paired_action_sha256: assignment.paired_action_sha256.clone(),
+                    arm_id: assignment.arm_id.clone(),
+                    arm_role: assignment.arm_role.clone(),
+                    profile_id: assignment.profile_id.clone(),
+                    profile_version: assignment.profile_version,
+                    action: Some(assignment.action.clone()),
+                    signal_timestamp_ms: assignment.source_signal.timestamp,
+                    decision_time_ms: assignment.decision_time_ms,
+                    disposition: "reserved".into(),
+                    reason: None,
+                    reserved_notional_usd: order.reserved_notional.max(0.0),
+                    reserved_stop_risk_usd: order.reserved_notional.max(0.0)
+                        * stop_percent.max(0.0)
+                        / 100.0,
+                    pair_notional_budget_usd: assignment.pair_notional_budget_usd,
+                    pair_stop_risk_budget_usd: assignment.pair_stop_risk_budget_usd,
+                    arm_notional_cap_usd: assignment.arm_notional_cap_usd,
+                    arm_stop_risk_cap_usd: assignment.arm_stop_risk_cap_usd,
+                    decision_id: order.decision_id.clone(),
+                    updated_at_ms: state.now_ms(),
+                }
+            })
+            .unwrap_or_else(|| {
+                scout_assignment_no_order_receipt(
+                    &assignment,
+                    assignment_hash,
+                    "AutoTrader returned a reservation without a durable Scout order row",
+                    state.now_ms(),
+                )
+            })
+    } else {
+        scout_assignment_no_order_receipt(
+            &assignment,
+            assignment_hash,
+            result.reason.unwrap_or_else(|| "Scout arm was not submitted".into()),
+            state.now_ms(),
+        )
+    };
+    persist_scout_assignment_receipt(state, receipt.clone()).await?;
+    Ok(receipt)
 }
 
 fn reserve_exploratory_event(settings: &mut Settings, key: &str, reserved_at_ms: u64) {
@@ -304,6 +1259,126 @@ fn reserve_exploratory_event(settings: &mut Settings, key: &str, reserved_at_ms:
 
 fn exploratory_event_is_reserved(settings: &Settings, key: &str) -> bool {
     settings.exploratory_event_reservations.contains_key(key)
+}
+
+fn scout_pair_position_blocker(
+    settings: &Settings,
+    signal: &Signal,
+    assignment: &ScoutExecutionAssignment,
+) -> Option<String> {
+    let own_key = strategy_position_key(&assignment.strategy, Some(assignment));
+    for position in settings
+        .strategy_positions
+        .get(&assignment.symbol)
+        .into_iter()
+        .flat_map(|lots| lots.iter())
+        .filter(|(_, position)| position.quantity.abs() > 1e-12)
+    {
+        let (position_key, position) = position;
+        if position_key == &own_key {
+            return Some("Scout arm already has an open position".into());
+        }
+        let paired = position.scout_arm_position_key.is_some()
+            && position.strategy.as_deref() == Some(assignment.strategy.as_str())
+            && position.strategy_decision.as_ref().is_some_and(|decision| {
+                decision["scout_execution_assignment"]["family_id"]
+                    .as_str()
+                    == Some(assignment.family_id.as_str())
+                    && decision["scout_execution_assignment"]["opportunity_cluster_id"]
+                        .as_str()
+                        == Some(assignment.opportunity_cluster_id.as_str())
+            });
+        if !paired {
+            return Some("Another non-paired strategy position is open for this symbol".into());
+        }
+        let same_side = (assignment.direction == "bullish" && position.quantity > 0.0)
+            || (assignment.direction == "bearish" && position.quantity < 0.0);
+        if !same_side {
+            return Some("Paired Scout arm would oppose the existing Paper symbol position".into());
+        }
+    }
+    for order in settings.orders.iter().filter(|order| {
+        order.symbol == assignment.symbol
+            && matches!(
+                order.status.as_str(),
+                "submitting" | "unknown_submission" | "accepted" | "resting" | "partially_filled"
+            )
+    }) {
+        let paired = order
+            .revalidation_snapshot
+            .as_ref()
+            .and_then(|snapshot| snapshot.submission_recovery_context.as_ref())
+            .and_then(|context| context.get("signal"))
+            .and_then(|signal| signal.get("strategy_decision"))
+            .and_then(|decision| decision.get("scout_execution_assignment"))
+            .is_some_and(|existing| {
+                existing["family_id"].as_str() == Some(assignment.family_id.as_str())
+                    && existing["opportunity_cluster_id"].as_str()
+                        == Some(assignment.opportunity_cluster_id.as_str())
+                    && existing["strategy"].as_str() == Some(assignment.strategy.as_str())
+                    && existing["direction"].as_str() == Some(assignment.direction.as_str())
+            });
+        if !paired {
+            return Some("A non-paired Paper order is still pending for this symbol".into());
+        }
+    }
+    let aggregate = settings.positions.get(&assignment.symbol);
+    if aggregate.is_some_and(|position| {
+        position.quantity.abs() > 1e-12
+            && ((assignment.direction == "bullish" && position.quantity < 0.0)
+                || (assignment.direction == "bearish" && position.quantity > 0.0))
+    }) {
+        return Some("Scout arm conflicts with the aggregate Paper position side".into());
+    }
+    let _ = signal;
+    None
+}
+
+fn scout_pair_notional_limit(
+    settings: &Settings,
+    assignment: &ScoutExecutionAssignment,
+    effective_stop_loss_percent: f64,
+    stop_headroom_multiplier: f64,
+) -> Result<f64, String> {
+    if settings.scout_execution_assignments.values().any(|receipt| {
+        receipt.family_id == assignment.family_id
+            && receipt.arm_id == assignment.arm_id
+            && receipt.request_id != assignment.request_id
+    }) {
+        return Err("Scout comparison arm already has a durable reservation".into());
+    }
+    let (used_pair_notional, used_pair_stop_risk) = settings
+        .scout_execution_assignments
+        .values()
+        .filter(|receipt| {
+            receipt.family_id == assignment.family_id
+                && receipt.request_id != assignment.request_id
+                && receipt.disposition == "reserved"
+        })
+        .fold((0.0_f64, 0.0_f64), |(notional, risk), receipt| {
+            (
+                notional + receipt.reserved_notional_usd,
+                risk + receipt.reserved_stop_risk_usd,
+            )
+        });
+    let pair_notional_remaining =
+        (assignment.pair_notional_budget_usd - used_pair_notional).max(0.0);
+    let pair_stop_risk_remaining =
+        (assignment.pair_stop_risk_budget_usd - used_pair_stop_risk).max(0.0);
+    let stop_risk_fraction = effective_stop_loss_percent / 100.0;
+    if !pair_notional_remaining.is_finite()
+        || !pair_stop_risk_remaining.is_finite()
+        || !stop_risk_fraction.is_finite()
+        || stop_risk_fraction <= 0.0
+        || !stop_headroom_multiplier.is_finite()
+        || stop_headroom_multiplier < 1.0
+    {
+        return Err("Scout paired notional or stop-risk budget is invalid".into());
+    }
+    Ok((pair_notional_remaining / stop_headroom_multiplier)
+        .min(pair_stop_risk_remaining / stop_risk_fraction / stop_headroom_multiplier)
+        .min(assignment.arm_notional_cap_usd / stop_headroom_multiplier)
+        .min(assignment.arm_stop_risk_cap_usd / stop_risk_fraction / stop_headroom_multiplier))
 }
 
 async fn snapshot_signal_settings(
@@ -334,8 +1409,12 @@ async fn snapshot_signal_settings(
     if let Some(reason) = post_stop_reentry_block_reason(&settings, signal, now_ms) {
         return Err(reason);
     }
-    let block_reason =
-        signal_position_block_reason(&settings, signal, signal_key, strategy_key, now_ms);
+    let block_reason = if let Some(assignment) = scout_assignment_for_signal(signal) {
+        scout_pair_position_blocker(&settings, signal, &assignment)
+            .or_else(|| post_stop_reentry_block_reason(&settings, signal, now_ms))
+    } else {
+        signal_position_block_reason(&settings, signal, signal_key, strategy_key, now_ms)
+    };
     let ioc_fallback_for = match block_reason {
         Some(reason) if reason.starts_with("Entry already pending") => {
             pending_maker_entry_for_signal(&settings, signal, signal_key, strategy_key, now_ms)
@@ -376,6 +1455,7 @@ async fn submit_selected_signal(
         dashboard,
         signal,
         exploratory,
+        scout_assignment,
         counterfactual_stop_loss_percent,
         counterfactual_take_profit_percent,
         signal_selection_ms,
@@ -414,6 +1494,13 @@ async fn submit_selected_signal(
     });
     let signal_key = signal.symbol.clone();
     let strategy_key = signal.strategy.as_deref().unwrap_or("unattributed");
+    // Paired Scout arms use the existing bounded IOC execution path so their
+    // baseline/candidate comparison measures structural geometry at the same
+    // executable decision point. Risk allocation remains constrained by the
+    // durable family and per-arm reservations below.
+    let scout_pair_ioc = scout_assignment.as_ref().is_some_and(|assignment| {
+        matches!(assignment.arm_role.as_str(), "baseline" | "candidate")
+    });
     let execution_plan_started = Instant::now();
     let plan = match prepare_signal_execution_plan(
         state,
@@ -422,10 +1509,12 @@ async fn submit_selected_signal(
         dashboard,
         &market,
         mid,
+        bid,
+        ask,
         now_ms,
         quote_rate,
         exploratory,
-        ioc_fallback_for.is_some(),
+        ioc_fallback_for.is_some() || scout_pair_ioc,
         counterfactual_stop_loss_percent,
         counterfactual_take_profit_percent,
     )
@@ -450,12 +1539,18 @@ async fn submit_selected_signal(
         order_type,
         profile,
         execution_params,
-        learning_context,
+        mut learning_context,
         execution_learning_ms,
         imported_execution_learning,
         exploration_risk_adjustment,
     } = plan;
     let exploratory = effective_exploratory;
+    if let Some(assignment) = scout_assignment.as_ref() {
+        learning_context = format!(
+            "paper-arm:rev-sfp:{}:{}",
+            assignment.comparison_id, assignment.arm_id
+        );
+    }
     if exploratory || imported_execution_learning {
         let mut settings = state.settings.lock().await;
         if exploratory {
@@ -755,8 +1850,11 @@ async fn submit_selected_signal(
                 "Resting maker entry resolved before the stronger-signal IOC fallback",
             ));
         }
-        let block_reason =
-            signal_position_block_reason(&settings, signal, &signal.symbol, strategy_key, now_ms);
+        let block_reason = if let Some(assignment) = scout_assignment.as_ref() {
+            scout_pair_position_blocker(&settings, signal, assignment)
+        } else {
+            signal_position_block_reason(&settings, signal, &signal.symbol, strategy_key, now_ms)
+        };
         if let Some(reason) = block_reason {
             let fallback_still_valid = ioc_fallback_for.is_some_and(|pending_timestamp| {
                 reason.starts_with("Entry already pending")
@@ -800,6 +1898,18 @@ async fn submit_selected_signal(
                 .max(0.0)
         };
         notional = notional.min(remaining_budget / stop_headroom_multiplier);
+        if let Some(assignment) = scout_assignment.as_ref() {
+            let pair_limit = match scout_pair_notional_limit(
+                &settings,
+                assignment,
+                effective_stop_loss_percent,
+                stop_headroom_multiplier,
+            ) {
+                Ok(limit) => limit,
+                Err(reason) => return Ok(skipped_for_signal(signal, &reason)),
+            };
+            notional = notional.min(pair_limit);
+        }
         if reducing_rebalance {
             notional = notional.min(
                 portfolio_reduction_quantity(&settings, &signal.symbol, strategy_key)
@@ -880,7 +1990,10 @@ async fn submit_selected_signal(
         let existing_trade_id = settings
             .strategy_positions
             .get(&signal.symbol)
-            .and_then(|lots| lots.get(strategy_key))
+            .and_then(|lots| {
+                let key = strategy_position_key(strategy_key, scout_assignment.as_ref());
+                lots.get(&key)
+            })
             .and_then(|position| position.trade_id.as_deref())
             .and_then(|trade_id| settings.canonical_lifecycle_links.get(trade_id))
             .map(|identity| identity.trade_id.clone());
@@ -911,7 +2024,7 @@ async fn submit_selected_signal(
                 "Canonical lifecycle identity sequence is exhausted",
             ));
         };
-        let (request_path, request_body) = build_order_request(
+        let (request_path, mut request_body) = build_order_request(
             &signal.symbol,
             side,
             quantity,
@@ -924,13 +2037,26 @@ async fn submit_selected_signal(
             false,
             Some(&lifecycle_identity),
         );
+        // Carry exact Scout assignment identity onto PM's durable fill rows.
+        // The PM ledger keeps legacy/unassigned fills unattributed and rejects
+        // incomplete lineage from action-scoped evidence.
+        let decision_mark = execution_decision_mark(&signal.symbol, &market, bid, ask);
+        if let Some(lineage) = scout_action_arm_lineage(
+            signal,
+            &lifecycle_identity,
+            decision_mark.as_ref(),
+            effective_stop_loss_percent,
+            effective_take_profit_percent,
+            &format!("{order_type:?}"),
+        ) {
+            request_body["action_arm_lineage"] = lineage;
+        }
         let persisted_request = PersistedEntryRequest {
             schema_version: 1,
             method: "POST".to_owned(),
             path: request_path.to_owned(),
             body: request_body,
         };
-        let decision_mark = execution_decision_mark(&signal.symbol, &market, bid, ask);
         let recovery_context = serde_json::json!({
             "schema_version": 1,
             "signal": signal,
@@ -1081,6 +2207,44 @@ async fn submit_selected_signal(
             strategy_realized_pnl_today: None,
             strategy_realized_pnl_day: None,
         });
+        if let Some(assignment) = scout_assignment.as_ref() {
+            let Some(assignment_hash) = scout_assignment_hash(assignment) else {
+                return Err((
+                    StatusCode::BAD_REQUEST,
+                    "Scout assignment reservation hash is unavailable".into(),
+                ));
+            };
+            settings.scout_execution_assignments.insert(
+                assignment.request_id.clone(),
+                ScoutExecutionAssignmentReceipt {
+                    request_id: assignment.request_id.clone(),
+                    assignment_hash,
+                    source_insight_event_id: assignment.source_insight_event_id.clone(),
+                    symbol: assignment.symbol.clone(),
+                    opportunity_cluster_id: assignment.opportunity_cluster_id.clone(),
+                    family_id: assignment.family_id.clone(),
+                    comparison_id: assignment.comparison_id.clone(),
+                    paired_action_sha256: assignment.paired_action_sha256.clone(),
+                    arm_id: assignment.arm_id.clone(),
+                    arm_role: assignment.arm_role.clone(),
+                    profile_id: assignment.profile_id.clone(),
+                    profile_version: assignment.profile_version,
+                    action: Some(assignment.action.clone()),
+                    signal_timestamp_ms: assignment.source_signal.timestamp,
+                    decision_time_ms: assignment.decision_time_ms,
+                    disposition: "reserved".into(),
+                    reason: None,
+                    reserved_notional_usd: notional,
+                    reserved_stop_risk_usd: notional * effective_stop_loss_percent / 100.0,
+                    pair_notional_budget_usd: assignment.pair_notional_budget_usd,
+                    pair_stop_risk_budget_usd: assignment.pair_stop_risk_budget_usd,
+                    arm_notional_cap_usd: assignment.arm_notional_cap_usd,
+                    arm_stop_risk_cap_usd: assignment.arm_stop_risk_cap_usd,
+                    decision_id: Some(decision_id.clone()),
+                    updated_at_ms: now_ms,
+                },
+            );
+        }
         if settings.orders.len() > MAX_RETAINED_AUTO_TRADER_ORDERS {
             let excess = settings.orders.len() - MAX_RETAINED_AUTO_TRADER_ORDERS;
             let mut remaining = excess;
@@ -1308,6 +2472,581 @@ fn exploratory_round_trip_fee_bps(maker_rate: f64, taker_rate: f64) -> f64 {
 #[cfg(test)]
 mod selected_signal_order_fee_tests {
     use super::*;
+
+    fn source_backed_scout_assignment() -> ScoutExecutionAssignment {
+        let parameters = BTreeMap::from([("lookback_bars".to_owned(), 20.0)]);
+        let parameters_hash =
+            strategy::StructureAttribution::parameters_sha256_for(&parameters);
+        let parameters_hash = parameters_hash.strip_prefix("sha256:").unwrap().to_owned();
+        let projection = strategy::StructureReversalProjection {
+            detector_id: "REV-SFP:v1".into(),
+            result: "match".into(),
+            direction: Some("bullish".into()),
+            timeframe_ms: 60_000,
+            availability: "available".into(),
+            market_stream_status: "continuous".into(),
+            volume_status: "complete".into(),
+            observed_at_ms: Some(1_000),
+            level: Some(100.0),
+            sweep_extreme: Some(99.0),
+            target_level: Some(102.0),
+            atr_at_sweep: Some(1.0),
+            penetration_atr: Some(0.2),
+            occurred_at_ms: Some(900),
+            detected_at_ms: Some(950),
+            confirmed_at_ms: Some(1_000),
+            expiry_at_ms: Some(2_000),
+            confirmation_bars: Some(2),
+            opportunity_cluster_id: Some("op1-0123456789abcdef0123456789abcdef".into()),
+            catalogue_id: Some("REV-SFP".into()),
+            opportunity_identity_version: Some(1),
+            detector_version: Some("REV-SFP:v1".into()),
+            variant_id: Some("default".into()),
+            parameters_sha256: Some(parameters_hash),
+            parameters: Some(parameters.clone()),
+            ..strategy::StructureReversalProjection::default()
+        };
+        let mut source_signal = Signal {
+            symbol: "BTC-USDT".into(),
+            direction: "bullish".into(),
+            timestamp: 1_000,
+            strategy_candidate: true,
+            strategy: Some("live-momentum".into()),
+            candle_reversals: vec![projection.clone()],
+            ..Signal::default()
+        };
+        source_signal.strategy_decision = Some(serde_json::json!({
+            "source_insight_event_id":"insights:event-1",
+            "learning_profile_id":"profile-live-1",
+            "learning_profile_version":4,
+            "strategy_parameters":{}
+        }));
+        let attribution = projection.source_attribution(None, None).unwrap();
+        let stop_price = 99.0 - 0.05;
+        let policy = strategy::StructurePolicyAction {
+            schema_version: 1,
+            entry_timing: "confirmation_close".into(),
+            entry_buffer_atr: None,
+            stop_anchor: "sweep_extreme_plus_atr_buffer".into(),
+            stop_buffer_atr: 0.05,
+            target_anchor: "confirmed_opposing_swing".into(),
+            trailing_activation_percent: None,
+            trailing_distance_percent: None,
+        };
+        let action_sha256 = policy.sha256();
+        let mut assignment = ScoutExecutionAssignment {
+            schema_version: 1,
+            request_id: "request-candidate".into(),
+            source_insight_event_id: "insights:event-1".into(),
+            opportunity_cluster_id: "op1-0123456789abcdef0123456789abcdef".into(),
+            family_id: String::new(),
+            comparison_id: String::new(),
+            paired_action_sha256: action_sha256.clone(),
+            arm_id: "candidate-source-test-1".into(),
+            arm_role: "candidate".into(),
+            profile_id: "profile-live-1".into(),
+            profile_version: 4,
+            decision_time_ms: 1_100,
+            expires_at_ms: 2_000,
+            pair_notional_budget_usd: 100.0,
+            pair_stop_risk_budget_usd: 1.0,
+            arm_notional_cap_usd: 25.0,
+            arm_stop_risk_cap_usd: 0.25,
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            direction: "bullish".into(),
+            source_signal,
+            attribution,
+            action: ScoutExecutionArmAction::Structural {
+                policy,
+                stop_anchor: "sweep_extreme".into(),
+                stop_price,
+                stop_buffer_atr: 0.05,
+                target_anchor: "confirmed_opposing_swing".into(),
+                target_price: 102.0,
+                action_sha256,
+            },
+        };
+        assignment.family_id = scout_assignment_family_id(&assignment).unwrap();
+        assignment.comparison_id = scout_assignment_comparison_id(
+            &assignment.family_id,
+            &assignment.paired_action_sha256,
+        )
+        .unwrap();
+        assignment
+    }
+
+    fn pair_assignment(arm_id: &str) -> ScoutExecutionAssignment {
+        let mut assignment = ScoutExecutionAssignment {
+            schema_version: 1,
+            request_id: format!("request-{arm_id}"),
+            source_insight_event_id: "insights:event-1".into(),
+            opportunity_cluster_id: "op1-test-01".into(),
+            family_id: "family-test".into(),
+            comparison_id: "comparison-1".into(),
+            paired_action_sha256: default_scout_candidate_action_hash(),
+            arm_id: arm_id.into(),
+            arm_role: "candidate".into(),
+            profile_id: "profile-1".into(),
+            profile_version: 1,
+            decision_time_ms: 1_000,
+            expires_at_ms: 2_000,
+            pair_notional_budget_usd: 100.0,
+            pair_stop_risk_budget_usd: 1.0,
+            arm_notional_cap_usd: 25.0,
+            arm_stop_risk_cap_usd: 0.25,
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            direction: "bullish".into(),
+            source_signal: Signal::default(),
+            attribution: strategy::StructureAttribution {
+                schema_version: strategy::StructureAttribution::SCHEMA_VERSION.to_owned(),
+                catalogue_id: "REV-SFP".into(),
+                detector_id: "rev-sfp:v1".into(),
+                detector_version: "v1".into(),
+                variant_id: "default".into(),
+                parameters_sha256: format!("sha256:{}", "a".repeat(64)),
+                parameters: Some(BTreeMap::from([("lookback".into(), 20.0)])),
+                opportunity_cluster_id: "op1-test-01".into(),
+                arm_role: "candidate".into(),
+                context: None,
+            },
+            action: ScoutExecutionArmAction::Baseline,
+        };
+        assignment.comparison_id = scout_assignment_comparison_id(
+            &assignment.family_id,
+            &assignment.paired_action_sha256,
+        )
+        .unwrap();
+        assignment
+    }
+
+    fn make_abstention_assignment(assignment: &mut ScoutExecutionAssignment) {
+        assignment.arm_role = "abstention".into();
+        assignment.action = ScoutExecutionArmAction::Abstention {
+            reason: "paired no-order control".into(),
+        };
+        assignment.arm_notional_cap_usd = 0.0;
+        assignment.arm_stop_risk_cap_usd = 0.0;
+        assignment.paired_action_sha256 = default_scout_candidate_action_hash();
+        assignment.comparison_id = scout_assignment_comparison_id(
+            &assignment.family_id,
+            &assignment.paired_action_sha256,
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn explicit_abstention_feedback_is_durable_evidence_without_execution_lineage() {
+        let mut assignment = source_backed_scout_assignment();
+        assignment.request_id = "request-abstention".into();
+        assignment.arm_id = "abstention-source-test-1".into();
+        make_abstention_assignment(&mut assignment);
+        let receipt = scout_assignment_no_order_receipt(
+            &assignment,
+            format!("sha256:{}", "a".repeat(64)),
+            "bounded exploratory controls selected no order",
+            1_200,
+        );
+        let event = scout_no_order_execution_outcome(&receipt, 1_200);
+        let evidence = event.executable_arm_evidence.as_ref().unwrap();
+
+        assert!(!event.filled);
+        assert_eq!(event.fill_rate, 0.0);
+        assert_eq!(event.cost_notional, 0.0);
+        assert_eq!(event.all_in_cost_notional_bps, 0.0);
+        assert!(event.execution_order_id.is_none());
+        assert_eq!(event.context, "scout-arm-no-order");
+        assert_eq!(event.order_type, "none");
+        assert_eq!(evidence.symbol, "BTC-USDT");
+        assert_eq!(evidence.signal_timestamp_ms, assignment.source_signal.timestamp);
+        assert_eq!(evidence.decision_timestamp_ms, assignment.decision_time_ms);
+        assert_eq!(evidence.arm_role, "abstention");
+        assert!(!evidence.certification_eligible);
+        assert!(!evidence.synthetic);
+        assert!(evidence.is_source_lineage_complete());
+        assert_eq!(
+            receipt.comparison_id,
+            scout_assignment_comparison_id(
+                &assignment.family_id,
+                &assignment.paired_action_sha256,
+            )
+            .unwrap()
+        );
+        assert!(!evidence.is_certification_eligible());
+    }
+
+    #[tokio::test]
+    async fn abstention_assignment_receipt_and_learning_outbox_survive_restart_idempotently() {
+        let path = std::env::temp_dir().join(format!(
+            "autotrader-scout-abstention-{}-{}.sqlite",
+            std::process::id(),
+            current_time_ms()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut state = crate::auto_trader::strategy_cleanup_integration_tests::test_state(
+            Settings::default(),
+        );
+        state.settings_path = path.clone();
+        state.benchmark_clock = Some(Arc::new(|| 1_200));
+        let mut assignment = source_backed_scout_assignment();
+        assignment.request_id = "restart-abstention-request".into();
+        assignment.arm_id = "arm-abstention".into();
+        make_abstention_assignment(&mut assignment);
+        let receipt = scout_assignment_no_order_receipt(
+            &assignment,
+            scout_assignment_hash(&assignment).unwrap(),
+            "paired no-order control",
+            1_200,
+        );
+        persist_scout_assignment_receipt(&state, receipt.clone())
+            .await
+            .unwrap();
+        persist_scout_assignment_receipt(&state, receipt)
+            .await
+            .unwrap();
+
+        let recovered = read_settings_database(&path).unwrap().unwrap();
+        assert_eq!(recovered.scout_execution_assignments.len(), 1);
+        assert_eq!(
+            recovered.scout_execution_assignments["restart-abstention-request"].disposition,
+            "no_order"
+        );
+        assert_eq!(recovered.execution_feedback_outbox.len(), 1);
+        assert_eq!(
+            recovered.execution_feedback_outbox[0].event_id,
+            "scout-arm-no-order:v1:restart-abstention-request"
+        );
+        assert!(!recovered.execution_feedback_outbox[0].filled);
+        assert!(recovered.execution_feedback_outbox[0].execution_order_id.is_none());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[tokio::test]
+    async fn unsupported_assignment_persists_untested_no_order_evidence() {
+        let path = std::env::temp_dir().join(format!(
+            "autotrader-scout-unsupported-{}-{}.sqlite",
+            std::process::id(),
+            current_time_ms()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut state = crate::auto_trader::strategy_cleanup_integration_tests::test_state(
+            Settings::default(),
+        );
+        state.settings_path = path.clone();
+        let mut assignment = source_backed_scout_assignment();
+        let policy = strategy::StructurePolicyAction {
+            schema_version: 1,
+            entry_timing: "first_reclaim_retest".into(),
+            entry_buffer_atr: Some(0.10),
+            stop_anchor: "sweep_extreme_plus_atr_buffer".into(),
+            stop_buffer_atr: 0.05,
+            target_anchor: "confirmed_opposing_swing".into(),
+            trailing_activation_percent: None,
+            trailing_distance_percent: None,
+        };
+        let action_sha256 = policy.sha256();
+        assignment.request_id = "unsupported-retest-request".into();
+        assignment.arm_id = "unsupported-retest-arm".into();
+        assignment.arm_role = "untested".into();
+        assignment.paired_action_sha256 = action_sha256.clone();
+        assignment.comparison_id = scout_assignment_comparison_id(
+            &assignment.family_id,
+            &assignment.paired_action_sha256,
+        )
+        .unwrap();
+        assignment.arm_notional_cap_usd = 0.0;
+        assignment.arm_stop_risk_cap_usd = 0.0;
+        assignment.action = ScoutExecutionArmAction::Unsupported {
+            policy,
+            reason: "reclaim_retest_entry_path_unsupported".into(),
+            action_sha256,
+        };
+        let receipt = submit_scout_execution_assignment(&state, assignment)
+            .await
+            .unwrap();
+        assert_eq!(receipt.disposition, "no_order");
+        assert_eq!(receipt.arm_role, "untested");
+        let recovered = read_settings_database(&path).unwrap().unwrap();
+        assert_eq!(recovered.scout_execution_assignments.len(), 1);
+        assert_eq!(recovered.execution_feedback_outbox.len(), 1);
+        let evidence = recovered.execution_feedback_outbox[0]
+            .executable_arm_evidence
+            .as_ref()
+            .unwrap();
+        assert_eq!(evidence.arm_role, "untested");
+        assert_eq!(evidence.disposition, strategy::ExecutableEvidenceDisposition::Incomplete);
+        assert!(!evidence.is_source_lineage_complete());
+        assert!(evidence
+            .blockers
+            .iter()
+            .any(|blocker| blocker.starts_with("unsupported_action_no_order:")));
+        assert!(!recovered.execution_feedback_outbox[0].filled);
+        assert!(matches!(
+            recovered.scout_execution_assignments["unsupported-retest-request"]
+                .action
+                .as_ref(),
+            Some(ScoutExecutionArmAction::Unsupported { .. })
+        ));
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[tokio::test]
+    async fn scout_abstention_ingress_is_validated_persisted_and_retry_stable() {
+        let path = std::env::temp_dir().join(format!(
+            "autotrader-scout-assignment-ingress-{}-{}.sqlite",
+            std::process::id(),
+            current_time_ms()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut state = crate::auto_trader::strategy_cleanup_integration_tests::test_state(
+            Settings::default(),
+        );
+        state.settings_path = path.clone();
+        state.benchmark_clock = Some(Arc::new(|| 1_200));
+        let mut assignment = source_backed_scout_assignment();
+        assignment.request_id = "production-abstention-request".into();
+        assignment.arm_id = "arm-abstention".into();
+        make_abstention_assignment(&mut assignment);
+
+        let first = submit_scout_execution_assignment(&state, assignment.clone())
+            .await
+            .unwrap();
+        let retry = submit_scout_execution_assignment(&state, assignment)
+            .await
+            .unwrap();
+        assert_eq!(first, retry);
+        assert_eq!(first.disposition, "no_order");
+        assert_eq!(first.reserved_notional_usd, 0.0);
+        assert_eq!(first.reserved_stop_risk_usd, 0.0);
+
+        let recovered = read_settings_database(&path).unwrap().unwrap();
+        assert_eq!(recovered.scout_execution_assignments.len(), 1);
+        assert_eq!(recovered.execution_feedback_outbox.len(), 1);
+        assert_eq!(
+            recovered.execution_feedback_outbox[0].event_id,
+            "scout-arm-no-order:v1:production-abstention-request"
+        );
+        assert_eq!(
+            recovered.execution_feedback_outbox[0]
+                .executable_arm_evidence
+                .as_ref()
+                .map(|evidence| evidence.arm_role.as_str()),
+            Some("abstention")
+        );
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn paired_arm_cap_shares_notional_and_initial_stop_risk() {
+        let assignment = pair_assignment("candidate");
+        let mut settings = Settings::default();
+        settings.scout_execution_assignments.insert(
+            "baseline-request".into(),
+            ScoutExecutionAssignmentReceipt {
+                request_id: "baseline-request".into(),
+                assignment_hash: "sha256:baseline".into(),
+                source_insight_event_id: assignment.source_insight_event_id.clone(),
+                symbol: assignment.symbol.clone(),
+                opportunity_cluster_id: assignment.opportunity_cluster_id.clone(),
+                family_id: assignment.family_id.clone(),
+                comparison_id: "different-pair-comparison".into(),
+                paired_action_sha256: assignment.paired_action_sha256.clone(),
+                arm_id: "baseline".into(),
+                arm_role: "baseline".into(),
+                profile_id: assignment.profile_id.clone(),
+                profile_version: assignment.profile_version,
+                action: Some(ScoutExecutionArmAction::Baseline),
+                signal_timestamp_ms: assignment.source_signal.timestamp,
+                decision_time_ms: assignment.decision_time_ms,
+                disposition: "reserved".into(),
+                reason: None,
+                reserved_notional_usd: 40.0,
+                reserved_stop_risk_usd: 0.5,
+                pair_notional_budget_usd: 100.0,
+                pair_stop_risk_budget_usd: 1.0,
+                arm_notional_cap_usd: 25.0,
+                arm_stop_risk_cap_usd: 0.25,
+                decision_id: Some("baseline-entry".into()),
+                updated_at_ms: 1_100,
+            },
+        );
+        assert_eq!(
+            scout_pair_notional_limit(&settings, &assignment, 2.0, 1.0).unwrap(),
+            12.5,
+            "the per-arm stop-risk cap also limits notional"
+        );
+        assert!(scout_pair_notional_limit(&settings, &assignment, 2.0, 1.25).unwrap() < 12.5);
+
+        settings.scout_execution_assignments.insert(
+            "candidate-conflict".into(),
+            ScoutExecutionAssignmentReceipt {
+                request_id: "candidate-conflict".into(),
+                assignment_hash: "sha256:other".into(),
+                source_insight_event_id: assignment.source_insight_event_id.clone(),
+                symbol: assignment.symbol.clone(),
+                opportunity_cluster_id: assignment.opportunity_cluster_id.clone(),
+                family_id: assignment.family_id.clone(),
+                comparison_id: assignment.comparison_id.clone(),
+                paired_action_sha256: assignment.paired_action_sha256.clone(),
+                arm_id: assignment.arm_id.clone(),
+                arm_role: assignment.arm_role.clone(),
+                profile_id: assignment.profile_id.clone(),
+                profile_version: assignment.profile_version,
+                action: Some(assignment.action.clone()),
+                signal_timestamp_ms: assignment.source_signal.timestamp,
+                    decision_time_ms: assignment.decision_time_ms,
+                disposition: "reserved".into(),
+                reason: None,
+                reserved_notional_usd: 1.0,
+                reserved_stop_risk_usd: 0.01,
+                pair_notional_budget_usd: 100.0,
+                pair_stop_risk_budget_usd: 1.0,
+                arm_notional_cap_usd: 25.0,
+                arm_stop_risk_cap_usd: 0.25,
+                decision_id: Some("other-candidate-entry".into()),
+                updated_at_ms: 1_101,
+            },
+        );
+        assert!(scout_pair_notional_limit(&settings, &assignment, 2.0, 1.0).is_err());
+    }
+
+    #[test]
+    fn scout_assignment_validation_binds_source_profile_action_and_expiry() {
+        let assignment = source_backed_scout_assignment();
+        assert!(assignment.attribution.is_valid(), "invalid fixture attribution: {:?}", assignment.attribution);
+        assert!(assignment.attribution.has_verified_parameters());
+        assert!(Strategy::from_name(&assignment.strategy).is_some_and(|strategy| strategy.is_live_insight()));
+        assert!(strategy::core::feedback::valid_source_insight_event_id(&assignment.source_insight_event_id));
+        assert!(strategy::is_autotrader_symbol_allowed(&assignment.symbol));
+        let bounded = |value: &str, max| !value.trim().is_empty() && value.len() <= max && !value.chars().any(char::is_control);
+        let invalid_identity_flags = [
+            ("schema", assignment.schema_version == 1),
+            ("request_id", bounded(&assignment.request_id, 512)),
+            ("cluster", bounded(&assignment.opportunity_cluster_id, 256)),
+            ("comparison", bounded(&assignment.comparison_id, 512)),
+            ("arm", bounded(&assignment.arm_id, 512)),
+            ("profile", bounded(&assignment.profile_id, 512)),
+            ("profile_version", assignment.profile_version > 0),
+            ("decision_time", assignment.decision_time_ms > 0),
+            ("expiry", assignment.expires_at_ms >= assignment.decision_time_ms),
+            ("notional", assignment.pair_notional_budget_usd.is_finite() && assignment.pair_notional_budget_usd > 0.0),
+            ("risk", assignment.pair_stop_risk_budget_usd.is_finite() && assignment.pair_stop_risk_budget_usd > 0.0),
+            ("risk_bound", assignment.pair_stop_risk_budget_usd <= assignment.pair_notional_budget_usd),
+            ("symbol", strategy::is_autotrader_symbol_allowed(&assignment.symbol)),
+            ("strategy", Strategy::from_name(&assignment.strategy).is_some_and(|strategy| strategy.is_live_insight())),
+            ("direction", matches!(assignment.direction.as_str(), "bullish" | "bearish")),
+            ("attribution", assignment.attribution.is_valid()),
+            ("catalogue", assignment.attribution.catalogue_id == "REV-SFP"),
+            ("cluster_match", assignment.attribution.opportunity_cluster_id == assignment.opportunity_cluster_id),
+            ("parameters", assignment.attribution.has_verified_parameters()),
+        ].into_iter().filter(|(_, valid)| !valid).map(|(name, _)| name).collect::<Vec<_>>();
+        assert!(invalid_identity_flags.is_empty(), "invalid identity flags: {invalid_identity_flags:?}");
+        let validation = validate_scout_execution_assignment(&assignment, 1_100);
+        assert!(validation.is_ok(), "unexpected assignment rejection: {validation:?}");
+
+        let mut stale = assignment.clone();
+        stale.expires_at_ms = 1_050;
+        assert!(validate_scout_execution_assignment(&stale, 1_100).is_err());
+
+        let mut expired_after_decision = assignment.clone();
+        expired_after_decision.expires_at_ms = 1_150;
+        assert!(validate_scout_execution_assignment(&expired_after_decision, 1_200).is_err());
+
+        let mut mismatched_profile = assignment.clone();
+        mismatched_profile.profile_id = "another-profile".into();
+        assert!(validate_scout_execution_assignment(&mismatched_profile, 1_100).is_err());
+
+        let mut tampered_action = assignment;
+        if let ScoutExecutionArmAction::Structural { stop_price, .. } =
+            &mut tampered_action.action
+        {
+            *stop_price -= 0.1;
+        }
+        assert!(validate_scout_execution_assignment(&tampered_action, 1_100).is_err());
+
+        let mut family_mismatch = source_backed_scout_assignment();
+        family_mismatch.family_id.push_str("-tampered");
+        assert!(validate_scout_execution_assignment(&family_mismatch, 1_100).is_err());
+
+        let mut comparison_mismatch = source_backed_scout_assignment();
+        comparison_mismatch.comparison_id.push_str("-tampered");
+        assert!(validate_scout_execution_assignment(&comparison_mismatch, 1_100).is_err());
+    }
+
+    #[test]
+    fn unsupported_retest_action_is_validated_as_untested_and_never_orderable() {
+        let mut assignment = source_backed_scout_assignment();
+        let policy = strategy::StructurePolicyAction {
+            schema_version: 1,
+            entry_timing: "first_reclaim_retest".into(),
+            entry_buffer_atr: Some(0.10),
+            stop_anchor: "sweep_extreme_plus_atr_buffer".into(),
+            stop_buffer_atr: 0.05,
+            target_anchor: "confirmed_opposing_swing".into(),
+            trailing_activation_percent: None,
+            trailing_distance_percent: None,
+        };
+        let action_sha256 = policy.sha256();
+        assignment.arm_role = "untested".into();
+        assignment.action = ScoutExecutionArmAction::Unsupported {
+            policy,
+            reason: "reclaim_retest_entry_path_unsupported".into(),
+            action_sha256: action_sha256.clone(),
+        };
+        assignment.paired_action_sha256 = action_sha256;
+        assignment.comparison_id = scout_assignment_comparison_id(
+            &assignment.family_id,
+            &assignment.paired_action_sha256,
+        )
+        .unwrap();
+        assignment.arm_notional_cap_usd = 0.0;
+        assignment.arm_stop_risk_cap_usd = 0.0;
+        assert!(validate_scout_execution_assignment(&assignment, 1_100).is_ok());
+        let receipt = scout_assignment_no_order_receipt(
+            &assignment,
+            scout_assignment_hash(&assignment).unwrap(),
+            "untested unsupported action",
+            1_200,
+        );
+        let evidence = scout_no_order_execution_outcome(&receipt, 1_200)
+            .executable_arm_evidence
+            .unwrap();
+        assert_eq!(evidence.arm_role, "untested");
+        assert_eq!(evidence.disposition, strategy::ExecutableEvidenceDisposition::Incomplete);
+        assert!(evidence
+            .blockers
+            .iter()
+            .any(|blocker| blocker.starts_with("unsupported_action_no_order:")));
+        assert!(!evidence.certification_eligible);
+        assert!(matches!(receipt.action, Some(ScoutExecutionArmAction::Unsupported { .. })));
+    }
+
+    #[test]
+    fn scout_arm_reservation_identity_is_retry_stable_and_arm_specific() {
+        let assignment = source_backed_scout_assignment();
+        let mut signal = assignment.source_signal.clone();
+        signal.strategy_decision.as_mut().unwrap()["scout_execution_assignment"] =
+            serde_json::to_value(&assignment).unwrap();
+        let first = exploratory_event_key_for_entry(&signal, true).unwrap();
+        let retry = exploratory_event_key_for_entry(&signal, true).unwrap();
+        assert_eq!(first, retry);
+
+        let mut other_arm = assignment.clone();
+        other_arm.arm_id = "baseline-source-test-1".into();
+        other_arm.arm_role = "baseline".into();
+        other_arm.action = ScoutExecutionArmAction::Baseline;
+        signal.strategy_decision.as_mut().unwrap()["scout_execution_assignment"] =
+            serde_json::to_value(&other_arm).unwrap();
+        let other_key = exploratory_event_key_for_entry(&signal, true).unwrap();
+        assert_ne!(first, other_key);
+    }
 
     #[test]
     fn entry_structure_lineage_requires_valid_attribution_and_exact_profile_reference() {

@@ -131,49 +131,53 @@ fn authoritative_outcome_lineage_is_complete(
     replay_context: Option<&strategy::TradeReplayContext>,
     event_id: &str,
 ) -> bool {
+    authoritative_outcome_lineage_blockers(identity, replay_context, event_id).is_empty()
+}
+
+pub(super) fn authoritative_outcome_lineage_blockers(
+    identity: &CanonicalLifecycleIdentity,
+    replay_context: Option<&strategy::TradeReplayContext>,
+    event_id: &str,
+) -> Vec<&'static str> {
+    let mut blockers = Vec::new();
     if identity.schema_version < 1 {
-        return false;
+        blockers.push("lifecycle_schema_version");
     }
     let Some(lineage) = replay_context.and_then(|context| context.lineage.as_ref()) else {
-        return false;
+        blockers.push("trade_outcome_lineage");
+        return blockers;
     };
     let nonempty = |value: &Option<String>| {
         value
             .as_deref()
             .is_some_and(|value| !value.trim().is_empty())
     };
-    lineage.outcome_event_id == event_id
-        && nonempty(&lineage.source_event_id)
-        && lineage.source_event_id != lineage.episode_id
-        && nonempty(&lineage.episode_id)
-        && lineage.episode_id.as_deref() == Some(identity.episode_id.as_str())
-        && nonempty(&lineage.opportunity_id)
-        && lineage.opportunity_id.as_deref() == Some(identity.opportunity_id.as_str())
-        && nonempty(&lineage.trade_id)
-        && lineage.trade_id.as_deref() == Some(identity.trade_id.as_str())
-        && nonempty(&lineage.profile_hash)
-        && lineage.profile_hash == identity.profile_hash
-        && lineage.profile_version == identity.profile_version
-        && lineage.profile_version.is_some()
-        && nonempty(&lineage.execution_mode)
-        && lineage.execution_mode.as_deref() == Some(identity.execution_mode.as_str())
-        && nonempty(&lineage.entry_policy)
-        && lineage.entry_policy.as_deref() == Some(identity.entry_policy.as_str())
-        && nonempty(&lineage.source)
-        && lineage.source.as_deref() == Some(identity.source.as_str())
-        && !lineage.entry_fill_ids.is_empty()
-        && !lineage.exit_fill_ids.is_empty()
-        && lineage
-            .entry_fill_ids
-            .iter()
-            .chain(&lineage.exit_fill_ids)
-            .all(|id| !id.trim().is_empty())
-        && lineage
-            .entry_fill_ids
-            .iter()
-            .all(|id| !lineage.exit_fill_ids.contains(id))
-        && nonempty(&lineage.fee_currency)
-        && lineage.fees_complete
+    let mut check = |valid: bool, name| if !valid { blockers.push(name) };
+    check(lineage.outcome_event_id == event_id, "outcome_event_id");
+    check(nonempty(&lineage.source_event_id), "source_event_id_missing");
+    check(lineage.source_event_id != lineage.episode_id, "source_event_id_equals_episode_id");
+    check(nonempty(&lineage.episode_id), "episode_id_missing");
+    check(lineage.episode_id.as_deref() == Some(identity.episode_id.as_str()), "episode_id_mismatch");
+    check(nonempty(&lineage.opportunity_id), "opportunity_id_missing");
+    check(lineage.opportunity_id.as_deref() == Some(identity.opportunity_id.as_str()), "opportunity_id_mismatch");
+    check(nonempty(&lineage.trade_id), "trade_id_missing");
+    check(lineage.trade_id.as_deref() == Some(identity.trade_id.as_str()), "trade_id_mismatch");
+    check(nonempty(&lineage.profile_hash), "profile_hash_missing");
+    check(lineage.profile_hash == identity.profile_hash, "profile_hash_mismatch");
+    check(lineage.profile_version == identity.profile_version && lineage.profile_version.is_some(), "profile_version_mismatch_or_missing");
+    check(nonempty(&lineage.execution_mode), "execution_mode_missing");
+    check(lineage.execution_mode.as_deref() == Some(identity.execution_mode.as_str()), "execution_mode_mismatch");
+    check(nonempty(&lineage.entry_policy), "entry_policy_missing");
+    check(lineage.entry_policy.as_deref() == Some(identity.entry_policy.as_str()), "entry_policy_mismatch");
+    check(nonempty(&lineage.source), "lifecycle_source_missing");
+    check(lineage.source.as_deref() == Some(identity.source.as_str()), "lifecycle_source_mismatch");
+    check(!lineage.entry_fill_ids.is_empty(), "entry_fill_ids_missing");
+    check(!lineage.exit_fill_ids.is_empty(), "exit_fill_ids_missing");
+    check(lineage.entry_fill_ids.iter().chain(&lineage.exit_fill_ids).all(|id| !id.trim().is_empty()), "fill_id_empty");
+    check(lineage.entry_fill_ids.iter().all(|id| !lineage.exit_fill_ids.contains(id)), "entry_exit_fill_id_overlap");
+    check(nonempty(&lineage.fee_currency), "fee_currency_missing");
+    check(lineage.fees_complete, "fee_lineage_incomplete");
+    blockers
 }
 
 #[cfg(test)]
@@ -505,6 +509,7 @@ fn replay_context_from_close_audit(
                 .map(str::to_owned),
             structure_attribution: identity.structure_attribution,
             structure_policy_reference: identity.structure_policy_reference,
+            executable_arm_evidence: None,
             independent_reconciliation: audit
                 .get("independent_reconciliation")
                 .cloned()
@@ -618,6 +623,7 @@ mod feedback_outbox_tests {
                 evidence_gain_correlation: Some("evidence-9".into()),
                 structure_attribution: None,
                 structure_policy_reference: None,
+                executable_arm_evidence: None,
                 independent_reconciliation: None,
             }),
         }

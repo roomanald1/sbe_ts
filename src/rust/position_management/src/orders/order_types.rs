@@ -80,6 +80,100 @@ struct CanonicalLifecycleLink {
     source: String,
 }
 
+/// Exact action/arm attribution carried by settled fills when supplied by the
+/// execution caller. This is intentionally optional: old fills remain
+/// unattributed and must never be assigned to an action by symbol or order ID.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ActionArmLineageV1 {
+    schema_version: u16,
+    family: String,
+    comparison_id: String,
+    arm_id: String,
+    arm_role: String,
+    action_sha256: String,
+    profile_id: String,
+    profile_version: u64,
+    source_profile_hash: String,
+    source_event_id: String,
+    source_insight_event_id: String,
+    opportunity_id: String,
+    opportunity_cluster_id: String,
+    assignment_id: String,
+    symbol: String,
+    strategy: String,
+    detector_id: String,
+    detector_version: String,
+    parameter_digest: String,
+    context_hash: String,
+    #[serde(default)]
+    direction: Option<String>,
+    risk_cap_usd: f64,
+    notional_cap_usd: f64,
+    source_epoch: String,
+    source_cursor: u64,
+    assigned_at_utc_ms: u64,
+    #[serde(default)]
+    expires_at_utc_ms: Option<u64>,
+    #[serde(default)]
+    synthetic: bool,
+}
+
+impl ActionArmLineageV1 {
+    /// Legacy, partial, stale, or synthetic attribution is not usable for a
+    /// production action portfolio. Caller supplies the event time so replay
+    /// and live reads enforce the same age/expiry semantics.
+    fn completeness_blockers(&self, at_utc_ms: u64) -> Vec<String> {
+        let mut blockers = Vec::new();
+        if self.schema_version != 1 {
+            blockers.push("unsupported_action_arm_lineage_schema".to_owned());
+        }
+        for (field, value) in [
+            ("family", self.family.as_str()),
+            ("comparison_id", self.comparison_id.as_str()),
+            ("arm_id", self.arm_id.as_str()),
+            ("arm_role", self.arm_role.as_str()),
+            ("action_sha256", self.action_sha256.as_str()),
+            ("profile_id", self.profile_id.as_str()),
+            ("source_profile_hash", self.source_profile_hash.as_str()),
+            ("source_event_id", self.source_event_id.as_str()),
+            ("source_insight_event_id", self.source_insight_event_id.as_str()),
+            ("opportunity_id", self.opportunity_id.as_str()),
+            ("opportunity_cluster_id", self.opportunity_cluster_id.as_str()),
+            ("assignment_id", self.assignment_id.as_str()),
+            ("symbol", self.symbol.as_str()),
+            ("strategy", self.strategy.as_str()),
+            ("detector_id", self.detector_id.as_str()),
+            ("detector_version", self.detector_version.as_str()),
+            ("parameter_digest", self.parameter_digest.as_str()),
+            ("context_hash", self.context_hash.as_str()),
+            ("source_epoch", self.source_epoch.as_str()),
+        ] {
+            if value.trim().is_empty() {
+                blockers.push(format!("action_arm_lineage_missing_{field}"));
+            }
+        }
+        if self.profile_version == 0 || self.source_cursor == 0 {
+            blockers.push("action_arm_lineage_missing_profile_version_or_source_cursor".to_owned());
+        }
+        if !self.risk_cap_usd.is_finite()
+            || self.risk_cap_usd <= 0.0
+            || !self.notional_cap_usd.is_finite()
+            || self.notional_cap_usd <= 0.0
+        {
+            blockers.push("action_arm_lineage_invalid_risk_or_notional_cap".to_owned());
+        }
+        if self.synthetic {
+            blockers.push("synthetic_action_arm_lineage_ineligible".to_owned());
+        }
+        if self.assigned_at_utc_ms > at_utc_ms
+            || self.expires_at_utc_ms.is_some_and(|expiry| at_utc_ms > expiry)
+        {
+            blockers.push("stale_or_future_action_arm_lineage".to_owned());
+        }
+        blockers
+    }
+}
+
 #[derive(Clone, Debug, Serialize)]
 struct PositionTrade {
     id: String,
@@ -139,6 +233,10 @@ struct PositionTrade {
     client_order_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     lifecycle: Option<CanonicalLifecycleLink>,
+    /// Optional exact action-arm attribution. Missing on legacy and unassigned
+    /// fills; never reconstructed from symbol, source or aggregate positions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    action_arm_lineage: Option<ActionArmLineageV1>,
     #[serde(default)]
     fee: f64,
     /// False when a legacy row omitted fee metadata; fee is then only a
@@ -215,6 +313,8 @@ struct PositionTradeWire {
     client_order_id: Option<String>,
     #[serde(default)]
     lifecycle: Option<CanonicalLifecycleLink>,
+    #[serde(default)]
+    action_arm_lineage: Option<ActionArmLineageV1>,
     fee: Option<f64>,
     fee_known: Option<bool>,
     fee_currency: Option<String>,
@@ -278,6 +378,7 @@ impl<'de> Deserialize<'de> for PositionTrade {
             parent_order_id: wire.parent_order_id,
             client_order_id: wire.client_order_id,
             lifecycle: wire.lifecycle,
+            action_arm_lineage: wire.action_arm_lineage,
             fee,
             fee_known,
             fee_currency,
@@ -290,6 +391,89 @@ impl<'de> Deserialize<'de> for PositionTrade {
             slippage: wire.slippage,
             slippage_bps: wire.slippage_bps,
         })
+    }
+}
+
+#[cfg(test)]
+mod action_arm_lineage_tests {
+    use super::*;
+
+    fn lineage() -> serde_json::Value {
+        serde_json::json!({
+            "schema_version":1,
+            "family":"rev_sfp",
+            "comparison_id":"comparison-7",
+            "arm_id":"candidate-a",
+            "arm_role":"candidate",
+            "action_sha256":"sha256:action-a",
+            "profile_id":"profile-3",
+            "profile_version":4,
+            "source_profile_hash":"sha256:profile",
+            "source_event_id":"strategy-event-9",
+            "source_insight_event_id":"insight-event-8",
+            "opportunity_id":"opportunity-2",
+            "opportunity_cluster_id":"cluster-1",
+            "assignment_id":"assignment-3",
+            "symbol":"BTC-USDT",
+            "strategy":"sfp-reclaim",
+            "detector_id":"REV-SFP",
+            "detector_version":"2",
+            "parameter_digest":"sha256:params",
+            "context_hash":"sha256:context",
+            "direction":"long",
+            "risk_cap_usd":25.0,
+            "notional_cap_usd":500.0,
+            "source_epoch":"scout-epoch-1",
+            "source_cursor":17,
+            "assigned_at_utc_ms":100,
+            "expires_at_utc_ms":1000,
+            "synthetic":false
+        })
+    }
+
+    #[test]
+    fn exact_action_arm_lineage_survives_fill_persistence_and_legacy_stays_unattributed() {
+        let mut value = serde_json::json!({
+            "id":"fill-1", "fill_id":"pm-fill:v1:epoch:1", "symbol":"BTC-USDT",
+            "side":"buy", "quantity":0.25, "execution_price":100.0, "timestamp":200,
+            "fee":0.1, "fee_known":true, "fee_currency":"USDT",
+            "paper_exchange_source_epoch":"paper-epoch-1", "paper_exchange_source_cursor":5,
+            "paper_exchange_execution_id":"paper-fill-1", "paper_exchange_source_complete":true,
+            "action_arm_lineage":lineage()
+        });
+        let linked: PositionTrade = serde_json::from_value(value.clone()).unwrap();
+        let persisted = serde_json::to_value(&linked).unwrap();
+        let restored: PositionTrade = serde_json::from_value(persisted.clone()).unwrap();
+        assert_eq!(
+            restored.action_arm_lineage.as_ref().map(|identity| identity.action_sha256.as_str()),
+            Some("sha256:action-a")
+        );
+        assert!(restored.fee_known);
+        assert_eq!(restored.paper_exchange_source_cursor, Some(5));
+        assert!(restored.action_arm_lineage.as_ref().unwrap().completeness_blockers(200).is_empty());
+
+        value.as_object_mut().unwrap().remove("action_arm_lineage");
+        let legacy: PositionTrade = serde_json::from_value(value).unwrap();
+        assert!(legacy.action_arm_lineage.is_none());
+        assert!(serde_json::to_value(legacy).unwrap().get("action_arm_lineage").is_none());
+    }
+
+    #[test]
+    fn action_arm_lineage_rejects_missing_identity_stale_assignment_and_synthetic_rows() {
+        let mut missing = lineage();
+        missing["action_sha256"] = serde_json::json!("");
+        let missing: ActionArmLineageV1 = serde_json::from_value(missing).unwrap();
+        assert!(missing.completeness_blockers(200).contains(&"action_arm_lineage_missing_action_sha256".to_owned()));
+
+        let mut stale = lineage();
+        stale["expires_at_utc_ms"] = serde_json::json!(150);
+        let stale: ActionArmLineageV1 = serde_json::from_value(stale).unwrap();
+        assert!(stale.completeness_blockers(200).contains(&"stale_or_future_action_arm_lineage".to_owned()));
+
+        let mut synthetic = lineage();
+        synthetic["synthetic"] = serde_json::json!(true);
+        let synthetic: ActionArmLineageV1 = serde_json::from_value(synthetic).unwrap();
+        assert!(synthetic.completeness_blockers(200).contains(&"synthetic_action_arm_lineage_ineligible".to_owned()));
     }
 }
 
@@ -606,6 +790,8 @@ struct RestingOrder {
     #[serde(default)]
     lifecycle: Option<CanonicalLifecycleLink>,
     #[serde(default)]
+    action_arm_lineage: Option<ActionArmLineageV1>,
+    #[serde(default)]
     reduce_only: bool,
     /// Actual Paper Exchange match-response observations. They describe the
     /// source book seen by the matcher, not queue priority or fillability.
@@ -805,6 +991,8 @@ struct BarrierOrder {
     client_order_id: Option<String>,
     #[serde(default)]
     lifecycle: Option<CanonicalLifecycleLink>,
+    #[serde(default)]
+    action_arm_lineage: Option<ActionArmLineageV1>,
     /// Durable request identity for monotonic trigger adjustments. Kept with
     /// the barrier row so retries remain idempotent across service restarts.
     #[serde(default)]
@@ -890,6 +1078,8 @@ struct NewOrder {
     client_order_id: Option<String>,
     #[serde(default)]
     lifecycle: Option<CanonicalLifecycleLink>,
+    #[serde(default)]
+    action_arm_lineage: Option<ActionArmLineageV1>,
     #[serde(default)]
     reduce_only: bool,
 }

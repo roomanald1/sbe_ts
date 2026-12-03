@@ -12,6 +12,100 @@ fn completed_stop_position_fill(
         && position_fully_closed
 }
 
+fn position_exit_trigger_evidence(
+    reason: &str,
+    response: &serde_json::Value,
+    fill_lineage: &serde_json::Value,
+    exit_decision_context: &serde_json::Value,
+    order_id: &str,
+) -> serde_json::Value {
+    if fill_lineage["complete"].as_bool() != Some(true) {
+        return serde_json::Value::Null;
+    }
+    let (Some(fill), Some(trigger_kind)) = (
+        fill_lineage["fills"]
+            .as_array()
+            .and_then(|fills| fills.first()),
+        match reason {
+            "stop-loss" => Some("stop"),
+            "trailing-stop" | "profit-protection" => Some("trailing_stop"),
+            "breakeven-protection" => Some("breakeven_stop"),
+            "take-profit" => Some("target"),
+            "research-regime-exit"
+                if exit_decision_context["signal_active"].as_bool() == Some(true)
+                    && exit_decision_context["opposing_signal_timestamp_ms"]
+                        .as_u64()
+                        .is_some()
+                    && exit_decision_context["strategy_worker_report_event_id"]
+                        .as_str()
+                        .is_some_and(|id| !id.trim().is_empty()) =>
+            {
+                Some("signal")
+            }
+            "emergency" | "emergency-close" => Some("emergency"),
+            _ => None,
+        },
+    ) else {
+        return serde_json::Value::Null;
+    };
+    let Some(source_record_id) = fill["pm_trade_id"]
+        .as_str()
+        .filter(|id| !id.trim().is_empty())
+    else {
+        return serde_json::Value::Null;
+    };
+    let Some(fill_id) = fill["fill_id"].as_str() else {
+        return serde_json::Value::Null;
+    };
+    let Some((source_epoch, source_cursor)) = fill_id
+        .strip_prefix("pm-fill:v1:")
+        .and_then(|identity| identity.split_once(':'))
+        .and_then(|(epoch, sequence)| {
+            let cursor = sequence.parse::<u64>().ok()?;
+            (!epoch.trim().is_empty() && cursor > 0).then_some((epoch, cursor))
+        })
+    else {
+        return serde_json::Value::Null;
+    };
+    let trigger_timestamp_ms = if trigger_kind == "signal" {
+        exit_decision_context["opposing_signal_timestamp_ms"]
+            .as_u64()
+            .filter(|timestamp| *timestamp > 0)
+    } else {
+        fill["timestamp_ms"]
+            .as_u64()
+            .filter(|timestamp| *timestamp > 0)
+    };
+    let Some(trigger_timestamp_ms) = trigger_timestamp_ms else {
+        return serde_json::Value::Null;
+    };
+    let mut evidence = serde_json::json!({
+        "trigger_kind": trigger_kind,
+        "trigger_timestamp_ms": trigger_timestamp_ms,
+        "source_record_id": source_record_id,
+        "barrier_order_id": order_id,
+        "source_lineage": {
+            "source_system": "position_management",
+            "source_epoch": source_epoch,
+            "source_cursor": source_cursor,
+            "source_record_id": source_record_id,
+        },
+    });
+    if trigger_kind == "signal" {
+        evidence["trigger_source_record_id"] =
+            exit_decision_context["strategy_worker_report_event_id"].clone();
+        evidence["trigger_source_system"] = serde_json::json!("strategy");
+    }
+    if response["filled_quantity"]
+        .as_f64()
+        .is_none_or(|filled| !filled.is_finite() || filled <= 0.0)
+    {
+        serde_json::Value::Null
+    } else {
+        evidence
+    }
+}
+
 async fn submit_position_exit_order(
     state: &AutoTraderState,
     symbol: String,
@@ -26,6 +120,11 @@ async fn submit_position_exit_order(
     timestamp: u64,
     exit_decision_context: serde_json::Value,
 ) -> Result<Option<CycleResult>, (StatusCode, String)> {
+    let canonical_strategy_key = position
+        .strategy
+        .as_deref()
+        .unwrap_or_else(|| canonical_strategy_from_position_key(&strategy_key))
+        .to_owned();
     let is_long = position.quantity > 0.0;
     let passive_profit_exit =
         position.exploratory && matches!(reason, "take-profit" | "profit-protection");
@@ -83,7 +182,7 @@ async fn submit_position_exit_order(
     let notional = quantity * (bid + (ask - bid) * 0.5);
     let exit_client_order_id = timestamp.to_string();
     let submit_started = Instant::now();
-    let response = match submit_configured_order(
+    let mut response = match submit_configured_order(
         &symbol,
         side,
         quantity,
@@ -99,6 +198,10 @@ async fn submit_position_exit_order(
         exit_client_order_id.clone(),
         true,
         lifecycle_identity.as_ref(),
+        position
+            .executable_entry_context
+            .as_ref()
+            .and_then(|context| context.get("action_arm_lineage").cloned()),
     )
     .await
     {
@@ -120,6 +223,14 @@ async fn submit_position_exit_order(
     let expected_client_order_id = Some(exit_client_order_id.as_str());
     let exit_fill_evidence =
         exit_fill_lineage_evidence(&response, expected_client_order_id, &symbol, side);
+    let exit_trigger_evidence = position_exit_trigger_evidence(
+        reason,
+        &response,
+        &exit_fill_evidence,
+        &exit_decision_context,
+        &exit_client_order_id,
+    );
+    response["exit_trigger_evidence"] = exit_trigger_evidence;
     let exit_fill_contract_complete = exit_fill_evidence["complete"].as_bool() == Some(true);
     let canonical_lifecycle_identity = position
         .lifecycle_identity
@@ -192,10 +303,10 @@ async fn submit_position_exit_order(
                 reason,
                 false,
                 None,
-                None,
-                None,
-                None,
-                None,
+                position.entry_decision_id.as_deref(),
+                position.strategy_decision.as_ref(),
+                position.stop_loss_percent,
+                position.take_profit_percent,
             );
         }
     }
@@ -212,7 +323,7 @@ async fn submit_position_exit_order(
             post_stop_cooldown_started = record_post_stop_reentry_cooldown(
                 &mut settings,
                 &symbol,
-                &strategy_key,
+                &canonical_strategy_key,
                 &position,
                 state.now_ms(),
             );
@@ -226,7 +337,7 @@ async fn submit_position_exit_order(
             mark_symbol_entry_floor_lift(
                 &mut settings,
                 &symbol,
-                &strategy_key,
+                &canonical_strategy_key,
                 position.realized_pnl + strategy_realized_pnl,
             );
         }
@@ -452,6 +563,92 @@ async fn submit_position_exit_order(
 #[cfg(test)]
 mod position_exit_order_tests {
     use super::*;
+
+    fn fill_lineage(complete: bool) -> serde_json::Value {
+        serde_json::json!({
+            "complete": complete,
+            "fills": [{
+                "pm_trade_id":"pm-row-10",
+                "fill_id":"pm-fill:v1:pm-epoch-2:10",
+                "timestamp_ms":1500
+            }]
+        })
+    }
+
+    #[test]
+    fn exit_trigger_evidence_types_source_backed_stop_target_and_signal() {
+        let response = serde_json::json!({"filled_quantity":1.0});
+        let lineage = fill_lineage(true);
+        let context = serde_json::json!({
+            "signal_active":true,
+            "opposing_signal_timestamp_ms":1400,
+            "strategy_worker_report_event_id":"worker-event-4"
+        });
+        let stop = position_exit_trigger_evidence(
+            "trailing-stop",
+            &response,
+            &lineage,
+            &context,
+            "order-1",
+        );
+        assert_eq!(stop["trigger_kind"], "trailing_stop");
+        assert_eq!(stop["trigger_timestamp_ms"], 1500);
+        assert_eq!(stop["barrier_order_id"], "order-1");
+        assert_eq!(stop["source_lineage"]["source_cursor"], 10);
+
+        let target =
+            position_exit_trigger_evidence("take-profit", &response, &lineage, &context, "order-2");
+        assert_eq!(target["trigger_kind"], "target");
+
+        let signal = position_exit_trigger_evidence(
+            "research-regime-exit",
+            &response,
+            &lineage,
+            &context,
+            "order-3",
+        );
+        assert_eq!(signal["trigger_kind"], "signal");
+        assert_eq!(signal["trigger_timestamp_ms"], 1400);
+        assert_eq!(signal["trigger_source_record_id"], "worker-event-4");
+    }
+
+    #[test]
+    fn exit_trigger_evidence_requires_complete_fill_and_exact_signal_source() {
+        let response = serde_json::json!({"filled_quantity":0.5});
+        let context = serde_json::json!({"signal_active":true});
+        assert_eq!(
+            position_exit_trigger_evidence(
+                "stop-loss",
+                &response,
+                &fill_lineage(false),
+                &context,
+                "order-1"
+            ),
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            position_exit_trigger_evidence(
+                "research-regime-exit",
+                &response,
+                &fill_lineage(true),
+                &context,
+                "order-1"
+            ),
+            serde_json::Value::Null
+        );
+        let mut malformed = fill_lineage(true);
+        malformed["fills"][0]["fill_id"] = serde_json::json!("untrusted-id");
+        assert_eq!(
+            position_exit_trigger_evidence(
+                "take-profit",
+                &response,
+                &malformed,
+                &context,
+                "order-1"
+            ),
+            serde_json::Value::Null
+        );
+    }
 
     #[test]
     fn position_exit_order_preserves_strategy_and_entry_decision() {

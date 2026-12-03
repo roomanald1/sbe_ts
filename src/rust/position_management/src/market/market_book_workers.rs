@@ -213,6 +213,7 @@ async fn barrier_order_loop(store: Arc<PositionStore>) {
                     source: claimed.source.clone(),
                     client_order_id: Some(claimed.id.clone()),
                     lifecycle: claimed.lifecycle.clone(),
+                    action_arm_lineage: claimed.action_arm_lineage.clone(),
                     reduce_only: claimed.source == "auto"
                         && claimed
                             .parent_order_id

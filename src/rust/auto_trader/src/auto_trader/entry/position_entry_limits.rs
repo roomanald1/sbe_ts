@@ -120,6 +120,36 @@ fn record_post_stop_reentry_cooldown(
         .and_then(serde_json::Value::as_str)
         .filter(|value| !value.is_empty())
         .map(str::to_owned);
+    let scout_assignment = decision
+        .and_then(|value| value.get("scout_execution_assignment"))
+        .or_else(|| {
+            position
+                .executable_entry_context
+                .as_ref()
+                .and_then(|value| value.get("scout_execution_assignment"))
+        });
+    let scout_family_id = scout_assignment
+        .and_then(|value| value["familyId"].as_str())
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned);
+    let scout_comparison_id = scout_assignment
+        .and_then(|value| value["comparisonId"].as_str())
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned);
+    let scout_source_insight_event_id = scout_assignment
+        .and_then(|value| value["sourceInsightEventId"].as_str())
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned);
+    let scout_opportunity_cluster_id = scout_assignment
+        .and_then(|value| value["opportunityClusterId"].as_str())
+        .filter(|value| !value.trim().is_empty())
+        .map(str::to_owned);
+    let scout_arm_role = scout_assignment
+        .and_then(|value| value["armRole"].as_str())
+        .filter(|value| matches!(*value, "baseline" | "candidate"))
+        .map(str::to_owned);
+    let scout_assignment_expires_at_ms = scout_assignment
+        .and_then(|value| value["expiresAtMs"].as_u64());
     let stopped_episode_id = decision
         .and_then(|value| value.get("live_worker_episode_id"))
         .and_then(serde_json::Value::as_str)
@@ -152,6 +182,12 @@ fn record_post_stop_reentry_cooldown(
             event_identity_version,
             stopped_event_id,
             stopped_episode_id,
+            scout_family_id,
+            scout_comparison_id,
+            scout_source_insight_event_id,
+            scout_opportunity_cluster_id,
+            scout_arm_role,
+            scout_assignment_expires_at_ms,
             episode_reset_generation,
             episode_reset_required: event_identity_version
                 == strategy::LIVE_STRATEGY_EVENT_ID_VERSION,
@@ -180,6 +216,36 @@ fn post_stop_reentry_block_reason(
     let cooldown = settings
         .post_stop_reentry_cooldowns
         .get(&post_stop_reentry_key(&signal.symbol, strategy_name))?;
+    let decision = signal.strategy_decision.as_ref();
+    let assignment = decision.and_then(|value| value.get("scout_execution_assignment"));
+    let paired_counterpart_assignment = assignment.is_some_and(|assignment| {
+        let source_event = assignment["sourceInsightEventId"].as_str();
+        let role = assignment["armRole"].as_str();
+        cooldown.scout_family_id.as_deref().is_some_and(|value| {
+            assignment["familyId"].as_str() == Some(value)
+        }) && cooldown.scout_comparison_id.as_deref().is_some_and(|value| {
+            assignment["comparisonId"].as_str() == Some(value)
+        }) && cooldown
+            .scout_opportunity_cluster_id
+            .as_deref()
+            .is_some_and(|value| assignment["opportunityClusterId"].as_str() == Some(value))
+            && cooldown.scout_arm_role.as_deref().is_some_and(|stopped_role| {
+                matches!(role, Some("baseline" | "candidate")) && role != Some(stopped_role)
+            })
+            && source_event.is_some_and(|event_id| {
+                cooldown.scout_source_insight_event_id.as_deref() == Some(event_id)
+            })
+            && cooldown.scout_assignment_expires_at_ms.is_some_and(|expiry| {
+                assignment["expiresAtMs"].as_u64() == Some(expiry) && expiry > now_ms
+            })
+    });
+    // A validated opposite arm in the same live Scout comparison has its own
+    // reserved family risk budget and is not a re-entry of the stopped arm.
+    // This narrow exception permits paired evidence while the ordinary
+    // symbol/strategy cooldown continues to block all unrelated entries.
+    if paired_counterpart_assignment {
+        return None;
+    }
     if now_ms < cooldown.cooldown_until_ms {
         return Some(format!(
             "Post-stop re-entry cooldown active for {} / {} / {}",
@@ -188,7 +254,6 @@ fn post_stop_reentry_block_reason(
             cooldown.profile_id.as_deref().unwrap_or("unknown profile")
         ));
     }
-    let decision = signal.strategy_decision.as_ref();
     let identity_version = decision
         .and_then(|value| value.get("live_worker_event_identity_version"))
         .and_then(serde_json::Value::as_u64)
@@ -360,6 +425,12 @@ mod post_stop_reentry_cooldown_tests {
                 event_identity_version: strategy::LIVE_STRATEGY_EVENT_ID_VERSION,
                 stopped_event_id: Some("stop-event".into()),
                 stopped_episode_id: Some("stop-episode".into()),
+                scout_family_id: None,
+                scout_comparison_id: None,
+                scout_source_insight_event_id: None,
+                scout_opportunity_cluster_id: None,
+                scout_arm_role: None,
+                scout_assignment_expires_at_ms: None,
                 episode_reset_generation: None,
                 episode_reset_required: false,
             },

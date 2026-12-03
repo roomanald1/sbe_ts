@@ -25,8 +25,7 @@ struct AutoTraderState {
     price_path_sampler_last_error: Arc<Mutex<Option<String>>>,
     settings_persist_notify: Arc<Notify>,
     settings_persist_write_lock: Arc<Mutex<()>>,
-    entry_diagnostic_history_last_checkpoint_requested_at:
-        Arc<std::sync::Mutex<Option<Instant>>>,
+    entry_diagnostic_history_last_checkpoint_requested_at: Arc<std::sync::Mutex<Option<Instant>>>,
     /// Mutation generation acknowledged by a serialized SQLite snapshot.
     settings_persist_revision: Arc<AtomicU64>,
     settings_persist_durable_revision: Arc<AtomicU64>,
@@ -857,6 +856,14 @@ struct TraderPosition {
     /// This is provenance, not a second execution policy.
     #[serde(default)]
     exit_parameter_provenance: Option<serde_json::Value>,
+    /// Decision-time executable quote/depth and exact arm identity retained
+    /// until the authoritative trade outcome is sent to Learning.
+    #[serde(default)]
+    executable_entry_context: Option<serde_json::Value>,
+    /// Stable internal lot key for an exploratory Scout arm. The public
+    /// `strategy` field remains the canonical strategy/profile identity.
+    #[serde(default)]
+    scout_arm_position_key: Option<String>,
     #[serde(default)]
     take_profit_deferred_at_ms: Option<u64>,
     #[serde(default, alias = "scout_profit_peak_return_percent")]
@@ -929,6 +936,43 @@ struct TraderPosition {
     #[serde(default)]
     entry_timestamp_ms: u64,
 }
+
+fn scout_assignment_for_signal(signal: &Signal) -> Option<ScoutExecutionAssignment> {
+    serde_json::from_value(
+        signal
+            .strategy_decision
+            .as_ref()?
+            .get("scout_execution_assignment")?
+            .clone(),
+    )
+    .ok()
+}
+
+fn strategy_position_key(
+    strategy: &str,
+    assignment: Option<&ScoutExecutionAssignment>,
+) -> String {
+    let Some(assignment) = assignment else {
+        return strategy.to_owned();
+    };
+    let identity = serde_json::to_vec(&(
+        assignment.opportunity_cluster_id.as_str(),
+        assignment.comparison_id.as_str(),
+        assignment.arm_id.as_str(),
+    ))
+    .unwrap_or_default();
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(identity);
+    format!("{strategy}::scout-arm:v1:{:x}", digest)
+}
+
+fn canonical_strategy_from_position_key(position_key: &str) -> &str {
+    position_key
+        .split_once("::scout-arm:v1:")
+        .map(|(strategy, _)| strategy)
+        .unwrap_or(position_key)
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct InitialRiskReference {
     schema_version: u16,
@@ -998,6 +1042,10 @@ struct PositionEntryFillLink {
     paper_exchange_fee_order_class: Option<String>,
     #[serde(default)]
     paper_exchange_fee_schedule_evidence: Option<serde_json::Value>,
+    /// Exact same-fill Paper Exchange FX receipt retained for Learning's
+    /// after-cost quote-currency conversion checks.
+    #[serde(default)]
+    paper_exchange_fx_evidence: Option<serde_json::Value>,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct TradePriceSample {

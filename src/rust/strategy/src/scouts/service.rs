@@ -3963,6 +3963,7 @@ fn outcome_event(outcome: &ScoutOutcomeRequest, tested: &BTreeMap<String, f64>) 
         structure_attribution: outcome.structure_attribution.clone(),
         structure_policy_reference: outcome.structure_policy_reference.clone(),
         structure_evidence_disposition: outcome.structure_evidence_disposition.clone(),
+        executable_arm_evidence: outcome.executable_arm_evidence.clone(),
         profile_id: strategies::profile_id(profile_symbol, &outcome.strategy, &parameters),
         parameters,
         baseline_parameters: BTreeMap::new(),
@@ -4117,6 +4118,7 @@ fn paired_event(
         structure_attribution: variant.structure_attribution.clone(),
         structure_policy_reference: variant.structure_policy_reference.clone(),
         structure_evidence_disposition: variant.structure_evidence_disposition.clone(),
+        executable_arm_evidence: variant.executable_arm_evidence.clone(),
         profile_id: strategies::profile_id(profile_symbol, &variant.strategy, &parameters),
         parameters,
         baseline_parameters,
@@ -4204,6 +4206,7 @@ mod structure_attribution_pair_tests {
             structure_attribution: Some(attribution),
             structure_policy_reference: None,
             structure_evidence_disposition: Some("untested".into()),
+            executable_arm_evidence: None,
             horizon_seconds: Some(60),
             strategy_parameters: BTreeMap::from([("minimum_momentum".into(), 0.5)]),
             exit_scenario: "horizon-60".into(),
@@ -6060,6 +6063,443 @@ mod scout_outbox_disposition_tests {
         let logged = scout_outbox_log_event_id(&event_id);
         assert!(!logged.chars().any(char::is_control));
         assert_eq!(logged.chars().count(), SCOUT_OUTBOX_LOG_EVENT_ID_CHARS);
+    }
+}
+
+#[cfg(test)]
+mod rev_sfp_assignment_delivery_tests {
+    // The local responder verifies Strategy's production RSocket route
+    // envelope and receipt persistence only. It always returns no_order;
+    // Paper/PM execution is exercised by the composed AutoTrader lifecycle.
+    use super::*;
+    use axum::{body::to_bytes, http::Request};
+    use rsocket_rust::{prelude::*, utils::EchoRSocket};
+    use rsocket_rust_transport_websocket::WebsocketServerTransport;
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+    use tower::ServiceExt;
+
+    static AUTO_TRADER_ENDPOINT_ENV_LOCK: Mutex<()> = Mutex::new(());
+
+    struct AutoTraderEndpointOverride(Option<std::ffi::OsString>);
+
+    impl AutoTraderEndpointOverride {
+        fn set(url: &str) -> Self {
+            let previous = std::env::var_os("AUTO_TRADER_RSOCKET_URL");
+            // Environment mutation is isolated to this integration test and
+            // guarded because the production route reads this variable.
+            unsafe { std::env::set_var("AUTO_TRADER_RSOCKET_URL", url) };
+            Self(previous)
+        }
+    }
+
+    impl Drop for AutoTraderEndpointOverride {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(previous) => unsafe {
+                    std::env::set_var("AUTO_TRADER_RSOCKET_URL", previous)
+                },
+                None => unsafe { std::env::remove_var("AUTO_TRADER_RSOCKET_URL") },
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct AutoTraderAssignmentResponder {
+        assignments: Arc<Mutex<Vec<strategies::ScoutCoordinatorRouteCommand>>>,
+    }
+
+    #[rsocket_rust::async_trait]
+    impl RSocket for AutoTraderAssignmentResponder {
+        async fn metadata_push(&self, _request: Payload) -> rsocket_rust::Result<()> {
+            anyhow::bail!("test AutoTrader endpoint requires request-response")
+        }
+
+        async fn fire_and_forget(&self, _request: Payload) -> rsocket_rust::Result<()> {
+            anyhow::bail!("test AutoTrader endpoint requires request-response")
+        }
+
+        async fn request_response(
+            &self,
+            request: Payload,
+        ) -> rsocket_rust::Result<Option<Payload>> {
+            let envelope: strategies::ScoutCoordinatorRequest = serde_json::from_slice(
+                request.data().expect("Strategy route sends request data"),
+            )
+            .expect("Strategy route sends the typed Scout coordinator envelope");
+            let strategies::ScoutCoordinatorRequest::WorkerRoute(command) = envelope else {
+                anyhow::bail!("expected Strategy service worker-route command")
+            };
+            if command.path == "/internal/scout-execution-assignment"
+                && command.payload["sourceInsightEventId"]
+                    == "insights:event-revsfp-integration"
+            {
+                self.assignments
+                    .lock()
+                    .expect("test assignment sink mutex")
+                    .push(command.clone());
+            }
+            let receipt_body = if command.path == "/internal/scout-execution-assignment" {
+                json!({
+                    "request_id": command.request_id.clone(),
+                    "disposition": "no_order",
+                    "reason": "local delivery endpoint records assignments without Paper execution",
+                    "source_insight_event_id": command.payload["sourceInsightEventId"],
+                    "opportunity_cluster_id": command.payload["opportunityClusterId"],
+                    "family_id": command.payload["familyId"],
+                    "comparison_id": command.payload["comparisonId"],
+                    "paired_action_sha256": command.payload["pairedActionSha256"],
+                    "arm_id": command.payload["armId"],
+                    "arm_role": command.payload["armRole"],
+                    "profile_id": command.payload["profileId"],
+                    "profile_version": command.payload["profileVersion"],
+                    "decision_time_ms": command.payload["decisionTimeMs"],
+                    "action": command.payload["action"],
+                    "reserved_notional_usd": 0.0,
+                    "reserved_stop_risk_usd": 0.0
+                })
+            } else {
+                json!({})
+            };
+            let response = strategies::ScoutCoordinatorResponse::WorkerRoute(
+                strategies::ScoutCoordinatorRouteResult {
+                    request_id: command.request_id,
+                    status: 200,
+                    body: receipt_body,
+                },
+            );
+            Ok(Some(
+                Payload::builder()
+                    .set_data(serde_json::to_vec(&response).expect("serialize route response"))
+                    .build(),
+            ))
+        }
+
+        fn request_stream(
+            &self,
+            _request: Payload,
+        ) -> Flux<rsocket_rust::Result<Payload>> {
+            Box::pin(futures_util::stream::empty())
+        }
+
+        fn request_channel(
+            &self,
+            requests: Flux<rsocket_rust::Result<Payload>>,
+        ) -> Flux<rsocket_rust::Result<Payload>> {
+            requests
+        }
+    }
+
+    fn source_rev_sfp_audit(now_ms: u64) -> serde_json::Value {
+        let parameters = BTreeMap::from([("lookback_bars".to_owned(), 20.0)]);
+        let parameters_hash = strategies::StructureAttribution::parameters_sha256_for(&parameters);
+        let parameters_hash = parameters_hash.strip_prefix("sha256:").unwrap().to_owned();
+        let projection = strategies::StructureReversalProjection {
+            detector_id: "REV-SFP:v1".into(),
+            result: "match".into(),
+            direction: Some("bullish".into()),
+            timeframe_ms: 60_000,
+            availability: "available".into(),
+            market_stream_status: "continuous".into(),
+            volume_status: "complete".into(),
+            observed_at_ms: Some(now_ms),
+            level: Some(100.0),
+            sweep_extreme: Some(99.0),
+            target_level: Some(102.0),
+            atr_at_sweep: Some(2.0),
+            penetration_atr: Some(0.2),
+            occurred_at_ms: Some(now_ms.saturating_sub(3_000)),
+            detected_at_ms: Some(now_ms.saturating_sub(2_000)),
+            confirmed_at_ms: Some(now_ms.saturating_sub(1_000)),
+            expiry_at_ms: Some(now_ms.saturating_add(60_000)),
+            confirmation_bars: Some(2),
+            opportunity_cluster_id: Some("op1-0123456789abcdef0123456789abcdef".into()),
+            catalogue_id: Some("REV-SFP".into()),
+            opportunity_identity_version: Some(1),
+            detector_version: Some("REV-SFP:v1".into()),
+            variant_id: Some("reclaim-close".into()),
+            parameters_sha256: Some(parameters_hash),
+            parameters: Some(parameters),
+            ..strategies::StructureReversalProjection::default()
+        };
+        let mut source_signal = strategies::Signal {
+            symbol: "BTC-USDT".into(),
+            direction: "bullish".into(),
+            timestamp: now_ms,
+            strategy_candidate: true,
+            strategy: Some("live-momentum".into()),
+            candle_reversals: vec![projection],
+            ..strategies::Signal::default()
+        };
+        source_signal.strategy_decision = Some(json!({
+            "source_insight_event_id":"insights:event-revsfp-integration",
+            "learning_profile_id":"profile-btc-live-v4",
+            "learning_profile_version":4,
+            "strategy_parameters":{"minimum_momentum":0.5}
+        }));
+        let mut audit = serde_json::to_value(source_signal).expect("serialize source signal");
+        audit["decision_id"] = json!("decision-revsfp-integration");
+        audit["source_insight_event_id"] = json!("insights:event-revsfp-integration");
+        audit["source_learning_profile_id"] = json!("profile-btc-live-v4");
+        audit["source_learning_profile_version"] = json!(4);
+        audit["scout_exit_scenario"] = json!("strategy");
+        audit["scout_entry_ask"] = json!(100.0);
+        audit["scout_notional_usd"] = json!(100.0);
+        audit["stop_loss_percent"] = json!(2.0);
+        audit["take_profit_percent"] = json!(5.0);
+        audit
+    }
+
+    fn plan(request_id: &str, group_id: &str, now_ms: u64, audit: serde_json::Value) -> ScoutPlanRequest {
+        ScoutPlanRequest {
+            request_id: request_id.into(),
+            now_ms,
+            max_active_batches: 5,
+            max_active_variants_per_profile: 2,
+            legacy_cooldowns: BTreeMap::new(),
+            legacy_comparisons: Vec::new(),
+            candidates: vec![ScoutPlanCandidate {
+                generate_group_id: false,
+                sample_group_id: group_id.into(),
+                cooldown_key: format!("daily|{group_id}"),
+                profile_key: "profile-btc-live-v4".into(),
+                eligible: true,
+                parameter_variant: false,
+                cooldown_ms: 300_000,
+                audit_plans: vec![audit],
+                audit_templates: Vec::new(),
+                sample_payload: None,
+                daily_policy: None,
+                live_policy: None,
+            }],
+        }
+    }
+
+    async fn post_scout_plan(
+        router: &axum::Router,
+        request: &ScoutPlanRequest,
+    ) -> ScoutPlanResponse {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/scout-plan")
+                    .header("content-type", "application/json")
+                    .body(axum::body::Body::from(
+                        serde_json::to_vec(request).expect("serialize Scout plan request"),
+                    ))
+                    .expect("build production Scout route request"),
+            )
+            .await
+            .expect("production Scout route responds");
+        assert_eq!(response.status(), StatusCode::OK);
+        let body = to_bytes(response.into_body(), 2_000_000)
+            .await
+            .expect("read Scout plan response body");
+        serde_json::from_slice(&body).expect("deserialize Scout plan response")
+    }
+
+    #[tokio::test]
+    async fn production_scout_plan_delivers_and_persists_exact_rev_sfp_assignment_receipts() {
+        let _environment_lock = AUTO_TRADER_ENDPOINT_ENV_LOCK
+            .lock()
+            .expect("AutoTrader endpoint environment lock");
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local AutoTrader route endpoint");
+        let address = listener.local_addr().expect("local endpoint address");
+        drop(listener);
+
+        let assignments = Arc::new(Mutex::new(Vec::new()));
+        let responder = AutoTraderAssignmentResponder {
+            assignments: Arc::clone(&assignments),
+        };
+        let server = RSocketFactory::receive()
+            .transport(WebsocketServerTransport::from(address.to_string()))
+            .acceptor(Box::new(move |_setup, _socket| {
+                Ok(Box::new(responder.clone()))
+            }))
+            .serve();
+        let server_task = tokio::spawn(async move { server.await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let endpoint = format!("ws://{address}");
+        let _endpoint_override = AutoTraderEndpointOverride::set(&endpoint);
+        let state_path = std::env::temp_dir().join(format!(
+            "strategy-revsfp-delivery-{}-{}.sqlite",
+            std::process::id(),
+            scout_now_ms()
+        ));
+        let _ = std::fs::remove_file(&state_path);
+        let router = strategy_worker_router(strategies::Strategy::LiveMomentum, state_path.clone());
+        let now_ms = scout_now_ms();
+        let audit = source_rev_sfp_audit(now_ms);
+        let first_plan = plan(
+            "rev-sfp-plan-1",
+            "rev-sfp-integration-group-1",
+            now_ms,
+            audit.clone(),
+        );
+        let first_response = post_scout_plan(&router, &first_plan).await;
+        assert_eq!(first_response.audits.len(), 1);
+        assert_eq!(
+            first_response.audits[0]["source_insight_event_id"],
+            "insights:event-revsfp-integration"
+        );
+
+        let first_assignments = assignments
+            .lock()
+            .expect("test assignment sink mutex")
+            .iter()
+            .filter(|command| command.path == "/internal/scout-execution-assignment")
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(first_assignments.len(), 9);
+        assert!(first_assignments.iter().all(|command| {
+            matches!(command.method, strategies::ScoutWorkerHttpMethod::Post)
+                && command.strategy.is_none()
+                && command.payload["requestId"] == command.request_id
+        }));
+        let payloads = first_assignments
+            .iter()
+            .map(|command| command.payload.clone())
+            .collect::<Vec<_>>();
+        let request_ids = first_assignments
+            .iter()
+            .map(|command| command.request_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(request_ids.len(), first_assignments.len());
+
+        let exact_plan_retry = post_scout_plan(&router, &first_plan).await;
+        assert_eq!(exact_plan_retry.selected_groups, first_response.selected_groups);
+        assert_eq!(
+            assignments
+                .lock()
+                .expect("test assignment sink mutex")
+                .iter()
+                .filter(|command| command.path == "/internal/scout-execution-assignment")
+                .count(),
+            first_assignments.len(),
+            "durable plan retry must not duplicate assignment delivery"
+        );
+        let roles = payloads
+            .iter()
+            .fold(BTreeMap::<String, usize>::new(), |mut roles, payload| {
+                *roles
+                    .entry(payload["armRole"].as_str().unwrap().to_owned())
+                    .or_default() += 1;
+                roles
+            });
+        assert_eq!(roles.get("baseline"), Some(&2));
+        assert_eq!(roles.get("candidate"), Some(&2));
+        assert_eq!(roles.get("abstention"), Some(&2));
+        assert_eq!(roles.get("untested"), Some(&3));
+        let mut candidate_stop_buffers = payloads
+            .iter()
+            .filter(|payload| payload["armRole"] == "candidate")
+            .map(|payload| payload["action"]["stop_buffer_atr"].as_f64().unwrap())
+            .collect::<Vec<_>>();
+        candidate_stop_buffers.sort_by(f64::total_cmp);
+        assert_eq!(candidate_stop_buffers, vec![0.05, 0.10]);
+
+        let family_ids = payloads
+            .iter()
+            .map(|payload| payload["familyId"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(family_ids.len(), 1);
+        let comparisons = payloads
+            .iter()
+            .filter(|payload| matches!(payload["armRole"].as_str(), Some("candidate")))
+            .map(|payload| payload["comparisonId"].as_str().unwrap())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(comparisons.len(), 2);
+        for payload in &payloads {
+            assert_eq!(payload["sourceInsightEventId"], "insights:event-revsfp-integration");
+            assert_eq!(payload["opportunityClusterId"], "op1-0123456789abcdef0123456789abcdef");
+            assert_eq!(payload["profileId"], "profile-btc-live-v4");
+            assert_eq!(payload["profileVersion"], 4);
+            assert_eq!(payload["decisionTimeMs"], now_ms);
+            assert_eq!(
+                payload["sourceSignal"]["strategy_decision"]["source_insight_event_id"],
+                "insights:event-revsfp-integration"
+            );
+        }
+        for comparison_id in comparisons {
+            let pair = payloads
+                .iter()
+                .filter(|payload| payload["comparisonId"] == comparison_id)
+                .collect::<Vec<_>>();
+            assert_eq!(pair.len(), 3);
+            let baseline = pair.iter().find(|payload| payload["armRole"] == "baseline").unwrap();
+            let candidate = pair.iter().find(|payload| payload["armRole"] == "candidate").unwrap();
+            let abstention = pair.iter().find(|payload| payload["armRole"] == "abstention").unwrap();
+            assert_eq!(baseline["action"]["kind"], "baseline");
+            assert_eq!(candidate["action"]["kind"], "structural");
+            assert_eq!(abstention["action"]["kind"], "abstention");
+            assert_eq!(candidate["pairedActionSha256"], candidate["action"]["action_sha256"]);
+            assert_eq!(baseline["pairedActionSha256"], candidate["pairedActionSha256"]);
+            assert_eq!(abstention["pairedActionSha256"], candidate["pairedActionSha256"]);
+            assert_eq!(abstention["comparisonId"], candidate["comparisonId"]);
+            assert_ne!(abstention["armId"], candidate["armId"]);
+            assert_eq!(abstention["armNotionalCapUsd"], 0.0);
+            assert_eq!(abstention["armStopRiskCapUsd"], 0.0);
+        }
+
+        let _retry_response = post_scout_plan(
+            &router,
+            &plan("rev-sfp-plan-2", "rev-sfp-integration-group-2", now_ms, audit),
+        )
+        .await;
+        let repeated_assignments = assignments
+            .lock()
+            .expect("test assignment sink mutex")
+            .iter()
+            .filter(|command| command.path == "/internal/scout-execution-assignment")
+            .cloned()
+            .collect::<Vec<_>>();
+        assert_eq!(repeated_assignments.len(), first_assignments.len() * 2);
+        assert_eq!(
+            repeated_assignments[first_assignments.len()..]
+                .iter()
+                .map(|command| (&command.request_id, &command.payload))
+                .collect::<Vec<_>>(),
+            first_assignments
+                .iter()
+                .map(|command| (&command.request_id, &command.payload))
+                .collect::<Vec<_>>()
+        );
+
+        let persisted = load_scout_record::<serde_json::Value>(
+            &state_path,
+            "scout_instances",
+            "decision-revsfp-integration",
+        )
+        .expect("load persisted Scout instance")
+        .expect("Scout instance is durable");
+        let receipts = persisted["scout_execution_assignment_receipts"]
+            .as_array()
+            .expect("Strategy persisted assignment receipts");
+        assert_eq!(receipts.len(), 9);
+        assert!(receipts.iter().all(|record| {
+            record["receipt"]["disposition"] == "no_order"
+                && record["receipt"]["reserved_notional_usd"] == 0.0
+                && record["receipt"]["reserved_stop_risk_usd"] == 0.0
+                && record["receipt"]["source_insight_event_id"]
+                    == "insights:event-revsfp-integration"
+        }));
+        for record in receipts {
+            let matching = payloads
+                .iter()
+                .find(|payload| payload["requestId"] == record["receipt"]["request_id"])
+                .expect("persisted receipt belongs to one delivered assignment");
+            assert_eq!(&record["assignment"], matching);
+        }
+
+        server_task.abort();
+        let _ = std::fs::remove_file(&state_path);
+        let _ = std::fs::remove_file(state_path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(state_path.with_extension("sqlite-shm"));
     }
 }
 

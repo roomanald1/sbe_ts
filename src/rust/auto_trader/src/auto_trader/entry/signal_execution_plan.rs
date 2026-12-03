@@ -1677,6 +1677,161 @@ struct RevSfpPolicyResolution {
     audit: serde_json::Value,
 }
 
+fn scout_exploratory_structural_overlay(
+    signal: &Signal,
+    strategy: Option<Strategy>,
+    entry_reference_price: f64,
+    executable_entry_reference_price: f64,
+    now_ms: u64,
+) -> Result<Option<RevSfpEntryOverlay>, String> {
+    let Some(assignment) = scout_assignment_for_signal(signal) else {
+        return Ok(None);
+    };
+    validate_scout_execution_assignment(&assignment, now_ms)?;
+    if assignment.expires_at_ms < now_ms
+        || signal.timestamp > assignment.decision_time_ms
+        || assignment.decision_time_ms > now_ms
+        || assignment.opportunity_cluster_id != assignment.attribution.opportunity_cluster_id
+        || assignment.attribution.catalogue_id != "REV-SFP"
+        || assignment.attribution.context.is_none()
+    {
+        return Err("Scout structural assignment identity is stale or incomplete".into());
+    }
+    if assignment.arm_role == "baseline"
+        && matches!(&assignment.action, ScoutExecutionArmAction::Baseline)
+    {
+        return Ok(None);
+    }
+    if assignment.arm_role != "candidate" {
+        return Err("Scout action role is not eligible for order execution".into());
+    }
+    let (policy, stop_anchor, stop_price, stop_buffer_atr, target_anchor, target_price, action_sha256) =
+        match &assignment.action {
+            ScoutExecutionArmAction::Structural {
+                policy,
+                stop_anchor,
+                stop_price,
+                stop_buffer_atr,
+                target_anchor,
+                target_price,
+                action_sha256,
+            } => (
+                policy.clone(),
+                stop_anchor.clone(),
+                *stop_price,
+                *stop_buffer_atr,
+                target_anchor.clone(),
+                *target_price,
+                action_sha256.clone(),
+            ),
+            _ => return Err("Scout candidate assignment has no structural action".into()),
+        };
+    let expected_action_hash = policy.sha256();
+    if action_sha256 != expected_action_hash {
+        return Err("Scout structural action hash mismatch".into());
+    }
+    let direction = canonical_rev_sfp_policy_direction(Some(signal.direction.as_str()))
+        .ok_or_else(|| "Scout structural assignment direction is invalid".to_owned())?;
+    if !entry_reference_price.is_finite()
+        || entry_reference_price <= 0.0
+        || !stop_price.is_finite()
+        || !target_price.is_finite()
+        || !policy.is_valid()
+        || policy.entry_timing != "confirmation_close"
+        || policy.entry_buffer_atr.is_some()
+        || policy.stop_anchor != "sweep_extreme_plus_atr_buffer"
+        || policy.stop_buffer_atr != stop_buffer_atr
+        || policy.target_anchor != "confirmed_opposing_swing"
+        || policy.trailing_activation_percent.is_some()
+        || policy.trailing_distance_percent.is_some()
+        || stop_anchor != "sweep_extreme"
+        || target_anchor != "confirmed_opposing_swing"
+        || !stop_buffer_atr.is_finite()
+        || !(0.05..=1.0).contains(&stop_buffer_atr)
+    {
+        return Err("Scout structural assignment geometry is invalid".into());
+    }
+    let directionally_valid = match direction {
+        "bullish" => stop_price < entry_reference_price && target_price > entry_reference_price,
+        "bearish" => stop_price > entry_reference_price && target_price < entry_reference_price,
+        _ => false,
+    };
+    if !directionally_valid {
+        return Err("Scout structural stop/target no longer brackets the executable entry".into());
+    }
+    let stop_percent = (entry_reference_price - stop_price).abs() / entry_reference_price * 100.0;
+    let target_percent = (target_price - entry_reference_price).abs() / entry_reference_price * 100.0;
+    let Some(strategy) = strategy else {
+        return Err("Scout structural assignment strategy is unsupported".into());
+    };
+    let stop_spec = strategy
+        .parameter_specs()
+        .into_iter()
+        .find(|spec| spec.key.as_str() == "stop_loss_percent")
+        .ok_or_else(|| "Scout strategy has no structural stop parameter".to_owned())?;
+    let target_spec = strategy
+        .parameter_specs()
+        .into_iter()
+        .find(|spec| spec.key.as_str() == "take_profit_percent")
+        .ok_or_else(|| "Scout strategy has no structural target parameter".to_owned())?;
+    if !executable_entry_reference_price.is_finite() || executable_entry_reference_price <= 0.0 {
+        return Err("Scout structural executable entry reference is invalid".into());
+    }
+    let executable_anchor_risk_percent =
+        (executable_entry_reference_price - stop_price).abs() / executable_entry_reference_price
+            * 100.0;
+    let stop_budget_percent = if executable_anchor_risk_percent > stop_percent {
+        let steps = ((executable_anchor_risk_percent - stop_spec.min) / stop_spec.step).ceil();
+        stop_spec.min + steps.max(0.0) * stop_spec.step
+    } else {
+        stop_percent
+    };
+    if !strategy_parameter_value_is_valid(stop_budget_percent, &stop_spec)
+        || !strategy_parameter_value_is_valid(target_percent, &target_spec)
+    {
+        return Err("Scout structural risk geometry is outside strategy bounds".into());
+    }
+    Ok(Some(RevSfpEntryOverlay {
+        // Risk sizing uses a strategy-valid step rounded upward to cover the
+        // executable-side distance to the absolute source anchor after spread.
+        // PM protection still uses the exact source price, independently
+        // checked against this persisted initial-risk budget.
+        stop_loss_percent: stop_budget_percent,
+        take_profit_percent: target_percent,
+        stop_price,
+        target_price,
+        audit: serde_json::json!({
+            "schema_version": 1,
+            "status": "applied_exploratory",
+            "reason": "source_issued_rev_sfp_scout_arm",
+            "baseline_preserved": false,
+            "source_insight_event_id": assignment.source_insight_event_id,
+            "opportunity_cluster_id": assignment.opportunity_cluster_id,
+            "comparison_id": assignment.comparison_id,
+            "arm_id": assignment.arm_id,
+            "arm_role": assignment.arm_role,
+            "profile_id": assignment.profile_id,
+            "profile_version": assignment.profile_version,
+            "decision_timestamp_ms": assignment.decision_time_ms,
+            "expiry_timestamp_ms": assignment.expires_at_ms,
+            "entry_timing": "confirmation_close",
+            "stop_anchor": stop_anchor,
+            "stop_buffer_atr": stop_buffer_atr,
+            "selected_stop_price": stop_price,
+            "source_anchor_distance_percent": stop_percent,
+            "executable_anchor_risk_percent": executable_anchor_risk_percent,
+            "risk_budget_stop_percent": stop_budget_percent,
+            "target_anchor": target_anchor,
+            "selected_target_price": target_price,
+            "selected_stop_loss_percent": stop_percent,
+            "selected_take_profit_percent": target_percent,
+            "action_sha256": action_sha256,
+            "risk_bound": "existing_exploratory_pair_stop_risk_budget",
+            "qualification": "exploratory_only_not_certified"
+        }),
+    }))
+}
+
 fn rev_sfp_anchor_exit_percents(
     direction: &str,
     entry_reference_price: f64,
@@ -2075,6 +2230,9 @@ fn resolve_rev_sfp_entry_policy(
         "parameters_sha256": attribution.parameters_sha256,
         "profile_id": policy.profile_id,
         "profile_version": policy.profile_version,
+        "source_evidence_run_id": policy.source_evidence_run_id,
+        "source_certificate_id": policy.source_certificate_id,
+        "source_certificate_hash": policy.source_certificate_hash,
         "decision_timestamp_ms": signal.timestamp,
         "confirmed_at_ms": context.confirmed_at_ms,
         "expiry_at_ms": context.expiry_at_ms,
@@ -2220,6 +2378,8 @@ async fn prepare_signal_execution_plan(
     dashboard: &Dashboard,
     market: &serde_json::Value,
     mid: f64,
+    bid: f64,
+    ask: f64,
     now_ms: u64,
     quote_rate: f64,
     exploratory: bool,
@@ -2359,10 +2519,20 @@ async fn prepare_signal_execution_plan(
         learned_exit_policy,
         contextual_stop.is_some(),
     );
-    let selected_stop_loss_percent = structure_policy_resolution
-        .overlay
+    let scout_exploratory_overlay = scout_exploratory_structural_overlay(
+        signal,
+        strategy,
+        mid,
+        if signal.direction == "bullish" { ask } else { bid },
+        now_ms,
+    )?;
+    let selected_stop_loss_percent = scout_exploratory_overlay
         .as_ref()
         .map(|overlay| overlay.stop_loss_percent)
+        .or_else(|| structure_policy_resolution
+        .overlay
+        .as_ref()
+        .map(|overlay| overlay.stop_loss_percent))
         .unwrap_or_else(|| contextual_stop.unwrap_or_else(|| {
         selected_exit_percent(
             configured_stop,
@@ -2538,7 +2708,9 @@ async fn prepare_signal_execution_plan(
     );
     let deep_book_ms = deep_book_started.elapsed().as_secs_f64() * 1000.0;
     let horizon_take_profit_percent = None;
-    let effective_take_profit_percent = if let Some(overlay) = structure_policy_resolution.overlay.as_ref() {
+    let effective_take_profit_percent = if let Some(overlay) = scout_exploratory_overlay.as_ref() {
+        overlay.take_profit_percent
+    } else if let Some(overlay) = structure_policy_resolution.overlay.as_ref() {
         overlay.take_profit_percent
     } else if learned_exit_policy {
         selected_exit_percent(
@@ -2567,7 +2739,17 @@ async fn prepare_signal_execution_plan(
     );
     exit_parameter_provenance["structure_policy_application"] =
         structure_policy_resolution.audit.clone();
-    if let Some(overlay) = structure_policy_resolution.overlay.as_ref() {
+    if let Some(overlay) = scout_exploratory_overlay.as_ref() {
+        exit_parameter_provenance["scout_exploratory_arm_application"] = overlay.audit.clone();
+        exit_parameter_provenance["stop_loss"]["source"] =
+            serde_json::json!("exploratory_scout_structural_arm");
+        exit_parameter_provenance["stop_loss"]["absolute_anchor_price"] =
+            serde_json::json!(overlay.stop_price);
+        exit_parameter_provenance["take_profit"]["source"] =
+            serde_json::json!("exploratory_scout_structural_arm");
+        exit_parameter_provenance["take_profit"]["absolute_anchor_price"] =
+            serde_json::json!(overlay.target_price);
+    } else if let Some(overlay) = structure_policy_resolution.overlay.as_ref() {
         exit_parameter_provenance["stop_loss"]["source"] =
             serde_json::json!("validated_rev_sfp_structure_policy");
         exit_parameter_provenance["stop_loss"]["absolute_anchor_price"] =

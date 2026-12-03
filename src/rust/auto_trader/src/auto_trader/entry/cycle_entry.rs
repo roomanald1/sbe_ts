@@ -509,6 +509,7 @@ async fn submit_cycle_signal(
         dashboard,
         signal,
         exploratory,
+        scout_assignment: None,
         counterfactual_stop_loss_percent,
         counterfactual_take_profit_percent,
         signal_selection_ms,

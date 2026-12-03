@@ -231,10 +231,14 @@ async fn get_portfolio_evidence_intervals(
     } else {
         "incomplete_or_unknown"
     };
+    let action_scoped_portfolio_evidence = intervals
+        .last()
+        .map(|interval| &interval.action_scoped_portfolio_evidence);
     Ok(Json(serde_json::json!({
         "schema_version": 1,
         "coverage": coverage,
         "quantitative_eligibility": "blocked_pending_independent_reconciliation",
+        "action_scoped_portfolio_evidence": action_scoped_portfolio_evidence,
         "truncated": truncated,
         "next_cursor": next_cursor,
         "intervals": intervals,
@@ -3198,6 +3202,7 @@ mod financial_snapshot_tests {
             parent_order_id: parent_order_id.map(str::to_owned),
             client_order_id: None,
             lifecycle: None,
+            action_arm_lineage: None,
             fee,
             fee_known,
             fee_currency: if fee_known {

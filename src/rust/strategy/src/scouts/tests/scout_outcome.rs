@@ -35,6 +35,7 @@ mod scout_outcome_tests {
             structure_attribution: None,
             structure_policy_reference: None,
             structure_evidence_disposition: None,
+            executable_arm_evidence: None,
             strategy_parameters: BTreeMap::from([("minimum_momentum".into(), 0.5)]),
             exit_scenario: "strategy".into(),
             sample_group_id: "batch".into(),

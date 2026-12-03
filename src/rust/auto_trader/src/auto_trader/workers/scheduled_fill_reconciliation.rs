@@ -163,6 +163,28 @@ async fn reconcile_scheduled_fills(
                     continue;
                 }
                 let count_entry = order.filled_quantity <= 1e-12;
+                let strategy_decision = maker_fill_strategy_decision(order);
+                let scout_assignment_marker = order
+                    .revalidation_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.submission_recovery_context.as_ref())
+                    .and_then(|context| context.get("signal"))
+                    .and_then(|signal| signal.get("strategy_decision"))
+                    .and_then(|decision| decision.get("scout_execution_assignment"))
+                    .is_some();
+                if scout_assignment_marker && strategy_decision.is_none() {
+                    order.status = "failed".into();
+                    order.failure_reason = Some(
+                        "Scout arm scheduled-fill recovery identity is incomplete".into(),
+                    );
+                    record_execution_order_quality(
+                        execution_feedback_outbox,
+                        execution_learning_order_ids,
+                        order,
+                    );
+                    changed = true;
+                    continue;
+                }
                 let (realized, _learned) = apply_auto_fill(
                     positions,
                     &order.symbol,
@@ -190,7 +212,7 @@ async fn reconcile_scheduled_fills(
                     count_entry,
                     order.horizon_take_profit_percent,
                     order.decision_id.as_deref(),
-                    None,
+                    strategy_decision.as_ref(),
                     None,
                     None,
                 );
@@ -221,6 +243,28 @@ async fn reconcile_scheduled_fills(
                 if delta_quantity > 1e-12 && price.is_finite() && price > 0.0 {
                     let fee = delta_quantity * price * configured_taker_fee_rate();
                     let count_entry = order.filled_quantity <= 1e-12;
+                let strategy_decision = maker_fill_strategy_decision(order);
+                let scout_assignment_marker = order
+                    .revalidation_snapshot
+                    .as_ref()
+                    .and_then(|snapshot| snapshot.submission_recovery_context.as_ref())
+                    .and_then(|context| context.get("signal"))
+                    .and_then(|signal| signal.get("strategy_decision"))
+                    .and_then(|decision| decision.get("scout_execution_assignment"))
+                    .is_some();
+                if scout_assignment_marker && strategy_decision.is_none() {
+                    order.status = "failed".into();
+                    order.failure_reason = Some(
+                        "Scout arm scheduled-fill recovery identity is incomplete".into(),
+                    );
+                    record_execution_order_quality(
+                        execution_feedback_outbox,
+                        execution_learning_order_ids,
+                        order,
+                    );
+                    changed = true;
+                    continue;
+                }
                     let (realized, _learned) = apply_auto_fill(
                         positions,
                         &order.symbol,
@@ -248,7 +292,7 @@ async fn reconcile_scheduled_fills(
                         count_entry,
                         order.horizon_take_profit_percent,
                         order.decision_id.as_deref(),
-                        None,
+                        strategy_decision.as_ref(),
                         None,
                         None,
                     );

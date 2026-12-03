@@ -644,6 +644,7 @@ impl PositionStore {
                             order.parent_order_id.clone(),
                             order.client_order_id.clone(),
                             order.lifecycle.clone(),
+                            order.action_arm_lineage.clone(),
                             evidence,
                         )
                     },
@@ -681,6 +682,7 @@ impl PositionStore {
                     parent_order_id,
                     client_order_id,
                     lifecycle,
+                    action_arm_lineage,
                     source_evidence,
                 ),
             ) in fills.into_iter().enumerate()
@@ -715,6 +717,7 @@ impl PositionStore {
                     parent_order_id,
                     client_order_id,
                     lifecycle,
+                    action_arm_lineage,
                     fee: -quantity * execution_price * fee_rate.abs(),
                     fee_known: true,
                     fee_currency: symbol

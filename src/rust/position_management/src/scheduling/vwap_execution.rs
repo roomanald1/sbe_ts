@@ -228,6 +228,7 @@ async fn execute_vwap_child(
             parent_order_id: Some(parent_order_id.to_owned()),
             client_order_id: Some(parent_order_id.to_owned()),
             lifecycle: lifecycle.cloned(),
+            action_arm_lineage: None,
             fee: -qty * execution_price * fee_rate.abs(),
             fee_known: true,
             fee_currency: symbol

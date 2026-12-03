@@ -108,6 +108,9 @@ struct Settings {
     /// Missing entries from older settings and signals without source IDs stay unknown.
     #[serde(default)]
     exploratory_event_reservations: BTreeMap<String, u64>,
+    /// Durable idempotency and pair-budget ledger for source-issued Scout arms.
+    #[serde(default)]
+    scout_execution_assignments: BTreeMap<String, ScoutExecutionAssignmentReceipt>,
     /// Persisted stop-fill re-entry gates keyed by symbol and strategy.
     #[serde(default)]
     post_stop_reentry_cooldowns: BTreeMap<String, PostStopReentryCooldown>,
@@ -235,6 +238,18 @@ struct PostStopReentryCooldown {
     event_identity_version: u16,
     stopped_event_id: Option<String>,
     stopped_episode_id: Option<String>,
+    #[serde(default)]
+    scout_family_id: Option<String>,
+    #[serde(default)]
+    scout_comparison_id: Option<String>,
+    #[serde(default)]
+    scout_source_insight_event_id: Option<String>,
+    #[serde(default)]
+    scout_opportunity_cluster_id: Option<String>,
+    #[serde(default)]
+    scout_arm_role: Option<String>,
+    #[serde(default)]
+    scout_assignment_expires_at_ms: Option<u64>,
     #[serde(default)]
     episode_reset_generation: Option<u64>,
     /// New v1 stops require the worker to acknowledge reset before re-entry.
@@ -445,6 +460,7 @@ impl Default for Settings {
             canonical_lifecycle_sequence: 0,
             canonical_lifecycle_epoch: new_canonical_lifecycle_epoch(),
             exploratory_event_reservations: BTreeMap::new(),
+            scout_execution_assignments: BTreeMap::new(),
             post_stop_reentry_cooldowns: BTreeMap::new(),
             strategy_episode_reset_generations: BTreeMap::new(),
             positions: BTreeMap::new(),

@@ -2,13 +2,195 @@ use super::*;
 
 const MAX_EXECUTION_OUTCOME_COHORTS: usize = 512;
 const MAX_EXECUTION_OUTCOME_SAMPLES_PER_COHORT: u64 = 10_000;
+const MAX_EXECUTION_ARM_EVIDENCE_RECORDS: usize = 4_096;
+const MAX_EXECUTION_ARM_EVIDENCE_RECORDS_PER_COHORT: usize = 128;
+const MAX_EXECUTION_ARM_EVIDENCE_BYTES: usize = 32 * 1024;
+const UNLINKED_EXECUTION_ARM_EVIDENCE_KEY: &str = "unlinked_execution_arm_evidence";
 const EXECUTION_MARKOUT_METRIC_LABEL: &str =
     "filled_5s_mark_to_executable_side_after_entry_costs_quote";
 const MIN_EXECUTION_MARKOUT_SAMPLES_FOR_UNCERTAINTY: u64 = 30;
 
+pub(super) fn retained_scout_abstention_evidence(state: &LearningState) -> Vec<serde_json::Value> {
+    state
+        .execution_outcome_cohorts
+        .get(UNLINKED_EXECUTION_ARM_EVIDENCE_KEY)
+        .into_iter()
+        .flat_map(|cohort| cohort.executable_arm_evidence.iter())
+        .filter_map(|record| {
+            let evidence = serde_json::from_value::<strategy::ExecutableAlternativeEvidence>(
+                record.evidence.clone(),
+            )
+            .ok()?;
+            (evidence.disposition == strategy::ExecutableEvidenceDisposition::Abstention
+                && evidence.is_source_lineage_complete()
+                && !evidence.is_certification_eligible())
+            .then_some(record.evidence.clone())
+        })
+        .collect()
+}
+
+/// Durable, catalogue-agnostic census of Scout execution assignments carried
+/// by the existing executable-arm contract. This includes explicit
+/// abstentions and terminal nonfills, but carries no inferred return for them.
+/// Truncation or identity mismatch is visible to downstream replay and must
+/// block any action-scoped portfolio certification.
+pub(super) fn retained_structure_action_assignment_census(
+    state: &LearningState,
+) -> serde_json::Value {
+    const MAX_RECORDS: usize = MAX_EXECUTION_ARM_EVIDENCE_RECORDS;
+    let mut records = BTreeMap::<String, serde_json::Value>::new();
+    let mut truncated = state.execution_outcome_cohorts_overflowed;
+    let mut malformed = 0_u64;
+    for (cohort_key, cohort) in &state.execution_outcome_cohorts {
+        truncated |= cohort.executable_arm_evidence_truncated;
+        for record in &cohort.executable_arm_evidence {
+            let Ok(evidence) = serde_json::from_value::<strategy::ExecutableAlternativeEvidence>(
+                record.evidence.clone(),
+            ) else {
+                malformed = malformed.saturating_add(1);
+                continue;
+            };
+            let Some(assignment) = evidence
+                .actual_fill_disposition
+                .evidence
+                .as_ref()
+                .and_then(|value| value.get("scout_execution_assignment"))
+            else {
+                continue;
+            };
+            let request_id = assignment["request_id"]
+                .as_str()
+                .filter(|value| !value.trim().is_empty());
+            let Some(request_id) = request_id else {
+                malformed = malformed.saturating_add(1);
+                continue;
+            };
+            let record_key = format!("{request_id}|{}", record.event_id);
+            if records.len() >= MAX_RECORDS && !records.contains_key(&record_key) {
+                truncated = true;
+                continue;
+            }
+            let action_hash = assignment["paired_action_sha256"].as_str();
+            let action_matches = match (
+                assignment["arm_role"].as_str(),
+                assignment["action"]["kind"].as_str(),
+            ) {
+                (Some("baseline"), Some("baseline")) => true,
+                (Some("candidate" | "variant" | "context"), Some("structural" | "unsupported")) => {
+                    action_hash.is_some_and(|hash| {
+                        assignment["action"]["action_sha256"].as_str() == Some(hash)
+                    })
+                }
+                (Some("abstention"), Some("abstention")) => true,
+                _ => false,
+            };
+            let identity_matches = assignment["source_insight_event_id"]
+                .as_str()
+                .is_some_and(|value| !value.trim().is_empty())
+                && assignment["opportunity_cluster_id"] == evidence.opportunity_cluster_id
+                && assignment["comparison_id"] == evidence.comparison_id
+                && assignment["arm_id"] == evidence.arm_id
+                && assignment["arm_role"] == evidence.arm_role
+                && assignment["profile_id"]
+                    .as_str()
+                    .is_some_and(|value| !value.trim().is_empty())
+                && assignment["profile_version"].as_u64().is_some_and(|version| version > 0)
+                && assignment["paired_action_sha256"]
+                    .as_str()
+                    .is_some_and(|value| !value.trim().is_empty())
+                && action_matches;
+            let encoded_evidence = serde_json::to_vec(&record.evidence).unwrap_or_default();
+            use sha2::Digest;
+            let evidence_sha256 = format!(
+                "sha256:{:x}",
+                <sha2::Sha256 as Digest>::digest(&encoded_evidence)
+            );
+            let row = serde_json::json!({
+                "event_id":record.event_id,
+                "observed_at_ms":record.observed_at_ms,
+                "cohort_key":cohort_key,
+                "opportunity_id":record.opportunity_id,
+                "symbol":record.symbol,
+                "execution_order_id":record.execution_order_id,
+                "strategy_profile_id":record.strategy_profile_id,
+                "strategy_profile_version":record.strategy_profile_version,
+                "comparison_id":record.comparison_id,
+                "arm_id":record.arm_id,
+                "arm_role":record.arm_role,
+                "filled":record.filled,
+                "terminal_status":record.terminal_status,
+                "actual_fill_disposition":record.actual_fill_disposition,
+                "evidence_disposition":record.evidence_disposition,
+                "certification_eligible":record.certification_eligible,
+                "identity_status":if identity_matches { "exact" } else { "mismatched_or_incomplete" },
+                "source_lineage_complete":evidence.is_source_lineage_complete(),
+                "synthetic":evidence.synthetic,
+                "assignment":assignment,
+                "evidence_sha256":evidence_sha256,
+                "evidence_bytes":encoded_evidence.len(),
+                "slot_statuses":{
+                    "depth":evidence.depth_evidence.status,
+                    "modeled_fill_eligibility":evidence.modeled_fill_eligibility.status,
+                    "actual_fill_disposition":evidence.actual_fill_disposition.status,
+                    "fee":evidence.fee_evidence.status,
+                    "slippage":evidence.slippage_evidence.status,
+                    "fx":evidence.fx_evidence.status,
+                    "exit_trigger_execution":evidence.exit_trigger_execution.status,
+                    "exit_cost":evidence.exit_cost_evidence.status,
+                }
+            });
+            records.entry(record_key).or_insert(row);
+        }
+    }
+    let rows = records.into_values().collect::<Vec<_>>();
+    let identity_incomplete = rows
+        .iter()
+        .any(|row| row["identity_status"] != "exact");
+    let census_complete = !rows.is_empty() && malformed == 0 && !truncated && !identity_incomplete;
+    serde_json::json!({
+        "schema_version":1,
+        "status":if census_complete { "complete" } else { "partial" },
+        "census_complete":census_complete,
+        "record_count":rows.len(),
+        "malformed_evidence_count":malformed,
+        "truncated":truncated,
+        "records":rows,
+    })
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub(super) struct ExecutionOutcomeCohortState {
     pub summary: strategy::ExecutionOutcomeCohortSummary,
+    /// Exact source evidence is retained separately from aggregate markout
+    /// statistics. Synthetic, incomplete and nonfill records remain explicit.
+    #[serde(default)]
+    pub executable_arm_evidence: Vec<DurableExecutableArmEvidence>,
+    #[serde(default)]
+    pub executable_arm_evidence_truncated: bool,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq)]
+pub(super) struct DurableExecutableArmEvidence {
+    pub event_id: String,
+    pub observed_at_ms: u64,
+    pub opportunity_id: Option<String>,
+    pub symbol: Option<String>,
+    pub execution_order_id: Option<String>,
+    pub strategy_profile_id: Option<String>,
+    pub strategy_profile_version: Option<u64>,
+    pub execution_profile_id: Option<String>,
+    pub execution_profile_version: Option<u64>,
+    pub comparison_id: Option<String>,
+    pub arm_id: Option<String>,
+    pub arm_role: Option<String>,
+    pub filled: bool,
+    pub terminal_status: Option<strategy::ExecutionTerminalStatus>,
+    /// Missing means no source actual-fill disposition was carried. A source
+    /// `nonfill` remains distinct from a trade that simply has no close data.
+    pub actual_fill_disposition: Option<String>,
+    pub evidence: serde_json::Value,
+    pub evidence_disposition: String,
+    pub certification_eligible: bool,
 }
 
 pub(super) async fn execution_decision(
@@ -63,6 +245,7 @@ pub(super) async fn execution_decision(
     let execution_outcome_cohorts = state
         .execution_outcome_cohorts
         .iter()
+        .filter(|(key, _)| key.as_str() != UNLINKED_EXECUTION_ARM_EVIDENCE_KEY)
         .map(|(key, value)| (key.clone(), value.summary.clone()))
         .collect();
     let execution_outcome_cohorts_overflowed = state.execution_outcome_cohorts_overflowed;
@@ -114,6 +297,17 @@ pub(super) async fn execution_outcome(
     {
         return Err((StatusCode::BAD_REQUEST, "invalid execution outcome".into()));
     }
+    if event
+        .executable_arm_evidence
+        .as_ref()
+        .and_then(|evidence| serde_json::to_vec(evidence).ok())
+        .is_some_and(|encoded| encoded.len() > MAX_EXECUTION_ARM_EVIDENCE_BYTES)
+    {
+        return Err((
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "execution outcome arm evidence exceeds the 32 KiB limit".into(),
+        ));
+    }
     let mut state = service.state.lock().await;
     if state.seen_execution_event_ids.contains(&event.event_id)
         || (state.seen_execution_event_ids_overflowed
@@ -126,8 +320,9 @@ pub(super) async fn execution_outcome(
     {
         return Ok(StatusCode::NO_CONTENT);
     }
-    if let Some((cohort_key, opportunity_marker)) = execution_outcome_cohort_identity(&event) {
-        let opportunity_seen = state.seen_execution_event_ids.contains(&opportunity_marker)
+    let cohort_identity = execution_outcome_cohort_identity(&event);
+    if let Some((cohort_key, opportunity_marker)) = cohort_identity.as_ref() {
+        let opportunity_seen = state.seen_execution_event_ids.contains(opportunity_marker)
             || (state.seen_execution_event_ids_overflowed
                 && durable_event_id_exists(
                     &service.path,
@@ -140,8 +335,10 @@ pub(super) async fn execution_outcome(
             persist(&service.path, &state)?;
             return Ok(StatusCode::NO_CONTENT);
         }
-        record_execution_cohort_coverage(&mut state, &cohort_key, &event);
+        record_execution_cohort_coverage(&mut state, cohort_key, &event);
         remember_execution_event_id(&mut state, &opportunity_marker);
+    } else if event.executable_arm_evidence.is_some() {
+        record_unlinked_execution_arm_evidence(&mut state, &event);
     }
     // Keep durable idempotency for structurally valid producer events even
     // when they do not carry enough authoritative lineage to affect a learned
@@ -188,6 +385,80 @@ pub(super) async fn execution_outcome(
     remember_execution_event_id(&mut state, &event.event_id);
     persist(&service.path, &state)?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+fn record_unlinked_execution_arm_evidence(
+    state: &mut LearningState,
+    event: &ExecutionOutcomeEvent,
+) {
+    if state
+        .execution_outcome_cohorts
+        .get(UNLINKED_EXECUTION_ARM_EVIDENCE_KEY)
+        .is_none()
+        && state.execution_outcome_cohorts.len() >= MAX_EXECUTION_OUTCOME_COHORTS
+    {
+        state.execution_outcome_cohorts_overflowed = true;
+        return;
+    }
+    let retained = state
+        .execution_outcome_cohorts
+        .values()
+        .map(|cohort| cohort.executable_arm_evidence.len())
+        .sum::<usize>();
+    let Some(evidence) = event.executable_arm_evidence.as_ref() else {
+        return;
+    };
+    let current_count = state
+        .execution_outcome_cohorts
+        .get(UNLINKED_EXECUTION_ARM_EVIDENCE_KEY)
+        .map_or(0, |cohort| cohort.executable_arm_evidence.len());
+    let overflow = retained >= MAX_EXECUTION_ARM_EVIDENCE_RECORDS
+        || current_count >= MAX_EXECUTION_ARM_EVIDENCE_RECORDS_PER_COHORT;
+    if overflow {
+        state.execution_outcome_cohorts_overflowed = true;
+    }
+    let cohort = state
+        .execution_outcome_cohorts
+        .entry(UNLINKED_EXECUTION_ARM_EVIDENCE_KEY.to_owned())
+        .or_default();
+    if overflow {
+        cohort.executable_arm_evidence_truncated = true;
+        return;
+    }
+    let evidence_disposition = if evidence.synthetic {
+        "synthetic_ineligible".to_owned()
+    } else {
+        format!(
+            "{}_unlinked_exact_execution_identity",
+            format!("{:?}", evidence.disposition).to_lowercase()
+        )
+    };
+    cohort
+        .executable_arm_evidence
+        .push(DurableExecutableArmEvidence {
+            event_id: event.event_id.clone(),
+            observed_at_ms: event.observed_at_ms,
+            opportunity_id: event.opportunity_id.clone(),
+            symbol: event.symbol.clone(),
+            execution_order_id: event.execution_order_id.clone(),
+            strategy_profile_id: event.strategy_profile_id.clone(),
+            strategy_profile_version: event.strategy_profile_version,
+            execution_profile_id: event.execution_profile_id.clone(),
+            execution_profile_version: event.execution_profile_version,
+            comparison_id: Some(evidence.comparison_id.clone()),
+            arm_id: Some(evidence.arm_id.clone()),
+            arm_role: Some(evidence.arm_role.clone()),
+            filled: event.filled,
+            terminal_status: event.terminal_status,
+            actual_fill_disposition: evidence
+                .actual_fill_disposition
+                .evidence
+                .as_ref()
+                .and_then(|value| value["disposition"].as_str().map(str::to_owned)),
+            evidence: serde_json::to_value(evidence).unwrap_or(serde_json::Value::Null),
+            evidence_disposition,
+            certification_eligible: false,
+        });
 }
 
 fn remember_execution_event_id(state: &mut LearningState, event_id: &str) {
@@ -285,10 +556,94 @@ fn record_execution_cohort_coverage(
         state.execution_outcome_cohorts_overflowed = true;
         return;
     }
+    let retained_arm_evidence = state
+        .execution_outcome_cohorts
+        .values()
+        .map(|cohort| cohort.executable_arm_evidence.len())
+        .sum::<usize>();
+    let cohort_arm_evidence_count = state
+        .execution_outcome_cohorts
+        .get(cohort_key)
+        .map_or(0, |cohort| cohort.executable_arm_evidence.len());
+    let arm_evidence_overflow = event.executable_arm_evidence.is_some()
+        && (cohort_arm_evidence_count >= MAX_EXECUTION_ARM_EVIDENCE_RECORDS_PER_COHORT
+            || retained_arm_evidence >= MAX_EXECUTION_ARM_EVIDENCE_RECORDS);
+    if arm_evidence_overflow {
+        state.execution_outcome_cohorts_overflowed = true;
+    }
     let cohort = state
         .execution_outcome_cohorts
         .entry(cohort_key.to_owned())
         .or_default();
+    if let Some(evidence) = event.executable_arm_evidence.as_ref() {
+        if arm_evidence_overflow {
+            cohort.executable_arm_evidence_truncated = true;
+        } else {
+            let contract_eligible = evidence.is_certification_eligible();
+            let exact_linkage_complete = event
+                .opportunity_id
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+                && event
+                    .symbol
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty())
+                && event
+                    .execution_order_id
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty())
+                && event
+                    .strategy_profile_id
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty())
+                && event
+                    .strategy_profile_version
+                    .is_some_and(|value| value > 0)
+                && event
+                    .execution_profile_id
+                    .as_deref()
+                    .is_some_and(|value| !value.trim().is_empty())
+                && event
+                    .execution_profile_version
+                    .is_some_and(|value| value > 0);
+            let certification_eligible = contract_eligible && exact_linkage_complete;
+            let evidence_disposition = if evidence.synthetic {
+                "synthetic_ineligible".to_owned()
+            } else if !exact_linkage_complete {
+                "incomplete_exact_execution_linkage".to_owned()
+            } else if contract_eligible {
+                "complete".to_owned()
+            } else {
+                format!("{:?}", evidence.disposition).to_lowercase()
+            };
+            cohort
+                .executable_arm_evidence
+                .push(DurableExecutableArmEvidence {
+                    event_id: event.event_id.clone(),
+                    observed_at_ms: event.observed_at_ms,
+                    opportunity_id: event.opportunity_id.clone(),
+                    symbol: event.symbol.clone(),
+                    execution_order_id: event.execution_order_id.clone(),
+                    strategy_profile_id: event.strategy_profile_id.clone(),
+                    strategy_profile_version: event.strategy_profile_version,
+                    execution_profile_id: event.execution_profile_id.clone(),
+                    execution_profile_version: event.execution_profile_version,
+                    comparison_id: Some(evidence.comparison_id.clone()),
+                    arm_id: Some(evidence.arm_id.clone()),
+                    arm_role: Some(evidence.arm_role.clone()),
+                    filled: event.filled,
+                    terminal_status: event.terminal_status,
+                    actual_fill_disposition: evidence
+                        .actual_fill_disposition
+                        .evidence
+                        .as_ref()
+                        .and_then(|value| value["disposition"].as_str().map(str::to_owned)),
+                    evidence: serde_json::to_value(evidence).unwrap_or(serde_json::Value::Null),
+                    evidence_disposition,
+                    certification_eligible,
+                });
+        }
+    }
     let summary = &mut cohort.summary;
     summary.opportunities = summary.opportunities.saturating_add(1);
     if event.terminal_status == Some(strategy::ExecutionTerminalStatus::Filled)
@@ -1015,6 +1370,7 @@ mod tests {
             outcome_mark: Some(source_mark(observed_at_ms.saturating_sub(5_000), 12)),
             after_cost_status: Some(strategy::ExecutionAfterCostStatus::UnknownFeeEvidence),
             per_fill_fee_evidence: Vec::new(),
+            executable_arm_evidence: None,
         }
     }
 
@@ -1143,6 +1499,62 @@ mod tests {
         event.fill_rate = 1.0;
         event.terminal_status = Some(strategy::ExecutionTerminalStatus::Filled);
         event
+    }
+
+    fn synthetic_arm_evidence(
+        arm_id: &str,
+        disposition: &str,
+    ) -> strategy::ExecutableAlternativeEvidence {
+        serde_json::from_value(serde_json::json!({
+            "schema_version":1,"symbol":"BTC-USDT","opportunity_cluster_id":"cluster-1","comparison_id":"comparison-1",
+            "arm_id":arm_id,"arm_role":"candidate","signal_timestamp_ms":1,"decision_timestamp_ms":2,"evaluated_timestamp_ms":3,"disposition":"complete",
+            "certification_eligible":true,"synthetic":true,"entry_quote":null,"exit_quote":null,
+            "quote_path_evidence":{},
+            "depth_evidence":{"status":"missing"},
+            "modeled_fill_eligibility":{"status":"missing"},
+            "actual_fill_disposition":{"status":"available","source_system":"paper_exchange_simulator",
+                "evidence":{"execution_kind":"actual","disposition":disposition,"source_order_id":"order-1",
+                    "source_lineage":{"source_epoch":"epoch-1","source_cursor":1,"source_record_id":"fill-1"}}},
+            "fee_evidence":{"status":"missing"},"slippage_evidence":{"status":"missing"},
+            "fx_evidence":{"status":"missing"},"exit_trigger_execution":{"status":"missing"},
+            "exit_cost_evidence":{"status":"missing"},"blockers":["synthetic_test_evidence"]
+        })).unwrap()
+    }
+
+    fn abstention_arm_evidence() -> strategy::ExecutableAlternativeEvidence {
+        let mut value = serde_json::json!({
+            "schema_version":1,"symbol":"BTC-USDT","opportunity_cluster_id":"cluster-1",
+            "comparison_id":"comparison-1","arm_id":"arm-abstain","arm_role":"abstention",
+            "signal_timestamp_ms":100,"decision_timestamp_ms":110,"evaluated_timestamp_ms":120,
+            "disposition":"abstention","certification_eligible":false,"synthetic":false,
+            "entry_quote":null,"exit_quote":null,"quote_path_evidence":{},
+            "depth_evidence":{"status":"not_required","reason":"explicit_no_order_no_depth_consumed"},
+            "modeled_fill_eligibility":{"status":"not_required","reason":"explicit_no_order_no_fill_model_run"},
+            "actual_fill_disposition":{"status":"available","source_system":"autotrader_scout_assignment",
+                "evidence":{"execution_kind":"assignment","disposition":"no_order","request_id":"request-1",
+                    "assignment_hash":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","source_insight_event_id":"insights:event-1",
+                    "profile_id":"profile-1","profile_version":1,"opportunity_cluster_id":"cluster-1",
+                    "comparison_id":"comparison-1","arm_id":"arm-abstain","arm_role":"abstention",
+                    "decision_time_ms":110,"pair_notional_budget_usd":100.0,"pair_stop_risk_budget_usd":1.0,
+                    "reserved_notional_usd":0.0,"reserved_stop_risk_usd":0.0}},
+            "fee_evidence":{"status":"not_required","reason":"explicit_no_order_no_execution_cost"},
+            "slippage_evidence":{"status":"not_required","reason":"explicit_no_order_no_execution_cost"},
+            "fx_evidence":{"status":"not_required","reason":"explicit_no_order_no_execution_cost"},
+            "exit_trigger_execution":{"status":"not_required","reason":"explicit_no_order_no_execution_cost"},
+            "exit_cost_evidence":{"status":"not_required","reason":"explicit_no_order_no_execution_cost"},
+            "blockers":[]
+        });
+        value["actual_fill_disposition"]["evidence"]["scout_execution_assignment"] =
+            serde_json::json!({
+                "schema_version":1,"request_id":"request-1","source_insight_event_id":"insights:event-1",
+                "opportunity_cluster_id":"cluster-1","family_id":"family-1","comparison_id":"comparison-1",
+                "paired_action_sha256":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "arm_id":"arm-abstain","arm_role":"abstention","profile_id":"profile-1","profile_version":1,
+                "decision_time_ms":110,"expires_at_ms":200,"pair_notional_budget_usd":100.0,
+                "pair_stop_risk_budget_usd":1.0,"arm_notional_cap_usd":0.0,"arm_stop_risk_cap_usd":0.0,
+                "action":{"kind":"abstention","reason":"control"}
+            });
+        serde_json::from_value(value).unwrap()
     }
 
     async fn post_outcome(path: &std::path::Path, event: serde_json::Value) -> StatusCode {
@@ -1339,7 +1751,11 @@ mod tests {
     #[tokio::test]
     async fn complete_markout_is_durable_and_idempotent_by_event_and_opportunity() {
         let path = route_test_path("complete-markout");
-        let event = complete_buy_event("complete-event", 49_993.0);
+        let mut event = complete_buy_event("complete-event", 49_993.0);
+        event.executable_arm_evidence =
+            Some(synthetic_arm_evidence("arm-candidate", "partially_filled"));
+        let original_arm_evidence =
+            serde_json::to_value(event.executable_arm_evidence.as_ref().unwrap()).unwrap();
         let event_json = serde_json::to_value(event).unwrap();
         assert_eq!(
             post_outcome(&path, event_json.clone()).await,
@@ -1357,12 +1773,25 @@ mod tests {
             StatusCode::NO_CONTENT
         );
 
+        let mut source_backed_nonfill = unknown_fee_event("nonfill-event", "opportunity-nonfill");
+        source_backed_nonfill.filled = false;
+        source_backed_nonfill.fill_rate = 0.0;
+        source_backed_nonfill.requested_quantity = Some(1.0);
+        source_backed_nonfill.filled_quantity = Some(0.0);
+        source_backed_nonfill.signed_filled_quantity = Some(0.0);
+        source_backed_nonfill.terminal_status = Some(strategy::ExecutionTerminalStatus::NoFill);
+        source_backed_nonfill.executable_arm_evidence =
+            Some(synthetic_arm_evidence("arm-no-fill", "nonfill"));
+        assert_eq!(
+            post_outcome(&path, serde_json::to_value(source_backed_nonfill).unwrap()).await,
+            StatusCode::NO_CONTENT
+        );
+
         let recovered = load_state(&path).unwrap();
-        let cohort = &recovered.execution_outcome_cohorts[
-            "strategy:strategy-profile-1@4|execution:execution-profile-1@2|symbol:BTC-USDT|side:buy"
-        ]
-        .summary;
-        assert_eq!(cohort.opportunities, 1);
+        let durable_cohort = &recovered.execution_outcome_cohorts["strategy:strategy-profile-1@4|execution:execution-profile-1@2|symbol:BTC-USDT|side:buy"];
+        let cohort = &durable_cohort.summary;
+        assert_eq!(cohort.opportunities, 2);
+        assert_eq!(cohort.unfilled_opportunities, 1);
         assert_eq!(cohort.complete_after_cost, 1);
         assert_eq!(cohort.effective_n, 1.0);
         assert_eq!(cohort.uncertainty_status, "sparse_samples");
@@ -1377,6 +1806,75 @@ mod tests {
                 .seen_execution_event_ids
                 .contains("second-event-same-opportunity")
         );
+        assert_eq!(durable_cohort.executable_arm_evidence.len(), 2);
+        let arm_evidence = &durable_cohort.executable_arm_evidence[0];
+        assert_eq!(arm_evidence.event_id, "complete-event");
+        assert_eq!(arm_evidence.evidence, original_arm_evidence);
+        assert_eq!(arm_evidence.evidence_disposition, "synthetic_ineligible");
+        assert!(!arm_evidence.certification_eligible);
+        assert!(!durable_cohort.executable_arm_evidence_truncated);
+        assert_eq!(
+            arm_evidence.actual_fill_disposition.as_deref(),
+            Some("partially_filled")
+        );
+        assert_eq!(
+            arm_evidence.terminal_status,
+            Some(strategy::ExecutionTerminalStatus::PartiallyFilled)
+        );
+        let nofill_evidence = &durable_cohort.executable_arm_evidence[1];
+        assert_eq!(
+            nofill_evidence.actual_fill_disposition.as_deref(),
+            Some("nonfill")
+        );
+        assert_eq!(
+            nofill_evidence.terminal_status,
+            Some(strategy::ExecutionTerminalStatus::NoFill)
+        );
+        assert!(!nofill_evidence.certification_eligible);
+        remove_route_test_db(&path);
+    }
+
+    #[tokio::test]
+    async fn explicit_abstention_is_durable_but_never_becomes_an_execution_sample() {
+        let path = route_test_path("abstention");
+        let evidence = abstention_arm_evidence();
+        assert!(evidence.is_source_lineage_complete());
+        assert!(!evidence.is_certification_eligible());
+        let event = serde_json::json!({
+            "event_id":"scout-no-order-request-1",
+            "observed_at_ms":now_ms(),
+            "context":"scout-arm-no-order",
+            "order_type":"none",
+            "filled":false,
+            "fill_rate":0.0,
+            "cost_notional":0.0,
+            "all_in_cost_notional_bps":0.0,
+            "executable_arm_evidence":evidence
+        });
+        assert_eq!(post_outcome(&path, event.clone()).await, StatusCode::NO_CONTENT);
+        assert_eq!(post_outcome(&path, event).await, StatusCode::NO_CONTENT);
+
+        let recovered = load_state(&path).unwrap();
+        assert!(recovered.execution_learning.is_empty());
+        assert_eq!(recovered.seen_execution_event_ids.len(), 1);
+        let retained = &recovered.execution_outcome_cohorts
+            [UNLINKED_EXECUTION_ARM_EVIDENCE_KEY]
+            .executable_arm_evidence;
+        assert_eq!(retained.len(), 1);
+        assert_eq!(retained[0].arm_role.as_deref(), Some("abstention"));
+        assert_eq!(retained[0].actual_fill_disposition.as_deref(), Some("no_order"));
+        assert_eq!(retained[0].evidence_disposition, "abstention_unlinked_exact_execution_identity");
+        assert!(!retained[0].certification_eligible);
+        let assignment_census = retained_structure_action_assignment_census(&recovered);
+        assert_eq!(assignment_census["status"], "complete");
+        assert_eq!(assignment_census["record_count"], 1);
+        assert_eq!(assignment_census["records"][0]["identity_status"], "exact");
+        assert_eq!(
+            assignment_census["records"][0]["assignment"]["source_insight_event_id"],
+            "insights:event-1"
+        );
+        assert_eq!(assignment_census["records"][0]["filled"], false);
+        assert_eq!(assignment_census["records"][0]["certification_eligible"], false);
         remove_route_test_db(&path);
     }
 
@@ -1390,7 +1888,10 @@ mod tests {
         summary.filled_gross_samples = MAX_EXECUTION_OUTCOME_SAMPLES_PER_COHORT;
         state.execution_outcome_cohorts.insert(
             cohort_key.to_owned(),
-            ExecutionOutcomeCohortState { summary },
+            ExecutionOutcomeCohortState {
+                summary,
+                ..ExecutionOutcomeCohortState::default()
+            },
         );
         record_execution_cohort_coverage(
             &mut state,

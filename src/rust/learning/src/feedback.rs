@@ -3,6 +3,7 @@ use super::*;
 pub(super) const MINIMUM_SCOUT_PARAMETER_SAMPLES: usize = 10;
 pub(super) const MAXIMUM_SCOUT_PARAMETER_SAMPLES: usize = 100;
 pub(super) const PARAMETER_STEP_RELATIVE_TOLERANCE: f64 = 1.0e-6;
+const MAX_COMPLETE_EXECUTION_REPLAY_BYTES: usize = 64 * 1024;
 
 pub(super) async fn accept_feedback(
     State(service): State<ServiceState>,
@@ -15,10 +16,17 @@ pub(super) async fn accept_feedback(
             "symbol is outside the AutoTrader allowlist".into(),
         ));
     }
-    if serde_json::to_vec(&event).map_or(true, |encoded| encoded.len() > 16 * 1024) {
+    validate_trade_replay_context(&event)?;
+    let maximum_payload_bytes = feedback_event_payload_limit(&event);
+    let encoded = serde_json::to_vec(&event).ok();
+    if encoded
+        .as_ref()
+        .is_none_or(|encoded| encoded.len() > maximum_payload_bytes)
+    {
+        let limit_kib = maximum_payload_bytes / 1024;
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
-            "Learning feedback event exceeds the 16 KiB limit".into(),
+            format!("Learning feedback event exceeds the {limit_kib} KiB limit"),
         ));
     }
     if let FeedbackEvent::MissedOpportunityCandidate {
@@ -167,7 +175,6 @@ pub(super) async fn accept_feedback(
             "invalid Scout market regime".into(),
         ));
     }
-    validate_trade_replay_context(&event)?;
     let mut state = service.state.lock().await;
     if has_seen_feedback_id(&state, &service.path, event_id)? {
         return Ok(Json(FeedbackResult {
@@ -263,6 +270,36 @@ pub(super) async fn accept_feedback(
         duplicate: false,
         profile: Some(update.profile),
     }))
+}
+
+fn feedback_event_payload_limit(event: &FeedbackEvent) -> usize {
+    let FeedbackEvent::TradeOutcome {
+        replay_context: Some(context),
+        ..
+    } = event
+    else {
+        return 16 * 1024;
+    };
+    let complete_reconciled_arm = context.execution_costs_complete
+        && context.lineage.as_ref().is_some_and(|lineage| {
+            lineage.fees_complete
+                && lineage
+                    .independent_reconciliation
+                    .as_ref()
+                    .is_some_and(|receipt| {
+                        receipt.status
+                            == strategy::IndependentClosedTradeReconciliationStatus::Reconciled
+                    })
+                && lineage
+                    .executable_arm_evidence
+                    .as_ref()
+                    .is_some_and(|evidence| evidence.is_source_lineage_complete())
+        });
+    if complete_reconciled_arm {
+        MAX_COMPLETE_EXECUTION_REPLAY_BYTES
+    } else {
+        16 * 1024
+    }
 }
 
 fn has_seen_feedback_id(
@@ -1116,6 +1153,28 @@ fn learning_outcome(event: &FeedbackEvent) -> LearningOutcome {
             FeedbackEvent::ScoutOutcome { .. }
             | FeedbackEvent::MissedOpportunityCandidate { .. } => None,
         },
+        structure_attribution: match event {
+            FeedbackEvent::ScoutOutcome {
+                structure_attribution,
+                ..
+            } => structure_attribution.clone(),
+            FeedbackEvent::TradeOutcome { replay_context, .. } => replay_context
+                .as_ref()
+                .and_then(|context| context.lineage.as_ref())
+                .and_then(|lineage| lineage.structure_attribution.clone()),
+            FeedbackEvent::MissedOpportunityCandidate { .. } => None,
+        },
+        executable_arm_evidence: match event {
+            FeedbackEvent::ScoutOutcome {
+                executable_arm_evidence,
+                ..
+            } => executable_arm_evidence.clone(),
+            FeedbackEvent::TradeOutcome { replay_context, .. } => replay_context
+                .as_ref()
+                .and_then(|context| context.lineage.as_ref())
+                .and_then(|lineage| lineage.executable_arm_evidence.clone()),
+            FeedbackEvent::MissedOpportunityCandidate { .. } => None,
+        },
     }
 }
 
@@ -1233,6 +1292,7 @@ fn evidence_gain_scope(
         FeedbackEvent::ScoutOutcome {
             observed_at_ms,
             source_insight_event_id: Some(source_event_id),
+            structure_attribution: None,
             source_profile_id: Some(source_profile_id),
             source_profile_version: Some(profile_version),
             market_regime: Some(regime),
@@ -1764,12 +1824,14 @@ fn record_linked_evidence_gain_event(
     if let FeedbackEvent::ScoutOutcome {
         event_id,
         source_insight_event_id: Some(event_source_id),
+        structure_attribution: None,
         source_profile_id: Some(source_profile_id),
         source_profile_version: Some(source_profile_version),
         market_regime: Some(regime),
         horizon_seconds: Some(horizon),
         learning_context: Some(context),
         observed_at_ms,
+        executable_arm_evidence: None,
         profile_id: event_profile_id,
         ..
     } = event
@@ -2959,6 +3021,7 @@ pub fn update_profile(
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn scout_outcome_retains_optional_source_insights_identity() {
@@ -2970,9 +3033,11 @@ pub(crate) mod tests {
             market_regime: Some("trend".into()),
             symbol: "BTC-USDT".into(),
             strategy: "live-momentum".into(),
+            structure_attribution: None,
             source_profile_id: None,
             source_profile_version: None,
             horizon_seconds: None,
+            executable_arm_evidence: None,
             profile_id: "profile-v1".into(),
             parameters: BTreeMap::new(),
             baseline_parameters: BTreeMap::new(),
@@ -2981,7 +3046,6 @@ pub(crate) mod tests {
                 horizon_seconds: Some(300),
             },
             specs: Vec::new(),
-            structure_attribution: None,
             structure_policy_reference: None,
             structure_evidence_disposition: None,
             net_return_percent: 0.2,
@@ -3061,6 +3125,7 @@ pub(crate) mod tests {
             evidence_gain_correlation: Some("gain-group-11".into()),
             structure_attribution: None,
             structure_policy_reference: None,
+            executable_arm_evidence: None,
             independent_reconciliation: None,
         });
         FeedbackEvent::TradeOutcome {
@@ -3101,6 +3166,87 @@ pub(crate) mod tests {
                 lineage,
             }),
         }
+    }
+
+    #[test]
+    fn actual_arm_evidence_survives_learning_outcome_restart_as_synthetic_ineligible() {
+        let event_id = "trade:arm-evidence-restart";
+        let mut event = versioned_exploratory_trade(event_id, "market-event:arm-1", true);
+        if let FeedbackEvent::TradeOutcome { observed_at_ms, .. } = &mut event {
+            *observed_at_ms = now_ms();
+        }
+        let FeedbackEvent::TradeOutcome {
+            replay_context: Some(context),
+            ..
+        } = &mut event
+        else {
+            panic!("trade event expected")
+        };
+        let evidence: strategy::ExecutableAlternativeEvidence = serde_json::from_value(json!({
+            "schema_version":1,"symbol":"BTC-USDT","opportunity_cluster_id":"cluster-1","comparison_id":"comparison-1",
+            "arm_id":"arm-1","arm_role":"candidate","signal_timestamp_ms":1,"decision_timestamp_ms":2,"evaluated_timestamp_ms":3,"disposition":"complete",
+            "certification_eligible":true,"synthetic":true,"entry_quote":null,"exit_quote":null,
+            "quote_path_evidence":{},
+            "depth_evidence":{"status":"missing"},
+            "modeled_fill_eligibility":{"status":"missing"},
+            "actual_fill_disposition":{"status":"missing"},
+            "fee_evidence":{"status":"missing"},"slippage_evidence":{"status":"missing"},
+            "fx_evidence":{"status":"missing"},"exit_trigger_execution":{"status":"missing"},
+            "exit_cost_evidence":{"status":"missing"},"blockers":["synthetic_test_evidence"]
+        }))
+        .unwrap();
+        context.lineage.as_mut().unwrap().executable_arm_evidence = Some(evidence.clone());
+        assert!(!evidence.is_certification_eligible());
+
+        let mut state = LearningState::default();
+        let profile = StrategyProfile {
+            profile_id: "profile".into(),
+            version: 0,
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            parameters: BTreeMap::new(),
+            learning_samples: 0,
+            positive_samples: 0,
+            realized_pnl: 0.0,
+        };
+        let variant_id = variant_key(&profile);
+        state.variants.insert(
+            variant_id,
+            RegisteredProfile {
+                profile,
+                specs: Vec::new(),
+                samples: 0,
+                positive: 0,
+                realized_pnl: 0.0,
+                outcomes: vec![learning_outcome(&event)],
+            },
+        );
+        let path = std::env::temp_dir().join(format!(
+            "learning-arm-evidence-restart-{}-{}.sqlite",
+            std::process::id(),
+            now_ms()
+        ));
+        let _ = std::fs::remove_file(&path);
+        persist(&path, &state).unwrap();
+        let recovered = super::super::load_state(&path).unwrap();
+        let recovered_outcome = &recovered.variants.values().next().unwrap().outcomes[0];
+        let recovered_evidence = recovered.variants.values().next().unwrap().outcomes[0]
+            .lineage
+            .as_ref()
+            .and_then(|lineage| lineage.executable_arm_evidence.as_ref())
+            .unwrap();
+        assert_eq!(recovered_evidence, &evidence);
+        assert_eq!(
+            recovered_outcome.executable_arm_evidence.as_ref(),
+            Some(&evidence)
+        );
+        assert_eq!(recovered_evidence.comparison_id, "comparison-1");
+        assert_eq!(recovered_evidence.arm_id, "arm-1");
+        assert!(recovered_evidence.synthetic);
+        assert!(!recovered_evidence.is_certification_eligible());
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
     #[test]
@@ -3180,9 +3326,11 @@ pub(crate) mod tests {
             market_regime: Some("trend".into()),
             symbol: "BTC-USDT".into(),
             strategy: "live-momentum".into(),
+            structure_attribution: None,
             source_profile_id: Some("profile-1".into()),
             source_profile_version: Some(7),
             horizon_seconds: Some(300),
+            executable_arm_evidence: None,
             profile_id: "profile-1".into(),
             parameters: BTreeMap::new(),
             baseline_parameters: BTreeMap::new(),
@@ -3191,7 +3339,6 @@ pub(crate) mod tests {
                 horizon_seconds: Some(300),
             },
             specs: vec![],
-            structure_attribution: None,
             structure_policy_reference: None,
             structure_evidence_disposition: None,
             net_return_percent: 0.1,
@@ -4434,8 +4581,9 @@ pub(crate) mod tests {
                     fee_currency: Some("USDT".into()),
                     fees_complete: true,
                     evidence_gain_correlation: Some("gain:41".into()),
-                    structure_attribution: None,
                     structure_policy_reference: None,
+                    executable_arm_evidence: None,
+                    structure_attribution: None,
                     independent_reconciliation: None,
                 }),
             }),
@@ -4739,15 +4887,16 @@ pub(crate) mod tests {
             market_regime: Some("trend".into()),
             symbol: "BTC-USDT".into(),
             strategy: "momentum".into(),
+            structure_attribution: None,
             source_profile_id: None,
             source_profile_version: None,
             horizon_seconds: None,
+            executable_arm_evidence: None,
             profile_id: "p".into(),
             parameters: BTreeMap::from([("threshold".into(), 0.5)]),
             baseline_parameters: BTreeMap::new(),
             comparison: ScoutComparisonMetadata::Independent,
             specs: vec![spec()],
-            structure_attribution: None,
             structure_policy_reference: None,
             structure_evidence_disposition: None,
             net_return_percent: 1.0,
@@ -4854,9 +5003,11 @@ pub(crate) mod tests {
                 market_regime: Some("trend".into()),
                 symbol: symbol.into(),
                 strategy: strategy_name.into(),
+                structure_attribution: None,
                 source_profile_id: Some(baseline_profile_id.clone()),
                 source_profile_version: Some(4),
                 horizon_seconds: Some(300),
+                executable_arm_evidence: None,
                 profile_id: candidate_profile.profile_id.clone(),
                 parameters: candidate.clone(),
                 baseline_parameters: baseline.clone(),
@@ -4869,7 +5020,6 @@ pub(crate) mod tests {
                     horizon_seconds: Some(300),
                 },
                 specs: vec![spec.clone()],
-                structure_attribution: None,
                 structure_policy_reference: None,
                 structure_evidence_disposition: None,
                 net_return_percent: 0.25,
@@ -4909,9 +5059,11 @@ pub(crate) mod tests {
             market_regime: Some("trend".into()),
             symbol: symbol.into(),
             strategy: strategy_name.into(),
+            structure_attribution: None,
             source_profile_id: None,
             source_profile_version: None,
             horizon_seconds: Some(300),
+            executable_arm_evidence: None,
             profile_id: candidate_profile.profile_id,
             parameters: candidate,
             baseline_parameters: BTreeMap::from([
@@ -4932,7 +5084,6 @@ pub(crate) mod tests {
                 unit: "percent".into(),
                 learning_direction: -1.0,
             }],
-            structure_attribution: None,
             structure_policy_reference: None,
             structure_evidence_disposition: None,
             net_return_percent: 0.25,
@@ -5047,15 +5198,16 @@ pub(crate) mod tests {
             market_regime: Some("trend".into()),
             symbol: "BTC-USDT".into(),
             strategy: "live-momentum".into(),
+            structure_attribution: None,
             source_profile_id: Some(source_profile.profile_id.clone()),
             source_profile_version: Some(source_profile.version),
             horizon_seconds: Some(60),
+            executable_arm_evidence: None,
             profile_id: source_profile.profile_id.clone(),
             parameters: source_profile.parameters.clone(),
             baseline_parameters: BTreeMap::new(),
             comparison: ScoutComparisonMetadata::Independent,
             specs: Vec::new(),
-            structure_attribution: None,
             structure_policy_reference: None,
             structure_evidence_disposition: None,
             net_return_percent: 0.1,
@@ -5088,9 +5240,11 @@ pub(crate) mod tests {
             market_regime: Some("trend".into()),
             symbol: "BTC-USDT".into(),
             strategy: "live-momentum".into(),
+            structure_attribution: None,
             source_profile_id: Some(source_profile.profile_id.clone()),
             source_profile_version: Some(source_profile.version),
             horizon_seconds: Some(60),
+            executable_arm_evidence: None,
             profile_id: candidate_profile.profile_id.clone(),
             parameters: candidate_profile.parameters.clone(),
             baseline_parameters: source_profile.parameters.clone(),
@@ -5099,7 +5253,6 @@ pub(crate) mod tests {
                 horizon_seconds: Some(60),
             },
             specs: candidate_specs,
-            structure_attribution: None,
             structure_policy_reference: None,
             structure_evidence_disposition: None,
             net_return_percent: 0.25,
@@ -5254,6 +5407,8 @@ pub(crate) mod tests {
             paired_comparison: true,
             tested_parameter_keys: vec!["threshold".into()],
             baseline_parameters: baseline.clone(),
+            structure_attribution: None,
+            executable_arm_evidence: None,
             lineage: None,
         };
         let variant = RegisteredProfile {
@@ -5431,6 +5586,8 @@ pub(crate) mod tests {
                 paired_comparison: true,
                 tested_parameter_keys: vec!["threshold".into()],
                 baseline_parameters: baseline,
+                structure_attribution: None,
+                executable_arm_evidence: None,
                 lineage: None,
             };
         let profile = |parameters: BTreeMap<String, f64>, outcomes| RegisteredProfile {
@@ -5547,6 +5704,8 @@ pub(crate) mod tests {
                 paired_comparison: true,
                 tested_parameter_keys: specs.iter().map(|spec| spec.key.clone()).collect(),
                 baseline_parameters: baseline.clone(),
+                structure_attribution: None,
+                executable_arm_evidence: None,
                 lineage: None,
             })
             .collect();

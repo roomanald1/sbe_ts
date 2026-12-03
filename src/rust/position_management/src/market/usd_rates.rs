@@ -7,6 +7,14 @@ struct UsdRatesResponse {
     updated_at_by_currency: BTreeMap<String, u64>,
     #[serde(default)]
     source_record_id_by_currency: BTreeMap<String, String>,
+    #[serde(default = "default_fx_source_system")]
+    source_system: String,
+    #[serde(default)]
+    synthetic: bool,
+}
+
+fn default_fx_source_system() -> String {
+    "OKX".to_owned()
 }
 
 fn latest_stream_usd_rates() -> Option<UsdRatesResponse> {
@@ -52,6 +60,8 @@ fn latest_stream_usd_rates() -> Option<UsdRatesResponse> {
         updated_at,
         updated_at_by_currency,
         source_record_id_by_currency,
+        source_system: "OKX".to_owned(),
+        synthetic: false,
     })
 }
 
@@ -68,6 +78,8 @@ fn merge_usd_rate_snapshots(
         .source_record_id_by_currency
         .extend(fresh.source_record_id_by_currency.clone());
     merged.updated_at = merged.updated_at.max(fresh.updated_at);
+    merged.source_system = fresh.source_system.clone();
+    merged.synthetic = fresh.synthetic;
     merged.rates.insert("USD".to_owned(), 1.0);
     merged
 }
@@ -114,7 +126,8 @@ fn paper_exchange_fx_evidence_events(
             Some(serde_json::json!({
                 "schema_version": "paper_exchange_financial_evidence:v1",
                 "event_id": format!("okx-usd-fx:{source_record_id}"),
-                "source_system": "OKX",
+                "source_system": snapshot.source_system,
+                "synthetic": snapshot.synthetic,
                 "source_epoch": "okx-index-tickers:v1",
                 "source_cursor": timestamp,
                 "source_record_id": source_record_id,
@@ -216,13 +229,20 @@ pub fn set_test_usd_rates(rates: BTreeMap<String, f64>) {
         .keys()
         .map(|currency| (currency.clone(), now_ms))
         .collect();
+    let source_record_id_by_currency = rates
+        .keys()
+        .filter(|currency| currency.as_str() != "USD")
+        .map(|currency| (currency.clone(), format!("{currency}-USD:{now_ms}")))
+        .collect();
     USD_RATE_ORDER_SNAPSHOT
         .get_or_init(ArcSwapOption::empty)
         .store(Some(Arc::new(UsdRatesResponse {
             rates,
             updated_at: now_ms,
             updated_at_by_currency,
-            source_record_id_by_currency: BTreeMap::new(),
+            source_record_id_by_currency,
+            source_system: "deterministic_test_fixture".to_owned(),
+            synthetic: true,
         })));
 }
 
@@ -317,6 +337,8 @@ async fn fetch_usd_rates() -> Result<UsdRatesResponse, (StatusCode, String)> {
         updated_at,
         updated_at_by_currency,
         source_record_id_by_currency,
+        source_system: "OKX".to_owned(),
+        synthetic: false,
     })
 }
 
@@ -353,6 +375,8 @@ mod tests {
                 })
                 .collect(),
             updated_at_by_currency,
+            source_system: "OKX".to_owned(),
+            synthetic: false,
         }
     }
 

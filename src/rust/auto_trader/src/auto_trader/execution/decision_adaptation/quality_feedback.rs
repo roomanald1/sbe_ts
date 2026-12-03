@@ -99,9 +99,7 @@ fn record_order_fill_fee_evidence(
         }
         let fill_id = fill.get("fill_id").and_then(serde_json::Value::as_str);
         let amount = fill.get("fee").and_then(serde_json::Value::as_f64);
-        let currency = fill
-            .get("fee_currency")
-            .and_then(serde_json::Value::as_str);
+        let currency = fill.get("fee_currency").and_then(serde_json::Value::as_str);
         let pex_amount = fill
             .get("paper_exchange_fee_amount")
             .and_then(serde_json::Value::as_f64);
@@ -117,10 +115,18 @@ fn record_order_fill_fee_evidence(
             .and_then(serde_json::Value::as_str);
         let schedule_valid = schedule.is_some_and(|event| {
             event["event_type"].as_str() == Some("fee_schedule")
-                && event["source_system"].as_str().is_some_and(|value| !value.trim().is_empty())
-                && event["source_epoch"].as_str().is_some_and(|value| !value.trim().is_empty())
-                && event["source_cursor"].as_u64().is_some_and(|value| value > 0)
-                && event["source_record_id"].as_str().is_some_and(|value| !value.trim().is_empty())
+                && event["source_system"]
+                    .as_str()
+                    .is_some_and(|value| !value.trim().is_empty())
+                && event["source_epoch"]
+                    .as_str()
+                    .is_some_and(|value| !value.trim().is_empty())
+                && event["source_cursor"]
+                    .as_u64()
+                    .is_some_and(|value| value > 0)
+                && event["source_record_id"]
+                    .as_str()
+                    .is_some_and(|value| !value.trim().is_empty())
                 && event["fee_schedule_id"].as_str() == schedule_id
                 && event["fee_schedule_version"].as_str() == schedule_version
                 && event["symbol"].as_str() == Some(order.symbol.as_str())
@@ -141,9 +147,10 @@ fn record_order_fill_fee_evidence(
             Some("taker") => event["taker_rate"].as_f64(),
             _ => None,
         });
-        let expected_fee = quantity.zip(execution_price).zip(schedule_rate).map(
-            |((quantity, price), rate)| -(quantity * price * rate),
-        );
+        let expected_fee = quantity
+            .zip(execution_price)
+            .zip(schedule_rate)
+            .map(|((quantity, price), rate)| -(quantity * price * rate));
         let source_fee_matches = values_match(amount, expected_fee);
         let opportunity_matches = opportunity_id.as_deref().is_some_and(|opportunity_id| {
             fill["parent_order_id"].as_str() == Some(opportunity_id)
@@ -159,13 +166,12 @@ fn record_order_fill_fee_evidence(
                     !epoch.trim().is_empty() && sequence.parse::<u64>().is_ok()
                 })
         });
-        let source_amounts_match = values_match(
-            quantity,
-            fill["paper_exchange_source_quantity"].as_f64(),
-        ) && values_match(
-            execution_price,
-            fill["paper_exchange_source_price"].as_f64(),
-        );
+        let source_amounts_match =
+            values_match(quantity, fill["paper_exchange_source_quantity"].as_f64())
+                && values_match(
+                    execution_price,
+                    fill["paper_exchange_source_price"].as_f64(),
+                );
         let schedule_time_matches = timestamp.is_some_and(|timestamp| {
             schedule.is_some_and(|event| {
                 event["effective_from_utc_ms"]
@@ -195,28 +201,31 @@ fn record_order_fill_fee_evidence(
                         && lookup["entry"]["fee_schedule_status"].as_str() == Some("matched")
                         && lookup["entry"]["match_fill_cursor"].as_u64()
                             == fill["paper_exchange_source_cursor"].as_u64()
-                        && lookup["entry"]["match_symbol"].as_str()
-                            == Some(order.symbol.as_str())
-                        && lookup["entry"]["match_side"].as_str()
-                            == Some(order.side.as_str())
+                        && lookup["entry"]["match_symbol"].as_str() == Some(order.symbol.as_str())
+                        && lookup["entry"]["match_side"].as_str() == Some(order.side.as_str())
                         && values_match(lookup["entry"]["match_quantity"].as_f64(), quantity)
                         && values_match(lookup["entry"]["match_price"].as_f64(), execution_price)
                 })
                 && settlement.is_some_and(|receipt| {
                     receipt["source_system"].as_str() == Some("paper_exchange_simulator")
-                        && receipt["source_epoch"].as_str().is_some_and(|value| !value.trim().is_empty())
+                        && receipt["source_epoch"]
+                            .as_str()
+                            .is_some_and(|value| !value.trim().is_empty())
                         && receipt["provider_cursor"].as_u64()
                             == fill["paper_exchange_source_cursor"].as_u64()
                         && receipt["source_record_id"].as_str() == settled_id
-                        && receipt["local_cursor"].as_u64().is_some_and(|value| value > 0)
-                        && receipt["source_timestamp_utc_ms"].as_u64().is_some_and(|value| value > 0)
+                        && receipt["local_cursor"]
+                            .as_u64()
+                            .is_some_and(|value| value > 0)
+                        && receipt["source_timestamp_utc_ms"]
+                            .as_u64()
+                            .is_some_and(|value| value > 0)
                 })
                 && settlement_event.is_some_and(|event| {
                     event["event_type"].as_str() == Some("settled_execution")
                         && event["schema_version"].as_str()
                             == Some("paper_exchange_financial_evidence:v1")
-                        && event["source_system"].as_str()
-                            == Some("paper_exchange_simulator")
+                        && event["source_system"].as_str() == Some("paper_exchange_simulator")
                         && event["source_epoch"].as_str()
                             == settlement
                                 .and_then(|receipt| receipt.get("source_epoch"))
@@ -252,17 +261,27 @@ fn record_order_fill_fee_evidence(
                             == schedule.and_then(|event| event["source_record_id"].as_str())
                         && receipt["source_timestamp_utc_ms"].as_u64()
                             == schedule.and_then(|event| event["source_timestamp_utc_ms"].as_u64())
-                        && receipt["local_cursor"].as_u64().is_some_and(|value| value > 0)
+                        && receipt["local_cursor"]
+                            .as_u64()
+                            .is_some_and(|value| value > 0)
                 })
                 && schedule_receipt_event.is_some_and(|event| Some(event) == schedule)
         });
         let fee_known = fill["fee_known"].as_bool() == Some(true)
             && fill["paper_exchange_source_complete"].as_bool() == Some(true)
             && fill["paper_exchange_schema_version"].as_str() == Some("paper_exchange_match:v1")
-            && fill["paper_exchange_source_epoch"].as_str().is_some_and(|value| !value.trim().is_empty())
-            && fill["paper_exchange_source_cursor"].as_u64().is_some_and(|value| value > 0)
-            && fill["paper_exchange_execution_id"].as_str().is_some_and(|value| !value.trim().is_empty())
-            && fill["paper_exchange_request_fingerprint"].as_str().is_some_and(|value| !value.trim().is_empty())
+            && fill["paper_exchange_source_epoch"]
+                .as_str()
+                .is_some_and(|value| !value.trim().is_empty())
+            && fill["paper_exchange_source_cursor"]
+                .as_u64()
+                .is_some_and(|value| value > 0)
+            && fill["paper_exchange_execution_id"]
+                .as_str()
+                .is_some_and(|value| !value.trim().is_empty())
+            && fill["paper_exchange_request_fingerprint"]
+                .as_str()
+                .is_some_and(|value| !value.trim().is_empty())
             && amount.is_some_and(f64::is_finite)
             && currency.is_some_and(|value| !value.trim().is_empty())
             && values_match(amount, pex_amount)
@@ -315,7 +334,10 @@ fn attach_order_fill_fee_evidence(
     order: &TraderOrder,
 ) {
     let id = execution_outcome_event_id(order);
-    let Some(event) = feedback_outbox.iter_mut().find(|event| event.event_id == id) else {
+    let Some(event) = feedback_outbox
+        .iter_mut()
+        .find(|event| event.event_id == id)
+    else {
         if matches!(
             order.status.as_str(),
             "filled"
@@ -333,7 +355,11 @@ fn attach_order_fill_fee_evidence(
         return;
     };
     for row in evidence {
-        if !event.per_fill_fee_evidence.iter().any(|existing| existing == &row) {
+        if !event
+            .per_fill_fee_evidence
+            .iter()
+            .any(|existing| existing == &row)
+        {
             event.per_fill_fee_evidence.push(row);
         }
     }
@@ -342,9 +368,9 @@ fn attach_order_fill_fee_evidence(
     let mut total_quantity = 0.0;
     let fee_evidence_complete = !event.per_fill_fee_evidence.is_empty()
         && event.per_fill_fee_evidence.iter().all(|row| {
-            let valid_id = row["fill_id"].as_str().is_some_and(|id| {
-                id.starts_with("pm-fill:v1:") && fill_ids.insert(id.to_owned())
-            });
+            let valid_id = row["fill_id"]
+                .as_str()
+                .is_some_and(|id| id.starts_with("pm-fill:v1:") && fill_ids.insert(id.to_owned()));
             let settled_id_is_unique = row["settled_pex_fill_id"]
                 .as_str()
                 .is_some_and(|id| settled_fill_ids.insert(id.to_owned()));
@@ -358,13 +384,20 @@ fn attach_order_fill_fee_evidence(
                 && row["autotrader_order_timestamp"].as_u64() == Some(order.timestamp)
                 && row["execution_order_id"].as_str() == order.execution_order_id.as_deref()
                 && row["opportunity_id"].as_str()
-                    == order.revalidation_snapshot.as_ref().and_then(|snapshot| snapshot.opportunity_id.as_deref())
+                    == order
+                        .revalidation_snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.opportunity_id.as_deref())
                 && row["fee_known"].as_bool() == Some(true)
                 && settled_id_is_unique
         })
         && order.filled_quantity.is_finite()
         && (total_quantity - order.filled_quantity).abs()
-            <= 1e-9 * total_quantity.abs().max(order.filled_quantity.abs()).max(1.0);
+            <= 1e-9
+                * total_quantity
+                    .abs()
+                    .max(order.filled_quantity.abs())
+                    .max(1.0);
     event.fee_data_complete = Some(fee_evidence_complete);
     // Accepted fees are validated in the instrument's quote currency. The
     // resulting 5s metric subtracts entry fees only; no close fee is inferred.
@@ -382,8 +415,8 @@ fn decay_execution_quality(stats: &mut ExecutionLearningStats, now_ms: u64) {
     }
     let weight = 0.5_f64.powf(elapsed as f64 / LEARNING_HALF_LIFE_MS as f64);
     stats.samples = (stats.samples as f64 * weight).round() as usize;
-    stats.filled_samples = ((stats.filled_samples as f64 * weight).round() as usize)
-        .min(stats.samples);
+    stats.filled_samples =
+        ((stats.filled_samples as f64 * weight).round() as usize).min(stats.samples);
     stats.fill_rate_total *= weight;
     stats.cost_notional *= weight;
     stats.all_in_cost_notional_bps *= weight;
@@ -406,7 +439,12 @@ fn record_execution_order_quality(
                     .any(|event| event.event_id == legacy_id)))
         || !matches!(
             order.status.as_str(),
-            "filled" | "partially_filled_closed" | "expired_or_cancelled" | "cancelled" | "failed" | "interrupted"
+            "filled"
+                | "partially_filled_closed"
+                | "expired_or_cancelled"
+                | "cancelled"
+                | "failed"
+                | "interrupted"
         )
         || !matches!(order.purpose.as_str(), "signal" | "scout")
     {
@@ -415,7 +453,11 @@ fn record_execution_order_quality(
     let Some(context) = order.learning_context.as_deref() else {
         return;
     };
-    let order_type = order.order_type.split(" · ").next().unwrap_or(&order.order_type);
+    let order_type = order
+        .order_type
+        .split(" · ")
+        .next()
+        .unwrap_or(&order.order_type);
     // `fees_paid` defaults to zero for legacy settings and has no durable
     // completeness bit, while decision_mid has no source quote identity. Keep
     // legacy cost aggregates empty instead of presenting either default as a
@@ -463,8 +505,7 @@ fn record_execution_order_quality(
             .then_some(order.filled_quantity)
             .filter(|quantity| *quantity >= 0.0),
         side: matches!(order.side.as_str(), "buy" | "sell").then(|| order.side.clone()),
-        signed_filled_quantity: if !order.filled_quantity.is_finite()
-            || order.filled_quantity < 0.0
+        signed_filled_quantity: if !order.filled_quantity.is_finite() || order.filled_quantity < 0.0
         {
             None
         } else {
@@ -489,6 +530,7 @@ fn record_execution_order_quality(
             strategy::ExecutionAfterCostStatus::UnknownHorizon
         }),
         per_fill_fee_evidence: Vec::new(),
+        executable_arm_evidence: None,
     });
     recorded_order_ids.insert(id);
     while recorded_order_ids.len() > 20_000 {
@@ -549,11 +591,21 @@ fn score_execution_order_type(
     {
         return baseline;
     }
-    let depth_ratio = if side_depth > 0.0 { notional / side_depth } else { 0.0 };
+    let depth_ratio = if side_depth > 0.0 {
+        notional / side_depth
+    } else {
+        0.0
+    };
     // Large parent orders use the scheduler to work child slices against volume.
     let large_order = depth_ratio >= schedule_depth_threshold;
     let urgency = (signal.components.momentum_10s_percent.unwrap_or(0.0).abs() / 0.30)
-        .max(signal.components.pressure_without_price_move.unwrap_or(0.0).abs())
+        .max(
+            signal
+                .components
+                .pressure_without_price_move
+                .unwrap_or(0.0)
+                .abs(),
+        )
         .clamp(0.0, 1.0);
     // `learned` is returned only after its observed all-in cost beats the
     // baseline without materially worse fill rate. Preserve that choice for
@@ -567,19 +619,40 @@ fn score_execution_order_type(
         return learned;
     }
     let ranging = signal.ranging_probability.unwrap_or(0.0).clamp(0.0, 1.0);
-    let trend = (signal.components.trend_5m_volatility_units.unwrap_or(0.0).abs() / 3.0).clamp(0.0, 1.0);
+    let trend = (signal
+        .components
+        .trend_5m_volatility_units
+        .unwrap_or(0.0)
+        .abs()
+        / 3.0)
+        .clamp(0.0, 1.0);
     let fee_bps = configured_taker_fee_rate() * 10_000.0;
     let impact_bps = assessment.impact_bps;
     let scaled_impact_bps = if side_depth > 0.0 {
-        impact_bps * (notional / (side_depth * DEEP_BOOK_MAX_PARTICIPATION).max(1.0)).clamp(0.25, 4.0)
-    } else { impact_bps };
-    let candidates = [baseline, learned, AutoOrderType::Vwap, AutoOrderType::Twap,
-        AutoOrderType::PostOnlyLimit, AutoOrderType::Gtd, AutoOrderType::Ioc, AutoOrderType::Market];
+        impact_bps
+            * (notional / (side_depth * DEEP_BOOK_MAX_PARTICIPATION).max(1.0)).clamp(0.25, 4.0)
+    } else {
+        impact_bps
+    };
+    let candidates = [
+        baseline,
+        learned,
+        AutoOrderType::Vwap,
+        AutoOrderType::Twap,
+        AutoOrderType::PostOnlyLimit,
+        AutoOrderType::Gtd,
+        AutoOrderType::Ioc,
+        AutoOrderType::Market,
+    ];
     let mut best = learned;
     let mut best_score = f64::NEG_INFINITY;
     for (index, candidate) in candidates.into_iter().enumerate() {
-        if candidates[..index].contains(&candidate) { continue; }
-        if large_order && !matches!(candidate, AutoOrderType::Vwap | AutoOrderType::Twap) { continue; }
+        if candidates[..index].contains(&candidate) {
+            continue;
+        }
+        if large_order && !matches!(candidate, AutoOrderType::Vwap | AutoOrderType::Twap) {
+            continue;
+        }
         if candidate == AutoOrderType::Ioc
             && baseline == AutoOrderType::PostOnlyLimit
             && urgency < 0.80
@@ -592,11 +665,20 @@ fn score_execution_order_type(
             AutoOrderType::PostOnlyLimit | AutoOrderType::Gtd => 0.10,
             _ => 1.0,
         };
-        let expected_cost_bps = (if maker { configured_fee_rates_maker_bps() } else { fee_bps })
-            + scaled_impact_bps * impact_multiplier
-            + if maker { 0.0 } else { signal.components.aggressor_cost_bps.unwrap_or(0.0).abs() * 0.25 };
+        let expected_cost_bps = (if maker {
+            configured_fee_rates_maker_bps()
+        } else {
+            fee_bps
+        }) + scaled_impact_bps * impact_multiplier
+            + if maker {
+                0.0
+            } else {
+                signal.components.aggressor_cost_bps.unwrap_or(0.0).abs() * 0.25
+            };
         let mut score = if candidate == baseline { 1.0 } else { 0.0 };
-        if candidate == learned { score += 0.35; }
+        if candidate == learned {
+            score += 0.35;
+        }
         score += match candidate {
             AutoOrderType::Vwap => signal.strength.clamp(0.0, 1.0) * 0.6,
             AutoOrderType::Twap => ranging * 0.7,
@@ -607,17 +689,20 @@ fn score_execution_order_type(
         if matches!(candidate, AutoOrderType::Vwap | AutoOrderType::Twap) {
             score += ((depth_ratio - MIN_SCHEDULE_DEPTH_RATIO)
                 / (schedule_depth_threshold - MIN_SCHEDULE_DEPTH_RATIO).max(0.01))
-                .clamp(0.0, 1.0) * 2.0;
+            .clamp(0.0, 1.0)
+                * 2.0;
             score -= urgency * (risk_appetite / 100.0) * 0.7;
         }
         // Cost is a meaningful score component, but its bounded weight cannot
         // override a strong signal/regime fit by itself.
         score -= (expected_cost_bps / 10.0).clamp(0.0, 2.0) * 0.35;
-        if score > best_score { best = candidate; best_score = score; }
+        if score > best_score {
+            best = candidate;
+            best_score = score;
+        }
     }
     best
 }
-
 
 const LOSS_CLUSTER_SIZE: usize = 3;
 const LOSS_CLUSTER_WINDOW_MS: u64 = 6 * 60 * 60 * 1_000;
@@ -635,14 +720,25 @@ struct ExplorationRiskAdjustment {
 fn weighted_exploration_risk_scale(samples: &[(u64, f64)], now_ms: u64) -> (f64, f64) {
     const LOSS_HALF_LIFE_MS: f64 = 3.0 * 60.0 * 60.0 * 1_000.0;
     const WIN_HALF_LIFE_MS: f64 = 60.0 * 60.0 * 1_000.0;
-    let (weight, loss_weight, weighted_return) = samples.iter().fold((0.0, 0.0, 0.0), |(weight, loss_weight, total), (timestamp, net)| {
-        let age = now_ms.saturating_sub(*timestamp) as f64;
-        // Loss evidence decays more slowly than wins, so recovery requires
-        // sustained positive realized outcomes.
-        let half_life = if *net < 0.0 { LOSS_HALF_LIFE_MS } else { WIN_HALF_LIFE_MS };
-        let sample_weight = 0.5_f64.powf(age / half_life);
-        (weight + sample_weight, loss_weight + if *net < 0.0 { sample_weight } else { 0.0 }, total + sample_weight * net)
-    });
+    let (weight, loss_weight, weighted_return) = samples.iter().fold(
+        (0.0, 0.0, 0.0),
+        |(weight, loss_weight, total), (timestamp, net)| {
+            let age = now_ms.saturating_sub(*timestamp) as f64;
+            // Loss evidence decays more slowly than wins, so recovery requires
+            // sustained positive realized outcomes.
+            let half_life = if *net < 0.0 {
+                LOSS_HALF_LIFE_MS
+            } else {
+                WIN_HALF_LIFE_MS
+            };
+            let sample_weight = 0.5_f64.powf(age / half_life);
+            (
+                weight + sample_weight,
+                loss_weight + if *net < 0.0 { sample_weight } else { 0.0 },
+                total + sample_weight * net,
+            )
+        },
+    );
     if weight <= 0.0 {
         return (1.0, 0.0);
     }
@@ -652,10 +748,7 @@ fn weighted_exploration_risk_scale(samples: &[(u64, f64)], now_ms: u64) -> (f64,
     ((1.0 - 0.65 * confidence * shortfall).clamp(0.35, 1.0), mean)
 }
 
-fn weighted_exploration_net_return_lcb_percent(
-    samples: &[(u64, f64)],
-    now_ms: u64,
-) -> Option<f64> {
+fn weighted_exploration_net_return_lcb_percent(samples: &[(u64, f64)], now_ms: u64) -> Option<f64> {
     const LOSS_HALF_LIFE_MS: f64 = 3.0 * 60.0 * 60.0 * 1_000.0;
     const WIN_HALF_LIFE_MS: f64 = 60.0 * 60.0 * 1_000.0;
     let (weight, squared_weight, weighted_return, weighted_square) = samples.iter().fold(
@@ -707,7 +800,10 @@ fn contextual_exploration_risk_adjustment(
     settings: &Settings,
     now_ms: u64,
 ) -> ExplorationRiskAdjustment {
-    let Some(strategy) = signal.strategy.as_deref().and_then(Strategy::from_name)
+    let Some(strategy) = signal
+        .strategy
+        .as_deref()
+        .and_then(Strategy::from_name)
         .filter(|strategy| strategy.is_live_insight())
     else {
         return ExplorationRiskAdjustment::neutral();
@@ -721,29 +817,41 @@ fn contextual_exploration_risk_adjustment(
     let as_of_ms = now_ms.min(signal.timestamp);
     let mut samples = Vec::<(u64, f64, String)>::new();
     for (key, returns) in &settings.recent_profile_context_returns {
-        let Some((_, context)) = key.split_once('|') else { continue; };
+        let Some((_, context)) = key.split_once('|') else {
+            continue;
+        };
         let mut parts = context.split(':');
         let (Some(side), Some(regime), Some(symbol), Some(kind)) =
             (parts.next(), parts.next(), parts.next(), parts.next())
-        else { continue; };
+        else {
+            continue;
+        };
         if side != direction || symbol != signal.symbol || kind != strategy.as_str() {
             continue;
         }
         for &(timestamp, net_return) in returns {
-            if timestamp < as_of_ms && as_of_ms.saturating_sub(timestamp) <= WINDOW_MS
+            if timestamp < as_of_ms
+                && as_of_ms.saturating_sub(timestamp) <= WINDOW_MS
                 && net_return.is_finite()
             {
                 samples.push((timestamp, net_return, regime.to_owned()));
             }
         }
     }
-    let requested_regime = signal.market_regime.as_deref()
+    let requested_regime = signal
+        .market_regime
+        .as_deref()
         .filter(|regime| matches!(*regime, "range" | "trend" | "volatile" | "mixed"));
     let regime_samples = requested_regime.map(|regime| {
-        samples.iter().filter(|(_, _, sample_regime)| sample_regime == regime)
-            .cloned().collect::<Vec<_>>()
+        samples
+            .iter()
+            .filter(|(_, _, sample_regime)| sample_regime == regime)
+            .cloned()
+            .collect::<Vec<_>>()
     });
-    let regime_scoped = regime_samples.as_ref().is_some_and(|subset| subset.len() >= 6);
+    let regime_scoped = regime_samples
+        .as_ref()
+        .is_some_and(|subset| subset.len() >= 6);
     if regime_scoped {
         samples = regime_samples.unwrap_or_default();
     }
@@ -753,7 +861,10 @@ fn contextual_exploration_risk_adjustment(
     if samples.len() < 3 {
         return ExplorationRiskAdjustment::neutral();
     }
-    let risk_samples = samples.iter().map(|(timestamp, net, _)| (*timestamp, *net)).collect::<Vec<_>>();
+    let risk_samples = samples
+        .iter()
+        .map(|(timestamp, net, _)| (*timestamp, *net))
+        .collect::<Vec<_>>();
     let (scale, mean) = weighted_exploration_risk_scale(&risk_samples, now_ms);
     let net_return_lcb = weighted_exploration_net_return_lcb_percent(&risk_samples, as_of_ms);
     ExplorationRiskAdjustment {
@@ -1150,10 +1261,11 @@ mod execution_outcome_feedback_tests {
             non_quote_outbox[0].per_fill_fee_evidence[0]["fee_known"],
             false
         );
-        assert!(non_quote_outbox[0].per_fill_fee_evidence[0]
-            ["settled_pex_fill_id"]
-            .as_str()
-            .is_some());
+        assert!(
+            non_quote_outbox[0].per_fill_fee_evidence[0]["settled_pex_fill_id"]
+                .as_str()
+                .is_some()
+        );
         assert_eq!(
             non_quote_outbox[0].per_fill_fee_evidence[0]["fee_amount"],
             serde_json::Value::Null
@@ -1165,9 +1277,7 @@ mod execution_outcome_feedback_tests {
         let mut order = order_with_lineage("filled", 1.0, 1.0, Some("opportunity-7"));
         order.execution_order_id = Some("resting-order-7".into());
         let fills = (1..=MAX_EXECUTION_FILL_EVIDENCE_ROWS_PER_ORDER as u64 + 1)
-            .map(|sequence| {
-                settled_fill_evidence(&order, sequence, 0.01, 100.0, "USDT")
-            })
+            .map(|sequence| settled_fill_evidence(&order, sequence, 0.01, 100.0, "USDT"))
             .collect::<Vec<_>>();
         let mut evidence_by_order = BTreeMap::new();
         record_order_fill_fee_evidence(&mut evidence_by_order, &order, &fills);
@@ -1196,8 +1306,7 @@ mod execution_outcome_feedback_tests {
                 std::slice::from_ref(&fill),
             );
         }
-        let mut overflow_order =
-            order_with_lineage("resting", 1.0, 0.0, Some("opportunity-7"));
+        let mut overflow_order = order_with_lineage("resting", 1.0, 0.0, Some("opportunity-7"));
         overflow_order.timestamp = MAX_EXECUTION_FILL_EVIDENCE_ORDERS as u64;
         overflow_order.execution_order_id = Some("overflow-order".into());
         let overflow_fill = settled_fill_evidence(&overflow_order, 1, 1.0, 100.0, "USDT");
@@ -1206,22 +1315,29 @@ mod execution_outcome_feedback_tests {
             &overflow_order,
             std::slice::from_ref(&overflow_fill),
         );
-        assert_eq!(
-            evidence_by_order.len(),
-            MAX_EXECUTION_FILL_EVIDENCE_ORDERS
-        );
+        assert_eq!(evidence_by_order.len(), MAX_EXECUTION_FILL_EVIDENCE_ORDERS);
         assert!(!evidence_by_order.contains_key(&overflow_order.timestamp));
     }
 }
 
 fn has_recent_profile_loss_cluster(signal: &Signal, settings: &Settings, now_ms: u64) -> bool {
-    let Some(strategy) = signal.strategy.as_deref().and_then(Strategy::from_name) else { return false; };
+    let Some(strategy) = signal.strategy.as_deref().and_then(Strategy::from_name) else {
+        return false;
+    };
     let parameters = signal_strategy_parameters(signal);
     let profile = strategy::profile_id(&signal.symbol, strategy.as_str(), &parameters);
     let key = format!("{profile}|{}", market_context(signal));
-    let Some(returns) = settings.recent_profile_context_returns.get(&key) else { return false; };
-    returns.len() >= LOSS_CLUSTER_SIZE && returns.iter().take(LOSS_CLUSTER_SIZE).all(|(timestamp, value)| {
-        *timestamp <= now_ms && now_ms.saturating_sub(*timestamp) <= LOSS_CLUSTER_WINDOW_MS
-            && value.is_finite() && *value < 0.0
-    })
+    let Some(returns) = settings.recent_profile_context_returns.get(&key) else {
+        return false;
+    };
+    returns.len() >= LOSS_CLUSTER_SIZE
+        && returns
+            .iter()
+            .take(LOSS_CLUSTER_SIZE)
+            .all(|(timestamp, value)| {
+                *timestamp <= now_ms
+                    && now_ms.saturating_sub(*timestamp) <= LOSS_CLUSTER_WINDOW_MS
+                    && value.is_finite()
+                    && *value < 0.0
+            })
 }

@@ -821,7 +821,475 @@ struct PortfolioEvidenceIntervalV1 {
     independent_execution_ledger_reconciled: bool,
     #[serde(default)]
     quantitative_eligibility: String,
+    /// Action-level rows are additive to the established account aggregate.
+    /// They remain partial until PM has complete assignment/cash/mark lineage.
+    #[serde(default)]
+    action_scoped_portfolio_evidence: ActionScopedPortfolioEvidenceV1,
     completeness_reasons: Vec<String>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct ActionScopedPortfolioEvidenceV1 {
+    schema_version: u32,
+    status: String,
+    source_epoch: Option<String>,
+    source_cursor_start: Option<u64>,
+    source_cursor_end: Option<u64>,
+    source_record_ids: Vec<String>,
+    comparisons: Vec<ActionScopedComparisonV1>,
+    blockers: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ActionScopedComparisonV1 {
+    family: String,
+    comparison_id: String,
+    profile_id: String,
+    profile_version: u64,
+    source_profile_hash: String,
+    source_event_ids: Vec<String>,
+    source_insight_event_ids: Vec<String>,
+    opportunity_ids: Vec<String>,
+    opportunity_cluster_ids: Vec<String>,
+    baseline_daily_portfolio_returns: Vec<ActionDailyPortfolioReturnV1>,
+    candidate_daily_portfolio_returns: Vec<ActionDailyPortfolioReturnV1>,
+    baseline_arms: Vec<ActionArmPortfolioIntervalV1>,
+    candidate_arms: Vec<ActionArmPortfolioIntervalV1>,
+    blockers: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ActionArmPortfolioIntervalV1 {
+    schema_version: u32,
+    arm_id: String,
+    arm_role: String,
+    action_sha256: String,
+    assignment_ids: Vec<String>,
+    symbol: String,
+    strategy: String,
+    detector_id: String,
+    detector_version: String,
+    parameter_digest: String,
+    context_hash: String,
+    direction: Option<String>,
+    risk_cap_usd: f64,
+    notional_cap_usd: f64,
+    assignment_source_epochs: Vec<String>,
+    assignment_source_cursors: Vec<u64>,
+    interval_start_utc_ms: Option<u64>,
+    interval_end_utc_ms: u64,
+    opening_position_quantity: Option<f64>,
+    closing_position_quantity: Option<f64>,
+    fill_count: usize,
+    reconciled_fill_count: usize,
+    known_fee_count: usize,
+    paper_exchange_fee_match_count: usize,
+    synthetic: bool,
+    fill_evidence: Vec<ActionArmFillEvidenceV1>,
+    /// Action-specific cash and returns are deliberately null until the PM
+    /// ledger can prove cash, FX and mark attribution for this arm.
+    opening_cash_usd: Option<f64>,
+    closing_cash_usd: Option<f64>,
+    daily_portfolio_returns: Vec<ActionDailyPortfolioReturnV1>,
+    flat_days_utc: Vec<String>,
+    source_epoch: Option<String>,
+    source_cursor_start: Option<u64>,
+    source_cursor_end: Option<u64>,
+    source_record_ids: Vec<String>,
+    complete: bool,
+    blockers: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ActionArmFillEvidenceV1 {
+    fill_id: Option<String>,
+    timestamp_utc_ms: u64,
+    side: String,
+    quantity: f64,
+    execution_price: f64,
+    fee: Option<f64>,
+    fee_currency: Option<String>,
+    paper_exchange_fee_amount: Option<f64>,
+    paper_exchange_fee_currency: Option<String>,
+    paper_exchange_fee_schedule_id: Option<String>,
+    paper_exchange_fee_schedule_version: Option<String>,
+    slippage: Option<f64>,
+    slippage_bps: Option<f64>,
+    paper_exchange_source_epoch: Option<String>,
+    paper_exchange_source_cursor: Option<u64>,
+    paper_exchange_execution_id: Option<String>,
+    paper_exchange_source_match_complete: bool,
+    paper_exchange_settled_receipt_available: bool,
+    settled_execution_evidence: Option<serde_json::Value>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct ActionDailyPortfolioReturnV1 {
+    utc_day: String,
+    baseline_return_pct: Option<f64>,
+    candidate_return_pct: Option<f64>,
+    source_record_ids: Vec<String>,
+    complete: bool,
+    blockers: Vec<String>,
+}
+
+fn build_action_scoped_portfolio_evidence(
+    trades: &[PositionTrade],
+    ledger_epoch: Option<&str>,
+    source_cursor_start: Option<u64>,
+    source_cursor_end: u64,
+    interval_start_utc_ms: Option<u64>,
+    interval_end_utc_ms: u64,
+) -> ActionScopedPortfolioEvidenceV1 {
+    const MAX_ACTION_COMPARISONS: usize = 256;
+    const MAX_ARMS_PER_COMPARISON: usize = 128;
+    const MAX_FILL_EVIDENCE_PER_ARM: usize = 128;
+    const MAX_SOURCE_RECORD_IDS: usize = 4_096;
+    // A comparison is a candidate family over many source opportunities, not
+    // one row per event. Keep source event/cluster membership inside the
+    // comparison projection so Learning can assess the complete action
+    // portfolio across its observed days.
+    type ComparisonKey = (String, String, String, u64, String);
+    type ArmKey = (String, String, String, String, String, String);
+
+    let mut blockers = Vec::new();
+    let mut comparisons = BTreeMap::<ComparisonKey, Vec<&PositionTrade>>::new();
+    let mut source_record_ids = BTreeSet::new();
+    let mut source_record_ids_truncated = false;
+    let mut attributed_fill_count = 0usize;
+    for trade in trades {
+        let Some(lineage) = trade.action_arm_lineage.as_ref() else {
+            continue;
+        };
+        attributed_fill_count += 1;
+        if source_record_ids.len() < MAX_SOURCE_RECORD_IDS {
+            if let Some(id) = trade.fill_id.as_ref().filter(|id| !id.trim().is_empty()) {
+                source_record_ids.insert(id.clone());
+            }
+        } else if trade.fill_id.as_ref().is_some_and(|id| !source_record_ids.contains(id)) {
+            source_record_ids_truncated = true;
+        }
+        if source_record_ids.len() < MAX_SOURCE_RECORD_IDS {
+            if let Some(id) = trade.paper_exchange_execution_id.as_ref() {
+                source_record_ids.insert(id.clone());
+            }
+        } else if trade.paper_exchange_execution_id.as_ref().is_some_and(|id| !source_record_ids.contains(id)) {
+            source_record_ids_truncated = true;
+        }
+        let key = (
+            lineage.family.clone(),
+            lineage.comparison_id.clone(),
+            lineage.profile_id.clone(),
+            lineage.profile_version,
+            lineage.source_profile_hash.clone(),
+        );
+        comparisons.entry(key).or_default().push(trade);
+    }
+    if attributed_fill_count == 0 {
+        blockers.push("action_arm_lineage_missing_from_existing_pm_fill_rows".to_owned());
+        blockers.push("action_assignment_nonfill_abstention_and_flat_census_unavailable".to_owned());
+    } else if attributed_fill_count < trades.len() {
+        blockers.push("action_assignment_census_contains_unattributed_legacy_or_other_fills".to_owned());
+    }
+
+    if comparisons.len() > MAX_ACTION_COMPARISONS {
+        blockers.push("action_comparison_projection_truncated".to_owned());
+    }
+    if source_record_ids_truncated {
+        blockers.push("action_source_record_id_projection_truncated".to_owned());
+    }
+    let mut output = Vec::new();
+    for (key, comparison_trades) in comparisons.into_iter().take(MAX_ACTION_COMPARISONS) {
+        let mut comparison_blockers = Vec::new();
+        let mut arms = BTreeMap::<ArmKey, Vec<&PositionTrade>>::new();
+        for trade in comparison_trades.iter().copied() {
+            let lineage = trade.action_arm_lineage.as_ref().expect("grouped lineage");
+            let arm_key = (
+                lineage.arm_id.clone(),
+                lineage.arm_role.clone(),
+                lineage.action_sha256.clone(),
+                lineage.symbol.clone(),
+                lineage.strategy.clone(),
+                lineage.detector_id.clone(),
+            );
+            arms.entry(arm_key).or_default().push(trade);
+            for reason in lineage.completeness_blockers(trade.timestamp) {
+                comparison_blockers.push(reason);
+            }
+            if trade.action_arm_lineage.as_ref().is_some_and(|lineage| {
+                lineage.symbol != trade.symbol
+            }) {
+                comparison_blockers.push("action_arm_lineage_symbol_mismatch".to_owned());
+            }
+        }
+        if arms.len() > MAX_ARMS_PER_COMPARISON {
+            comparison_blockers.push("action_arm_projection_truncated".to_owned());
+        }
+        let mut baseline_arms = Vec::new();
+        let mut candidate_arms = Vec::new();
+        for ((arm_id, role, action_sha256, _symbol, _strategy, _detector_id), arm_trades) in
+            arms.into_iter().take(MAX_ARMS_PER_COMPARISON)
+        {
+            let first = arm_trades[0]
+                .action_arm_lineage
+                .as_ref()
+                .expect("grouped lineage")
+                .clone();
+            let mut arm_blockers = vec![
+                "action_specific_cash_checkpoints_unavailable_in_pm_ledger".to_owned(),
+                "action_specific_fx_and_mark_attribution_unavailable".to_owned(),
+                "action_assignment_nonfill_abstention_and_flat_census_unavailable".to_owned(),
+                "action_scoped_daily_portfolio_returns_not_derivable_from_closed_fills".to_owned(),
+            ];
+            let mut evidence_rows = Vec::with_capacity(arm_trades.len());
+            let mut closing_quantity = 0.0;
+            let mut interval_open_quantity = 0.0;
+            let mut source_cursors = BTreeSet::new();
+            let mut assignment_source_epochs = BTreeSet::new();
+            let mut assignment_source_cursors = BTreeSet::new();
+            let mut assignment_ids = BTreeSet::new();
+            let mut fill_ids = BTreeSet::new();
+            let mut reconciled_fill_count = 0usize;
+            let mut known_fee_count = 0usize;
+            let mut paper_exchange_fee_match_count = 0usize;
+            let mut synthetic = false;
+            let mut fill_count = 0usize;
+            let mut identity_consistent = true;
+            for trade in arm_trades {
+                fill_count += 1;
+                let lineage = trade.action_arm_lineage.as_ref().expect("grouped lineage");
+                synthetic |= lineage.synthetic;
+                assignment_ids.insert(lineage.assignment_id.clone());
+                assignment_source_epochs.insert(lineage.source_epoch.clone());
+                assignment_source_cursors.insert(lineage.source_cursor);
+                if lineage.action_sha256 != action_sha256
+                    || lineage.arm_id != arm_id
+                    || lineage.arm_role != role
+                    || lineage.symbol != first.symbol
+                    || lineage.strategy != first.strategy
+                    || lineage.detector_id != first.detector_id
+                    || lineage.detector_version != first.detector_version
+                    || lineage.parameter_digest != first.parameter_digest
+                    || lineage.context_hash != first.context_hash
+                    || lineage.direction != first.direction
+                    || lineage.risk_cap_usd != first.risk_cap_usd
+                    || lineage.notional_cap_usd != first.notional_cap_usd
+                {
+                    identity_consistent = false;
+                }
+                if let Some(sequence) = trade.fill_id.as_deref().and_then(|id| {
+                    ledger_epoch.and_then(|epoch| canonical_fill_sequence(id, epoch))
+                }) {
+                    source_cursors.insert(sequence);
+                }
+                if let Some(fill_id) = trade.fill_id.clone() {
+                    fill_ids.insert(fill_id);
+                }
+                let signed_quantity = if matches!(&trade.side, TradeSide::Buy) {
+                    trade.quantity.abs()
+                } else {
+                    -trade.quantity.abs()
+                };
+                if interval_start_utc_ms.is_some_and(|start| trade.timestamp < start) {
+                    interval_open_quantity += signed_quantity;
+                }
+                if trade.timestamp <= interval_end_utc_ms {
+                    closing_quantity += signed_quantity;
+                }
+                let reconciled = trade.paper_exchange_source_complete == Some(true)
+                    && trade.paper_exchange_source_epoch.as_deref().is_some_and(|v| !v.is_empty())
+                    && trade.paper_exchange_source_cursor.is_some_and(|v| v > 0)
+                    && trade.paper_exchange_execution_id.as_deref().is_some_and(|v| !v.is_empty());
+                reconciled_fill_count += usize::from(reconciled);
+                known_fee_count += usize::from(trade.fee_known && !trade.fee_currency.trim().is_empty());
+                let paper_fee_matches = trade.fee_known
+                    && trade.paper_exchange_fee_amount.is_some_and(|fee| {
+                        fee.is_finite() && (fee - trade.fee).abs() <= 1e-8
+                    })
+                    && trade.paper_exchange_fee_currency.as_deref().is_some_and(|currency| {
+                        currency.eq_ignore_ascii_case(&trade.fee_currency)
+                    });
+                paper_exchange_fee_match_count += usize::from(paper_fee_matches);
+                if evidence_rows.len() < MAX_FILL_EVIDENCE_PER_ARM {
+                    evidence_rows.push(ActionArmFillEvidenceV1 {
+                    fill_id: trade.fill_id.clone(),
+                    timestamp_utc_ms: trade.timestamp,
+                    side: if matches!(&trade.side, TradeSide::Buy) { "buy" } else { "sell" }.to_owned(),
+                    quantity: trade.quantity,
+                    execution_price: trade.execution_price,
+                    fee: trade.fee_known.then_some(trade.fee),
+                    fee_currency: trade.fee_known.then(|| trade.fee_currency.clone()),
+                    paper_exchange_fee_amount: trade.paper_exchange_fee_amount,
+                    paper_exchange_fee_currency: trade.paper_exchange_fee_currency.clone(),
+                    paper_exchange_fee_schedule_id: trade.paper_exchange_fee_schedule_id.clone(),
+                    paper_exchange_fee_schedule_version: trade.paper_exchange_fee_schedule_version.clone(),
+                    slippage: trade.slippage,
+                    slippage_bps: trade.slippage_bps,
+                    paper_exchange_source_epoch: trade.paper_exchange_source_epoch.clone(),
+                    paper_exchange_source_cursor: trade.paper_exchange_source_cursor,
+                    paper_exchange_execution_id: trade.paper_exchange_execution_id.clone(),
+                    paper_exchange_source_match_complete: reconciled,
+                    paper_exchange_settled_receipt_available: trade.paper_exchange_settled_execution_evidence.is_some(),
+                        settled_execution_evidence: trade.paper_exchange_settled_execution_evidence.clone(),
+                    });
+                }
+            }
+            if !identity_consistent {
+                arm_blockers.push("mismatched_action_identity_within_arm".to_owned());
+            }
+            if reconciled_fill_count != fill_count {
+                arm_blockers.push("paper_exchange_exact_fill_reconciliation_incomplete".to_owned());
+            }
+            if known_fee_count != fill_count {
+                arm_blockers.push("fill_fee_or_fee_currency_unknown".to_owned());
+            }
+            if paper_exchange_fee_match_count != fill_count {
+                arm_blockers.push("pm_fee_not_exactly_matched_to_paper_exchange_fee_evidence".to_owned());
+            }
+            if fill_count != evidence_rows.len() {
+                arm_blockers.push("action_arm_fill_evidence_truncated".to_owned());
+            }
+            if evidence_rows.iter().any(|row| !row.paper_exchange_settled_receipt_available) {
+                arm_blockers.push("paper_exchange_settled_receipt_not_durable_in_pm_fill_row".to_owned());
+            }
+            if source_cursors.len() != fill_count {
+                arm_blockers.push("pm_fill_source_cursor_missing_or_mismatched".to_owned());
+            }
+            let mut arm_record_ids = fill_ids.into_iter().collect::<Vec<_>>();
+            for row in &evidence_rows {
+                if let Some(id) = row.paper_exchange_execution_id.as_ref() {
+                    arm_record_ids.push(id.clone());
+                }
+            }
+            arm_record_ids.sort();
+            arm_record_ids.dedup();
+            arm_blockers.sort();
+            arm_blockers.dedup();
+            let projection = ActionArmPortfolioIntervalV1 {
+                schema_version: 1,
+                arm_id,
+                arm_role: role.clone(),
+                action_sha256,
+                assignment_ids: assignment_ids.into_iter().collect(),
+                symbol: first.symbol.clone(),
+                strategy: first.strategy.clone(),
+                detector_id: first.detector_id.clone(),
+                detector_version: first.detector_version.clone(),
+                parameter_digest: first.parameter_digest.clone(),
+                context_hash: first.context_hash.clone(),
+                direction: first.direction.clone(),
+                risk_cap_usd: first.risk_cap_usd,
+                notional_cap_usd: first.notional_cap_usd,
+                assignment_source_epochs: assignment_source_epochs.into_iter().collect(),
+                assignment_source_cursors: assignment_source_cursors.into_iter().collect(),
+                interval_start_utc_ms,
+                interval_end_utc_ms,
+                opening_position_quantity: interval_start_utc_ms.map(|_| interval_open_quantity),
+                closing_position_quantity: Some(closing_quantity),
+                fill_count,
+                reconciled_fill_count,
+                known_fee_count,
+                paper_exchange_fee_match_count,
+                synthetic,
+                fill_evidence: evidence_rows,
+                opening_cash_usd: None,
+                closing_cash_usd: None,
+                daily_portfolio_returns: Vec::new(),
+                flat_days_utc: Vec::new(),
+                source_epoch: ledger_epoch.map(str::to_owned),
+                source_cursor_start,
+                source_cursor_end: Some(source_cursor_end),
+                source_record_ids: arm_record_ids,
+                complete: false,
+                blockers: arm_blockers,
+            };
+            if role == "baseline" {
+                baseline_arms.push(projection);
+            } else if role == "candidate" {
+                candidate_arms.push(projection);
+            } else {
+                comparison_blockers.push("unsupported_action_arm_role_for_baseline_candidate_portfolio".to_owned());
+            }
+        }
+        if baseline_arms.is_empty() {
+            comparison_blockers.push("source_backed_baseline_action_arm_missing".to_owned());
+        }
+        if candidate_arms.is_empty() {
+            comparison_blockers.push("source_backed_candidate_action_arm_missing".to_owned());
+        }
+        comparison_blockers.push("complete_assignment_census_with_nonfills_and_abstentions_unavailable".to_owned());
+        comparison_blockers.push("action_specific_portfolio_cash_fx_and_daily_mark_stream_unavailable".to_owned());
+        comparison_blockers.sort();
+        comparison_blockers.dedup();
+        let opportunity_ids = comparison_trades
+            .iter()
+            .filter_map(|trade| trade.action_arm_lineage.as_ref())
+            .map(|lineage| lineage.opportunity_id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let source_event_ids = comparison_trades
+            .iter()
+            .filter_map(|trade| trade.action_arm_lineage.as_ref())
+            .map(|lineage| lineage.source_event_id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let source_insight_event_ids = comparison_trades
+            .iter()
+            .filter_map(|trade| trade.action_arm_lineage.as_ref())
+            .map(|lineage| lineage.source_insight_event_id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        let opportunity_cluster_ids = comparison_trades
+            .iter()
+            .filter_map(|trade| trade.action_arm_lineage.as_ref())
+            .map(|lineage| lineage.opportunity_cluster_id.clone())
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        output.push(ActionScopedComparisonV1 {
+            family: key.0,
+            comparison_id: key.1,
+            profile_id: key.2,
+            profile_version: key.3,
+            source_profile_hash: key.4,
+            source_event_ids,
+            source_insight_event_ids,
+            opportunity_ids,
+            opportunity_cluster_ids,
+            baseline_daily_portfolio_returns: Vec::new(),
+            candidate_daily_portfolio_returns: Vec::new(),
+            baseline_arms,
+            candidate_arms,
+            blockers: comparison_blockers,
+        });
+    }
+    output.sort_by(|a, b| {
+        a.family.cmp(&b.family)
+            .then_with(|| a.comparison_id.cmp(&b.comparison_id))
+            .then_with(|| a.opportunity_cluster_ids.cmp(&b.opportunity_cluster_ids))
+    });
+    if output.is_empty() {
+        blockers.push("no_exact_action_comparison_rows_available".to_owned());
+    }
+    blockers.extend([
+        "position_manager_has_no_durable_action_assignment_census_for_no_order_or_abstention".to_owned(),
+        "position_manager_has_no_per_action_cash_checkpoint_or_flat_day_proof".to_owned(),
+    ]);
+    blockers.sort();
+    blockers.dedup();
+    ActionScopedPortfolioEvidenceV1 {
+        schema_version: 1,
+        status: "partial".to_owned(),
+        source_epoch: ledger_epoch.map(str::to_owned),
+        source_cursor_start,
+        source_cursor_end: Some(source_cursor_end),
+        source_record_ids: source_record_ids.into_iter().collect(),
+        comparisons: output,
+        blockers,
+    }
 }
 
 fn capture_open_position_valuations(
@@ -1707,16 +2175,17 @@ fn save_sqlite_ledger_with_market_marks_at(
         .zip(opening_cash_total_usd)
         .map(|(pnl, opening)| pnl / opening * 100.0)
         .filter(|value| value.is_finite());
+    let interval_start_utc_ms = if is_baseline {
+        Some(observed_at_ms)
+    } else {
+        previous.as_ref().map(|prior| prior.interval_end_utc_ms)
+    };
     let checkpoint = PortfolioEvidenceIntervalV1 {
         schema_version: 1,
         evidence_id: evidence_id.clone(),
         portfolio_id: "paper-default".to_owned(),
         execution_mode: "paper".to_owned(),
-        interval_start_utc_ms: if is_baseline {
-            Some(observed_at_ms)
-        } else {
-            previous.as_ref().map(|prior| prior.interval_end_utc_ms)
-        },
+        interval_start_utc_ms,
         interval_end_utc_ms: observed_at_ms,
         ledger_epoch: ledger.fill_id_epoch.clone(),
         fill_cursor_start: if is_baseline {
@@ -1879,6 +2348,14 @@ fn save_sqlite_ledger_with_market_marks_at(
         completeness_scope: "position_manager_internal_source".to_owned(),
         independent_execution_ledger_reconciled: false,
         quantitative_eligibility: "blocked_pending_independent_reconciliation".to_owned(),
+        action_scoped_portfolio_evidence: build_action_scoped_portfolio_evidence(
+            &ledger.trades,
+            ledger.fill_id_epoch.as_deref(),
+            prior_fill_cursor,
+            fill_cursor_end,
+            interval_start_utc_ms,
+            observed_at_ms,
+        ),
         completeness_reasons,
     };
     tx.execute(
@@ -1901,6 +2378,53 @@ fn canonical_fill_sequence(fill_id: &str, epoch: &str) -> Option<u64> {
 mod ledger_snapshot_tests {
     use super::*;
 
+    fn action_lineage(arm_role: &str, arm_id: &str, action_hash: &str) -> ActionArmLineageV1 {
+        serde_json::from_value(serde_json::json!({
+            "schema_version":1,
+            "family":"rev_sfp",
+            "comparison_id":"cmp-1",
+            "arm_id":arm_id,
+            "arm_role":arm_role,
+            "action_sha256":action_hash,
+            "profile_id":"profile-1",
+            "profile_version":2,
+            "source_profile_hash":"sha256:profile",
+            "source_event_id":"strategy-event-1",
+            "source_insight_event_id":"insight-event-1",
+            "opportunity_id":"opportunity-1",
+            "opportunity_cluster_id":"cluster-1",
+            "assignment_id":format!("assignment-{arm_id}"),
+            "symbol":"BTC-USDT",
+            "strategy":"sfp-reclaim",
+            "detector_id":"REV-SFP",
+            "detector_version":"2",
+            "parameter_digest":"sha256:params",
+            "context_hash":"sha256:context",
+            "direction":"long",
+            "risk_cap_usd":25.0,
+            "notional_cap_usd":500.0,
+            "source_epoch":"scout-epoch-1",
+            "source_cursor":17,
+            "assigned_at_utc_ms":100,
+            "expires_at_utc_ms":10000,
+            "synthetic":true
+        })).unwrap()
+    }
+
+    fn action_fill(id: &str, side: &str, sequence: u64, role: &str, arm: &str, hash: &str) -> PositionTrade {
+        let mut trade = fill(id, side, sequence, 2_000 + sequence);
+        trade.action_arm_lineage = Some(action_lineage(role, arm, hash));
+        trade.paper_exchange_source_epoch = Some("paper-epoch-1".to_owned());
+        trade.paper_exchange_source_cursor = Some(sequence + 100);
+        trade.paper_exchange_execution_id = Some(format!("paper-exec-{sequence}"));
+        trade.paper_exchange_source_complete = Some(true);
+        trade.paper_exchange_fee_amount = Some(trade.fee);
+        trade.paper_exchange_fee_currency = Some(trade.fee_currency.clone());
+        trade.paper_exchange_fee_schedule_id = Some("paper-fees-v1".to_owned());
+        trade.paper_exchange_fee_schedule_version = Some("1".to_owned());
+        trade
+    }
+
     #[test]
     fn portfolio_fx_evidence_contains_only_cash_currencies() {
         let cash = BTreeMap::from([("USD".to_owned(), 10_000.0)]);
@@ -1919,6 +2443,126 @@ mod ledger_snapshot_tests {
         assert_eq!(rates, BTreeMap::from([("USD".to_owned(), 1.0)]));
         assert_eq!(timestamps, BTreeMap::from([("USD".to_owned(), 0)]));
         assert!(source_ids.is_empty());
+    }
+
+    #[test]
+    fn action_portfolio_projection_isolates_same_symbol_arms_and_survives_restart_fail_closed() {
+        let path = std::env::temp_dir().join(format!(
+            "position-management-action-portfolio-{}-{}.sqlite",
+            std::process::id(),
+            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+        ));
+        let mut candidate = action_fill("candidate", "buy", 1, "candidate", "candidate-a", "sha256:candidate");
+        candidate.quantity = 0.25;
+        candidate.fee = 0.1;
+        candidate.fee_currency = "USDT".to_owned();
+        candidate.paper_exchange_fee_amount = Some(0.1);
+        candidate.paper_exchange_fee_currency = Some("USDT".to_owned());
+        candidate.action_arm_lineage.as_mut().unwrap().opportunity_id =
+            "arm-local-opportunity-candidate".to_owned();
+        let mut later_candidate = action_fill(
+            "candidate-later-opportunity",
+            "buy",
+            3,
+            "candidate",
+            "candidate-a",
+            "sha256:candidate",
+        );
+        {
+            let lineage = later_candidate.action_arm_lineage.as_mut().unwrap();
+            lineage.source_event_id = "strategy-event-2".to_owned();
+            lineage.source_insight_event_id = "insight-event-2".to_owned();
+            lineage.opportunity_id = "opportunity-2".to_owned();
+            lineage.opportunity_cluster_id = "cluster-2".to_owned();
+            lineage.assignment_id = "assignment-candidate-a-2".to_owned();
+        }
+        let mut baseline = action_fill("baseline", "sell", 2, "baseline", "baseline", "sha256:baseline");
+        baseline.quantity = 0.5;
+        baseline.fee = 0.2;
+        baseline.fee_currency = "USDT".to_owned();
+        baseline.paper_exchange_fee_amount = Some(0.2);
+        baseline.paper_exchange_fee_currency = Some("USDT".to_owned());
+        baseline.action_arm_lineage.as_mut().unwrap().opportunity_id =
+            "arm-local-opportunity-baseline".to_owned();
+        let ledger = Ledger {
+            fill_id_epoch: Some("test-epoch".to_owned()),
+            fill_id_sequence: 3,
+            trades: vec![candidate, baseline, later_candidate],
+            initial_cash: 10_000.0,
+            ..Ledger::default()
+        };
+        save_sqlite_ledger_at(&path, &ledger, 5_000, true).unwrap();
+        let persisted = latest_portfolio_evidence(&path).unwrap();
+        let comparison = &persisted.action_scoped_portfolio_evidence.comparisons[0];
+        assert_eq!(persisted.action_scoped_portfolio_evidence.comparisons.len(), 1);
+        assert_eq!(comparison.opportunity_ids.len(), 3);
+        assert_eq!(persisted.action_scoped_portfolio_evidence.status, "partial");
+        assert_eq!(comparison.baseline_arms.len(), 1);
+        assert_eq!(comparison.candidate_arms.len(), 1);
+        assert_eq!(comparison.candidate_arms[0].closing_position_quantity, Some(1.25));
+        assert_eq!(comparison.baseline_arms[0].closing_position_quantity, Some(-0.5));
+        assert_eq!(comparison.candidate_arms[0].known_fee_count, 2);
+        assert_eq!(comparison.candidate_arms[0].paper_exchange_fee_match_count, 2);
+        assert_eq!(comparison.candidate_arms[0].reconciled_fill_count, 2);
+        assert_eq!(comparison.candidate_arms[0].fill_count, 2);
+        assert_eq!(comparison.candidate_arms[0].assignment_ids.len(), 2);
+        assert_eq!(comparison.source_event_ids.len(), 2);
+        assert_eq!(comparison.source_insight_event_ids.len(), 2);
+        assert_eq!(comparison.opportunity_cluster_ids.len(), 2);
+        assert_eq!(comparison.opportunity_ids.len(), 3);
+        assert_eq!(comparison.candidate_arms[0].fill_evidence[0].fee, Some(0.1));
+        assert_eq!(comparison.candidate_arms[0].fill_evidence[0].paper_exchange_source_cursor, Some(101));
+        assert!(comparison.candidate_arms[0].opening_cash_usd.is_none());
+        assert!(comparison.candidate_arms[0].closing_cash_usd.is_none());
+        assert!(comparison.candidate_arms[0].daily_portfolio_returns.is_empty());
+        assert!(!comparison.candidate_arms[0].complete);
+        assert!(comparison.candidate_arms[0].blockers.iter()
+            .any(|reason| reason == "action_specific_cash_checkpoints_unavailable_in_pm_ledger"));
+        assert!(persisted.action_scoped_portfolio_evidence.comparisons[0].blockers
+            .iter().any(|reason| reason == "synthetic_action_arm_lineage_ineligible"));
+        assert!(comparison.candidate_arms[0].blockers.iter().any(|reason| reason == "action_specific_cash_checkpoints_unavailable_in_pm_ledger"));
+        assert!(comparison.candidate_arms[0].blockers.iter().any(|reason| reason == "action_assignment_nonfill_abstention_and_flat_census_unavailable"));
+
+        let restarted = load_sqlite_ledger(&path).unwrap();
+        let resumed = build_action_scoped_portfolio_evidence(
+            &restarted.trades,
+            restarted.fill_id_epoch.as_deref(),
+            Some(2),
+            2,
+            Some(5_000),
+            6_000,
+        );
+        assert_eq!(resumed.comparisons[0].candidate_arms[0].fill_count, 2);
+        assert_eq!(resumed.comparisons[0].candidate_arms[0].action_sha256, "sha256:candidate");
+        assert_eq!(resumed.comparisons[0].baseline_arms[0].action_sha256, "sha256:baseline");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn action_portfolio_projection_rejects_unattributed_gap_and_mismatched_fill_cost_evidence() {
+        let legacy = fill("legacy", "buy", 1, 2_001);
+        let projection = build_action_scoped_portfolio_evidence(
+            &[legacy], Some("test-epoch"), Some(0), 1, Some(1_000), 3_000,
+        );
+        assert!(projection.comparisons.is_empty());
+        assert!(projection.blockers.iter().any(|reason| reason == "action_arm_lineage_missing_from_existing_pm_fill_rows"));
+        assert!(projection.blockers.iter().any(|reason| reason == "action_assignment_nonfill_abstention_and_flat_census_unavailable"));
+
+        let mut missing_reconciliation = action_fill("candidate", "buy", 1, "candidate", "candidate-a", "sha256:candidate");
+        missing_reconciliation.paper_exchange_source_complete = Some(false);
+        missing_reconciliation.paper_exchange_source_cursor = None;
+        missing_reconciliation.fee_known = false;
+        missing_reconciliation.fee_currency.clear();
+        let projection = build_action_scoped_portfolio_evidence(
+            &[missing_reconciliation], Some("test-epoch"), Some(0), 1, Some(1_000), 3_000,
+        );
+        let arm = &projection.comparisons[0].candidate_arms[0];
+        assert_eq!(arm.reconciled_fill_count, 0);
+        assert_eq!(arm.known_fee_count, 0);
+        assert!(arm.blockers.iter().any(|reason| reason == "paper_exchange_exact_fill_reconciliation_incomplete"));
+        assert!(arm.blockers.iter().any(|reason| reason == "fill_fee_or_fee_currency_unknown"));
     }
 
     #[test]

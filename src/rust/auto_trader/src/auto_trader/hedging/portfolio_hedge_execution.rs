@@ -78,6 +78,7 @@ async fn execute_portfolio_hedge(
         timestamp.to_string(),
         false,
         None,
+        None,
     )
     .await
     {

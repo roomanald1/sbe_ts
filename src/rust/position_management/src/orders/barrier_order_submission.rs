@@ -161,6 +161,9 @@ async fn submit_barrier_order(
         parent_order_id: request.client_order_id.clone(),
         client_order_id: request.client_order_id.clone(),
         lifecycle: request.lifecycle.clone(),
+        // Preserve only caller-supplied exact assignment attribution. Legacy
+        // and manually-created barriers remain unattributed.
+        action_arm_lineage: request.action_arm_lineage.clone(),
         trigger_adjustments: Vec::new(),
     };
     ledger.barrier_orders.push(barrier_order.clone());

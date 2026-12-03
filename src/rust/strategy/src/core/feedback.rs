@@ -137,6 +137,8 @@ pub struct StructureScoutArmEvidence {
     pub comparison_id: String,
     pub arm_id: String,
     pub arm_role: String,
+    pub signal_timestamp_ms: u64,
+    pub evaluated_timestamp_ms: u64,
     pub hypothesis: String,
     pub status: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -155,6 +157,483 @@ pub struct StructureScoutArmEvidence {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub counterfactual_path: Option<StructureScoutCounterfactualPath>,
     pub blockers: Vec<String>,
+}
+
+/// Catalogue-agnostic executable evidence attached to one baseline, candidate,
+/// or abstention arm. Modeled eligibility and actual order disposition remain
+/// distinct fields and cannot substitute for each other.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ExecutableAlternativeEvidence {
+    pub schema_version: u16,
+    pub symbol: String,
+    pub opportunity_cluster_id: String,
+    pub comparison_id: String,
+    pub arm_id: String,
+    pub arm_role: String,
+    pub signal_timestamp_ms: u64,
+    pub decision_timestamp_ms: u64,
+    pub evaluated_timestamp_ms: u64,
+    pub disposition: ExecutableEvidenceDisposition,
+    pub certification_eligible: bool,
+    pub synthetic: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub entry_quote: Option<ExecutableEvidenceQuote>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_quote: Option<ExecutableEvidenceQuote>,
+    pub quote_path_evidence: serde_json::Value,
+    pub depth_evidence: ExecutableEvidenceSlot,
+    pub modeled_fill_eligibility: ExecutableEvidenceSlot,
+    pub actual_fill_disposition: ExecutableEvidenceSlot,
+    pub fee_evidence: ExecutableEvidenceSlot,
+    pub slippage_evidence: ExecutableEvidenceSlot,
+    pub fx_evidence: ExecutableEvidenceSlot,
+    pub exit_trigger_execution: ExecutableEvidenceSlot,
+    pub exit_cost_evidence: ExecutableEvidenceSlot,
+    pub blockers: Vec<String>,
+}
+
+impl ExecutableAlternativeEvidence {
+    /// Trust the payload for certification only when every required slot has
+    /// source-backed evidence. Synthetic fixtures are always rejected.
+    pub fn is_certification_eligible(&self) -> bool {
+        self.certification_eligible && !self.synthetic && self.is_source_lineage_complete()
+    }
+
+    /// Validate source shape independently of whether evidence came from a
+    /// production source or a synthetic test fixture.
+    pub fn is_source_lineage_complete(&self) -> bool {
+        if self.disposition == ExecutableEvidenceDisposition::Abstention {
+            return self.is_explicit_no_order_complete();
+        }
+        self.schema_version == 1
+            && self.disposition == ExecutableEvidenceDisposition::Complete
+            && bounded_identity(&self.symbol)
+            && bounded_identity(&self.opportunity_cluster_id)
+            && self.quote_path_evidence["symbol"].as_str() == Some(self.symbol.as_str())
+            && bounded_identity(&self.comparison_id)
+            && bounded_identity(&self.arm_id)
+            && matches!(
+                self.arm_role.as_str(),
+                "baseline" | "candidate" | "variant" | "context"
+            )
+            && self.signal_timestamp_ms <= self.evaluated_timestamp_ms
+            && self.signal_timestamp_ms <= self.decision_timestamp_ms
+            && self.decision_timestamp_ms <= self.evaluated_timestamp_ms
+            && self
+                .entry_quote
+                .as_ref()
+                .is_some_and(ExecutableEvidenceQuote::is_valid)
+            && self
+                .exit_quote
+                .as_ref()
+                .is_some_and(ExecutableEvidenceQuote::is_valid)
+            && self
+                .entry_quote
+                .as_ref()
+                .zip(self.exit_quote.as_ref())
+                .is_some_and(|(entry, exit)| {
+                    entry.source_epoch == exit.source_epoch
+                        && entry.timestamp_ms <= exit.timestamp_ms
+                        && entry.timestamp_ms <= self.decision_timestamp_ms
+                        && self.decision_timestamp_ms <= exit.timestamp_ms
+                        && exit.timestamp_ms <= self.evaluated_timestamp_ms
+                })
+            && self
+                .entry_quote
+                .as_ref()
+                .zip(self.exit_quote.as_ref())
+                .is_some_and(|(entry, exit)| {
+                    executable_quote_path_is_valid(&self.quote_path_evidence, entry, exit)
+                })
+            && [
+                &self.depth_evidence,
+                &self.modeled_fill_eligibility,
+                &self.actual_fill_disposition,
+                &self.fee_evidence,
+                &self.slippage_evidence,
+                &self.fx_evidence,
+                &self.exit_cost_evidence,
+            ]
+            .into_iter()
+            .all(ExecutableEvidenceSlot::is_source_backed)
+            && self
+                .depth_evidence
+                .evidence
+                .as_ref()
+                .is_some_and(|evidence| {
+                    evidence["status"] == "complete" && has_source_lineage(evidence)
+                })
+            && self
+                .modeled_fill_eligibility
+                .evidence
+                .as_ref()
+                .is_some_and(|evidence| {
+                    matches!(
+                        evidence["eligibility"].as_str(),
+                        Some("eligible" | "ineligible")
+                    ) && evidence["model_id"]
+                        .as_str()
+                        .is_some_and(|value| !value.is_empty())
+                        && has_source_lineage(&evidence["source_lineage"])
+                })
+            && self
+                .actual_fill_disposition
+                .evidence
+                .as_ref()
+                .is_some_and(|evidence| {
+                    evidence["execution_kind"] == "actual"
+                        && matches!(
+                            evidence["disposition"].as_str(),
+                            Some("filled" | "partially_filled" | "nonfill" | "rejected")
+                        )
+                        && (bounded_identity(
+                            evidence["source_order_id"].as_str().unwrap_or_default(),
+                        ) || bounded_identity(
+                            evidence["source_execution_id"].as_str().unwrap_or_default(),
+                        ))
+                        && has_source_lineage(evidence)
+                })
+            && actual_execution_has_exit_path(self)
+            && self.blockers.is_empty()
+    }
+
+    /// An abstention is a completed decision record, never an execution or a
+    /// promotable return. Its durable assignment receipt proves that no order
+    /// was submitted; execution-only cost and exit slots must say why they do
+    /// not apply instead of claiming zero fills or fabricated costs.
+    fn is_explicit_no_order_complete(&self) -> bool {
+        let receipt = self.actual_fill_disposition.evidence.as_ref();
+        self.schema_version == 1
+            && !self.synthetic
+            && !self.certification_eligible
+            && bounded_identity(&self.symbol)
+            && bounded_identity(&self.opportunity_cluster_id)
+            && bounded_identity(&self.comparison_id)
+            && bounded_identity(&self.arm_id)
+            && self.arm_role == "abstention"
+            && self.signal_timestamp_ms <= self.decision_timestamp_ms
+            && self.decision_timestamp_ms <= self.evaluated_timestamp_ms
+            && self.blockers.is_empty()
+            && receipt.is_some_and(|receipt| {
+                receipt["execution_kind"] == "assignment"
+                    && receipt["disposition"] == "no_order"
+                    && self.actual_fill_disposition.source_system.as_deref()
+                        == Some("autotrader_scout_assignment")
+                    && receipt["request_id"]
+                        .as_str()
+                        .is_some_and(bounded_identity)
+                    && receipt["assignment_hash"]
+                        .as_str()
+                        .is_some_and(|hash| {
+                            hash.starts_with("sha256:") && hash.len() == 71
+                        })
+                    && receipt["source_insight_event_id"]
+                        .as_str()
+                        .is_some_and(|event_id| {
+                            valid_source_insight_event_id(event_id)
+                        })
+                    && receipt["profile_id"]
+                        .as_str()
+                        .is_some_and(bounded_identity)
+                    && receipt["profile_version"].as_u64().is_some_and(|version| version > 0)
+                    && receipt["opportunity_cluster_id"].as_str()
+                        == Some(self.opportunity_cluster_id.as_str())
+                    && receipt["comparison_id"].as_str()
+                        == Some(self.comparison_id.as_str())
+                    && receipt["arm_id"].as_str() == Some(self.arm_id.as_str())
+                    && receipt["arm_role"] == "abstention"
+                    && receipt["decision_time_ms"].as_u64()
+                        == Some(self.decision_timestamp_ms)
+                    && receipt["reserved_notional_usd"].as_f64() == Some(0.0)
+                    && receipt["reserved_stop_risk_usd"].as_f64() == Some(0.0)
+                    && receipt["pair_notional_budget_usd"].as_f64().is_some_and(|budget| {
+                        budget.is_finite() && budget >= 0.0
+                    })
+                    && receipt["pair_stop_risk_budget_usd"].as_f64().is_some_and(|budget| {
+                        budget.is_finite() && budget >= 0.0
+                    })
+            })
+            && matches!(
+                self.depth_evidence.status,
+                ExecutableEvidenceSlotStatus::NotRequired
+            )
+            && self.depth_evidence.reason.as_deref().is_some_and(|reason| {
+                reason == "explicit_no_order_no_depth_consumed"
+            })
+            && matches!(
+                self.modeled_fill_eligibility.status,
+                ExecutableEvidenceSlotStatus::NotRequired
+            )
+            && self
+                .modeled_fill_eligibility
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason == "explicit_no_order_no_fill_model_run")
+            && matches!(
+                self.actual_fill_disposition.status,
+                ExecutableEvidenceSlotStatus::Available
+            )
+            && [
+                &self.fee_evidence,
+                &self.slippage_evidence,
+                &self.fx_evidence,
+                &self.exit_trigger_execution,
+                &self.exit_cost_evidence,
+            ]
+            .into_iter()
+            .all(|slot| {
+                matches!(slot.status, ExecutableEvidenceSlotStatus::NotRequired)
+                    && slot
+                        .reason
+                        .as_deref()
+                        .is_some_and(|reason| reason == "explicit_no_order_no_execution_cost")
+            })
+    }
+
+    pub fn matches_opportunity_cluster(&self, expected_cluster_id: &str) -> bool {
+        bounded_identity(expected_cluster_id) && self.opportunity_cluster_id == expected_cluster_id
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutableEvidenceDisposition {
+    Complete,
+    Incomplete,
+    Stale,
+    Rejected,
+    Baseline,
+    Abstention,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ExecutableEvidenceQuote {
+    pub source_system: String,
+    pub source_epoch: String,
+    pub source_cursor: u64,
+    pub source_record_id: String,
+    pub timestamp_ms: u64,
+    pub bid: f64,
+    pub ask: f64,
+}
+
+impl ExecutableEvidenceQuote {
+    fn is_valid(&self) -> bool {
+        !self.source_system.trim().is_empty()
+            && !self.source_epoch.trim().is_empty()
+            && self.source_cursor > 0
+            && !self.source_record_id.trim().is_empty()
+            && self.bid.is_finite()
+            && self.bid > 0.0
+            && self.ask.is_finite()
+            && self.ask >= self.bid
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct ExecutableEvidenceSlot {
+    pub status: ExecutableEvidenceSlotStatus,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_system: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+}
+
+impl ExecutableEvidenceSlot {
+    fn is_source_backed(&self) -> bool {
+        match self.status {
+            ExecutableEvidenceSlotStatus::Available => {
+                self.source_system
+                    .as_deref()
+                    .is_some_and(|source| !source.trim().is_empty())
+                    && self.evidence.as_ref().is_some_and(has_source_lineage)
+            }
+            ExecutableEvidenceSlotStatus::NotRequired => self
+                .reason
+                .as_deref()
+                .is_some_and(|reason| !reason.trim().is_empty()),
+            _ => false,
+        }
+    }
+}
+
+fn bounded_identity(value: &str) -> bool {
+    !value.trim().is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+}
+
+fn has_source_lineage(value: &serde_json::Value) -> bool {
+    if !value.is_object() {
+        return false;
+    }
+    let epoch = value
+        .get("source_epoch")
+        .or_else(|| value.get("sourceEpoch"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|item| !item.trim().is_empty());
+    let cursor = value
+        .get("source_cursor")
+        .or_else(|| value.get("sourceCursor"))
+        .and_then(serde_json::Value::as_u64)
+        .is_some_and(|item| item > 0);
+    let record = value
+        .get("source_record_id")
+        .or_else(|| value.get("sourceRecordId"))
+        .and_then(serde_json::Value::as_str)
+        .is_some_and(|item| !item.trim().is_empty());
+    if epoch && cursor && record {
+        return true;
+    }
+    value.as_object().is_some_and(|fields| {
+        fields
+            .values()
+            .any(|child| child.is_object() && has_source_lineage(child))
+    })
+}
+
+fn executable_quote_path_is_valid(
+    path: &serde_json::Value,
+    entry: &ExecutableEvidenceQuote,
+    exit: &ExecutableEvidenceQuote,
+) -> bool {
+    let Some(events) = path["sourceEvents"].as_array() else {
+        return false;
+    };
+    let valid_event = |event: &serde_json::Value| {
+        event["sourceSystem"]
+            .as_str()
+            .is_some_and(|value| !value.is_empty())
+            && event["sourceEpoch"].as_str() == Some(entry.source_epoch.as_str())
+            && event["sourceCursor"]
+                .as_u64()
+                .is_some_and(|cursor| cursor > 0)
+            && event["sourceRecordId"]
+                .as_str()
+                .is_some_and(|value| !value.is_empty())
+            && event["timestampMs"]
+                .as_u64()
+                .is_some_and(|time| time >= entry.timestamp_ms && time <= exit.timestamp_ms)
+            && event["bid"]
+                .as_f64()
+                .is_some_and(|price| price.is_finite() && price > 0.0)
+            && event["ask"].as_f64().is_some_and(|price| {
+                price.is_finite() && price >= event["bid"].as_f64().unwrap_or_default()
+            })
+    };
+    path["schemaVersion"] == 1
+        && path["status"] == "complete"
+        && path["sourceSystem"].as_str() == Some(entry.source_system.as_str())
+        && path["sourceEpoch"].as_str() == Some(entry.source_epoch.as_str())
+        && path["entryQuote"]["sourceRecordId"].as_str() == Some(entry.source_record_id.as_str())
+        && path["exitQuote"]["sourceRecordId"].as_str() == Some(exit.source_record_id.as_str())
+        && evidence_quote_matches(&path["entryQuote"], entry)
+        && evidence_quote_matches(&path["exitQuote"], exit)
+        && path["coverage"]["sourceEpoch"].as_str() == Some(entry.source_epoch.as_str())
+        && path["coverage"]["eventCount"].as_u64() == Some(events.len() as u64)
+        && path["coverage"]["sourceCursorStart"]
+            .as_u64()
+            .is_some_and(|value| value > 0)
+        && path["coverage"]["sourceCursorEnd"]
+            .as_u64()
+            .is_some_and(|value| {
+                value
+                    >= path["coverage"]["sourceCursorStart"]
+                        .as_u64()
+                        .unwrap_or_default()
+            })
+        && path["coverage"]["sourceCursorStart"].as_u64()
+            == events
+                .first()
+                .and_then(|event| event["sourceCursor"].as_u64())
+        && path["coverage"]["sourceCursorEnd"].as_u64()
+            == events
+                .last()
+                .and_then(|event| event["sourceCursor"].as_u64())
+        && path["coverage"]["maximumGapMs"]
+            .as_u64()
+            .zip(
+                path["coverage"]["sampleIntervalMs"]
+                    .as_u64()
+                    .zip(path["coverage"]["freshnessMaxAgeMs"].as_u64()),
+            )
+            .is_some_and(|(gap, (sample, freshness))| gap <= sample.saturating_add(freshness))
+        && !events.is_empty()
+        && path["symbol"].as_str().is_some_and(bounded_identity)
+        && events.first().is_some_and(valid_event)
+        && events.last().is_some_and(valid_event)
+        && events.iter().all(valid_event)
+        && events.windows(2).all(|pair| {
+            pair[0]["timestampMs"]
+                .as_u64()
+                .zip(pair[1]["timestampMs"].as_u64())
+                .is_some_and(|(left, right)| right >= left)
+                && pair[0]["sourceCursor"]
+                    .as_u64()
+                    .zip(pair[1]["sourceCursor"].as_u64())
+                    .is_some_and(|(left, right)| right >= left)
+        })
+        && path["coverage"]["sourceEventIdsSha256"]
+            .as_str()
+            .is_some_and(|digest| digest.starts_with("sha256:") && digest.len() == 71)
+}
+
+fn evidence_quote_matches(value: &serde_json::Value, quote: &ExecutableEvidenceQuote) -> bool {
+    value["sourceSystem"].as_str() == Some(quote.source_system.as_str())
+        && value["sourceEpoch"].as_str() == Some(quote.source_epoch.as_str())
+        && value["sourceCursor"].as_u64() == Some(quote.source_cursor)
+        && value["sourceRecordId"].as_str() == Some(quote.source_record_id.as_str())
+        && value["timestampMs"].as_u64() == Some(quote.timestamp_ms)
+        && value["bid"].as_f64() == Some(quote.bid)
+        && value["ask"].as_f64() == Some(quote.ask)
+}
+
+fn actual_execution_has_exit_path(evidence: &ExecutableAlternativeEvidence) -> bool {
+    let Some(fill) = evidence.actual_fill_disposition.evidence.as_ref() else {
+        return false;
+    };
+    let Some(disposition) = fill["disposition"].as_str() else {
+        return false;
+    };
+    match disposition {
+        "nonfill" | "rejected" => {
+            evidence.exit_trigger_execution.status == ExecutableEvidenceSlotStatus::NotRequired
+        }
+        "filled" | "partially_filled" => {
+            let slot = &evidence.exit_trigger_execution;
+            slot.is_source_backed()
+                && slot.evidence.as_ref().is_some_and(|path| {
+                    let triggered = path["trigger_kind"]
+                        .as_str()
+                        .is_some_and(|value| !value.is_empty())
+                        && path["trigger_timestamp_ms"]
+                            .as_u64()
+                            .is_some_and(|timestamp| {
+                                timestamp >= evidence.decision_timestamp_ms
+                                    && timestamp <= evidence.evaluated_timestamp_ms
+                            })
+                        && path["source_record_id"]
+                            .as_str()
+                            .is_some_and(|value| !value.is_empty());
+                    let no_trigger = path["observation_window_complete"] == true
+                        && path["trigger_kind"] == "none"
+                        && path["path_status"] == "complete"
+                        && has_source_lineage(path);
+                    triggered || no_trigger
+                })
+        }
+        _ => false,
+    }
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExecutableEvidenceSlotStatus {
+    Available,
+    Missing,
+    Stale,
+    Rejected,
+    NotRequired,
 }
 
 /// Quote-trigger evidence projected from a Scout arm. It does not represent
@@ -212,10 +691,14 @@ impl StructureScoutArmEvidence {
             && self.quote_fx_path_digest.as_deref().is_none_or(is_sha256)
             && self.counterfactual_path.as_ref().is_none_or(|path| {
                 let side_is_valid = path.executable_side.as_deref().is_none_or(|value| {
-                    matches!(value, "bid" | "ask" | "sell_bid_for_long" | "buy_ask_for_short")
+                    matches!(
+                        value,
+                        "bid" | "ask" | "sell_bid_for_long" | "buy_ask_for_short"
+                    )
                 });
                 let trigger_is_valid = path.trigger_timestamp_ms.is_none_or(|trigger| {
-                    path.observation_end_timestamp_ms.is_none_or(|end| trigger <= end)
+                    path.observation_end_timestamp_ms
+                        .is_none_or(|end| trigger <= end)
                 });
                 let trigger_fields_are_valid = path
                     .trigger_kind
@@ -226,10 +709,7 @@ impl StructureScoutArmEvidence {
                     && path
                         .trigger_quote_price
                         .is_some_and(|value| value.is_finite() && value > 0.0)
-                    && path
-                        .source_record_id
-                        .as_deref()
-                        .is_some_and(bounded_text)
+                    && path.source_record_id.as_deref().is_some_and(bounded_text)
                     && path.observation_end_timestamp_ms.is_some()
                     && trigger_is_valid;
                 matches!(path.fallback.as_str(), "unchanged_baseline" | "none")
@@ -1092,6 +1572,10 @@ pub enum FeedbackEvent {
         structure_policy_reference: Option<StructurePolicyReference>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         structure_evidence_disposition: Option<String>,
+        /// Source-backed per-arm execution or explicit no-order evidence.
+        /// This field is descriptive unless every strict promotion gate passes.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        executable_arm_evidence: Option<ExecutableAlternativeEvidence>,
         profile_id: String,
         parameters: BTreeMap<String, f64>,
         #[serde(default)]
@@ -1209,6 +1693,10 @@ pub struct TradeOutcomeLineage {
     /// ledgers. Missing and non-reconciled receipts remain ineligible.
     #[serde(default)]
     pub independent_reconciliation: Option<IndependentClosedTradeReconciliation>,
+    /// Reusable executable alternative evidence with actual fill and cost
+    /// lineage attached to the exact candidate/baseline arm.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_arm_evidence: Option<ExecutableAlternativeEvidence>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]

@@ -483,6 +483,7 @@ fn dated_carry_fill(
         parent_order_id: Some(parent.to_owned()),
         client_order_id: None,
         lifecycle: None,
+        action_arm_lineage: None,
         fee: -fee.abs(),
         fee_known: true,
         fee_currency: quote.to_owned(),

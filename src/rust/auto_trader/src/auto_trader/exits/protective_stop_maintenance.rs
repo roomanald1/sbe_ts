@@ -225,6 +225,78 @@ fn profile_trigger_override(
             profile_version,
         });
     }
+    if target.reason == "initial-stop-floor"
+        && provenance["stop_loss"]["source"].as_str()
+            == Some("exploratory_scout_structural_arm")
+        && provenance["scout_exploratory_arm_application"]["status"]
+            == "applied_exploratory"
+    {
+        let lifecycle = position.lifecycle_identity.as_ref()?;
+        let assignment_value = position
+            .executable_entry_context
+            .as_ref()
+            .and_then(|context| context.get("scout_execution_assignment"))
+            .cloned()
+            .or_else(|| {
+                position
+                    .strategy_decision
+                    .as_ref()
+                    .and_then(|decision| decision.get("scout_execution_assignment"))
+                    .cloned()
+            })?;
+        let assignment: ScoutExecutionAssignment =
+            serde_json::from_value(assignment_value).ok()?;
+        let ScoutExecutionArmAction::Structural {
+            policy,
+            stop_price,
+            action_sha256,
+            ..
+        } = &assignment.action
+        else {
+            return None;
+        };
+        let source_stop = provenance["stop_loss"]["absolute_anchor_price"].as_f64()?;
+        if assignment.arm_role != "candidate"
+            || assignment.attribution.catalogue_id != "REV-SFP"
+            || lifecycle.structure_attribution.as_ref() != Some(&assignment.attribution)
+            || lifecycle.profile_id.as_deref() != Some(profile_id.as_str())
+            || lifecycle.profile_version != Some(profile_version)
+            || assignment.profile_id != profile_id
+            || assignment.profile_version != profile_version
+            || !policy.is_valid()
+            || action_sha256 != &policy.sha256()
+            || (source_stop - *stop_price).abs() > 1e-9
+            || provenance["scout_exploratory_arm_application"]["source_insight_event_id"]
+                .as_str()
+                != Some(assignment.source_insight_event_id.as_str())
+            || provenance["scout_exploratory_arm_application"]["opportunity_cluster_id"]
+                .as_str()
+                != Some(assignment.opportunity_cluster_id.as_str())
+            || provenance["scout_exploratory_arm_application"]["comparison_id"].as_str()
+                != Some(assignment.comparison_id.as_str())
+            || provenance["scout_exploratory_arm_application"]["arm_id"].as_str()
+                != Some(assignment.arm_id.as_str())
+            || provenance["scout_exploratory_arm_application"]["action_sha256"].as_str()
+                != Some(action_sha256.as_str())
+            || !absolute_stop_anchor_within_initial_risk(position, *stop_price)
+        {
+            return None;
+        }
+        let target_net_return_percent = net_exit_return_fraction(
+            position,
+            *stop_price,
+            position_exit_fee_rate(position, false),
+        ) * 100.0;
+        return Some(ProfileTriggerOverride {
+            trigger_price: *stop_price,
+            target_net_return_percent,
+            reason: target.reason,
+            policy_source: "source_issued_exploratory_scout_structural_arm_absolute_stop_anchor"
+                .into(),
+            profile_id,
+            profile_version,
+        });
+    }
     let trigger_price =
         protective_barrier_trigger_for_net_return(position, target.net_return_percent)?;
     let source_key = if target.reason == "trailing-stop" {
@@ -406,7 +478,8 @@ async fn reconcile_protection_adjustments_from_barrier(
             current_trigger,
             settings.orders.iter_mut().find(|order| {
                 order.symbol == symbol
-                    && order.strategy.as_deref() == Some(strategy)
+                    && order.strategy.as_deref() == position.strategy.as_deref()
+                    && order.decision_id == position.entry_decision_id
                     && order.execution_order_id.as_deref() == Some(barrier_id)
             }),
         ) {
@@ -575,7 +648,8 @@ async fn adjust_protective_barrier_trigger(
         }
         if let Some(order) = settings.orders.iter_mut().find(|order| {
             order.symbol == symbol
-                && order.strategy.as_deref() == Some(strategy)
+                && order.strategy.as_deref() == position.strategy.as_deref()
+                && order.decision_id == position.entry_decision_id
                 && order.execution_order_id.as_deref() == Some(barrier_id)
         }) {
             order.target_price = Some(applied_trigger);
@@ -759,8 +833,27 @@ async fn ensure_protective_stops(state: &AutoTraderState) -> Result<(), (StatusC
             continue;
         }
         let protection_target = profile_protective_barrier_target_return_percent(&position);
-        let trigger_override =
-            protection_target.and_then(|target| profile_trigger_override(&position, target));
+        let source_structural_stop = matches!(
+            position.exit_parameter_provenance.as_ref().and_then(|provenance| {
+                provenance["stop_loss"]["source"].as_str()
+            }),
+            Some("validated_rev_sfp_structure_policy" | "exploratory_scout_structural_arm")
+        );
+        let initial_stop_floor = position
+            .stop_loss_percent
+            .filter(|value| value.is_finite() && *value > 0.0)
+            .map(|stop| ProfileProtectionTarget {
+                net_return_percent: -stop,
+                reason: "initial-stop-floor",
+            });
+        let trigger_override = protection_target
+            .and_then(|target| profile_trigger_override(&position, target))
+            .or_else(|| {
+                (source_structural_stop && protection_target.is_none())
+                    .then_some(initial_stop_floor)
+                    .flatten()
+                    .and_then(|target| profile_trigger_override(&position, target))
+            });
         if let Some(target) = protection_target {
             for barrier in &active {
                 if let Err((_, error)) = adjust_protective_barrier_trigger(

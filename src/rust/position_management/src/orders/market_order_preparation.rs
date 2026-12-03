@@ -454,6 +454,7 @@ mod market_order_preparation_tests {
             source: "manual".into(),
             client_order_id: None,
             lifecycle: None,
+            action_arm_lineage: None,
             reduce_only,
         }
     }

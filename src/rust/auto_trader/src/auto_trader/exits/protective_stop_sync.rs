@@ -16,6 +16,60 @@ fn stable_pm_fill_id(value: &str) -> bool {
         })
 }
 
+/// Build exit-trigger provenance only from the settled barrier and its PM ledger fill.
+/// A barrier trigger timestamp alone is not enough to bind an exit to a durable fill.
+fn protective_exit_trigger_evidence(
+    barrier: &serde_json::Value,
+    fill_evidence: &ProtectiveStopFillEvidence,
+    trigger_reason: Option<&str>,
+) -> serde_json::Value {
+    if !fill_evidence.complete || barrier["status"].as_str() != Some("filled") {
+        return serde_json::Value::Null;
+    }
+    let (Some(barrier_order_id), Some(trigger_timestamp_ms), Some(fill)) = (
+        barrier["id"].as_str().filter(|id| !id.trim().is_empty()),
+        barrier["triggered_at"].as_u64().filter(|at| *at > 0),
+        fill_evidence.fills.first(),
+    ) else {
+        return serde_json::Value::Null;
+    };
+    let Some(source_record_id) = fill["id"].as_str().filter(|id| !id.trim().is_empty()) else {
+        return serde_json::Value::Null;
+    };
+    let Some(fill_id) = fill["fill_id"].as_str() else {
+        return serde_json::Value::Null;
+    };
+    let Some((source_epoch, source_cursor)) = fill_id
+        .strip_prefix("pm-fill:v1:")
+        .and_then(|identity| identity.split_once(':'))
+        .and_then(|(epoch, sequence)| {
+            let cursor = sequence.parse::<u64>().ok()?;
+            (!epoch.trim().is_empty() && cursor > 0).then_some((epoch, cursor))
+        })
+    else {
+        return serde_json::Value::Null;
+    };
+    let trigger_kind = match trigger_reason {
+        Some("trailing-stop" | "profit-protection") => "trailing_stop",
+        Some("breakeven-protection") => "breakeven_stop",
+        _ => "stop",
+    };
+    serde_json::json!({
+        "trigger_kind": trigger_kind,
+        "trigger_reason": trigger_reason,
+        "trigger_timestamp_ms": trigger_timestamp_ms,
+        "trigger_price": barrier["trigger_price"],
+        "source_record_id": source_record_id,
+        "barrier_order_id": barrier_order_id,
+        "source_lineage": {
+            "source_system": "position_management",
+            "source_epoch": source_epoch,
+            "source_cursor": source_cursor,
+            "source_record_id": source_record_id,
+        },
+    })
+}
+
 fn protective_stop_fill_evidence(
     barrier: &serde_json::Value,
     trade_records: &[serde_json::Value],
@@ -296,7 +350,7 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
         let total_notional =
             barrier["average_execution_price"].as_f64().unwrap_or(0.0) * total_filled;
         let total_fee = barrier["fee_paid"].as_f64().unwrap_or(0.0).abs();
-        let (matching_local_order_count, processed_fill_ids) = {
+        let (matching_local_order_count, processed_fill_ids, barrier_order_timestamps) = {
             let settings = state.settings.lock().await;
             let matching_local_orders = settings
                 .orders
@@ -312,6 +366,14 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                     .first()
                     .map(|order| order.processed_fill_trade_ids.clone())
                     .unwrap_or_default(),
+                settings
+                    .orders
+                    .iter()
+                    .filter(|order| {
+                        order.execution_order_id.as_deref() == Some(stop.barrier_id.as_str())
+                    })
+                    .map(|order| order.timestamp)
+                    .collect::<Vec<_>>(),
             )
         };
         let mut fill_evidence =
@@ -319,7 +381,10 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
         if matching_local_order_count != 1 {
             fill_evidence
                 .reasons
-                .push("protective_stop_local_order_identity_missing_or_ambiguous".into());
+                .push(format!(
+                    "protective_stop_local_order_identity_missing_or_ambiguous:matches={matching_local_order_count},expected_timestamp={},observed_timestamps={barrier_order_timestamps:?}",
+                    stop.order_timestamp
+                ));
             fill_evidence.complete = false;
             fill_evidence.unprocessed_fills.clear();
         }
@@ -395,6 +460,7 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                 price_path,
                 price_path_total_samples,
                 price_path_truncated,
+                price_path_memory_window_truncated,
                 price_path_restart_interrupted,
                 price_path_epoch,
                 position_quantity,
@@ -412,6 +478,7 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                 entry_fee_currencies,
                 entry_fill_costs_complete,
                 initial_risk_reference,
+                executable_entry_context,
                 exit_parameter_provenance,
                 entry_context,
                 scout_entry,
@@ -428,6 +495,7 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                         position.price_path.clone(),
                         position.price_path_total_samples,
                         position.price_path_truncated,
+                        position.price_path_memory_window_truncated,
                         position.price_path_restart_interrupted,
                         position.price_path_epoch.clone(),
                         position.quantity,
@@ -450,6 +518,7 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                         position.entry_fee_currencies.clone(),
                         position.entry_fill_costs_complete,
                         position.initial_risk_reference.clone(),
+                        position.executable_entry_context.clone(),
                         position.exit_parameter_provenance.clone(),
                         position.entry_context.clone(),
                         position.scout_entry,
@@ -462,6 +531,7 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                 .unwrap_or((
                     Vec::new(),
                     0,
+                    false,
                     false,
                     false,
                     None,
@@ -479,6 +549,7 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                     Vec::new(),
                     Vec::new(),
                     false,
+                    None,
                     None,
                     None,
                     String::new(),
@@ -505,6 +576,7 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                 positions,
                 ..
             } = &mut *settings;
+            let canonical_strategy = canonical_strategy_from_position_key(&strategy);
             let (strategy_realized_delta, _) = apply_strategy_position_fill(
                 strategy_positions,
                 positions,
@@ -518,10 +590,10 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                 "stop-loss",
                 false,
                 None,
-                None,
-                None,
-                None,
-                None,
+                entry_decision_id.as_deref(),
+                strategy_decision.as_ref(),
+                Some(effective_stop_loss_percent),
+                Some(effective_take_profit_percent),
             );
             let realized_delta_usd = realized_usd(&settings, &symbol, realized_delta);
             settings.realized_pnl += realized_delta_usd;
@@ -562,17 +634,28 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                 } else {
                     Vec::<serde_json::Value>::new()
                 },
+                "exit_trigger_evidence": protective_exit_trigger_evidence(
+                    barrier,
+                    &fill_evidence,
+                    protective_barrier_exit_reason(
+                        &stop,
+                        &symbol,
+                        lifecycle_identity.as_ref(),
+                        barrier,
+                    ),
+                ),
             });
             let post_stop_cooldown_started = if stop_fully_filled {
                 let cooldown_position = TraderPosition {
                     entry_decision_id: entry_decision_id.clone(),
                     strategy_decision: strategy_decision.clone(),
+                    executable_entry_context: executable_entry_context.clone(),
                     ..TraderPosition::default()
                 };
                 record_post_stop_reentry_cooldown(
                     &mut settings,
                     &symbol,
-                    &strategy,
+                    &canonical_strategy,
                     &cooldown_position,
                     state.now_ms(),
                 )
@@ -580,6 +663,14 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                 false
             };
             let trade_realized_pnl = prior_realized_pnl + strategy_realized_delta;
+            // RPC handling can finish after the market has already crossed a
+            // stop. Replay chronology must use the actual PM entry fill time,
+            // not AutoTrader's later local position-creation timestamp.
+            let replay_entry_timestamp_ms = entry_fill_links
+                .iter()
+                .filter_map(|link| link.timestamp_ms)
+                .min()
+                .unwrap_or(position_entry_timestamp_ms);
             let entry_notional = if initial_entry_notional > 0.0 {
                 initial_entry_notional
             } else {
@@ -592,7 +683,12 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                     .get(&symbol)
                     .is_none_or(|position| position.quantity.abs() <= 1e-12)
             {
-                mark_symbol_entry_floor_lift(&mut settings, &symbol, &strategy, trade_realized_pnl);
+                mark_symbol_entry_floor_lift(
+                    &mut settings,
+                    &symbol,
+                    &canonical_strategy,
+                    trade_realized_pnl,
+                );
             }
             let mut trade_feedback_enqueued = false;
             let mut authoritative_lineage_complete = false;
@@ -607,7 +703,7 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                 let strategy_realized_usd = realized_usd(&settings, &symbol, total_trade_pnl);
                 let replay_context = build_trade_replay_context(
                     &symbol,
-                    position_entry_timestamp_ms,
+                    replay_entry_timestamp_ms,
                     barrier["triggered_at"]
                         .as_u64()
                         .unwrap_or_else(current_time_ms),
@@ -620,6 +716,16 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                     entry_walk_forward_evidence(strategy_decision.as_ref()),
                 );
                 let closed_position = TraderPosition {
+                    quantity: position_quantity,
+                    average_entry_price: entry_price_before,
+                    entry_timestamp_ms: replay_entry_timestamp_ms,
+                    price_path: price_path.clone(),
+                    price_path_total_samples,
+                    price_path_truncated,
+                    price_path_memory_window_truncated,
+                    price_path_finalized: fully_closed,
+                    price_path_restart_interrupted,
+                    price_path_epoch: price_path_epoch.clone(),
                     entry_context: entry_context.clone(),
                     trade_id: trade_id.clone(),
                     lifecycle_identity: lifecycle_identity.clone(),
@@ -630,10 +736,25 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                     entry_fee_currencies: entry_fee_currencies.clone(),
                     entry_fill_costs_complete,
                     initial_risk_reference: initial_risk_reference.clone(),
+                    executable_entry_context: executable_entry_context.clone(),
                     exit_parameter_provenance: exit_parameter_provenance.clone(),
                     strategy_decision: strategy_decision.clone(),
                     ..TraderPosition::default()
                 };
+                let replay_context_failure = replay_context.is_none().then(|| {
+                    format!(
+                        "replay_context_inputs_invalid:entry_ts={replay_entry_timestamp_ms},exit_ts={},entry_price={entry_price_before},exit_price={},quantity={entry_quantity},entry_fees={},exit_fees={total_fee}",
+                        barrier["triggered_at"].as_u64().unwrap_or_default(),
+                        total_notional / total_filled.max(f64::EPSILON),
+                        total_entry_fees_paid.max(entry_fees),
+                    )
+                });
+                let replay_context_failure = replay_context_failure.or_else(|| {
+                    trade_id
+                        .as_deref()
+                        .is_none_or(|value| value.trim().is_empty())
+                        .then(|| "replay_context_trade_id_missing".to_owned())
+                });
                 let replay_context = replay_context.and_then(|context| {
                     let outcome_key = trade_id.as_deref().filter(|value| !value.is_empty())?;
                     Some(attach_authoritative_outcome_lineage(
@@ -674,7 +795,24 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                             )
                         }
                     } else {
-                        "protective_stop_authoritative_outcome_lineage_incomplete".into()
+                        if let Some(failure) = replay_context_failure.as_ref() {
+                            format!("protective_stop_{failure}")
+                        } else {
+                        let blockers = lifecycle_identity
+                            .as_ref()
+                            .map(|identity| {
+                                authoritative_outcome_lineage_blockers(
+                                    identity,
+                                    replay_context.as_ref(),
+                                    &format!("trade:{}", trade_id.as_deref().unwrap_or_default()),
+                                )
+                            })
+                            .unwrap_or_else(|| vec!["lifecycle_identity_missing"]);
+                        format!(
+                            "protective_stop_authoritative_outcome_lineage_incomplete:{}",
+                            blockers.join(",")
+                        )
+                        }
                     });
                 }
                 record_closed_trade_outcome(
@@ -687,7 +825,7 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                 trade_feedback_enqueued = record_strategy_trade_outcome(
                     &mut settings,
                     &symbol,
-                    Some(&strategy),
+                    Some(&canonical_strategy),
                     Some(&entry_context),
                     scout_entry,
                     strategy_realized_usd,
@@ -751,15 +889,6 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                 }
             }
             request_settings_persist(state)?;
-            let cumulative_strategy_pnl = settings
-                .orders
-                .iter()
-                .find(|order| {
-                    order.timestamp == stop.order_timestamp
-                        && order.execution_order_id.as_deref() == Some(stop.barrier_id.as_str())
-                })
-                .and_then(|order| order.strategy_realized_pnl)
-                .unwrap_or(strategy_realized_delta);
             drop(settings);
             if post_stop_cooldown_started {
                 notify_live_profile_updates(state);
@@ -808,7 +937,7 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                     &stop,
                     update_timestamp,
                     &symbol,
-                    &strategy,
+                    &canonical_strategy,
                     status,
                     barrier,
                     total_filled,
@@ -1004,12 +1133,10 @@ fn protective_barrier_exit_reason(
         || !parent_order_id.starts_with("auto-stop-")
         || barrier_id != stop.barrier_id
         || barrier["symbol"].as_str() != Some(symbol)
-        || adjustment["request_id"]
-            .as_str()
-            .is_none_or(|id| {
-                !id.starts_with("autotrader-protection-v1:")
-                    && !id.starts_with("autotrader-protection-v2:")
-            })
+        || adjustment["request_id"].as_str().is_none_or(|id| {
+            !id.starts_with("autotrader-protection-v1:")
+                && !id.starts_with("autotrader-protection-v2:")
+        })
         || adjustment["barrier_id"].as_str() != Some(barrier_id)
         || adjustment["symbol"].as_str() != Some(symbol)
         || adjustment["side"].as_str() != Some(barrier_side)
@@ -1143,7 +1270,8 @@ mod protective_stop_audit_tests {
             "client_order_id":"auto-stop-BTC-1000",
             "filled_quantity":quantity,
             "average_execution_price":average_price,
-            "fee_paid":fee
+            "fee_paid":fee,
+            "triggered_at":1200
         })
     }
 
@@ -1222,6 +1350,92 @@ mod protective_stop_audit_tests {
             duplicate_refresh.reasons
         );
         assert!(duplicate_refresh.unprocessed_fills.is_empty());
+    }
+
+    #[test]
+    fn protective_exit_trigger_requires_exact_settled_source_and_is_restart_stable() {
+        let stop = ProtectiveStop {
+            barrier_id: "barrier-1".into(),
+            order_timestamp: 1_000,
+            quantity: 0.5,
+            ..ProtectiveStop::default()
+        };
+        let ledger_fill = fill("pm-row-9", "pm-fill:v1:pm-epoch-3:9", 0.5, 95.0, -0.05);
+        let settled = protective_stop_fill_evidence(
+            &barrier("filled", 0.5, 95.0, 0.05),
+            std::slice::from_ref(&ledger_fill),
+            &stop,
+            &[],
+        );
+        let evidence = protective_exit_trigger_evidence(
+            &barrier("filled", 0.5, 95.0, 0.05),
+            &settled,
+            Some("stop-loss"),
+        );
+        assert_eq!(evidence["trigger_kind"], "stop");
+        assert_eq!(evidence["trigger_reason"], "stop-loss");
+        assert_eq!(evidence["trigger_timestamp_ms"], 1200);
+        assert_eq!(evidence["barrier_order_id"], "barrier-1");
+        assert_eq!(evidence["source_record_id"], "pm-row-9");
+        assert_eq!(
+            evidence["source_lineage"]["source_system"],
+            "position_management"
+        );
+        assert_eq!(evidence["source_lineage"]["source_epoch"], "pm-epoch-3");
+        assert_eq!(evidence["source_lineage"]["source_cursor"], 9);
+        assert_eq!(evidence["source_lineage"]["source_record_id"], "pm-row-9");
+
+        let trailing = protective_exit_trigger_evidence(
+            &barrier("filled", 0.5, 95.0, 0.05),
+            &settled,
+            Some("trailing-stop"),
+        );
+        assert_eq!(trailing["trigger_kind"], "trailing_stop");
+
+        let restarted = serde_json::from_value::<serde_json::Value>(
+            serde_json::to_value(evidence.clone()).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(
+            restarted, evidence,
+            "replay must retain stable trigger identity"
+        );
+    }
+
+    #[test]
+    fn protective_exit_trigger_stays_missing_for_partial_or_incomplete_source() {
+        let stop = ProtectiveStop {
+            barrier_id: "barrier-1".into(),
+            quantity: 0.5,
+            ..ProtectiveStop::default()
+        };
+        let ledger_fill = fill("pm-row-9", "pm-fill:v1:pm-epoch-3:9", 0.25, 95.0, -0.025);
+        let partial_barrier = barrier("partially_filled", 0.25, 95.0, 0.025);
+        let partial = protective_stop_fill_evidence(
+            &partial_barrier,
+            std::slice::from_ref(&ledger_fill),
+            &stop,
+            &[],
+        );
+        assert_eq!(
+            protective_exit_trigger_evidence(&partial_barrier, &partial, Some("stop-loss")),
+            serde_json::Value::Null
+        );
+
+        let complete_barrier = barrier("filled", 0.5, 95.0, 0.05);
+        let missing = protective_stop_fill_evidence(&complete_barrier, &[], &stop, &[]);
+        assert_eq!(
+            protective_exit_trigger_evidence(&complete_barrier, &missing, Some("stop-loss")),
+            serde_json::Value::Null
+        );
+
+        let mut malformed = ledger_fill;
+        malformed["fill_id"] = serde_json::json!("unsupported-fill-id");
+        let invalid = protective_stop_fill_evidence(&complete_barrier, &[malformed], &stop, &[]);
+        assert_eq!(
+            protective_exit_trigger_evidence(&complete_barrier, &invalid, Some("stop-loss")),
+            serde_json::Value::Null
+        );
     }
 
     #[test]

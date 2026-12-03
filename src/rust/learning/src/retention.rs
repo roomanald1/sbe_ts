@@ -310,6 +310,8 @@ mod tests {
                     paired_comparison: false,
                     tested_parameter_keys: Vec::new(),
                     baseline_parameters: Default::default(),
+                    structure_attribution: None,
+                    executable_arm_evidence: None,
                     lineage: None,
                 })
                 .collect(),
@@ -557,6 +559,8 @@ mod tests {
             paired_comparison: false,
             tested_parameter_keys: Vec::new(),
             baseline_parameters: Default::default(),
+            structure_attribution: None,
+            executable_arm_evidence: None,
             lineage: None,
         }
     }

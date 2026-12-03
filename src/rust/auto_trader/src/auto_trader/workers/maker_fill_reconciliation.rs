@@ -332,14 +332,31 @@ fn attach_maker_fill_lifecycle_identity(
 
 fn maker_fill_strategy_decision(order: &TraderOrder) -> Option<serde_json::Value> {
     let snapshot = order.revalidation_snapshot.as_ref()?;
-    if snapshot.event_identity_version != Some(1) {
-        return None;
-    }
     let decision = snapshot
         .submission_recovery_context
         .as_ref()?
         .get("signal")?
         .get("strategy_decision")?;
+    if let Some(assignment) = decision.get("scout_execution_assignment") {
+        let request_id = assignment["request_id"].as_str()?;
+        if assignment["schema_version"].as_u64() != Some(1)
+            || assignment["symbol"].as_str() != Some(order.symbol.as_str())
+            || assignment["strategy"].as_str() != order.strategy.as_deref()
+            || assignment["profile_id"].as_str() != snapshot.profile_id.as_deref()
+            || assignment["profile_version"].as_u64() != snapshot.profile_version
+            || snapshot.strategy != order.strategy.as_deref().unwrap_or("unattributed")
+            || order
+                .decision_id
+                .as_deref()
+                .is_none_or(|id| id != format!("scout-arm:v1:{request_id}"))
+        {
+            return None;
+        }
+        return Some(decision.clone());
+    }
+    if snapshot.event_identity_version != Some(1) {
+        return None;
+    }
     let event_id = snapshot
         .event_id
         .as_deref()
@@ -368,12 +385,29 @@ fn maker_fill_exit_parameter_provenance(
         .filter(|value| !value.is_empty())?;
     let profile_version = snapshot.profile_version.filter(|value| *value > 0)?;
     let identity = lifecycle_identity?;
+    let decision = maker_fill_strategy_decision(order)?;
+    let scout_assignment = decision
+        .get("scout_execution_assignment")
+        .filter(|value| value.is_object());
+    let scout_assignment_present = scout_assignment.is_some();
+    let lifecycle_identity_matches = scout_assignment.map_or_else(
+        || identity.episode_id == snapshot.episode_id.as_deref().unwrap_or_default(),
+        |assignment| {
+            identity.entry_policy == "exploratory"
+                && identity.structure_attribution.as_ref().is_some_and(|attribution| {
+                    attribution.opportunity_cluster_id
+                        == assignment["opportunity_cluster_id"].as_str().unwrap_or_default()
+                })
+                && assignment["comparison_id"].as_str().is_some()
+                && assignment["arm_id"].as_str().is_some()
+        },
+    );
     if snapshot.symbol != order.symbol
         || snapshot.strategy != order.strategy.as_deref().unwrap_or("unattributed")
-        || snapshot.event_identity_version != Some(1)
+        || (snapshot.event_identity_version != Some(1) && !scout_assignment_present)
         || snapshot.parameter_hash.as_deref() != Some(profile_id)
         || identity.schema_version != 1
-        || identity.episode_id != snapshot.episode_id.as_deref().unwrap_or_default()
+        || !lifecycle_identity_matches
         || identity.profile_id.as_deref() != Some(profile_id)
         || identity.profile_version != Some(profile_version)
     {
@@ -383,9 +417,13 @@ fn maker_fill_exit_parameter_provenance(
     if recovery["schema_version"].as_u64() != Some(1) {
         return None;
     }
-    let decision = maker_fill_strategy_decision(order)?;
-    if decision["learning_profile_id"].as_str() != Some(profile_id)
-        || decision["learning_profile_version"].as_u64() != Some(profile_version)
+    if (decision["learning_profile_id"].as_str() != Some(profile_id)
+        || decision["learning_profile_version"].as_u64() != Some(profile_version))
+        && (!scout_assignment_present
+            || decision["scout_execution_assignment"]["profile_id"].as_str()
+                != Some(profile_id)
+            || decision["scout_execution_assignment"]["profile_version"].as_u64()
+                != Some(profile_version))
     {
         return None;
     }
@@ -565,6 +603,36 @@ async fn reconcile_maker_fills(
                 .as_deref()
                 .and_then(|decision_id| canonical_lifecycle_links.get(decision_id));
             let strategy_decision = maker_fill_strategy_decision(&order);
+            let scout_assignment_marker = order
+                .revalidation_snapshot
+                .as_ref()
+                .and_then(|snapshot| snapshot.submission_recovery_context.as_ref())
+                .and_then(|context| context.get("signal"))
+                .and_then(|signal| signal.get("strategy_decision"))
+                .and_then(|decision| decision.get("scout_execution_assignment"))
+                .is_some();
+            if scout_assignment_marker && strategy_decision.is_none() {
+                order.status = "failed".into();
+                order.failure_reason = Some(
+                    "Scout arm recovery identity is incomplete; fill was not attributed to a canonical strategy lot".into(),
+                );
+                record_execution_order_quality(
+                    execution_feedback_outbox,
+                    execution_learning_order_ids,
+                    &order,
+                );
+                changed = true;
+                continue;
+            }
+            let scout_assignment = strategy_decision
+                .as_ref()
+                .and_then(|decision| decision.get("scout_execution_assignment"))
+                .cloned()
+                .and_then(|value| serde_json::from_value::<ScoutExecutionAssignment>(value).ok());
+            let arm_position_key = strategy_position_key(
+                order.strategy.as_deref().unwrap_or("unattributed"),
+                scout_assignment.as_ref(),
+            );
             let exit_parameter_provenance =
                 maker_fill_exit_parameter_provenance(&order, lifecycle_identity);
             let (stop_loss_percent, take_profit_percent) =
@@ -619,7 +687,7 @@ async fn reconcile_maker_fills(
             );
             if let Some(decision_id) = order.decision_id.as_deref() {
                 if let Some(position) = strategy_positions.get_mut(&order.symbol).and_then(|lots| {
-                    lots.get_mut(order.strategy.as_deref().unwrap_or("unattributed"))
+                    lots.get_mut(&arm_position_key)
                 }) {
                     attach_maker_fill_exit_parameter_provenance(
                         position,
@@ -630,7 +698,7 @@ async fn reconcile_maker_fills(
             }
             if order.exploratory && order.purpose == "signal" {
                 if let Some(position) = strategy_positions.get_mut(&order.symbol).and_then(|lots| {
-                    lots.get_mut(order.strategy.as_deref().unwrap_or("unattributed"))
+                    lots.get_mut(&arm_position_key)
                 }) {
                     position.exploratory = true;
                 }
@@ -655,7 +723,7 @@ async fn reconcile_maker_fills(
                     }
                     if let Some(position) =
                         strategy_positions.get_mut(&order.symbol).and_then(|lots| {
-                            lots.get_mut(order.strategy.as_deref().unwrap_or("unattributed"))
+                            lots.get_mut(&arm_position_key)
                         })
                     {
                         attach_maker_fill_lifecycle_identity(position, decision_id, identity);
@@ -668,7 +736,7 @@ async fn reconcile_maker_fills(
                     }
                     if let Some(position) =
                         strategy_positions.get_mut(&order.symbol).and_then(|lots| {
-                            lots.get_mut(order.strategy.as_deref().unwrap_or("unattributed"))
+                            lots.get_mut(&arm_position_key)
                         })
                     {
                         apply_maker_entry_fill_evidence(position, evidence.as_ref());
@@ -679,7 +747,7 @@ async fn reconcile_maker_fills(
                     }
                     if let Some(position) =
                         strategy_positions.get_mut(&order.symbol).and_then(|lots| {
-                            lots.get_mut(order.strategy.as_deref().unwrap_or("unattributed"))
+                            lots.get_mut(&arm_position_key)
                         })
                     {
                         apply_maker_entry_fill_evidence(position, None);

@@ -1602,12 +1602,14 @@ pub(super) async fn get_decision_snapshot(
         })
         .collect();
     const MAX_STRUCTURE_POLICY_ASSESSMENTS: usize = 2_048;
-    let mut latest_structure_assessments = BTreeMap::<String, strategy::LearnedStructurePolicyAssessment>::new();
+    let mut latest_structure_assessments =
+        BTreeMap::<String, (u64, strategy::LearnedStructurePolicyAssessment)>::new();
     let mut structure_assessments_truncated = false;
     for run in state.scout_replay_runs.values() {
         structure_assessments_truncated |= run["structurePolicyAssessmentsTruncated"] == true;
         for value in run["structurePolicyAssessments"].as_array().into_iter().flatten() {
             let Ok(mut assessment) = serde_json::from_value::<strategy::LearnedStructurePolicyAssessment>(value.clone()) else { continue };
+            enforce_structure_assessment_publication_gate(&mut assessment);
             let profile_is_active = state.active_profiles.values().any(|profile| profile.profile_id == assessment.profile_id && profile.version == assessment.profile_version);
             if !profile_is_active {
                 assessment.disposition = "stale".into();
@@ -1616,12 +1618,25 @@ pub(super) async fn get_decision_snapshot(
                 }
             }
             let key = format!("{}|{}|{}|{}|{}", assessment.profile_id, assessment.profile_version, assessment.symbol, assessment.strategy, serde_json::to_string(&assessment.identity).unwrap_or_default());
-            let replace = latest_structure_assessments.get(&key).is_none_or(|existing| existing.as_of_ms < assessment.as_of_ms);
-            if replace { latest_structure_assessments.insert(key, assessment); }
+            let run_created_at_ms = run["createdAtMs"].as_u64().unwrap_or(assessment.as_of_ms);
+            let replace = latest_structure_assessments
+                .get(&key)
+                .is_none_or(|(existing_created_at_ms, existing)| {
+                    run_created_at_ms > *existing_created_at_ms
+                        || (run_created_at_ms == *existing_created_at_ms
+                            && existing.evidence_run_id < assessment.evidence_run_id)
+                });
+            if replace {
+                latest_structure_assessments.insert(key, (run_created_at_ms, assessment));
+            }
         }
     }
     structure_assessments_truncated |= latest_structure_assessments.len() > MAX_STRUCTURE_POLICY_ASSESSMENTS;
-    let structure_policy_assessments = latest_structure_assessments.into_values().take(MAX_STRUCTURE_POLICY_ASSESSMENTS).collect();
+    let structure_policy_assessments = latest_structure_assessments
+        .into_values()
+        .take(MAX_STRUCTURE_POLICY_ASSESSMENTS)
+        .map(|(_, assessment)| assessment)
+        .collect();
     let snapshot = LearnedProfileSnapshot {
         profiles,
         registered_profile_ids,
@@ -1641,6 +1656,9 @@ pub(super) async fn get_decision_snapshot(
         scout_parameter_variants: scout_parameter_variant_snapshots(&state),
         exit_protection_policies,
         exit_policy_assessments,
+        // The generic profile walk-forward certificate above does not bind a
+        // structure action. Until an action-specific independent certificate
+        // is present and validated, assessments remain descriptive only.
         structure_policies: Vec::new(),
         structure_policy_assessments,
         structure_policy_assessments_truncated: structure_assessments_truncated,
@@ -1649,6 +1667,33 @@ pub(super) async fn get_decision_snapshot(
         snapshot,
         replay_readiness: replay_readiness_summary(&state, snapshot_now_ms),
     })
+}
+
+/// Fail closed when loading persisted REV-SFP assessments. Generic strategy
+/// walk-forward certificates validate profile candidates, not the exact
+/// structure action, detector identity, and opportunity lineage required by a
+/// LearnedStructurePolicy.
+fn enforce_structure_assessment_publication_gate(
+    assessment: &mut strategy::LearnedStructurePolicyAssessment,
+) {
+    if assessment.identity.catalogue_id != "REV-SFP" {
+        return;
+    }
+    assessment.policy_status = Some("rejected_not_selected".into());
+    assessment.publication_eligible = false;
+    assessment.selected = false;
+    assessment.baseline_preserved = true;
+    assessment.qualified_policy_reference = None;
+    assessment.source_certificate_id = None;
+    assessment.source_certificate_hash = None;
+    for blocker in [
+        "action_specific_independent_certificate_missing",
+        "generic_profile_walk_forward_certificate_not_action_qualified",
+    ] {
+        if !assessment.blockers.iter().any(|existing| existing == blocker) {
+            assessment.blockers.push(blocker.into());
+        }
+    }
 }
 
 #[derive(Serialize)]
@@ -2540,6 +2585,65 @@ mod tests {
     }
 
     #[test]
+    fn negative_rev_sfp_assessment_cannot_become_policy_at_projection() {
+        let mut assessment = strategy::LearnedStructurePolicyAssessment {
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            profile_id: "profile-exact".into(),
+            profile_version: 7,
+            direction: Some("long".into()),
+            market_regime: Some("trend".into()),
+            timeframe: Some("5m".into()),
+            horizon_seconds: Some(300),
+            identity: strategy::StructurePolicyIdentity {
+                schema_version: strategy::StructurePolicyIdentity::SCHEMA_VERSION.into(),
+                catalogue_id: "REV-SFP".into(),
+                detector_id: "sfp".into(),
+                detector_version: "1".into(),
+                variant_id: "confirmation-close".into(),
+                parameters_sha256: format!("sha256:{}", "a".repeat(64)),
+                parameters: Some(BTreeMap::from([("lookback".into(), 3.0)])),
+                context: None,
+            },
+            disposition: "negative".into(),
+            policy_status: Some("candidate".into()),
+            publication_eligible: true,
+            selected: true,
+            baseline_preserved: false,
+            qualified_policy_reference: None,
+            sample_count: 2,
+            opportunity_cluster_count: 2,
+            policy_reference: None,
+            complete_cost_clusters: 2,
+            incomplete_cost_clusters: 0,
+            paired_net_delta_mean_percent: Some(-0.1),
+            paired_net_delta_sample_variance_percent2: Some(0.01),
+            uncertainty_status: "nominal_independent_unadjusted".into(),
+            evidence_run_id: Some("run-profile-certificate-only".into()),
+            source_certificate_id: None,
+            source_certificate_hash: None,
+            source_event_ids: vec!["source:event-1".into()],
+            alternative_arm_evidence: Vec::new(),
+            blockers: Vec::new(),
+            as_of_ms: 1_800_000_000_000,
+        };
+
+        enforce_structure_assessment_publication_gate(&mut assessment);
+
+        assert_eq!(assessment.disposition, "negative");
+        assert_eq!(assessment.policy_status.as_deref(), Some("rejected_not_selected"));
+        assert!(!assessment.publication_eligible);
+        assert!(!assessment.selected);
+        assert!(assessment.baseline_preserved);
+        assert!(assessment.qualified_policy_reference.is_none());
+        assert!(assessment.source_certificate_id.is_none());
+        assert!(assessment.source_certificate_hash.is_none());
+        assert!(assessment.blockers.iter().any(|blocker| {
+            blocker == "generic_profile_walk_forward_certificate_not_action_qualified"
+        }));
+    }
+
+    #[test]
     fn exit_path_refetch_failure_exposes_only_bounded_field_names() {
         assert_eq!(
             bounded_exit_path_refetch_failure(
@@ -3337,6 +3441,8 @@ mod tests {
                     paired_comparison: true,
                     tested_parameter_keys: vec!["threshold".into()],
                     baseline_parameters: BTreeMap::from([("threshold".into(), 0.5)]),
+                    structure_attribution: None,
+                    executable_arm_evidence: None,
                     lineage: None,
                 })
                 .collect(),

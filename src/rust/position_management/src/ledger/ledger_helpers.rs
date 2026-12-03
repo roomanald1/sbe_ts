@@ -225,6 +225,7 @@ mod ledger_helper_tests {
             parent_order_id: None,
             client_order_id: None,
             lifecycle: None,
+            action_arm_lineage: None,
             fee: 0.0,
             fee_known,
             fee_currency: "USDT".to_owned(),

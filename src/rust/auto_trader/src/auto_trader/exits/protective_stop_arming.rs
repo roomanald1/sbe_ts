@@ -6,6 +6,7 @@ fn build_protective_stop_request(
     trigger_direction: &str,
     client_order_id: String,
     lifecycle_identity: Option<&CanonicalLifecycleIdentity>,
+    action_arm_lineage: Option<serde_json::Value>,
 ) -> serde_json::Value {
     let mut request = serde_json::json!({
         "symbol": symbol,
@@ -31,6 +32,9 @@ fn build_protective_stop_request(
             "source": identity.source,
         });
     }
+    if let Some(lineage) = action_arm_lineage {
+        request["action_arm_lineage"] = lineage;
+    }
     request
 }
 
@@ -48,13 +52,20 @@ async fn arm_protective_stop(
     if quantity <= 0.0 || entry_price <= 0.0 {
         return Ok(());
     }
-    let (stop_loss_percent, is_enabled, decision_id, lifecycle_identity) = {
+    let (
+        stop_loss_percent,
+        is_enabled,
+        decision_id,
+        lifecycle_identity,
+        canonical_strategy,
+        action_arm_lineage,
+    ) = {
         let settings = state.settings.lock().await;
-        let decision_id = settings
+        let position = settings
             .strategy_positions
             .get(symbol)
-            .and_then(|lots| lots.get(strategy))
-            .and_then(|position| position.entry_decision_id.clone());
+            .and_then(|lots| lots.get(strategy));
+        let decision_id = position.and_then(|position| position.entry_decision_id.clone());
         let lifecycle_identity = decision_id
             .as_deref()
             .and_then(|id| settings.canonical_lifecycle_links.get(id).cloned());
@@ -63,6 +74,13 @@ async fn arm_protective_stop(
             state.enabled.load(Ordering::Relaxed),
             decision_id,
             lifecycle_identity,
+            position
+                .and_then(|position| position.strategy.clone())
+                .unwrap_or_else(|| canonical_strategy_from_position_key(strategy).to_owned()),
+            position
+                .and_then(|position| position.executable_entry_context.as_ref())
+                .and_then(|context| context.get("action_arm_lineage"))
+                .cloned(),
         )
     };
     if !is_enabled {
@@ -88,7 +106,16 @@ async fn arm_protective_stop(
             / (quantity * (1.0 + fee_rate))
     };
     let trigger_direction = if is_long { "below" } else { "above" };
-    let client_order_id = format!("auto-stop-{symbol}-{}", state.now_ms());
+    // Multiple isolated Scout arms may protect the same symbol in one clock
+    // tick. Include the canonical per-lot key so deterministic timestamps do
+    // not collide and the PM barrier remains uniquely attributable.
+    use sha2::Digest;
+    let arm_key_digest = format!("{:x}", sha2::Sha256::digest(strategy.as_bytes()));
+    let client_order_id = format!(
+        "auto-stop-{symbol}-{}-{}",
+        &arm_key_digest[..16],
+        state.now_ms()
+    );
     let request = build_protective_stop_request(
         symbol,
         side,
@@ -97,6 +124,7 @@ async fn arm_protective_stop(
         trigger_direction,
         client_order_id,
         lifecycle_identity.as_ref(),
+        action_arm_lineage,
     );
     let response = crate::service_rpc::position_request("POST", "/positions/orders", Some(request))
         .await
@@ -123,7 +151,7 @@ async fn arm_protective_stop(
     let mut settings = state.settings.lock().await;
     let stop = ProtectiveStop {
         barrier_id: id.clone(),
-        strategy: strategy.to_owned(),
+        strategy: canonical_strategy.clone(),
         order_timestamp: timestamp,
         quantity,
         processed_quantity: 0.0,
@@ -143,15 +171,41 @@ async fn arm_protective_stop(
                 && position.quantity.signum() == if is_long { 1.0 } else { -1.0 }
         });
     if aggregate_active && lot_active {
-        if let Some(position) = settings.positions.get_mut(symbol) {
-            position.protective_stops.push(stop.clone());
+        let aggregate_stop_exists = settings
+            .positions
+            .get(symbol)
+            .is_some_and(|position| {
+                position
+                    .protective_stops
+                    .iter()
+                    .any(|existing| existing.barrier_id == id)
+            });
+        let lot_stop_exists = settings
+            .strategy_positions
+            .get(symbol)
+            .and_then(|lots| lots.get(strategy))
+            .is_some_and(|position| {
+                position
+                    .protective_stops
+                    .iter()
+                    .any(|existing| existing.barrier_id == id)
+            });
+        let order_exists = settings.orders.iter().any(|order| {
+            order.timestamp == timestamp && order.execution_order_id.as_deref() == Some(id.as_str())
+        });
+        if !aggregate_stop_exists {
+            if let Some(position) = settings.positions.get_mut(symbol) {
+                position.protective_stops.push(stop.clone());
+            }
         }
         if let Some(position) = settings
             .strategy_positions
             .get_mut(symbol)
             .and_then(|lots| lots.get_mut(strategy))
         {
-            position.protective_stops.push(stop);
+            if !lot_stop_exists {
+                position.protective_stops.push(stop);
+            }
         }
         if let (Some(profile_override), Some(position)) = (
             profile_trigger_override.as_ref(),
@@ -180,16 +234,18 @@ async fn arm_protective_stop(
                 );
             }
         }
-        settings.orders.push(new_protective_stop_order(
-            timestamp,
-            symbol,
-            side,
-            strategy.to_owned(),
-            decision_id,
-            quantity,
-            trigger_price,
-            id,
-        ));
+        if !order_exists {
+            settings.orders.push(new_protective_stop_order(
+                timestamp,
+                symbol,
+                side,
+                canonical_strategy,
+                decision_id,
+                quantity,
+                trigger_price,
+                id,
+            ));
+        }
         if settings.orders.len() > MAX_RETAINED_AUTO_TRADER_ORDERS {
             let excess = settings.orders.len() - MAX_RETAINED_AUTO_TRADER_ORDERS;
             settings.orders.drain(..excess);

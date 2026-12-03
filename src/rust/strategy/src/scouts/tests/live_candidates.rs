@@ -369,6 +369,7 @@ mod tests {
             }),
             structure_policy_reference: None,
             structure_evidence_disposition: None,
+            executable_arm_evidence: None,
         };
         let event = sample.finalize(20, 102.0, 0.5).unwrap();
         let FeedbackEvent::ScoutOutcome {

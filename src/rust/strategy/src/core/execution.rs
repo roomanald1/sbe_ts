@@ -78,6 +78,10 @@ pub struct ExecutionOutcomeEvent {
     /// identity. Empty on legacy events.
     #[serde(default)]
     pub per_fill_fee_evidence: Vec<serde_json::Value>,
+    /// Generic per-arm quote, modeled eligibility, and actual execution
+    /// lineage. Missing legacy payloads remain unqualified.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_arm_evidence: Option<super::feedback::ExecutableAlternativeEvidence>,
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]

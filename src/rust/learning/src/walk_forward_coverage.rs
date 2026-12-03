@@ -1127,6 +1127,8 @@ mod tests {
                 paired_comparison: true,
                 tested_parameter_keys: tested_keys.clone(),
                 baseline_parameters: source_profile.clone(),
+                structure_attribution: None,
+                executable_arm_evidence: None,
                 lineage: None,
             };
             state.variants.insert(

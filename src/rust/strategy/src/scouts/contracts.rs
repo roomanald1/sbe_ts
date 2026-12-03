@@ -1,13 +1,12 @@
 /// Scout scout planning, markout feedback, and lifecycle coordination, separate from trade execution.
-
 use axum::{
     Json, Router,
     extract::State,
     http::StatusCode,
     routing::{get, post},
 };
-use serde::{Deserialize, Serialize};
 use rusqlite::OptionalExtension;
+use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -178,6 +177,8 @@ pub struct ScoutSample {
     pub structure_policy_reference: Option<strategies::StructurePolicyReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structure_evidence_disposition: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_arm_evidence: Option<strategies::ExecutableAlternativeEvidence>,
 }
 
 /// Fee-aware markout produced by Insights. This intentionally remains wire
@@ -219,6 +220,11 @@ pub struct ScoutOutcomeRequest {
     pub structure_policy_reference: Option<strategies::StructurePolicyReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structure_evidence_disposition: Option<String>,
+    /// Catalogue-agnostic executable arm evidence sourced from the Scout or
+    /// actual AutoTrader execution. Decision-only/abstention evidence must
+    /// remain explicitly non-certifying.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_arm_evidence: Option<strategies::ExecutableAlternativeEvidence>,
     /// Explicit requested markout horizon. Independent outcomes need this
     /// separately because their comparison metadata has no horizon field.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -294,6 +300,10 @@ pub struct ScoutMarkoutRequest {
     /// Versioned Insights executable-price-path summary; legacy inputs omit it.
     #[serde(default)]
     pub scout_path_evidence: Option<serde_json::Value>,
+    /// Optional cross-service execution lineage. Callers must provide actual
+    /// source references; markout quote paths alone are not a fill claim.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub executable_arm_evidence: Option<strategies::ExecutableAlternativeEvidence>,
 }
 
 /// Durable source-backed request for a bounded REV-SFP alternative arm.

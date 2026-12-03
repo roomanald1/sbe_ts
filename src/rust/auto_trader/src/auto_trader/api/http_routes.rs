@@ -1537,6 +1537,10 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
             get(get_daily_strategy_parameters),
         )
         .route(
+            "/internal/scout-execution-assignment",
+            axum::routing::post(post_scout_execution_assignment),
+        )
+        .route(
             "/internal/strategy/daily-diagnostics",
             axum::routing::post(update_daily_strategy_diagnostics),
         )
@@ -1576,6 +1580,28 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
         )
         .with_state(state);
     (router, socket_api)
+}
+
+async fn post_scout_execution_assignment(
+    State(state): State<AutoTraderState>,
+    Json(assignment): Json<ScoutExecutionAssignment>,
+) -> Result<Json<ScoutExecutionAssignmentReceipt>, (StatusCode, String)> {
+    submit_scout_execution_assignment(&state, assignment)
+        .await
+        .map(Json)
+}
+
+/// Bind the production assignment handler to an injected durable state for
+/// composed offline integration tests. Production continues to register the
+/// same handler on its full service router above.
+#[cfg(test)]
+pub(super) fn scout_assignment_router_for_test(state: AutoTraderState) -> Router {
+    Router::new()
+        .route(
+            "/internal/scout-execution-assignment",
+            axum::routing::post(post_scout_execution_assignment),
+        )
+        .with_state(state)
 }
 
 async fn get_learning_summary(

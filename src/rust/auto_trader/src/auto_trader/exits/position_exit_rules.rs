@@ -546,6 +546,19 @@ fn profit_protection_state(
     (peak, crossed_floor)
 }
 
+fn position_exit_order_matches_position(
+    order: &TraderOrder,
+    symbol: &str,
+    canonical_strategy: &str,
+    position: &TraderPosition,
+) -> bool {
+    order.symbol == symbol
+        && order.strategy.as_deref() == Some(canonical_strategy)
+        && order.purpose != "signal"
+        && (position.scout_arm_position_key.is_none()
+            || order.decision_id == position.entry_decision_id)
+}
+
 async fn evaluate_position_exit(
     state: &AutoTraderState,
     symbol: String,
@@ -553,12 +566,20 @@ async fn evaluate_position_exit(
     mut position: TraderPosition,
     inputs_by_symbol: &mut BTreeMap<String, serde_json::Value>,
 ) -> Result<Option<CycleResult>, (StatusCode, String)> {
+    let canonical_strategy_key = position
+        .strategy
+        .as_deref()
+        .unwrap_or_else(|| canonical_strategy_from_position_key(&strategy_key))
+        .to_owned();
     let position_is_current = {
         let settings = state.settings.lock().await;
         let already_exiting = settings.orders.iter().any(|order| {
-            order.symbol == symbol
-                && order.strategy.as_deref() == Some(strategy_key.as_str())
-                && order.purpose != "signal"
+            position_exit_order_matches_position(
+                order,
+                &symbol,
+                &canonical_strategy_key,
+                &position,
+            )
                 && matches!(
                     order.status.as_str(),
                     "submitting" | "accepted" | "resting" | "partially_filled"
@@ -891,7 +912,7 @@ async fn evaluate_position_exit(
             .latest_worker_decisions
             .lock()
             .await
-            .get(&(symbol.clone(), strategy_key.clone(), profile_id.clone()))
+            .get(&(symbol.clone(), canonical_strategy_key.clone(), profile_id.clone()))
             .cloned()
     } else {
         None
@@ -906,12 +927,12 @@ async fn evaluate_position_exit(
         .latest_live_strategy_signals
         .lock()
         .await
-        .get(&(symbol.clone(), strategy_key.clone()))
+        .get(&(symbol.clone(), canonical_strategy_key.clone()))
         .cloned()
         .unwrap_or_default();
     let opposing_signal = opposing_strategy_signal_strength(
         &latest_live_signals,
-        &strategy_key,
+        &canonical_strategy_key,
         &symbol,
         position.quantity,
         observed_at,
@@ -963,7 +984,7 @@ async fn evaluate_position_exit(
     let forecast_strategy = position
         .strategy
         .as_deref()
-        .unwrap_or(strategy_key.as_str());
+        .unwrap_or(canonical_strategy_key.as_str());
     let forecast_report_max_age_ms = Strategy::from_name(forecast_strategy)
         .map(|strategy| {
             if strategy.is_live_insight() {
@@ -1140,9 +1161,12 @@ async fn evaluate_position_exit(
     );
     let revalidation_started = Instant::now();
     let already_exiting = settings.orders.iter().any(|order| {
-        order.symbol == symbol
-            && order.strategy.as_deref() == Some(strategy_key.as_str())
-            && order.purpose != "signal"
+        position_exit_order_matches_position(
+            order,
+            &symbol,
+            &canonical_strategy_key,
+            &position,
+        )
             && matches!(
                 order.status.as_str(),
                 "submitting" | "accepted" | "resting" | "partially_filled"

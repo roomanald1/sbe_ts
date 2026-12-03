@@ -236,6 +236,7 @@ mod strategy_cleanup_integration_tests {
             structure_attribution: None,
             structure_policy_reference: None,
             structure_evidence_disposition: None,
+            executable_arm_evidence: None,
         };
         let feedback_response = learning_app
             .clone()

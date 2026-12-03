@@ -2031,6 +2031,36 @@ fn new_position_exit_order(
     quantity: f64,
     notional: f64,
 ) -> TraderOrder {
+    let scout_assignment = position
+        .strategy_decision
+        .as_ref()
+        .and_then(|decision| decision.get("scout_execution_assignment"))
+        .cloned();
+    let revalidation_snapshot = scout_assignment.as_ref().and_then(|assignment| {
+        Some(RestingOrderRevalidationSnapshot {
+            symbol: symbol.to_owned(),
+            strategy: position.strategy.as_deref()?.to_owned(),
+            direction: assignment["direction"].as_str()?.to_owned(),
+            signal_timestamp_ms: assignment["source_signal"]["timestamp"].as_u64()?,
+            opportunity_id: position
+                .lifecycle_identity
+                .as_ref()
+                .map(|identity| identity.opportunity_id.clone()),
+            profile_id: assignment["profile_id"].as_str().map(str::to_owned),
+            profile_version: assignment["profile_version"].as_u64(),
+            execution_profile_id: Some("scout-paper-arm-exit:v1".into()),
+            execution_profile_version: Some(1),
+            parameter_hash: assignment["profile_id"].as_str().map(str::to_owned),
+            event_identity_version: None,
+            event_id: assignment["source_insight_event_id"].as_str().map(str::to_owned),
+            episode_id: None,
+            submission_request: None,
+            submission_recovery_context: Some(serde_json::json!({
+                "schema_version":1,
+                "signal":{"strategy_decision":{"scout_execution_assignment":assignment}}
+            })),
+        })
+    });
     TraderOrder {
         timestamp,
         triggered_at: None,
@@ -2052,7 +2082,7 @@ fn new_position_exit_order(
         ),
         // Link the protective exit to the decision that opened this position.
         decision_id: position.entry_decision_id.clone(),
-        revalidation_snapshot: None,
+        revalidation_snapshot,
         strength: 0.0,
         ioc_fallback_for: None,
         quantity,

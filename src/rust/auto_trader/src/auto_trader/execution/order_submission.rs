@@ -36,6 +36,11 @@ async fn submit_and_record_selected_order(
     } = input;
     let state = &state;
     let signal = &signal;
+    let scout_assignment = scout_assignment_for_signal(signal);
+    let arm_position_key = strategy_position_key(
+        signal.strategy.as_deref().unwrap_or("unattributed"),
+        scout_assignment.as_ref(),
+    );
     let side = side.as_str();
     let decision_id = decision_id.as_str();
     let learning_context = learning_context.as_str();
@@ -149,11 +154,10 @@ async fn submit_and_record_selected_order(
     let cycle_guard = acquire_cycle_lock(state, "signal").await;
     let completed_trade_reconciliation = {
         let settings = state.settings.lock().await;
-        let strategy_key = signal.strategy.as_deref().unwrap_or("unattributed");
         settings
             .strategy_positions
             .get(&signal.symbol)
-            .and_then(|lots| lots.get(strategy_key))
+            .and_then(|lots| lots.get(&arm_position_key))
             .filter(|position| {
                 let incoming_sign = if side == "buy" { 1.0_f64 } else { -1.0_f64 };
                 let filled = response
@@ -240,7 +244,7 @@ async fn submit_and_record_selected_order(
         let prior_strategy_position = settings
             .strategy_positions
             .get(&signal.symbol)
-            .and_then(|lots| lots.get(strategy_key))
+            .and_then(|lots| lots.get(&arm_position_key))
             .cloned();
         let is_new_strategy_position_direction =
             prior_strategy_position.as_ref().is_none_or(|position| {
@@ -265,6 +269,47 @@ async fn submit_and_record_selected_order(
         if let Some(price) = average_price {
             let lifecycle_identity_for_position =
                 settings.canonical_lifecycle_links.get(decision_id).cloned();
+            let executable_entry_context = settings
+                .orders
+                .iter()
+                .find(|order| order.decision_id.as_deref() == Some(decision_id))
+                .and_then(|order| {
+                    let mark = order.decision_mark.as_ref()?;
+                    Some(serde_json::json!({
+                        "schema_version": 1,
+                        "symbol": mark.symbol,
+                        "opportunity_id": lifecycle_identity_for_position.as_ref().map(|identity| identity.opportunity_id.as_str()),
+                        "opportunity_cluster_id": lifecycle_identity_for_position.as_ref().and_then(|identity| identity.structure_attribution.as_ref()).map(|attribution| attribution.opportunity_cluster_id.as_str()),
+                        "structure_attribution": lifecycle_identity_for_position.as_ref().and_then(|identity| identity.structure_attribution.as_ref()),
+                        "scout_execution_assignment": signal
+                            .strategy_decision
+                            .as_ref()
+                            .and_then(|decision| decision.get("scout_execution_assignment")),
+                        "action_arm_lineage": persisted_request.body.get("action_arm_lineage"),
+                        "signal_timestamp_ms": signal.timestamp,
+                        "decision_timestamp_ms": mark.quote_timestamp_ms,
+                        "decision_mark": mark,
+                        "depth": {
+                            "status": if order.book_bid_depth_10bps.is_some() && order.book_ask_depth_10bps.is_some() { "complete" } else { "missing" },
+                            "source_system": mark.source_system,
+                            "source_epoch": mark.source_epoch,
+                            "source_cursor": mark.source_cursor,
+                            "source_record_id": mark.source_record_id,
+                            "bid_depth_10bps": order.book_bid_depth_10bps,
+                            "ask_depth_10bps": order.book_ask_depth_10bps,
+                            "imbalance_10bps": order.book_depth_imbalance_10bps,
+                            "estimated_sweep_bps": order.estimated_sweep_bps,
+                            "estimated_ioc_all_in_bps": order.estimated_ioc_all_in_bps,
+                            "requested_quantity": order.quantity,
+                            "submitted_limit_price": order.submitted_limit_price,
+                        },
+                        "modeled_fill": {
+                            "model_id": "autotrader_deep_book_ioc_v1",
+                            "eligibility": if order.book_bid_depth_10bps.zip(order.book_ask_depth_10bps).is_some() { "eligible" } else { "ineligible" },
+                            "source_lineage": mark
+                        }
+                    }))
+                });
             let Settings {
                 strategy_positions,
                 positions,
@@ -290,7 +335,7 @@ async fn submit_and_record_selected_order(
             );
             position_trade_id = strategy_positions
                 .get(&signal.symbol)
-                .and_then(|lots| lots.get(strategy_key))
+                .and_then(|lots| lots.get(&arm_position_key))
                 .and_then(|position| position.trade_id.clone())
                 .unwrap_or_else(|| decision_id.to_owned());
             if let Some(position) = positions.get_mut(&signal.symbol).filter(|position| {
@@ -307,11 +352,12 @@ async fn submit_and_record_selected_order(
                     position.entry_decision_id = Some(decision_id.to_owned());
                     position.trade_id = Some(position_trade_id.clone());
                     position.lifecycle_identity = lifecycle_identity_for_position.clone();
+                    position.executable_entry_context = executable_entry_context.clone();
                 }
             }
             if let Some(position) = strategy_positions
                 .get_mut(&signal.symbol)
-                .and_then(|lots| lots.get_mut(strategy_key))
+                .and_then(|lots| lots.get_mut(&arm_position_key))
                 .filter(|position| {
                     position.quantity.abs() > 1e-12 && position.quantity.signum() == incoming_sign
                 })
@@ -326,14 +372,15 @@ async fn submit_and_record_selected_order(
                 if is_new_strategy_position_direction {
                     position.entry_decision_id = Some(decision_id.to_owned());
                     position.trade_id = Some(position_trade_id.clone());
-                    position.lifecycle_identity = lifecycle_identity_for_position;
+                    position.lifecycle_identity = lifecycle_identity_for_position.clone();
                     position.exit_parameter_provenance = Some(exit_parameter_provenance.clone());
+                    position.executable_entry_context = executable_entry_context.clone();
                 }
             }
             if exploratory {
                 if let Some(position) =
                     strategy_positions.get_mut(&signal.symbol).and_then(|lots| {
-                        lots.get_mut(signal.strategy.as_deref().unwrap_or("unattributed"))
+                        lots.get_mut(&arm_position_key)
                     })
                 {
                     position.exploratory = true;
