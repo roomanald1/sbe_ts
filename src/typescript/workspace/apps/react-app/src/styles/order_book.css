@@ -5,7 +5,7 @@
 }
 
 .book-stream-status.is-frozen {
-  color: #e5bc72;
+  color: var(--amber);
 }
 
 .book-freeze-button {
@@ -13,14 +13,14 @@
   height: 30px;
   border: 1px solid var(--line);
   border-radius: 5px;
-  background: #171d24;
+  background: var(--surface-raised);
   color: var(--ink);
   cursor: pointer;
   font: 600 10px/1 var(--mono);
 }
 
 .book-freeze-button:hover {
-  border-color: #536171;
+  border-color: var(--muted);
 }
 
 .book-popup-close {
@@ -28,7 +28,7 @@
   height: 34px;
   border: 1px solid var(--line);
   border-radius: 5px;
-  background: #171d24;
+  background: var(--surface-raised);
   color: var(--muted);
   cursor: pointer;
   font: 400 23px/1 var(--mono);
@@ -36,7 +36,7 @@
 
 .book-popup-close:hover {
   color: var(--ink);
-  border-color: #536171;
+  border-color: var(--muted);
 }
 
 .book-popup-columns {
@@ -72,7 +72,7 @@
   min-height: 35px;
   align-items: center;
   padding: 0 6px;
-  border-bottom: 1px solid rgb(255 255 255 / 2.5%);
+  border-bottom: 1px solid var(--line);
   font: 500 12px/1 var(--mono);
   font-variant-numeric: tabular-nums;
 }
@@ -88,11 +88,11 @@
 }
 
 .book-depth-bar-ask {
-  background: linear-gradient(90deg, transparent, rgb(240 103 96 / 16%));
+  background: linear-gradient(90deg, transparent, var(--coral));
 }
 
 .book-depth-bar-bid {
-  background: linear-gradient(90deg, transparent, rgb(83 190 148 / 17%));
+  background: linear-gradient(90deg, transparent, var(--green));
 }
 
 .book-level span:not(.book-depth-bar) {
@@ -116,12 +116,12 @@
 }
 
 .book-level-quantity strong {
-  color: #c1cbd5;
+  color: var(--ink);
   font: inherit;
 }
 
 .book-level-quantity small {
-  color: #a6afb8;
+  color: var(--ink);
   font: 9px/1 var(--mono);
 }
 
@@ -134,11 +134,11 @@
 }
 
 .book-level-price-ask {
-  color: #f07770;
+  color: var(--coral);
 }
 
 .book-level-price-bid {
-  color: #59c99a;
+  color: var(--green);
 }
 
 .book-spread {
@@ -148,8 +148,8 @@
   min-height: 43px;
   gap: 20px;
   padding: 0 20px;
-  border-block: 1px solid #26313b;
-  background: #111820;
+  border-block: 1px solid var(--line);
+  background: var(--surface);
   color: var(--muted);
   font: 700 9px/1 var(--mono);
   letter-spacing: 0.08em;
@@ -181,7 +181,7 @@
 }
 
 .book-spread strong {
-  color: #dce8f6;
+  color: var(--ink);
   font-size: 12px;
   letter-spacing: 0;
 }
@@ -196,7 +196,7 @@
 
 .book-balance {
   padding: 12px 20px 14px;
-  border-top: 1px solid rgb(255 255 255 / 4%);
+  border-top: 1px solid var(--line);
 }
 
 .book-balance-labels {
@@ -209,11 +209,11 @@
 }
 
 .book-balance-bid {
-  color: #59c99a;
+  color: var(--green);
 }
 
 .book-balance-ask {
-  color: #f07770;
+  color: var(--coral);
 }
 
 .book-balance-track {
@@ -221,15 +221,15 @@
   height: 5px;
   overflow: hidden;
   border-radius: 3px;
-  background: #202831;
+  background: var(--surface);
 }
 
 .book-balance-bid-fill {
-  background: #53be94;
+  background: var(--green);
 }
 
 .book-balance-ask-fill {
-  background: #f06760;
+  background: var(--coral);
 }
 
 .book-popup-message,
@@ -254,7 +254,7 @@
   margin-right: 10px;
   border-radius: 50%;
   background: var(--blue);
-  box-shadow: 0 0 12px rgb(105 174 252 / 70%);
+  box-shadow: 0 0 12px var(--shadow-highlight);
   animation: pulse 1.3s ease-in-out infinite;
 }
 

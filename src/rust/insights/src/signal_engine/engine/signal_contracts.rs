@@ -69,6 +69,11 @@ pub struct StructureIdentityCheckpoint {
     pub version: u16,
     pub symbol: String,
     pub watermark: u64,
+    /// Closed structure-bar event epoch/cursor. Missing legacy values stay unknown.
+    #[serde(default)]
+    pub closed_bar_epoch: Option<u64>,
+    #[serde(default)]
+    pub closed_bar_cursor: Option<u64>,
     pub occurrences: Vec<StructureOccurrenceIdentity>,
 }
 
@@ -81,6 +86,27 @@ pub struct StructureOccurrenceIdentity {
     pub parameters_sha256: String,
     pub parameters: std::collections::BTreeMap<String, f64>,
     pub opportunity_cluster_id: String,
+    #[serde(default)]
+    pub sfp_direction: Option<String>,
+    #[serde(default)]
+    pub sfp_sweep_extreme: Option<f64>,
+    #[serde(default)]
+    pub sfp_expiry_at_ms: Option<u64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalStructureReason { Invalidated, Expired }
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalStructureDisposition {
+    pub detector_id: String,
+    pub reason: TerminalStructureReason,
+    pub opportunity_cluster_id: String,
+    pub source_time_ms: u64,
+    pub event_epoch: u64,
+    pub cursor: u64,
 }
 
 /// Causal reversal projection carried with the market signal into Scout input.
@@ -127,6 +153,8 @@ pub struct StructureReversalProjection {
     pub parameters_sha256: Option<String>,
     #[serde(default)]
     pub parameters: Option<std::collections::BTreeMap<String, f64>>,
+    #[serde(default)]
+    pub terminal_disposition: Option<TerminalStructureDisposition>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -142,6 +170,26 @@ pub struct StructureContinuationProjection {
     pub rejected_out_of_order: u64,
     pub restart_generation: u64,
     pub observed_at_ms: Option<u64>,
+    #[serde(default)]
+    pub boundary_level: Option<f64>,
+    #[serde(default)]
+    pub breakout_at_ms: Option<u64>,
+    #[serde(default)]
+    pub retest_at_ms: Option<u64>,
+    #[serde(default)]
+    pub atr_at_breakout: Option<f64>,
+    #[serde(default)]
+    pub retest_tolerance_atr: Option<f64>,
+    #[serde(default)]
+    pub expiry_at_ms: Option<u64>,
+    #[serde(default)]
+    pub attempt_number: Option<u8>,
+    #[serde(default)]
+    pub trend_swing_occurrence_at_ms: Option<[u64; 4]>,
+    #[serde(default)]
+    pub trend_swing_confirmation_at_ms: Option<[u64; 4]>,
+    #[serde(default)]
+    pub countertrend_close_at_ms: Option<u64>,
     #[serde(default)]
     pub opportunity_cluster_id: Option<String>,
     #[serde(default)]
@@ -162,6 +210,10 @@ impl SignalSnapshot {
     /// Drop all source identity claims when the checkpoint was not durably ACKed.
     pub fn withhold_structure_identity(&mut self) {
         for projection in &mut self.candle_reversals {
+            if projection.terminal_disposition.is_some() {
+                projection.result = "no_match".to_owned();
+            }
+            projection.terminal_disposition = None;
             projection.opportunity_cluster_id = None;
             projection.catalogue_id = None;
             projection.opportunity_identity_version = None;

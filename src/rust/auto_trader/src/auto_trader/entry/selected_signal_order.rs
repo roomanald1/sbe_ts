@@ -574,8 +574,12 @@ fn validate_scout_execution_assignment(
                 unreachable!()
             };
             if !policy.is_valid()
-                || policy.entry_timing != "confirmation_close"
-                || policy.entry_buffer_atr.is_some()
+                || !matches!(
+                    policy.entry_timing.as_str(),
+                    "confirmation_close" | "first_reclaim_retest"
+                )
+                || (policy.entry_timing == "confirmation_close"
+                    && policy.entry_buffer_atr.is_some())
                 || policy.stop_anchor != "sweep_extreme_plus_atr_buffer"
                 || policy.stop_buffer_atr != *stop_buffer_atr
                 || policy.target_anchor != "confirmed_opposing_swing"
@@ -620,6 +624,23 @@ fn validate_scout_execution_assignment(
                 || !close_enough(*target_price, geometry.2)
             {
                 return Err("Scout structural action does not match the exact source anchors".into());
+            }
+            if policy.entry_timing == "first_reclaim_retest" {
+                let context = assignment
+                    .attribution
+                    .context
+                    .as_ref()
+                    .ok_or_else(|| "Passive reclaim/retest has no source geometry".to_owned())?;
+                if context.level.is_none_or(|level| !level.is_finite() || level <= 0.0)
+                    || context.confirmed_at_ms.is_none_or(|confirmed| {
+                        confirmed > assignment.decision_time_ms
+                            || confirmed > context.expiry_at_ms.unwrap_or_default()
+                    })
+                {
+                    return Err(
+                        "Passive reclaim/retest requires a confirmed, unexpired source level".into(),
+                    );
+                }
             }
             let expected = policy.sha256();
             if action_sha256 != &expected || assignment.paired_action_sha256 != expected {
@@ -673,6 +694,194 @@ fn valid_unsupported_scout_policy(policy: &strategy::StructurePolicyAction) -> b
             || policy.target_anchor != "confirmed_opposing_swing"
             || policy.stop_anchor != "sweep_extreme_plus_atr_buffer"
             || policy.trailing_activation_percent.is_some())
+}
+
+/// Select a passive first-reclaim retest price only from the exact confirmed
+/// source level carried by a validated candidate assignment. A touch is never
+/// a fill: Position Management remains the sole source of fill evidence.
+fn scout_passive_retest_limit_price(
+    assignment: &ScoutExecutionAssignment,
+    order_side: &str,
+    decision_mid: f64,
+    bid: f64,
+    ask: f64,
+    now_ms: u64,
+) -> Result<Option<f64>, String> {
+    let ScoutExecutionArmAction::Structural { policy, stop_price, target_price, .. } =
+        &assignment.action
+    else {
+        return Ok(None);
+    };
+    if assignment.arm_role != "candidate" || policy.entry_timing != "first_reclaim_retest" {
+        return Ok(None);
+    }
+    let context = assignment
+        .attribution
+        .context
+        .as_ref()
+        .ok_or_else(|| "Passive reclaim/retest source context is missing".to_owned())?;
+    let (Some(level), Some(atr), Some(sweep_extreme), Some(confirmed_at), Some(expiry)) = (
+        context.level,
+        context.atr_at_sweep,
+        context.sweep_extreme,
+        context.confirmed_at_ms,
+        context.expiry_at_ms,
+    ) else {
+        return Err("Passive reclaim/retest needs a source level, ATR, sweep and valid window".into());
+    };
+    if !bid.is_finite()
+        || !ask.is_finite()
+        || bid <= 0.0
+        || ask < bid
+        || !decision_mid.is_finite()
+        || decision_mid <= 0.0
+        || !level.is_finite()
+        || level <= 0.0
+        || !atr.is_finite()
+        || atr <= 0.0
+        || confirmed_at > assignment.decision_time_ms
+        || assignment.decision_time_ms > now_ms
+        || now_ms > expiry
+        || now_ms > assignment.expires_at_ms
+    {
+        return Err("Passive reclaim/retest source level is stale or invalid".into());
+    }
+    let direction_is_bullish = assignment.direction == "bullish";
+    if (direction_is_bullish && order_side != "buy")
+        || (!direction_is_bullish && order_side != "sell")
+    {
+        return Err("Passive reclaim/retest side does not match the source direction".into());
+    }
+    let buffer = policy.entry_buffer_atr.unwrap_or_default() * atr;
+    let limit_price = if direction_is_bullish {
+        level + buffer
+    } else {
+        level - buffer
+    };
+    let invalidated = if direction_is_bullish {
+        bid <= sweep_extreme
+            || limit_price <= sweep_extreme
+            || limit_price >= *target_price
+            || limit_price <= *stop_price
+    } else {
+        ask >= sweep_extreme
+            || limit_price >= sweep_extreme
+            || limit_price <= *target_price
+            || limit_price >= *stop_price
+    };
+    let would_cross = if direction_is_bullish {
+        limit_price > bid || limit_price >= ask
+    } else {
+        limit_price < ask || limit_price <= bid
+    };
+    let decision_stop_width = (stop_price - decision_mid).abs() / decision_mid;
+    let passive_stop_width = (stop_price - limit_price).abs() / limit_price;
+    let passive_entry_widens_authorized_stop = passive_stop_width
+        > decision_stop_width + 1e-10 * decision_stop_width.abs().max(1.0);
+    if !limit_price.is_finite()
+        || limit_price <= 0.0
+        || invalidated
+        || would_cross
+        || passive_entry_widens_authorized_stop
+    {
+        return Err(
+            "Source reclaim/retest level is invalidated, would cross the executable book, or widens authorized stop risk".into(),
+        );
+    }
+    Ok(Some(limit_price))
+}
+
+fn scout_passive_retest_request_metadata(
+    assignment: &ScoutExecutionAssignment,
+    limit_price: f64,
+    expires_at_ms: u64,
+    now_ms: u64,
+    decision_mark: &strategy::ExecutionMarketMark,
+) -> Result<serde_json::Value, String> {
+    let ScoutExecutionArmAction::Structural {
+        policy,
+        action_sha256,
+        ..
+    } = &assignment.action
+    else {
+        return Err("Passive reclaim/retest requires a structural candidate action".into());
+    };
+    let context = assignment
+        .attribution
+        .context
+        .as_ref()
+        .ok_or_else(|| "Passive reclaim/retest assignment has no source context".to_owned())?;
+    if assignment.arm_role != "candidate"
+        || policy.entry_timing != "first_reclaim_retest"
+        || !policy.is_valid()
+        || !valid_sha256_text(action_sha256)
+        || action_sha256 != &policy.sha256()
+        || assignment.paired_action_sha256.as_str() != action_sha256.as_str()
+        || !limit_price.is_finite()
+        || limit_price <= 0.0
+        || expires_at_ms <= assignment.decision_time_ms
+        || expires_at_ms > assignment.expires_at_ms
+        || decision_mark.symbol != assignment.symbol
+        || decision_mark.quote_timestamp_ms < assignment.source_signal.timestamp
+        || decision_mark.quote_timestamp_ms > now_ms
+        || decision_mark.source_epoch.trim().is_empty()
+        || decision_mark.source_cursor == 0
+        || decision_mark.source_record_id
+            != format!(
+                "paper-book:v1:{}:{}:{}",
+                decision_mark.source_epoch, decision_mark.symbol, decision_mark.source_cursor
+            )
+        || context.level.is_none_or(|level| !level.is_finite() || level <= 0.0)
+        || context.confirmed_at_ms.is_none_or(|confirmed| {
+            confirmed > assignment.decision_time_ms
+                || confirmed > context.expiry_at_ms.unwrap_or_default()
+        })
+    {
+        return Err("Passive reclaim/retest request revalidation identity or source is invalid".into());
+    }
+    Ok(serde_json::json!({
+        "schema_version":1,
+        "entry_timing":policy.entry_timing,
+        "entry_buffer_atr":policy.entry_buffer_atr,
+        "source_level":context.level,
+        "sweep_extreme":context.sweep_extreme,
+        "atr_at_sweep":context.atr_at_sweep,
+        "action_sha256":assignment.paired_action_sha256,
+        "request_id":assignment.request_id,
+        "source_insight_event_id":assignment.source_insight_event_id,
+        "opportunity_cluster_id":assignment.opportunity_cluster_id,
+        "comparison_id":assignment.comparison_id,
+        "arm_id":assignment.arm_id,
+        "limit_price":limit_price,
+        "expires_at_ms":expires_at_ms,
+        "decision_mark":decision_mark,
+        "market_touch_is_not_a_fill":true,
+        "realized_outcomes_require_authoritative_pm_fill":true
+    }))
+}
+
+fn apply_scout_passive_retest_request(
+    request_body: &mut serde_json::Value,
+    assignment: &ScoutExecutionAssignment,
+    limit_price: f64,
+    expires_at_ms: u64,
+    now_ms: u64,
+    decision_mark: &strategy::ExecutionMarketMark,
+) -> Result<(), String> {
+    if request_body["order_type"] != "post-only-limit" {
+        return Err("Passive reclaim/retest must use the existing post-only order type".into());
+    }
+    let metadata = scout_passive_retest_request_metadata(
+        assignment,
+        limit_price,
+        expires_at_ms,
+        now_ms,
+        decision_mark,
+    )?;
+    request_body["limit_price"] = serde_json::json!(limit_price);
+    request_body["expires_at"] = serde_json::json!(expires_at_ms);
+    request_body["scout_passive_entry_revalidation"] = metadata;
+    Ok(())
 }
 
 fn default_scout_candidate_action_hash() -> String {
@@ -1494,12 +1703,18 @@ async fn submit_selected_signal(
     });
     let signal_key = signal.symbol.clone();
     let strategy_key = signal.strategy.as_deref().unwrap_or("unattributed");
-    // Paired Scout arms use the existing bounded IOC execution path so their
-    // baseline/candidate comparison measures structural geometry at the same
-    // executable decision point. Risk allocation remains constrained by the
-    // durable family and per-arm reservations below.
+    // The paired baseline and close-confirmation candidate use the existing
+    // bounded IOC path. A first-reclaim retest candidate uses the existing
+    // post-only lifecycle so fills, misses and cancellations are measured from
+    // authoritative order outcomes rather than inferred from a level touch.
     let scout_pair_ioc = scout_assignment.as_ref().is_some_and(|assignment| {
-        matches!(assignment.arm_role.as_str(), "baseline" | "candidate")
+        assignment.arm_role == "baseline"
+            || matches!(
+                &assignment.action,
+                ScoutExecutionArmAction::Structural { policy, .. }
+                    if assignment.arm_role == "candidate"
+                        && policy.entry_timing != "first_reclaim_retest"
+            )
     });
     let execution_plan_started = Instant::now();
     let plan = match prepare_signal_execution_plan(
@@ -1545,6 +1760,23 @@ async fn submit_selected_signal(
         exploration_risk_adjustment,
     } = plan;
     let exploratory = effective_exploratory;
+    let scout_passive_retest_limit_price = if let Some(assignment) = scout_assignment.as_ref() {
+        match scout_passive_retest_limit_price(assignment, &side, mid, bid, ask, now_ms) {
+            Ok(Some(limit_price)) if matches!(order_type, AutoOrderType::PostOnlyLimit) => {
+                Some(limit_price)
+            }
+            Ok(Some(_)) => {
+                return Ok(skipped_for_signal(
+                    signal,
+                    "Passive reclaim/retest assignment did not select the existing post-only order path",
+                ));
+            }
+            Ok(None) => None,
+            Err(reason) => return Ok(skipped_for_signal(signal, &reason)),
+        }
+    } else {
+        None
+    };
     if let Some(assignment) = scout_assignment.as_ref() {
         learning_context = format!(
             "paper-arm:rev-sfp:{}:{}",
@@ -1773,7 +2005,9 @@ async fn submit_selected_signal(
         timestamp.saturating_sub(signal.timestamp) as f64,
     );
     let is_post_only = matches!(order_type, AutoOrderType::PostOnlyLimit);
-    let submitted_limit_price = is_post_only.then_some(if side == "buy" { bid } else { ask });
+    let submitted_limit_price = scout_passive_retest_limit_price.or_else(|| {
+        is_post_only.then_some(if side == "buy" { bid } else { ask })
+    });
     let limit_to_mid_bps = submitted_limit_price.map(|price| {
         if side == "buy" {
             (price / mid - 1.0) * 10_000.0
@@ -1788,8 +2022,15 @@ async fn submit_selected_signal(
             (price - bid) / mid * 10_000.0
         }
     });
-    let expires_at = is_post_only
-        .then_some(timestamp.saturating_add(execution_params.post_only_timeout_minutes * 60_000));
+    let expires_at = is_post_only.then_some({
+        let policy_expiry = timestamp
+            .saturating_add(execution_params.post_only_timeout_minutes * 60_000);
+        scout_assignment
+            .as_ref()
+            .filter(|_| scout_passive_retest_limit_price.is_some())
+            .map(|assignment| policy_expiry.min(assignment.expires_at_ms))
+            .unwrap_or(policy_expiry)
+    });
     let estimated_ioc_all_in_bps =
         deep_book.map(|assessment| assessment.impact_bps + configured_taker_fee_rate() * 10_000.0);
     let cycle_guard = acquire_cycle_lock(state, "signal").await;
@@ -2050,6 +2291,36 @@ async fn submit_selected_signal(
             &format!("{order_type:?}"),
         ) {
             request_body["action_arm_lineage"] = lineage;
+        }
+        if let Some(limit_price) = scout_passive_retest_limit_price {
+            let Some(assignment) = scout_assignment.as_ref() else {
+                return Ok(skipped_for_signal(
+                    signal,
+                    "Passive reclaim/retest assignment is missing",
+                ));
+            };
+            let Some(expires_at_ms) = expires_at else {
+                return Ok(skipped_for_signal(
+                    signal,
+                    "Passive reclaim/retest order has no bounded expiry",
+                ));
+            };
+            let Some(mark) = decision_mark.as_ref() else {
+                return Ok(skipped_for_signal(
+                    signal,
+                    "Passive reclaim/retest requires a source-backed executable decision quote",
+                ));
+            };
+            if let Err(reason) = apply_scout_passive_retest_request(
+                &mut request_body,
+                assignment,
+                limit_price,
+                expires_at_ms,
+                now_ms,
+                mark,
+            ) {
+                return Ok(skipped_for_signal(signal, &reason));
+            }
         }
         let persisted_request = PersistedEntryRequest {
             schema_version: 1,
@@ -2574,6 +2845,112 @@ mod selected_signal_order_fee_tests {
         )
         .unwrap();
         assignment
+    }
+
+    fn source_backed_passive_retest_assignment() -> ScoutExecutionAssignment {
+        let mut assignment = source_backed_scout_assignment();
+        let mut policy = match &assignment.action {
+            ScoutExecutionArmAction::Structural { policy, .. } => policy.clone(),
+            _ => unreachable!(),
+        };
+        policy.entry_timing = "first_reclaim_retest".into();
+        policy.entry_buffer_atr = None;
+        let action_sha256 = policy.sha256();
+        assignment.paired_action_sha256 = action_sha256.clone();
+        assignment.comparison_id = scout_assignment_comparison_id(
+            &assignment.family_id,
+            &assignment.paired_action_sha256,
+        )
+        .unwrap();
+        let ScoutExecutionArmAction::Structural {
+            policy: current_policy,
+            action_sha256: current_hash,
+            ..
+        } = &mut assignment.action
+        else {
+            unreachable!()
+        };
+        *current_policy = policy;
+        *current_hash = action_sha256;
+        assignment
+    }
+
+    #[test]
+    fn passive_reclaim_retest_uses_exact_source_level_and_rejects_crossing_or_stale_quotes() {
+        let assignment = source_backed_passive_retest_assignment();
+        assert!(validate_scout_execution_assignment(&assignment, 1_100).is_ok());
+        assert_eq!(
+            scout_passive_retest_limit_price(&assignment, "buy", 100.55, 100.5, 100.6, 1_100)
+                .unwrap(),
+            Some(100.0)
+        );
+        assert!(scout_passive_retest_limit_price(&assignment, "buy", 100.55, 99.9, 100.0, 1_100).is_err());
+        assert!(scout_passive_retest_limit_price(&assignment, "buy", 99.5, 98.9, 99.0, 1_100).is_err());
+        assert!(scout_passive_retest_limit_price(&assignment, "buy", 100.55, 100.5, 100.6, 2_001).is_err());
+        let decision_mark = strategy::ExecutionMarketMark {
+            symbol: "BTC-USDT".into(),
+            quote_timestamp_ms: 1_100,
+            bid: 100.5,
+            ask: 100.6,
+            source_system: "paper_exchange.market_data_cache".into(),
+            source_epoch: "market-epoch-1".into(),
+            source_cursor: 7,
+            source_record_id: "paper-book:v1:market-epoch-1:BTC-USDT:7".into(),
+        };
+        let request_metadata = scout_passive_retest_request_metadata(
+            &assignment,
+            100.0,
+            1_500,
+            1_100,
+            &decision_mark,
+        )
+        .unwrap();
+        assert_eq!(request_metadata["limit_price"], 100.0);
+        assert_eq!(request_metadata["action_sha256"], assignment.paired_action_sha256);
+        assert_eq!(request_metadata["market_touch_is_not_a_fill"], true);
+        assert_eq!(request_metadata["realized_outcomes_require_authoritative_pm_fill"], true);
+        assert!(request_metadata.get("fill_id").is_none());
+        let mut order_body = serde_json::json!({
+            "order_type":"post-only-limit",
+            "limit_price":100.5,
+            "expires_at":9_000
+        });
+        apply_scout_passive_retest_request(
+            &mut order_body,
+            &assignment,
+            100.0,
+            1_500,
+            1_100,
+            &decision_mark,
+        )
+        .unwrap();
+        assert_eq!(order_body["order_type"], "post-only-limit");
+        assert_eq!(order_body["limit_price"], 100.0);
+        assert_eq!(order_body["expires_at"], 1_500);
+        assert_eq!(order_body["scout_passive_entry_revalidation"]["limit_price"], 100.0);
+        assert!(order_body.get("fill_id").is_none());
+        let mut crossing_body = serde_json::json!({"order_type":"ioc"});
+        assert!(apply_scout_passive_retest_request(
+            &mut crossing_body,
+            &assignment,
+            100.0,
+            1_500,
+            1_100,
+            &decision_mark,
+        )
+        .is_err());
+        assert!(scout_passive_retest_request_metadata(
+            &assignment,
+            100.0,
+            assignment.expires_at_ms + 1,
+            1_100,
+            &decision_mark,
+        )
+        .is_err());
+
+        let mut invalid_source = assignment;
+        invalid_source.attribution.context.as_mut().unwrap().level = None;
+        assert!(validate_scout_execution_assignment(&invalid_source, 1_100).is_err());
     }
 
     fn pair_assignment(arm_id: &str) -> ScoutExecutionAssignment {

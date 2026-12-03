@@ -3182,6 +3182,7 @@ mod financial_snapshot_tests {
             paper_exchange_source_cursor: None,
             paper_exchange_request_fingerprint: None,
             paper_exchange_execution_id: None,
+            paper_exchange_recorded_at_utc_ms: None,
             paper_exchange_source_quantity: None,
             paper_exchange_source_price: None,
             paper_exchange_source_complete: None,
@@ -3203,6 +3204,7 @@ mod financial_snapshot_tests {
             client_order_id: None,
             lifecycle: None,
             action_arm_lineage: None,
+            action_fill_cashflow_evidence: None,
             fee,
             fee_known,
             fee_currency: if fee_known {

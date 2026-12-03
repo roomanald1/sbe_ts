@@ -27,12 +27,12 @@ const lastLoginFormatter = new Intl.DateTimeFormat(undefined, {
 });
 
 const userGridTheme = themeQuartz.withParams({
-  accentColor: '#8296ad',
-  backgroundColor: '#0d0f12',
-  borderColor: '#242a31',
-  foregroundColor: '#e7e7e7',
-  headerBackgroundColor: '#11151a',
-  headerTextColor: '#a0a6ad',
+  accentColor: 'var(--ink)',
+  backgroundColor: 'var(--surface-deep)',
+  borderColor: 'var(--muted)',
+  foregroundColor: 'var(--ink)',
+  headerBackgroundColor: 'var(--surface-inset)',
+  headerTextColor: 'var(--ink)',
   rowHoverColor: 'transparent',
 });
 

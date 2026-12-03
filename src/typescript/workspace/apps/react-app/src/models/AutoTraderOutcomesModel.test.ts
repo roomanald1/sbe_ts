@@ -695,6 +695,84 @@ describe('AutoTraderOutcomesModel', () => {
     assert.equal('tradeId' in projected, false);
   });
 
+  it('normalizes exact open lifecycle and closed summary structure provenance', () => {
+    const structureAttribution = {
+      schema_version: 'structure_attribution:v1',
+      catalogue_id: 'REV-SFP',
+      detector_id: 'REV-SFP:v1',
+      detector_version: 'REV-SFP:v1',
+      variant_id: 'default',
+      parameters_sha256: `sha256:${'a'.repeat(64)}`,
+      parameters: { penetration_atr: 0.1 },
+      opportunity_cluster_id: 'cluster-1',
+      arm_role: 'baseline',
+      context: {
+        timeframe: '5m',
+        direction: 'bullish',
+        level: 100,
+        sweep_extreme: 95,
+        target_level: 110,
+        occurred_at_ms: 1_000,
+        detected_at_ms: 1_100,
+        confirmed_at_ms: 1_200,
+        expiry_at_ms: 2_000,
+      },
+    };
+    const structurePolicyReference = {
+      policy_id: 'policy-1',
+      policy_version: 3,
+      policy_hash: `sha256:${'b'.repeat(64)}`,
+      profile_id: 'profile-1',
+      profile_version: 2,
+    };
+    const open = projectOpenPositionLifecycleIdentity(
+      {
+        rowId: 'open:BTC-USDT',
+        status: 'Open',
+        symbol: 'BTC-USDT',
+      } as AutoTraderOutcome,
+      {
+        structure_attribution: structureAttribution,
+        structure_policy_reference: structurePolicyReference,
+      },
+    );
+    assert.equal(open.structureAttribution?.detectorId, 'REV-SFP:v1');
+    assert.equal(open.structureAttribution?.context?.occurred_at_ms, 1_000);
+    assert.equal(open.structurePolicyReference?.policyId, 'policy-1');
+    assert.equal(open.structurePolicyReference?.profileVersion, 2);
+
+    const closed = projectLedgerLifecycleIdentity({
+      ...open,
+      rowId: 'ledger-summary:trade-1',
+      status: 'Closed',
+      ledgerTrade: undefined,
+      provenance: {
+        structureAttribution,
+        structurePolicyReference,
+      },
+    } as AutoTraderOutcome);
+    assert.equal(
+      closed.structureAttribution?.opportunityClusterId,
+      'cluster-1',
+    );
+    assert.equal(
+      closed.structurePolicyReference?.policyHash,
+      structurePolicyReference.policy_hash,
+    );
+
+    const legacy = projectLedgerLifecycleIdentity({
+      ...open,
+      rowId: 'ledger-summary:legacy',
+      status: 'Closed',
+      ledgerTrade: undefined,
+      provenance: null,
+      structureAttribution: undefined,
+      structurePolicyReference: undefined,
+    } as AutoTraderOutcome);
+    assert.equal(legacy.structureAttribution, undefined);
+    assert.equal(legacy.structurePolicyReference, undefined);
+  });
+
   it('distinguishes unavailable Learning summaries from empty recent outcomes', () => {
     assert.deepEqual(parseLearningSummary(undefined), {
       rows: [],

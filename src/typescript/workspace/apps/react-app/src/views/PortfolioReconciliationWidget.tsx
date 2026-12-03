@@ -44,20 +44,20 @@ function statusLabel(
   return value.replaceAll('_', ' ');
 }
 
-const mutedStyle = { color: '#9ba7b4', fontSize: 12 } as const;
+const mutedStyle = { color: 'var(--ink)', fontSize: 12 } as const;
 
 function badgeStyle(status: EvidenceStatus | string | null | undefined) {
   const normalized = status ?? 'unavailable';
   const color =
     normalized === 'complete'
-      ? '#80d7a2'
+      ? 'var(--green)'
       : normalized === 'incomplete'
-        ? '#ff8f8f'
+        ? 'var(--coral)'
         : normalized === 'stale'
-          ? '#ffbd69'
+          ? 'var(--amber)'
           : normalized === 'provisional' || normalized === 'not_evaluated'
-            ? '#e3c477'
-            : '#a4afbb';
+            ? 'var(--amber)'
+            : 'var(--ink)';
   return {
     color,
     border: `1px solid ${color}66`,
@@ -113,14 +113,18 @@ function reportedReturnChart(intervals: PortfolioInterval[]) {
         viewBox="0 0 300 100"
         width="100%"
         height="96"
-        style={{ color: '#8ca8c1', background: '#252c33', borderRadius: 5 }}
+        style={{
+          color: 'var(--ink)',
+          background: 'var(--surface)',
+          borderRadius: 5,
+        }}
       >
         <line
           x1="8"
           y1="92"
           x2="292"
           y2="92"
-          stroke="#4a5662"
+          stroke="var(--muted)"
           strokeWidth="1"
         />
         <polyline

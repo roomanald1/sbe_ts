@@ -28,7 +28,7 @@
   padding: 7px 9px;
   border: 1px solid var(--line);
   border-radius: 4px;
-  background: #111820;
+  background: var(--surface);
   color: var(--ink);
   font: 500 11px/1 var(--mono);
 }
@@ -79,7 +79,7 @@
   padding: 7px 10px;
   border: 1px solid var(--line);
   border-radius: 4px;
-  background: #111820;
+  background: var(--surface);
   color: var(--ink);
   cursor: pointer;
   font: 600 10px/1 var(--mono);
@@ -99,25 +99,25 @@
 }
 
 .price-chart-gridline {
-  stroke: #252d36;
+  stroke: var(--line);
   stroke-width: 1;
 }
 
 .price-chart-axis-label {
-  fill: #8f9aa6;
+  fill: var(--line);
   font: 11px var(--mono);
   text-anchor: end;
 }
 
 .price-chart-line {
   fill: none;
-  stroke: #53be94;
+  stroke: var(--green);
   stroke-width: 2.5;
   vector-effect: non-scaling-stroke;
 }
 
 .price-chart-line.price-change-negative {
-  stroke: #f06760;
+  stroke: var(--coral);
 }
 
 .price-chart-times {
@@ -139,7 +139,7 @@
 }
 
 .users-grid .ag-cell:hover {
-  background-color: #141b24;
+  background-color: var(--surface-inset);
 }
 
 .users-grid-card {
@@ -160,7 +160,7 @@
 }
 
 .users-grid-last-login {
-  color: #aeb8c4;
+  color: var(--ink);
   font: 500 9px/1 var(--mono);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
@@ -180,7 +180,7 @@
   gap: 16px;
   padding: 10px 16px;
   border-top: 1px solid var(--line);
-  background: #11151a;
+  background: var(--surface-inset);
 }
 
 .users-page-status {
@@ -209,7 +209,7 @@
   height: 6px;
   border-radius: 50%;
   background: var(--blue);
-  box-shadow: 0 0 8px rgb(105 174 252 / 60%);
+  box-shadow: 0 0 8px var(--shadow-highlight);
 }
 
 .users-fetching.is-active .users-fetching-dot {
@@ -225,10 +225,10 @@
 .users-pagination-actions button,
 .users-page-jump input {
   padding: 8px 11px;
-  border: 1px solid #303d4d;
+  border: 1px solid var(--line);
   border-radius: 4px;
-  background: #1b222b;
-  color: #b9d2ef;
+  background: var(--surface);
+  color: var(--ink);
   cursor: pointer;
   font: 600 10px/1 var(--mono);
   transition:
@@ -263,12 +263,12 @@
 }
 
 .users-page-jump input:disabled {
-  color: #626870;
+  color: var(--muted);
 }
 
 .users-pagination-actions button:hover:not(:disabled) {
   border-color: var(--blue);
-  background: #202d3c;
-  color: #e0efff;
+  background: var(--surface-hover);
+  color: var(--ink);
 }
 

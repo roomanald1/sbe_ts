@@ -807,6 +807,7 @@ fn structure_policy_assessments(pairs: &[Value], run_id: &str) -> (Value, bool) 
             "policy_action":key["policy_action"],
             "sample_count":clusters.len(), "opportunity_cluster_count":clusters.len(),
             "policy_reference":key["policy_reference"],
+            "action_certificate":Value::Null,
             "complete_cost_clusters":values.len(), "incomplete_cost_clusters":clusters.len()-values.len(),
             "paired_net_delta_mean_percent":mean,
             "paired_net_delta_sample_variance_percent2":variance,
@@ -841,6 +842,7 @@ pub(crate) fn refresh_structure_policy_assessments(replay: &mut Value) {
     let (assessments, truncated) = structure_policy_assessments(pairs, run_id);
     let action_portfolio_complete = action_scoped_portfolio_evidence_is_complete(
         &replay["actionScopedPortfolioEvidence"],
+        ActionEvidenceMode::Operational,
     );
     let mut assessments = assessments;
     if !action_portfolio_complete {
@@ -869,12 +871,54 @@ pub(crate) fn refresh_structure_policy_assessments(replay: &mut Value) {
 /// PM projection before allowing the Learning action validator to consume it.
 /// In particular, complete account-level periods cannot stand in for an exact
 /// action portfolio, and a missing arm/flat day must remain incomplete.
-fn action_scoped_portfolio_evidence_is_complete(evidence: &Value) -> bool {
+pub(crate) const TEST_ONLY_SYNTHETIC_ACTION_TOKEN: &str =
+    "TEST_ONLY_SYNTHETIC_REV_SFP_ACTION_QUALIFICATION_V1";
+
+/// Evidence mode is an internal capability: operational entry points always
+/// select `Operational`; only the feature-gated offline fixture can construct
+/// `TestOnly`. The marker remains part of the certificate payload and hash.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActionEvidenceMode {
+    Operational,
+    TestOnly,
+}
+
+impl ActionEvidenceMode {
+    fn test_token(self) -> Option<&'static str> {
+        matches!(self, Self::TestOnly).then_some(TEST_ONLY_SYNTHETIC_ACTION_TOKEN)
+    }
+}
+
+fn action_evidence_marker_is_allowed(value: &Value, mode: ActionEvidenceMode) -> bool {
+    match mode {
+        ActionEvidenceMode::Operational => {
+            value["synthetic"] == false
+                && value.get("test_only_token").is_none_or(Value::is_null)
+                && value.get("testOnlyToken").is_none_or(Value::is_null)
+        }
+        ActionEvidenceMode::TestOnly => {
+            value["synthetic"] == true
+                && value["mechanism_only"] == true
+                && value["test_only_token"].as_str()
+                    == Some(TEST_ONLY_SYNTHETIC_ACTION_TOKEN)
+        }
+    }
+}
+
+fn action_scoped_portfolio_evidence_is_complete(
+    evidence: &Value,
+    mode: ActionEvidenceMode,
+) -> bool {
     let nonempty = |value: &Value| value.as_str().is_some_and(|text| !text.trim().is_empty());
     if evidence["schema_version"].as_u64() != Some(1)
         || evidence["status"] != "complete"
         || !nonempty(&evidence["source_epoch"])
+        || evidence["source_cursor_start"].as_u64().is_none()
         || evidence["source_cursor_end"].as_u64().is_none_or(|cursor| cursor == 0)
+        || evidence["source_cursor_start"]
+            .as_u64()
+            .zip(evidence["source_cursor_end"].as_u64())
+            .is_none_or(|(start, end)| start > end)
         || evidence["source_record_ids"]
             .as_array()
             .is_none_or(|ids| ids.is_empty() || ids.iter().any(|id| !nonempty(id)))
@@ -914,7 +958,7 @@ fn action_scoped_portfolio_evidence_is_complete(evidence: &Value) -> bool {
                                 && nonempty(&arm["arm_id"])
                                 && nonempty(&arm["action_sha256"])
                                 && arm["complete"] == true
-                                && arm["synthetic"] == false
+                                && action_evidence_marker_is_allowed(arm, mode)
                                 && arm["fill_count"].as_u64().is_some_and(|count| count > 0)
                                 && arm["reconciled_fill_count"] == arm["fill_count"]
                                 && arm["known_fee_count"] == arm["fill_count"]
@@ -956,6 +1000,2131 @@ fn action_scoped_portfolio_evidence_is_complete(evidence: &Value) -> bool {
                 && arms_are_complete(&comparison["baseline_arms"], "baseline")
                 && arms_are_complete(&comparison["candidate_arms"], "candidate")
         })
+}
+
+fn action_census_assignment(record: &Value) -> &Value {
+    record.get("assignment").unwrap_or(record)
+}
+
+fn action_census_request_id(record: &Value) -> Option<&str> {
+    record["request_id"]
+        .as_str()
+        .or_else(|| action_census_assignment(record)["request_id"].as_str())
+}
+
+fn action_census_role(record: &Value) -> Option<&str> {
+    record["arm_role"]
+        .as_str()
+        .or_else(|| action_census_assignment(record)["arm_role"].as_str())
+}
+
+fn action_census_profile(record: &Value) -> Option<(&str, u64)> {
+    let assignment = action_census_assignment(record);
+    let profile_id = record["profile_id"]
+        .as_str()
+        .or_else(|| assignment["profile_id"].as_str())?;
+    let profile_version = record["profile_version"]
+        .as_u64()
+        .or_else(|| assignment["profile_version"].as_u64())?;
+    Some((profile_id, profile_version))
+}
+
+fn action_census_comparison_id(record: &Value) -> Option<&str> {
+    record["comparison_id"]
+        .as_str()
+        .or_else(|| action_census_assignment(record)["comparison_id"].as_str())
+}
+
+fn action_census_cluster_id(record: &Value) -> Option<&str> {
+    record["opportunity_cluster_id"]
+        .as_str()
+        .or_else(|| action_census_assignment(record)["opportunity_cluster_id"].as_str())
+}
+
+fn action_census_insight_event_id(record: &Value) -> Option<&str> {
+    record["source_insight_event_id"]
+        .as_str()
+        .or_else(|| action_census_assignment(record)["source_insight_event_id"].as_str())
+}
+
+fn action_census_action_hash(record: &Value) -> Option<&str> {
+    let assignment = action_census_assignment(record);
+    assignment["action"]["action_sha256"]
+        .as_str()
+        .or_else(|| assignment["paired_action_sha256"].as_str())
+        .or_else(|| record["paired_action_sha256"].as_str())
+}
+
+fn action_census_decision_time_ms(record: &Value) -> Option<u64> {
+    let assignment = action_census_assignment(record);
+    assignment["decision_time_ms"]
+        .as_u64()
+        .or_else(|| assignment["decisionTimeMs"].as_u64())
+        .or_else(|| record["observed_at_ms"].as_u64())
+}
+
+fn action_census_event_ids(record: &Value) -> BTreeSet<String> {
+    [
+        record["event_id"].as_str(),
+        record["source_strategy_event_id"].as_str(),
+        action_census_insight_event_id(record),
+    ]
+    .into_iter()
+    .flatten()
+    .filter(|id| !id.trim().is_empty())
+    .map(str::to_owned)
+    .collect()
+}
+
+fn action_census_row_is_source_complete(record: &Value, mode: ActionEvidenceMode) -> bool {
+    record["identity_status"] == "exact"
+        && record["source_lineage_complete"] == true
+        && action_evidence_marker_is_allowed(record, mode)
+        && action_census_request_id(record).is_some_and(|id| !id.trim().is_empty())
+        && action_census_insight_event_id(record).is_some_and(|id| !id.trim().is_empty())
+        && action_census_cluster_id(record).is_some_and(|id| !id.trim().is_empty())
+        && action_census_comparison_id(record).is_some_and(|id| !id.trim().is_empty())
+        && action_census_profile(record).is_some_and(|(id, version)| {
+            !id.trim().is_empty() && version > 0
+        })
+}
+
+/// Build one exact, source-backed daily stream for a searched action. Every
+/// PM arm contributes net PnL and the explicit authorized capital denominator;
+/// percentages are never averaged across arm IDs. The unfinished current UTC
+/// day is ignored, not converted to an observed zero.
+fn action_portfolio_daily_stream(
+    arms: &[Value],
+    arm_role: &str,
+    action_sha256: Option<&str>,
+    mode: ActionEvidenceMode,
+) -> Option<(BTreeMap<u64, f64>, BTreeSet<String>)> {
+    let matching = arms
+        .iter()
+        .filter(|arm| {
+            arm["arm_role"].as_str() == Some(arm_role)
+                && action_sha256.is_none_or(|sha| arm["action_sha256"].as_str() == Some(sha))
+        })
+        .collect::<Vec<_>>();
+    if matching.is_empty() || matching.iter().any(|arm| arm["complete"] != true || !action_evidence_marker_is_allowed(arm, mode)) {
+        return None;
+    }
+
+    let mut pnl_by_day = BTreeMap::<u64, f64>::new();
+    let mut capital_by_day = BTreeMap::<u64, f64>::new();
+    let mut arm_days = BTreeMap::<String, BTreeSet<u64>>::new();
+    let mut source_ids = BTreeSet::new();
+    for arm in &matching {
+        let arm_id = arm["arm_id"].as_str()?.to_owned();
+        let days = arm["daily_portfolio_returns"].as_array()?;
+        let arm_day_set = arm_days.entry(arm_id).or_default();
+        for day in days {
+            let blockers = day["blockers"].as_array()?;
+            if day["complete"] != true {
+                // Exactly the newest in-progress UTC day may be omitted. Any
+                // older gap or malformed partial period makes the stream void.
+                if blockers.len() == 1
+                    && blockers[0] == "action_utc_day_observation_in_progress"
+                {
+                    continue;
+                }
+                return None;
+            }
+            if !blockers.is_empty() || !day["source_record_ids"].as_array().is_some_and(|ids| !ids.is_empty()) {
+                return None;
+            }
+            let utc_day = day["utc_day"].as_str()?.parse::<u64>().ok()?;
+            let pnl = day["daily_net_pnl_usd"].as_f64()?;
+            let capital = day["daily_capital_usd"].as_f64()?;
+            if !pnl.is_finite() || !capital.is_finite() || capital <= 0.0 || !arm_day_set.insert(utc_day) {
+                return None;
+            }
+            let expected_pct = pnl / capital * 100.0;
+            let published_pct = day["baseline_return_pct"]
+                .as_f64()
+                .or_else(|| day["candidate_return_pct"].as_f64())?;
+            if !published_pct.is_finite() || (published_pct - expected_pct).abs() > 1e-8 {
+                return None;
+            }
+            *pnl_by_day.entry(utc_day).or_default() += pnl;
+            *capital_by_day.entry(utc_day).or_default() += capital;
+            source_ids.extend(
+                day["source_record_ids"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned),
+            );
+        }
+    }
+    let day_sets = arm_days.values().collect::<Vec<_>>();
+    if day_sets.is_empty() || day_sets.iter().any(|days| *days != day_sets[0]) {
+        return None;
+    }
+    let returns = day_sets[0]
+        .iter()
+        .map(|day| {
+            let capital = *capital_by_day.get(day)?;
+            let pnl = *pnl_by_day.get(day)?;
+            let return_pct = pnl / capital * 100.0;
+            return_pct.is_finite().then_some((*day, return_pct))
+        })
+        .collect::<Option<BTreeMap<_, _>>>()?;
+    (!returns.is_empty() && !source_ids.is_empty()).then_some((returns, source_ids))
+}
+
+fn action_daily_source_ids_for_day(
+    arms: &[&Value],
+    role: &str,
+    action_sha256: Option<&str>,
+    utc_day: u64,
+) -> Option<BTreeSet<String>> {
+    let matching = arms
+        .iter()
+        .filter(|arm| {
+            arm["arm_role"].as_str() == Some(role)
+                && action_sha256.is_none_or(|sha| arm["action_sha256"].as_str() == Some(sha))
+        })
+        .collect::<Vec<_>>();
+    if matching.is_empty() {
+        return None;
+    }
+    let mut ids = BTreeSet::new();
+    for arm in matching {
+        let day = arm["daily_portfolio_returns"]
+            .as_array()?
+            .iter()
+            .find(|row| row["utc_day"].as_str().and_then(|day| day.parse::<u64>().ok()) == Some(utc_day))?;
+        if day["complete"] != true
+            || day["blockers"].as_array().is_none_or(|blockers| !blockers.is_empty())
+        {
+            return None;
+        }
+        let row_ids = day["source_record_ids"].as_array()?;
+        if row_ids.is_empty() {
+            return None;
+        }
+        ids.extend(
+            row_ids
+                .iter()
+                .filter_map(Value::as_str)
+                .filter(|id| !id.trim().is_empty())
+                .map(str::to_owned),
+        );
+    }
+    (!ids.is_empty()).then_some(ids)
+}
+
+/// Link terminal nofill and abstention outcomes to a source-complete PM daily
+/// action period. Their realized cashflow/PnL contribution is explicitly zero;
+/// the outcome record is retained as opportunity evidence and never treated as
+/// a fill. If the exact action/day PM period is absent, qualification blocks.
+fn action_terminal_zero_cashflow_links(
+    census_records: &[&Value],
+    comparison: &Value,
+    assessment: &Value,
+    target_action_sha256: &str,
+    candidate_arms: &[&Value],
+    baseline_arms: &[&Value],
+    searched_hashes: &BTreeSet<String>,
+    mode: ActionEvidenceMode,
+) -> Result<Vec<Value>, Vec<String>> {
+    const DAY_MS: u64 = 86_400_000;
+    let comparison_id = comparison["comparison_id"].as_str().unwrap_or_default();
+    let profile_id = assessment["profile_id"].as_str().unwrap_or_default();
+    let profile_version = assessment["profile_version"].as_u64().unwrap_or_default();
+    let symbol = assessment["symbol"].as_str().unwrap_or_default();
+    let strategy_name = assessment["strategy"].as_str().unwrap_or_default();
+    let candidate_hash_to_arms = |hash: &str| {
+        candidate_arms
+            .iter()
+            .copied()
+            .filter(|arm| arm["action_sha256"].as_str() == Some(hash))
+            .collect::<Vec<_>>()
+    };
+    let mut links = Vec::new();
+    let mut seen_requests = BTreeSet::new();
+    let mut blockers = Vec::new();
+    let closed_request_ids = census_records
+        .iter()
+        .filter(|record| {
+            action_census_comparison_id(record) == Some(comparison_id)
+                && action_census_profile(record) == Some((profile_id, profile_version))
+                && record["event_kind"] == "closed_trade_outcome"
+                && record["certification_eligible"] == true
+        })
+        .filter_map(|record| action_census_request_id(record).map(str::to_owned))
+        .collect::<BTreeSet<_>>();
+    for record in census_records.iter().filter(|record| {
+        action_census_comparison_id(record) == Some(comparison_id)
+            && action_census_profile(record) == Some((profile_id, profile_version))
+            && record["symbol"].as_str() == Some(symbol)
+            && record["strategy"].as_str() == Some(strategy_name)
+            && action_census_row_is_source_complete(record, mode)
+    }) {
+        let Some(role) = action_census_role(record) else {
+            blockers.push("action_terminal_assignment_role_missing".to_owned());
+            continue;
+        };
+        if !matches!(role, "baseline" | "candidate" | "abstention") {
+            continue;
+        }
+        let request_id = action_census_request_id(record).unwrap_or_default();
+        if request_id.trim().is_empty() {
+            blockers.push("action_terminal_assignment_request_id_missing".to_owned());
+            continue;
+        }
+        let action_sha256 = if role == "candidate" {
+            action_census_action_hash(record).unwrap_or_default()
+        } else if role == "abstention" {
+            action_census_action_hash(record).unwrap_or(target_action_sha256)
+        } else {
+            target_action_sha256
+        };
+        if role == "candidate" && !searched_hashes.contains(action_sha256) {
+            blockers.push("action_census_candidate_hash_outside_complete_search_family".to_owned());
+            continue;
+        }
+        if record["event_kind"] == "closed_trade_outcome"
+            && record["certification_eligible"] == true
+        {
+            // The actual fill is already represented by a PM assignment_id in
+            // the corresponding arm; do not add its PnL twice.
+            continue;
+        }
+        if closed_request_ids.contains(request_id) {
+            // The terminal closed-trade contract supersedes the earlier
+            // assignment receipt for this same stable request ID.
+            continue;
+        }
+        let assignment = action_census_assignment(record);
+        let explicit_abstention = role == "abstention"
+            && assignment["action"]["kind"] == "abstention"
+            && record["net_return_percent"].is_null()
+            && record["realized_pnl_usd"].is_null();
+        let explicit_nonfill = record["filled"] == false
+            && record["terminal_status"]
+                .as_str()
+                .is_some_and(|status| !status.trim().is_empty() && status != "pending")
+            && record["net_return_percent"].is_null()
+            && record["realized_pnl_usd"].is_null();
+        if !explicit_abstention && !explicit_nonfill {
+            blockers.push("action_terminal_assignment_nonfill_or_abstention_not_explicit_zero".to_owned());
+            continue;
+        }
+        let Some(observed_at_ms) = action_census_decision_time_ms(record)
+            .or_else(|| record["observed_at_ms"].as_u64())
+        else {
+            blockers.push("action_terminal_assignment_timestamp_missing".to_owned());
+            continue;
+        };
+        let utc_day = observed_at_ms / DAY_MS;
+        let pm_arms = match role {
+            "baseline" => baseline_arms.to_vec(),
+            "candidate" => candidate_hash_to_arms(action_sha256),
+            // An abstention's zero-return control is linked to the selected
+            // action's same-opportunity PM cash/mark period.
+            _ => candidate_hash_to_arms(target_action_sha256),
+        };
+        let pm_action_role = if role == "baseline" { "baseline" } else { "candidate" };
+        let pm_sha = if role == "baseline" {
+            None
+        } else if role == "abstention" {
+            Some(target_action_sha256)
+        } else {
+            Some(action_sha256)
+        };
+        let Some(pm_source_record_ids) =
+            action_daily_source_ids_for_day(&pm_arms, pm_action_role, pm_sha, utc_day)
+        else {
+            blockers.push(format!("action_terminal_assignment_pm_cash_day_link_missing:{request_id}"));
+            continue;
+        };
+        if !seen_requests.insert(request_id.to_owned()) {
+            continue;
+        }
+        let source_event_ids = action_census_event_ids(record).into_iter().collect::<Vec<_>>();
+        links.push(json!({
+            "requestId":request_id,
+            "eventKind":if explicit_abstention { "explicit_abstention" } else { "terminal_nonfill" },
+            "armRole":role,
+            "actionSha256":if role == "abstention" { target_action_sha256 } else { action_sha256 },
+            "comparisonId":comparison_id,
+            "profileId":profile_id,
+            "profileVersion":profile_version,
+            "opportunityClusterId":action_census_cluster_id(record),
+            "sourceEventIds":source_event_ids,
+            "decisionTimestampMs":observed_at_ms,
+            "utcDay":utc_day,
+            "realizedPnlUsd":Value::Null,
+            "netReturnPercent":Value::Null,
+            "cashflowEffectUsd":0.0,
+            "positionEffect":0.0,
+            "countedAsExecutionFill":false,
+            "pmDailyPeriodSourceRecordIds":pm_source_record_ids,
+        }));
+    }
+    if blockers.is_empty() {
+        Ok(links)
+    } else {
+        Err(sorted_blockers(blockers))
+    }
+}
+
+fn action_daily_rows(
+    days: &[u64],
+    baseline: &BTreeMap<u64, f64>,
+    candidate_returns: &BTreeMap<String, BTreeMap<u64, f64>>,
+) -> Option<Vec<crate::walk_forward_statistics::DailyPortfolioReturns>> {
+    let mut rows = Vec::with_capacity(days.len());
+    for day in days {
+        let baseline_return = *baseline.get(day)?;
+        let mut candidate_returns_percent = BTreeMap::new();
+        for (candidate_id, returns) in candidate_returns {
+            candidate_returns_percent.insert(candidate_id.clone(), *returns.get(day)?);
+        }
+        rows.push(crate::walk_forward_statistics::DailyPortfolioReturns {
+            utc_day: *day,
+            baseline_return_percent: baseline_return,
+            candidate_returns_percent,
+        });
+    }
+    Some(rows)
+}
+
+fn action_census_scope_records<'a>(
+    census: &'a Value,
+    comparison: &Value,
+    profile_id: &str,
+    profile_version: u64,
+    symbol: &str,
+    strategy_name: &str,
+) -> Vec<&'a Value> {
+    census["records"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|record| {
+            action_census_comparison_id(record) == comparison["comparison_id"].as_str()
+                && action_census_profile(record) == Some((profile_id, profile_version))
+                && record["symbol"].as_str() == Some(symbol)
+                && record["strategy"].as_str() == Some(strategy_name)
+        })
+        .collect()
+}
+
+fn action_candidate_payload(
+    census_records: &[&Value],
+    comparison_id: &str,
+    profile_id: &str,
+    profile_version: u64,
+    action_sha256: &str,
+    identity: &Value,
+    mode: ActionEvidenceMode,
+) -> Option<strategy::StructurePolicyAction> {
+    let mut policies = Vec::new();
+    for record in census_records {
+        if action_census_role(record) != Some("candidate")
+            || action_census_comparison_id(record) != Some(comparison_id)
+            || action_census_profile(record) != Some((profile_id, profile_version))
+            || action_census_action_hash(record) != Some(action_sha256)
+            || !action_census_row_is_source_complete(record, mode)
+            || record["certification_eligible"] != true
+            || record["event_kind"] != "closed_trade_outcome"
+        {
+            continue;
+        }
+        let action = action_census_assignment(record).get("action")?;
+        let attribution = action_census_assignment(record).get("attribution")?;
+        let source_context = serde_json::from_value::<
+            Option<strategy::StructureAttributionContext>,
+        >(attribution["context"].clone())
+        .ok()?
+        .map(|context| context.policy_scope());
+        let policy_context = serde_json::from_value::<
+            Option<strategy::StructureAttributionContext>,
+        >(identity["context"].clone())
+        .ok()?;
+        if action["kind"] != "structural"
+            || action["action_sha256"].as_str() != Some(action_sha256)
+            || attribution["catalogue_id"] != identity["catalogue_id"]
+            || attribution["detector_id"] != identity["detector_id"]
+            || attribution["detector_version"] != identity["detector_version"]
+            || attribution["variant_id"] != identity["variant_id"]
+            || attribution["parameters_sha256"] != identity["parameters_sha256"]
+            || attribution["parameters"] != identity["parameters"]
+            || source_context != policy_context
+        {
+            return None;
+        }
+        let policy = serde_json::from_value::<strategy::StructurePolicyAction>(
+            action["policy"].clone(),
+        )
+        .ok()?;
+        if !policy.is_valid() || policy.sha256() != action_sha256 {
+            return None;
+        }
+        policies.push(policy);
+    }
+    let first = policies.first()?.clone();
+    policies.iter().all(|policy| policy == &first).then_some(first)
+}
+
+fn action_census_arm_assignments_complete(
+    census_records: &[&Value],
+    comparison: &Value,
+    arm: &Value,
+    profile_id: &str,
+    profile_version: u64,
+    expected_role: &str,
+    action_sha256: Option<&str>,
+    mode: ActionEvidenceMode,
+) -> bool {
+    let Some(assignment_ids) = arm["assignment_ids"].as_array() else {
+        return false;
+    };
+    if assignment_ids.is_empty() {
+        return false;
+    }
+    let mut mapped_clusters = BTreeSet::new();
+    for assignment_id in assignment_ids.iter().filter_map(Value::as_str) {
+        let mut matching = census_records.iter().filter(|record| {
+            action_census_request_id(record) == Some(assignment_id)
+                && action_census_comparison_id(record) == comparison["comparison_id"].as_str()
+                && action_census_profile(record) == Some((profile_id, profile_version))
+                && record["arm_id"].as_str() == arm["arm_id"].as_str()
+                && action_census_role(record) == Some(expected_role)
+                && action_census_row_is_source_complete(record, mode)
+        });
+        let Some(record) = matching.find(|record| {
+            record["event_kind"] == "closed_trade_outcome"
+                && record["certification_eligible"] == true
+                && record["net_return_percent"].as_f64().is_some_and(f64::is_finite)
+                && (expected_role == "baseline"
+                    || action_sha256.is_some_and(|hash| {
+                        action_census_action_hash(record) == Some(hash)
+                    }))
+        }) else {
+            return false;
+        };
+        let Some(cluster) = action_census_cluster_id(record) else {
+            return false;
+        };
+        mapped_clusters.insert(cluster.to_owned());
+    }
+    !assignment_ids.is_empty() && !mapped_clusters.is_empty()
+}
+
+fn action_abstention_census_complete(
+    census_records: &[&Value],
+    comparison_id: &str,
+    profile_id: &str,
+    profile_version: u64,
+    candidate_clusters: &BTreeSet<String>,
+    mode: ActionEvidenceMode,
+) -> bool {
+    candidate_clusters.iter().all(|cluster| {
+        census_records.iter().any(|record| {
+            action_census_comparison_id(record) == Some(comparison_id)
+                && action_census_profile(record) == Some((profile_id, profile_version))
+                && action_census_role(record) == Some("abstention")
+                && action_census_cluster_id(record) == Some(cluster.as_str())
+                && action_census_row_is_source_complete(record, mode)
+                && record["net_return_percent"].is_null()
+                && action_census_assignment(record)["action"]["kind"] == "abstention"
+        })
+    })
+}
+
+fn canonical_sha256_json(value: &Value) -> Option<String> {
+    let bytes = serde_json::to_vec(value).ok()?;
+    Some(format!(
+        "sha256:{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(bytes)
+    ))
+}
+
+fn action_assignment_census_is_complete(census: &Value, mode: ActionEvidenceMode) -> bool {
+    let Some(records) = census["records"].as_array() else {
+        return false;
+    };
+    census["schema_version"].as_u64() == Some(1)
+        && census["status"] == "complete"
+        && census["census_complete"] == true
+        && census["truncated"] != true
+        && census["malformed_evidence_count"].as_u64() == Some(0)
+        && census["record_count"].as_u64() == Some(records.len() as u64)
+        && !records.is_empty()
+        && records
+            .iter()
+            .all(|record| action_census_row_is_source_complete(record, mode))
+}
+
+fn action_policy_identity_matches_arm(
+    identity: &Value,
+    arm: &Value,
+    assessment: &Value,
+) -> bool {
+    arm["symbol"] == assessment["symbol"]
+        && arm["strategy"] == assessment["strategy"]
+        && arm["profile_id"] == assessment["profile_id"]
+        && arm["profile_version"] == assessment["profile_version"]
+        && arm["detector_id"] == identity["detector_id"]
+        && arm["detector_version"] == identity["detector_version"]
+        && arm["parameter_digest"] == identity["parameters_sha256"]
+}
+
+fn source_search_cohort<'a>(
+    exact_coverage: &'a Value,
+    assessment: &Value,
+    arm: &Value,
+) -> Option<&'a Value> {
+    let cohorts = exact_coverage["cohorts"].as_array()?;
+    cohorts.iter().find(|cohort| {
+        cohort["profileId"] == assessment["profile_id"]
+            && cohort["profileVersion"] == assessment["profile_version"]
+            && cohort["symbol"] == arm["symbol"]
+            && cohort["strategy"] == arm["strategy"]
+            && cohort["direction"] == assessment["direction"]
+            && cohort["marketRegime"] == assessment["market_regime"]
+            && cohort["horizonSeconds"] == assessment["horizon_seconds"]
+    })
+}
+
+fn exact_source_search_coverage_complete(
+    replay: &Value,
+    exact_coverage: &Value,
+    assessment: &Value,
+    arm: &Value,
+) -> bool {
+    let Some(cohort) = source_search_cohort(exact_coverage, assessment, arm) else {
+        return false;
+    };
+    exact_coverage["workerHistoryComplete"] == true
+        && cohort["historyCoverage"] == "complete"
+        && cohort["costCoverage"] == "complete"
+        && cohort["searchFamilyCoverage"] == "complete"
+        && cohort["searchEvidence"].as_array().is_some_and(|rows| !rows.is_empty())
+        && cohort["searchEvidenceRecordCount"].as_u64().unwrap_or_default() > 0
+        && cohort["sourceOutcomeIds"].as_array().is_some_and(|rows| !rows.is_empty())
+        && cohort["completeCostSourceEventCount"].as_u64().unwrap_or_default() > 0
+        && cohort["costEvidenceSourceIds"].as_array().is_some_and(|rows| !rows.is_empty())
+        && cohort["learningEventIds"].as_array().is_some_and(|rows| !rows.is_empty())
+        && replay["structureActionAssignmentCensus"]["census_complete"] == true
+}
+
+fn action_arm_census_sources(
+    census_records: &[&Value],
+    comparison: &Value,
+    arm: &Value,
+    assessment: &Value,
+    role: &str,
+    action_sha256: Option<&str>,
+    mode: ActionEvidenceMode,
+) -> Option<(BTreeSet<String>, BTreeSet<String>, BTreeSet<String>)> {
+    let assignment_ids = arm["assignment_ids"].as_array()?;
+    if assignment_ids.is_empty() {
+        return None;
+    }
+    let mut source_events = BTreeSet::new();
+    let mut clusters = BTreeSet::new();
+    let mut request_ids = BTreeSet::new();
+    for assignment_id in assignment_ids.iter().filter_map(Value::as_str) {
+        let Some(record) = census_records.iter().find(|record| {
+            action_census_request_id(record) == Some(assignment_id)
+                && action_census_comparison_id(record)
+                    == comparison["comparison_id"].as_str()
+                && action_census_profile(record)
+                    == Some((
+                        assessment["profile_id"].as_str().unwrap_or_default(),
+                        assessment["profile_version"].as_u64().unwrap_or_default(),
+                    ))
+                && record["symbol"] == assessment["symbol"]
+                && record["strategy"] == assessment["strategy"]
+                && record["arm_id"] == arm["arm_id"]
+                && action_census_role(record) == Some(role)
+                && (role == "baseline"
+                    || action_sha256.is_some_and(|hash| {
+                        action_census_action_hash(record) == Some(hash)
+                    }))
+                && record["event_kind"] == "closed_trade_outcome"
+                && record["certification_eligible"] == true
+                && record["net_return_percent"].as_f64().is_some_and(f64::is_finite)
+                && action_census_row_is_source_complete(record, mode)
+        }) else {
+            return None;
+        };
+        let request_id = action_census_request_id(record)?.to_owned();
+        request_ids.insert(request_id);
+        if let Some(id) = record["event_id"].as_str().filter(|id| !id.trim().is_empty()) {
+            source_events.insert(id.to_owned());
+        }
+        if let Some(id) = record["source_strategy_event_id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty())
+        {
+            source_events.insert(id.to_owned());
+        }
+        source_events.insert(action_census_insight_event_id(record)?.to_owned());
+        clusters.insert(action_census_cluster_id(record)?.to_owned());
+    }
+    (!clusters.is_empty()).then_some((source_events, clusters, request_ids))
+}
+
+fn action_opportunity_census_complete(
+    census_records: &[&Value],
+    comparison_id: &str,
+    profile_id: &str,
+    profile_version: u64,
+    symbol: &str,
+    strategy_name: &str,
+    baseline_clusters: &BTreeSet<String>,
+    candidate_clusters: &BTreeSet<String>,
+    action_sha256: &str,
+    mode: ActionEvidenceMode,
+) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
+    if baseline_clusters.is_empty() || baseline_clusters != candidate_clusters {
+        return None;
+    }
+    let mut abstention_events = BTreeSet::new();
+    let mut abstention_clusters = BTreeSet::new();
+    for cluster in candidate_clusters {
+        let baseline_event_ids = census_records
+            .iter()
+            .filter(|record| {
+                action_census_comparison_id(record) == Some(comparison_id)
+                    && action_census_profile(record) == Some((profile_id, profile_version))
+                    && record["symbol"] == symbol
+                    && record["strategy"] == strategy_name
+                    && action_census_role(record) == Some("baseline")
+                    && action_census_cluster_id(record) == Some(cluster.as_str())
+                    && action_census_row_is_source_complete(record, mode)
+            })
+            .filter_map(|record| action_census_insight_event_id(record))
+            .collect::<BTreeSet<_>>();
+        let candidate_event_ids = census_records
+            .iter()
+            .filter(|record| {
+                action_census_comparison_id(record) == Some(comparison_id)
+                    && action_census_profile(record) == Some((profile_id, profile_version))
+                    && record["symbol"] == symbol
+                    && record["strategy"] == strategy_name
+                    && action_census_role(record) == Some("candidate")
+                    && action_census_cluster_id(record) == Some(cluster.as_str())
+                    && action_census_action_hash(record) == Some(action_sha256)
+                    && record["certification_eligible"] == true
+                    && record["event_kind"] == "closed_trade_outcome"
+                    && action_census_row_is_source_complete(record, mode)
+            })
+            .filter_map(|record| action_census_insight_event_id(record))
+            .collect::<BTreeSet<_>>();
+        let abstention_records = census_records
+            .iter()
+            .filter(|record| {
+                action_census_comparison_id(record) == Some(comparison_id)
+                    && action_census_profile(record) == Some((profile_id, profile_version))
+                    && record["symbol"] == symbol
+                    && record["strategy"] == strategy_name
+                    && action_census_role(record) == Some("abstention")
+                    && action_census_cluster_id(record) == Some(cluster.as_str())
+                    && action_census_row_is_source_complete(record, mode)
+                    && record["net_return_percent"].is_null()
+                    && action_census_assignment(record)["action"]["kind"] == "abstention"
+            })
+            .collect::<Vec<_>>();
+        if baseline_event_ids.is_empty()
+            || baseline_event_ids != candidate_event_ids
+            || abstention_records.is_empty()
+            || candidate_event_ids.iter().all(|event_id| {
+                !abstention_records
+                    .iter()
+                    .any(|record| action_census_insight_event_id(record) == Some(*event_id))
+            })
+        {
+            return None;
+        }
+        abstention_clusters.insert(cluster.clone());
+        for record in abstention_records {
+            if let Some(event_id) = record["event_id"].as_str() {
+                abstention_events.insert(event_id.to_owned());
+            }
+            if let Some(event_id) = action_census_insight_event_id(record) {
+                abstention_events.insert(event_id.to_owned());
+            }
+        }
+    }
+    Some((abstention_events, abstention_clusters))
+}
+
+fn sorted_blockers(mut blockers: Vec<String>) -> Vec<String> {
+    blockers.sort();
+    blockers.dedup();
+    blockers
+}
+
+fn structure_action_candidate_certificate(
+    replay: &Value,
+    exact_coverage: &Value,
+    assessment: &Value,
+    comparison: &Value,
+    action_sha256: &str,
+    candidate_arms: &[&Value],
+    searched_candidate_arms: &[&Value],
+    baseline_arms: &[&Value],
+    census_records: &[&Value],
+    mode: ActionEvidenceMode,
+) -> Result<Value, Vec<String>> {
+    const DAY_MS: u64 = 86_400_000;
+    let config = crate::ScoutWalkForwardReplayConfig::default();
+    let mut blockers = Vec::new();
+    let action_evidence = &replay["actionScopedPortfolioEvidence"];
+    let profile_id = assessment["profile_id"].as_str().unwrap_or_default();
+    let profile_version = assessment["profile_version"].as_u64().unwrap_or_default();
+    let symbol = assessment["symbol"].as_str().unwrap_or_default();
+    let strategy_name = assessment["strategy"].as_str().unwrap_or_default();
+    let Ok(identity) = serde_json::from_value::<strategy::StructurePolicyIdentity>(
+        assessment["identity"].clone(),
+    ) else {
+        return Err(vec!["action_policy_identity_malformed".to_owned()]);
+    };
+    if !identity.is_valid() || !identity.has_verified_parameters() {
+        blockers.push("action_policy_detector_parameters_unverified".to_owned());
+    }
+    if profile_id.trim().is_empty() || profile_version == 0 {
+        blockers.push("action_policy_profile_identity_missing".to_owned());
+    }
+    let candidate_hash_matches = candidate_arms.iter().all(|arm| {
+        action_policy_identity_matches_arm(&assessment["identity"], arm, assessment)
+            && arm["action_sha256"].as_str() == Some(action_sha256)
+            && arm["arm_role"] == "candidate"
+            && arm["complete"] == true
+            && action_evidence_marker_is_allowed(arm, mode)
+            && arm["action_cashflow_complete_count"] == arm["fill_count"]
+            && arm["fill_count"].as_u64().is_some_and(|count| count > 0)
+            && arm["reconciled_fill_count"] == arm["fill_count"]
+            && arm["known_fee_count"] == arm["fill_count"]
+            && arm["paper_exchange_fee_match_count"] == arm["fill_count"]
+    });
+    let baseline_hash_matches = !baseline_arms.is_empty()
+        && baseline_arms.iter().all(|arm| {
+            action_policy_identity_matches_arm(&assessment["identity"], arm, assessment)
+                && arm["arm_role"] == "baseline"
+                && arm["complete"] == true
+                && action_evidence_marker_is_allowed(arm, mode)
+                && arm["action_cashflow_complete_count"] == arm["fill_count"]
+                && arm["fill_count"].as_u64().is_some_and(|count| count > 0)
+                && arm["reconciled_fill_count"] == arm["fill_count"]
+                && arm["known_fee_count"] == arm["fill_count"]
+                && arm["paper_exchange_fee_match_count"] == arm["fill_count"]
+        });
+    if !candidate_hash_matches {
+        blockers.push("candidate_action_arm_identity_cash_or_reconciliation_incomplete".to_owned());
+    }
+    if !baseline_hash_matches {
+        blockers.push("baseline_action_arm_identity_cash_or_reconciliation_incomplete".to_owned());
+    }
+
+    let comparison_id = comparison["comparison_id"].as_str().unwrap_or_default();
+    let candidate_arm_values = Value::Array(
+        candidate_arms
+            .iter()
+            .map(|arm| (*arm).clone())
+            .collect(),
+    );
+    let searched_candidate_arm_values = Value::Array(
+        searched_candidate_arms
+            .iter()
+            .map(|arm| (*arm).clone())
+            .collect(),
+    );
+    let baseline_arm_values = Value::Array(
+        baseline_arms.iter().map(|arm| (*arm).clone()).collect(),
+    );
+    let source_census_ok = action_assignment_census_is_complete(
+        &replay["structureActionAssignmentCensus"],
+        mode,
+    );
+    if !action_scoped_portfolio_evidence_is_complete(action_evidence, mode) {
+        blockers.push("pm_action_portfolio_evidence_incomplete_for_mode".to_owned());
+    }
+    if !source_census_ok {
+        blockers.push("durable_action_assignment_census_incomplete_or_truncated".to_owned());
+    }
+    let assignment_census_blockers = [
+        "complete_assignment_census_with_nonfills_and_abstentions_unavailable",
+        "position_manager_has_no_durable_action_assignment_census_for_no_order_or_abstention",
+    ];
+    let global_pm_blockers = action_evidence["blockers"].as_array();
+    let pm_portfolio_status_is_census_only_partial = (action_evidence["status"] == "complete"
+        && global_pm_blockers.is_some_and(Vec::is_empty))
+        || (action_evidence["status"] == "partial"
+            && global_pm_blockers.is_some_and(|rows| {
+                !rows.is_empty()
+                    && rows.iter().all(|reason| {
+                        assignment_census_blockers
+                            .iter()
+                            .any(|allowed| reason == allowed)
+                    })
+            }));
+    if !pm_portfolio_status_is_census_only_partial {
+        blockers.push("pm_action_cash_fx_mark_or_source_interval_incomplete".to_owned());
+    }
+    if comparison["blockers"].as_array().is_none_or(|rows| {
+        rows.iter().any(|reason| {
+            !assignment_census_blockers
+                .iter()
+                .any(|allowed| reason == allowed)
+        })
+    }) {
+        blockers.push("pm_action_comparison_has_non_census_blockers".to_owned());
+    }
+    let candidate_clusters = census_records
+        .iter()
+        .filter(|record| {
+            action_census_comparison_id(record) == Some(comparison_id)
+                && action_census_profile(record) == Some((profile_id, profile_version))
+                && record["symbol"].as_str() == Some(symbol)
+                && record["strategy"].as_str() == Some(strategy_name)
+                && action_census_role(record) == Some("candidate")
+                && action_census_action_hash(record) == Some(action_sha256)
+                && action_census_row_is_source_complete(record, mode)
+        })
+        .filter_map(|record| action_census_cluster_id(record).map(str::to_owned))
+        .collect::<BTreeSet<_>>();
+    let baseline_clusters = census_records
+        .iter()
+        .filter(|record| {
+            action_census_comparison_id(record) == Some(comparison_id)
+                && action_census_profile(record) == Some((profile_id, profile_version))
+                && record["symbol"].as_str() == Some(symbol)
+                && record["strategy"].as_str() == Some(strategy_name)
+                && action_census_role(record) == Some("baseline")
+                && action_census_row_is_source_complete(record, mode)
+        })
+        .filter_map(|record| action_census_cluster_id(record).map(str::to_owned))
+        .collect::<BTreeSet<_>>();
+    let expected_clusters = comparison["opportunity_cluster_ids"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    if candidate_clusters.is_empty()
+        || candidate_clusters != baseline_clusters
+        || !expected_clusters.is_subset(&candidate_clusters)
+    {
+        blockers.push("exact_baseline_candidate_opportunity_cluster_census_mismatch".to_owned());
+    }
+    let (abstention_events, abstention_clusters) = action_opportunity_census_complete(
+        census_records,
+        comparison_id,
+        profile_id,
+        profile_version,
+        symbol,
+        strategy_name,
+        &baseline_clusters,
+        &candidate_clusters,
+        action_sha256,
+        mode,
+    )
+    .unwrap_or_else(|| {
+        blockers.push("explicit_same_opportunity_abstention_census_missing".to_owned());
+        (BTreeSet::new(), BTreeSet::new())
+    });
+    if abstention_clusters != candidate_clusters {
+        blockers.push("abstention_census_opportunity_coverage_mismatch".to_owned());
+    }
+    let census_candidate_assignments = candidate_arms
+        .iter()
+        .all(|arm| {
+            action_census_arm_assignments_complete(
+                census_records,
+                comparison,
+                arm,
+                profile_id,
+                profile_version,
+                "candidate",
+                Some(action_sha256),
+                mode,
+            )
+        });
+    let census_baseline_assignments = baseline_arms.iter().all(|arm| {
+        action_census_arm_assignments_complete(
+            census_records,
+            comparison,
+            arm,
+            profile_id,
+            profile_version,
+            "baseline",
+            None,
+            mode,
+        )
+    });
+    if !census_candidate_assignments || !census_baseline_assignments {
+        blockers.push("pm_action_assignment_ids_not_exactly_joined_to_learning_census".to_owned());
+    }
+
+    let candidate_stream = action_portfolio_daily_stream(
+        candidate_arm_values.as_array().map(Vec::as_slice).unwrap_or_default(),
+        "candidate",
+        Some(action_sha256),
+        mode,
+    );
+    let baseline_stream = action_portfolio_daily_stream(
+        baseline_arm_values.as_array().map(Vec::as_slice).unwrap_or_default(),
+        "baseline",
+        None,
+        mode,
+    );
+    let (Some((candidate_returns, candidate_pm_ids)), Some((baseline_returns, baseline_pm_ids))) =
+        (candidate_stream, baseline_stream)
+    else {
+        blockers.push("action_cash_mark_daily_or_flat_day_stream_incomplete".to_owned());
+        return Err(sorted_blockers(blockers));
+    };
+    if candidate_returns.keys().ne(baseline_returns.keys())
+        || candidate_returns
+            .keys()
+            .zip(candidate_returns.keys().skip(1))
+            .any(|(left, right)| *right != left.saturating_add(1))
+    {
+        blockers.push("baseline_candidate_action_daily_streams_unaligned_or_gapped".to_owned());
+        return Err(sorted_blockers(blockers));
+    }
+
+    let Some(coverage_cohort) = source_search_cohort(
+        exact_coverage,
+        assessment,
+        candidate_arms.first().copied().unwrap_or(&Value::Null),
+    ) else {
+        blockers.push("exact_profile_action_search_coverage_missing".to_owned());
+        return Err(sorted_blockers(blockers));
+    };
+    if !exact_source_search_coverage_complete(replay, exact_coverage, assessment, &candidate_arms[0]) {
+        blockers.push("source_cost_or_search_family_coverage_incomplete".to_owned());
+    }
+    let source_lineage = exact_coverage["sourceLineage"].clone();
+    let source_lineage_sha256 = exact_coverage["sourceLineageSha256"].as_str().unwrap_or_default();
+    if canonical_sha256_json(&source_lineage).as_deref() != Some(source_lineage_sha256) {
+        blockers.push("strict_action_source_lineage_hash_mismatch".to_owned());
+    }
+
+    let candidate_hashes = searched_candidate_arms
+        .iter()
+        .filter(|arm| arm["arm_role"] == "candidate")
+        .filter_map(|arm| arm["action_sha256"].as_str())
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    if candidate_hashes.is_empty()
+        || searched_candidate_arms
+            .iter()
+            .any(|arm| arm["action_sha256"].as_str().is_none())
+    {
+        blockers.push("searched_action_family_incomplete_or_contains_unbound_candidates".to_owned());
+    }
+    let census_candidate_hashes = census_records
+        .iter()
+        .filter(|record| {
+            action_census_comparison_id(record) == Some(comparison_id)
+                && action_census_profile(record) == Some((profile_id, profile_version))
+                && record["symbol"].as_str() == Some(symbol)
+                && record["strategy"].as_str() == Some(strategy_name)
+                && action_census_role(record) == Some("candidate")
+                && action_census_row_is_source_complete(record, mode)
+        })
+        .filter_map(|record| action_census_action_hash(record).map(str::to_owned))
+        .collect::<BTreeSet<_>>();
+    if census_candidate_hashes != candidate_hashes {
+        blockers.push("learning_assignment_census_and_pm_searched_action_family_mismatch".to_owned());
+    }
+    let mut candidate_maps = BTreeMap::new();
+    let mut source_search_action_payloads = BTreeMap::new();
+    for hash in &candidate_hashes {
+        let stream = action_portfolio_daily_stream(
+            searched_candidate_arm_values.as_array().map(Vec::as_slice).unwrap_or_default(),
+            "candidate",
+            Some(hash),
+            mode,
+        );
+        let Some((returns, _)) = stream else {
+            blockers.push(format!("searched_action_daily_stream_incomplete:{hash}"));
+            continue;
+        };
+        let payload = action_candidate_payload(
+            census_records,
+            comparison_id,
+            profile_id,
+            profile_version,
+            hash,
+            &assessment["identity"],
+            mode,
+        );
+        let Some(payload) = payload else {
+            blockers.push(format!("searched_action_payload_missing_or_mismatched:{hash}"));
+            continue;
+        };
+        candidate_maps.insert(hash.clone(), returns);
+        source_search_action_payloads.insert(hash.clone(), payload);
+    }
+    if candidate_maps.len() != candidate_hashes.len() || blockers.iter().any(|b| b.contains("searched_action_")) {
+        return Err(sorted_blockers(blockers));
+    }
+    if !candidate_maps.contains_key(action_sha256)
+        || source_search_action_payloads.get(action_sha256).is_none()
+    {
+        blockers.push("qualified_action_not_in_complete_searched_action_family".to_owned());
+    }
+    if !blockers.is_empty() {
+        return Err(sorted_blockers(blockers));
+    }
+    let terminal_zero_cashflow_links = action_terminal_zero_cashflow_links(
+        census_records,
+        comparison,
+        assessment,
+        action_sha256,
+        searched_candidate_arms,
+        baseline_arms,
+        &candidate_hashes,
+        mode,
+    )
+    .map_err(sorted_blockers)?;
+
+    let days = baseline_returns.keys().copied().collect::<Vec<_>>();
+    let Some(first_day) = days.first().copied() else {
+        return Err(vec!["action_portfolio_daily_stream_empty".to_owned()]);
+    };
+    let last_day = days.last().copied().unwrap_or_default();
+    let holdout_start_day = last_day.saturating_sub(config.final_holdout_days.saturating_sub(1));
+    let first_origin_day = first_day
+        .saturating_add(config.minimum_history_day_clusters as u64)
+        .saturating_add(1)
+        .max(first_day.saturating_add(config.origin_cadence_days));
+    let mut fold_ranges = Vec::<(u64, u64)>::new();
+    let mut origin = first_origin_day;
+    while origin.saturating_add(config.evaluation_window_days) <= holdout_start_day {
+        fold_ranges.push((origin, origin.saturating_add(config.evaluation_window_days)));
+        origin = origin.saturating_add(config.origin_cadence_days);
+    }
+    if fold_ranges.len() < 5 {
+        return Err(vec!["fewer_than_five_nonoverlapping_action_oos_folds".to_owned()]);
+    }
+    if holdout_start_day < first_day
+        || last_day.saturating_add(1).saturating_sub(holdout_start_day)
+            != config.final_holdout_days
+    {
+        return Err(vec!["exact_28_day_action_holdout_unavailable".to_owned()]);
+    }
+    let all_rows = action_daily_rows(&days, &baseline_returns, &candidate_maps)
+        .ok_or_else(|| vec!["action_daily_portfolio_rows_unaligned".to_owned()])?;
+    let census_events_in_range = |start_day: u64, end_day: u64| {
+        let start_ms = start_day.saturating_mul(DAY_MS);
+        let end_ms = end_day.saturating_mul(DAY_MS);
+        let mut event_ids = BTreeSet::new();
+        let mut candidate_clusters = BTreeSet::new();
+        for record in census_records.iter().filter(|record| {
+            action_census_comparison_id(record) == Some(comparison_id)
+                && action_census_profile(record) == Some((profile_id, profile_version))
+                && record["symbol"].as_str() == Some(symbol)
+                && record["strategy"].as_str() == Some(strategy_name)
+                && action_census_row_is_source_complete(record, mode)
+                && action_census_decision_time_ms(record)
+                    .is_some_and(|at| at >= start_ms && at < end_ms)
+        }) {
+            match action_census_role(record) {
+                Some("baseline" | "abstention") => {
+                    event_ids.extend(action_census_event_ids(record));
+                }
+                Some("candidate") if action_census_action_hash(record) == Some(action_sha256) => {
+                    event_ids.extend(action_census_event_ids(record));
+                    if record["event_kind"] == "closed_trade_outcome"
+                        && record["certification_eligible"] == true
+                    {
+                        if let Some(cluster) = action_census_cluster_id(record) {
+                            candidate_clusters.insert(cluster.to_owned());
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        (event_ids, candidate_clusters)
+    };
+    let mut fold_selections = Vec::new();
+    let mut oos_days = BTreeSet::new();
+    for (fold_index, (fold_start, fold_end)) in fold_ranges.iter().copied().enumerate() {
+        let training_rows = all_rows
+            .iter()
+            .filter(|row| row.utc_day < fold_start)
+            .cloned()
+            .collect::<Vec<_>>();
+        if training_rows.len() < config.minimum_history_day_clusters {
+            blockers.push(format!("action_fold_{fold_index}_training_history_below_30_days"));
+            continue;
+        }
+        let training_spa = crate::walk_forward_statistics::stationary_bootstrap_spa(
+            &training_rows,
+            true,
+            true,
+            config.bootstrap_replicates,
+            config.expected_block_length_days,
+            config.spa_minimum_day_clusters,
+        );
+        let selected_action = training_spa.best_mean_delta_candidate_id.clone();
+        if training_spa.status != "available" || selected_action.as_deref() != Some(action_sha256) {
+            blockers.push(format!("action_fold_{fold_index}_candidate_not_selected_from_training"));
+            continue;
+        }
+        let evaluation = all_rows
+            .iter()
+            .filter(|row| row.utc_day >= fold_start && row.utc_day < fold_end)
+            .cloned()
+            .collect::<Vec<_>>();
+        if evaluation.len() != config.evaluation_window_days as usize {
+            blockers.push(format!("action_fold_{fold_index}_evaluation_days_incomplete"));
+            continue;
+        }
+        let (training_source_ids, _) = census_events_in_range(first_day, fold_start);
+        let (evaluation_source_ids, evaluation_clusters) =
+            census_events_in_range(fold_start, fold_end);
+        if training_source_ids.is_empty()
+            || evaluation_source_ids.is_empty()
+            || evaluation_clusters.is_empty()
+        {
+            blockers.push(format!("action_fold_{fold_index}_source_event_membership_incomplete"));
+            continue;
+        }
+        oos_days.extend(evaluation.iter().map(|row| row.utc_day));
+        fold_selections.push(json!({
+            "foldIndex":fold_index,
+            "status":"selected_from_training_only",
+            "trainingOutcomesStrictlyBeforeOrigin":true,
+            "originAtMs":fold_start.saturating_mul(DAY_MS),
+            "evaluationStartAtMs":fold_start.saturating_mul(DAY_MS),
+            "evaluationEndAtMs":fold_end.saturating_mul(DAY_MS),
+            "selectedActionSha256":selected_action,
+            "trainingDayClusters":training_rows.len(),
+            "trainingSourceEventIds":training_source_ids,
+            "evaluationSourceEventIds":evaluation_source_ids,
+            "evaluationOpportunityClusterCount":evaluation_clusters.len(),
+            "trainingFamilySpa":training_spa,
+        }));
+    }
+    if !blockers.is_empty() || fold_selections.len() < 5 {
+        blockers.push("action_rolling_origin_training_or_selection_failed".to_owned());
+        return Err(sorted_blockers(blockers));
+    }
+    let oos_rows = all_rows
+        .iter()
+        .filter(|row| oos_days.contains(&row.utc_day))
+        .cloned()
+        .collect::<Vec<_>>();
+    let holdout_days = (holdout_start_day..=last_day).collect::<Vec<_>>();
+    let holdout_rows = action_daily_rows(&holdout_days, &baseline_returns, &candidate_maps)
+        .ok_or_else(|| vec!["action_28_day_holdout_stream_incomplete".to_owned()])?;
+    let oos_start_day = oos_days.first().copied().unwrap_or_default();
+    let oos_end_day_exclusive = oos_days.last().copied().unwrap_or_default().saturating_add(1);
+    let (oos_event_ids, oos_cluster_ids) = census_events_in_range(oos_start_day, oos_end_day_exclusive);
+    let (holdout_event_ids, holdout_cluster_ids) =
+        census_events_in_range(holdout_start_day, last_day.saturating_add(1));
+    if (oos_cluster_ids.len() as f64) < config.minimum_effective_sample_size
+        || (holdout_cluster_ids.len() as f64) < config.minimum_effective_sample_size
+        || oos_event_ids.is_empty()
+        || holdout_event_ids.is_empty()
+        || !oos_event_ids.is_disjoint(&holdout_event_ids)
+    {
+        return Err(vec!["action_oos_or_holdout_source_membership_or_independence_incomplete".to_owned()]);
+    }
+    let oos_inference = crate::walk_forward_statistics::summarize_oos_candidate(
+        &oos_rows,
+        action_sha256,
+        true,
+        true,
+        config.bootstrap_replicates,
+        config.expected_block_length_days,
+    );
+    let oos_spa = crate::walk_forward_statistics::stationary_bootstrap_spa(
+        &oos_rows,
+        true,
+        true,
+        config.bootstrap_replicates,
+        config.expected_block_length_days,
+        config.spa_minimum_day_clusters,
+    );
+    let holdout_inference = crate::walk_forward_statistics::summarize_oos_candidate(
+        &holdout_rows,
+        action_sha256,
+        true,
+        true,
+        config.bootstrap_replicates,
+        config.expected_block_length_days,
+    );
+    let abstention_rows = |rows: &[crate::walk_forward_statistics::DailyPortfolioReturns]| {
+        rows.iter()
+            .map(|row| crate::walk_forward_statistics::DailyPortfolioReturns {
+                utc_day: row.utc_day,
+                baseline_return_percent: 0.0,
+                candidate_returns_percent: BTreeMap::from([(
+                    action_sha256.to_owned(),
+                    candidate_maps[action_sha256][&row.utc_day],
+                )]),
+            })
+            .collect::<Vec<_>>()
+    };
+    let oos_abstention = crate::walk_forward_statistics::summarize_oos_candidate(
+        &abstention_rows(&oos_rows),
+        action_sha256,
+        true,
+        true,
+        config.bootstrap_replicates,
+        config.expected_block_length_days,
+    );
+    let holdout_abstention = crate::walk_forward_statistics::summarize_oos_candidate(
+        &abstention_rows(&holdout_rows),
+        action_sha256,
+        true,
+        true,
+        config.bootstrap_replicates,
+        config.expected_block_length_days,
+    );
+    if oos_spa.status != "available"
+        || oos_spa.p_value.is_none_or(|p| p > 0.05)
+        || oos_inference.status != "available"
+        || oos_inference.expectancy_lcb_95_percent.is_none_or(|value| value <= 0.0)
+        || holdout_inference.status != "available"
+        || holdout_inference.expectancy_lcb_95_percent.is_none_or(|value| value <= 0.0)
+        || oos_abstention.expectancy_lcb_95_percent.is_none_or(|value| value <= 0.0)
+        || holdout_abstention.expectancy_lcb_95_percent.is_none_or(|value| value <= 0.0)
+    {
+        return Err(vec!["action_oos_spa_or_untouched_holdout_or_abstention_gate_failed".to_owned()]);
+    }
+
+    let action_policy = source_search_action_payloads
+        .get(action_sha256)
+        .cloned()
+        .ok_or_else(|| vec!["action_policy_payload_missing_after_validation".to_owned()])?;
+    let matching_census = census_records
+        .iter()
+        .filter(|record| {
+            action_census_comparison_id(record) == Some(comparison_id)
+                && action_census_profile(record) == Some((profile_id, profile_version))
+                && action_census_action_hash(record) == Some(action_sha256)
+        })
+        .collect::<Vec<_>>();
+    let assignment_source_event_ids = matching_census
+        .iter()
+        .flat_map(|record| {
+            [
+                action_census_insight_event_id(record),
+                record["source_strategy_event_id"].as_str(),
+                record["event_id"].as_str(),
+            ]
+            .into_iter()
+            .flatten()
+            .map(str::to_owned)
+            .collect::<Vec<_>>()
+        })
+        .collect::<BTreeSet<_>>();
+    let mut assignment_source_event_ids = assignment_source_event_ids;
+    for link in &terminal_zero_cashflow_links {
+        assignment_source_event_ids.extend(
+            link["sourceEventIds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned),
+        );
+    }
+    let source_event_ids = assignment_source_event_ids
+        .into_iter()
+        .collect::<Vec<_>>();
+    let mut all_source_record_ids = candidate_pm_ids;
+    all_source_record_ids.extend(baseline_pm_ids);
+    all_source_record_ids.extend(
+        matching_census
+            .iter()
+            .filter_map(|record| record["evidence_sha256"].as_str())
+            .map(str::to_owned),
+    );
+    for link in &terminal_zero_cashflow_links {
+        if let Some(request_id) = link["requestId"].as_str() {
+            all_source_record_ids.insert(request_id.to_owned());
+        }
+        all_source_record_ids.extend(
+            link["pmDailyPeriodSourceRecordIds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .map(str::to_owned),
+        );
+    }
+    let all_source_record_ids = all_source_record_ids.into_iter().collect::<BTreeSet<_>>();
+    if source_event_ids.is_empty() || all_source_record_ids.is_empty() {
+        return Err(vec!["action_certificate_source_event_or_record_membership_empty".to_owned()]);
+    }
+    let canonical_ids_digest = |ids: &[String]| {
+        let canonical = ids.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>().join("\n");
+        format!("sha256:{:x}",<sha2::Sha256 as sha2::Digest>::digest(canonical.as_bytes()))
+    };
+    let source_record_ids = all_source_record_ids.into_iter().collect::<Vec<_>>();
+    let source_record_count = source_record_ids.len();
+    let source_event_count = source_event_ids.len();
+    let opportunity_cluster_count = candidate_clusters.len();
+    let source_event_ids_sha256 = canonical_ids_digest(&source_event_ids);
+    let source_record_ids_sha256 = canonical_ids_digest(&source_record_ids);
+    let oos_source_event_count = oos_event_ids.len();
+    let holdout_source_event_count = holdout_event_ids.len();
+    let oos_event_ids = oos_event_ids.into_iter().collect::<Vec<_>>();
+    let holdout_event_ids = holdout_event_ids.into_iter().collect::<Vec<_>>();
+    let oos_event_ids_sha256 = canonical_ids_digest(&oos_event_ids);
+    let holdout_event_ids_sha256 = canonical_ids_digest(&holdout_event_ids);
+    let oos_fold_ranges = fold_selections
+        .iter()
+        .map(|fold| {
+            json!({
+                "originAtMs":fold["originAtMs"],
+                "evaluationStartAtMs":fold["evaluationStartAtMs"],
+                "evaluationEndAtMs":fold["evaluationEndAtMs"],
+            })
+        })
+        .collect::<Vec<_>>();
+    let oos_fold_ranges_sha256 =
+        canonical_sha256_json(&Value::Array(oos_fold_ranges.clone())).unwrap_or_default();
+    let empty_digest = "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855";
+    let mut certificate = json!({
+        "schemaVersion":1,
+        "status":"validated",
+        "certificateId":"pending",
+        "certificateHash":"pending",
+        "configVersion":config.config_version,
+        "configHash":config.config_hash(),
+        "profileId":profile_id,
+        "profileVersion":profile_version,
+        "symbol":symbol,
+        "strategy":strategy_name,
+        "actionSha256":action_sha256,
+        "comparisonId":comparison_id,
+        "evidenceRunId":replay["structureReplayId"].as_str().or_else(|| replay["runId"].as_str()),
+        "sourceEpoch":action_evidence["source_epoch"],
+        "sourceCursorStart":action_evidence["source_cursor_start"],
+        "sourceCursorEnd":action_evidence["source_cursor_end"],
+        "trainingDayClusters":first_origin_day.saturating_sub(first_day) as usize,
+        "oosFoldCount":fold_selections.len(),
+        "holdoutStartDay":holdout_start_day,
+        "holdoutEndDayExclusive":last_day.saturating_add(1),
+        "holdoutDays":config.final_holdout_days,
+        "finalHoldoutUsedForSelection":false,
+        "assignmentCensusStatus":"complete",
+        "syntheticEvidencePresent":mode == ActionEvidenceMode::TestOnly,
+        "testOnlyToken":mode.test_token(),
+        "blockers":[],
+    });
+    let identity_section = json!({
+        "direction":assessment["direction"],
+        "marketRegime":assessment["market_regime"],
+        "timeframe":assessment["timeframe"],
+        "horizonSeconds":assessment["horizon_seconds"],
+        "identity":assessment["identity"],
+        "action":action_policy,
+    });
+    let membership_section = json!({
+        "sourceRecordIds":source_record_ids,
+        "sourceRecordCount":source_record_count,
+        "sourceRecordIdsSha256":source_record_ids_sha256,
+        "sourceEventIds":source_event_ids,
+        "sourceEventCount":source_event_count,
+        "sourceEventIdsSha256":source_event_ids_sha256,
+        "opportunityClusterIds":candidate_clusters,
+        "opportunityClusterCount":opportunity_cluster_count,
+        "assignmentCensusHash":replay["structureActionEvidenceHash"],
+        "terminalZeroCashflowLinks":terminal_zero_cashflow_links,
+        "oosStartDay":oos_days.first(),
+        "oosEndDay":oos_days.last(),
+        "oosDistinctEvidenceGroups":oos_cluster_ids.len(),
+        "oosSourceEventIds":oos_event_ids,
+        "oosSourceEventCount":oos_source_event_count,
+        "oosSourceEventIdsSha256":oos_event_ids_sha256,
+        "oosFoldRanges":oos_fold_ranges,
+        "oosFoldRangesSha256":oos_fold_ranges_sha256,
+        "oosStartTimestampMs":oos_days.first().map(|day| day.saturating_mul(DAY_MS)),
+        "oosEndTimestampMs":oos_days.last().map(|day| day.saturating_add(1).saturating_mul(DAY_MS).saturating_sub(1)),
+        "holdoutDistinctEvidenceGroups":holdout_cluster_ids.len(),
+        "finalHoldoutSourceEventIds":holdout_event_ids,
+        "finalHoldoutSourceEventCount":holdout_source_event_count,
+        "finalHoldoutSourceEventIdsSha256":holdout_event_ids_sha256,
+        "finalHoldoutStartTimestampMs":holdout_start_day.saturating_mul(DAY_MS),
+        "finalHoldoutEndTimestampMs":last_day.saturating_add(1).saturating_mul(DAY_MS),
+        "oosHoldoutIntersectionCount":0,
+        "oosHoldoutIntersectionIdsSha256":empty_digest,
+        "abstentionComparisonOpportunityClusterCount":abstention_clusters.len(),
+    });
+    let coverage_section = json!({
+        "historyCoverage":"complete",
+        "costCoverage":"complete",
+        "searchFamilyCoverage":"complete",
+        "costEvidenceClass":"source_backed_action_scoped_actual_spot",
+        "sourceLineage":source_lineage,
+        "sourceLineageSha256":source_lineage_sha256,
+        "sourceOutcomeCount":coverage_cohort["sourceOutcomeCount"],
+        "sourceOutcomeIds":coverage_cohort["sourceOutcomeIds"],
+        "sourceOutcomeIdsSha256":coverage_cohort["sourceOutcomeIdsSha256"],
+        "costEvidenceSourceEventCount":coverage_cohort["completeCostSourceEventCount"],
+        "costEvidenceIdentityCount":coverage_cohort["costEvidenceIdentityCount"],
+        "costEvidenceSourceIds":coverage_cohort["costEvidenceSourceIds"],
+        "costEvidenceSourceIdsSha256":coverage_cohort["costEvidenceSourceIdsSha256"],
+        "learningEventIds":coverage_cohort["learningEventIds"],
+        "learningEventIdsSha256":coverage_cohort["learningEventIdsSha256"],
+        "searchEvidenceRecordCount":coverage_cohort["searchEvidenceRecordCount"],
+        "searchEvidence":coverage_cohort["searchEvidence"],
+        "searchEvidenceSourceEpochs":coverage_cohort["searchEvidenceSourceEpochs"],
+        "searchEvidenceSourceIdsSha256":coverage_cohort["searchEvidenceSourceIdsSha256"],
+    });
+    let as_of_ms = candidate_arms
+        .iter()
+        .chain(baseline_arms.iter())
+        .filter_map(|arm| arm["interval_end_utc_ms"].as_u64())
+        .max()
+        .unwrap_or_else(|| last_day.saturating_add(1).saturating_mul(DAY_MS))
+        .max(last_day.saturating_add(1).saturating_mul(DAY_MS));
+    let inference_section = json!({
+        "foldSelections":fold_selections,
+        "oosInference":oos_inference,
+        "oosFamilySpa":oos_spa,
+        "holdoutInference":holdout_inference,
+        "abstentionComparison":{
+            "status":"available",
+            "control":"explicit_source_backed_no_order_zero_position",
+            "oosInference":oos_abstention,
+            "holdoutInference":holdout_abstention,
+        },
+        "asOfMs":as_of_ms,
+        "createdAtMs":as_of_ms,
+    });
+    for section in [identity_section, membership_section, coverage_section, inference_section] {
+        certificate
+            .as_object_mut()
+            .expect("action certificate object")
+            .extend(section.as_object().expect("action certificate section").clone());
+    }
+    certificate["certificateId"] = json!(format!(
+        "structure-action-wf-v1:{}",
+        canonical_sha256_json(&certificate)
+            .unwrap_or_default()
+            .trim_start_matches("sha256:")
+    ));
+    let mut hash_payload = certificate.clone();
+    hash_payload["certificateHash"] = Value::Null;
+    let certificate_hash = canonical_sha256_json(&hash_payload)
+        .ok_or_else(|| vec!["action_certificate_hash_failed".to_owned()])?;
+    certificate["certificateHash"] = json!(certificate_hash);
+    Ok(certificate)
+}
+
+fn contains_synthetic_or_test_marker(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => {
+            fields.get("synthetic") == Some(&Value::Bool(true))
+                || fields.contains_key("test_only_token")
+                || fields.contains_key("testOnlyToken")
+                || fields.values().any(contains_synthetic_or_test_marker)
+        }
+        Value::Array(rows) => rows.iter().any(contains_synthetic_or_test_marker),
+        _ => false,
+    }
+}
+
+fn all_synthetic_evidence_is_test_bound(value: &Value) -> bool {
+    match value {
+        Value::Object(fields) => {
+            let marker_ok = match fields.get("synthetic") {
+                Some(Value::Bool(true)) => {
+                    fields.get("mechanism_only") == Some(&Value::Bool(true))
+                        && fields.get("test_only_token").and_then(Value::as_str)
+                            == Some(TEST_ONLY_SYNTHETIC_ACTION_TOKEN)
+                }
+                Some(Value::Bool(false)) => {
+                    !fields.contains_key("test_only_token")
+                        && !fields.contains_key("testOnlyToken")
+                }
+                _ => true,
+            };
+            marker_ok && fields.values().all(all_synthetic_evidence_is_test_bound)
+        }
+        Value::Array(rows) => rows.iter().all(all_synthetic_evidence_is_test_bound),
+        _ => true,
+    }
+}
+
+/// Re-evaluate generic action-scoped portfolio certificates after the caller
+/// has attached exact profile/search source coverage. This is deliberately
+/// separate from generic profile WFE: a structure action needs its own action
+/// SHA, assignment census, cash/mark stream and holdout membership.
+pub(super) fn refresh_structure_action_certificates(
+    replay: &mut Value,
+    exact_coverage: &Value,
+) {
+    refresh_structure_action_certificates_with_mode(
+        replay,
+        exact_coverage,
+        ActionEvidenceMode::Operational,
+    );
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn refresh_test_only_structure_action_certificates(
+    replay: &mut Value,
+    exact_coverage: &Value,
+) {
+    refresh_structure_action_certificates_with_mode(
+        replay,
+        exact_coverage,
+        ActionEvidenceMode::TestOnly,
+    );
+}
+
+fn refresh_structure_action_certificates_with_mode(
+    replay: &mut Value,
+    exact_coverage: &Value,
+    mode: ActionEvidenceMode,
+) {
+    const MAX_ACTION_CERTIFICATES: usize = 2_048;
+    let census_records = replay["structureActionAssignmentCensus"]["records"]
+        .as_array()
+        .map(|records| records.iter().collect::<Vec<_>>())
+        .unwrap_or_default();
+    let comparisons = replay["actionScopedPortfolioEvidence"]["comparisons"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let mut certificates = BTreeMap::<String, Value>::new();
+    let mut diagnostics = Vec::new();
+    let mut assessments = replay["structurePolicyAssessments"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+
+    let test_marker_valid = replay["testOnlyToken"].as_str()
+        == Some(TEST_ONLY_SYNTHETIC_ACTION_TOKEN)
+        && all_synthetic_evidence_is_test_bound(replay)
+        && (mode != ActionEvidenceMode::TestOnly
+            || (exact_coverage["testOnlyToken"].as_str()
+                == Some(TEST_ONLY_SYNTHETIC_ACTION_TOKEN)
+                && all_synthetic_evidence_is_test_bound(exact_coverage)));
+    if (mode == ActionEvidenceMode::Operational && contains_synthetic_or_test_marker(replay))
+        || (mode == ActionEvidenceMode::TestOnly && !test_marker_valid)
+    {
+        replay["structureActionCertificates"] = json!([]);
+        replay["structureActionCertificateDiagnostics"] = json!([{
+            "status":"rejected_test_only_evidence_at_operational_boundary",
+            "blockers":["test_only_or_synthetic_evidence_not_allowed_in_this_mode"]
+        }]);
+        for assessment in &mut assessments {
+            assessment["action_certificate"] = Value::Null;
+            assessment["publication_eligible"] = json!(false);
+            assessment["selected"] = json!(false);
+            assessment["baseline_preserved"] = json!(true);
+        }
+        replay["structurePolicyAssessments"] = json!(assessments);
+        return;
+    }
+
+    for assessment in &mut assessments {
+        assessment["action_certificate"] = Value::Null;
+        assessment["policy_status"] = json!("rejected_not_selected");
+        assessment["publication_eligible"] = json!(false);
+        assessment["selected"] = json!(false);
+        assessment["baseline_preserved"] = json!(true);
+        assessment["qualified_policy_reference"] = Value::Null;
+        assessment["source_certificate_id"] = Value::Null;
+        assessment["source_certificate_hash"] = Value::Null;
+
+        let Some(action_sha256) = assessment["action_sha256"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        let identity = assessment["identity"].clone();
+        let mut assessment_diagnostics = Vec::new();
+        let mut found_match = false;
+        for comparison in &comparisons {
+            let pm_candidate_arms = comparison["candidate_arms"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|arm| action_policy_identity_matches_arm(&identity, arm, assessment))
+                .collect::<Vec<_>>();
+            let target_candidate_arms = pm_candidate_arms
+                .iter()
+                .copied()
+                .filter(|arm| arm["action_sha256"].as_str() == Some(action_sha256.as_str()))
+                .collect::<Vec<_>>();
+            if target_candidate_arms.is_empty() {
+                continue;
+            }
+            let baseline_arms = comparison["baseline_arms"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter(|arm| action_policy_identity_matches_arm(&identity, arm, assessment))
+                .collect::<Vec<_>>();
+            if baseline_arms.is_empty() || target_candidate_arms.is_empty() {
+                continue;
+            }
+            found_match = true;
+            match structure_action_candidate_certificate(
+                replay,
+                exact_coverage,
+                assessment,
+                comparison,
+                &action_sha256,
+                &target_candidate_arms,
+                &pm_candidate_arms,
+                &baseline_arms,
+                &census_records,
+                mode,
+            ) {
+                Ok(certificate) => {
+                    let certificate_key = format!(
+                        "{}|{}|{}|{}|{}|{}",
+                        assessment["profile_id"].as_str().unwrap_or_default(),
+                        assessment["profile_version"].as_u64().unwrap_or_default(),
+                        assessment["symbol"].as_str().unwrap_or_default(),
+                        assessment["strategy"].as_str().unwrap_or_default(),
+                        action_sha256,
+                        comparison["comparison_id"].as_str().unwrap_or_default(),
+                    );
+                    let replace = certificates
+                        .get(&certificate_key)
+                        .is_none_or(|existing| {
+                            existing["createdAtMs"].as_u64().unwrap_or_default()
+                                < certificate["createdAtMs"].as_u64().unwrap_or_default()
+                        });
+                    if replace {
+                        certificates.insert(certificate_key, certificate.clone());
+                    }
+                    assessment["source_certificate_id"] = certificate["certificateId"].clone();
+                    assessment["source_certificate_hash"] = certificate["certificateHash"].clone();
+                    assessment["source_event_ids"] = certificate["sourceEventIds"].clone();
+                    assessment["action_certificate"] = certificate;
+                    assessment["policy_status"] = json!("qualified_candidate_ready");
+                    assessment["publication_eligible"] = json!(true);
+                    assessment["selected"] = json!(true);
+                    assessment["baseline_preserved"] = json!(false);
+                    assessment["disposition"] = json!("positive");
+                    assessment["as_of_ms"] = assessment["action_certificate"]["createdAtMs"].clone();
+                    if let Some(blockers) = assessment["blockers"].as_array_mut() {
+                        blockers.retain(|blocker| {
+                            !matches!(
+                                blocker.as_str(),
+                                Some(
+                                    "not_independently_certified"
+                                        | "independent_strict_validator_reference_missing"
+                                        | "strict_certificate_source_lineage_missing"
+                                        | "action_specific_independent_certificate_missing"
+                                        | "generic_profile_walk_forward_certificate_not_action_qualified"
+                                        | "paired_entry_timing_alternative_evidence_missing"
+                                        | "stop_target_trailing_alternative_evidence_missing"
+                                        | "candidate_policy_not_selected_baseline_preserved"
+                                        | "policy_rejected_not_selected"
+                                        | "action_scoped_portfolio_cash_period_lineage_missing"
+                                )
+                            )
+                        });
+                    }
+                    assessment_diagnostics.clear();
+                    break;
+                }
+                Err(reasons) => assessment_diagnostics.extend(reasons),
+            }
+        }
+        if !assessment["publication_eligible"].as_bool().unwrap_or(false) {
+            if !found_match {
+                assessment_diagnostics.push("exact_action_portfolio_pair_missing".to_owned());
+            }
+            assessment_diagnostics.sort();
+            assessment_diagnostics.dedup();
+            if let Some(blockers) = assessment["blockers"].as_array_mut() {
+                for reason in &assessment_diagnostics {
+                    let value = json!(reason);
+                    if !blockers.contains(&value) {
+                        blockers.push(value);
+                    }
+                }
+            }
+            diagnostics.push(json!({
+                "profile_id":assessment["profile_id"],
+                "profile_version":assessment["profile_version"],
+                "symbol":assessment["symbol"],
+                "strategy":assessment["strategy"],
+                "identity":assessment["identity"],
+                "action_sha256":action_sha256,
+                "status":"incomplete",
+                "blockers":assessment_diagnostics,
+            }));
+        } else {
+            diagnostics.push(json!({
+                "profile_id":assessment["profile_id"],
+                "profile_version":assessment["profile_version"],
+                "symbol":assessment["symbol"],
+                "strategy":assessment["strategy"],
+                "identity":assessment["identity"],
+                "action_sha256":action_sha256,
+                "certificate_id":assessment["source_certificate_id"],
+                "certificate_hash":assessment["source_certificate_hash"],
+                "status":"validated",
+                "blockers":[],
+            }));
+        }
+    }
+    replay["structurePolicyAssessments"] = json!(assessments);
+    replay["structureActionCertificates"] =
+        json!(certificates.into_values().take(MAX_ACTION_CERTIFICATES).collect::<Vec<_>>());
+    let diagnostic_truncated = diagnostics.len() > MAX_ACTION_CERTIFICATES;
+    replay["structureActionCertificateDiagnostics"] = json!(diagnostics);
+    replay["structurePolicyAssessmentsTruncated"] = json!(
+        replay["structurePolicyAssessmentsTruncated"] == true
+            || diagnostic_truncated
+    );
+}
+
+/// Fully isolated controlled evidence for the test-only qualification route.
+/// It exercises the shared strict evaluator while retaining synthetic markers
+/// and a test capability in every relevant certificate/hash. It is never
+/// inserted into operational Learning state or serialized to its durable path.
+#[cfg(feature = "test-support")]
+pub(crate) fn offline_synthetic_action_certificate_replay(now_ms: u64) -> Value {
+    offline_synthetic_action_certificate_replay_for_holdout(
+        now_ms,
+        false,
+        "offline-rev-sfp-profile-v1",
+        3,
+    )
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn offline_synthetic_action_certificate_replay_for_profile(
+    now_ms: u64,
+    profile_id: &str,
+    profile_version: u64,
+) -> Value {
+    offline_synthetic_action_certificate_replay_for_holdout(
+        now_ms,
+        false,
+        profile_id,
+        profile_version,
+    )
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn offline_synthetic_action_certificate_replay_negative_holdout(
+    now_ms: u64,
+) -> Value {
+    offline_synthetic_action_certificate_replay_for_holdout(
+        now_ms,
+        true,
+        "offline-rev-sfp-profile-v1",
+        3,
+    )
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) fn offline_synthetic_action_certificate_replay_for_holdout(
+    now_ms: u64,
+    negative_holdout: bool,
+    profile_id: &str,
+    profile_version: u64,
+) -> Value {
+    const DAY_MS: u64 = 86_400_000;
+    const DAY_COUNT: u64 = 94;
+    let symbol = "BTC-USDT";
+    let strategy_name = "live-momentum";
+    let comparison_id = "offline-rev-sfp-comparison-v1";
+    let detector_id = "REV-SFP:v1";
+    let detector_version = "REV-SFP:v1";
+    let variant_id = "default";
+    let params = BTreeMap::from([
+        ("lookback_bars".to_owned(), 20.0),
+        ("penetration_atr".to_owned(), 0.2),
+    ]);
+    let parameters_sha256 = strategy::StructureAttribution::parameters_sha256_for(&params);
+    let identity = strategy::StructurePolicyIdentity {
+        schema_version: strategy::StructurePolicyIdentity::SCHEMA_VERSION.to_owned(),
+        catalogue_id: "REV-SFP".to_owned(),
+        detector_id: detector_id.to_owned(),
+        detector_version: detector_version.to_owned(),
+        variant_id: variant_id.to_owned(),
+        parameters_sha256: parameters_sha256.clone(),
+        parameters: Some(params.clone()),
+        context: Some(strategy::StructureAttributionContext {
+            timeframe: Some("60000ms".to_owned()),
+            direction: Some("bullish".to_owned()),
+            market_regime: Some("trend".to_owned()),
+            horizon_seconds: Some(300),
+            ..strategy::StructureAttributionContext::default()
+        }),
+    };
+    let action = strategy::StructurePolicyAction {
+        schema_version: 1,
+        entry_timing: "confirmation_close".to_owned(),
+        entry_buffer_atr: None,
+        stop_anchor: "sweep_extreme_plus_atr_buffer".to_owned(),
+        stop_buffer_atr: 0.1,
+        target_anchor: "confirmed_opposing_swing".to_owned(),
+        trailing_activation_percent: None,
+        trailing_distance_percent: None,
+    };
+    let action_sha256 = action.sha256();
+    let last_day = now_ms.saturating_sub(DAY_MS) / DAY_MS;
+    let first_day = last_day.saturating_sub(DAY_COUNT - 1);
+    let source_lineage = json!({
+        "outcomes":{"workers":[{"strategy":strategy_name,"sourceLineage":{
+            "sourceEpoch":"offline-outcomes-v1","sourceCursorStart":1,"sourceCursorEnd":94,
+            "sourceEventCount":94,"sourceRecordCount":94,"sourceInsertCount":94,"sourceDeletes":0,
+            "archiveCoverageComplete":true,"archivedRecordsUnscanned":0,"archivedRecordsUnavailable":0,
+            "historyStartAtMs":first_day * DAY_MS
+        }}]},
+        "searches":{"workers":[{"strategy":strategy_name,"sourceLineage":{
+            "sourceEpoch":"offline-searches-v1","sourceCursorStart":1,"sourceCursorEnd":1,
+            "sourceEventCount":1,"sourceRecordCount":1,"sourceInsertCount":1,"sourceDeletes":0,
+            "archiveCoverageComplete":true,"archivedRecordsUnscanned":0,"archivedRecordsUnavailable":0,
+            "historyStartAtMs":first_day * DAY_MS
+        }}]},
+        "instances":{"workers":[{"strategy":strategy_name,"sourceLineage":{
+            "sourceEpoch":"offline-instances-v1","sourceCursorStart":1,"sourceCursorEnd":94,
+            "sourceEventCount":94,"sourceRecordCount":94,"sourceInsertCount":94,"sourceDeletes":0,
+            "archiveCoverageComplete":true,"archivedRecordsUnscanned":0,"archivedRecordsUnavailable":0,
+            "historyStartAtMs":first_day * DAY_MS
+        }}]}
+    });
+    let source_lineage_sha256 = canonical_sha256_json(&source_lineage).unwrap_or_default();
+    let digest_ids = |ids: &[String]| {
+        let ids = ids.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect::<Vec<_>>();
+        format!("sha256:{:x}",<sha2::Sha256 as sha2::Digest>::digest(ids.join("\n").as_bytes()))
+    };
+    let outcome_ids = (0..DAY_COUNT).map(|d| format!("offline-outcome-{d}")).collect::<Vec<_>>();
+    let cost_ids = (0..DAY_COUNT).map(|d| format!("offline-cost-{d}")).collect::<Vec<_>>();
+    let learning_ids = (0..DAY_COUNT).map(|d| format!("offline-feedback-{d}")).collect::<Vec<_>>();
+    let search_id = "offline-search-v1";
+    let search_group = "offline-search-group-v1";
+    let search_event_id = format!("{strategy_name}|offline-searches-v1|1");
+    let search_identity = format!("{search_event_id}|{search_id}|{search_group}|{profile_id}");
+    let search_evidence = json!([{
+        "searchId":search_id,
+        "sourceEventId":search_event_id,
+        "sourceWorker":strategy_name,
+        "sourceEpoch":"offline-searches-v1",
+        "sourceCursor":1,
+        "asOfTimestampMs":first_day * DAY_MS,
+        "sampleGroupId":search_group,
+        "profileId":profile_id
+    }]);
+    let mut exact_coverage = json!({
+        "synthetic":true,
+        "testOnlyToken":TEST_ONLY_SYNTHETIC_ACTION_TOKEN,
+        "workerHistoryComplete":true,
+        "sourceLineage":source_lineage,
+        "sourceLineageSha256":source_lineage_sha256,
+        "cohorts":[{
+            "profileId":profile_id,"profileVersion":profile_version,"symbol":symbol,"strategy":strategy_name,
+            "direction":"long","marketRegime":"trend","horizonSeconds":300,
+            "historyCoverage":"complete","costCoverage":"complete","searchFamilyCoverage":"complete",
+            "sourceOutcomeCount":94,"sourceOutcomeIds":outcome_ids,
+            "sourceOutcomeIdsSha256":digest_ids(&outcome_ids),
+            "completeCostSourceEventCount":94,"costEvidenceIdentityCount":94,
+            "costEvidenceSourceIds":cost_ids,"costEvidenceSourceIdsSha256":digest_ids(&cost_ids),
+            "learningEventIds":learning_ids,"learningEventIdsSha256":digest_ids(&learning_ids),
+            "searchEvidenceRecordCount":1,"searchEvidence":search_evidence,
+            "searchEvidenceSourceIdsSha256":format!("sha256:{:x}",<sha2::Sha256 as sha2::Digest>::digest(search_identity.as_bytes())),
+            "searchEvidenceSourceEpochs":["offline-searches-v1"]
+        }]
+    });
+
+    let source_profile_hash = "sha256:offline-profile-hash";
+    let clusters = (0..DAY_COUNT).map(|d| format!("offline-cluster-{d}")).collect::<Vec<_>>();
+    let insights = (0..DAY_COUNT).map(|d| format!("offline-insight-{d}")).collect::<Vec<_>>();
+    let pm_period_ids = (0..DAY_COUNT).map(|d| format!("position-manager-portfolio-interval:v1:offline-pm-epoch:{d}")).collect::<Vec<_>>();
+    let baseline_ids = (0..DAY_COUNT).map(|d| format!("offline-baseline-request-{d}")).collect::<Vec<_>>();
+    let candidate_ids = (0..DAY_COUNT).map(|d| format!("offline-candidate-request-{d}")).collect::<Vec<_>>();
+    let baseline_daily = (0..DAY_COUNT).map(|day| json!({
+        "utc_day":(first_day + day).to_string(),"baseline_return_pct":0.0,"candidate_return_pct":0.0,
+        "baseline_flat":false,"candidate_flat":false,"daily_net_pnl_usd":0.0,"daily_capital_usd":500.0,
+        "source_record_ids":[pm_period_ids[day as usize],format!("offline-baseline-mark-{day}")],"complete":true,"blockers":[]
+    })).collect::<Vec<_>>();
+    let candidate_daily = (0..DAY_COUNT).map(|day| {
+        let return_pct = if negative_holdout && day >= DAY_COUNT - 28 {
+            -0.20 + ((day % 7) as f64 - 3.0) * 0.002
+        } else {
+            0.20 + ((day % 7) as f64 - 3.0) * 0.002
+        };
+        json!({
+            "utc_day":(first_day + day).to_string(),"baseline_return_pct":return_pct,"candidate_return_pct":return_pct,
+            "baseline_flat":false,"candidate_flat":false,"daily_net_pnl_usd":return_pct * 5.0,"daily_capital_usd":500.0,
+            "source_record_ids":[pm_period_ids[day as usize],format!("offline-candidate-mark-{day}"),format!("offline-candidate-fx-{day}")],"complete":true,"blockers":[]
+        })
+    }).collect::<Vec<_>>();
+    let baseline_arm = json!({
+        "arm_id":"offline-baseline-arm","arm_role":"baseline","action_sha256":"sha256:offline-baseline-action",
+        "assignment_ids":baseline_ids,"symbol":symbol,"strategy":strategy_name,"profile_id":profile_id,"profile_version":profile_version,
+        "detector_id":detector_id,"detector_version":detector_version,"parameter_digest":parameters_sha256,
+        "risk_cap_usd":100.0,"notional_cap_usd":500.0,"complete":true,"synthetic":true,
+        "source_epoch":"offline-pm-epoch","source_cursor_start":1,"source_cursor_end":94,
+        "opening_cash_usd":500.0,"closing_cash_usd":500.0,"interval_start_utc_ms":first_day * DAY_MS,
+        "interval_end_utc_ms":(last_day + 1) * DAY_MS,
+        "action_cashflow_complete_count":94,"fill_count":94,"reconciled_fill_count":94,"known_fee_count":94,"paper_exchange_fee_match_count":94,
+        "daily_portfolio_returns":baseline_daily,"source_record_ids":pm_period_ids,"flat_days_utc":[],"blockers":[]
+    });
+    let candidate_arm = json!({
+        "arm_id":"offline-candidate-arm","arm_role":"candidate","action_sha256":action_sha256,
+        "assignment_ids":candidate_ids,"symbol":symbol,"strategy":strategy_name,"profile_id":profile_id,"profile_version":profile_version,
+        "detector_id":detector_id,"detector_version":detector_version,"parameter_digest":parameters_sha256,
+        "risk_cap_usd":100.0,"notional_cap_usd":500.0,"complete":true,"synthetic":true,
+        "source_epoch":"offline-pm-epoch","source_cursor_start":1,"source_cursor_end":94,
+        "opening_cash_usd":500.0,"closing_cash_usd":594.0,"interval_start_utc_ms":first_day * DAY_MS,
+        "interval_end_utc_ms":(last_day + 1) * DAY_MS,
+        "action_cashflow_complete_count":94,"fill_count":94,"reconciled_fill_count":94,"known_fee_count":94,"paper_exchange_fee_match_count":94,
+        "daily_portfolio_returns":candidate_daily,"source_record_ids":pm_period_ids,"flat_days_utc":[],"blockers":[]
+    });
+    let mut census_records = Vec::with_capacity((DAY_COUNT * 3) as usize);
+    for day in 0..DAY_COUNT {
+        let cluster = format!("offline-cluster-{day}");
+        let insight = format!("offline-insight-{day}");
+        let decision_time = (first_day + day) * DAY_MS + 10_000;
+        let source_context = json!({
+            "timeframe":"60000ms","direction":"bullish","market_regime":"trend","horizon_seconds":300,
+            "level":100.0,"sweep_extreme":99.0,"target_level":102.0,"atr_at_sweep":1.0,
+            "penetration_atr":0.2,"occurred_at_ms":decision_time-10,"detected_at_ms":decision_time-5,
+            "confirmed_at_ms":decision_time,"expiry_at_ms":decision_time+60000,"confirmation_bars":2
+        });
+        let attribution = json!({
+            "schema_version":"structure_attribution:v1","catalogue_id":"REV-SFP",
+            "detector_id":detector_id,"detector_version":detector_version,"variant_id":variant_id,
+            "parameters_sha256":parameters_sha256,"parameters":params,
+            "opportunity_cluster_id":cluster,"arm_role":"context","context":source_context
+        });
+        for (role, arm_id, request_id, kind, hash, filled, net) in [
+            ("baseline","offline-baseline-arm",format!("offline-baseline-request-{day}"),"baseline","sha256:offline-baseline-action",true,Some(0.0)),
+            ("candidate","offline-candidate-arm",format!("offline-candidate-request-{day}"),"structural",action_sha256.as_str(),true,Some(0.2)),
+            ("abstention","offline-abstention-arm",format!("offline-abstention-request-{day}"),"abstention",action_sha256.as_str(),false,None),
+        ] {
+            let role_insight = insight.clone();
+            let action_value = if role == "candidate" {
+                json!({"kind":kind,"policy":action,"action_sha256":action_sha256})
+            } else {
+                json!({"kind":kind})
+            };
+            let event_id = format!("offline-learning-{role}-{day}");
+            let assignment = json!({
+                "request_id":request_id,"source_insight_event_id":role_insight,
+                "opportunity_cluster_id":cluster,"comparison_id":comparison_id,
+                "arm_id":arm_id,"arm_role":role,"profile_id":profile_id,"profile_version":profile_version,
+                "decision_time_ms":decision_time,"paired_action_sha256":action_sha256,
+                "action":action_value,"attribution":attribution
+            });
+            let mut census_record = json!({
+                "event_kind":if role == "abstention" { "execution_outcome" } else { "closed_trade_outcome" },
+                "event_id":event_id,"source_strategy_event_id":format!("offline-strategy-{day}"),
+                "source_insight_event_id":role_insight,"observed_at_ms":decision_time + 60_000,
+                "request_id":request_id,"opportunity_id":format!("offline-opportunity-{day}"),
+                "trade_id":if filled { json!(format!("offline-trade-{role}-{day}")) } else { Value::Null },
+                "symbol":symbol,"strategy":strategy_name,"profile_id":profile_id,"profile_version":profile_version,
+                "comparison_id":comparison_id,"opportunity_cluster_id":cluster,"paired_action_sha256":hash,
+                "arm_id":arm_id,"arm_role":role,"filled":filled,
+                "terminal_status":if filled { "closed" } else { "abstention" },
+                "disposition":if filled { "filled" } else { "abstention_no_order" },
+                "evidence_disposition":if filled { "actual_fill" } else { "abstention_no_order" }
+            });
+            let test_evidence_markers = json!({
+                "identity_status":"exact","source_lineage_complete":true,"synthetic":true,
+                "mechanism_only":true,"test_only_token":TEST_ONLY_SYNTHETIC_ACTION_TOKEN,
+                "certification_eligible":filled,"net_return_percent":net,
+                "realized_pnl_usd":if filled { json!(net.unwrap_or_default() * 5.0) } else { Value::Null },
+                "evidence_sha256":format!("sha256:offline-{role}-{day}")
+            });
+            census_record.as_object_mut().unwrap().extend(
+                test_evidence_markers
+                    .as_object()
+                    .expect("test-only evidence markers are an object")
+                    .clone(),
+            );
+            census_record["assignment"] = assignment;
+            census_records.push(census_record);
+        }
+    }
+    let comparison = json!({
+        "synthetic":true,
+        "family":"offline-structure-family","comparison_id":comparison_id,"profile_id":profile_id,
+        "profile_version":profile_version,"source_profile_hash":source_profile_hash,
+        "symbol":symbol,"strategy":strategy_name,
+        "source_event_ids":insights,"source_insight_event_ids":insights,
+        "opportunity_ids":clusters,"opportunity_cluster_ids":clusters,
+        "baseline_daily_portfolio_returns":(0..DAY_COUNT).map(|day| json!({"utc_day":(first_day + day).to_string()})).collect::<Vec<_>>(),
+        "candidate_daily_portfolio_returns":(0..DAY_COUNT).map(|day| json!({"utc_day":(first_day + day).to_string()})).collect::<Vec<_>>(),
+        "baseline_arms":[baseline_arm],"candidate_arms":[candidate_arm],
+        "blockers":[]
+    });
+    let assessment = json!({
+        "synthetic":true,
+        "symbol":symbol,"strategy":strategy_name,"profile_id":profile_id,"profile_version":profile_version,
+        "direction":"long","market_regime":"trend","timeframe":"60000ms","horizon_seconds":300,
+        "identity":identity,"disposition":"incomplete","policy_status":"rejected_not_selected",
+        "publication_eligible":false,"selected":false,"baseline_preserved":true,"qualified_policy_reference":null,
+        "action_sha256":action_sha256,"policy_action":{"kind":"structural","policy":action,"action_sha256":action_sha256},
+        "action_certificate":null,"sample_count":94,"opportunity_cluster_count":94,"complete_cost_clusters":94,"incomplete_cost_clusters":0,
+        "paired_net_delta_mean_percent":0.2,"paired_net_delta_sample_variance_percent2":0.000016,
+        "uncertainty_status":"independent_action_portfolio_pending_strict_validation",
+        "evidence_run_id":"offline-synthetic-action-run","source_certificate_id":null,"source_certificate_hash":null,
+        "source_event_ids":insights,"alternative_arm_evidence":[],
+        "blockers":["not_independently_certified","action_specific_independent_certificate_missing","generic_profile_walk_forward_certificate_not_action_qualified","candidate_policy_not_selected_baseline_preserved"],
+        "as_of_ms":(last_day + 1) * DAY_MS - 2_000
+    });
+    let census = json!({
+        "schema_version":1,"status":"complete","census_complete":true,"record_count":census_records.len(),
+        "malformed_evidence_count":0,"truncated":false,"records":census_records
+    });
+    let pm_ids = pm_period_ids;
+    let replay = json!({
+        "runId":"offline-synthetic-action-run","structureReplayId":"offline-synthetic-action-replay",
+        "structureActionEvidenceHash":"sha256:offline-action-evidence-hash",
+        "coverage":{"analyzedAtMs":(last_day + 1) * DAY_MS - 2_000},
+        "actionScopedPortfolioEvidence":{
+            "synthetic":true,
+            "schema_version":1,"status":"complete","source_epoch":"offline-pm-epoch",
+            "source_cursor_start":1,"source_cursor_end":94,"source_record_ids":pm_ids,
+            "blockers":[],
+            "comparisons":[comparison]
+        },
+        "structureActionAssignmentCensus":census,
+        "structurePolicyAssessments":[assessment],"structurePolicyAssessmentsTruncated":false
+    });
+    let mut replay = replay;
+    replay["synthetic"] = json!(true);
+    replay["testOnlyToken"] = json!(TEST_ONLY_SYNTHETIC_ACTION_TOKEN);
+    bind_synthetic_action_test_token(&mut replay);
+    bind_synthetic_action_test_token(&mut exact_coverage);
+    refresh_test_only_structure_action_certificates(&mut replay, &exact_coverage);
+    replay
+}
+
+#[cfg(feature = "test-support")]
+fn bind_synthetic_action_test_token(value: &mut Value) {
+    match value {
+        Value::Object(fields) => {
+            if fields.get("synthetic") == Some(&Value::Bool(true)) {
+                fields.insert("mechanism_only".into(), Value::Bool(true));
+                fields.insert("test_only_token".into(), json!(TEST_ONLY_SYNTHETIC_ACTION_TOKEN));
+            }
+            for child in fields.values_mut() {
+                bind_synthetic_action_test_token(child);
+            }
+        }
+        Value::Array(rows) => {
+            for row in rows {
+                bind_synthetic_action_test_token(row);
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Attach source-backed no-order decisions to the exact paired opportunity.
@@ -3955,6 +6124,77 @@ fn selected_search_contains_group(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn test_only_positive_uses_strict_builder_and_operational_refresh_rejects_it() {
+        let replay = offline_synthetic_action_certificate_replay(crate::now_ms());
+        assert!(
+            action_scoped_portfolio_evidence_is_complete(
+                &replay["actionScopedPortfolioEvidence"],
+                ActionEvidenceMode::TestOnly
+            ),
+            "controlled PM fixture must satisfy the unchanged strict portfolio contract"
+        );
+        assert!(
+            action_assignment_census_is_complete(
+                &replay["structureActionAssignmentCensus"],
+                ActionEvidenceMode::TestOnly
+            ),
+            "controlled assignment fixture must satisfy the unchanged strict census contract"
+        );
+        let certificates = replay["structureActionCertificates"].as_array().unwrap();
+        let blockers = replay["structurePolicyAssessments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|assessment| assessment["blockers"].clone())
+            .collect::<Vec<_>>();
+        assert_eq!(
+            certificates.len(),
+            1,
+            "test-only positive must be built by the strict evaluator; blockers={blockers:?}"
+        );
+        assert_eq!(certificates[0]["syntheticEvidencePresent"], true);
+        assert_eq!(certificates[0]["testOnlyToken"], TEST_ONLY_SYNTHETIC_ACTION_TOKEN);
+        assert_eq!(certificates[0]["costCoverage"], "complete");
+        assert!(certificates[0]["oosFoldCount"].as_u64().unwrap_or_default() >= 5);
+        assert_eq!(certificates[0]["oosFamilySpa"]["status"], "available");
+        assert!(
+            certificates[0]["oosFamilySpa"]["pValue"]
+                .as_f64()
+                .is_some_and(|p| p <= 0.05),
+            "unchanged SPA p-value should satisfy the strict threshold: {:?}",
+            certificates[0]["oosFamilySpa"]
+        );
+        assert!(certificates[0]["oosInference"]["expectancyLcb95Percent"].as_f64().is_some_and(|v| v > 0.0));
+        assert!(certificates[0]["holdoutInference"]["expectancyLcb95Percent"].as_f64().is_some_and(|v| v > 0.0));
+        assert!(certificates[0]["certificateHash"].as_str().is_some_and(|hash| hash.starts_with("sha256:")));
+        assert_eq!(certificates[0]["assignmentCensusStatus"], "complete");
+
+        let mut operational = replay.clone();
+        let coverage = json!({"cohorts":[]});
+        refresh_structure_action_certificates(&mut operational, &coverage);
+        assert!(operational["structureActionCertificates"].as_array().unwrap().is_empty());
+        assert!(operational["structurePolicyAssessments"].as_array().unwrap().iter().all(|row| {
+            row["publication_eligible"] == false && row["baseline_preserved"] == true
+        }));
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn test_only_negative_holdout_fails_unchanged_acceptance_gate() {
+        let replay = offline_synthetic_action_certificate_replay_negative_holdout(crate::now_ms());
+        assert!(replay["structureActionCertificates"].as_array().unwrap().is_empty());
+        assert!(replay["structureActionCertificateDiagnostics"][0]["blockers"]
+            .as_array()
+            .is_some_and(|blockers| blockers.iter().any(|blocker| {
+                blocker == "action_oos_spa_or_untouched_holdout_or_abstention_gate_failed"
+            })));
+        assert!(replay["structurePolicyAssessments"].as_array().unwrap().iter().all(|row| {
+            row["publication_eligible"] == false && row["baseline_preserved"] == true
+        }));
+    }
+
     #[test]
     fn structure_catalogue_coverage_lists_every_id_and_explicit_gaps() {
         let coverage = structure_catalogue_coverage(&[
@@ -4233,14 +6473,20 @@ mod tests {
                 "blockers":[]
             }]
         });
-        assert!(!action_scoped_portfolio_evidence_is_complete(&evidence));
+        assert!(!action_scoped_portfolio_evidence_is_complete(
+            &evidence,
+            ActionEvidenceMode::Operational,
+        ));
 
         let mut non_synthetic_but_unlined = evidence;
         non_synthetic_but_unlined["comparisons"][0]["candidate_arms"][0]["synthetic"] =
             json!(false);
         non_synthetic_but_unlined["comparisons"][0]["candidate_arms"][0]["daily_portfolio_returns"][0]["source_record_ids"] =
             json!([]);
-        assert!(!action_scoped_portfolio_evidence_is_complete(&non_synthetic_but_unlined));
+        assert!(!action_scoped_portfolio_evidence_is_complete(
+            &non_synthetic_but_unlined,
+            ActionEvidenceMode::Operational,
+        ));
     }
 
     #[test]

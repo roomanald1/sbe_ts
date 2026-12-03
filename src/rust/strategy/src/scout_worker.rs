@@ -2036,6 +2036,56 @@ mod tests {
         })
     }
 
+    fn rev_sfp_source_opportunity_fixture() -> serde_json::Value {
+        let parameters = BTreeMap::from([
+            ("minimum_penetration_atr".to_owned(), 0.10),
+            ("maximum_penetration_atr".to_owned(), 0.50),
+            ("reclaim_bars".to_owned(), 3.0),
+            ("post_confirmation_bars".to_owned(), 10.0),
+            ("pivot_left".to_owned(), 2.0),
+            ("pivot_right".to_owned(), 2.0),
+        ]);
+        let parameters_sha256 = crate::core::feedback::StructureAttribution::parameters_sha256_for(&parameters)
+            .strip_prefix("sha256:")
+            .unwrap()
+            .to_owned();
+        json!({
+            "test_only_synthetic":true,
+            "symbol":"BTC-USDT",
+            "direction":"bearish",
+            "timestamp":1_800_000_000_000_u64,
+            "market_regime":"trend",
+            "source_insight_event_id":"test-only-synthetic:insights-event:rev-sfp-1",
+            "candle_reversals":[{
+                "detector_id":"REV-SFP:v1",
+                "result":"match",
+                "direction":"bearish",
+                "timeframe_ms":60_000,
+                "availability":"available",
+                "market_stream_status":"continuous",
+                "volume_status":"complete",
+                "observed_at_ms":1_800_000_000_000_u64,
+                "level":100.0,
+                "sweep_extreme":101.0,
+                "target_level":98.0,
+                "atr_at_sweep":2.0,
+                "penetration_atr":0.2,
+                "occurred_at_ms":1_799_999_990_000_u64,
+                "detected_at_ms":1_799_999_991_000_u64,
+                "confirmed_at_ms":1_799_999_992_000_u64,
+                "expiry_at_ms":1_800_000_600_000_u64,
+                "confirmation_bars":1,
+                "opportunity_cluster_id":"op1-00000000000000000000000000000002",
+                "catalogue_id":"REV-SFP",
+                "opportunity_identity_version":1,
+                "detector_version":"REV-SFP:v1",
+                "variant_id":"default",
+                "parameters_sha256":parameters_sha256,
+                "parameters":parameters
+            }]
+        })
+    }
+
     #[test]
     fn source_issued_opportunity_is_forwarded_with_exact_validated_lineage() {
         let signal = source_opportunity_fixture();
@@ -2076,6 +2126,126 @@ mod tests {
             structure_scoped_batches[0].signals[0]["direction"],
             "bearish"
         );
+    }
+
+    #[test]
+    fn supported_breakout_pullback_occurrences_enter_the_existing_learning_scout_queue() {
+        let parameters = BTreeMap::from([
+            ("lookback_bars".to_owned(), 20.0),
+            ("bars_required".to_owned(), 22.0),
+            ("minimum_breakout_clearance_atr".to_owned(), 0.05),
+            ("maximum_retest_tolerance_atr".to_owned(), 0.25),
+            ("maximum_retest_bars".to_owned(), 10.0),
+            ("atr_ranges".to_owned(), 14.0),
+        ]);
+        let parameters_sha256 = crate::StructureAttribution::parameters_sha256_for(&parameters)
+            .strip_prefix("sha256:")
+            .unwrap()
+            .to_owned();
+        let event_id = "insights-event:cont-bp-1".to_owned();
+        let signal = serde_json::json!({
+            "symbol":"BTC-USDT",
+            "strategy":"live-momentum",
+            "direction":"neutral",
+            "timestamp":1_800_000_000_100_u64,
+            "source_insight_event_id":event_id,
+            "market_regime":"range",
+            "continuations":[{
+                "detector_id":"CONT-BP:v1",
+                "result":"match",
+                "direction":"bullish",
+                "timeframe_ms":60000,
+                "availability":"available",
+                "market_stream_status":"continuous",
+                "volume_status":"complete",
+                "gap_count":0,
+                "rejected_out_of_order":0,
+                "restart_generation":1,
+                "observed_at_ms":1_800_000_000_100_u64,
+                "boundary_level":100.0,
+                "breakout_at_ms":1_800_000_000_020_u64,
+                "retest_at_ms":1_800_000_000_100_u64,
+                "atr_at_breakout":2.0,
+                "retest_tolerance_atr":0.25,
+                "expiry_at_ms":1_800_000_000_620_u64,
+                "opportunity_cluster_id":"op1-0123456789abcdef0123456789abcdef",
+                "catalogue_id":"CONT-BP",
+                "opportunity_identity_version":1,
+                "detector_version":"CONT-BP:v1",
+                "variant_id":"breakout-retest",
+                "parameters_sha256":parameters_sha256,
+                "parameters":parameters
+            }]
+        });
+        let batches = learning_candidate_batches(&[signal], &[event_id]);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].mode, ScoutWorkMode::Evaluate);
+        assert!(batches[0].request_id.starts_with("insights-scout-evaluate-structure-v1:"));
+        assert_eq!(batches[0].signals[0]["direction"], "bullish");
+        assert_eq!(batches[0].signals[0]["structure_attribution"]["catalogue_id"], "CONT-BP");
+        assert_eq!(
+            batches[0].signals[0]["structure_attribution"]["opportunity_cluster_id"],
+            "op1-0123456789abcdef0123456789abcdef"
+        );
+    }
+
+    #[test]
+    fn supported_h1h2_occurrences_preserve_attempt_pivot_lineage_in_learning_queue() {
+        let parameters = BTreeMap::from([
+            ("confirmed_trend_swings".to_owned(), 4.0),
+            ("maximum_attempts".to_owned(), 2.0),
+            ("recent_window_bars".to_owned(), 12.0),
+            ("strict_close_beyond_prior_extreme".to_owned(), 1.0),
+        ]);
+        let parameters_sha256 = crate::StructureAttribution::parameters_sha256_for(&parameters)
+            .strip_prefix("sha256:")
+            .unwrap()
+            .to_owned();
+        let event_id = "insights-event:cont-h1h2-1".to_owned();
+        let signal = serde_json::json!({
+            "symbol":"BTC-USDT",
+            "strategy":"live-momentum",
+            "direction":"neutral",
+            "timestamp":1_800_000_000_180_u64,
+            "source_insight_event_id":event_id,
+            "market_regime":"trend",
+            "continuations":[{
+                "detector_id":"CONT-H1H2-L1L2:v1",
+                "result":"match",
+                "direction":"bearish",
+                "timeframe_ms":60000,
+                "availability":"available",
+                "market_stream_status":"continuous",
+                "volume_status":"complete",
+                "gap_count":0,
+                "rejected_out_of_order":0,
+                "restart_generation":1,
+                "observed_at_ms":1_800_000_000_180_u64,
+                "boundary_level":99.0,
+                "breakout_at_ms":1_800_000_000_180_u64,
+                "expiry_at_ms":1_800_000_720_000_u64,
+                "attempt_number":2,
+                "trend_swing_occurrence_at_ms":[1,2,3,4],
+                "trend_swing_confirmation_at_ms":[2,3,4,5],
+                "countertrend_close_at_ms":1_800_000_000_120_u64,
+                "opportunity_cluster_id":"op1-0123456789abcdef0123456789abcdef",
+                "catalogue_id":"CONT-H1H2-L1L2",
+                "opportunity_identity_version":1,
+                "detector_version":"CONT-H1H2-L1L2:v1",
+                "variant_id":"default",
+                "parameters_sha256":parameters_sha256,
+                "parameters":parameters
+            }]
+        });
+        let batches = learning_candidate_batches(&[signal], &[event_id]);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].mode, ScoutWorkMode::Evaluate);
+        let attribution = &batches[0].signals[0]["structure_attribution"];
+        assert_eq!(attribution["catalogue_id"], "CONT-H1H2-L1L2");
+        assert_eq!(attribution["opportunity_cluster_id"], "op1-0123456789abcdef0123456789abcdef");
+        assert_eq!(attribution["context"]["attempt_number"], 2);
+        assert_eq!(attribution["context"]["countertrend_close_at_ms"], 1_800_000_000_120_u64);
+        assert_eq!(attribution["context"]["trend_swing_confirmation_at_ms"][3], 5);
     }
 
     #[test]
@@ -2226,11 +2396,16 @@ mod tests {
             insights_stream_url: "ws://127.0.0.1:1".into(),
             learning_stream_url: "ws://127.0.0.1:1".into(),
         };
-        let raw_structure_signal = source_opportunity_fixture();
+        let raw_structure_signal = rev_sfp_source_opportunity_fixture();
+        assert_eq!(raw_structure_signal["test_only_synthetic"], true);
         let event_timestamp = raw_structure_signal["timestamp"].as_u64().unwrap();
+        let source_event_id = raw_structure_signal["source_insight_event_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
         let update = crate::StrategyInsightUpdate {
             contract_version: crate::STRATEGY_INSIGHT_UPDATE_VERSION,
-            event_id: "insights-event:structure-1".into(),
+            event_id: source_event_id.clone(),
             event_time_ms: event_timestamp,
             signal: Some(serde_json::from_value(raw_structure_signal).unwrap()),
             market: Some(json!({
@@ -2247,15 +2422,24 @@ mod tests {
         let source_signal = live_scout_signal(update).unwrap().unwrap();
         assert_eq!(
             source_signal["source_insight_event_id"],
-            "insights-event:structure-1"
+            source_event_id
         );
         assert_eq!(source_signal["best_bid"], 99.0);
         assert_eq!(source_signal["best_ask"], 101.0);
         let batch = learning_candidate_batches(
             &[source_signal.clone()],
-            &["insights-event:structure-1".into()],
+            std::slice::from_ref(&source_event_id),
         )
         .remove(0);
+        let source_attribution = &batch.signals[0]["structure_attribution"];
+        assert_eq!(source_attribution["catalogue_id"], "REV-SFP");
+        assert_eq!(source_attribution["detector_version"], "REV-SFP:v1");
+        assert_eq!(source_attribution["variant_id"], "default");
+        assert_eq!(
+            source_attribution["opportunity_cluster_id"],
+            "op1-00000000000000000000000000000002"
+        );
+        assert_eq!(source_attribution["context"]["penetration_atr"], 0.2);
         let worker = StrategyWorker::open(config()).unwrap();
         worker
             .enqueue_learning_candidate_batch(batch.clone())
@@ -2266,15 +2450,18 @@ mod tests {
             .await
             .expect("same durable request must be idempotent");
         let mut changed_source = source_signal.clone();
-        changed_source["candle_reversals"][0]["parameters"]["bars_required"] = json!(3.0);
-        let changed_parameters = BTreeMap::from([("bars_required".to_owned(), 3.0)]);
+        changed_source["candle_reversals"][0]["parameters"]["pivot_left"] = json!(3.0);
+        let mut changed_parameters = source_attribution["parameters"].as_object().unwrap()
+            .iter().map(|(key, value)| (key.clone(), value.as_f64().unwrap()))
+            .collect::<BTreeMap<_, _>>();
+        changed_parameters.insert("pivot_left".to_owned(), 3.0);
         changed_source["candle_reversals"][0]["parameters_sha256"] = json!(
             crate::core::feedback::StructureAttribution::parameters_sha256_for(&changed_parameters)
                 .strip_prefix("sha256:")
                 .unwrap()
         );
         let changed_source_batch =
-            learning_candidate_batches(&[changed_source], &["insights-event:structure-1".into()])
+            learning_candidate_batches(&[changed_source], std::slice::from_ref(&source_event_id))
                 .remove(0);
         assert_eq!(batch.request_id, changed_source_batch.request_id);
         assert!(

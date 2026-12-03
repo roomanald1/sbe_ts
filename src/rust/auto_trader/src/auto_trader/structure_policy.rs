@@ -115,6 +115,55 @@ fn apply_structure_policies(
     accepted
 }
 
+/// Isolated test-only policy intake. Production snapshot intake never calls
+/// this function and the shared policy DTO remains non-publishable.
+#[cfg(test)]
+pub(super) fn apply_test_only_structure_policies(
+    policies: Vec<strategy::LearnedStructurePolicy>,
+    now_ms: u64,
+    expected_token: &str,
+) -> BTreeMap<String, strategy::LearnedStructurePolicy> {
+    let mut accepted = BTreeMap::new();
+    let mut conflicts = BTreeSet::new();
+    for policy in policies {
+        if !valid_test_only_structure_policy(&policy, now_ms, expected_token) {
+            continue;
+        }
+        let key = structure_policy_key(&policy);
+        if conflicts.contains(&key) {
+            continue;
+        }
+        match accepted.get(&key) {
+            Some(existing) if existing != &policy => {
+                accepted.remove(&key);
+                conflicts.insert(key);
+            }
+            Some(_) => {}
+            None => {
+                accepted.insert(key, policy);
+            }
+        }
+    }
+    accepted
+}
+
+#[cfg(test)]
+pub(super) fn valid_test_only_structure_policy(
+    policy: &strategy::LearnedStructurePolicy,
+    now_ms: u64,
+    expected_token: &str,
+) -> bool {
+    let age_valid = policy.as_of_ms <= now_ms.saturating_add(MAX_STRUCTURE_POLICY_CLOCK_SKEW_MS)
+        && now_ms.saturating_sub(policy.as_of_ms) <= MAX_STRUCTURE_POLICY_AGE_MS;
+    age_valid
+        && policy.synthetic_evidence
+        && policy.test_only_token.as_deref() == Some(expected_token)
+        && strategy::is_autotrader_symbol_allowed(&policy.symbol)
+        && Strategy::from_name(&policy.strategy).is_some_and(|kind| !kind.is_legacy_composite())
+        && policy.identity.catalogue_id == "REV-SFP"
+        && policy.has_valid_contract()
+}
+
 #[cfg(test)]
 mod structure_policy_tests {
     use super::*;
@@ -149,6 +198,8 @@ mod structure_policy_tests {
             source_evidence_run_id: None,
             source_certificate_id: String::new(),
             source_certificate_hash: String::new(),
+            synthetic_evidence: false,
+            test_only_token: None,
             source_event_ids: Vec::new(),
             publication_eligible: true,
             blockers: Vec::new(),

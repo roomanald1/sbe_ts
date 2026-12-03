@@ -1896,6 +1896,64 @@ fn rev_sfp_anchor_exit_percents(
         .then_some((stop, target, stop_percent, target_percent))
 }
 
+/// A structural stop is an absolute price, while entry sizing stores a
+/// strategy-percent budget. Round that budget upward to the supported step so
+/// quantization can never authorize less risk than the source anchor requires.
+fn round_stop_risk_budget_up(
+    value: f64,
+    spec: &strategy::StrategyParameterSpec,
+) -> Option<f64> {
+    if !value.is_finite() || !spec.min.is_finite() || !spec.max.is_finite()
+        || !spec.step.is_finite() || spec.step <= 0.0
+    {
+        return None;
+    }
+    let position = (value - spec.min) / spec.step;
+    if !position.is_finite() {
+        return None;
+    }
+    let nearest = position.round();
+    let steps = if (position - nearest).abs() <= 1e-9 {
+        nearest
+    } else {
+        position.ceil()
+    }
+    .max(0.0);
+    let mut rounded = spec.min + steps * spec.step;
+    if rounded > spec.max && rounded - spec.max <= 1e-9 * spec.max.abs().max(1.0) {
+        rounded = spec.max;
+    }
+    (rounded.is_finite()
+        && rounded + 1e-9 >= value
+        && strategy_parameter_value_is_valid(rounded, spec))
+    .then_some(rounded)
+}
+
+fn round_parameter_to_nearest_step(
+    value: f64,
+    spec: &strategy::StrategyParameterSpec,
+) -> Option<f64> {
+    if !value.is_finite()
+        || !spec.min.is_finite()
+        || !spec.max.is_finite()
+        || !spec.step.is_finite()
+        || spec.step <= 0.0
+        || value < spec.min
+        || value > spec.max
+    {
+        return None;
+    }
+    let position = (value - spec.min) / spec.step;
+    if !position.is_finite() {
+        return None;
+    }
+    let mut rounded = spec.min + position.round() * spec.step;
+    if rounded > spec.max && rounded - spec.max <= 1e-9 * spec.max.abs().max(1.0) {
+        rounded = spec.max;
+    }
+    strategy_parameter_value_is_valid(rounded, spec).then_some(rounded)
+}
+
 fn rev_sfp_policy_reference_audit(
     reference: Option<&strategy::StructurePolicyReference>,
     status: &str,
@@ -2036,7 +2094,14 @@ fn resolve_rev_sfp_entry_policy(
         .as_ref()
         .map(strategy::StructureAttributionContext::policy_scope);
     let source_context = attribution.context.as_ref();
-    if !valid_structure_policy(policy, now_ms)
+    let policy_valid = valid_structure_policy(policy, now_ms);
+    #[cfg(test)]
+    let policy_valid = policy_valid
+        || settings
+            .test_only_structure_policy_token
+            .as_deref()
+            .is_some_and(|token| valid_test_only_structure_policy(policy, now_ms, token));
+    if !policy_valid
         || policy.policy_id != reference.policy_id
         || policy.policy_version != reference.policy_version
         || policy.policy_hash != reference.policy_hash
@@ -2202,18 +2267,30 @@ fn resolve_rev_sfp_entry_policy(
             ),
         };
     };
-    if !strategy_parameter_value_is_valid(stop_loss_percent, stop_spec)
-        || !strategy_parameter_value_is_valid(take_profit_percent, target_spec)
-    {
+    let anchor_stop_loss_percent = stop_loss_percent;
+    let Some(stop_loss_percent) = round_stop_risk_budget_up(stop_loss_percent, &stop_spec) else {
         return RevSfpPolicyResolution {
             overlay: None,
             audit: rev_sfp_policy_reference_audit(
                 Some(&reference),
                 "baseline_unsupported_geometry",
-                "anchor_derived_protection_levels_fall_outside_strategy_parameter_bounds",
+                "anchor_derived_stop_risk_budget_cannot_be_rounded_up_within_strategy_bounds",
             ),
         };
-    }
+    };
+    let exact_anchor_take_profit_percent = take_profit_percent;
+    let Some(take_profit_percent) =
+        round_parameter_to_nearest_step(take_profit_percent, &target_spec)
+    else {
+        return RevSfpPolicyResolution {
+            overlay: None,
+            audit: rev_sfp_policy_reference_audit(
+                Some(&reference),
+                "baseline_unsupported_geometry",
+                "anchor_derived_target_percent_is_outside_strategy_parameter_bounds",
+            ),
+        };
+    };
     let action_sha256 = policy.action_sha256.clone();
     let audit = serde_json::json!({
         "schema_version": 1,
@@ -2224,6 +2301,7 @@ fn resolve_rev_sfp_entry_policy(
         "action_sha256": action_sha256,
         "source_insight_event_id": source_event_id,
         "opportunity_cluster_id": attribution.opportunity_cluster_id,
+        "catalogue_id": attribution.catalogue_id,
         "detector_id": attribution.detector_id,
         "detector_version": attribution.detector_version,
         "variant_id": attribution.variant_id,
@@ -2248,6 +2326,10 @@ fn resolve_rev_sfp_entry_policy(
         "selected_stop_price": stop_price,
         "selected_target_price": target_price,
         "selected_stop_loss_percent": stop_loss_percent,
+        "exact_anchor_stop_loss_percent": anchor_stop_loss_percent,
+        "stop_risk_budget_rounding": "up_to_strategy_step",
+        "exact_anchor_take_profit_percent": exact_anchor_take_profit_percent,
+        "take_profit_percent_rounding": "nearest_strategy_step_for_reported_parameter",
         "selected_take_profit_percent": take_profit_percent,
         "risk_bound": "existing_stop_risk_bounded_notional",
     });
@@ -2506,12 +2588,20 @@ async fn prepare_signal_execution_plan(
                 })
         })
         .flatten();
+    // Structural protection risk is measured from the executable entry side,
+    // not the quote midpoint. This keeps the rounded stop budget sufficient
+    // when a long enters at ask or a short enters at bid.
+    let structure_entry_reference_price = match signal.direction.as_str() {
+        "bullish" => ask,
+        "bearish" => bid,
+        _ => mid,
+    };
     let structure_policy_resolution = resolve_rev_sfp_entry_policy(
         &settings,
         signal,
         strategy_profile.as_ref(),
         strategy,
-        mid,
+        structure_entry_reference_price,
         matches!(baseline_type, AutoOrderType::Market | AutoOrderType::Ioc | AutoOrderType::Fok),
         now_ms,
         explicit_stop,
@@ -3073,6 +3163,8 @@ mod signal_execution_budget_tests {
     fn selected_stop_preserves_pre_overlay_monetary_risk_and_existing_caps() {
         let base_notional = 400.0;
         let reference_stop = 0.50;
+        // The combined estimate includes the existing round-trip fee and
+        // execution-cost reserve supplied by the caller.
         let round_trip_fee_and_cost_bps = 20.0;
         let reference_risk = base_notional * (reference_stop + 0.20) / 100.0;
 
@@ -3084,6 +3176,48 @@ mod signal_execution_budget_tests {
         );
         assert!((wider_stop_notional - 400.0 * 0.70 / 1.20).abs() < 1e-9);
         assert!((wider_stop_notional * (1.00 + 0.20) / 100.0 - reference_risk).abs() < 1e-9);
+
+        let mut previous_width_notional = base_notional;
+        for stop_width_percent in [0.60, 0.75, 1.00, 1.50, 2.00] {
+            let notional = stop_risk_bounded_notional(
+                base_notional,
+                reference_stop,
+                stop_width_percent,
+                round_trip_fee_and_cost_bps,
+            );
+            assert!(notional <= previous_width_notional);
+            assert!(
+                notional * (stop_width_percent + 0.20) / 100.0 <= reference_risk + 1e-9,
+                "stop width {stop_width_percent}% exceeded the pre-overlay risk allowance"
+            );
+            previous_width_notional = notional;
+        }
+
+        // A partial fill realizes the same bounded risk in proportion to the
+        // filled notional; it cannot consume the unfilled order's allowance.
+        for fill_fraction in [0.10, 0.50, 1.0] {
+            let partial_notional = wider_stop_notional * fill_fraction;
+            let partial_loss = partial_notional * (1.00 + 0.20) / 100.0;
+            assert!(partial_loss <= reference_risk * fill_fraction + 1e-9);
+        }
+
+        // Higher sourced fee/slippage estimates are part of the same
+        // per-notional loss basis; sizing remains capped by the unchanged
+        // initial notional budget and invalid costs still fail closed.
+        let with_execution_cost = stop_risk_bounded_notional(
+            base_notional,
+            reference_stop,
+            1.00,
+            round_trip_fee_and_cost_bps + 15.0,
+        );
+        assert!(with_execution_cost <= base_notional);
+        let higher_cost_risk = with_execution_cost
+            * (1.00 + (round_trip_fee_and_cost_bps + 15.0) / 100.0)
+            / 100.0;
+        let higher_cost_reference = base_notional
+            * (reference_stop + (round_trip_fee_and_cost_bps + 15.0) / 100.0)
+            / 100.0;
+        assert!(higher_cost_risk <= higher_cost_reference + 1e-9);
 
         // A narrower profile may reduce risk, but cannot increase the existing
         // order/capital cap to spend the unused allowance.
@@ -5090,12 +5224,18 @@ mod rev_sfp_entry_policy_consumer_tests {
                 sweep_extreme: Some(99.0),
                 target_level: Some(105.0),
                 atr_at_sweep: Some(2.0),
+                atr_at_structure: None,
                 penetration_atr: Some(0.2),
+                retest_tolerance_atr: None,
                 occurred_at_ms: Some(10),
                 detected_at_ms: Some(20),
                 confirmed_at_ms: Some(100),
                 expiry_at_ms: Some(200),
                 confirmation_bars: Some(1),
+                attempt_number: None,
+                trend_swing_occurrence_at_ms: None,
+                trend_swing_confirmation_at_ms: None,
+                countertrend_close_at_ms: None,
                 scout_arm_evidence: None,
             }),
         }
@@ -5140,6 +5280,8 @@ mod rev_sfp_entry_policy_consumer_tests {
             source_evidence_run_id: None,
             source_certificate_id: String::new(),
             source_certificate_hash: String::new(),
+            synthetic_evidence: false,
+            test_only_token: None,
             source_event_ids: Vec::new(),
             publication_eligible: false,
             blockers: vec!["fixture_is_not_a_qualified_policy".into()],
@@ -5167,6 +5309,85 @@ mod rev_sfp_entry_policy_consumer_tests {
         }
         signal.strategy_decision = Some(decision);
         signal
+    }
+
+    #[test]
+    fn learned_structure_stop_budget_rounds_up_without_understating_anchor_risk() {
+        let stop_spec = Strategy::LiveMomentum
+            .parameter_specs()
+            .into_iter()
+            .find(|spec| spec.key.as_str() == "stop_loss_percent")
+            .unwrap();
+        let target_spec = Strategy::LiveMomentum
+            .parameter_specs()
+            .into_iter()
+            .find(|spec| spec.key.as_str() == "take_profit_percent")
+            .unwrap();
+        assert!(
+            (round_stop_risk_budget_up(1.2, &stop_spec).unwrap() - 1.2).abs() < 1e-9
+        );
+        assert!(
+            (round_stop_risk_budget_up(1.200_001, &stop_spec).unwrap() - 1.25).abs() < 1e-9
+        );
+        assert!(round_stop_risk_budget_up(stop_spec.max + stop_spec.step, &stop_spec).is_none());
+        assert_eq!(
+            round_parameter_to_nearest_step(2.979, &target_spec),
+            Some(3.0)
+        );
+        assert!(round_parameter_to_nearest_step(target_spec.max + 0.01, &target_spec).is_none());
+    }
+
+    #[test]
+    fn resolver_rejects_mismatched_detector_identity_in_isolated_test_mode() {
+        let now_ms = 1_800_000_000_000;
+        let fixture = learning::test_support::test_only_structure_policy_mechanism_fixture(
+            now_ms,
+            "profile-btc-v4",
+            4,
+            "range",
+        );
+        assert!(fixture.synthetic && fixture.mechanism_only);
+        let policy = fixture.policy.clone();
+        let reference = strategy::StructurePolicyReference {
+            policy_id: policy.policy_id.clone(),
+            policy_version: policy.policy_version,
+            policy_hash: policy.policy_hash.clone(),
+            profile_id: policy.profile_id.clone(),
+            profile_version: policy.profile_version,
+        };
+        let mut settings = Settings::default();
+        settings.test_only_structure_policy_token = Some(fixture.capability_token.clone());
+        settings.learned_structure_policies = apply_test_only_structure_policies(
+            vec![policy],
+            now_ms,
+            &fixture.capability_token,
+        );
+        assert_eq!(settings.learned_structure_policies.len(), 1);
+        let mut signal = source_signal(true);
+        signal.timestamp = now_ms;
+        let mut mismatched_attribution = fixture.attribution;
+        mismatched_attribution.variant_id = "different-test-only-variant".into();
+        let decision = signal.strategy_decision.as_mut().unwrap();
+        decision["structure_attribution"] =
+            serde_json::to_value(mismatched_attribution).unwrap();
+        decision["structure_policy_reference"] = serde_json::to_value(reference).unwrap();
+
+        let resolution = resolve_rev_sfp_entry_policy(
+            &settings,
+            &signal,
+            None,
+            Some(Strategy::LiveMomentum),
+            100.01,
+            true,
+            now_ms,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(resolution.overlay.is_none());
+        assert_eq!(resolution.audit["status"], "baseline_rejected_policy");
+        assert_eq!(resolution.audit["baseline_preserved"], true);
     }
 
     #[test]

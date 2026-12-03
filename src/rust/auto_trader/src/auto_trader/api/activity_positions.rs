@@ -396,6 +396,8 @@ fn build_closed_ledger_rows(
             "profileVersion": lifecycle.and_then(|identity| identity["profile_version"].as_u64()),
             "executionMode": lifecycle.and_then(|identity| identity["execution_mode"].as_str()),
             "entryPolicy": lifecycle.and_then(|identity| identity["entry_policy"].as_str()),
+            "structureAttribution": lifecycle.and_then(|identity| identity.get("structure_attribution")).cloned(),
+            "structurePolicyReference": lifecycle.and_then(|identity| identity.get("structure_policy_reference")).cloned(),
             "workerEventIdentityVersion": worker_identity.and_then(|snapshot| snapshot.event_identity_version),
             "workerEventId": worker_identity.and_then(|snapshot| snapshot.event_id.as_deref()),
             "workerEpisodeId": worker_identity.and_then(|snapshot| snapshot.episode_id.as_deref()),
@@ -978,7 +980,23 @@ mod closed_ledger_rows_tests {
                 "profile_version": 2,
                 "execution_mode": "paper",
                 "entry_policy": "exploratory",
-                "source": "auto_trader_entry_reservation"
+                "source": "auto_trader_entry_reservation",
+                "structure_attribution": {
+                    "schema_version":"structure_attribution:v1",
+                    "catalogue_id":"REV-SFP",
+                    "detector_id":"REV-SFP:v1",
+                    "detector_version":"REV-SFP:v1",
+                    "variant_id":"test-only",
+                    "opportunity_cluster_id":"test-only-opportunity-1",
+                    "arm_role":"context",
+                    "parameters_sha256":"sha256:0000000000000000000000000000000000000000000000000000000000000000",
+                    "parameters":{"lookback_bars":20.0},
+                    "context":{"timeframe":"1m","direction":"bullish","market_regime":"range","horizon_seconds":60}
+                },
+                "structure_policy_reference": {
+                    "policy_id":"test-only-policy", "policy_version":1,
+                    "policy_hash":"test-only", "profile_id":"profile-1", "profile_version":2
+                }
             }))
             .unwrap(),
         );
@@ -991,6 +1009,8 @@ mod closed_ledger_rows_tests {
         assert_eq!(row["exit_profile_version"], 2);
         assert_eq!(row["lifecycle"]["opportunity_id"], "opportunity-1");
         assert_eq!(row["lifecycle"]["episode_id"], "episode-1");
+        assert_eq!(row["lifecycle"]["structure_attribution"]["catalogue_id"], "REV-SFP");
+        assert_eq!(row["lifecycle"]["structure_policy_reference"]["policy_id"], "test-only-policy");
         assert_eq!(row["price_path_evidence"], serde_json::Value::Null);
         assert_eq!(row["stop_loss_source"], "unknown");
         assert_eq!(row["selected_stop_loss_percent"], serde_json::Value::Null);
@@ -1258,7 +1278,20 @@ mod closed_ledger_rows_tests {
             serde_json::json!({
                 "opportunity_id":"opportunity-1", "episode_id":"canonical-episode-1", "trade_id":"trade-1",
                 "profile_id":"profile-a", "profile_hash":"sha256:v1:abc", "profile_version":3,
-                "execution_mode":"paper", "entry_policy":"exploratory"
+                "execution_mode":"paper", "entry_policy":"exploratory",
+                "structure_attribution":{
+                    "test_only_synthetic":true,
+                    "catalogue_id":"REV-SFP",
+                    "detector_id":"REV-SFP:v1",
+                    "detector_version":"REV-SFP:v1",
+                    "variant_id":"test-only",
+                    "opportunity_cluster_id":"test-only-opportunity-2",
+                    "parameters_sha256":"test-only"
+                },
+                "structure_policy_reference":{
+                    "policy_id":"test-only-policy", "policy_version":2,
+                    "policy_hash":"test-only", "profile_id":"profile-a", "profile_version":3
+                }
             }),
         )]);
         let rows = build_closed_ledger_rows(&orders, &links, &[], &[], &closed_trades(), None);
@@ -1283,6 +1316,9 @@ mod closed_ledger_rows_tests {
         assert_eq!(provenance["profileVersion"], 3);
         assert_eq!(provenance["executionMode"], "paper");
         assert_eq!(provenance["entryPolicy"], "exploratory");
+        assert_eq!(provenance["structureAttribution"]["catalogue_id"], "REV-SFP");
+        assert_eq!(provenance["structureAttribution"]["test_only_synthetic"], true);
+        assert_eq!(provenance["structurePolicyReference"]["policy_id"], "test-only-policy");
         assert_eq!(provenance["workerEventIdentityVersion"], 1);
         assert_eq!(provenance["workerEventId"], "event-7");
         assert_eq!(provenance["workerEpisodeId"], "episode-2");

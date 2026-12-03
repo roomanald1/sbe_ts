@@ -1,23 +1,38 @@
 :root {
   color-scheme: dark;
-  --paper: #0b1020;
-  --ink: #e7edfb;
-  --muted: #91a5c6;
-  --line: #293754;
-  --line-soft: #202c45;
-  --soft: #151e32;
-  --panel: #151e32;
+  --paper: rgb(10, 10, 10);
+  --ink: #e7e7e7;
+  --muted: #a0a6ad;
+  --line: #34373b;
+  --line-soft: #292c30;
+  --soft: #1a1b1d;
+  --panel: #0f0f0f;
+  --surface: #171819;
+  --surface-inset: #111213;
+  --surface-deep: #0d0e0f;
+  --surface-raised: #1a1a1a;
+  --surface-hover: #2b2d30;
+  --surface-control: #141516;
+  --surface-control-raised: #202224;
+  --surface-control-inset: #191a1c;
+  --surface-scrollbar: #55595e;
+  --shadow-dark: rgb(0 0 0 / 45%);
+  --shadow-highlight: rgb(255 255 255 / 8%);
   --green: #48c49a;
   --green-dark: #75d9b4;
   --green-wash: #17342f;
-  --coral: #fb7185;
-  --coral-wash: #35202e;
+  --coral: #f86177;
+  --coral-wash: #50283bc4;
   --red: var(--coral);
+  --widget-title: var(--ink);
   --amber: #e8b85e;
+  --amber-wash: #332b1b;
   --yellow: var(--amber);
-  --blue: #628bff;
-  --blue-wash: #1b2a4a;
-  --blue-bright: #9ab5ff;
+  /* Kept as compatibility tokens for existing focus/selection styles; the
+     neutral values remove the legacy blue cast throughout the application. */
+  --blue: #aeb2b7;
+  --blue-wash: #303236;
+  --blue-bright: #e0e1e3;
   --mono: 'IBM Plex Mono', 'SFMono-Regular', Consolas, monospace;
   --heading: 'Avenir Next', Avenir, 'Segoe UI', sans-serif;
 
@@ -45,11 +60,6 @@ body {
   min-height: 100vh;
   margin: 0;
   background-color: var(--paper);
-  background-image:
-    radial-gradient(ellipse at 8% 0%, rgb(67 105 197 / 25%), transparent 42rem),
-    radial-gradient(ellipse at 92% 3%, rgb(22 105 100 / 17%), transparent 36rem),
-    linear-gradient(145deg, #141d39 0%, #0b1020 52%, #09131b 100%);
-  background-attachment: fixed;
 }
 
 button,
@@ -61,7 +71,7 @@ textarea {
 
 ::selection {
   color: var(--ink);
-  background: #334875;
+  background: #3a3c40;
 }
 
 @media (prefers-reduced-motion: reduce) {

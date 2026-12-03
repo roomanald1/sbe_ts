@@ -46,13 +46,13 @@ import { strategyLabel } from './AutoTraderOrderGrid';
 
 ModuleRegistry.registerModules([ClientSideRowModelModule]);
 const theme = themeQuartz.withParams({
-  accentColor: '#8296ad',
-  backgroundColor: '#0d0f12',
-  borderColor: '#242a31',
-  foregroundColor: '#e7e7e7',
-  headerBackgroundColor: '#11151a',
-  headerTextColor: '#a0a6ad',
-  rowHoverColor: '#141b24',
+  accentColor: 'var(--ink)',
+  backgroundColor: 'var(--surface-deep)',
+  borderColor: 'var(--muted)',
+  foregroundColor: 'var(--ink)',
+  headerBackgroundColor: 'var(--surface-inset)',
+  headerTextColor: 'var(--ink)',
+  rowHoverColor: 'var(--paper)',
 });
 const strategyGridDefaultColDef: ColDef<StrategyWinRateRow> = {
   sortable: true,
@@ -1018,7 +1018,7 @@ export function AutoTraderStrategyPerformanceWidget({
         },
         headerClass: 'strategy-column-strategy-header strategy-group-end',
         cellClass: 'strategy-column-strategy-cell strategy-group-end',
-        cellStyle: { backgroundColor: '#15181d' },
+        cellStyle: { backgroundColor: 'var(--surface-inset)' },
         width: 240,
         minWidth: 170,
         flex: 0,

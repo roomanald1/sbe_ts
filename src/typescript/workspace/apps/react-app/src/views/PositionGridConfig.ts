@@ -3,7 +3,7 @@ import type { PositionGridRow } from './PositionGridTypes';
 
 export const positionsGridTheme = themeQuartz.withParams({
   accentColor: '#8296ad',
-  backgroundColor: '#0d0f12',
+  backgroundColor: 'var(--surface-deep)',
   borderColor: '#242a31',
   foregroundColor: '#e7e7e7',
   headerBackgroundColor: '#11151a',

@@ -577,7 +577,7 @@ impl ScoutUpdateHub {
     }
 }
 
-pub(super) fn strategy_profile_snapshot(
+pub(crate) fn strategy_profile_snapshot(
     snapshot: &serde_json::Value,
     strategy: Strategy,
 ) -> serde_json::Value {
@@ -626,7 +626,22 @@ pub(super) fn strategy_profile_snapshot(
         })
         .map(|(key, value)| (key.clone(), value.clone()))
         .collect::<BTreeMap<_, _>>();
+    let structure_policies = snapshot["structure_policies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|policy| policy["strategy"].as_str() == Some(name))
+        .cloned()
+        .collect::<Vec<_>>();
+    let structure_policy_assessments = snapshot["structure_policy_assessments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|assessment| assessment["strategy"].as_str() == Some(name))
+        .cloned()
+        .collect::<Vec<_>>();
     serde_json::json!({
+        "scoped_strategy": name,
         "profiles": snapshot["profiles"]
             .as_array()
             .into_iter()
@@ -636,6 +651,9 @@ pub(super) fn strategy_profile_snapshot(
             .collect::<Vec<_>>(),
         "scout_parameter_variants": variants,
         "walk_forward_evidence": walk_forward_evidence,
+        "structure_policies": structure_policies,
+        "structure_policy_assessments": structure_policy_assessments,
+        "structure_policy_assessments_truncated": snapshot["structure_policy_assessments_truncated"],
     })
 }
 
@@ -750,7 +768,14 @@ fn merge_profile_snapshots(
 ) -> serde_json::Value {
     let mut profiles = BTreeMap::<String, serde_json::Value>::new();
     let mut variants = BTreeMap::<String, serde_json::Value>::new();
-    for snapshot in previous.into_iter().chain(std::iter::once(&incoming)) {
+    let scoped_strategy = incoming["scoped_strategy"].as_str();
+    let mut structure_policies = BTreeMap::<String, serde_json::Value>::new();
+    let mut structure_policy_assessments = BTreeMap::<String, serde_json::Value>::new();
+    for (snapshot, is_incoming) in previous
+        .into_iter()
+        .map(|snapshot| (snapshot, false))
+        .chain(std::iter::once((&incoming, true)))
+    {
         for profile in snapshot["profiles"].as_array().into_iter().flatten() {
             let key = format!(
                 "{}:{}:{}",
@@ -770,6 +795,45 @@ fn merge_profile_snapshots(
                 variant.clone(),
             );
         }
+        for policy in snapshot["structure_policies"].as_array().into_iter().flatten() {
+            if !is_incoming
+                && scoped_strategy.is_some_and(|strategy| {
+                    policy["strategy"].as_str() == Some(strategy)
+                })
+            {
+                continue;
+            }
+            let key = format!(
+                "{}|{}|{}",
+                policy["profile_id"].as_str().unwrap_or_default(),
+                policy["policy_id"].as_str().unwrap_or_default(),
+                policy["policy_version"].as_u64().unwrap_or_default(),
+            );
+            structure_policies.insert(key, policy.clone());
+        }
+        for assessment in snapshot["structure_policy_assessments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            if !is_incoming
+                && scoped_strategy.is_some_and(|strategy| {
+                    assessment["strategy"].as_str() == Some(strategy)
+                })
+            {
+                continue;
+            }
+            let key = serde_json::to_string(&serde_json::json!([
+                assessment["profile_id"],
+                assessment["profile_version"],
+                assessment["symbol"],
+                assessment["strategy"],
+                assessment["identity"],
+                assessment["action_sha256"],
+            ]))
+            .unwrap_or_default();
+            structure_policy_assessments.insert(key, assessment.clone());
+        }
     }
     let latest_policy_state = |key: &str| {
         incoming
@@ -784,6 +848,12 @@ fn merge_profile_snapshots(
         "scout_parameter_variants": variants.into_values().collect::<Vec<_>>(),
         "exit_protection_policies": latest_policy_state("exit_protection_policies"),
         "exit_policy_assessments": latest_policy_state("exit_policy_assessments"),
+        "structure_policies": structure_policies.into_values().collect::<Vec<_>>(),
+        "structure_policy_assessments": structure_policy_assessments.into_values().collect::<Vec<_>>(),
+        "structure_policy_assessments_truncated": incoming["structure_policy_assessments_truncated"]
+            .as_bool()
+            .or_else(|| previous.and_then(|snapshot| snapshot["structure_policy_assessments_truncated"].as_bool()))
+            .unwrap_or(false),
     })
 }
 
@@ -2931,11 +3001,39 @@ impl ScoutCoordinator {
             &profile_symbols,
             &strategies,
         );
+        drop(state);
+        let decision_snapshot = crate::profiles::get_decision_snapshot(axum::extract::State(
+            self.state.clone(),
+        ))
+        .await
+        .0
+        .snapshot;
+        let structure_policies = decision_snapshot
+            .structure_policies
+            .into_iter()
+            .filter(|policy| {
+                profile_symbols.contains(&policy.symbol)
+                    && strategies.iter().any(|strategy| strategy == &policy.strategy)
+            })
+            .collect::<Vec<_>>();
+        let structure_policy_assessments = decision_snapshot
+            .structure_policy_assessments
+            .into_iter()
+            .filter(|assessment| {
+                profile_symbols.contains(&assessment.symbol)
+                    && strategies
+                        .iter()
+                        .any(|strategy| strategy == &assessment.strategy)
+            })
+            .collect::<Vec<_>>();
         Ok(serde_json::json!({
             "profiles": profiles,
             "scout_parameter_variants": scout_parameter_variants,
             "walk_forward_evidence": walk_forward_evidence,
             "context_walk_forward_coverage": context_walk_forward_coverage,
+            "structure_policies": structure_policies,
+            "structure_policy_assessments": structure_policy_assessments,
+            "structure_policy_assessments_truncated": decision_snapshot.structure_policy_assessments_truncated,
         }))
     }
 
@@ -3378,6 +3476,8 @@ impl ScoutCoordinator {
             active_profiles,
         );
         replay["certificates"] = serde_json::json!(certificates);
+        let exact_coverage_for_action = replay["exactProfileSourceCoverage"].clone();
+        crate::scout_replay::refresh_structure_action_certificates(replay, &exact_coverage_for_action);
         if replay["certificates"]
             .as_array()
             .is_some_and(|certificates| {
@@ -6747,6 +6847,17 @@ mod tests {
         let coordinator =
             ScoutCoordinator::new(service(), "live-momentum=ws://127.0.0.1:1", Router::new())
                 .unwrap();
+        let sfp_parameters = BTreeMap::from([
+            ("minimum_penetration_atr".to_owned(), 0.10),
+            ("maximum_penetration_atr".to_owned(), 0.50),
+            ("reclaim_bars".to_owned(), 3.0),
+            ("post_confirmation_bars".to_owned(), 10.0),
+            ("pivot_left".to_owned(), 2.0),
+            ("pivot_right".to_owned(), 2.0),
+        ]);
+        let sfp_parameters_sha256 = strategy::StructureAttribution::parameters_sha256_for(
+            &sfp_parameters,
+        );
         let request = ScoutCandidateBatch {
             request_id: "stable-receipt-source".into(),
             mode: ScoutWorkMode::Evaluate,
@@ -6763,6 +6874,34 @@ mod tests {
                     "direction":"bearish",
                     "source_insight_event_id":"insights-event-002"
                 }),
+                serde_json::json!({
+                    "test_only_synthetic":true,
+                    "symbol":"BTC-USDT",
+                    "strategy":"live-momentum",
+                    "strategy_candidate":false,
+                    "direction":"bullish",
+                    "market_regime":"trend",
+                    "source_insight_event_id":"TEST_ONLY_SYNTHETIC:insights-event-rev-sfp-003",
+                    "structure_attribution":{
+                        "schema_version":"structure_attribution:v1",
+                        "catalogue_id":"REV-SFP",
+                        "detector_id":"REV-SFP:v1",
+                        "detector_version":"REV-SFP:v1",
+                        "variant_id":"default",
+                        "parameters_sha256":sfp_parameters_sha256,
+                        "parameters":sfp_parameters,
+                        "opportunity_cluster_id":"test-only-synthetic-cluster-003",
+                        "arm_role":"context",
+                        "context":{
+                            "timeframe":"60000ms","direction":"bullish",
+                            "market_regime":"trend","horizon_seconds":300,
+                            "level":100.0,"sweep_extreme":99.0,"target_level":102.0,
+                            "atr_at_sweep":2.0,"penetration_atr":0.2,
+                            "occurred_at_ms":10,"detected_at_ms":20,
+                            "confirmed_at_ms":30,"expiry_at_ms":60,"confirmation_bars":1
+                        }
+                    }
+                })
             ],
         };
         let local_canonical_hash = canonical_scout_candidate_batch_payload_hash(&request).unwrap();
@@ -6794,7 +6933,7 @@ mod tests {
                     |row| row.get::<_, Vec<u8>>(0),
                 )
                 .unwrap(),
-            br#"["insights-event-001","insights-event-002"]"#,
+            br#"["insights-event-001","insights-event-002","TEST_ONLY_SYNTHETIC:insights-event-rev-sfp-003"]"#,
             "durable receipt must retain ordered source-event correlation"
         );
         assert_eq!(
@@ -6897,7 +7036,7 @@ mod tests {
                 )
                 .unwrap(),
             (
-                br#"["insights-event-001","insights-event-002"]"#.to_vec(),
+                br#"["insights-event-001","insights-event-002","TEST_ONLY_SYNTHETIC:insights-event-rev-sfp-003"]"#.to_vec(),
                 serde_json::to_vec(&request.signals).unwrap()
             ),
             "acknowledgement retains source IDs and exact signals until receipt TTL"
@@ -7320,14 +7459,63 @@ mod tests {
                 "profile-1|regime:trend|direction:short|horizon:strategy_exit_unconditioned":{"evidenceContractVersion":2},
                 "profile-2|regime:trend|direction:long|horizon:strategy_exit_unconditioned":{"evidenceContractVersion":3}
             },
-            "scout_parameter_variants":[]
+            "scout_parameter_variants":[],
+            "structure_policies":[
+                {"policy_id":"momentum-policy","policy_version":2,"strategy":"live-momentum"},
+                {"policy_id":"flow-policy","policy_version":1,"strategy":"live-trade-flow"}
+            ],
+            "structure_policy_assessments":[
+                {"evidence_run_id":"momentum-run","strategy":"live-momentum"},
+                {"evidence_run_id":"flow-run","strategy":"live-trade-flow"}
+            ],
+            "structure_policy_assessments_truncated":false
         });
         let scoped = strategy_profile_snapshot(&snapshot, Strategy::LiveMomentum);
+        assert_eq!(scoped["scoped_strategy"], "live-momentum");
         assert_eq!(
             scoped["walk_forward_evidence"].as_object().unwrap().len(),
             1
         );
         assert!(scoped["walk_forward_evidence"][key].is_object());
+        assert_eq!(scoped["structure_policies"].as_array().unwrap().len(), 1);
+        assert_eq!(scoped["structure_policies"][0]["policy_id"], "momentum-policy");
+        assert_eq!(scoped["structure_policy_assessments"].as_array().unwrap().len(), 1);
+        assert_eq!(scoped["structure_policy_assessments"][0]["evidence_run_id"], "momentum-run");
+    }
+
+    #[test]
+    fn merged_strategy_snapshots_replace_only_their_structure_policy_scope() {
+        let previous = serde_json::json!({
+            "profiles":[],"scout_parameter_variants":[],"walk_forward_evidence":{},
+            "structure_policies":[
+                {"policy_id":"old-momentum","policy_version":1,"profile_id":"p1","strategy":"live-momentum"},
+                {"policy_id":"flow-policy","policy_version":1,"profile_id":"p2","strategy":"live-trade-flow"}
+            ],
+            "structure_policy_assessments":[
+                {"evidence_run_id":"old-momentum-run","profile_id":"p1","profile_version":1,"symbol":"BTC-USDT","strategy":"live-momentum","identity":{"catalogue_id":"REV-SFP"},"action_sha256":"sha256:old"},
+                {"evidence_run_id":"flow-run","profile_id":"p2","profile_version":1,"symbol":"BTC-USDT","strategy":"live-trade-flow","identity":{"catalogue_id":"REV-SFP"},"action_sha256":"sha256:flow"}
+            ],
+            "structure_policy_assessments_truncated":false
+        });
+        let incoming = serde_json::json!({
+            "scoped_strategy":"live-momentum",
+            "profiles":[],"scout_parameter_variants":[],"walk_forward_evidence":{},
+            "structure_policies":[
+                {"policy_id":"new-momentum","policy_version":2,"profile_id":"p1","strategy":"live-momentum"}
+            ],
+            "structure_policy_assessments":[],
+            "structure_policy_assessments_truncated":false
+        });
+        let merged = merge_profile_snapshots(Some(&previous), incoming);
+        let policies = merged["structure_policies"].as_array().unwrap();
+        assert_eq!(policies.len(), 2);
+        assert!(policies.iter().any(|policy| policy["policy_id"] == "new-momentum"));
+        assert!(policies.iter().any(|policy| policy["policy_id"] == "flow-policy"));
+        assert!(!policies.iter().any(|policy| policy["policy_id"] == "old-momentum"));
+        let assessments = merged["structure_policy_assessments"].as_array().unwrap();
+        assert_eq!(assessments.len(), 1);
+        assert_eq!(assessments[0]["evidence_run_id"], "flow-run");
+        assert!(merged.get("scoped_strategy").is_none());
     }
 
     #[tokio::test]
@@ -8290,6 +8478,9 @@ mod tests {
         assert_eq!(profiles[0]["strategy"], "live-momentum");
         assert_eq!(profiles[0]["version"], 0);
         assert!(profiles[0]["parameters"].is_object());
+        assert!(snapshot["structure_policies"].as_array().unwrap().is_empty());
+        assert!(snapshot["structure_policy_assessments"].as_array().unwrap().is_empty());
+        assert_eq!(snapshot["structure_policy_assessments_truncated"], false);
     }
 
     #[test]

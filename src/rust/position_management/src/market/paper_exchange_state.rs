@@ -112,6 +112,7 @@ struct PaperExchangeFillEvidence {
     source_cursor: Option<u64>,
     request_fingerprint: Option<String>,
     execution_id: Option<String>,
+    recorded_at_utc_ms: Option<u64>,
     source_quantity: Option<f64>,
     source_price: Option<f64>,
     complete: Option<bool>,

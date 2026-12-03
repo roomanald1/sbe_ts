@@ -739,7 +739,19 @@ async fn cache_learning_snapshot(
         .as_array()
         .cloned()
         .unwrap_or_default();
-    if profiles.len() > 100_000 || variants.len() > 100_000 {
+    let structure_policies = snapshot["structure_policies"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let structure_policy_assessments = snapshot["structure_policy_assessments"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    if profiles.len() > 100_000
+        || variants.len() > 100_000
+        || structure_policies.len() > 2_048
+        || structure_policy_assessments.len() > 2_048
+    {
         return Err((
             StatusCode::PAYLOAD_TOO_LARGE,
             "Learning snapshot exceeds cache limits".into(),
@@ -748,6 +760,8 @@ async fn cache_learning_snapshot(
     let symbols = profiles
         .iter()
         .chain(variants.iter())
+        .chain(structure_policies.iter())
+        .chain(structure_policy_assessments.iter())
         .filter_map(|value| value["symbol"].as_str())
         .map(str::to_owned)
         .chain(
@@ -765,10 +779,15 @@ async fn cache_learning_snapshot(
     let mut cache = service.live_profile_snapshot_cache.lock().await;
     cache.clear();
     for symbol in symbols {
+        let structure_policy_scope =
+            structure_policy_snapshot_for_symbol(&snapshot, &symbol);
         let scoped = serde_json::json!({
             "profiles": profiles.iter().filter(|profile| profile["symbol"].as_str() == Some(symbol.as_str())).cloned().collect::<Vec<_>>(),
             "scout_parameter_variants": variants.iter().filter(|variant| variant["symbol"].as_str() == Some(symbol.as_str())).cloned().collect::<Vec<_>>(),
             "walk_forward_evidence": snapshot["walk_forward_evidence"].as_object().into_iter().flat_map(|evidence| evidence.iter()).filter(|(key, _)| key.starts_with(&format!("{symbol}|"))).map(|(key, value)| (key.clone(), value.clone())).collect::<BTreeMap<_, _>>(),
+            "structure_policies": structure_policy_scope["structure_policies"],
+            "structure_policy_assessments": structure_policy_scope["structure_policy_assessments"],
+            "structure_policy_assessments_truncated": structure_policy_scope["structure_policy_assessments_truncated"],
         });
         cache.insert(symbol, (now, scoped));
     }
@@ -2369,10 +2388,21 @@ async fn cached_learning_profile_snapshot(service: &ServiceState) -> serde_json:
     cache.retain(|_, (updated_at, _)| {
         now.duration_since(*updated_at) < std::time::Duration::from_secs(24 * 60 * 60)
     });
+    merge_cached_learning_profile_snapshots(
+        cache.values().map(|(_, snapshot)| snapshot),
+    )
+}
+
+fn merge_cached_learning_profile_snapshots<'a>(
+    snapshots: impl IntoIterator<Item = &'a serde_json::Value>,
+) -> serde_json::Value {
     let mut profiles = BTreeMap::<String, serde_json::Value>::new();
     let mut variants = BTreeMap::<String, serde_json::Value>::new();
     let mut walk_forward_evidence = BTreeMap::<String, serde_json::Value>::new();
-    for (_, snapshot) in cache.values() {
+    let mut structure_policies = BTreeMap::<String, serde_json::Value>::new();
+    let mut structure_policy_assessments = BTreeMap::<String, serde_json::Value>::new();
+    let mut structure_policy_assessments_truncated = false;
+    for snapshot in snapshots {
         for profile in snapshot["profiles"].as_array().into_iter().flatten() {
             let key = format!(
                 "{}:{}:{}",
@@ -2397,12 +2427,111 @@ async fn cached_learning_profile_snapshot(service: &ServiceState) -> serde_json:
         {
             walk_forward_evidence.insert(key.clone(), evidence.clone());
         }
+        for policy in snapshot["structure_policies"].as_array().into_iter().flatten() {
+            let key = format!(
+                "{}|{}|{}",
+                policy["profile_id"].as_str().unwrap_or_default(),
+                policy["policy_id"].as_str().unwrap_or_default(),
+                policy["policy_version"].as_u64().unwrap_or_default(),
+            );
+            structure_policies.insert(key, policy.clone());
+        }
+        for assessment in snapshot["structure_policy_assessments"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let key = serde_json::to_string(&serde_json::json!([
+                assessment["profile_id"],
+                assessment["profile_version"],
+                assessment["symbol"],
+                assessment["strategy"],
+                assessment["identity"],
+                assessment["action_sha256"],
+            ]))
+            .unwrap_or_default();
+            structure_policy_assessments.insert(key, assessment.clone());
+        }
+        structure_policy_assessments_truncated |=
+            snapshot["structure_policy_assessments_truncated"] == true;
     }
     serde_json::json!({
         "profiles": profiles.into_values().collect::<Vec<_>>(),
         "scout_parameter_variants": variants.into_values().collect::<Vec<_>>(),
         "walk_forward_evidence": walk_forward_evidence,
+        "structure_policies": structure_policies.into_values().collect::<Vec<_>>(),
+        "structure_policy_assessments": structure_policy_assessments.into_values().collect::<Vec<_>>(),
+        "structure_policy_assessments_truncated": structure_policy_assessments_truncated,
     })
+}
+
+fn structure_policy_snapshot_for_symbol(
+    snapshot: &serde_json::Value,
+    symbol: &str,
+) -> serde_json::Value {
+    let structure_policies = snapshot["structure_policies"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|policy| policy["symbol"].as_str() == Some(symbol))
+        .cloned()
+        .collect::<Vec<_>>();
+    let structure_policy_assessments = snapshot["structure_policy_assessments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|assessment| assessment["symbol"].as_str() == Some(symbol))
+        .cloned()
+        .collect::<Vec<_>>();
+    serde_json::json!({
+        "structure_policies": structure_policies,
+        "structure_policy_assessments": structure_policy_assessments,
+        "structure_policy_assessments_truncated": snapshot["structure_policy_assessments_truncated"] == true,
+    })
+}
+
+#[cfg(test)]
+mod learning_structure_policy_snapshot_tests {
+    use super::{merge_cached_learning_profile_snapshots, structure_policy_snapshot_for_symbol};
+    use serde_json::json;
+
+    #[test]
+    fn scopes_structure_policy_and_assessment_to_exact_symbol() {
+        let snapshot = json!({
+            "structure_policies":[
+                {"symbol":"BTC-USDT","policy_id":"btc","policy_version":2},
+                {"symbol":"ETH-USDT","policy_id":"eth","policy_version":1}
+            ],
+            "structure_policy_assessments":[
+                {"symbol":"BTC-USDT","evidence_run_id":"btc-run"},
+                {"symbol":"ETH-USDT","evidence_run_id":"eth-run"}
+            ],
+            "structure_policy_assessments_truncated":false
+        });
+        let scoped = structure_policy_snapshot_for_symbol(&snapshot, "BTC-USDT");
+        assert_eq!(scoped["structure_policies"].as_array().unwrap().len(), 1);
+        assert_eq!(scoped["structure_policies"][0]["policy_id"], "btc");
+        assert_eq!(scoped["structure_policy_assessments"].as_array().unwrap().len(), 1);
+        assert_eq!(scoped["structure_policy_assessments"][0]["evidence_run_id"], "btc-run");
+    }
+
+    #[test]
+    fn cached_strategy_symbols_retain_policy_publication_and_assessments() {
+        let btc = json!({
+            "structure_policies":[{"symbol":"BTC-USDT","profile_id":"p1","policy_id":"btc","policy_version":2}],
+            "structure_policy_assessments":[{"symbol":"BTC-USDT","profile_id":"p1","evidence_run_id":"btc-run"}],
+            "structure_policy_assessments_truncated":false
+        });
+        let eth = json!({
+            "structure_policies":[{"symbol":"ETH-USDT","profile_id":"p2","policy_id":"eth","policy_version":1}],
+            "structure_policy_assessments":[{"symbol":"ETH-USDT","profile_id":"p2","evidence_run_id":"eth-run"}],
+            "structure_policy_assessments_truncated":true
+        });
+        let merged = merge_cached_learning_profile_snapshots([&btc, &eth]);
+        assert_eq!(merged["structure_policies"].as_array().unwrap().len(), 2);
+        assert_eq!(merged["structure_policy_assessments"].as_array().unwrap().len(), 2);
+        assert_eq!(merged["structure_policy_assessments_truncated"], true);
+    }
 }
 
 async fn receive_live_scout_inputs(
@@ -2488,10 +2617,14 @@ async fn receive_live_scout_inputs(
             .unwrap_or_default();
         let mut cache = service.live_profile_snapshot_cache.lock().await;
         for symbol in missing {
+            let structure_policy_scope = structure_policy_snapshot_for_symbol(&response, &symbol);
             let scoped = serde_json::json!({
                 "profiles": profiles.iter().filter(|profile| profile["symbol"].as_str() == Some(symbol.as_str())).cloned().collect::<Vec<_>>(),
                 "scout_parameter_variants": variants.iter().filter(|variant| variant["symbol"].as_str() == Some(symbol.as_str())).cloned().collect::<Vec<_>>(),
                 "walk_forward_evidence": evidence.iter().filter(|(key, _)| key.starts_with(&format!("{symbol}|"))).map(|(key, value)| (key.clone(), value.clone())).collect::<BTreeMap<_, _>>(),
+                "structure_policies": structure_policy_scope["structure_policies"],
+                "structure_policy_assessments": structure_policy_scope["structure_policy_assessments"],
+                "structure_policy_assessments_truncated": structure_policy_scope["structure_policy_assessments_truncated"],
             });
             if cache.len() >= 512 && !cache.contains_key(&symbol) {
                 if let Some(oldest) = cache
@@ -2506,6 +2639,19 @@ async fn receive_live_scout_inputs(
         }
     }
     let snapshot = cached_learning_profile_snapshot(&service).await;
+    let structure_policies = snapshot["structure_policies"]
+        .as_array()
+        .map(|_| serde_json::from_value::<Vec<strategies::LearnedStructurePolicy>>(
+            snapshot["structure_policies"].clone(),
+        ))
+        .transpose()
+        .map_err(|error| {
+            (
+                StatusCode::BAD_GATEWAY,
+                format!("invalid Learning structure policy snapshot: {error}"),
+            )
+        })?
+        .unwrap_or_default();
     let mut profiles = Vec::new();
     for profile in snapshot
         .get("profiles")
@@ -2608,6 +2754,7 @@ async fn receive_live_scout_inputs(
             generate_live_candidates(Json(LiveScoutCandidatesRequest {
                 signals: signals.clone(),
                 profiles: profile_batch.to_vec(),
+                structure_policies: structure_policies.clone(),
             }))
             .await?
             .0,
@@ -3411,10 +3558,14 @@ async fn receive_dated_carry_scout_inputs(
             .unwrap_or_default();
         let mut cache = service.live_profile_snapshot_cache.lock().await;
         for symbol in missing {
+            let structure_policy_scope = structure_policy_snapshot_for_symbol(&response, &symbol);
             let scoped = serde_json::json!({
                 "profiles": profiles.iter().filter(|profile| profile["symbol"].as_str() == Some(symbol.as_str())).cloned().collect::<Vec<_>>(),
                 "scout_parameter_variants": variants.iter().filter(|variant| variant["symbol"].as_str() == Some(symbol.as_str())).cloned().collect::<Vec<_>>(),
                 "walk_forward_evidence": evidence.iter().filter(|(key, _)| key.starts_with(&format!("{symbol}|"))).map(|(key, value)| (key.clone(), value.clone())).collect::<BTreeMap<_, _>>(),
+                "structure_policies": structure_policy_scope["structure_policies"],
+                "structure_policy_assessments": structure_policy_scope["structure_policy_assessments"],
+                "structure_policy_assessments_truncated": structure_policy_scope["structure_policy_assessments_truncated"],
             });
             if cache.len() >= 512 && !cache.contains_key(&symbol) {
                 if let Some(oldest) = cache

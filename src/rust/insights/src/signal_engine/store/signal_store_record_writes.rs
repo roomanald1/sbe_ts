@@ -769,6 +769,8 @@ mod structure_identity_checkpoint_tests {
             version: 1,
             symbol: "BTC-USDT".into(),
             watermark: 1,
+            closed_bar_epoch: Some(1),
+            closed_bar_cursor: Some(1),
             occurrences: vec![mint_structure_occurrence_identity("REV-2BAR:v1").unwrap()],
         }
     }

@@ -208,6 +208,7 @@ async fn execute_vwap_child(
             paper_exchange_source_cursor: source_evidence.source_cursor,
             paper_exchange_request_fingerprint: source_evidence.request_fingerprint,
             paper_exchange_execution_id: source_evidence.execution_id,
+            paper_exchange_recorded_at_utc_ms: source_evidence.recorded_at_utc_ms,
             paper_exchange_source_quantity: source_evidence.source_quantity,
             paper_exchange_source_price: source_evidence.source_price,
             paper_exchange_source_complete: source_evidence.complete,
@@ -229,6 +230,7 @@ async fn execute_vwap_child(
             client_order_id: Some(parent_order_id.to_owned()),
             lifecycle: lifecycle.cloned(),
             action_arm_lineage: None,
+            action_fill_cashflow_evidence: None,
             fee: -qty * execution_price * fee_rate.abs(),
             fee_known: true,
             fee_currency: symbol

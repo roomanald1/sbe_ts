@@ -149,6 +149,10 @@ struct Settings {
     learned_exit_protection_policies: BTreeMap<String, strategy::LearnedExitProtectionPolicy>,
     #[serde(default)]
     learned_structure_policies: BTreeMap<String, strategy::LearnedStructurePolicy>,
+    /// Explicit consumer capability available only to isolated unit tests.
+    #[cfg(test)]
+    #[serde(skip)]
+    test_only_structure_policy_token: Option<String>,
     /// Read-only exit candidate assessments are retained separately from
     /// validated policies and never drive an entry or position update.
     #[serde(default)]
@@ -478,6 +482,8 @@ impl Default for Settings {
             learned_profiles: BTreeMap::new(),
             learned_exit_protection_policies: BTreeMap::new(),
             learned_structure_policies: BTreeMap::new(),
+            #[cfg(test)]
+            test_only_structure_policy_token: None,
             learned_exit_policy_assessments: BTreeMap::new(),
             learned_walk_forward_evidence: BTreeMap::new(),
             learned_context_thresholds: BTreeMap::new(),

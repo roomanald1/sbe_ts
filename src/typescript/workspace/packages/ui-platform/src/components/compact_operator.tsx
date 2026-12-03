@@ -139,8 +139,8 @@ export function InlineNetPnlBar({
               currentValue === undefined
                 ? undefined
                 : currentValue >= 0
-                  ? '#35c49a'
-                  : '#ef7180',
+                  ? 'var(--green)'
+                  : 'var(--coral)',
           }}
         >
           {currentLabel}
@@ -166,7 +166,8 @@ export function InlineNetPnlBar({
               top: 0,
               height: '100%',
               borderRadius: 8,
-              backgroundColor: currentValue >= 0 ? '#35c49a' : '#ef7180',
+              backgroundColor:
+                currentValue >= 0 ? 'var(--green)' : 'var(--coral)',
               opacity: 0.9,
               zIndex: 0,
             }}

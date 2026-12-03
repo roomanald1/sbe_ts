@@ -54,6 +54,10 @@ pub struct LiveScoutProfile {
 pub struct LiveScoutCandidatesRequest {
     pub signals: Vec<serde_json::Value>,
     pub profiles: Vec<LiveScoutProfile>,
+    /// Exact-context validated structure policies published by Learning.
+    /// Older callers omit this field and retain baseline behavior.
+    #[serde(default)]
+    pub structure_policies: Vec<strategies::LearnedStructurePolicy>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

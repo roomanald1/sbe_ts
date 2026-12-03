@@ -2,6 +2,124 @@
 mod tests {
     use super::*;
 
+    // Synthetic integration fixture only; its TEST_ONLY token is never a
+    // Learning certificate or an empirical result.
+    fn test_only_sfp_policy() -> strategies::LearnedStructurePolicy {
+        let parameters = BTreeMap::from([
+            ("lookback_bars".to_owned(), 20.0),
+            ("penetration_atr".to_owned(), 0.2),
+        ]);
+        let parameters_sha256 = strategies::StructureAttribution::parameters_sha256_for(&parameters);
+        let context = strategies::StructureAttributionContext {
+            timeframe: Some("1m".into()),
+            direction: Some("bullish".into()),
+            market_regime: Some("range".into()),
+            horizon_seconds: Some(300),
+            level: Some(100.0),
+            sweep_extreme: Some(99.0),
+            target_level: Some(105.0),
+            atr_at_sweep: Some(1.0),
+            atr_at_structure: None,
+            penetration_atr: Some(0.2),
+            retest_tolerance_atr: None,
+            occurred_at_ms: Some(900_000),
+            detected_at_ms: Some(950_000),
+            confirmed_at_ms: Some(1_000_000),
+            expiry_at_ms: Some(1_060_000),
+            confirmation_bars: Some(1),
+            attempt_number: None,
+            trend_swing_occurrence_at_ms: None,
+            trend_swing_confirmation_at_ms: None,
+            countertrend_close_at_ms: None,
+            scout_arm_evidence: None,
+        };
+        let action = strategies::StructurePolicyAction {
+            schema_version: 1,
+            entry_timing: "confirmation_close".into(),
+            entry_buffer_atr: None,
+            stop_anchor: "sweep_extreme_plus_atr_buffer".into(),
+            stop_buffer_atr: 0.1,
+            target_anchor: "confirmed_opposing_swing".into(),
+            trailing_activation_percent: None,
+            trailing_distance_percent: None,
+        };
+        strategies::LearnedStructurePolicy {
+            policy_id: "TEST_ONLY_sfp-policy".into(),
+            policy_version: 1,
+            policy_hash: format!("sha256:{}", "c".repeat(64)),
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            profile_id: "test-profile".into(),
+            profile_version: 1,
+            direction: Some("long".into()),
+            market_regime: Some("range".into()),
+            timeframe: Some("1m".into()),
+            horizon_seconds: Some(300),
+            identity: strategies::StructurePolicyIdentity {
+                schema_version: strategies::StructurePolicyIdentity::SCHEMA_VERSION.into(),
+                catalogue_id: "REV-SFP".into(),
+                detector_id: "REV-SFP:v1".into(),
+                detector_version: "REV-SFP:v1".into(),
+                variant_id: "reclaim-close".into(),
+                parameters_sha256,
+                parameters: Some(parameters),
+                context: Some(context.policy_scope()),
+            },
+            action_sha256: Some(action.sha256()),
+            action: Some(action),
+            source_evidence_run_id: Some("TEST_ONLY_mechanism-run".into()),
+            source_certificate_id: "TEST_ONLY_mechanism-token".into(),
+            source_certificate_hash: format!("sha256:{}", "d".repeat(64)),
+            synthetic_evidence: true,
+            test_only_token: Some("TEST_ONLY_mechanism-token".into()),
+            source_event_ids: vec!["TEST_ONLY_source-event".into()],
+            publication_eligible: true,
+            blockers: Vec::new(),
+            as_of_ms: 1_000_000,
+        }
+    }
+
+    fn test_only_sfp_attribution() -> strategies::StructureAttribution {
+        let parameters = BTreeMap::from([
+            ("lookback_bars".to_owned(), 20.0),
+            ("penetration_atr".to_owned(), 0.2),
+        ]);
+        strategies::StructureAttribution {
+            schema_version: strategies::StructureAttribution::SCHEMA_VERSION.into(),
+            catalogue_id: "REV-SFP".into(),
+            detector_id: "REV-SFP:v1".into(),
+            detector_version: "REV-SFP:v1".into(),
+            variant_id: "reclaim-close".into(),
+            parameters_sha256: strategies::StructureAttribution::parameters_sha256_for(&parameters),
+            parameters: Some(parameters),
+            opportunity_cluster_id: "TEST_ONLY_sfp-cluster".into(),
+            arm_role: "context".into(),
+            context: Some(strategies::StructureAttributionContext {
+                timeframe: Some("1m".into()),
+                direction: Some("bullish".into()),
+                market_regime: Some("range".into()),
+                horizon_seconds: Some(300),
+                level: Some(100.0),
+                sweep_extreme: Some(99.0),
+                target_level: Some(105.0),
+                atr_at_sweep: Some(1.0),
+                atr_at_structure: None,
+                penetration_atr: Some(0.2),
+                retest_tolerance_atr: None,
+                occurred_at_ms: Some(900_000),
+                detected_at_ms: Some(950_000),
+                confirmed_at_ms: Some(1_000_000),
+                expiry_at_ms: Some(1_060_000),
+                confirmation_bars: Some(1),
+                attempt_number: None,
+                trend_swing_occurrence_at_ms: None,
+                trend_swing_confirmation_at_ms: None,
+                countertrend_close_at_ms: None,
+                scout_arm_evidence: None,
+            }),
+        }
+    }
+
     #[test]
     fn auto_trader_profiles_fill_missing_live_learning_profiles() {
         let snapshot = serde_json::json!({
@@ -105,6 +223,7 @@ mod tests {
                 profile_version: None,
                 market_regime: None,
             }],
+            structure_policies: Vec::new(),
         }))
         .await
         .unwrap();
@@ -113,6 +232,61 @@ mod tests {
         assert_eq!(candidates[0]["strategy"], "live-momentum");
         assert_eq!(candidates[0]["structure_attribution"]["catalogue_id"], "REV-SFP");
         assert_eq!(candidates[0]["structure_evidence_disposition"], "incomplete");
+    }
+
+    #[tokio::test]
+    async fn live_strategy_candidate_rejects_test_only_structure_policy() {
+        let strategy = strategies::Strategy::LiveMomentum;
+        let parameters = strategy
+            .parameter_specs()
+            .into_iter()
+            .map(|spec| (spec.key.as_str().to_owned(), spec.default))
+            .collect::<BTreeMap<_, _>>();
+        let source = serde_json::json!({
+            "symbol":"BTC-USDT", "direction":"neutral", "market_regime":"range",
+            "timestamp":1_000_000, "score":0.5, "strength":0.5,
+            "synthetic":true,"test_only_mechanism":true,
+            "structure_attribution":test_only_sfp_attribution(),
+            "components":{
+                "momentum_by_window":[{"window_seconds":10,"value":0.01}],
+                "trend_volatility_units_by_window":[{"window_seconds":300,"value":0.5}]
+            }
+        });
+        let mut policy = test_only_sfp_policy();
+        assert!(!policy.is_publishable(), "synthetic test policy is never operationally publishable");
+        let request = LiveScoutCandidatesRequest {
+            signals: vec![source.clone()],
+            profiles: vec![LiveScoutProfile {
+                symbol: "BTC-USDT".into(),
+                strategy: "live-momentum".into(),
+                parameters: parameters.clone(),
+                profile_id: Some("test-profile".into()),
+                profile_version: Some(1),
+                market_regime: Some("range".into()),
+            }],
+            structure_policies: vec![policy.clone()],
+        };
+        let Json(candidates) = generate_live_candidates(Json(request)).await.unwrap();
+        assert_eq!(candidates.len(), 1);
+        assert!(candidates[0].get("structure_policy_reference").is_none());
+
+        policy.identity.variant_id = "mismatched-variant".into();
+        let Json(mismatched) = generate_live_candidates(Json(LiveScoutCandidatesRequest {
+            signals: vec![source],
+            profiles: vec![LiveScoutProfile {
+                symbol: "BTC-USDT".into(),
+                strategy: "live-momentum".into(),
+                parameters,
+                profile_id: Some("test-profile".into()),
+                profile_version: Some(1),
+                market_regime: Some("range".into()),
+            }],
+            structure_policies: vec![policy],
+        }))
+        .await
+        .unwrap();
+        assert_eq!(mismatched.len(), 1);
+        assert!(mismatched[0].get("structure_policy_reference").is_none());
     }
 
     #[tokio::test]
@@ -127,6 +301,7 @@ mod tests {
                 profile_version: None,
                 market_regime: None,
             }],
+            structure_policies: Vec::new(),
         };
         let result = generate_live_candidates(Json(request)).await;
         assert!(matches!(result, Err((StatusCode::BAD_REQUEST, _))));

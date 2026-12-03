@@ -114,6 +114,195 @@ export type CandleViewport = {
   minPrice: number;
   maxPrice: number;
 };
+
+/** SignalSnapshot structure projections. Optional identity stays unknown when absent. */
+export type StructureReversalSource = {
+  detector_id: string;
+  result: string;
+  direction: string | null;
+  timeframe_ms: number;
+  availability: string;
+  observed_at_ms: number | null;
+  level: number | null;
+  sweep_extreme: number | null;
+  target_level: number | null;
+  occurred_at_ms: number | null;
+  detected_at_ms: number | null;
+  confirmed_at_ms: number | null;
+  expiry_at_ms: number | null;
+  opportunity_cluster_id?: string | null;
+  catalogue_id?: string | null;
+  opportunity_identity_version?: number | null;
+  detector_version?: string | null;
+  variant_id?: string | null;
+  parameters_sha256?: string | null;
+};
+export type StructureContinuationSource = {
+  detector_id: string;
+  result: string;
+  direction: string | null;
+  timeframe_ms: number;
+  availability: string;
+  observed_at_ms: number | null;
+  boundary_level: number | null;
+  breakout_at_ms: number | null;
+  retest_at_ms: number | null;
+  expiry_at_ms: number | null;
+  opportunity_cluster_id?: string | null;
+  catalogue_id?: string | null;
+  opportunity_identity_version?: number | null;
+  detector_version?: string | null;
+  variant_id?: string | null;
+  parameters_sha256?: string | null;
+};
+export type StructureOccurrenceOverlay = {
+  detectorId: string;
+  sourceResult: string;
+  direction: string | null;
+  timeframeMs: number;
+  availability: string;
+  lifecycle: 'unknown';
+  lineage: {
+    status: 'known' | 'unknown';
+    opportunityClusterId?: string;
+    catalogueId?: string;
+    identityVersion?: number;
+    detectorVersion?: string;
+    variantId?: string;
+    parametersSha256?: string;
+  };
+  points: Array<{ timeMs: number; price: number; role: string }>;
+  occurrenceTimeMs?: number;
+  detectedAtMs?: number;
+  decisionTimeMs?: number;
+  observedAtMs?: number;
+  expiryTimeMs?: number;
+};
+
+export function projectStructureOccurrences(
+  reversals: StructureReversalSource[] = [],
+  continuations: StructureContinuationSource[] = [],
+): StructureOccurrenceOverlay[] {
+  const lineage = (
+    source: StructureReversalSource | StructureContinuationSource,
+  ) => {
+    const fields = {
+      opportunityClusterId: source.opportunity_cluster_id ?? undefined,
+      catalogueId: source.catalogue_id ?? undefined,
+      identityVersion: source.opportunity_identity_version ?? undefined,
+      detectorVersion: source.detector_version ?? undefined,
+      variantId: source.variant_id ?? undefined,
+      parametersSha256: source.parameters_sha256 ?? undefined,
+    };
+    const known = Boolean(
+      fields.opportunityClusterId &&
+        fields.catalogueId &&
+        fields.identityVersion !== undefined &&
+        fields.detectorVersion &&
+        fields.variantId &&
+        fields.parametersSha256,
+    );
+    return {
+      status: known ? ('known' as const) : ('unknown' as const),
+      ...fields,
+    };
+  };
+  const projected: StructureOccurrenceOverlay[] = [];
+  for (const source of reversals.slice(0, 64)) {
+    // Only REV-SFP currently supplies price geometry; candle-pattern hypotheses
+    // do not provide a source price and must not be plotted at a synthetic level.
+    if (source.detector_id !== 'REV-SFP:v1') continue;
+    const time = source.occurred_at_ms;
+    const points =
+      time == null
+        ? []
+        : [
+            ...(source.level == null
+              ? []
+              : [{ timeMs: time, price: source.level, role: 'level' }]),
+            ...(source.sweep_extreme == null
+              ? []
+              : [
+                  {
+                    timeMs: time,
+                    price: source.sweep_extreme,
+                    role: 'sweep-extreme',
+                  },
+                ]),
+            ...(source.target_level == null
+              ? []
+              : [{ timeMs: time, price: source.target_level, role: 'target' }]),
+          ];
+    if (points.length === 0) continue;
+    projected.push({
+      detectorId: source.detector_id,
+      sourceResult: source.result,
+      direction: source.direction,
+      timeframeMs: source.timeframe_ms,
+      availability: source.availability,
+      lifecycle: 'unknown',
+      lineage: lineage(source),
+      points,
+      ...(source.occurred_at_ms == null
+        ? {}
+        : { occurrenceTimeMs: source.occurred_at_ms }),
+      ...(source.detected_at_ms == null
+        ? {}
+        : { detectedAtMs: source.detected_at_ms }),
+      ...(source.confirmed_at_ms == null
+        ? {}
+        : { decisionTimeMs: source.confirmed_at_ms }),
+      ...(source.observed_at_ms == null
+        ? {}
+        : { observedAtMs: source.observed_at_ms }),
+      ...(source.expiry_at_ms == null
+        ? {}
+        : { expiryTimeMs: source.expiry_at_ms }),
+    });
+  }
+  for (const source of continuations.slice(0, 64)) {
+    if (source.detector_id !== 'CONT-BP:v1' || source.boundary_level == null)
+      continue;
+    const points = [
+      ...(source.breakout_at_ms == null
+        ? []
+        : [
+            {
+              timeMs: source.breakout_at_ms,
+              price: source.boundary_level,
+              role: 'breakout',
+            },
+          ]),
+      ...(source.retest_at_ms == null
+        ? []
+        : [
+            {
+              timeMs: source.retest_at_ms,
+              price: source.boundary_level,
+              role: 'retest',
+            },
+          ]),
+    ];
+    if (points.length === 0) continue;
+    projected.push({
+      detectorId: source.detector_id,
+      sourceResult: source.result,
+      direction: source.direction,
+      timeframeMs: source.timeframe_ms,
+      availability: source.availability,
+      lifecycle: 'unknown',
+      lineage: lineage(source),
+      points,
+      ...(source.observed_at_ms == null
+        ? {}
+        : { observedAtMs: source.observed_at_ms }),
+      ...(source.expiry_at_ms == null
+        ? {}
+        : { expiryTimeMs: source.expiry_at_ms }),
+    });
+  }
+  return projected;
+}
 export type CandlestickChartState = {
   exchange: string;
   instrument: string;
@@ -133,6 +322,7 @@ export type CandlestickChartState = {
   activeTool?: DrawingType;
   snapToOhlc: boolean;
   drawingsVisible: boolean;
+  structureOccurrences: StructureOccurrenceOverlay[];
   undoAvailable: boolean;
   redoAvailable: boolean;
   liveConnected: boolean;
@@ -340,6 +530,7 @@ export class CandlestickChartModel {
       analyses,
       snapToOhlc: false,
       drawingsVisible: config.drawingsVisible ?? true,
+      structureOccurrences: [],
       undoAvailable: false,
       redoAvailable: false,
       liveConnected: false,
@@ -348,6 +539,18 @@ export class CandlestickChartModel {
   }
 
   getSnapshot = (): CandlestickChartState => this.state$.value;
+
+  setStructureProjections(
+    symbol: string,
+    reversals: StructureReversalSource[],
+    continuations: StructureContinuationSource[],
+  ): void {
+    this.patch({
+      structureOccurrences: sameInstrument(symbol, this.state$.value.instrument)
+        ? projectStructureOccurrences(reversals, continuations)
+        : [],
+    });
+  }
   subscribe = (notify: () => void): (() => void) => {
     const sub = this.state$.subscribe(notify);
     return () => sub.unsubscribe();

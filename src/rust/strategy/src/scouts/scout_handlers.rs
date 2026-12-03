@@ -4252,7 +4252,7 @@ async fn generate_live_candidates(
                 }
                 _ => None,
             };
-            let structure_policy_reference = match source.get("structure_policy_reference") {
+            let explicit_structure_policy_reference = match source.get("structure_policy_reference") {
                 Some(value) if !value.is_null() => {
                     let reference: strategies::StructurePolicyReference =
                         serde_json::from_value(value.clone()).map_err(|_| {
@@ -4322,6 +4322,18 @@ async fn generate_live_candidates(
                 );
                 if enters {
                     let mut candidate = configured.clone();
+                    let structure_policy_reference = explicit_structure_policy_reference
+                        .clone()
+                        .or_else(|| {
+                            structure_attribution.as_ref().and_then(|attribution| {
+                                live_structure_policy_reference(
+                                    &request.structure_policies,
+                                    profile,
+                                    direction,
+                                    attribution,
+                                )
+                            })
+                        });
                     // The input signal has no strategy attribution. The downstream plan
                     // receiver needs the profile owner on the serialized candidate.
                     candidate["strategy"] = serde_json::json!(profile.strategy);
@@ -4360,6 +4372,10 @@ async fn generate_live_candidates(
                         "score": source_score * side,
                         "direction_source": "strategy_insight"
                     });
+                    if let Some(reference) = &structure_policy_reference {
+                        candidate["strategy_decision"]["structure_policy_reference"] =
+                            serde_json::to_value(reference).unwrap_or(serde_json::Value::Null);
+                    }
                     passing.push(candidate);
                 }
             }
@@ -4377,6 +4393,58 @@ async fn generate_live_candidates(
         }
     }
     Ok(Json(candidates))
+}
+
+fn normalized_structure_policy_direction(value: &str) -> Option<&'static str> {
+    match value {
+        "bullish" | "long" => Some("long"),
+        "bearish" | "short" => Some("short"),
+        _ => None,
+    }
+}
+
+fn live_structure_policy_reference(
+    policies: &[strategies::LearnedStructurePolicy],
+    profile: &LiveScoutProfile,
+    direction: &str,
+    attribution: &strategies::StructureAttribution,
+) -> Option<strategies::StructurePolicyReference> {
+    if !attribution.is_valid() || !attribution.has_verified_parameters() {
+        return None;
+    }
+    let source_context = attribution.context.as_ref()?;
+    let source_scope = source_context.policy_scope();
+    let direction = normalized_structure_policy_direction(direction)?;
+    policies
+        .iter()
+        .find(|policy| {
+            let policy_direction = policy
+                .direction
+                .as_deref()
+                .and_then(normalized_structure_policy_direction);
+            policy.is_publishable()
+                && policy.symbol == profile.symbol
+                && policy.strategy == profile.strategy
+                && profile.profile_id.as_deref() == Some(policy.profile_id.as_str())
+                && profile.profile_version == Some(policy.profile_version)
+                && policy.direction.as_deref().is_none_or(|_| policy_direction == Some(direction))
+                && policy.market_regime.as_deref() == source_context.market_regime.as_deref()
+                && policy.timeframe.as_deref() == source_context.timeframe.as_deref()
+                && policy.horizon_seconds == source_context.horizon_seconds
+                && policy.identity.catalogue_id == attribution.catalogue_id
+                && policy.identity.detector_id == attribution.detector_id
+                && policy.identity.detector_version == attribution.detector_version
+                && policy.identity.variant_id == attribution.variant_id
+                && policy.identity.parameters_sha256 == attribution.parameters_sha256
+                && policy.identity.context.as_ref() == Some(&source_scope)
+        })
+        .map(|policy| strategies::StructurePolicyReference {
+            policy_id: policy.policy_id.clone(),
+            policy_version: policy.policy_version,
+            policy_hash: policy.policy_hash.clone(),
+            profile_id: policy.profile_id.clone(),
+            profile_version: policy.profile_version,
+        })
 }
 
 async fn get_strategy_walk_forward(
@@ -7018,7 +7086,9 @@ mod scout_markout_instance_tests {
                 target_level: Some(105.0),
                 sweep_extreme: Some(99.0),
                 atr_at_sweep: Some(2.0),
+                atr_at_structure: None,
                 penetration_atr: Some(0.2),
+                retest_tolerance_atr: None,
                 occurred_at_ms: Some(10),
                 detected_at_ms: Some(11),
                 confirmed_at_ms: Some(12),
@@ -7123,12 +7193,18 @@ mod scout_markout_instance_tests {
                 target_level: Some(105.0),
                 sweep_extreme: Some(99.0),
                 atr_at_sweep: Some(2.0),
+                atr_at_structure: None,
                 penetration_atr: Some(0.2),
+                retest_tolerance_atr: None,
                 occurred_at_ms: Some(10),
                 detected_at_ms: Some(11),
                 confirmed_at_ms: Some(12),
                 expiry_at_ms: Some(100),
                 confirmation_bars: Some(1),
+                attempt_number: None,
+                trend_swing_occurrence_at_ms: None,
+                trend_swing_confirmation_at_ms: None,
+                countertrend_close_at_ms: None,
                 scout_arm_evidence: None,
             }),
         };

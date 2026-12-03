@@ -263,6 +263,7 @@ fn paper_exchange_fill_evidence(
                 source_cursor: linked.then_some(fill.source_cursor).flatten(),
                 request_fingerprint: linked.then(|| result.request_fingerprint.clone()).flatten(),
                 execution_id: linked.then(|| fill.source_execution_id.clone()).flatten(),
+                recorded_at_utc_ms: linked.then_some(fill.recorded_at_utc_ms).flatten(),
                 source_quantity: linked.then_some(fill.source_quantity).flatten(),
                 source_price: linked.then_some(fill.source_price).flatten(),
                 complete: Some(complete),

@@ -1497,9 +1497,10 @@ async fn execute_scout_arm_through_real_pm(
     assert_eq!(
         lineage["executable_arm_evidence"]["comparison_id"],
         assignment.comparison_id,
-        "arm={} decision={:?} executable_entry_context={:?}",
+        "arm={} decision={:?} strategy_decision={:?} executable_entry_context={:?}",
         assignment.arm_role,
         position.entry_decision_id,
+        position.strategy_decision,
         position.executable_entry_context
     );
     assert_eq!(lineage["executable_arm_evidence"]["arm_id"], assignment.arm_id);
@@ -1851,6 +1852,132 @@ async fn fee_complete_learning_optimizer_snapshot_changes_autotrader_decision_pa
     );
 }
 
+#[tokio::test]
+async fn test_only_synthetic_learning_policy_is_rejected_by_operational_autotrader_after_restart() {
+    let snapshot_json = learning::test_support::synthetic_structure_policy_snapshot().await;
+    let snapshot: strategy::LearnedProfileSnapshot =
+        serde_json::from_value(snapshot_json.clone())
+            .expect("Learning emits the Strategy decision-snapshot DTO");
+    assert_eq!(snapshot_json["synthetic"], true);
+    assert_eq!(snapshot_json["mechanism_only"], true);
+    assert_eq!(snapshot.structure_policies.len(), 1);
+    assert!(snapshot.structure_policies[0].synthetic_evidence);
+    assert!(!snapshot.structure_policies[0].is_publishable());
+    assert!(snapshot.structure_policy_assessments.iter().any(|assessment| {
+        assessment.identity.catalogue_id == "REV-SFP"
+            && assessment.action_certificate.as_ref().is_some_and(|certificate| {
+                certificate["syntheticEvidencePresent"] == true
+                    && certificate["testOnlyToken"] == snapshot_json["test_only_token"]
+            })
+            && assessment.publication_eligible
+    }), "isolated test-only Learning output retains an explicit synthetic strict certificate");
+
+    let state = benchmark_precomputed_ingress_state("offline-rev-sfp-certificate-handoff");
+    let api = AutoTraderSocketApi::for_test_state(state.clone());
+    api.apply_learning_snapshot(snapshot).await;
+    let settings = state.settings.lock().await.clone();
+    assert!(settings.learned_structure_policies.is_empty(), "operational AutoTrader must reject a test-only certificate");
+    persist_settings_snapshot(&state.settings_path, &settings)
+        .expect("the rejected policy state persists with AutoTrader settings");
+    let restored = read_settings_database(&state.settings_path)
+        .expect("the settings snapshot can be reopened")
+        .expect("the persisted settings snapshot exists");
+    assert!(restored.learned_structure_policies.is_empty(), "restart must preserve operational rejection");
+
+    let _ = std::fs::remove_file(&state.settings_path);
+    let _ = std::fs::remove_file(state.settings_path.with_extension("sqlite-wal"));
+    let _ = std::fs::remove_file(state.settings_path.with_extension("sqlite-shm"));
+}
+
+#[test]
+fn test_only_synthetic_qualification_publishes_mechanism_policy_for_isolated_consumption() {
+    let now_ms = current_time_ms();
+    let fixture = learning::test_support::test_only_structure_policy_mechanism_fixture(
+        now_ms,
+        "test-only-profile-v1",
+        1,
+        "trend",
+    );
+    assert!(fixture.synthetic);
+    assert!(fixture.mechanism_only);
+    assert_eq!(
+        fixture.qualification.envelope_kind,
+        "test_only_synthetic_mechanism_envelope_not_certificate"
+    );
+    assert!(fixture.qualification.synthetic && fixture.qualification.mechanism_only);
+    assert_eq!(
+        fixture.qualification.qualification.result_kind,
+        "test_only_mechanism_fixture_ready_not_empirical_qualification"
+    );
+    assert_eq!(
+        fixture.qualification.qualification.test_only_token,
+        fixture.capability_token
+    );
+    assert!(fixture
+        .capability_token
+        .starts_with("TEST_ONLY_SYNTHETIC_STRUCTURE_POLICY_MECHANISM_"));
+    assert_eq!(fixture.policy.source_certificate_id, fixture.capability_token);
+    assert_eq!(fixture.policy.policy_version, 1);
+    assert!(fixture.policy.synthetic_evidence);
+    assert_eq!(fixture.policy.test_only_token.as_deref(), Some(fixture.capability_token.as_str()));
+    assert!(!fixture.policy.is_publishable());
+
+    // Exercise AutoTrader's unchanged production eligibility filter, then
+    // inject only into this isolated state. The test-only qualification and
+    // publisher stages above create a mechanism DTO, not a Learning
+    // certificate/snapshot, production publication, DB write, or empirical
+    // qualification result.
+    let strategy_envelope =
+        learning::test_support::test_only_structure_policy_strategy_snapshot(&fixture);
+    assert_eq!(strategy_envelope["synthetic"], true);
+    assert_eq!(strategy_envelope["mechanism_only"], true);
+    let strategy_scoped_policies: Vec<strategy::LearnedStructurePolicy> = serde_json::from_value(
+        strategy_envelope["snapshot"]["structure_policies"].clone(),
+    )
+    .expect("Strategy adapter emits its production structure-policy contract");
+    assert_eq!(strategy_scoped_policies, vec![fixture.policy.clone()]);
+
+    assert!(
+        super::apply_structure_policies(strategy_scoped_policies.clone(), now_ms).is_empty(),
+        "operational AutoTrader intake must reject the test-only synthetic policy"
+    );
+    let accepted = super::apply_test_only_structure_policies(
+        strategy_scoped_policies,
+        now_ms,
+        &fixture.capability_token,
+    );
+    assert_eq!(accepted.len(), 1);
+    let key = format!("{}:v1", fixture.policy.policy_id);
+    let mut isolated_settings = Settings::default();
+    isolated_settings.strategies = vec![Strategy::LiveMomentum];
+    let state = benchmark_fixture_state(
+        isolated_settings,
+        "test-only-structure-policy-capability",
+        0,
+    );
+    {
+        let mut settings = state.settings.blocking_lock();
+        settings.test_only_structure_policy_token = Some(fixture.capability_token.clone());
+        settings.learned_structure_policies = accepted;
+        assert_eq!(
+            settings.learned_structure_policies.get(&key),
+            Some(&fixture.policy)
+        );
+    }
+    assert!(
+        !state.settings_path.exists(),
+        "test capability must never create or persist an AutoTrader settings database"
+    );
+
+    // The same test-only token cannot defeat normal age validation.
+    assert!(super::apply_test_only_structure_policies(
+        vec![fixture.policy],
+        now_ms.saturating_add(24 * 60 * 60 * 1_000 + 1),
+        "TEST_ONLY_SYNTHETIC_STRUCTURE_POLICY_MECHANISM_V1",
+    )
+    .is_empty());
+}
+
 struct AutoTraderEndpointRestore(Option<std::ffi::OsString>);
 
 impl Drop for AutoTraderEndpointRestore {
@@ -1867,6 +1994,34 @@ struct EndpointEnvironmentRestore {
 }
 
 struct IntegrationEnvironmentRestore(Vec<(&'static str, Option<std::ffi::OsString>)>);
+
+struct LifecycleArtifactCleanup(Vec<PathBuf>);
+
+struct AbortOnDrop(tokio::task::AbortHandle);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+impl LifecycleArtifactCleanup {
+    fn add(&mut self, path: PathBuf) {
+        self.0.push(path);
+    }
+}
+
+impl Drop for LifecycleArtifactCleanup {
+    fn drop(&mut self) {
+        for path in self.0.drain(..) {
+            let _ = std::fs::remove_file(&path);
+            let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+            let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+            let _ = std::fs::remove_file(PathBuf::from(format!("{}-wal", path.display())));
+            let _ = std::fs::remove_file(PathBuf::from(format!("{}-shm", path.display())));
+        }
+    }
+}
 
 impl Drop for IntegrationEnvironmentRestore {
     fn drop(&mut self) {
@@ -3616,6 +3771,10 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     let pm_db_path = unique_path("real-pm-ledger").with_extension("sqlite");
     let learning_db_path = unique_path("real-pm-learning").with_extension("sqlite");
     let paper_ledger_path = unique_path("real-paper-exchange-ledger").with_extension("sqlite");
+    let mut artifact_cleanup = LifecycleArtifactCleanup(Vec::new());
+    artifact_cleanup.add(pm_db_path.clone());
+    artifact_cleanup.add(learning_db_path.clone());
+    artifact_cleanup.add(paper_ledger_path.clone());
     let _restore_paper_environment = IntegrationEnvironmentRestore(
         [
             "FEED_HANDLERS_RSOCKET_URL",
@@ -3675,6 +3834,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
             .await
             .expect("deterministic FeedHandlers boundary should serve book events");
     });
+    let _feed_abort = AbortOnDrop(_feed_server.abort_handle());
     let paper_market = paper_exchange::market_data::MarketData::new_with_virtual_clock_for_test(
         Arc::clone(&paper_clock),
     );
@@ -3768,6 +3928,8 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
             .await
             .expect("local Paper Exchange and Learning test services must run");
     });
+    let _exchange_learning_abort =
+        AbortOnDrop(exchange_and_learning_server.abort_handle());
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     let previous_position_endpoint = std::env::var_os("POSITION_MANAGEMENT_RSOCKET_URL");
@@ -3802,15 +3964,22 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     let mut pm_server = Some(first_pm_server);
     let mut barrier_worker = Some(first_barrier_worker);
     let mut market_mark_poller = Some(first_market_mark_poller);
+    let _first_pm_abort = AbortOnDrop(pm_server.as_ref().unwrap().abort_handle());
+    let _first_barrier_abort = AbortOnDrop(barrier_worker.as_ref().unwrap().abort_handle());
+    let _first_mark_poller_abort =
+        AbortOnDrop(market_mark_poller.as_ref().unwrap().abort_handle());
     tokio::time::sleep(Duration::from_millis(20)).await;
 
     let fixture_index = 700_101;
     let mut state = benchmark_precomputed_ingress_state("real-pm-lifecycle");
+    artifact_cleanup.add(state.settings_path.clone());
     let autotrader_clock = Arc::clone(&paper_clock);
     state.benchmark_clock = Some(Arc::new(move || autotrader_clock.load(Ordering::Acquire)));
     state.settings_path = unique_path("real-pm-auto-trader");
     state.dated_carry_path = unique_path("real-pm-carry");
     let sqlite_path = state.settings_path.clone();
+    artifact_cleanup.add(sqlite_path.clone());
+    artifact_cleanup.add(state.dated_carry_path.clone());
     let (mut dashboard, _, trailing_profile_parameters) = versioned_trailing_lifecycle_dashboard(
         fixture_index,
         "real-pm-source-700101",
@@ -3854,9 +4023,78 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         .as_str()
         .expect("resolver returned exact persisted certificate")
         .to_owned();
-    let adapted_snapshot: strategy::LearnedProfileSnapshot =
+    let structure_learning_snapshot =
+        learning::test_support::synthetic_structure_policy_snapshot_for_profile(
+            &trailing_profile_id,
+            1,
+        )
+        .await;
+    assert_eq!(structure_learning_snapshot["synthetic"], true);
+    let test_only_token = learning::test_support::TEST_ONLY_SYNTHETIC_ACTION_TOKEN;
+    assert_eq!(
+        structure_learning_snapshot["test_only_token"],
+        test_only_token
+    );
+    let strict_test_certificate =
+        &structure_learning_snapshot["structure_policy_assessments"][0]["action_certificate"];
+    assert_eq!(strict_test_certificate["status"], "validated");
+    assert_eq!(strict_test_certificate["syntheticEvidencePresent"], true);
+    assert_eq!(strict_test_certificate["testOnlyToken"], test_only_token);
+    let structure_strategy_envelope =
+        learning::test_support::test_only_scope_structure_policy_snapshot(
+            &structure_learning_snapshot,
+            strategy::Strategy::LiveMomentum,
+        );
+    assert_eq!(structure_strategy_envelope["synthetic"], true);
+    assert_eq!(structure_strategy_envelope["mechanism_only"], true);
+    let strategy_scoped_structure_policies: Vec<strategy::LearnedStructurePolicy> =
+        serde_json::from_value(
+            structure_strategy_envelope["snapshot"]["structure_policies"].clone(),
+        )
+        .expect("Learning Strategy adapter projects the strict test-only policy");
+    assert_eq!(strategy_scoped_structure_policies.len(), 1);
+    let structure_policy = strategy_scoped_structure_policies[0].clone();
+    assert!(structure_policy.synthetic_evidence);
+    assert_eq!(structure_policy.test_only_token.as_deref(), Some(test_only_token));
+    assert!(structure_policy.has_valid_contract());
+    assert!(!structure_policy.is_publishable());
+    let cluster_id = strict_test_certificate["opportunityClusterIds"][0]
+        .as_str()
+        .expect("strict certificate source cluster")
+        .to_owned();
+    let source_event_id = strict_test_certificate["sourceEventIds"][0]
+        .as_str()
+        .expect("strict certificate source event")
+        .to_owned();
+    let confirmed_at_ms = dashboard.best[0].timestamp / 1_000 * 1_000;
+    let mut structure_context = structure_policy.identity.context.clone().unwrap();
+    structure_context.level = Some(100.0);
+    structure_context.sweep_extreme = Some(99.0);
+    structure_context.target_level = Some(102.0);
+    structure_context.atr_at_sweep = Some(2.0);
+    structure_context.penetration_atr = Some(0.2);
+    structure_context.occurred_at_ms = Some(confirmed_at_ms.saturating_sub(2_000));
+    structure_context.detected_at_ms = Some(confirmed_at_ms.saturating_sub(1_000));
+    structure_context.confirmed_at_ms = Some(confirmed_at_ms);
+    structure_context.expiry_at_ms = Some(confirmed_at_ms.saturating_add(60_000));
+    structure_context.confirmation_bars = Some(1);
+    let structure_attribution = strategy::StructureAttribution {
+        schema_version: strategy::StructureAttribution::SCHEMA_VERSION.into(),
+        catalogue_id: structure_policy.identity.catalogue_id.clone(),
+        detector_id: structure_policy.identity.detector_id.clone(),
+        detector_version: structure_policy.identity.detector_version.clone(),
+        variant_id: structure_policy.identity.variant_id.clone(),
+        parameters_sha256: structure_policy.identity.parameters_sha256.clone(),
+        parameters: structure_policy.identity.parameters.clone(),
+        opportunity_cluster_id: cluster_id,
+        arm_role: "context".into(),
+        context: Some(structure_context),
+    };
+    assert!(structure_attribution.is_valid());
+    let mut adapted_snapshot: strategy::LearnedProfileSnapshot =
         serde_json::from_value(handoff.strategy_snapshot.clone())
             .expect("Learning Strategy adapter produces a typed profile snapshot");
+    adapted_snapshot.structure_policies = strategy_scoped_structure_policies;
     assert!(
         adapted_snapshot
             .walk_forward_evidence
@@ -3873,6 +4111,35 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     AutoTraderSocketApi::for_test_state(state.clone())
         .apply_learning_snapshot(adapted_snapshot)
         .await;
+    let test_policy_key = format!(
+        "{}:v{}",
+        structure_policy.policy_id, structure_policy.policy_version
+    );
+    assert!(
+        state.settings.lock().await.learned_structure_policies.is_empty(),
+        "operational Learning snapshot ingestion must reject a test-only certificate"
+    );
+    let isolated_structure_policies = super::apply_test_only_structure_policies(
+        vec![structure_policy.clone()],
+        current_time_ms(),
+        test_only_token,
+    );
+    assert_eq!(isolated_structure_policies.len(), 1);
+    {
+        let mut settings = state.settings.lock().await;
+        settings.test_only_structure_policy_token = Some(test_only_token.to_owned());
+        settings.learned_structure_policies = isolated_structure_policies;
+    }
+    assert_eq!(
+        state
+            .settings
+            .lock()
+            .await
+            .learned_structure_policies
+            .get(&test_policy_key),
+        Some(&structure_policy),
+        "only the isolated test capability can consume the strict test policy"
+    );
     let auto_trader_evidence = state
         .settings
         .lock()
@@ -3908,6 +4175,19 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     decision["strategy_parameters"] = serde_json::json!(trailing_profile_parameters);
     decision["learning_profile_id"] = serde_json::json!(trailing_profile_id);
     decision["learning_profile_version"] = serde_json::json!(1);
+    decision["source_insight_event_id"] = serde_json::json!(source_event_id);
+    decision["structure_attribution"] =
+        serde_json::to_value(&structure_attribution).unwrap();
+    decision["structure_policy_reference"] = serde_json::to_value(
+        strategy::StructurePolicyReference {
+            policy_id: structure_policy.policy_id.clone(),
+            policy_version: structure_policy.policy_version,
+            policy_hash: structure_policy.policy_hash.clone(),
+            profile_id: structure_policy.profile_id.clone(),
+            profile_version: structure_policy.profile_version,
+        },
+    )
+    .unwrap();
     prepare_strict_lifecycle_signal(&mut dashboard.best[0]);
     dashboard.best[0]
         .strategy_decision
@@ -3916,6 +4196,16 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         .as_object_mut()
         .unwrap()
         .remove("live_worker_decision");
+    dashboard.best[0]
+        .strategy_decision
+        .as_mut()
+        .unwrap()
+        .as_object_mut()
+        .unwrap()
+        .insert(
+            "source_insight_event_id".into(),
+            serde_json::json!(source_event_id),
+        );
     assert!(!super::live_worker_pre_evaluated(&dashboard.best[0]));
     assert!(super::signal_is_fresh(
         &dashboard.best[0],
@@ -3967,12 +4257,14 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         "controlled producer-contract certificate must clear strict validation: {strict_rejection:?}; evidence={}",
         serde_json::to_string(&exact_evidence).unwrap_or_else(|_| "<serialization failed>".into())
     );
+    let exit_policy_key =
+        exit_protection_policy_key("BTC-USDT", "live-momentum", &trailing_profile_id, 1);
     {
         let mut settings = state.settings.lock().await;
-        // This composed lifecycle focuses on source identity, PM protection,
-        // reconciliation, restart, and Learning feedback. Dedicated matcher
-        // tests cover passive fill/miss behavior; use a deterministic urgent
-        // signal here so the long vertical is independent of a maker touch.
+        // Keep the urgent confirmation-close execution route required by the
+        // learned structural action. The controlled crossing below improves
+        // the long entry through the real PM/Paper matcher, leaving the
+        // absolute anchor inside the unchanged initial-risk authorization.
         settings.risk_appetite = 100.0;
         settings.learned_profiles.insert(
             "BTC-USDT:live-momentum".to_owned(),
@@ -3996,6 +4288,14 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
             policy.clone(),
         );
     }
+    {
+        let mut settings = state.settings.lock().await;
+        // The structural policy is selected at entry; the profile's captured
+        // trailing parameters still govern later maintenance. Remove the
+        // competing profile exit policy during selection because production
+        // precedence correctly keeps it ahead of a structural policy.
+        settings.learned_exit_protection_policies.remove(&exit_policy_key);
+    }
     if let Some(signal) = dashboard.best.first_mut() {
         signal.components.momentum_10s_percent = Some(0.31);
         signal.components.trend_5m_volatility_units = Some(0.0);
@@ -4005,6 +4305,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         .strategy_decision
         .clone()
         .expect("fixture dashboard has worker identity");
+    let signal_direction = dashboard.best[0].direction.clone();
     // Hold the durable writer so the reservation pauses at its commit point.
     // The portfolio cycle lock must already be released, while PM must still
     // have no order: durable-before-submit and cross-symbol progress are both
@@ -4012,6 +4313,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     let durable_writer_gate = state.settings_persist_write_lock.clone().lock_owned().await;
     let entry_state = state.clone();
     let entry_task = tokio::spawn(async move { run_cycle_inner(&entry_state, dashboard).await });
+    let _entry_task_abort = AbortOnDrop(entry_task.abort_handle());
     let reservation_wait = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let reserved = state
@@ -4152,6 +4454,12 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         entry_result.status, "order_submitting",
         "the production entry should pass through the real PM service"
     );
+    state
+        .settings
+        .lock()
+        .await
+        .learned_exit_protection_policies
+        .insert(exit_policy_key.clone(), policy.clone());
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
             let resting = state
@@ -4292,9 +4600,71 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     );
     assert_eq!(identity.profile_version, Some(1));
     assert_eq!(
-        position.exit_parameter_provenance.as_ref(),
+        identity.structure_attribution,
+        Some(structure_attribution.clone())
+    );
+    let expected_structure_reference = strategy::StructurePolicyReference {
+        policy_id: structure_policy.policy_id.clone(),
+        policy_version: structure_policy.policy_version,
+        policy_hash: structure_policy.policy_hash.clone(),
+        profile_id: trailing_profile_id.clone(),
+        profile_version: 1,
+    };
+    assert_eq!(
+        identity.structure_policy_reference,
+        Some(expected_structure_reference.clone())
+    );
+    let mut restored_exit_provenance = position
+        .exit_parameter_provenance
+        .clone()
+        .expect("asynchronous maker reconciliation restores exit provenance");
+    let protection_adjustments = restored_exit_provenance
+        .as_object_mut()
+        .and_then(|provenance| provenance.remove("protection_adjustments"))
+        .unwrap_or_else(|| serde_json::json!([]));
+    assert_eq!(
+        Some(&restored_exit_provenance),
         Some(&expected_exit_provenance),
-        "asynchronous maker reconciliation must restore the exact exit provenance captured with the accepted order"
+        "maker reconciliation must preserve captured exit provenance while PM trigger adjustments remain append-only"
+    );
+    assert!(protection_adjustments.is_array());
+    let structure_application = &expected_exit_provenance["structure_policy_application"];
+    assert_eq!(
+        structure_application["status"],
+        "applied",
+        "test-only SFP policy should apply to its exact geometry: direction={}, context={}, audit={}",
+        signal_direction,
+        serde_json::to_value(&structure_attribution.context).unwrap(),
+        structure_application
+    );
+    assert_eq!(
+        structure_application["policy_reference"],
+        serde_json::to_value(&expected_structure_reference).unwrap()
+    );
+    assert_eq!(
+        structure_application["source_certificate_id"],
+        structure_policy.source_certificate_id,
+        "the certificate identifier comes from the strict test-only Learning path"
+    );
+    assert_eq!(structure_policy.synthetic_evidence, true);
+    assert_eq!(structure_policy.test_only_token.as_deref(), Some(test_only_token));
+    assert_eq!(
+        expected_exit_provenance["stop_loss"]["source"],
+        "validated_rev_sfp_structure_policy"
+    );
+    assert_eq!(
+        expected_exit_provenance["take_profit"]["source"],
+        "validated_rev_sfp_structure_policy"
+    );
+    assert!((expected_exit_provenance["stop_loss"]["absolute_anchor_price"]
+        .as_f64()
+        .unwrap()
+        - 98.8)
+        .abs()
+        < 1e-8);
+    assert_eq!(
+        expected_exit_provenance["take_profit"]["absolute_anchor_price"],
+        102.0
     );
     let expected_effective_stop = revalidation_identity
         .submission_recovery_context
@@ -4310,6 +4680,49 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     assert_eq!(
         position.take_profit_percent,
         Some(expected_effective_take_profit)
+    );
+    let policy_entry_reference_price = expected_exit_provenance
+        ["structure_policy_application"]["entry_reference_price"]
+        .as_f64()
+        .expect("structure policy sizing records the executable entry-side reference");
+    assert!(policy_entry_reference_price.is_finite() && policy_entry_reference_price > 0.0);
+    let exact_structural_stop_percent =
+        (policy_entry_reference_price - 98.8).abs() / policy_entry_reference_price * 100.0;
+    let stop_spec = Strategy::LiveMomentum
+        .parameter_specs()
+        .into_iter()
+        .find(|spec| spec.key.as_str() == "stop_loss_percent")
+        .unwrap();
+    let stop_budget_steps =
+        ((exact_structural_stop_percent - stop_spec.min) / stop_spec.step).ceil();
+    let structural_stop_budget_percent = stop_spec.min + stop_budget_steps * stop_spec.step;
+    assert!(structural_stop_budget_percent >= exact_structural_stop_percent);
+    assert!((expected_effective_stop - structural_stop_budget_percent).abs() < 1e-8);
+    let initial_risk = position
+        .initial_risk_reference
+        .as_ref()
+        .expect("real PM fill establishes the selected structural stop risk reference");
+    assert_eq!(initial_risk.status, "complete");
+    assert!((initial_risk.stop_loss_percent.unwrap() - structural_stop_budget_percent).abs() < 1e-8);
+    let recorded_filled_risk = initial_risk
+        .quote_amount
+        .expect("filled quote notional has an initial monetary-risk reference");
+    let actual_filled_notional = position
+        .entry_fill_links
+        .iter()
+        .map(|fill| fill.quantity * fill.execution_price)
+        .sum::<f64>();
+    assert!(actual_filled_notional.is_finite() && actual_filled_notional > 0.0);
+    assert!(
+        (recorded_filled_risk - actual_filled_notional * structural_stop_budget_percent / 100.0).abs()
+            <= 1e-6 * actual_filled_notional.max(1.0),
+        "immutable initial risk must equal actual filled quote notional times the rounded-up policy stop budget: recorded={recorded_filled_risk}, notional={actual_filled_notional}, exact_anchor_percent={exact_structural_stop_percent}, budget_percent={structural_stop_budget_percent}"
+    );
+    let absolute_anchor_gross_risk =
+        position.quantity.abs() * (position.average_entry_price - 98.8).abs();
+    assert!(
+        absolute_anchor_gross_risk <= recorded_filled_risk + 1e-8,
+        "authorized initial risk must cover the actual absolute stop after fill/slippage"
     );
     assert_eq!(
         position
@@ -4430,15 +4843,25 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     let arming_state = {
         let settings = state.settings.lock().await;
         let position = &settings.strategy_positions["BTC-USDT"]["live-momentum"];
+        let trigger_override = profile_protective_barrier_target_return_percent(position)
+            .and_then(|target| profile_trigger_override(position, target))
+            .map(|override_| serde_json::json!({
+                "trigger_price":override_.trigger_price,
+                "reason":override_.reason,
+                "policy_source":override_.policy_source,
+            }));
         serde_json::json!({
             "last_risk_note": settings.last_risk_note,
             "enabled": state.enabled.load(std::sync::atomic::Ordering::Relaxed),
             "position_quantity": position.quantity,
             "position_average_entry_price": position.average_entry_price,
+            "position_initial_risk_reference": position.initial_risk_reference,
+            "position_entry_fill_links": position.entry_fill_links,
             "position_stop_loss_percent": position.stop_loss_percent,
             "position_take_profit_percent": position.take_profit_percent,
             "position_lifecycle_identity": position.lifecycle_identity,
             "position_exit_parameter_provenance": position.exit_parameter_provenance,
+            "structure_policy_trigger_override": trigger_override,
             "position_protective_stops": position.protective_stops,
             "stop_orders": settings.orders.iter()
                 .filter(|order| order.purpose == "stop-loss")
@@ -4477,6 +4900,10 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         .as_f64()
         .expect("PM barrier has a finite trigger price");
     assert!(trigger_price.is_finite() && trigger_price > 0.0);
+    assert!(
+        (trigger_price - 98.8).abs() < 1e-5,
+        "PM must arm the selected absolute structural stop only after its initial-risk authorization: trigger={trigger_price}, state={arming_state}"
+    );
     let mark_before_rally =
         crate::service_rpc::execution_get("/internal/market-mark?symbol=BTC-USDT")
             .await
@@ -5000,6 +5427,27 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     let restarted_auto_trader = read_settings_database(&sqlite_path)
         .unwrap()
         .expect("the durable AutoTrader snapshot retains the sampled post-exit tracker");
+    assert!(restarted_auto_trader.test_only_structure_policy_token.is_none());
+    assert_eq!(
+        restarted_auto_trader
+            .learned_structure_policies
+            .get(&test_policy_key),
+        Some(&structure_policy),
+        "the test-only policy data survives, but its in-memory authorization capability does not"
+    );
+    assert!(super::apply_structure_policies(
+        vec![structure_policy.clone()],
+        current_time_ms()
+    )
+    .is_empty(), "a restored test-only certificate cannot enter operational policy state");
+    let restarted_identity = restarted_auto_trader
+        .canonical_lifecycle_links
+        .get(&decision_id)
+        .expect("selected structural policy identity survives the AutoTrader restart");
+    assert_eq!(
+        restarted_identity.structure_policy_reference,
+        Some(expected_structure_reference.clone())
+    );
     let restarted_tracker = restarted_auto_trader
         .post_exit_observations
         .iter()
@@ -5254,6 +5702,15 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     let learning_payload = serde_json::to_value(&trade_outcome).unwrap();
     assert!(serde_json::to_vec(&learning_payload).unwrap().len() <= 16 * 1024);
     assert_eq!(
+        learning_payload["replay_context"]["lineage"]["structure_policy_reference"],
+        serde_json::to_value(&expected_structure_reference).unwrap(),
+        "outcome feedback carries the exact test-only selected policy reference"
+    );
+    assert_eq!(
+        learning_payload["replay_context"]["lineage"]["structure_attribution"],
+        serde_json::to_value(&structure_attribution).unwrap()
+    );
+    assert_eq!(
         learning_payload["replay_context"]["lineage"]["independent_reconciliation"]["status"],
         "reconciled",
         "the exact PM/PEx receipt reaches the durable Learning handoff"
@@ -5271,6 +5728,19 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         learning_result.body
     );
     assert_eq!(learning_result.body["accepted"], true);
+    let snapshot_after_feedback = crate::service_rpc::learning_request(
+        strategy::ScoutWorkerHttpMethod::Get,
+        "/decision-snapshot",
+        None,
+    )
+    .await
+    .unwrap();
+    assert!(
+        snapshot_after_feedback.body["structure_policies"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "synthetic mechanism feedback must not create a Learning policy or certificate"
+    );
     assert_eq!(learning_result.body["duplicate"], false);
     let event_id = match &trade_outcome {
         FeedbackEvent::TradeOutcome { event_id, .. } => event_id.clone(),
@@ -5370,10 +5840,13 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     // completed strategy budget and cooldown while using the same production
     // assignment handler and shared PM/Paper account.
     let mut pair_state = benchmark_precomputed_ingress_state("real-pm-revsfp-pair");
+    artifact_cleanup.add(pair_state.settings_path.clone());
     let pair_clock = Arc::clone(&paper_clock);
     pair_state.benchmark_clock = Some(Arc::new(move || pair_clock.load(Ordering::Acquire)));
     pair_state.settings_path = unique_path("real-pm-revsfp-pair");
     pair_state.dated_carry_path = unique_path("real-pm-revsfp-pair-carry");
+    artifact_cleanup.add(pair_state.settings_path.clone());
+    artifact_cleanup.add(pair_state.dated_carry_path.clone());
     {
         let prior_settings = state.settings.lock().await.clone();
         let mut pair_settings = pair_state.settings.lock().await;
@@ -5542,6 +6015,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     let pair_pm_endpoint = format!("ws://{pair_pm_address}");
     drop(pair_pm_listener);
     let pair_pm_db_path = unique_path("real-pm-revsfp-pair-ledger").with_extension("sqlite");
+    artifact_cleanup.add(pair_pm_db_path.clone());
     position_management::positions::set_test_usd_rates(BTreeMap::from([
         ("USD".to_owned(), 1.0),
         ("USDT".to_owned(), 1.0),
@@ -5559,6 +6033,9 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         )
         .await
         .expect("paired REV-SFP arms use a fresh real PM ledger");
+    let _pair_pm_abort = AbortOnDrop(pair_pm_server.abort_handle());
+    let _pair_barrier_abort = AbortOnDrop(pair_barrier_worker.abort_handle());
+    let _pair_mark_poller_abort = AbortOnDrop(pair_market_mark_poller.abort_handle());
     tokio::time::sleep(Duration::from_millis(20)).await;
     let pair_router = scout_assignment_router_for_test(pair_state.clone());
     *exit_quote
@@ -5773,6 +6250,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         .expect("paired AutoTrader state can be reloaded")
         .expect("paired assignments were persisted to SQLite");
     let mut recovered_pair_state = benchmark_precomputed_ingress_state("revsfp-pair-restart");
+    artifact_cleanup.add(recovered_pair_state.settings_path.clone());
     let recovered_pair_clock = Arc::clone(&paper_clock);
     recovered_pair_state.benchmark_clock = Some(Arc::new(move || recovered_pair_clock.load(Ordering::Acquire)));
     recovered_pair_state.settings_path = pair_state.settings_path.clone();
@@ -5851,12 +6329,14 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
                     arms.iter().any(|arm| arm["arm_id"] == candidate_assignment.arm_id
                         && arm["fill_evidence"].as_array().is_some_and(|fills| !fills.is_empty()))
                 })
-                && comparison["baseline_daily_portfolio_returns"].as_array().is_some_and(Vec::is_empty)
-                && comparison["candidate_daily_portfolio_returns"].as_array().is_some_and(Vec::is_empty)
-                && comparison["baseline_arms"].as_array().into_iter().flatten().all(|arm| arm["opening_cash_usd"].is_null())
-                && comparison["candidate_arms"].as_array().into_iter().flatten().all(|arm| arm["opening_cash_usd"].is_null())
+                && comparison["baseline_arms"].as_array().into_iter().flatten().all(|arm| {
+                    arm["synthetic"] == true && arm["complete"] == false
+                })
+                && comparison["candidate_arms"].as_array().into_iter().flatten().all(|arm| {
+                    arm["synthetic"] == true && arm["complete"] == false
+                })
         })
-    }), "Learning receives exact PM arm fills but never derives synthetic portfolio returns or cash");
+    }), "Learning receives exact PM arm fills/periods but cannot qualify synthetic or incomplete arms: {}", pm_action_portfolio);
     assert!(
         paired_learning_replay.body["pairedObservations"]
             .as_array()
@@ -5975,6 +6455,11 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         )
         .await
         .expect("paired PM service reopens its own persisted execution ledger");
+    let _restarted_pair_pm_abort = AbortOnDrop(restarted_pair_pm_server.abort_handle());
+    let _restarted_pair_barrier_abort =
+        AbortOnDrop(restarted_pair_barrier_worker.abort_handle());
+    let _restarted_pair_poller_abort =
+        AbortOnDrop(restarted_pair_market_poller.abort_handle());
     tokio::time::sleep(Duration::from_millis(20)).await;
     let candidate_decision_id = candidate_receipt["decision_id"]
         .as_str()
@@ -6135,6 +6620,10 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         )
         .await
         .expect("restarted PM service, barrier worker and sourced mark poller should reopen");
+    let _restarted_pm_abort = AbortOnDrop(restarted_pm_server.abort_handle());
+    let _restarted_barrier_abort = AbortOnDrop(restarted_barrier_worker.abort_handle());
+    let _restarted_mark_poller_abort =
+        AbortOnDrop(restarted_market_mark_poller.abort_handle());
     pm_server = Some(restarted_pm_server);
     barrier_worker = Some(restarted_barrier_worker);
     market_mark_poller = Some(restarted_market_mark_poller);
@@ -6274,6 +6763,12 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     .await
     .unwrap();
     assert_eq!(learning_snapshot_after_restart.status, 200);
+    assert!(
+        learning_snapshot_after_restart.body["structure_policies"]
+            .as_array()
+            .is_some_and(Vec::is_empty),
+        "the isolated synthetic policy is not a Learning policy after service restart"
+    );
     let context_returns_after_restart =
         learning_snapshot_after_restart.body["recent_profile_context_returns"]
             .as_object()

@@ -25,9 +25,9 @@
   min-width: 0;
   height: 28px;
   padding: 0 9px;
-  border: 1px solid #303d4d;
+  border: 1px solid var(--line);
   border-radius: 5px;
-  background: #111820;
+  background: var(--surface);
   color: var(--ink);
   font: 500 10px/1 var(--mono);
 }
@@ -46,10 +46,10 @@
 .workspace-save-button {
   height: 28px;
   padding: 0 9px;
-  border: 1px solid #3c648d;
+  border: 1px solid var(--line);
   border-radius: 5px;
-  background: #172638;
-  color: #d5e8fb;
+  background: var(--blue-wash);
+  color: var(--ink);
   cursor: pointer;
   font: 600 10px/1 var(--mono);
 }
@@ -61,7 +61,7 @@
 
 .workspace-save-button:not(:disabled):hover {
   border-color: var(--blue);
-  background: #20364d;
+  background: var(--blue-wash);
 }
 
 @media (max-width: 1000px) {
@@ -101,17 +101,17 @@
   width: 28px;
   height: 28px;
   place-items: center;
-  border: 1px solid #303d4d;
+  border: 1px solid var(--line);
   border-radius: 6px;
-  background: #171d24;
-  color: #c2d7ed;
+  background: var(--surface-raised);
+  color: var(--muted);
   cursor: pointer;
   font: 500 22px/1 var(--mono);
 }
 
 .widget-store-toggle:hover {
   border-color: var(--blue);
-  background: #202d3c;
+  background: var(--surface-hover);
 }
 
 .widget-store-dropdown {
@@ -125,10 +125,10 @@
   overflow: visible;
   flex-direction: column;
   padding: 5px;
-  border: 1px solid #303d4d;
+  border: 1px solid var(--line);
   border-radius: 7px;
-  background: #11151a;
-  box-shadow: 0 12px 28px rgb(0 0 0 / 45%);
+  background: var(--surface-inset);
+  box-shadow: 0 12px 28px var(--shadow-dark);
 }
 
 .workspace-context-menu {
@@ -158,8 +158,8 @@
 .widget-store-dropdown button:hover,
 .widget-store-dropdown button:focus-visible {
   outline: none;
-  background: #202d3c;
-  color: #d5e8fb;
+  background: var(--surface-hover);
+  color: var(--ink);
 }
 
 .widget-store-group { position: relative; }
@@ -180,10 +180,10 @@
   flex-direction: column;
   overflow: hidden;
   padding: 5px;
-  border: 1px solid #303d4d;
+  border: 1px solid var(--line);
   border-radius: 7px;
-  background: #11151a;
-  box-shadow: 0 12px 28px rgb(0 0 0 / 45%);
+  background: var(--surface-inset);
+  box-shadow: 0 12px 28px var(--shadow-dark);
 }
 .widget-store-group:hover .widget-store-submenu,
 .widget-store-group:focus-within .widget-store-submenu { display: flex; }
@@ -202,7 +202,7 @@
   align-items: center;
   justify-content: center;
   gap: 8px;
-  border: 1px dashed #303d4d;
+  border: 1px dashed var(--line);
   border-radius: 9px;
   color: var(--muted);
   font: 11px/1.4 var(--mono);
@@ -260,7 +260,7 @@
   padding: 14px;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: #0d0f12;
+  background: var(--surface-deep);
 }
 .paper-trade-form label {
   display: flex;
@@ -274,9 +274,9 @@
   min-width: 0;
   height: 36px;
   padding: 0 10px;
-  border: 1px solid #303d4d;
+  border: 1px solid var(--line);
   border-radius: 5px;
-  background: #111820;
+  background: var(--surface);
   color: var(--ink);
   font: 500 10px/1 var(--mono);
 }
@@ -296,18 +296,18 @@
   min-width: 86px;
   height: 36px;
   padding: 0 14px;
-  border: 1px solid #347659;
+  border: 1px solid var(--green);
   border-radius: 5px;
-  background: #14291f;
-  color: #9de5bf;
+  background: var(--green-wash);
+  color: var(--green);
   cursor: pointer;
   font: 700 10px/1 var(--mono);
   text-transform: uppercase;
 }
 .paper-trade-submit.is-sell {
-  border-color: #82423e;
-  background: #2c1918;
-  color: #ffaaa2;
+  border-color: var(--coral);
+  background: var(--coral-wash);
+  color: var(--coral);
 }
 .paper-trade-submit:disabled {
   opacity: 0.45;
@@ -315,10 +315,10 @@
 }
 .positions-error {
   padding: 10px 12px;
-  border: 1px solid #82423e;
+  border: 1px solid var(--coral);
   border-radius: 5px;
-  background: #2c1918;
-  color: #ffaaa2;
+  background: var(--coral-wash);
+  color: var(--coral);
   font: 10px/1.4 var(--mono);
 }
 .positions-totals {
@@ -335,7 +335,7 @@
   padding: 12px 14px;
   border: 1px solid var(--line);
   border-radius: 7px;
-  background: #0d0f12;
+  background: var(--surface-deep);
 }
 .position-total-card > span,
 .position-total-card > small {

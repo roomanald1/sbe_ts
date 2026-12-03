@@ -32,18 +32,18 @@
 }
 
 .paper-trade-form .current-instrument-price > span {
-  color: #727c88;
+  color: var(--muted);
   font: 700 8px/1 var(--mono);
   letter-spacing: 0.08em;
 }
 .paper-trade-form .current-instrument-price strong {
-  color: #d8e0e8;
+  color: var(--ink);
   font: 500 9px/1 var(--mono);
   font-variant-numeric: tabular-nums;
 }
 .paper-trade-form .current-instrument-price i,
 .order-fee-estimate i {
-  color: #8994a0;
+  color: var(--ink);
   font: normal 500 8px/1 var(--mono);
 }
 .order-fee-estimate {
@@ -56,24 +56,24 @@
   white-space: nowrap;
 }
 .order-fee-label {
-  color: #87919d;
+  color: var(--muted);
   font: 700 8px/1 var(--mono);
   letter-spacing: 0.07em;
 }
 .order-fee-estimate > small {
-  color: #69737e;
+  color: var(--muted);
   font: 8px/1 var(--mono);
 }
 .order-fee-estimate strong {
   display: inline-flex;
   align-items: baseline;
   gap: 5px;
-  color: #dce3eb;
+  color: var(--ink);
   font: 500 10px/1 var(--mono);
   font-variant-numeric: tabular-nums;
 }
 .order-fee-pending {
-  color: #727c88;
+  color: var(--muted);
   font-size: 9px;
 }
 
@@ -128,7 +128,7 @@
   overflow: auto;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: #0d0f12;
+  background: var(--surface-deep);
 }
 
 .positions-grid-wrap .ag-root-wrapper {
@@ -169,7 +169,7 @@
   overflow: auto;
   border: 1px solid var(--line);
   border-radius: 8px;
-  background: #0d0f12;
+  background: var(--surface-deep);
 }
 
 .data-grid-wrap .ag-root-wrapper {
@@ -181,21 +181,21 @@
 }
 
 .data-grid-wrap .ag-header-cell-text {
-  color: #a0a6ad;
+  color: var(--ink);
   font: 700 9px/1 var(--mono);
   letter-spacing: 0.04em;
 }
 
 .data-grid-wrap .ag-header-cell-menu-button,
 .data-grid-wrap .ag-header-cell-filter-button {
-  color: #8296ad;
+  color: var(--ink);
   opacity: 0.82;
 }
 
 .data-grid-wrap .ag-header-cell-menu-button:hover,
 .data-grid-wrap .ag-header-cell-filter-button:hover,
 .data-grid-wrap .ag-header-cell-filter-button.ag-has-menu-open {
-  color: #d7e0ea;
+  color: var(--ink);
   opacity: 1;
 }
 
@@ -235,6 +235,6 @@
 }
 .limit-price-warning {
   display: block;
-  color: #f0b45a;
+  color: var(--amber);
   font: 500 9px/1.4 var(--mono);
 }

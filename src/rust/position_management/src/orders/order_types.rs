@@ -192,6 +192,9 @@ struct PositionTrade {
     paper_exchange_request_fingerprint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     paper_exchange_execution_id: Option<String>,
+    /// Exact exchange execution time. `timestamp` remains PM ingestion time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    paper_exchange_recorded_at_utc_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     paper_exchange_source_quantity: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -237,6 +240,10 @@ struct PositionTrade {
     /// fills; never reconstructed from symbol, source or aggregate positions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     action_arm_lineage: Option<ActionArmLineageV1>,
+    /// Durable exact fill cash legs and the point-in-time FX marks used to
+    /// value quote/fee cashflows. Missing on historical and unsupported fills.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    action_fill_cashflow_evidence: Option<ActionFillCashflowEvidenceV1>,
     #[serde(default)]
     fee: f64,
     /// False when a legacy row omitted fee metadata; fee is then only a
@@ -279,6 +286,8 @@ struct PositionTradeWire {
     #[serde(default)]
     paper_exchange_execution_id: Option<String>,
     #[serde(default)]
+    paper_exchange_recorded_at_utc_ms: Option<u64>,
+    #[serde(default)]
     paper_exchange_source_quantity: Option<f64>,
     #[serde(default)]
     paper_exchange_source_price: Option<f64>,
@@ -315,6 +324,8 @@ struct PositionTradeWire {
     lifecycle: Option<CanonicalLifecycleLink>,
     #[serde(default)]
     action_arm_lineage: Option<ActionArmLineageV1>,
+    #[serde(default)]
+    action_fill_cashflow_evidence: Option<ActionFillCashflowEvidenceV1>,
     fee: Option<f64>,
     fee_known: Option<bool>,
     fee_currency: Option<String>,
@@ -358,6 +369,7 @@ impl<'de> Deserialize<'de> for PositionTrade {
             paper_exchange_source_cursor: wire.paper_exchange_source_cursor,
             paper_exchange_request_fingerprint: wire.paper_exchange_request_fingerprint,
             paper_exchange_execution_id: wire.paper_exchange_execution_id,
+            paper_exchange_recorded_at_utc_ms: wire.paper_exchange_recorded_at_utc_ms,
             paper_exchange_source_quantity: wire.paper_exchange_source_quantity,
             paper_exchange_source_price: wire.paper_exchange_source_price,
             paper_exchange_source_complete: wire.paper_exchange_source_complete,
@@ -379,6 +391,7 @@ impl<'de> Deserialize<'de> for PositionTrade {
             client_order_id: wire.client_order_id,
             lifecycle: wire.lifecycle,
             action_arm_lineage: wire.action_arm_lineage,
+            action_fill_cashflow_evidence: wire.action_fill_cashflow_evidence,
             fee,
             fee_known,
             fee_currency,
@@ -391,6 +404,220 @@ impl<'de> Deserialize<'de> for PositionTrade {
             slippage: wire.slippage,
             slippage_bps: wire.slippage_bps,
         })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ActionFxMarkV1 {
+    currency: String,
+    rate_usd: f64,
+    source_system: String,
+    source_epoch: String,
+    source_cursor: u64,
+    source_record_id: String,
+    source_timestamp_utc_ms: u64,
+    synthetic: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ActionCashLegV1 {
+    currency: String,
+    amount: f64,
+    kind: String,
+}
+
+/// Per-fill financial evidence is additive to the account ledger. It records
+/// the actual spot cash legs and a source FX snapshot no later than the fill;
+/// it never substitutes the account's aggregate cash balance for arm cash.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+struct ActionFillCashflowEvidenceV1 {
+    schema_version: u16,
+    family: String,
+    comparison_id: String,
+    arm_id: String,
+    arm_role: String,
+    action_sha256: String,
+    assignment_id: String,
+    fill_id: String,
+    fill_timestamp_utc_ms: u64,
+    paper_exchange_source_epoch: Option<String>,
+    paper_exchange_source_cursor: Option<u64>,
+    paper_exchange_execution_id: Option<String>,
+    symbol: String,
+    side: String,
+    quantity: f64,
+    execution_price: f64,
+    base_currency: Option<String>,
+    quote_currency: Option<String>,
+    cash_legs: Vec<ActionCashLegV1>,
+    fx_marks: Vec<ActionFxMarkV1>,
+    fee_amount: Option<f64>,
+    fee_currency: Option<String>,
+    synthetic: bool,
+    complete: bool,
+    blockers: Vec<String>,
+}
+
+impl ActionFillCashflowEvidenceV1 {
+    fn from_fill(
+        lineage: &ActionArmLineageV1,
+        fill_id: &str,
+        symbol: &str,
+        side: &TradeSide,
+        quantity: f64,
+        execution_price: f64,
+        fill_timestamp_utc_ms: u64,
+        paper_exchange_source_epoch: Option<&str>,
+        paper_exchange_source_cursor: Option<u64>,
+        paper_exchange_execution_id: Option<&str>,
+        paper_exchange_source_complete: bool,
+        fee: f64,
+        fee_known: bool,
+        fee_currency: &str,
+        rates: Option<&UsdRatesResponse>,
+    ) -> Self {
+        let mut blockers = lineage.completeness_blockers(fill_timestamp_utc_ms);
+        let (base_currency, quote_currency) = symbol
+            .split_once('-')
+            .filter(|(base, quote)| !base.is_empty() && !quote.is_empty())
+            .map(|(base, quote)| (Some(base.to_owned()), Some(quote.to_owned())))
+            .unwrap_or((None, None));
+        if base_currency.is_none() || quote_currency.is_none() {
+            blockers.push("action_fill_cash_symbol_currency_pair_unsupported".to_owned());
+        }
+        if lineage.symbol != symbol {
+            blockers.push("action_fill_cash_action_symbol_mismatch".to_owned());
+        }
+        if fill_id.trim().is_empty()
+            || !quantity.is_finite()
+            || quantity <= 0.0
+            || !execution_price.is_finite()
+            || execution_price <= 0.0
+        {
+            blockers.push("action_fill_cash_execution_identity_or_amount_invalid".to_owned());
+        }
+        if !paper_exchange_source_complete
+            || paper_exchange_source_epoch.is_none_or(str::is_empty)
+            || paper_exchange_source_cursor.is_none_or(|cursor| cursor == 0)
+            || paper_exchange_execution_id.is_none_or(str::is_empty)
+            || fill_timestamp_utc_ms == 0
+        {
+            blockers.push("action_fill_cash_paper_execution_lineage_or_timestamp_incomplete".to_owned());
+        }
+        if !fee_known || !fee.is_finite() || fee_currency.trim().is_empty() {
+            blockers.push("action_fill_cash_fee_or_fee_currency_unknown".to_owned());
+        }
+
+        let side_sign = if matches!(side, TradeSide::Buy) { 1.0 } else { -1.0 };
+        let mut cash_legs = Vec::new();
+        if let (Some(base), Some(quote)) = (&base_currency, &quote_currency) {
+            cash_legs.push(ActionCashLegV1 {
+                currency: base.clone(),
+                amount: side_sign * quantity,
+                kind: "base_asset".to_owned(),
+            });
+            cash_legs.push(ActionCashLegV1 {
+                currency: quote.clone(),
+                amount: -side_sign * quantity * execution_price,
+                kind: "quote_consideration".to_owned(),
+            });
+        }
+        if fee_known && fee.is_finite() && !fee_currency.trim().is_empty() {
+            cash_legs.push(ActionCashLegV1 {
+                currency: fee_currency.to_ascii_uppercase(),
+                amount: fee,
+                kind: "fee".to_owned(),
+            });
+        }
+
+        let fx_mark = |currency: &str| -> Option<ActionFxMarkV1> {
+            if currency.eq_ignore_ascii_case("USD") {
+                return Some(ActionFxMarkV1 {
+                    currency: "USD".to_owned(),
+                    rate_usd: 1.0,
+                    source_system: "fixed-usd-parity".to_owned(),
+                    source_epoch: "usd-parity:v1".to_owned(),
+                    source_cursor: fill_timestamp_utc_ms,
+                    source_record_id: format!("usd-parity:v1:{fill_timestamp_utc_ms}"),
+                    source_timestamp_utc_ms: fill_timestamp_utc_ms,
+                    synthetic: false,
+                });
+            }
+            let snapshot = rates?;
+            let rate = *snapshot.rates.get(currency)?;
+            let source_timestamp_utc_ms = snapshot
+                .updated_at_by_currency
+                .get(currency)
+                .copied()
+                .unwrap_or(snapshot.updated_at);
+            let source_record_id = snapshot.source_record_id_by_currency.get(currency)?.clone();
+            if !rate.is_finite()
+                || rate <= 0.0
+                || source_timestamp_utc_ms == 0
+                || source_timestamp_utc_ms > fill_timestamp_utc_ms
+                || fill_timestamp_utc_ms.saturating_sub(source_timestamp_utc_ms)
+                    > USD_RATE_STREAM_MAX_AGE.as_millis() as u64
+                || source_record_id != format!("{currency}-USD:{source_timestamp_utc_ms}")
+            {
+                return None;
+            }
+            Some(ActionFxMarkV1 {
+                currency: currency.to_ascii_uppercase(),
+                rate_usd: rate,
+                source_system: snapshot.source_system.clone(),
+                source_epoch: "okx-index-tickers:v1".to_owned(),
+                source_cursor: source_timestamp_utc_ms,
+                source_record_id,
+                source_timestamp_utc_ms,
+                synthetic: snapshot.synthetic,
+            })
+        };
+        let mut fx_marks = Vec::new();
+        for currency in quote_currency
+            .as_deref()
+            .into_iter()
+            .chain((fee_known && !fee_currency.trim().is_empty()).then_some(fee_currency))
+            .map(str::to_ascii_uppercase)
+        {
+            if fx_marks.iter().any(|mark: &ActionFxMarkV1| mark.currency == currency) {
+                continue;
+            }
+            match fx_mark(&currency) {
+                Some(mark) if !mark.synthetic => fx_marks.push(mark),
+                Some(_) => blockers.push(format!("action_fill_cash_synthetic_fx_mark:{currency}")),
+                None => blockers.push(format!("action_fill_cash_source_fx_mark_missing:{currency}")),
+            }
+        }
+        blockers.sort();
+        blockers.dedup();
+        Self {
+            schema_version: 1,
+            family: lineage.family.clone(),
+            comparison_id: lineage.comparison_id.clone(),
+            arm_id: lineage.arm_id.clone(),
+            arm_role: lineage.arm_role.clone(),
+            action_sha256: lineage.action_sha256.clone(),
+            assignment_id: lineage.assignment_id.clone(),
+            fill_id: fill_id.to_owned(),
+            fill_timestamp_utc_ms,
+            paper_exchange_source_epoch: paper_exchange_source_epoch.map(str::to_owned),
+            paper_exchange_source_cursor,
+            paper_exchange_execution_id: paper_exchange_execution_id.map(str::to_owned),
+            symbol: symbol.to_owned(),
+            side: if side_sign > 0.0 { "buy" } else { "sell" }.to_owned(),
+            quantity,
+            execution_price,
+            base_currency,
+            quote_currency,
+            cash_legs,
+            fx_marks,
+            fee_amount: (fee_known && fee.is_finite()).then_some(fee),
+            fee_currency: (fee_known && !fee_currency.trim().is_empty())
+                .then(|| fee_currency.to_ascii_uppercase()),
+            synthetic: lineage.synthetic || rates.is_some_and(|snapshot| snapshot.synthetic),
+            complete: blockers.is_empty(),
+            blockers,
+        }
     }
 }
 
@@ -474,6 +701,111 @@ mod action_arm_lineage_tests {
         synthetic["synthetic"] = serde_json::json!(true);
         let synthetic: ActionArmLineageV1 = serde_json::from_value(synthetic).unwrap();
         assert!(synthetic.completeness_blockers(200).contains(&"synthetic_action_arm_lineage_ineligible".to_owned()));
+    }
+
+    #[test]
+    fn action_fill_cashflow_persists_signed_spot_legs_and_rejects_future_or_synthetic_fx() {
+        let lineage: ActionArmLineageV1 = serde_json::from_value(lineage()).unwrap();
+        let rates = UsdRatesResponse {
+            rates: BTreeMap::from([("USD".to_owned(), 1.0), ("USDT".to_owned(), 1.0)]),
+            updated_at: 900,
+            updated_at_by_currency: BTreeMap::from([("USD".to_owned(), 0), ("USDT".to_owned(), 900)]),
+            source_record_id_by_currency: BTreeMap::from([("USDT".to_owned(), "USDT-USD:900".to_owned())]),
+            source_system: "OKX".to_owned(),
+            synthetic: false,
+        };
+        let evidence = ActionFillCashflowEvidenceV1::from_fill(
+            &lineage,
+            "pm-fill:v1:epoch:1",
+            "BTC-USDT",
+            &TradeSide::Buy,
+            0.25,
+            100.0,
+            1_000,
+            Some("paper-epoch-1"),
+            Some(5),
+            Some("paper-fill-1"),
+            true,
+            -0.1,
+            true,
+            "USDT",
+            Some(&rates),
+        );
+        assert!(evidence.complete, "{:?}", evidence.blockers);
+        assert!(!evidence.synthetic);
+        assert_eq!(evidence.cash_legs[0].amount, 0.25);
+        assert_eq!(evidence.cash_legs[1].amount, -25.0);
+        assert_eq!(evidence.cash_legs[2].amount, -0.1);
+        assert_eq!(evidence.fx_marks[0].source_timestamp_utc_ms, 900);
+        assert_eq!(evidence.fx_marks[0].source_record_id, "USDT-USD:900");
+
+        let fill = serde_json::json!({
+            "id":"fill-1", "fill_id":"pm-fill:v1:epoch:1", "symbol":"BTC-USDT",
+            "side":"buy", "quantity":0.25, "execution_price":100.0, "timestamp":1000,
+            "paper_exchange_recorded_at_utc_ms":1000,
+            "fee":-0.1, "fee_known":true, "fee_currency":"USDT",
+            "action_arm_lineage":serde_json::to_value(&lineage).unwrap(),
+            "action_fill_cashflow_evidence":serde_json::to_value(&evidence).unwrap()
+        });
+        let stored: PositionTrade = serde_json::from_value(fill.clone()).unwrap();
+        let restored: PositionTrade =
+            serde_json::from_value(serde_json::to_value(stored).unwrap()).unwrap();
+        assert_eq!(
+            restored.action_fill_cashflow_evidence.as_ref(),
+            Some(&evidence)
+        );
+
+        let mut future_rates = rates.clone();
+        future_rates.updated_at = 1_001;
+        future_rates
+            .updated_at_by_currency
+            .insert("USDT".to_owned(), 1_001);
+        future_rates
+            .source_record_id_by_currency
+            .insert("USDT".to_owned(), "USDT-USD:1001".to_owned());
+        let future = ActionFillCashflowEvidenceV1::from_fill(
+            &lineage,
+            "pm-fill:v1:epoch:2",
+            "BTC-USDT",
+            &TradeSide::Buy,
+            0.25,
+            100.0,
+            1_000,
+            Some("paper-epoch-1"),
+            Some(6),
+            Some("paper-fill-2"),
+            true,
+            -0.1,
+            true,
+            "USDT",
+            Some(&future_rates),
+        );
+        assert!(!future.complete);
+        assert!(future
+            .blockers
+            .contains(&"action_fill_cash_source_fx_mark_missing:USDT".to_owned()));
+
+        let mut synthetic_rates = rates;
+        synthetic_rates.synthetic = true;
+        let synthetic = ActionFillCashflowEvidenceV1::from_fill(
+            &lineage,
+            "pm-fill:v1:epoch:3",
+            "BTC-USDT",
+            &TradeSide::Sell,
+            0.25,
+            100.0,
+            1_000,
+            Some("paper-epoch-1"),
+            Some(7),
+            Some("paper-fill-3"),
+            true,
+            -0.1,
+            true,
+            "USDT",
+            Some(&synthetic_rates),
+        );
+        assert!(synthetic.synthetic);
+        assert!(!synthetic.complete);
     }
 }
 

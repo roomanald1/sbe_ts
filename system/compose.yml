@@ -262,6 +262,7 @@ services:
     command: ["npm", "run", "dev", "--", "--host", "0.0.0.0", "--port", "5173", "--strictPort"]
     volumes:
       - "${REPO_ROOT:-..}/src/typescript/workspace/apps/react-app:/app/apps/react-app"
+      - "${REPO_ROOT:-..}/src/typescript/workspace/packages/ui-platform:/app/packages/ui-platform"
       - /app/apps/react-app/node_modules
     environment:
       NODE_OPTIONS: --max-old-space-size=768

@@ -37,6 +37,8 @@ const SUPPORTED_STRUCTURE_CATALOGUE_IDS: &[&str] = &[
     "REV-TWEEZER",
     "REV-SFP",
     "CONT-IB",
+    "CONT-BP",
+    "CONT-H1H2-L1L2",
     "CONT-NR4",
     "NR7",
     "CONT-SQUEEZE",
@@ -279,6 +281,8 @@ pub fn structure_catalogue_id_for_detector(detector_version: &str) -> Option<&'s
         "REV-TWEEZER:v1" => "REV-TWEEZER",
         "REV-SFP:v1" => "REV-SFP",
         "CONT-IB:v1" => "CONT-IB",
+        "CONT-BP:v1" => "CONT-BP",
+        "CONT-H1H2-L1L2:v1" => "CONT-H1H2-L1L2",
         "CONT-NR4:v1" => "CONT-NR4",
         "NR7:v1" => "NR7",
         "CONT-SQUEEZE:v1" => "CONT-SQUEEZE",
@@ -312,6 +316,14 @@ mod tests {
             Some(StructureCatalogueCapability::Supported)
         );
         assert_eq!(
+            structure_catalogue_capability("CONT-BP"),
+            Some(StructureCatalogueCapability::Supported)
+        );
+        assert_eq!(
+            structure_catalogue_capability("CONT-H1H2-L1L2"),
+            Some(StructureCatalogueCapability::Supported)
+        );
+        assert_eq!(
             structure_catalogue_capability("REV-3DRIVE"),
             Some(StructureCatalogueCapability::Unsupported)
         );
@@ -325,6 +337,14 @@ mod tests {
         assert_eq!(
             structure_catalogue_id_for_detector("REV-SFP:v1"),
             Some("REV-SFP")
+        );
+        assert_eq!(
+            structure_catalogue_id_for_detector("CONT-BP:v1"),
+            Some("CONT-BP")
+        );
+        assert_eq!(
+            structure_catalogue_id_for_detector("CONT-H1H2-L1L2:v1"),
+            Some("CONT-H1H2-L1L2")
         );
         assert_eq!(structure_catalogue_id_for_detector("HYP-ENGULF:v1"), None);
     }

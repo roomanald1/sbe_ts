@@ -7,7 +7,7 @@
   flex-direction: column;
   overflow: auto;
   overscroll-behavior: contain;
-  scrollbar-color: #465363 #11151a;
+  scrollbar-color: var(--surface-scrollbar) var(--surface-inset);
   scrollbar-width: thin;
 }
 
@@ -19,7 +19,7 @@
   min-height: 0;
   align-content: start;
   padding: var(--operator-space-3, 0.75rem);
-  color: var(--operator-muted, #b3b3b3);
+  color: var(--operator-muted, var(--ink));
   font-size: var(--operator-font-small, 0.75rem);
 }
 
@@ -33,7 +33,7 @@
 
 .ui-unavailable-dashboard-widget summary {
   cursor: pointer;
-  color: var(--operator-text, #ededed);
+  color: var(--operator-text, var(--ink));
 }
 
 .ui-unavailable-dashboard-widget dl {
@@ -44,7 +44,7 @@
 }
 
 .ui-unavailable-dashboard-widget dt {
-  color: var(--operator-muted, #b3b3b3);
+  color: var(--operator-muted, var(--ink));
 }
 
 .ui-unavailable-dashboard-widget dd {
@@ -72,8 +72,7 @@
 .dashboard-widget-content .operator-panel:not(:has(> .operator-panel__body)) {
   overflow: auto;
   overscroll-behavior: contain;
-  scrollbar-color: var(--operator-scrollbar-thumb, #465363)
-    var(--operator-scrollbar-track, #11151a);
+  scrollbar-color: var(--surface-scrollbar) var(--surface-inset);
   scrollbar-width: thin;
 }
 
@@ -85,14 +84,14 @@
 
 .dashboard-widget-content
   .operator-panel:not(:has(> .operator-panel__body))::-webkit-scrollbar-track {
-  background: var(--operator-scrollbar-track, #11151a);
+  background: var(--operator-scrollbar-track, var(--surface-inset));
 }
 
 .dashboard-widget-content
   .operator-panel:not(:has(> .operator-panel__body))::-webkit-scrollbar-thumb {
-  border: 2px solid var(--operator-scrollbar-track, #11151a);
+  border: 2px solid var(--operator-scrollbar-track, var(--line-soft));
   border-radius: 8px;
-  background: var(--operator-scrollbar-thumb, #465363);
+  background: var(--operator-scrollbar-thumb, var(--surface-scrollbar));
 }
 
 .dashboard-widget-content::-webkit-scrollbar {
@@ -101,13 +100,13 @@
 }
 
 .dashboard-widget-content::-webkit-scrollbar-track {
-  background: #11151a;
+  background: var(--surface-inset);
 }
 
 .dashboard-widget-content::-webkit-scrollbar-thumb {
-  border: 2px solid #11151a;
+  border: 2px solid var(--line-soft);
   border-radius: 8px;
-  background: #465363;
+  background: var(--surface-scrollbar);
 }
 
 .dashboard-widget-content > * {
@@ -138,7 +137,7 @@
   flex: 1 1 0;
   overflow: auto;
   overscroll-behavior: contain;
-  scrollbar-color: #465363 #11151a;
+  scrollbar-color: var(--surface-scrollbar) var(--surface-inset);
   scrollbar-width: thin;
 }
 
@@ -160,7 +159,7 @@
     [class$='-grid-wrap'],
     [class$='-table-wrap']
   )::-webkit-scrollbar-track {
-  background: #11151a;
+  background: var(--surface-inset);
 }
 
 .dashboard-widget-content:not(:has(.operator-panel))
@@ -170,9 +169,9 @@
     [class$='-grid-wrap'],
     [class$='-table-wrap']
   )::-webkit-scrollbar-thumb {
-  border: 2px solid #11151a;
+  border: 2px solid var(--line-soft);
   border-radius: 8px;
-  background: #465363;
+  background: var(--surface-scrollbar);
 }
 
 /* OperatorPanel body is the sole scrollport for native tables it contains. */
@@ -192,8 +191,8 @@
   box-sizing: border-box;
   width: 8px;
   height: 8px;
-  border-right: 2px solid #63758a;
-  border-bottom: 2px solid #63758a;
+  border-right: 2px solid var(--line);
+  border-bottom: 2px solid var(--line);
   cursor: nwse-resize;
   touch-action: none;
 }
@@ -206,15 +205,15 @@
   box-sizing: border-box;
   width: 14px;
   height: 40px;
-  border: 1px solid #9bbce0;
+  border: 1px solid var(--line);
   border-right: 0;
   border-radius: 5px 0 0 5px;
   background:
-    linear-gradient(#c6ddf5, #c6ddf5) center 12px / 5px 2px no-repeat,
-    linear-gradient(#c6ddf5, #c6ddf5) center 19px / 5px 2px no-repeat,
-    linear-gradient(#c6ddf5, #c6ddf5) center 26px / 5px 2px no-repeat,
-    #34506f;
-  box-shadow: 0 0 5px rgb(105 174 252 / 55%);
+    linear-gradient(var(--ink), var(--ink)) center 12px / 5px 2px no-repeat,
+    linear-gradient(var(--ink), var(--ink)) center 19px / 5px 2px no-repeat,
+    linear-gradient(var(--ink), var(--ink)) center 26px / 5px 2px no-repeat,
+    var(--surface-raised);
+  box-shadow: 0 0 5px var(--shadow-highlight);
   cursor: ew-resize;
   touch-action: none;
   transform: translateY(-50%);
@@ -222,8 +221,8 @@
 
 .dashboard-widget-remove:hover {
   border-color: var(--coral);
-  background: #2b1c1b;
-  color: #ffaaa2;
+  background: var(--coral-wash);
+  color: var(--coral);
 }
 
 .dashboard-widget-remove:focus-visible {

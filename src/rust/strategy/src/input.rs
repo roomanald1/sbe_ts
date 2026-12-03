@@ -95,6 +95,26 @@ pub struct StructureContinuationProjection {
     pub rejected_out_of_order: u64,
     pub restart_generation: u64,
     pub observed_at_ms: Option<u64>,
+    #[serde(default)]
+    pub boundary_level: Option<f64>,
+    #[serde(default)]
+    pub breakout_at_ms: Option<u64>,
+    #[serde(default)]
+    pub retest_at_ms: Option<u64>,
+    #[serde(default)]
+    pub atr_at_breakout: Option<f64>,
+    #[serde(default)]
+    pub retest_tolerance_atr: Option<f64>,
+    #[serde(default)]
+    pub expiry_at_ms: Option<u64>,
+    #[serde(default)]
+    pub attempt_number: Option<u8>,
+    #[serde(default)]
+    pub trend_swing_occurrence_at_ms: Option<[u64; 4]>,
+    #[serde(default)]
+    pub trend_swing_confirmation_at_ms: Option<[u64; 4]>,
+    #[serde(default)]
+    pub countertrend_close_at_ms: Option<u64>,
     /// These fields are set only by the source detector's durable occurrence
     /// lifecycle. Missing legacy identity remains unknown and is never derived.
     pub opportunity_cluster_id: Option<String>,
@@ -141,12 +161,18 @@ impl StructureReversalProjection {
                 sweep_extreme: self.sweep_extreme,
                 target_level: self.target_level,
                 atr_at_sweep: self.atr_at_sweep,
+                atr_at_structure: None,
                 penetration_atr: self.penetration_atr,
+                retest_tolerance_atr: None,
                 occurred_at_ms: self.occurred_at_ms,
                 detected_at_ms: self.detected_at_ms,
                 confirmed_at_ms: self.confirmed_at_ms,
                 expiry_at_ms: self.expiry_at_ms,
                 confirmation_bars: self.confirmation_bars,
+                attempt_number: None,
+                trend_swing_occurrence_at_ms: None,
+                trend_swing_confirmation_at_ms: None,
+                countertrend_close_at_ms: None,
                 scout_arm_evidence: None,
             },
         )
@@ -183,6 +209,17 @@ impl StructureContinuationProjection {
                     .filter(|value| matches!(*value, "range" | "trend" | "volatile" | "mixed"))
                     .map(str::to_owned),
                 horizon_seconds,
+                level: self.boundary_level,
+                atr_at_structure: self.atr_at_breakout,
+                retest_tolerance_atr: self.retest_tolerance_atr,
+                occurred_at_ms: self.breakout_at_ms,
+                detected_at_ms: self.retest_at_ms.or(self.observed_at_ms),
+                confirmed_at_ms: self.retest_at_ms,
+                expiry_at_ms: self.expiry_at_ms,
+                attempt_number: self.attempt_number,
+                trend_swing_occurrence_at_ms: self.trend_swing_occurrence_at_ms,
+                trend_swing_confirmation_at_ms: self.trend_swing_confirmation_at_ms,
+                countertrend_close_at_ms: self.countertrend_close_at_ms,
                 ..Default::default()
             },
         )
@@ -1245,7 +1282,11 @@ mod walk_forward_evidence_contract_tests {
 
 #[cfg(test)]
 mod structure_projection_contract_tests {
-    use super::{StrategyInput, StrategyMarketSignal};
+    use super::{
+        StrategyInput, StrategyMarketSignal, StructureAttribution,
+        StructureContinuationProjection,
+    };
+    use std::collections::BTreeMap;
 
     #[test]
     fn legacy_signal_defaults_structure_projection_to_empty() {
@@ -1403,6 +1444,65 @@ mod structure_projection_contract_tests {
         );
         assert!(serialized.get("structure_attribution").is_none());
         assert!(serialized.get("opportunity_cluster").is_none());
+    }
+
+    #[test]
+    fn breakout_pullback_projection_preserves_verified_boundary_and_retest_lineage() {
+        let parameters = BTreeMap::from([
+            ("lookback_bars".to_owned(), 20.0),
+            ("minimum_breakout_clearance_atr".to_owned(), 0.05),
+            ("maximum_retest_tolerance_atr".to_owned(), 0.25),
+            ("maximum_retest_bars".to_owned(), 10.0),
+        ]);
+        let projection = StructureContinuationProjection {
+            detector_id: "CONT-BP:v1".into(),
+            result: "match".into(),
+            direction: Some("bullish".into()),
+            timeframe_ms: 60_000,
+            availability: "available".into(),
+            market_stream_status: "continuous".into(),
+            volume_status: "complete".into(),
+            gap_count: 0,
+            rejected_out_of_order: 0,
+            restart_generation: 1,
+            observed_at_ms: Some(1_020),
+            boundary_level: Some(100.0),
+            breakout_at_ms: Some(1_000),
+            retest_at_ms: Some(1_020),
+            atr_at_breakout: Some(2.0),
+            retest_tolerance_atr: Some(0.25),
+            expiry_at_ms: Some(1_600),
+            attempt_number: None,
+            trend_swing_occurrence_at_ms: None,
+            trend_swing_confirmation_at_ms: None,
+            countertrend_close_at_ms: None,
+            opportunity_cluster_id: Some("op1-0123456789abcdef0123456789abcdef".into()),
+            catalogue_id: Some("CONT-BP".into()),
+            opportunity_identity_version: Some(1),
+            detector_version: Some("CONT-BP:v1".into()),
+            variant_id: Some("breakout-retest".into()),
+            parameters_sha256: Some(
+                StructureAttribution::parameters_sha256_for(&parameters)
+                    .strip_prefix("sha256:")
+                    .unwrap()
+                    .to_owned(),
+            ),
+            parameters: Some(parameters),
+        };
+        let attribution = projection
+            .source_attribution(Some("range"), Some(300))
+            .expect("supported source-issued breakout-pullback identity becomes attribution");
+        assert_eq!(attribution.catalogue_id, "CONT-BP");
+        assert_eq!(attribution.detector_version, "CONT-BP:v1");
+        assert!(attribution.has_verified_parameters());
+        let context = attribution.context.unwrap();
+        assert_eq!(context.level, Some(100.0));
+        assert_eq!(context.atr_at_structure, Some(2.0));
+        assert_eq!(context.retest_tolerance_atr, Some(0.25));
+        assert_eq!(context.occurred_at_ms, Some(1_000));
+        assert_eq!(context.detected_at_ms, Some(1_020));
+        assert_eq!(context.confirmed_at_ms, Some(1_020));
+        assert_eq!(context.expiry_at_ms, Some(1_600));
     }
 }
 pub type Signal = StrategyMarketSignal;

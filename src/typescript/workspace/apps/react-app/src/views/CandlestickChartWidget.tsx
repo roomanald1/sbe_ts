@@ -794,7 +794,7 @@ export function CandlestickChartWidget({
             y="0"
             width={width}
             height={height}
-            fill="#0d1117"
+            fill="var(--paper)"
             pointerEvents="none"
           />
           {viewport && scales && (
@@ -811,13 +811,13 @@ export function CandlestickChartWidget({
                       x2={width - PLOT.right}
                       y1={y}
                       y2={y}
-                      stroke="#242b35"
+                      stroke="var(--muted)"
                     />
                     <text
                       x={PLOT.left - 7}
                       y={y + 4}
                       textAnchor="end"
-                      fill="#9aa4b2"
+                      fill="var(--ink)"
                       fontSize="11"
                     >
                       {price.toPrecision(6)}
@@ -834,7 +834,7 @@ export function CandlestickChartWidget({
                 .map((candle) => {
                   const x = scales.x(candle.open_time_ms);
                   const rising = candle.close >= candle.open;
-                  const color = rising ? '#39c995' : '#f16d78';
+                  const color = rising ? 'var(--green)' : 'var(--coral)';
                   const bodyY = scales.y(Math.max(candle.open, candle.close));
                   const bodyHeight = Math.max(
                     1,
@@ -877,6 +877,43 @@ export function CandlestickChartWidget({
                     </g>
                   );
                 })}
+              {state.structureOccurrences
+                .slice(0, 64)
+                .map((occurrence, index) => (
+                  <g
+                    key={`${occurrence.detectorId}:${occurrence.lineage.opportunityClusterId ?? 'unknown'}:${index}`}
+                    data-structure-occurrence={occurrence.detectorId}
+                    data-lineage={occurrence.lineage.status}
+                    data-lifecycle={occurrence.lifecycle}
+                    pointerEvents="none"
+                  >
+                    {occurrence.points
+                      .filter(
+                        (point) =>
+                          point.timeMs >= viewport.startTimeMs &&
+                          point.timeMs <= viewport.endTimeMs &&
+                          point.price >= viewport.minPrice &&
+                          point.price <= viewport.maxPrice,
+                      )
+                      .map((point, pointIndex) => (
+                        <circle
+                          key={`${point.role}:${pointIndex}`}
+                          cx={scales.x(point.timeMs)}
+                          cy={scales.y(point.price)}
+                          r={point.role === 'retest' ? 5 : 4}
+                          fill={
+                            occurrence.direction === 'bearish'
+                              ? 'var(--coral)'
+                              : 'var(--ink)'
+                          }
+                          stroke="var(--paper)"
+                          strokeWidth="1.5"
+                        >
+                          <title>{`${occurrence.detectorId} · ${point.role} · ${occurrence.sourceResult} · lineage ${occurrence.lineage.status} · lifecycle unknown · ${new Date(point.timeMs).toISOString()} · ${point.price}`}</title>
+                        </circle>
+                      ))}
+                  </g>
+                ))}
               {state.drawingsVisible &&
                 activeAnalysis?.drawings
                   .filter((drawing) => drawing.visible)
@@ -942,8 +979,8 @@ export function CandlestickChartWidget({
                                 cx={point.x}
                                 cy={point.y}
                                 r="5"
-                                fill="#f5c451"
-                                stroke="#111820"
+                                fill="var(--amber)"
+                                stroke="var(--paper)"
                                 strokeWidth="2"
                                 onPointerDown={(event) =>
                                   beginDrawingDrag(event, drawing, index)
@@ -965,7 +1002,7 @@ export function CandlestickChartWidget({
                             d={preview.path}
                             fill={preview.fill ?? 'none'}
                             fillOpacity="0.08"
-                            stroke="#f5c451"
+                            stroke="var(--amber)"
                             strokeWidth="2"
                             strokeDasharray="6 4"
                           />
@@ -975,7 +1012,7 @@ export function CandlestickChartWidget({
                             key={index}
                             x={label.x}
                             y={label.y}
-                            fill="#f5c451"
+                            fill="var(--amber)"
                             fontSize="11"
                           >
                             {label.text}
@@ -995,7 +1032,7 @@ export function CandlestickChartWidget({
                   const x = scales.x(candle.open_time_ms);
                   const y = PLOT.top + scales.plot.height + 12;
                   return (
-                    <text x={x} y={y} fill="#c5ccd5" fontSize="10">
+                    <text x={x} y={y} fill="var(--ink)" fontSize="10">
                       {new Date(candle.open_time_ms).toISOString().slice(0, 16)}
                       Z · O {candle.open} H {candle.high} L {candle.low} C{' '}
                       {candle.close} · V {candle.base_volume ?? '—'}
@@ -1009,7 +1046,7 @@ export function CandlestickChartWidget({
               x={width / 2}
               y={height / 2}
               textAnchor="middle"
-              fill="#9aa4b2"
+              fill="var(--ink)"
             >
               {state.loading
                 ? 'Loading historical candles…'

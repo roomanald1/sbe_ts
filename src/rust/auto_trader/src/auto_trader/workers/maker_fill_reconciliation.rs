@@ -14,6 +14,99 @@ fn is_maker_order_reconcilable(order_type: &str, status: &str) -> bool {
         )
 }
 
+fn passive_retest_action_hash_is_valid(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|digest| {
+        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
+}
+
+/// Read only the bounded source-assignment expiry persisted with a passive
+/// retest request. This is not derived from an order-book touch or a modeled
+/// fill; the source event's immutable expiry is the only structure-time bound
+/// this worker can enforce without a live detector disposition. PM's bounded
+/// market_path contains match-response snapshots with a match-request cursor,
+/// not a canonical market-mark record ID or a detector acceptance state, so a
+/// quote beyond the sweep boundary alone is not enough to cancel as invalidated.
+fn passive_retest_source_expiry_ms(order: &TraderOrder) -> Option<u64> {
+    let snapshot = order.revalidation_snapshot.as_ref()?;
+    let request = snapshot.submission_request.as_ref()?;
+    let body = &request.body;
+    let revalidation = &body["scout_passive_entry_revalidation"];
+    let lineage = &body["action_arm_lineage"];
+    let source_mark = &revalidation["decision_mark"];
+    let nonempty = |value: &serde_json::Value| {
+        value
+            .as_str()
+            .is_some_and(|text| !text.trim().is_empty() && text.len() <= 512)
+    };
+    let Some(expiry_ms) = revalidation["expires_at_ms"].as_u64() else {
+        return None;
+    };
+    let Some(source_limit_price) = revalidation["limit_price"].as_f64() else {
+        return None;
+    };
+    let Some(action_sha256) = revalidation["action_sha256"].as_str() else {
+        return None;
+    };
+    let Some(source_epoch) = source_mark["source_epoch"].as_str() else {
+        return None;
+    };
+    let Some(source_cursor) = source_mark["source_cursor"].as_u64() else {
+        return None;
+    };
+    (request.method == "POST"
+        && request.path == "/positions/orders"
+        && body["order_type"] == "post-only-limit"
+        && revalidation["schema_version"].as_u64() == Some(1)
+        && revalidation["entry_timing"] == "first_reclaim_retest"
+        && revalidation["market_touch_is_not_a_fill"] == true
+        && revalidation["realized_outcomes_require_authoritative_pm_fill"] == true
+        && nonempty(&revalidation["request_id"])
+        && nonempty(&revalidation["source_insight_event_id"])
+        && nonempty(&revalidation["opportunity_cluster_id"])
+        && nonempty(&revalidation["comparison_id"])
+        && nonempty(&revalidation["arm_id"])
+        && passive_retest_action_hash_is_valid(action_sha256)
+        && lineage["arm_role"] == "candidate"
+        && lineage["action_sha256"].as_str() == Some(action_sha256)
+        && lineage["assignment_id"] == revalidation["request_id"]
+        && lineage["source_insight_event_id"] == revalidation["source_insight_event_id"]
+        && lineage["opportunity_cluster_id"] == revalidation["opportunity_cluster_id"]
+        && lineage["comparison_id"] == revalidation["comparison_id"]
+        && lineage["arm_id"] == revalidation["arm_id"]
+        && lineage["symbol"] == order.symbol
+        && body["lifecycle"]["opportunity_id"].as_str() == snapshot.opportunity_id.as_deref()
+        && order.execution_order_id.is_some()
+        && order.submitted_limit_price == Some(source_limit_price)
+        && !source_epoch.trim().is_empty()
+        && source_cursor > 0
+        && source_mark["symbol"] == order.symbol
+        && source_mark["source_system"] == "paper_exchange.market_data_cache"
+        && source_mark["source_record_id"]
+            == format!("paper-book:v1:{source_epoch}:{}:{source_cursor}", order.symbol)
+        && source_mark["quote_timestamp_ms"].as_u64().is_some()
+        && revalidation["source_level"].as_f64().is_some_and(|value| value.is_finite() && value > 0.0)
+        && revalidation["sweep_extreme"].as_f64().is_some_and(|value| value.is_finite() && value > 0.0)
+        && revalidation["atr_at_sweep"].as_f64().is_some_and(|value| value.is_finite() && value > 0.0)
+        && source_limit_price.is_finite()
+        && source_limit_price > 0.0
+        && body["limit_price"].as_f64() == Some(source_limit_price)
+        && body["expires_at"].as_u64() == Some(expiry_ms))
+        .then_some(expiry_ms)
+}
+
+fn passive_retest_order_expiry_cancel_reason(order: &TraderOrder, now_ms: u64) -> Option<String> {
+    let source_expiry = passive_retest_source_expiry_ms(order)?;
+    match order.expires_at {
+        Some(order_expiry) if order_expiry <= source_expiry && now_ms < source_expiry => None,
+        Some(order_expiry) if order_expiry > source_expiry => Some(format!(
+            "passive_source_expiry_not_enforced_by_pm_order:{order_expiry}>{source_expiry}"
+        )),
+        None => Some("passive_source_expiry_missing_from_pm_order".to_owned()),
+        _ => Some("passive_source_expired".to_owned()),
+    }
+}
+
 #[derive(Clone, Deserialize, Serialize)]
 struct MakerFillRecord {
     id: String,
@@ -549,6 +642,29 @@ async fn reconcile_maker_fills(
         .flatten()
         .filter_map(|item| item["id"].as_str().map(str::to_owned))
         .collect::<std::collections::HashSet<_>>();
+    let source_expiry_cancellations = {
+        let settings = state.settings.lock().await;
+        settings
+            .orders
+            .iter()
+            .filter(|order| {
+                order.purpose == "signal"
+                    && is_maker_execution_order_type(&order.order_type)
+                    && matches!(order.status.as_str(), "accepted" | "resting" | "partially_filled")
+                    && order.failure_reason.is_none()
+                    && order
+                        .execution_order_id
+                        .as_ref()
+                        .is_some_and(|id| active_ids.contains(id))
+            })
+            .filter_map(|order| {
+                let order_id = order.execution_order_id.clone()?;
+                let reason = passive_retest_order_expiry_cancel_reason(order, state.now_ms())?;
+                Some((order_id, reason))
+            })
+            .take(32)
+            .collect::<Vec<_>>()
+    };
     let mut settings = state.settings.lock().await;
     let mut changed = false;
     let canonical_lifecycle_links = settings.canonical_lifecycle_links.clone();
@@ -873,6 +989,46 @@ async fn reconcile_maker_fills(
     if changed {
         request_settings_persist(state)?;
     }
+    drop(settings);
+
+    // The normal PM order TTL is source-capped at submission. This is a
+    // defensive reconciliation for legacy/corrupted passive rows whose PM TTL
+    // is absent or later than the immutable source expiry, and for expiry
+    // races where PM still reports the order active. Do not mutate fill or
+    // position state from the cancellation response; the next reconciliation
+    // re-reads authoritative fills first, so a fill/cancel race cannot become
+    // an inferred no-fill.
+    for (execution_order_id, reason) in source_expiry_cancellations {
+        let path = format!("/positions/orders/{execution_order_id}");
+        let response = crate::service_rpc::position_request("DELETE", &path, None)
+            .await
+            .map_err(|error| {
+                (
+                    StatusCode::BAD_GATEWAY,
+                    format!("Unable to cancel source-expired passive order {execution_order_id}: {error}"),
+                )
+            })?;
+        if !((200..300).contains(&response.status) || response.status == 404) {
+            return Err((
+                StatusCode::BAD_GATEWAY,
+                format!(
+                    "Position Management rejected source-expiry cancellation for {execution_order_id}: {}",
+                    response.status
+                ),
+            ));
+        }
+        let mut settings = state.settings.lock().await;
+        if let Some(order) = settings.orders.iter_mut().find(|order| {
+            order.execution_order_id.as_deref() == Some(execution_order_id.as_str())
+                && matches!(order.status.as_str(), "accepted" | "resting" | "partially_filled")
+                && order.failure_reason.is_none()
+        }) {
+            order.failure_reason = Some(format!("passive_source_expiry_cancel_requested:{reason}"));
+            request_settings_persist(state)?;
+            drop(settings);
+            persist_settings_snapshot_durable(state).await?;
+        }
+    }
     Ok(())
 }
 
@@ -1011,6 +1167,101 @@ mod maker_reconciliation_tests {
         order.execution_order_id = Some("resting-1".into());
         order.decision_id = Some("decision-1".into());
         order
+    }
+
+    fn maker_order_with_passive_source_expiry() -> TraderOrder {
+        let mut order = test_maker_order();
+        order.status = "resting".into();
+        order.expires_at = Some(3_000);
+        order.submitted_limit_price = Some(100.0);
+        let source_hash = format!("sha256:{}", "a".repeat(64));
+        order.revalidation_snapshot = Some(RestingOrderRevalidationSnapshot {
+            symbol: "BTC-USDT".into(),
+            strategy: "live-vwap-dislocation".into(),
+            direction: "bullish".into(),
+            signal_timestamp_ms: 1_000,
+            opportunity_id: Some("opportunity-passive".into()),
+            profile_id: Some("profile-1".into()),
+            profile_version: Some(1),
+            execution_profile_id: Some("PostOnlyLimit:P0".into()),
+            execution_profile_version: Some(1),
+            parameter_hash: Some("profile-1".into()),
+            event_identity_version: None,
+            event_id: None,
+            episode_id: None,
+            submission_request: Some(PersistedEntryRequest {
+                schema_version: 1,
+                method: "POST".into(),
+                path: "/positions/orders".into(),
+                body: serde_json::json!({
+                    "order_type":"post-only-limit",
+                    "limit_price":100.0,
+                    "expires_at":2_000,
+                    "lifecycle":{"opportunity_id":"opportunity-passive"},
+                    "action_arm_lineage":{
+                        "family":"execution_alternative",
+                        "comparison_id":"comparison-1",
+                        "arm_id":"candidate-1",
+                        "arm_role":"candidate",
+                        "action_sha256":source_hash,
+                        "assignment_id":"request-1",
+                        "source_insight_event_id":"insights:event-1",
+                        "opportunity_cluster_id":"cluster-1",
+                        "symbol":"BTC-USDT"
+                    },
+                    "scout_passive_entry_revalidation":{
+                        "schema_version":1,
+                        "entry_timing":"first_reclaim_retest",
+                        "action_sha256":source_hash,
+                        "request_id":"request-1",
+                        "source_insight_event_id":"insights:event-1",
+                        "opportunity_cluster_id":"cluster-1",
+                        "comparison_id":"comparison-1",
+                        "arm_id":"candidate-1",
+                        "source_level":100.0,
+                        "sweep_extreme":99.0,
+                        "atr_at_sweep":1.0,
+                        "limit_price":100.0,
+                        "expires_at_ms":2_000,
+                        "market_touch_is_not_a_fill":true,
+                        "realized_outcomes_require_authoritative_pm_fill":true,
+                        "decision_mark":{
+                            "symbol":"BTC-USDT",
+                            "quote_timestamp_ms":1_100,
+                            "bid":100.5,
+                            "ask":100.6,
+                            "source_system":"paper_exchange.market_data_cache",
+                            "source_epoch":"market-epoch-1",
+                            "source_cursor":7,
+                            "source_record_id":"paper-book:v1:market-epoch-1:BTC-USDT:7"
+                        }
+                    }
+                }),
+            }),
+            submission_recovery_context: Some(serde_json::json!({"signal":{}})),
+        });
+        order
+    }
+
+    #[test]
+    fn source_expiry_cancel_requires_exact_persisted_passive_assignment_and_pm_ttl() {
+        let mut order = maker_order_with_passive_source_expiry();
+        assert_eq!(passive_retest_source_expiry_ms(&order), Some(2_000));
+        assert!(passive_retest_order_expiry_cancel_reason(&order, 1_999)
+            .is_some_and(|reason| reason.contains("not_enforced_by_pm_order")));
+
+        order.expires_at = Some(2_000);
+        assert_eq!(passive_retest_order_expiry_cancel_reason(&order, 1_999), None);
+        assert_eq!(
+            passive_retest_order_expiry_cancel_reason(&order, 2_000).as_deref(),
+            Some("passive_source_expired")
+        );
+
+        order.revalidation_snapshot.as_mut().unwrap().submission_request
+            .as_mut().unwrap().body["scout_passive_entry_revalidation"]["decision_mark"] =
+            serde_json::Value::Null;
+        assert_eq!(passive_retest_source_expiry_ms(&order), None);
+        assert_eq!(passive_retest_order_expiry_cancel_reason(&order, 2_500), None);
     }
 
     #[test]

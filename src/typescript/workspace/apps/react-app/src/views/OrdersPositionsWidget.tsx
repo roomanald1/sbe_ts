@@ -28,6 +28,7 @@ import {
   projectOpenPositionBreakevenMove,
   projectOpenPositionCurrentMove,
   projectOpenPositionPnlMarkers,
+  projectPositionStructureOverlay,
   terminalPathForOrder,
   OrdersPositionsWidgetModel,
   sortClosedPositions,
@@ -39,6 +40,7 @@ import {
   type OrdersPositionsState,
   type PositionSort,
   type OpenPositionPnlMarker,
+  type PositionStructureOverlay,
 } from '../models/OrdersPositionsWidgetModel';
 import type {
   AutoTraderOutcome,
@@ -236,16 +238,16 @@ function PositionNetPnlBar({
   const toneValue = currentToneValue ?? currentValue;
   const markerColor = (kind: OpenPositionPnlMarker['kind']) =>
     kind === 'stop'
-      ? '#ef7180'
+      ? 'var(--coral)'
       : kind === 'target'
-        ? '#35c49a'
+        ? 'var(--green)'
         : kind === 'dynamic'
-          ? '#e8aa35'
+          ? 'var(--amber)'
           : kind === 'entry'
-            ? '#fff'
+            ? 'var(--ink)'
             : kind === 'current'
-              ? '#fff'
-              : '#fff';
+              ? 'var(--ink)'
+              : 'var(--ink)';
   return (
     <div className="operator-net-pnl" aria-label={currentLabel}>
       <div className="operator-net-pnl__labels">
@@ -253,10 +255,10 @@ function PositionNetPnlBar({
           style={{
             color:
               currentValue === undefined
-                ? '#e5a53a'
+                ? 'var(--amber)'
                 : toneValue !== undefined && toneValue >= 0
-                  ? '#35c49a'
-                  : '#ef7180',
+                  ? 'var(--green)'
+                  : 'var(--coral)',
           }}
         >
           {currentLabel}
@@ -271,7 +273,7 @@ function PositionNetPnlBar({
                 width: 6,
                 height: 6,
                 marginRight: 4,
-                backgroundColor: '#4da3ff',
+                backgroundColor: 'var(--ink)',
                 borderRadius: '50%',
               }}
             />
@@ -294,7 +296,7 @@ function PositionNetPnlBar({
           position: 'relative',
           height: 8,
           margin: '4px 3px',
-          background: '#343d43',
+          background: 'var(--surface)',
           borderRadius: 8,
         }}
       >
@@ -308,7 +310,8 @@ function PositionNetPnlBar({
               top: 0,
               height: '100%',
               borderRadius: 8,
-              backgroundColor: (toneValue ?? 0) >= 0 ? '#35c49a' : '#ef7180',
+              backgroundColor:
+                (toneValue ?? 0) >= 0 ? 'var(--green)' : 'var(--coral)',
               opacity: 0.9,
               zIndex: 0,
             }}
@@ -324,7 +327,7 @@ function PositionNetPnlBar({
               top: -3,
               width: 2,
               height: 14,
-              backgroundColor: '#4da3ff',
+              backgroundColor: 'var(--ink)',
               zIndex: 2,
             }}
             title="Net breakeven"
@@ -360,9 +363,9 @@ function PositionNetPnlBar({
             className={`is-${marker.kind}`}
             style={
               marker.kind === 'entry'
-                ? { color: '#fff', fontWeight: 700 }
+                ? { color: 'var(--ink)', fontWeight: 700 }
                 : marker.kind === 'current'
-                  ? { color: '#fff' }
+                  ? { color: 'var(--ink)' }
                   : undefined
             }
           >
@@ -565,6 +568,7 @@ function OpenPositionExcursionPath({
         mode="open"
         path={state.path}
         coverageSummary={state.coverageSummary}
+        structureOverlay={projectPositionStructureOverlay(position)}
       />
       {state.loading && (
         <small className="open-position-path-refreshing">Updating path…</small>
@@ -1336,7 +1340,10 @@ function ClosedRowDetails({
           <div className="position-excursion-path-cell position-details-path">
             <dt>Entry through exit and extended path</dt>
             <dd>
-              <ClosedExcursionPath path={position.continuousPricePath} />
+              <ClosedExcursionPath
+                path={position.continuousPricePath}
+                structureOverlay={projectPositionStructureOverlay(position)}
+              />
             </dd>
           </div>
         )}
@@ -1565,20 +1572,30 @@ function ClosedRowDetails({
 
 export function ClosedExcursionPath({
   path,
+  structureOverlay,
 }: {
   path?: ContinuousExcursionPath;
+  structureOverlay?: PositionStructureOverlay;
 }) {
-  return <ExcursionPathChart mode="closed" path={path} />;
+  return (
+    <ExcursionPathChart
+      mode="closed"
+      path={path}
+      structureOverlay={structureOverlay}
+    />
+  );
 }
 
 function ExcursionPathChart({
   path,
   mode,
   coverageSummary,
+  structureOverlay,
 }: {
   path?: ContinuousExcursionPath;
   mode: 'closed' | 'open';
   coverageSummary?: string;
+  structureOverlay?: PositionStructureOverlay;
 }) {
   const [chartResetKey, setChartResetKey] = useState(0);
   if (!path || !finite(path.entryPrice) || path.entryPrice <= 0) return null;
@@ -1630,7 +1647,31 @@ function ExcursionPathChart({
     }
     quotes.push({ timestamp: observation.timestamp, value: observation.value });
   });
-  const minTime = observations[0].timestamp;
+  const structurePoints = (structureOverlay?.points ?? []).flatMap((point) =>
+    finite(point.timestamp) && finite(point.price) && point.price > 0
+      ? [
+          {
+            ...point,
+            value: (point.price / path.entryPrice! - 1) * direction * 100,
+          },
+        ]
+      : [],
+  );
+  const minTime = Math.min(
+    observations[0].timestamp,
+    ...structurePoints.map((point) => point.timestamp),
+  );
+  const maxTime = Math.max(
+    observations.at(-1)!.timestamp,
+    ...structurePoints.map((point) => point.timestamp),
+  );
+  const values = [
+    ...quotes.flatMap((quote) => (quote.value == null ? [] : [quote.value])),
+    ...structurePoints.map((point) => point.value),
+  ];
+  const valueMin = Math.min(...values);
+  const valueMax = Math.max(...values);
+  const valuePadding = Math.max((valueMax - valueMin) * 0.08, 0.1);
   const valueAt = (timestamp: number) => {
     const nearest = observations.reduce((best, candidate) =>
       Math.abs(candidate.timestamp - timestamp) <
@@ -1641,15 +1682,15 @@ function ExcursionPathChart({
     return nearest.value;
   };
   const marks = [
-    ['Entry', path.entryTimestampMs, '#9aa7b8'],
+    ['Entry', path.entryTimestampMs, 'var(--ink)'],
     ...(mode === 'open'
-      ? [['Current', observations.at(-1)?.timestamp, '#5da9f6'] as const]
+      ? [['Current', observations.at(-1)?.timestamp, 'var(--ink)'] as const]
       : []),
-    ['Exit', path.exitTimestampMs, '#f2a93b'],
-    ['MFE', path.originalMfeAtMs, '#36b765'],
-    ['MAE', path.originalMaeAtMs, '#df5c5c'],
-    ['Ext. MFE', path.extendedMfeAtMs, '#36b765'],
-    ['Ext. MAE', path.extendedMaeAtMs, '#df5c5c'],
+    ['Exit', path.exitTimestampMs, 'var(--amber)'],
+    ['MFE', path.originalMfeAtMs, 'var(--green)'],
+    ['MAE', path.originalMaeAtMs, 'var(--coral)'],
+    ['Ext. MFE', path.extendedMfeAtMs, 'var(--green)'],
+    ['Ext. MAE', path.extendedMaeAtMs, 'var(--coral)'],
   ] as const;
   const eventPoints = marks.flatMap(([label, timestamp, color]) =>
     finite(timestamp)
@@ -1678,25 +1719,25 @@ function ExcursionPathChart({
           >
             <CartesianGrid
               vertical={false}
-              stroke="#294761"
+              stroke="var(--muted)"
               strokeDasharray="3 4"
             />
             <XAxis
               type="number"
               dataKey="timestamp"
-              domain={['dataMin', 'dataMax']}
+              domain={[minTime, maxTime]}
               tickFormatter={formatElapsed}
-              tick={{ fill: '#b5cce2', fontSize: 10 }}
+              tick={{ fill: 'var(--ink)', fontSize: 10 }}
               minTickGap={28}
-              axisLine={{ stroke: '#426482' }}
-              tickLine={{ stroke: '#426482' }}
+              axisLine={{ stroke: 'var(--muted)' }}
+              tickLine={{ stroke: 'var(--muted)' }}
             />
             <YAxis
               type="number"
               dataKey="value"
-              domain={['auto', 'auto']}
+              domain={[valueMin - valuePadding, valueMax + valuePadding]}
               tickFormatter={(value: number) => `${value.toFixed(2)}%`}
-              tick={{ fill: '#b5cce2', fontSize: 10 }}
+              tick={{ fill: 'var(--ink)', fontSize: 10 }}
               width={64}
               axisLine={false}
               tickLine={false}
@@ -1708,18 +1749,18 @@ function ExcursionPathChart({
               ]}
               labelFormatter={(timestamp) => formatElapsed(Number(timestamp))}
               contentStyle={{
-                border: '1px solid #315b7e',
+                border: '1px solid var(--muted)',
                 borderRadius: 4,
-                color: '#dcecff',
-                background: '#0c2032',
+                color: 'var(--ink)',
+                background: 'var(--surface)',
                 fontSize: 11,
               }}
             />
-            <ReferenceLine y={0} stroke="#b7cee4" strokeDasharray="4 4" />
+            <ReferenceLine y={0} stroke="var(--ink)" strokeDasharray="4 4" />
             {mode === 'closed' && finite(path.exitTimestampMs) && (
               <ReferenceLine
                 x={path.exitTimestampMs}
-                stroke="#f2a93b"
+                stroke="var(--amber)"
                 strokeDasharray="5 4"
               />
             )}
@@ -1730,14 +1771,31 @@ function ExcursionPathChart({
                 y={event.value}
                 r={4}
                 fill={event.color}
-                stroke="#0b1c2c"
+                stroke="var(--muted)"
                 strokeWidth={1}
+              />
+            ))}
+            {structurePoints.map((point, index) => (
+              <ReferenceDot
+                key={`structure:${point.role}:${point.timestamp}:${index}`}
+                x={point.timestamp}
+                y={point.value}
+                r={5}
+                fill="var(--ink)"
+                stroke="var(--muted)"
+                strokeWidth={1}
+                label={{
+                  value: point.role,
+                  position: 'top',
+                  fill: 'var(--ink)',
+                  fontSize: 10,
+                }}
               />
             ))}
             <Line
               type="linear"
               dataKey="value"
-              stroke="#5da9f6"
+              stroke="var(--ink)"
               strokeWidth={2.5}
               dot={false}
               activeDot={{ r: 4 }}
@@ -1750,11 +1808,11 @@ function ExcursionPathChart({
               height={20}
               travellerWidth={8}
               ariaLabel="Path graph zoom and pan range"
-              fill="#0b2134"
-              stroke="#5da9f6"
+              fill="var(--muted)"
+              stroke="var(--ink)"
               tickFormatter={(timestamp) => formatElapsed(Number(timestamp))}
             >
-              <Area dataKey="value" stroke="#5da9f6" fill="#214f76" />
+              <Area dataKey="value" stroke="var(--ink)" fill="var(--muted)" />
             </Brush>
           </LineChart>
         </ResponsiveContainer>
@@ -1788,6 +1846,20 @@ function ExcursionPathChart({
             The dashed line marks exit; dots mark the source timestamps of
             original and extended extrema. Fee-aware extended MFE/MAE
             percentages are shown separately in the table.
+          </>
+        )}
+        {structureOverlay && (
+          <>
+            {' '}
+            Decision-time{' '}
+            {structureOverlay.attribution?.detectorId ?? 'structure'} geometry;
+            lifecycle {structureOverlay.lifecycle}, hindsight{' '}
+            {structureOverlay.hindsight}. Policy{' '}
+            {structureOverlay.policyReference?.policyId ?? 'unknown'} v
+            {structureOverlay.policyReference?.policyVersion ?? 'unknown'} (
+            {structureOverlay.policyReferenceStatus}).
+            {structureOverlay.status === 'unknown' &&
+              ' Structure attribution is partial or unavailable.'}
           </>
         )}
       </figcaption>

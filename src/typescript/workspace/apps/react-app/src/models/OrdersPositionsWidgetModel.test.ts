@@ -11,6 +11,7 @@ import {
   OrdersPositionsWidgetModel,
   parseLifecycleHistory,
   projectScoutOutcomes,
+  projectPositionStructureOverlay,
   sortClosedPositions,
   sortOpenPositions,
   terminalPathForOrder,
@@ -65,6 +66,66 @@ function outcome(
 }
 
 describe('OrdersPositionsWidgetModel', () => {
+  it('projects decision-time structure geometry only for matching trade symbols', () => {
+    const structure = outcome({
+      structureAttribution: {
+        schemaVersion: 'structure_attribution:v1',
+        catalogueId: 'REV-SFP',
+        detectorId: 'REV-SFP:v1',
+        detectorVersion: 'REV-SFP:v1',
+        variantId: 'sweep-reclaim',
+        parametersSha256: `sha256:${'a'.repeat(64)}`,
+        opportunityClusterId: 'cluster-9',
+        armRole: 'baseline',
+        context: {
+          timeframe: '5m',
+          direction: 'bullish',
+          level: 100,
+          sweep_extreme: 95,
+          target_level: 110,
+          occurred_at_ms: 900,
+          detected_at_ms: 950,
+          confirmed_at_ms: 1_000,
+          expiry_at_ms: 2_000,
+        },
+      },
+      structurePolicyReference: {
+        policyId: 'policy-1',
+        policyVersion: 3,
+        policyHash: `sha256:${'b'.repeat(64)}`,
+        profileId: 'profile-1',
+        profileVersion: 2,
+      },
+    });
+    const projected = projectPositionStructureOverlay(structure, 'BTCUSDT');
+    assert.equal(projected?.status, 'known');
+    assert.equal(projected?.lifecycle, 'unknown');
+    assert.equal(projected?.hindsight, 'not_provided');
+    assert.equal(projected?.basis, 'decision_time');
+    assert.equal(projected?.policyReferenceStatus, 'known');
+    assert.equal(projected?.occurrenceTimeMs, 900);
+    assert.equal(projected?.detectedAtMs, 950);
+    assert.equal(projected?.confirmedAtMs, 1_000);
+    assert.equal(projected?.expiryAtMs, 2_000);
+    assert.deepEqual(projected?.points, [
+      { timestamp: 900, price: 100, role: 'level' },
+      { timestamp: 900, price: 95, role: 'sweep-extreme' },
+      { timestamp: 900, price: 110, role: 'target' },
+    ]);
+    assert.equal(projected?.policyReference?.policyId, 'policy-1');
+    assert.equal(
+      projectPositionStructureOverlay(structure, 'ETHUSDT'),
+      undefined,
+    );
+
+    const legacy = projectPositionStructureOverlay(outcome(), 'BTC-USDT');
+    assert.equal(legacy?.status, 'unknown');
+    assert.equal(legacy?.lifecycle, 'unknown');
+    assert.equal(legacy?.hindsight, 'not_provided');
+    assert.equal(legacy?.policyReferenceStatus, 'unknown');
+    assert.deepEqual(legacy?.points, []);
+  });
+
   it('groups summary and fill rows only by a unique canonical trade ID', () => {
     const summary = outcome({
       rowId: 'ledger-summary:trade-1',

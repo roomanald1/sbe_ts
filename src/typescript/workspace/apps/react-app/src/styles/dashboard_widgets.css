@@ -55,7 +55,7 @@
   box-sizing: border-box;
   min-height: 0;
   padding: 6px;
-  background: #111820;
+  background: var(--surface);
 }
 
 /* The dashboard app is often served without a live-mounted ui-platform package. */
@@ -65,8 +65,8 @@
   box-sizing: border-box;
   width: 8px;
   height: 8px;
-  border-right: 2px solid #63758a;
-  border-bottom: 2px solid #63758a;
+  border-right: 2px solid var(--surface-scrollbar);
+  border-bottom: 2px solid var(--surface-scrollbar);
 }
 
 .dashboard-widget-resize-side {
@@ -77,15 +77,15 @@
   box-sizing: border-box;
   width: 14px;
   height: 40px;
-  border: 1px solid #9bbce0;
+  border: 1px solid var(--line);
   border-right: 0;
   border-radius: 5px 0 0 5px;
   background:
-    linear-gradient(#c6ddf5, #c6ddf5) center 12px / 5px 2px no-repeat,
-    linear-gradient(#c6ddf5, #c6ddf5) center 19px / 5px 2px no-repeat,
-    linear-gradient(#c6ddf5, #c6ddf5) center 26px / 5px 2px no-repeat,
-    #34506f;
-  box-shadow: 0 0 5px rgb(105 174 252 / 55%);
+    linear-gradient(var(--muted), var(--muted)) center 12px / 5px 2px no-repeat,
+    linear-gradient(var(--muted), var(--muted)) center 19px / 5px 2px no-repeat,
+    linear-gradient(var(--muted), var(--muted)) center 26px / 5px 2px no-repeat,
+    var(--surface-raised);
+  box-shadow: 0 0 5px var(--shadow-highlight);
   cursor: ew-resize;
   touch-action: none;
   transform: translateY(-50%);
@@ -93,7 +93,7 @@
 
 .market-dashboard .dashboard-widget :is(.data-grid-wrap, .positions-grid-wrap) {
   border-radius: 0;
-  background: #111820;
+  background: var(--surface);
 }
 
 .market-dashboard .dashboard-widget .ag-root-wrapper {

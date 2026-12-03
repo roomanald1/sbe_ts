@@ -3,6 +3,8 @@ import {
   AutoTraderOutcomesModel,
   type AutoTraderOutcome,
   type OperationalPositionsSummary,
+  type StructureAttribution,
+  type StructurePolicyReference,
 } from './AutoTraderOutcomesModel';
 import { positionFetch } from '../position_api';
 import {
@@ -213,6 +215,94 @@ export type ClosedPositionRecord = AutoTraderOutcome & {
   fillDetails: AutoTraderOutcome[];
   exitExecutionPrice?: number;
 };
+
+export type PositionStructureOverlay = {
+  status: 'known' | 'unknown';
+  lifecycle: 'unknown';
+  hindsight: 'not_provided';
+  basis: 'decision_time';
+  policyReferenceStatus: 'known' | 'unknown';
+  attribution?: StructureAttribution;
+  policyReference?: StructurePolicyReference;
+  points: Array<{ timestamp: number; price: number; role: string }>;
+  occurrenceTimeMs?: number;
+  detectedAtMs?: number;
+  confirmedAtMs?: number;
+  expiryAtMs?: number;
+};
+
+/** Projects persisted trade lineage onto the trade's existing path chart. */
+export function projectPositionStructureOverlay(
+  position: AutoTraderOutcome,
+  chartSymbol = position.symbol,
+): PositionStructureOverlay | undefined {
+  const normalize = (symbol: string) =>
+    symbol.replace(/[^a-z0-9]/gi, '').toUpperCase();
+  if (!chartSymbol || normalize(chartSymbol) !== normalize(position.symbol))
+    return undefined;
+  const attribution = position.structureAttribution;
+  const context = attribution?.context;
+  const completeIdentity = Boolean(
+    attribution?.schemaVersion &&
+      attribution.catalogueId &&
+      attribution.detectorId &&
+      attribution.detectorVersion &&
+      attribution.variantId &&
+      attribution.parametersSha256 &&
+      attribution.opportunityClusterId &&
+      attribution.armRole,
+  );
+  const time = context?.occurred_at_ms;
+  const points =
+    context && typeof time === 'number' && Number.isFinite(time)
+      ? [
+          ...(typeof context.level === 'number' &&
+          Number.isFinite(context.level)
+            ? [{ timestamp: time, price: context.level, role: 'level' }]
+            : []),
+          ...(typeof context.sweep_extreme === 'number' &&
+          Number.isFinite(context.sweep_extreme)
+            ? [
+                {
+                  timestamp: time,
+                  price: context.sweep_extreme,
+                  role: 'sweep-extreme',
+                },
+              ]
+            : []),
+          ...(typeof context.target_level === 'number' &&
+          Number.isFinite(context.target_level)
+            ? [{ timestamp: time, price: context.target_level, role: 'target' }]
+            : []),
+        ]
+      : [];
+  return {
+    status: completeIdentity ? 'known' : 'unknown',
+    lifecycle: 'unknown',
+    hindsight: 'not_provided',
+    basis: 'decision_time',
+    policyReferenceStatus: position.structurePolicyReference
+      ? 'known'
+      : 'unknown',
+    ...(attribution ? { attribution } : {}),
+    ...(position.structurePolicyReference
+      ? { policyReference: position.structurePolicyReference }
+      : {}),
+    points,
+    ...(typeof time === 'number' && Number.isFinite(time)
+      ? { occurrenceTimeMs: time }
+      : {}),
+    ...(typeof context?.detected_at_ms === 'number'
+      ? { detectedAtMs: context.detected_at_ms }
+      : {}),
+    ...(typeof context?.confirmed_at_ms === 'number'
+      ? { confirmedAtMs: context.confirmed_at_ms }
+      : {}),
+    ...(typeof context?.expiry_at_ms === 'number'
+      ? { expiryAtMs: context.expiry_at_ms }
+      : {}),
+  };
+}
 
 export type OpenPositionPnlMarker = {
   label: string;
@@ -448,14 +538,15 @@ export function groupClosedPositionRows(
       const closingFills = closeSide
         ? fillDetails
             .map((fill) => fill.ledgerTrade)
-            .filter(
-              (trade) =>
-                trade?.side === closeSide &&
+            .filter((trade): trade is NonNullable<typeof trade> => {
+              if (!trade || trade.side !== closeSide) return false;
+              return (
                 finiteNumber(trade.quantity) &&
                 trade.quantity > 0 &&
                 finiteNumber(trade.execution_price) &&
-                trade.execution_price > 0,
-            )
+                trade.execution_price > 0
+              );
+            })
         : [];
       const closingQuantity = closingFills.reduce(
         (total, trade) => total + trade.quantity,

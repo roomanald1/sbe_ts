@@ -669,6 +669,9 @@ impl PositionStore {
         if !fills.is_empty() {
             let timestamp = self.now_ms()?;
             let offset = ledger.trades.len();
+            let action_fill_rates = USD_RATE_ORDER_SNAPSHOT
+                .get()
+                .and_then(|rates| rates.load_full());
             let mut canonical_lifecycle_fill = false;
             for (
                 index,
@@ -689,6 +692,30 @@ impl PositionStore {
             {
                 canonical_lifecycle_fill |= lifecycle.is_some();
                 let fill_id = allocate_fill_id(&mut ledger, timestamp);
+                let fee = -quantity * execution_price * fee_rate.abs();
+                let fee_currency = symbol
+                    .split_once('-')
+                    .map(|(_, quote)| quote.to_owned())
+                    .unwrap_or_default();
+                let action_fill_cashflow_evidence = action_arm_lineage.as_ref().map(|lineage| {
+                    ActionFillCashflowEvidenceV1::from_fill(
+                        lineage,
+                        &fill_id,
+                        symbol,
+                        &side,
+                        quantity,
+                        execution_price,
+                        source_evidence.recorded_at_utc_ms.unwrap_or_default(),
+                        source_evidence.source_epoch.as_deref(),
+                        source_evidence.source_cursor,
+                        source_evidence.execution_id.as_deref(),
+                        source_evidence.complete == Some(true),
+                        fee,
+                        true,
+                        &fee_currency,
+                        action_fill_rates.as_deref(),
+                    )
+                });
                 ledger.trades.push(PositionTrade {
                     id: format!("{timestamp}-{index}-{offset}"),
                     fill_id: Some(fill_id),
@@ -697,6 +724,7 @@ impl PositionStore {
                     paper_exchange_source_cursor: source_evidence.source_cursor,
                     paper_exchange_request_fingerprint: source_evidence.request_fingerprint,
                     paper_exchange_execution_id: source_evidence.execution_id,
+                    paper_exchange_recorded_at_utc_ms: source_evidence.recorded_at_utc_ms,
                     paper_exchange_source_quantity: source_evidence.source_quantity,
                     paper_exchange_source_price: source_evidence.source_price,
                     paper_exchange_source_complete: source_evidence.complete,
@@ -718,12 +746,10 @@ impl PositionStore {
                     client_order_id,
                     lifecycle,
                     action_arm_lineage,
-                    fee: -quantity * execution_price * fee_rate.abs(),
+                    action_fill_cashflow_evidence,
+                    fee,
                     fee_known: true,
-                    fee_currency: symbol
-                        .split_once('-')
-                        .map(|(_, quote)| quote.to_owned())
-                        .unwrap_or_default(),
+                    fee_currency,
                     fee_rate,
                     fee_liquidity: "maker".to_owned(),
                     resting_order_id: Some(order_id),

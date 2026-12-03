@@ -117,6 +117,16 @@ async fn submit_order_inner(
         );
         Some(rates)
     };
+    // Action fills may need source FX even on a reduce-only order. Reuse the
+    // capacity snapshot when present; otherwise take only the already-warmed
+    // cache. This never performs an FX request or delays risk-reducing orders.
+    let action_fill_rates = request.action_arm_lineage.as_ref().and_then(|_| {
+        capacity_rates.clone().or_else(|| {
+            USD_RATE_ORDER_SNAPSHOT
+                .get()
+                .and_then(|rates| rates.load_full())
+        })
+    });
     // Paper matching runs in the Paper Exchange service and can perform
     // network I/O; do not hold the position ledger lock while waiting on it.
     let prepared = match prepared_override {
@@ -298,6 +308,30 @@ async fn submit_order_inner(
     let start = ledger.trades.len();
     for (index, (quantity, execution_price, source_evidence)) in fills.into_iter().enumerate() {
         let fill_id = allocate_fill_id(&mut ledger, timestamp);
+        let fee = -quantity * execution_price * taker_fee_rate.abs();
+        let fee_currency = symbol
+            .split_once('-')
+            .map(|(_, quote)| quote.to_owned())
+            .unwrap_or_default();
+        let action_fill_cashflow_evidence = request.action_arm_lineage.as_ref().map(|lineage| {
+            ActionFillCashflowEvidenceV1::from_fill(
+                lineage,
+                &fill_id,
+                &symbol,
+                &request.side,
+                quantity,
+                execution_price,
+                source_evidence.recorded_at_utc_ms.unwrap_or_default(),
+                source_evidence.source_epoch.as_deref(),
+                source_evidence.source_cursor,
+                source_evidence.execution_id.as_deref(),
+                source_evidence.complete == Some(true),
+                fee,
+                true,
+                &fee_currency,
+                action_fill_rates.as_deref(),
+            )
+        });
         ledger.trades.push(PositionTrade {
             id: format!("{timestamp}-{index}-{}", start),
             fill_id: Some(fill_id),
@@ -306,6 +340,7 @@ async fn submit_order_inner(
             paper_exchange_source_cursor: source_evidence.source_cursor,
             paper_exchange_request_fingerprint: source_evidence.request_fingerprint,
             paper_exchange_execution_id: source_evidence.execution_id,
+            paper_exchange_recorded_at_utc_ms: source_evidence.recorded_at_utc_ms,
             paper_exchange_source_quantity: source_evidence.source_quantity,
             paper_exchange_source_price: source_evidence.source_price,
             paper_exchange_source_complete: source_evidence.complete,
@@ -329,12 +364,10 @@ async fn submit_order_inner(
             // Keep only the exact optional Scout assignment supplied on this
             // order. Legacy or non-Scout fills remain unattributed.
             action_arm_lineage: request.action_arm_lineage.clone(),
-            fee: -quantity * execution_price * taker_fee_rate.abs(),
+            action_fill_cashflow_evidence,
+            fee,
             fee_known: true,
-            fee_currency: symbol
-                .split_once('-')
-                .map(|(_, quote)| quote.to_owned())
-                .unwrap_or_default(),
+            fee_currency,
             fee_rate: taker_fee_rate,
             fee_liquidity: "taker".to_owned(),
             resting_order_id: None,
@@ -1226,9 +1259,39 @@ mod order_ledger_contention_tests {
             "entry_policy": "explore",
             "source": "auto"
         });
+        let action_arm_lineage = serde_json::json!({
+            "schema_version":1,
+            "family":"execution_alternative",
+            "comparison_id":"offline-comparison-1",
+            "arm_id":"passive-candidate",
+            "arm_role":"candidate",
+            "action_sha256":"sha256:offline-action",
+            "profile_id":"profile-7",
+            "profile_version":7,
+            "source_profile_hash":"sha256:offline-profile",
+            "source_event_id":"strategy-event-offline-1",
+            "source_insight_event_id":"insight-event-offline-1",
+            "opportunity_id":"opportunity-offline-1",
+            "opportunity_cluster_id":"cluster-offline-1",
+            "assignment_id":"assignment-offline-1",
+            "symbol":"BTC-USD",
+            "strategy":"momentum",
+            "detector_id":"BREAKOUT",
+            "detector_version":"1",
+            "parameter_digest":"sha256:offline-parameters",
+            "context_hash":"sha256:offline-context",
+            "direction":"long",
+            "risk_cap_usd":25.0,
+            "notional_cap_usd":500.0,
+            "source_epoch":"scout-offline-epoch",
+            "source_cursor":17,
+            "assigned_at_utc_ms":1,
+            "expires_at_utc_ms":null,
+            "synthetic":false
+        });
         let legacy: PositionTrade = serde_json::from_value(serde_json::json!({
             "id": "legacy-position-fill",
-            "symbol": "BTC-USDT",
+            "symbol": "BTC-USD",
             "side": "buy",
             "quantity": 0.25,
             "execution_price": 100.0,
@@ -1290,14 +1353,15 @@ mod order_ledger_contention_tests {
             .header(axum::http::header::CONTENT_TYPE, "application/json")
             .body(Body::from(
                 serde_json::to_vec(&serde_json::json!({
-                    "symbol": "BTC-USDT",
+                    "symbol": "BTC-USD",
                     "side": "sell",
                     "order_type": "market",
                     "quantity": 0.25,
                     "source": "auto",
                     "client_order_id": "auto-close-v35-42",
                     "reduce_only": true,
-                    "lifecycle": lifecycle
+                    "lifecycle": lifecycle,
+                    "action_arm_lineage": action_arm_lineage
                 }))
                 .unwrap(),
             ))
@@ -1330,6 +1394,7 @@ mod order_ledger_contention_tests {
             Some("test-epoch")
         );
         assert_eq!(submitted.paper_exchange_source_cursor, Some(2));
+        assert_eq!(submitted.paper_exchange_recorded_at_utc_ms, Some(2));
         assert_eq!(
             submitted.paper_exchange_request_fingerprint.as_deref(),
             Some("sha256:test-request")
@@ -1341,6 +1406,17 @@ mod order_ledger_contention_tests {
         assert_eq!(submitted.paper_exchange_source_quantity, Some(0.25));
         assert_eq!(submitted.paper_exchange_source_price, Some(110.0));
         assert_eq!(submitted.paper_exchange_source_complete, Some(true));
+        let action_cashflow = submitted
+            .action_fill_cashflow_evidence
+            .as_ref()
+            .expect("PM fill handler persists action cashflow evidence");
+        assert!(action_cashflow.complete, "{:?}", action_cashflow.blockers);
+        assert_eq!(action_cashflow.fill_id, stable_fill_id);
+        assert_eq!(action_cashflow.fill_timestamp_utc_ms, 2);
+        assert!(action_cashflow.fill_timestamp_utc_ms < submitted.timestamp);
+        assert_eq!(action_cashflow.action_sha256, "sha256:offline-action");
+        assert_eq!(action_cashflow.quote_currency.as_deref(), Some("USD"));
+        assert_eq!(action_cashflow.fx_marks[0].source_system, "fixed-usd-parity");
         drop(before_restart);
 
         let restored = load_sqlite_ledger(&path).unwrap();
@@ -1370,6 +1446,7 @@ mod order_ledger_contention_tests {
         );
         assert_eq!(recovered["paper_exchange_source_epoch"], "test-epoch");
         assert_eq!(recovered["paper_exchange_source_cursor"], 2);
+        assert_eq!(recovered["paper_exchange_recorded_at_utc_ms"], 2);
         assert_eq!(
             recovered["paper_exchange_request_fingerprint"],
             "sha256:test-request"
@@ -1381,6 +1458,15 @@ mod order_ledger_contention_tests {
         assert_eq!(recovered["paper_exchange_source_quantity"], 0.25);
         assert_eq!(recovered["paper_exchange_source_price"], 110.0);
         assert_eq!(recovered["paper_exchange_source_complete"], true);
+        assert_eq!(
+            recovered["action_fill_cashflow_evidence"]["fill_id"],
+            stable_fill_id
+        );
+        assert_eq!(
+            recovered["action_fill_cashflow_evidence"]["action_sha256"],
+            "sha256:offline-action"
+        );
+        assert_eq!(recovered["action_fill_cashflow_evidence"]["complete"], true);
 
         let legacy_projection = trades
             .iter()

@@ -5,6 +5,7 @@ import {
   CANDLE_RANGE_PRESETS,
   CANDLE_SUPPORTED_INSTRUMENTS,
   CandlestickChartModel,
+  projectStructureOccurrences,
   type HistoricalCandleLoader,
 } from './CandlestickChartModel';
 import type { ConnectionState } from '../connection';
@@ -320,5 +321,86 @@ describe('CandlestickChartModel', () => {
       assert.equal(drawing?.geometryVersion, 1);
       assert.equal(drawing?.source, 'manual');
     }
+  });
+
+  it('projects source REV-SFP and CONT-BP geometry without inventing lifecycle or lineage', () => {
+    const reversal = {
+      detector_id: 'REV-SFP:v1',
+      result: 'match',
+      direction: 'bullish',
+      timeframe_ms: 60_000,
+      availability: 'available',
+      observed_at_ms: 1_700_000_000_500,
+      level: 100,
+      sweep_extreme: 95,
+      target_level: 110,
+      occurred_at_ms: 1_700_000_000_000,
+      detected_at_ms: 1_700_000_000_200,
+      confirmed_at_ms: 1_700_000_000_500,
+      expiry_at_ms: null,
+    };
+    const continuation = {
+      detector_id: 'CONT-BP:v1',
+      result: 'match',
+      direction: 'bullish',
+      timeframe_ms: 60_000,
+      availability: 'available',
+      observed_at_ms: 1_700_000_001_000,
+      boundary_level: 120,
+      breakout_at_ms: 1_700_000_000_700,
+      retest_at_ms: 1_700_000_000_900,
+      expiry_at_ms: null,
+      opportunity_cluster_id: 'cluster-1',
+      catalogue_id: 'CONT-BP',
+      opportunity_identity_version: 1,
+      detector_version: 'CONT-BP:v1',
+      variant_id: 'default',
+      parameters_sha256: 'sha256:abc',
+    };
+    const projected = projectStructureOccurrences([reversal], [continuation]);
+    assert.equal(projected.length, 2);
+    assert.deepEqual(projected[0].points, [
+      { timeMs: reversal.occurred_at_ms, price: 100, role: 'level' },
+      { timeMs: reversal.occurred_at_ms, price: 95, role: 'sweep-extreme' },
+      { timeMs: reversal.occurred_at_ms, price: 110, role: 'target' },
+    ]);
+    assert.equal(projected[0].lineage.status, 'unknown');
+    assert.equal(projected[0].lifecycle, 'unknown');
+    assert.equal(projected[0].decisionTimeMs, reversal.confirmed_at_ms);
+    assert.equal(projected[1].lineage.opportunityClusterId, 'cluster-1');
+    assert.deepEqual(
+      projected[1].points.map(({ timeMs, price, role }) => ({
+        timeMs,
+        price,
+        role,
+      })),
+      [
+        { timeMs: continuation.breakout_at_ms, price: 120, role: 'breakout' },
+        { timeMs: continuation.retest_at_ms, price: 120, role: 'retest' },
+      ],
+    );
+    assert.equal(
+      projectStructureOccurrences(
+        [
+          {
+            ...reversal,
+            detector_id: 'REV-PIN:v1',
+            level: null,
+            occurred_at_ms: null,
+          },
+        ],
+        [],
+      ).length,
+      0,
+      'price-less detector hypotheses are not plotted at synthetic prices',
+    );
+
+    const model = new CandlestickChartModel({
+      widgetId: 'structure-projection',
+      loadCandles: async () => response,
+    });
+    model.setStructureProjections('BTCUSDT', [reversal], [continuation]);
+    assert.equal(model.getSnapshot().structureOccurrences.length, 2);
+    model.stop();
   });
 });

@@ -1161,7 +1161,14 @@ pub(super) fn certified_scout_walk_forward_evidence(
 }
 
 pub(super) async fn get_decision_snapshot(
+    state: State<ServiceState>,
+) -> Json<LearningDecisionSnapshotResponse> {
+    get_decision_snapshot_with_test_token(state, None).await
+}
+
+async fn get_decision_snapshot_with_test_token(
     State(service): State<ServiceState>,
+    test_only_token: Option<&'static str>,
 ) -> Json<LearningDecisionSnapshotResponse> {
     let snapshot_now_ms = now_ms();
     let slot = EXIT_POLICY_EVALUATION_SLOT.get_or_init(|| tokio::sync::Semaphore::const_new(1));
@@ -1609,10 +1616,15 @@ pub(super) async fn get_decision_snapshot(
         structure_assessments_truncated |= run["structurePolicyAssessmentsTruncated"] == true;
         for value in run["structurePolicyAssessments"].as_array().into_iter().flatten() {
             let Ok(mut assessment) = serde_json::from_value::<strategy::LearnedStructurePolicyAssessment>(value.clone()) else { continue };
-            enforce_structure_assessment_publication_gate(&mut assessment);
+            enforce_structure_assessment_publication_gate(&mut assessment, test_only_token);
             let profile_is_active = state.active_profiles.values().any(|profile| profile.profile_id == assessment.profile_id && profile.version == assessment.profile_version);
             if !profile_is_active {
                 assessment.disposition = "stale".into();
+                assessment.policy_status = Some("rejected_not_selected".into());
+                assessment.publication_eligible = false;
+                assessment.selected = false;
+                assessment.baseline_preserved = true;
+                assessment.qualified_policy_reference = None;
                 if !assessment.blockers.iter().any(|blocker| blocker == "active_profile_version_unavailable") {
                     assessment.blockers.push("active_profile_version_unavailable".into());
                 }
@@ -1632,10 +1644,25 @@ pub(super) async fn get_decision_snapshot(
         }
     }
     structure_assessments_truncated |= latest_structure_assessments.len() > MAX_STRUCTURE_POLICY_ASSESSMENTS;
-    let structure_policy_assessments = latest_structure_assessments
+    let structure_policy_assessments: Vec<strategy::LearnedStructurePolicyAssessment> = latest_structure_assessments
         .into_values()
         .take(MAX_STRUCTURE_POLICY_ASSESSMENTS)
         .map(|(_, assessment)| assessment)
+        .collect();
+    let structure_policies = structure_policy_assessments
+        .iter()
+        .filter(|assessment| {
+            assessment.publication_eligible
+                && assessment.selected
+                && !assessment.baseline_preserved
+                && assessment.blockers.is_empty()
+        })
+        .filter_map(|assessment| {
+            structure_policy_from_action_certificate_with_test_token(
+                assessment,
+                test_only_token,
+            )
+        })
         .collect();
     let snapshot = LearnedProfileSnapshot {
         profiles,
@@ -1656,10 +1683,7 @@ pub(super) async fn get_decision_snapshot(
         scout_parameter_variants: scout_parameter_variant_snapshots(&state),
         exit_protection_policies,
         exit_policy_assessments,
-        // The generic profile walk-forward certificate above does not bind a
-        // structure action. Until an action-specific independent certificate
-        // is present and validated, assessments remain descriptive only.
-        structure_policies: Vec::new(),
+        structure_policies,
         structure_policy_assessments,
         structure_policy_assessments_truncated: structure_assessments_truncated,
     };
@@ -1669,14 +1693,45 @@ pub(super) async fn get_decision_snapshot(
     })
 }
 
-/// Fail closed when loading persisted REV-SFP assessments. Generic strategy
-/// walk-forward certificates validate profile candidates, not the exact
-/// structure action, detector identity, and opportunity lineage required by a
-/// LearnedStructurePolicy.
+/// Revalidate every generic structure action certificate at snapshot time.
+/// Generic profile walk-forward certificates are not action qualification.
 fn enforce_structure_assessment_publication_gate(
     assessment: &mut strategy::LearnedStructurePolicyAssessment,
+    test_only_token: Option<&'static str>,
 ) {
-    if assessment.identity.catalogue_id != "REV-SFP" {
+    let publishable = structure_policy_from_action_certificate_with_test_token(
+        assessment,
+        test_only_token,
+    )
+        .is_some_and(|policy| match test_only_token {
+            Some(token) => {
+                policy.synthetic_evidence
+                    && policy.test_only_token.as_deref() == Some(token)
+                    && policy.has_valid_contract()
+            }
+            None => policy.is_publishable(),
+        })
+        && assessment.blockers.is_empty();
+    if publishable {
+        let policy = structure_policy_from_action_certificate_with_test_token(
+            assessment,
+            test_only_token,
+        )
+            .expect("validated action certificate produces policy");
+        assessment.disposition = "qualified".into();
+        assessment.policy_status = Some("qualified".into());
+        assessment.publication_eligible = true;
+        assessment.selected = true;
+        assessment.baseline_preserved = false;
+        assessment.source_certificate_id = Some(policy.source_certificate_id.clone());
+        assessment.source_certificate_hash = Some(policy.source_certificate_hash.clone());
+        assessment.qualified_policy_reference = Some(strategy::StructurePolicyReference {
+            policy_id: policy.policy_id,
+            policy_version: policy.policy_version,
+            policy_hash: policy.policy_hash,
+            profile_id: policy.profile_id,
+            profile_version: policy.profile_version,
+        });
         return;
     }
     assessment.policy_status = Some("rejected_not_selected".into());
@@ -1684,8 +1739,10 @@ fn enforce_structure_assessment_publication_gate(
     assessment.selected = false;
     assessment.baseline_preserved = true;
     assessment.qualified_policy_reference = None;
-    assessment.source_certificate_id = None;
-    assessment.source_certificate_hash = None;
+    if assessment.action_certificate.is_none() {
+        assessment.source_certificate_id = None;
+        assessment.source_certificate_hash = None;
+    }
     for blocker in [
         "action_specific_independent_certificate_missing",
         "generic_profile_walk_forward_certificate_not_action_qualified",
@@ -1696,12 +1753,517 @@ fn enforce_structure_assessment_publication_gate(
     }
 }
 
+fn structure_policy_from_action_certificate_with_test_token(
+    assessment: &strategy::LearnedStructurePolicyAssessment,
+    test_only_token: Option<&'static str>,
+) -> Option<strategy::LearnedStructurePolicy> {
+    use sha2::Digest;
+
+    let certificate = assessment.action_certificate.as_ref()?;
+    let action = serde_json::from_value::<strategy::StructurePolicyAction>(
+        certificate["action"].clone(),
+    )
+    .ok()?;
+    let action_sha256 = certificate["actionSha256"].as_str()?;
+    let profile_id = certificate["profileId"].as_str()?;
+    let profile_version = certificate["profileVersion"].as_u64()?;
+    let symbol = certificate["symbol"].as_str()?;
+    let strategy_name = certificate["strategy"].as_str()?;
+    let source_certificate_id = certificate["certificateId"].as_str()?;
+    let source_certificate_hash = certificate["certificateHash"].as_str()?;
+    let source_event_ids = certificate["sourceEventIds"]
+        .as_array()?
+        .iter()
+        .map(|value| value.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    let source_record_ids = certificate["sourceRecordIds"].as_array()?;
+    let identity =
+        serde_json::from_value::<strategy::StructurePolicyIdentity>(certificate["identity"].clone())
+            .ok()?;
+    let oos_ids = certificate["oosSourceEventIds"].as_array()?;
+    let holdout_ids = certificate["finalHoldoutSourceEventIds"].as_array()?;
+    let oos_inference = &certificate["oosInference"];
+    let holdout_inference = &certificate["holdoutInference"];
+    let oos_spa = &certificate["oosFamilySpa"];
+    let abstention = &certificate["abstentionComparison"];
+    let oos_abstention = &abstention["oosInference"];
+    let holdout_abstention = &abstention["holdoutInference"];
+    let folds = certificate["foldSelections"].as_array()?;
+    let config = crate::ScoutWalkForwardReplayConfig::default();
+    let mut certificate_id_payload = certificate.clone();
+    certificate_id_payload["certificateId"] = serde_json::json!("pending");
+    certificate_id_payload["certificateHash"] = serde_json::json!("pending");
+    let expected_certificate_id = format!(
+        "structure-action-wf-v1:{}",
+        <sha2::Sha256 as Digest>::digest(
+            serde_json::to_vec(&certificate_id_payload).ok()?
+        )
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>()
+    );
+    let mut certificate_hash_payload = certificate.clone();
+    certificate_hash_payload["certificateHash"] = serde_json::Value::Null;
+    let expected_certificate_hash = format!(
+        "sha256:{:x}",
+        <sha2::Sha256 as Digest>::digest(
+            serde_json::to_vec(&certificate_hash_payload).ok()?
+        )
+    );
+    let unique_ids = |rows: &[serde_json::Value]| -> Option<BTreeSet<String>> {
+        let values = rows
+            .iter()
+            .map(|value| value.as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()?;
+        Some(values.into_iter().collect())
+    };
+    let oos_source_ids = unique_ids(oos_ids)?;
+    let holdout_source_ids = unique_ids(holdout_ids)?;
+    let empty_sha256 = format!("sha256:{}", "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855");
+    let mut intersection = oos_source_ids
+        .intersection(&holdout_source_ids)
+        .cloned()
+        .collect::<Vec<_>>();
+    intersection.sort();
+    let intersection_digest = format!(
+        "sha256:{:x}",
+        <sha2::Sha256 as Digest>::digest(intersection.join("\n").as_bytes())
+    );
+    let lineage = &certificate["sourceLineage"];
+    let expected_source_lineage_hash = format!(
+        "sha256:{:x}",
+        <sha2::Sha256 as Digest>::digest(serde_json::to_vec(lineage).ok()?)
+    );
+    let action_valid = action.is_valid() && action.sha256() == action_sha256;
+    let source_events_valid = !source_event_ids.is_empty()
+        && source_event_ids.len() <= 10_000
+        && source_event_ids.iter().all(|id| !id.trim().is_empty() && id.len() <= 512)
+        && source_event_ids.iter().collect::<BTreeSet<_>>().len() == source_event_ids.len();
+    let cost_ids = certificate["costEvidenceSourceIds"].as_array()?;
+    let cost_ids_values = cost_ids
+        .iter()
+        .map(|value| value.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    let canonical_digest = |values: &[String]| {
+        let mut values = values.to_vec();
+        values.sort();
+        values.dedup();
+        format!(
+            "sha256:{:x}",
+            <sha2::Sha256 as Digest>::digest(values.join("\n").as_bytes())
+        )
+    };
+    let search_entries = certificate["searchEvidence"].as_array()?;
+    let mut search_source_ids = BTreeSet::new();
+    let mut search_source_epochs = BTreeSet::new();
+    let mut search_entries_valid = true;
+    for entry in search_entries {
+        let (Some(search_id), Some(source_event_id), Some(worker), Some(epoch), Some(cursor), Some(group), Some(entry_profile)) = (
+            entry["searchId"].as_str(),
+            entry["sourceEventId"].as_str(),
+            entry["sourceWorker"].as_str(),
+            entry["sourceEpoch"].as_str(),
+            entry["sourceCursor"].as_u64(),
+            entry["sampleGroupId"].as_str(),
+            entry["profileId"].as_str(),
+        ) else {
+            search_entries_valid = false;
+            break;
+        };
+        if entry_profile != profile_id || source_event_id != format!("{worker}|{epoch}|{cursor}") {
+            search_entries_valid = false;
+            break;
+        }
+        let search_lineage = &lineage["searches"];
+        let cursor_matches = if let Some(workers) = search_lineage["workers"].as_array() {
+            workers.iter().any(|source| {
+                source["strategy"].as_str() == Some(worker)
+                    && source["sourceLineage"]["sourceEpoch"].as_str() == Some(epoch)
+                    && source["sourceLineage"]["sourceCursorStart"]
+                        .as_u64()
+                        .zip(source["sourceLineage"]["sourceCursorEnd"].as_u64())
+                        .is_some_and(|(start, end)| cursor >= start && cursor <= end)
+            })
+        } else {
+            search_lineage["sourceEpoch"].as_str() == Some(epoch)
+                && search_lineage["sourceCursorStart"]
+                    .as_u64()
+                    .zip(search_lineage["sourceCursorEnd"].as_u64())
+                    .is_some_and(|(start, end)| cursor >= start && cursor <= end)
+        };
+        if !cursor_matches {
+            search_entries_valid = false;
+            break;
+        }
+        search_source_ids.insert(format!("{source_event_id}|{search_id}|{group}|{entry_profile}"));
+        search_source_epochs.insert(epoch.to_owned());
+    }
+    let declared_search_epochs = certificate["searchEvidenceSourceEpochs"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_owned)
+        .collect::<BTreeSet<_>>();
+    let canonical_search_ids = search_source_ids.iter().cloned().collect::<Vec<_>>();
+    let search_ids_sha256 = canonical_digest(&canonical_search_ids);
+    let cost_count = certificate["costEvidenceIdentityCount"].as_u64()?;
+    let source_outcome_ids = certificate["sourceOutcomeIds"].as_array()?;
+    let learning_ids = certificate["learningEventIds"].as_array()?;
+    let source_outcome_values = source_outcome_ids
+        .iter()
+        .map(|value| value.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    let learning_event_values = learning_ids
+        .iter()
+        .map(|value| value.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    let oos_source_values = oos_ids
+        .iter()
+        .map(|value| value.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    let holdout_source_values = holdout_ids
+        .iter()
+        .map(|value| value.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    let source_record_values = source_record_ids
+        .iter()
+        .map(|value| value.as_str().map(str::to_owned))
+        .collect::<Option<Vec<_>>>()?;
+    let oos_fold_count = certificate["oosFoldCount"].as_u64()?;
+    let holdout_days = certificate["holdoutDays"].as_u64()?;
+    let fold_ranges = certificate["oosFoldRanges"].as_array()?;
+    let expected_fold_ranges_hash = format!(
+        "sha256:{:x}",
+        <sha2::Sha256 as Digest>::digest(serde_json::to_vec(fold_ranges).ok()?)
+    );
+    let valid_folds = folds.iter().all(|fold| {
+        fold["status"] == "selected_from_training_only"
+            && fold["trainingOutcomesStrictlyBeforeOrigin"] == true
+            && fold["selectedActionSha256"].as_str() == Some(action_sha256)
+            && fold["trainingDayClusters"].as_u64().unwrap_or_default()
+                >= config.minimum_history_day_clusters as u64
+            && fold["trainingSourceEventIds"].as_array().is_some_and(|ids| !ids.is_empty())
+            && fold["evaluationSourceEventIds"].as_array().is_some_and(|ids| !ids.is_empty())
+            && fold["trainingSourceEventIds"].as_array().is_some_and(|training| {
+                fold["evaluationSourceEventIds"].as_array().is_some_and(|evaluation| {
+                    !training.iter().any(|id| evaluation.contains(id))
+                })
+            })
+    });
+    let fold_ranges_valid = fold_ranges.iter().all(|range| {
+        range["originAtMs"].as_u64()
+            == range["evaluationStartAtMs"].as_u64()
+            && range["evaluationStartAtMs"]
+                .as_u64()
+                .zip(range["evaluationEndAtMs"].as_u64())
+                .is_some_and(|(start, end)| {
+                    start < end
+                        && end.saturating_sub(start)
+                            == config.evaluation_window_days * 86_400_000
+                })
+    }) && fold_ranges.windows(2).all(|pair| {
+        pair[0]["evaluationEndAtMs"].as_u64()
+            == pair[1]["evaluationStartAtMs"].as_u64()
+    });
+    let action_id_matches = assessment.action_sha256.as_deref() == Some(action_sha256)
+        && assessment.policy_action.as_ref().is_some_and(|assignment_action| {
+            serde_json::from_value::<strategy::StructurePolicyAction>(
+                assignment_action["policy"].clone(),
+            )
+            .is_ok_and(|assessment_action| assessment_action == action)
+        });
+    let eligible = certificate["schemaVersion"].as_u64() == Some(1)
+        && certificate["status"] == "validated"
+        && certificate["certificateId"].as_str() == Some(expected_certificate_id.as_str())
+        && certificate["certificateHash"].as_str() == Some(expected_certificate_hash.as_str())
+        && certificate["configVersion"].as_u64() == Some(config.config_version as u64)
+        && certificate["configHash"].as_str() == Some(config.config_hash().as_str())
+        && certificate["finalHoldoutUsedForSelection"] == false
+        && certificate["historyCoverage"] == "complete"
+        && certificate["costCoverage"] == "complete"
+        && certificate["searchFamilyCoverage"] == "complete"
+        && certificate["assignmentCensusStatus"] == "complete"
+        && certificate["syntheticEvidencePresent"] == test_only_token.is_some()
+        && certificate["testOnlyToken"].as_str() == test_only_token
+        && certificate["sourceLineageSha256"].as_str()
+            == Some(expected_source_lineage_hash.as_str())
+        && certificate["searchEvidenceRecordCount"].as_u64().unwrap_or_default() > 0
+        && search_entries_valid
+        && !search_source_ids.is_empty()
+        && search_source_ids.len() == search_entries.len()
+        && search_source_epochs == declared_search_epochs
+        && certificate["searchEvidenceSourceIdsSha256"].as_str()
+            == Some(search_ids_sha256.as_str())
+        && certificate["sourceOutcomeCount"].as_u64().unwrap_or_default() > 0
+        && !source_outcome_ids.is_empty()
+        && certificate["sourceOutcomeCount"].as_u64() == Some(source_outcome_ids.len() as u64)
+        && certificate["sourceOutcomeIdsSha256"].as_str()
+            == Some(canonical_digest(&source_outcome_values).as_str())
+        && certificate["costEvidenceSourceEventCount"].as_u64().unwrap_or_default() > 0
+        && certificate["costEvidenceSourceEventCount"].as_u64()
+            == certificate["sourceOutcomeCount"].as_u64()
+        && cost_count > 0
+        && !cost_ids_values.is_empty()
+        && cost_ids_values.iter().collect::<BTreeSet<_>>().len() == cost_ids_values.len()
+        && certificate["costEvidenceSourceIdsSha256"].as_str()
+            == Some(canonical_digest(&cost_ids_values).as_str())
+        && !learning_ids.is_empty()
+        && learning_event_values.iter().collect::<BTreeSet<_>>().len() == learning_event_values.len()
+        && certificate["learningEventIdsSha256"].as_str()
+            == Some(canonical_digest(&learning_event_values).as_str())
+        && certificate["trainingDayClusters"].as_u64().unwrap_or_default()
+            >= config.minimum_history_day_clusters as u64
+        && oos_fold_count >= 5
+        && folds.len() as u64 == oos_fold_count
+        && fold_ranges.len() == folds.len()
+        && certificate["oosFoldRangesSha256"].as_str()
+            == Some(expected_fold_ranges_hash.as_str())
+        && fold_ranges_valid
+        && valid_folds
+        && holdout_days == config.final_holdout_days
+        && certificate["finalHoldoutEndTimestampMs"].as_u64().is_some_and(|end| {
+            certificate["finalHoldoutStartTimestampMs"]
+                .as_u64()
+                .is_some_and(|start| end.saturating_sub(start) == config.final_holdout_days * 86_400_000)
+        })
+        && certificate["oosEndTimestampMs"].as_u64().is_some_and(|end| {
+            certificate["finalHoldoutStartTimestampMs"]
+                .as_u64()
+                .is_some_and(|holdout_start| end < holdout_start)
+        })
+        && certificate["oosHoldoutIntersectionCount"].as_u64() == Some(0)
+        && certificate["oosHoldoutIntersectionIdsSha256"].as_str() == Some(empty_sha256.as_str())
+        && certificate["oosDistinctEvidenceGroups"].as_u64().unwrap_or_default()
+            >= config.minimum_effective_sample_size as u64
+        && certificate["holdoutDistinctEvidenceGroups"].as_u64().unwrap_or_default()
+            >= config.minimum_effective_sample_size as u64
+        && certificate["oosSourceEventCount"].as_u64() == Some(oos_source_values.len() as u64)
+        && certificate["oosSourceEventIdsSha256"].as_str()
+            == Some(canonical_digest(&oos_source_values).as_str())
+        && certificate["finalHoldoutSourceEventCount"].as_u64()
+            == Some(holdout_source_values.len() as u64)
+        && certificate["finalHoldoutSourceEventIdsSha256"].as_str()
+            == Some(canonical_digest(&holdout_source_values).as_str())
+        && oos_source_values.iter().collect::<BTreeSet<_>>().len() == oos_source_values.len()
+        && holdout_source_values.iter().collect::<BTreeSet<_>>().len() == holdout_source_values.len()
+        && oos_source_ids.iter().all(|id| !id.trim().is_empty())
+        && holdout_source_ids.iter().all(|id| !id.trim().is_empty())
+        && intersection.is_empty()
+        && intersection_digest == empty_sha256
+        && source_events_valid
+        && certificate["sourceEventCount"].as_u64() == Some(source_event_ids.len() as u64)
+        && canonical_digest(&source_event_ids) == certificate["sourceEventIdsSha256"].as_str().unwrap_or_default()
+        && action_valid
+        && identity.is_valid()
+        && identity.has_verified_parameters()
+        && identity == assessment.identity
+        && profile_id == assessment.profile_id
+        && profile_version == assessment.profile_version
+        && symbol == assessment.symbol
+        && strategy_name == assessment.strategy
+        && action_id_matches
+        && !source_record_ids.is_empty()
+        && source_record_ids.iter().all(|id| id.as_str().is_some_and(|id| !id.trim().is_empty()))
+        && certificate["sourceRecordCount"].as_u64() == Some(source_record_values.len() as u64)
+        && certificate["sourceRecordIdsSha256"].as_str()
+            == Some(canonical_digest(&source_record_values).as_str())
+        && oos_inference["status"] == "available"
+        && oos_inference["expectancyLcb95Percent"].as_f64().is_some_and(|value| value > 0.0)
+        && oos_spa["status"] == "available"
+        && oos_spa["pValue"].as_f64().is_some_and(|value| value <= 0.05)
+        && holdout_inference["status"] == "available"
+        && holdout_inference["expectancyLcb95Percent"].as_f64().is_some_and(|value| value > 0.0)
+        && abstention["status"] == "available"
+        && oos_abstention["expectancyLcb95Percent"].as_f64().is_some_and(|value| value > 0.0)
+        && holdout_abstention["expectancyLcb95Percent"].as_f64().is_some_and(|value| value > 0.0)
+        && certificate["asOfMs"].as_u64().is_some_and(|value| value > 0);
+    if !eligible {
+        return None;
+    }
+    let identity_context_hash = identity
+        .context
+        .as_ref()
+        .and_then(|context| serde_json::to_vec(context).ok())
+        .map(|bytes| format!("sha256:{:x}", <sha2::Sha256 as Digest>::digest(bytes)))
+        .unwrap_or_else(|| "no-context".to_owned());
+    let policy_id = format!(
+        "structure-policy:v1:{}:{}:{}:{}:{}:{}:{}:{}",
+        profile_id,
+        profile_version,
+        symbol,
+        strategy_name,
+        identity.detector_id,
+        identity.detector_version,
+        identity.variant_id,
+        identity_context_hash
+    );
+    let policy_version = certificate["asOfMs"].as_u64()?;
+    let policy_hash_payload = serde_json::json!({
+        "policyId":policy_id,
+        "policyVersion":policy_version,
+        "profileId":profile_id,
+        "profileVersion":profile_version,
+        "identity":identity,
+        "action":action,
+        "actionSha256":action_sha256,
+        "certificateId":source_certificate_id,
+        "certificateHash":source_certificate_hash,
+        "sourceEventIds":source_event_ids,
+    });
+    let policy_hash = format!(
+        "sha256:{:x}",
+        <sha2::Sha256 as Digest>::digest(serde_json::to_vec(&policy_hash_payload).ok()?)
+    );
+    let policy = strategy::LearnedStructurePolicy {
+        policy_id,
+        policy_version,
+        policy_hash,
+        symbol: symbol.to_owned(),
+        strategy: strategy_name.to_owned(),
+        profile_id: profile_id.to_owned(),
+        profile_version,
+        direction: certificate["direction"].as_str().map(str::to_owned),
+        market_regime: certificate["marketRegime"].as_str().map(str::to_owned),
+        timeframe: certificate["timeframe"].as_str().map(str::to_owned),
+        horizon_seconds: certificate["horizonSeconds"].as_u64(),
+        identity,
+        action: Some(action),
+        action_sha256: Some(action_sha256.to_owned()),
+        source_evidence_run_id: Some(
+            certificate["evidenceRunId"].as_str().unwrap_or_default().to_owned(),
+        ),
+        source_certificate_id: source_certificate_id.to_owned(),
+        source_certificate_hash: source_certificate_hash.to_owned(),
+        synthetic_evidence: test_only_token.is_some(),
+        test_only_token: test_only_token.map(str::to_owned),
+        source_event_ids,
+        publication_eligible: true,
+        blockers: Vec::new(),
+        as_of_ms: certificate["asOfMs"].as_u64()?,
+    };
+    let valid_for_mode = match test_only_token {
+        Some(token) => {
+            policy.synthetic_evidence
+                && policy.test_only_token.as_deref() == Some(token)
+                && policy.has_valid_contract()
+        }
+        None => policy.is_publishable(),
+    };
+    valid_for_mode.then_some(policy)
+}
+
 #[derive(Serialize)]
 pub(super) struct LearningDecisionSnapshotResponse {
     #[serde(flatten)]
     pub(super) snapshot: LearnedProfileSnapshot,
     #[serde(rename = "replayReadiness")]
     replay_readiness: ReplayReadinessSummary,
+}
+
+/// Isolated synthetic fixture for cross-crate fail-closed tests. It traverses
+/// the shared strict action certificate validator and publisher with an
+/// explicit test-only capability; its output is never operational evidence.
+#[cfg(feature = "test-support")]
+pub(crate) async fn offline_synthetic_structure_policy_snapshot() -> serde_json::Value {
+    offline_synthetic_structure_policy_snapshot_for_holdout(
+        false,
+        "offline-rev-sfp-profile-v1",
+        3,
+    )
+    .await
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) async fn offline_synthetic_structure_policy_snapshot_for_profile(
+    profile_id: &str,
+    profile_version: u64,
+) -> serde_json::Value {
+    offline_synthetic_structure_policy_snapshot_for_holdout(
+        false,
+        profile_id,
+        profile_version,
+    )
+    .await
+}
+
+#[cfg(feature = "test-support")]
+pub(crate) async fn offline_synthetic_negative_holdout_policy_snapshot() -> serde_json::Value {
+    offline_synthetic_structure_policy_snapshot_for_holdout(
+        true,
+        "offline-rev-sfp-profile-v1",
+        3,
+    )
+    .await
+}
+
+#[cfg(feature = "test-support")]
+async fn offline_synthetic_structure_policy_snapshot_for_holdout(
+    negative_holdout: bool,
+    profile_id: &str,
+    profile_version: u64,
+) -> serde_json::Value {
+    let now = now_ms();
+    let replay = if negative_holdout {
+        crate::scout_replay::offline_synthetic_action_certificate_replay_for_holdout(
+            now,
+            true,
+            profile_id,
+            profile_version,
+        )
+    } else {
+        crate::scout_replay::offline_synthetic_action_certificate_replay_for_profile(
+            now,
+            profile_id,
+            profile_version,
+        )
+    };
+    let symbol = "BTC-USDT";
+    let strategy_name = "live-momentum";
+    let profile = StrategyProfile {
+        profile_id: profile_id.to_owned(),
+        version: profile_version,
+        symbol: symbol.to_owned(),
+        strategy: strategy_name.to_owned(),
+        parameters: BTreeMap::from([("penetration_atr".to_owned(), 0.1)]),
+        learning_samples: 0,
+        positive_samples: 0,
+        realized_pnl: 0.0,
+    };
+    let mut state = LearningState::default();
+    state
+        .active_profiles
+        .insert(format!("{symbol}:{strategy_name}"), profile);
+    state.scout_replay_runs.insert(
+        "offline-synthetic-action-run".to_owned(),
+        serde_json::json!({
+            "runId":"offline-synthetic-action-run",
+            "createdAtMs":replay["coverage"]["analyzedAtMs"],
+            "structurePolicyAssessments":replay["structurePolicyAssessments"],
+            "structurePolicyAssessmentsTruncated":replay["structurePolicyAssessmentsTruncated"],
+        }),
+    );
+    let service = ServiceState {
+        state: Arc::new(Mutex::new(state)),
+        path: std::env::temp_dir().join(format!(
+            "learning-action-policy-snapshot-fixture-{}-{now}.sqlite",
+            std::process::id(),
+        )),
+        state_updates: Arc::new(tokio::sync::Notify::new()),
+    };
+    let response = get_decision_snapshot_with_test_token(
+        State(service),
+        Some(crate::scout_replay::TEST_ONLY_SYNTHETIC_ACTION_TOKEN),
+    )
+    .await;
+    let mut snapshot = serde_json::to_value(response.0)
+        .expect("isolated offline snapshot serializes for contract tests");
+    snapshot["synthetic"] = serde_json::json!(true);
+    snapshot["mechanism_only"] = serde_json::json!(true);
+    snapshot["test_only_token"] = serde_json::json!(
+        crate::scout_replay::TEST_ONLY_SYNTHETIC_ACTION_TOKEN
+    );
+    snapshot
 }
 
 #[derive(Serialize)]
@@ -2415,6 +2977,102 @@ pub(super) fn scout_parameter_variant_snapshots(
 mod tests {
     use super::*;
 
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn test_only_synthetic_action_evidence_runs_strict_publisher_isolated() {
+        let snapshot = offline_synthetic_structure_policy_snapshot().await;
+        let policies = snapshot["structure_policies"].as_array().unwrap();
+        assert_eq!(snapshot["synthetic"], true);
+        assert_eq!(snapshot["mechanism_only"], true);
+        assert_eq!(
+            snapshot["test_only_token"],
+            crate::scout_replay::TEST_ONLY_SYNTHETIC_ACTION_TOKEN
+        );
+        assert_eq!(
+            policies.len(),
+            1,
+            "strict test-only path should publish isolated policy: {snapshot}"
+        );
+        let policy: strategy::LearnedStructurePolicy =
+            serde_json::from_value(policies[0].clone()).unwrap();
+        assert!(policy.synthetic_evidence);
+        assert_eq!(
+            policy.test_only_token.as_deref(),
+            Some(crate::scout_replay::TEST_ONLY_SYNTHETIC_ACTION_TOKEN)
+        );
+        assert!(policy.has_valid_contract());
+        assert!(
+            !policy.is_publishable(),
+            "an isolated synthetic certificate cannot become an operational policy"
+        );
+        assert!(snapshot["structure_policy_assessments"].as_array().is_some_and(|rows| {
+            rows.iter().any(|row| {
+                row["identity"]["catalogue_id"] == "REV-SFP"
+                    && row["publication_eligible"] == true
+                    && row["baseline_preserved"] == false
+                    && row["action_certificate"]["syntheticEvidencePresent"] == true
+                    && row["action_certificate"]["testOnlyToken"]
+                        == crate::scout_replay::TEST_ONLY_SYNTHETIC_ACTION_TOKEN
+            })
+        }), "the isolated output must retain the bound synthetic certificate: {snapshot}");
+        let assessment: strategy::LearnedStructurePolicyAssessment = serde_json::from_value(
+            snapshot["structure_policy_assessments"][0].clone(),
+        )
+        .unwrap();
+        assert!(
+            structure_policy_from_action_certificate_with_test_token(&assessment, None).is_none(),
+            "operational revalidation must reject a test-only certificate"
+        );
+
+        let fresh_service = ServiceState {
+            state: Arc::new(Mutex::new(LearningState::default())),
+            path: std::env::temp_dir().join(format!(
+                "learning-test-only-restart-isolation-{}-{}.sqlite",
+                std::process::id(),
+                now_ms(),
+            )),
+            state_updates: Arc::new(tokio::sync::Notify::new()),
+        };
+        let fresh = get_decision_snapshot(State(fresh_service)).await;
+        assert!(fresh.snapshot.structure_policies.is_empty());
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn test_only_certificate_revalidation_rejects_stale_hash_and_token_mismatch() {
+        let snapshot = offline_synthetic_structure_policy_snapshot().await;
+        let mut assessment: strategy::LearnedStructurePolicyAssessment = serde_json::from_value(
+            snapshot["structure_policy_assessments"][0].clone(),
+        )
+        .unwrap();
+        let token = crate::scout_replay::TEST_ONLY_SYNTHETIC_ACTION_TOKEN;
+        assert!(structure_policy_from_action_certificate_with_test_token(&assessment, Some(token)).is_some());
+
+        assessment.action_certificate.as_mut().unwrap()["testOnlyToken"] =
+            serde_json::json!("TEST_ONLY_WRONG_CAPABILITY");
+        assert!(structure_policy_from_action_certificate_with_test_token(&assessment, Some(token)).is_none());
+
+        let mut assessment: strategy::LearnedStructurePolicyAssessment = serde_json::from_value(
+            snapshot["structure_policy_assessments"][0].clone(),
+        )
+        .unwrap();
+        assessment.action_certificate.as_mut().unwrap()["sourceLineageSha256"] =
+            serde_json::json!("sha256:stale-lineage");
+        assert!(structure_policy_from_action_certificate_with_test_token(&assessment, Some(token)).is_none());
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn negative_synthetic_holdout_stays_baseline_preserving_in_isolated_publisher() {
+        let snapshot = offline_synthetic_negative_holdout_policy_snapshot().await;
+        assert_eq!(snapshot["synthetic"], true);
+        assert_eq!(snapshot["test_only_token"], crate::scout_replay::TEST_ONLY_SYNTHETIC_ACTION_TOKEN);
+        assert!(snapshot["structure_policies"].as_array().is_some_and(Vec::is_empty));
+        assert!(snapshot["structure_policy_assessments"].as_array().is_some_and(|rows| {
+            rows.iter().all(|row| row["publication_eligible"] == false && row["baseline_preserved"] == true)
+        }));
+    }
+
     #[test]
     fn snapshot_publishes_only_resolver_bound_exact_profile_certificates() {
         let profile = strategy::StrategyProfile {
@@ -2605,6 +3263,8 @@ mod tests {
                 parameters: Some(BTreeMap::from([("lookback".into(), 3.0)])),
                 context: None,
             },
+            action_sha256: None,
+            policy_action: None,
             disposition: "negative".into(),
             policy_status: Some("candidate".into()),
             publication_eligible: true,
@@ -2622,13 +3282,14 @@ mod tests {
             evidence_run_id: Some("run-profile-certificate-only".into()),
             source_certificate_id: None,
             source_certificate_hash: None,
+            action_certificate: None,
             source_event_ids: vec!["source:event-1".into()],
             alternative_arm_evidence: Vec::new(),
             blockers: Vec::new(),
             as_of_ms: 1_800_000_000_000,
         };
 
-        enforce_structure_assessment_publication_gate(&mut assessment);
+        enforce_structure_assessment_publication_gate(&mut assessment, None);
 
         assert_eq!(assessment.disposition, "negative");
         assert_eq!(assessment.policy_status.as_deref(), Some("rejected_not_selected"));

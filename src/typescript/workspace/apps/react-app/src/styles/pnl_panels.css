@@ -12,17 +12,17 @@
   display: grid;
   place-items: center;
   padding: 20px;
-  background: rgb(0 0 0 / 65%);
+  background: var(--surface-deep);
 }
 
 .workspace-rename-dialog {
   width: min(380px, 100%);
   padding: 20px;
-  border: 1px solid #303d4d;
+  border: 1px solid var(--line);
   border-radius: 8px;
-  background: #111820;
+  background: var(--surface);
   color: var(--ink);
-  box-shadow: 0 16px 48px rgb(0 0 0 / 45%);
+  box-shadow: 0 16px 48px var(--shadow-dark);
 }
 
 .workspace-rename-dialog h2 {
@@ -44,9 +44,9 @@
 .workspace-rename-dialog input {
   height: 36px;
   padding: 0 10px;
-  border: 1px solid #303d4d;
+  border: 1px solid var(--line);
   border-radius: 5px;
-  background: #0b1117;
+  background: var(--surface-inset);
   color: var(--ink);
   font: 12px var(--mono);
 }
@@ -61,10 +61,10 @@
 .workspace-rename-actions button {
   min-height: 34px;
   padding: 0 12px;
-  border: 1px solid #3c648d;
+  border: 1px solid var(--line);
   border-radius: 5px;
-  background: #172638;
-  color: #d5e8fb;
+  background: var(--surface-raised);
+  color: var(--ink);
   cursor: pointer;
   font: 600 10px/1 var(--mono);
 }
@@ -82,7 +82,7 @@
   padding: 12px;
   border: 1px solid var(--line);
   border-radius: 6px;
-  background: #111820;
+  background: var(--surface);
 }
 .trade-preview-item { display: grid; align-content: start; gap: 5px; min-width: 0; }
 .trade-preview-book { grid-column: 1 / -1; }

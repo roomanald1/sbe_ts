@@ -4,6 +4,359 @@ use crate::scout_replay::build_rolling_origin_certificates;
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
 
+pub const TEST_ONLY_SYNTHETIC_ACTION_TOKEN: &str =
+    crate::scout_replay::TEST_ONLY_SYNTHETIC_ACTION_TOKEN;
+
+/// Test-only qualification result. This records that a mechanism fixture is
+/// suitable for exercising the consumer contract; it is not an empirical
+/// qualification or a production certificate.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Debug)]
+pub struct TestOnlyStructureQualificationResult {
+    pub result_kind: String,
+    pub synthetic: bool,
+    pub mechanism_only: bool,
+    pub test_only_token: String,
+    pub as_of_ms: u64,
+    pub symbol: String,
+    pub strategy: String,
+    pub profile_id: String,
+    pub profile_version: u64,
+    pub direction: String,
+    pub market_regime: String,
+    pub timeframe: String,
+    pub horizon_seconds: u64,
+    pub identity: strategy::StructurePolicyIdentity,
+    pub action: strategy::StructurePolicyAction,
+    pub attribution: strategy::StructureAttribution,
+}
+
+/// Explicit envelope between the test-only mechanism qualifier and publisher.
+/// `certificate_token` is a capability marker, not a Learning certificate ID.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Debug)]
+pub struct TestOnlyStructureQualificationCertificateEnvelope {
+    pub envelope_kind: String,
+    pub synthetic: bool,
+    pub mechanism_only: bool,
+    pub certificate_token: String,
+    pub qualification: TestOnlyStructureQualificationResult,
+}
+
+/// Policy DTO manufactured only for isolated mechanism testing. Its synthetic
+/// marker/token must remain associated with it and may only be used by a
+/// test-owned state/file; it is never promotion evidence.
+#[cfg(feature = "test-support")]
+#[derive(Clone, Debug)]
+pub struct TestOnlyStructurePolicyMechanismFixture {
+    pub synthetic: bool,
+    pub mechanism_only: bool,
+    pub capability_token: String,
+    pub qualification: TestOnlyStructureQualificationCertificateEnvelope,
+    pub policy: strategy::LearnedStructurePolicy,
+    pub attribution: strategy::StructureAttribution,
+}
+
+struct TestSupportPathCleanup(std::path::PathBuf);
+
+impl Drop for TestSupportPathCleanup {
+    fn drop(&mut self) {
+        let path = &self.0;
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(path.with_extension("json-wal"));
+        let _ = std::fs::remove_file(path.with_extension("json-shm"));
+        let _ = std::fs::remove_file(std::path::PathBuf::from(format!("{}-wal", path.display())));
+        let _ = std::fs::remove_file(std::path::PathBuf::from(format!("{}-shm", path.display())));
+    }
+}
+
+/// Build a versioned, synthetic policy contract for isolated consumer tests.
+/// This does not run or override the production action-certificate validator,
+/// Learning snapshot publisher, or persistence path.
+#[cfg(feature = "test-support")]
+pub fn test_only_structure_policy_qualification_envelope(
+    as_of_ms: u64,
+    profile_id: &str,
+    profile_version: u64,
+    market_regime: &str,
+) -> TestOnlyStructureQualificationCertificateEnvelope {
+    let parameters = std::collections::BTreeMap::from([
+        ("lookback_bars".to_owned(), 20.0),
+        ("penetration_atr_max".to_owned(), 0.25),
+    ]);
+    let parameters_sha256 = strategy::StructureAttribution::parameters_sha256_for(&parameters);
+    let context = strategy::StructureAttributionContext {
+        timeframe: Some("1m".into()),
+        direction: Some("bullish".into()),
+        market_regime: Some(market_regime.to_owned()),
+        horizon_seconds: Some(60),
+        level: Some(100.0),
+        sweep_extreme: Some(99.0),
+        target_level: Some(102.0),
+        atr_at_sweep: Some(2.0),
+        atr_at_structure: None,
+        penetration_atr: Some(0.2),
+        retest_tolerance_atr: None,
+        occurred_at_ms: Some(as_of_ms.saturating_sub(2_000)),
+        detected_at_ms: Some(as_of_ms.saturating_sub(1_000)),
+        confirmed_at_ms: Some(as_of_ms),
+        expiry_at_ms: Some(as_of_ms.saturating_add(30_000)),
+        confirmation_bars: Some(1),
+        attempt_number: None,
+        trend_swing_occurrence_at_ms: None,
+        trend_swing_confirmation_at_ms: None,
+        countertrend_close_at_ms: None,
+        scout_arm_evidence: None,
+    };
+    let action = strategy::StructurePolicyAction {
+        schema_version: 1,
+        entry_timing: "confirmation_close".into(),
+        entry_buffer_atr: None,
+        stop_anchor: "sweep_extreme_plus_atr_buffer".into(),
+        stop_buffer_atr: 0.1,
+        target_anchor: "confirmed_opposing_swing".into(),
+        trailing_activation_percent: None,
+        trailing_distance_percent: None,
+    };
+    let identity = strategy::StructurePolicyIdentity {
+        schema_version: strategy::StructurePolicyIdentity::SCHEMA_VERSION.into(),
+        catalogue_id: "REV-SFP".into(),
+        detector_id: "REV-SFP:v1".into(),
+        detector_version: "REV-SFP:v1".into(),
+        variant_id: "test-only-variant".into(),
+        parameters_sha256,
+        parameters: Some(parameters),
+        context: Some(context.policy_scope()),
+    };
+    let attribution = strategy::StructureAttribution {
+        schema_version: strategy::StructureAttribution::SCHEMA_VERSION.into(),
+        catalogue_id: "REV-SFP".into(),
+        detector_id: "REV-SFP:v1".into(),
+        detector_version: "REV-SFP:v1".into(),
+        variant_id: "test-only-variant".into(),
+        parameters_sha256: identity.parameters_sha256.clone(),
+        parameters: identity.parameters.clone(),
+        opportunity_cluster_id: "test-only-opportunity-0001".into(),
+        arm_role: "baseline".into(),
+        context: Some(context),
+    };
+    let test_only_token = "TEST_ONLY_SYNTHETIC_STRUCTURE_POLICY_MECHANISM_V1".to_owned();
+    let qualification = TestOnlyStructureQualificationResult {
+        result_kind: "test_only_mechanism_fixture_ready_not_empirical_qualification".into(),
+        synthetic: true,
+        mechanism_only: true,
+        test_only_token: test_only_token.clone(),
+        as_of_ms,
+        symbol: "BTC-USDT".into(),
+        strategy: "live-momentum".into(),
+        profile_id: profile_id.to_owned(),
+        profile_version,
+        direction: "bullish".into(),
+        market_regime: market_regime.to_owned(),
+        timeframe: "1m".into(),
+        horizon_seconds: 60,
+        identity,
+        action,
+        attribution,
+    };
+    TestOnlyStructureQualificationCertificateEnvelope {
+        envelope_kind: "test_only_synthetic_mechanism_envelope_not_certificate".into(),
+        synthetic: true,
+        mechanism_only: true,
+        certificate_token: test_only_token,
+        qualification,
+    }
+}
+
+/// Test-only publisher from the explicit synthetic qualification envelope to
+/// the consumer DTO. It checks the test-only markers and constructs a DTO; it
+/// does not create a Learning certificate, validate production eligibility,
+/// publish a Learning snapshot, or persist state.
+#[cfg(feature = "test-support")]
+pub fn test_only_publish_structure_policy_mechanism(
+    envelope: TestOnlyStructureQualificationCertificateEnvelope,
+) -> Option<TestOnlyStructurePolicyMechanismFixture> {
+    let qualification = envelope.qualification.clone();
+    if envelope.envelope_kind != "test_only_synthetic_mechanism_envelope_not_certificate"
+        || !envelope.synthetic
+        || !envelope.mechanism_only
+        || envelope.certificate_token.trim().is_empty()
+        || envelope.certificate_token != qualification.test_only_token
+        || qualification.result_kind
+            != "test_only_mechanism_fixture_ready_not_empirical_qualification"
+        || !qualification.synthetic
+        || !qualification.mechanism_only
+        || qualification.profile_id.trim().is_empty()
+        || qualification.profile_version == 0
+        || !qualification.action.is_valid()
+    {
+        return None;
+    }
+    let action_sha256 = qualification.action.sha256();
+    let policy_id = "test-only-rev-sfp-mechanism".to_owned();
+    let policy_identity = serde_json::json!({
+        "policy_id":policy_id,
+        "policy_version":1,
+        "profile_id":qualification.profile_id,
+        "profile_version":qualification.profile_version,
+        "symbol":qualification.symbol,
+        "strategy":qualification.strategy,
+        "identity":qualification.identity,
+        "action_sha256":action_sha256,
+        "test_only_token":envelope.certificate_token,
+    });
+    let policy_hash = format!(
+        "sha256:{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(serde_json::to_vec(&policy_identity).ok()?)
+    );
+    let certificate_hash = format!(
+        "sha256:{:x}",
+        <sha2::Sha256 as sha2::Digest>::digest(qualification.test_only_token.as_bytes())
+    );
+    let policy = strategy::LearnedStructurePolicy {
+        policy_id,
+        policy_version: 1,
+        policy_hash,
+        symbol: qualification.symbol,
+        strategy: qualification.strategy,
+        profile_id: qualification.profile_id,
+        profile_version: qualification.profile_version,
+        direction: Some(qualification.direction),
+        market_regime: Some(qualification.market_regime),
+        timeframe: Some(qualification.timeframe),
+        horizon_seconds: Some(qualification.horizon_seconds),
+        identity: qualification.identity,
+        action: Some(qualification.action),
+        action_sha256: Some(action_sha256),
+        source_evidence_run_id: Some(envelope.certificate_token.clone()),
+        // Required consumer DTO field populated only with this test token.
+        source_certificate_id: envelope.certificate_token.clone(),
+        source_certificate_hash: certificate_hash,
+        synthetic_evidence: true,
+        test_only_token: Some(envelope.certificate_token.clone()),
+        source_event_ids: vec!["test-only-synthetic-event".into()],
+        // This is a consumer-contract fixture flag, not Learning publication.
+        publication_eligible: true,
+        blockers: Vec::new(),
+        as_of_ms: qualification.as_of_ms,
+    };
+    Some(TestOnlyStructurePolicyMechanismFixture {
+        synthetic: true,
+        mechanism_only: true,
+        capability_token: envelope.certificate_token.clone(),
+        qualification: envelope,
+        policy,
+        attribution: qualification.attribution,
+    })
+}
+
+/// Convenience composition for tests that do not need to inspect the two
+/// stages separately. Qualification and publication remain explicitly test-only.
+#[cfg(feature = "test-support")]
+pub fn test_only_structure_policy_mechanism_fixture(
+    as_of_ms: u64,
+    profile_id: &str,
+    profile_version: u64,
+    market_regime: &str,
+) -> TestOnlyStructurePolicyMechanismFixture {
+    let envelope = test_only_structure_policy_qualification_envelope(
+        as_of_ms,
+        profile_id,
+        profile_version,
+        market_regime,
+    );
+    test_only_publish_structure_policy_mechanism(envelope)
+        .expect("test-only synthetic qualification envelope publishes mechanism DTO")
+}
+
+/// Route the explicitly synthetic mechanism fixture through the same
+/// Strategy-scoped adapter used by Learning worker snapshots. The envelope is
+/// test-only metadata; its `snapshot` is never published to a service.
+#[cfg(feature = "test-support")]
+pub fn test_only_structure_policy_strategy_snapshot(
+    fixture: &TestOnlyStructurePolicyMechanismFixture,
+) -> Value {
+    let learning_snapshot = json!({
+        "profiles": [],
+        "scout_parameter_variants": [],
+        "walk_forward_evidence": {},
+        "structure_policies": [fixture.policy.clone()],
+        "structure_policy_assessments": [],
+        "structure_policy_assessments_truncated": false,
+    });
+    let snapshot = crate::scout_coordinator::strategy_profile_snapshot(
+        &learning_snapshot,
+        strategy::Strategy::LiveMomentum,
+    );
+    json!({
+        "synthetic": fixture.synthetic,
+        "mechanism_only": fixture.mechanism_only,
+        "capability_token": fixture.capability_token.clone(),
+        "snapshot": snapshot,
+    })
+}
+
+/// Pass an actual strict test-only Learning decision snapshot through the same
+/// Strategy-scoped projection used by the worker adapter. The returned test
+/// envelope preserves the synthetic marker and capability token.
+#[cfg(feature = "test-support")]
+pub fn test_only_scope_structure_policy_snapshot(
+    learning_snapshot: &Value,
+    strategy_kind: strategy::Strategy,
+) -> Value {
+    let synthetic = learning_snapshot["synthetic"] == true;
+    let mechanism_only = learning_snapshot["mechanism_only"] == true;
+    let capability_token = learning_snapshot["test_only_token"].as_str();
+    let snapshot = if synthetic
+        && mechanism_only
+        && capability_token == Some(crate::scout_replay::TEST_ONLY_SYNTHETIC_ACTION_TOKEN)
+    {
+        crate::scout_coordinator::strategy_profile_snapshot(learning_snapshot, strategy_kind)
+    } else {
+        json!({
+            "profiles":[],
+            "structure_policies":[],
+            "structure_policy_assessments":[],
+            "structure_policy_assessments_truncated":false,
+        })
+    };
+    json!({
+        "synthetic":synthetic,
+        "mechanism_only":mechanism_only,
+        "capability_token":capability_token,
+        "snapshot":snapshot,
+    })
+}
+
+/// Build an isolated deterministic action certificate through the production
+/// Learning validator and decision-snapshot publisher. The returned fixture
+/// is in-memory only and is never empirical qualification evidence.
+pub async fn synthetic_structure_policy_snapshot() -> Value {
+    crate::profiles::offline_synthetic_structure_policy_snapshot().await
+}
+
+/// Build the same strict test-only action policy for a supplied exact profile
+/// identity, allowing an isolated cross-crate lifecycle to use its active
+/// profile without fabricating a certificate DTO.
+pub async fn synthetic_structure_policy_snapshot_for_profile(
+    profile_id: &str,
+    profile_version: u64,
+) -> Value {
+    crate::profiles::offline_synthetic_structure_policy_snapshot_for_profile(
+        profile_id,
+        profile_version,
+    )
+    .await
+}
+
+/// Build the same isolated test-only snapshot with a failing untouched
+/// holdout. The production statistical gate remains unchanged and publishes
+/// no policy from this controlled synthetic fixture.
+#[cfg(feature = "test-support")]
+pub async fn synthetic_negative_holdout_structure_policy_snapshot() -> Value {
+    crate::profiles::offline_synthetic_negative_holdout_policy_snapshot().await
+}
+
 /// Build an exact-profile Learning decision snapshot from 40 fee-, fill- and
 /// timestamped-FX-complete excursion observations through the production
 /// optimizer handler. Intended for AutoTrader cross-crate integration tests.
@@ -373,6 +726,7 @@ pub async fn persisted_certificate_handoff(
         std::process::id(),
         crate::now_ms()
     ));
+    let _state_path_cleanup = TestSupportPathCleanup(state_path.clone());
     let mut learning_state = crate::LearningState::default();
     learning_state.active_profiles.insert(
         format!("{}:{}", active_profile.symbol, active_profile.strategy),

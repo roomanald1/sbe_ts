@@ -1,9 +1,9 @@
 .toolbar-title {
-  color: #b9d2ef;
+  color: var(--ink);
   font-size: 14px;
   font-weight: 700;
   letter-spacing: 0.015em;
-  text-shadow: 0 0 16px rgb(105 174 252 / 18%);
+  text-shadow: 0 0 16px var(--shadow-highlight);
 }
 
 .toolbar-meta {
@@ -109,7 +109,7 @@
 .table-scroll {
   height: var(--view-body-height);
   overflow: auto;
-  scrollbar-color: #465363 #11151a;
+  scrollbar-color: var(--surface-scrollbar) var(--surface-inset);
   scrollbar-width: thin;
 }
 
@@ -119,13 +119,13 @@
 }
 
 .table-scroll::-webkit-scrollbar-track {
-  background: #11151a;
+  background: var(--surface-inset);
 }
 
 .table-scroll::-webkit-scrollbar-thumb {
-  border: 2px solid #11151a;
+  border: 2px solid var(--line-soft);
   border-radius: 8px;
-  background: #465363;
+  background: var(--surface-scrollbar);
 }
 
 table {
@@ -157,9 +157,9 @@ th {
   z-index: 1;
   height: 44px;
   padding: 0 20px;
-  border-bottom: 1px solid #242a31;
-  background: #11151a;
-  color: #a0a6ad;
+  border-bottom: 1px solid var(--line);
+  background: var(--surface-inset);
+  color: var(--ink);
   letter-spacing: 0.12em;
   text-align: left;
   white-space: nowrap;
@@ -184,7 +184,7 @@ tbody tr {
 }
 
 tbody tr:nth-child(even) td {
-  background-color: rgb(255 255 255 / 1.2%);
+  background-color: var(--ink);
 }
 
 tbody tr:nth-child(even):hover td {
@@ -210,9 +210,9 @@ tbody tr:first-child td {
   min-width: 32px;
   height: 25px;
   place-items: center;
-  border: 1px solid #303030;
+  border: 1px solid var(--line);
   border-radius: 4px;
-  background: #202020;
+  background: var(--surface-inset);
   color: var(--blue-bright);
   font: 700 12px/1 var(--mono);
   text-overflow: ellipsis;
@@ -235,19 +235,19 @@ tbody tr:first-child td {
   display: grid;
   place-items: center;
   padding: 20px;
-  background: rgb(0 0 0 / 76%);
+  background: var(--surface-deep);
   backdrop-filter: blur(5px);
 }
 
 .book-popup {
   width: min(560px, 100%);
   overflow: hidden;
-  border: 1px solid #35404b;
+  border: 1px solid var(--line);
   border-radius: 10px;
-  background: #0d1116;
+  background: var(--surface-inset);
   box-shadow:
-    0 28px 90px rgb(0 0 0 / 70%),
-    0 0 40px rgb(105 174 252 / 8%);
+    0 28px 90px var(--shadow-dark),
+    0 0 40px var(--shadow-highlight);
   color: var(--ink);
 }
 
@@ -257,7 +257,7 @@ tbody tr:first-child td {
   justify-content: space-between;
   padding: 18px 20px;
   border-bottom: 1px solid var(--line);
-  background: linear-gradient(105deg, #151b22, #0d1116);
+  background: linear-gradient(105deg, var(--surface-inset), var(--surface-inset));
 }
 
 .book-popup-eyebrow {
@@ -268,7 +268,7 @@ tbody tr:first-child td {
 
 .book-popup-header h2 {
   margin: 6px 0 0;
-  color: #dce8f6;
+  color: var(--ink);
   font: 700 20px/1.2 var(--mono);
 }
 

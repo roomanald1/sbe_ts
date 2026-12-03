@@ -31,6 +31,63 @@ type LedgerLifecycleIdentity = {
   execution_mode?: string | null;
   entry_policy?: string | null;
   source?: string | null;
+  structure_attribution?: RawStructureAttribution | null;
+  structure_policy_reference?: RawStructurePolicyReference | null;
+};
+type RawStructureAttribution = {
+  schema_version?: string;
+  catalogue_id?: string;
+  detector_id?: string;
+  detector_version?: string;
+  variant_id?: string;
+  parameters_sha256?: string;
+  parameters?: Record<string, number> | null;
+  opportunity_cluster_id?: string;
+  arm_role?: string;
+  context?: {
+    timeframe?: string | null;
+    direction?: string | null;
+    market_regime?: string | null;
+    horizon_seconds?: number | null;
+    level?: number | null;
+    sweep_extreme?: number | null;
+    target_level?: number | null;
+    atr_at_sweep?: number | null;
+    atr_at_structure?: number | null;
+    penetration_atr?: number | null;
+    retest_tolerance_atr?: number | null;
+    occurred_at_ms?: number | null;
+    detected_at_ms?: number | null;
+    confirmed_at_ms?: number | null;
+    expiry_at_ms?: number | null;
+    confirmation_bars?: number | null;
+  } | null;
+};
+type RawStructurePolicyReference = {
+  policy_id?: string;
+  policy_version?: number;
+  policy_hash?: string;
+  profile_id?: string;
+  profile_version?: number;
+};
+export type StructureAttribution = {
+  schemaVersion?: string;
+  catalogueId?: string;
+  detectorId?: string;
+  detectorVersion?: string;
+  variantId?: string;
+  parametersSha256?: string;
+  parameters?: Record<string, number>;
+  opportunityClusterId?: string;
+  armRole?: string;
+  context?: NonNullable<RawStructureAttribution['context']>;
+};
+export type StructurePolicyReference = {
+  policyId?: string;
+  policyVersion?: number;
+  policyHash?: string;
+  profileId?: string;
+  profileVersion?: number;
 };
 type LedgerLifecycleProvenance = {
   opportunityId?: string | null;
@@ -42,6 +99,8 @@ type LedgerLifecycleProvenance = {
   executionMode?: string | null;
   entryPolicy?: string | null;
   source?: string | null;
+  structureAttribution?: RawStructureAttribution | null;
+  structurePolicyReference?: RawStructurePolicyReference | null;
 };
 
 type ExitParameterSelection = {
@@ -400,6 +459,59 @@ export function projectOpenPositionLifecycleIdentity<
     ...(typeof lifecycle.source === 'string' && lifecycle.source
       ? { lifecycleSource: lifecycle.source }
       : {}),
+    ...(lifecycle.structure_attribution
+      ? {
+          structureAttribution: normalizeStructureAttribution(
+            lifecycle.structure_attribution,
+          ),
+        }
+      : {}),
+    ...(lifecycle.structure_policy_reference
+      ? {
+          structurePolicyReference: normalizeStructurePolicyReference(
+            lifecycle.structure_policy_reference,
+          ),
+        }
+      : {}),
+  };
+}
+
+function normalizeStructureAttribution(
+  source: RawStructureAttribution,
+): StructureAttribution {
+  return {
+    ...(source.schema_version ? { schemaVersion: source.schema_version } : {}),
+    ...(source.catalogue_id ? { catalogueId: source.catalogue_id } : {}),
+    ...(source.detector_id ? { detectorId: source.detector_id } : {}),
+    ...(source.detector_version
+      ? { detectorVersion: source.detector_version }
+      : {}),
+    ...(source.variant_id ? { variantId: source.variant_id } : {}),
+    ...(source.parameters_sha256
+      ? { parametersSha256: source.parameters_sha256 }
+      : {}),
+    ...(source.parameters ? { parameters: source.parameters } : {}),
+    ...(source.opportunity_cluster_id
+      ? { opportunityClusterId: source.opportunity_cluster_id }
+      : {}),
+    ...(source.arm_role ? { armRole: source.arm_role } : {}),
+    ...(source.context ? { context: source.context } : {}),
+  };
+}
+
+function normalizeStructurePolicyReference(
+  source: RawStructurePolicyReference,
+): StructurePolicyReference {
+  return {
+    ...(source.policy_id ? { policyId: source.policy_id } : {}),
+    ...(source.policy_version === undefined
+      ? {}
+      : { policyVersion: source.policy_version }),
+    ...(source.policy_hash ? { policyHash: source.policy_hash } : {}),
+    ...(source.profile_id ? { profileId: source.profile_id } : {}),
+    ...(source.profile_version === undefined
+      ? {}
+      : { profileVersion: source.profile_version }),
   };
 }
 
@@ -432,6 +544,8 @@ export type AutoTraderOutcome = {
   manuallyClosed?: boolean;
   ledgerTrade?: PositionTrade & { lifecycle?: LedgerLifecycleIdentity | null };
   provenance?: LedgerLifecycleProvenance | null;
+  structureAttribution?: StructureAttribution;
+  structurePolicyReference?: StructurePolicyReference;
   opportunityId?: string;
   episodeId?: string;
   tradeId?: string;
@@ -549,66 +663,63 @@ export function projectLedgerLifecycleIdentity<T extends AutoTraderOutcome>(
     !row.rowId.startsWith('ledger-summary:')
   )
     return row;
+  const structureAttribution =
+    lifecycle?.structure_attribution ?? provenance?.structureAttribution;
+  const structurePolicyReference =
+    lifecycle?.structure_policy_reference ??
+    provenance?.structurePolicyReference;
+  const opportunityId = lifecycle?.opportunity_id ?? provenance?.opportunityId;
+  const episodeId = lifecycle?.episode_id ?? provenance?.episodeId;
+  const tradeId = lifecycle?.trade_id ?? provenance?.tradeId;
+  const profileId = lifecycle?.profile_id ?? provenance?.profileId;
+  const profileHash = lifecycle?.profile_hash ?? provenance?.profileHash;
+  const profileVersion =
+    lifecycle?.profile_version ?? provenance?.profileVersion;
+  const executionMode = lifecycle?.execution_mode ?? provenance?.executionMode;
+  const entryPolicy = lifecycle?.entry_policy ?? provenance?.entryPolicy;
+  const lifecycleSource = lifecycle?.source ?? provenance?.source;
   return {
     ...row,
-    ...(typeof (lifecycle?.opportunity_id ?? provenance?.opportunityId) ===
-      'string' &&
-    (lifecycle?.opportunity_id ?? provenance?.opportunityId)
-      ? {
-          opportunityId:
-            lifecycle?.opportunity_id ?? provenance?.opportunityId!,
-        }
+    ...(typeof opportunityId === 'string' && opportunityId
+      ? { opportunityId }
       : {}),
-    ...(typeof (lifecycle?.episode_id ?? provenance?.episodeId) === 'string' &&
-    (lifecycle?.episode_id ?? provenance?.episodeId)
-      ? { episodeId: lifecycle?.episode_id ?? provenance?.episodeId! }
+    ...(typeof episodeId === 'string' && episodeId ? { episodeId } : {}),
+    ...(typeof tradeId === 'string' && tradeId ? { tradeId } : {}),
+    ...(typeof profileId === 'string' && profileId
+      ? { entryProfileId: profileId }
       : {}),
-    ...(typeof (lifecycle?.trade_id ?? provenance?.tradeId) === 'string' &&
-    (lifecycle?.trade_id ?? provenance?.tradeId)
-      ? { tradeId: lifecycle?.trade_id ?? provenance?.tradeId! }
+    ...(typeof profileHash === 'string' && profileHash
+      ? { entryProfileHash: profileHash }
       : {}),
-    ...(typeof (lifecycle?.profile_id ?? provenance?.profileId) === 'string' &&
-    (lifecycle?.profile_id ?? provenance?.profileId)
-      ? {
-          entryProfileId: lifecycle?.profile_id ?? provenance?.profileId!,
-        }
+    ...(typeof profileVersion === 'number' &&
+    Number.isSafeInteger(profileVersion) &&
+    profileVersion >= 0
+      ? { entryProfileVersion: profileVersion }
       : {}),
-    ...(typeof (lifecycle?.profile_hash ?? provenance?.profileHash) ===
-      'string' &&
-    (lifecycle?.profile_hash ?? provenance?.profileHash)
-      ? {
-          entryProfileHash: lifecycle?.profile_hash ?? provenance?.profileHash!,
-        }
+    ...(typeof executionMode === 'string' && executionMode
+      ? { executionMode }
       : {}),
-    ...(Number.isSafeInteger(
-      lifecycle?.profile_version ?? provenance?.profileVersion,
-    ) && (lifecycle?.profile_version ?? provenance?.profileVersion)! >= 0
-      ? {
-          entryProfileVersion:
-            lifecycle?.profile_version ?? provenance?.profileVersion!,
-        }
-      : {}),
-    ...(typeof (lifecycle?.execution_mode ?? provenance?.executionMode) ===
-      'string' &&
-    (lifecycle?.execution_mode ?? provenance?.executionMode)
-      ? {
-          executionMode:
-            lifecycle?.execution_mode ?? provenance?.executionMode!,
-        }
-      : {}),
-    ...(typeof (lifecycle?.entry_policy ?? provenance?.entryPolicy) ===
-      'string' &&
-    (lifecycle?.entry_policy ?? provenance?.entryPolicy)
-      ? { entryPolicy: lifecycle?.entry_policy ?? provenance?.entryPolicy! }
-      : {}),
-    ...(typeof (lifecycle?.source ?? provenance?.source) === 'string' &&
-    (lifecycle?.source ?? provenance?.source)
-      ? { lifecycleSource: lifecycle?.source ?? provenance?.source! }
+    ...(typeof entryPolicy === 'string' && entryPolicy ? { entryPolicy } : {}),
+    ...(typeof lifecycleSource === 'string' && lifecycleSource
+      ? { lifecycleSource }
       : {}),
     ...(row.source === 'unknown' &&
     (provenance?.entryPolicy === 'strict' ||
       provenance?.entryPolicy === 'exploratory')
       ? { source: provenance.entryPolicy }
+      : {}),
+    ...(structureAttribution
+      ? {
+          structureAttribution:
+            normalizeStructureAttribution(structureAttribution),
+        }
+      : {}),
+    ...(structurePolicyReference
+      ? {
+          structurePolicyReference: normalizeStructurePolicyReference(
+            structurePolicyReference,
+          ),
+        }
       : {}),
   };
 }

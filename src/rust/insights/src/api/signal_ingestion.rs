@@ -562,6 +562,16 @@ fn strategy_signal_from_snapshot(
                 rejected_out_of_order: value.rejected_out_of_order,
                 restart_generation: value.restart_generation,
                 observed_at_ms: value.observed_at_ms,
+                boundary_level: value.boundary_level,
+                breakout_at_ms: value.breakout_at_ms,
+                retest_at_ms: value.retest_at_ms,
+                atr_at_breakout: value.atr_at_breakout,
+                retest_tolerance_atr: value.retest_tolerance_atr,
+                expiry_at_ms: value.expiry_at_ms,
+                attempt_number: value.attempt_number,
+                trend_swing_occurrence_at_ms: value.trend_swing_occurrence_at_ms,
+                trend_swing_confirmation_at_ms: value.trend_swing_confirmation_at_ms,
+                countertrend_close_at_ms: value.countertrend_close_at_ms,
                 opportunity_cluster_id: value.opportunity_cluster_id.clone(),
                 catalogue_id: value.catalogue_id.clone(),
                 opportunity_identity_version: value.opportunity_identity_version,
@@ -1322,6 +1332,32 @@ mod signal_ingestion_tests {
 
     #[test]
     fn strategy_signal_conversion_forwards_causal_structure_projection() {
+        let breakout_pullback_parameters = std::collections::BTreeMap::from([
+            ("lookback_bars".into(), 20.0),
+            ("bars_required".into(), 22.0),
+            ("minimum_breakout_clearance_atr".into(), 0.05),
+            ("maximum_retest_tolerance_atr".into(), 0.25),
+            ("maximum_retest_bars".into(), 10.0),
+            ("atr_ranges".into(), 14.0),
+        ]);
+        let breakout_pullback_parameters_sha256 = strategy::StructureAttribution::parameters_sha256_for(
+            &breakout_pullback_parameters,
+        )
+        .strip_prefix("sha256:")
+        .unwrap()
+        .to_owned();
+        let h1h2_parameters = std::collections::BTreeMap::from([
+            ("confirmed_trend_swings".into(), 4.0),
+            ("maximum_attempts".into(), 2.0),
+            ("recent_window_bars".into(), 12.0),
+            ("strict_close_beyond_prior_extreme".into(), 1.0),
+        ]);
+        let h1h2_parameters_sha256 = strategy::StructureAttribution::parameters_sha256_for(
+            &h1h2_parameters,
+        )
+        .strip_prefix("sha256:")
+        .unwrap()
+        .to_owned();
         let snapshot = SignalSnapshot {
             symbol: "BTC-USDT".into(),
             timestamp: 1_800_000_000_000,
@@ -1372,6 +1408,7 @@ mod signal_ingestion_tests {
                     "lookback_bars".into(),
                     20.0,
                 )])),
+                terminal_disposition: None,
             }],
             continuations: vec![insights::signals::StructureContinuationProjection {
                 detector_id: "trend_pullback_v1".into(),
@@ -1385,6 +1422,16 @@ mod signal_ingestion_tests {
                 rejected_out_of_order: 2,
                 restart_generation: 5,
                 observed_at_ms: None,
+                boundary_level: None,
+                breakout_at_ms: None,
+                retest_at_ms: None,
+                atr_at_breakout: None,
+                retest_tolerance_atr: None,
+                expiry_at_ms: None,
+                attempt_number: None,
+                trend_swing_occurrence_at_ms: None,
+                trend_swing_confirmation_at_ms: None,
+                countertrend_close_at_ms: None,
                 opportunity_cluster_id: None,
                 catalogue_id: None,
                 opportunity_identity_version: None,
@@ -1392,6 +1439,64 @@ mod signal_ingestion_tests {
                 variant_id: None,
                 parameters_sha256: None,
                 parameters: None,
+            }, insights::signals::StructureContinuationProjection {
+                detector_id: "CONT-BP:v1".into(),
+                result: "match".into(),
+                direction: Some("bullish".into()),
+                timeframe_ms: 60_000,
+                availability: "available".into(),
+                market_stream_status: "continuous".into(),
+                volume_status: "complete".into(),
+                gap_count: 0,
+                rejected_out_of_order: 0,
+                restart_generation: 1,
+                observed_at_ms: Some(1_800_000_000_100),
+                boundary_level: Some(100.0),
+                breakout_at_ms: Some(1_800_000_000_020),
+                retest_at_ms: Some(1_800_000_000_100),
+                atr_at_breakout: Some(2.0),
+                retest_tolerance_atr: Some(0.25),
+                expiry_at_ms: Some(1_800_000_000_620),
+                attempt_number: None,
+                trend_swing_occurrence_at_ms: None,
+                trend_swing_confirmation_at_ms: None,
+                countertrend_close_at_ms: None,
+                opportunity_cluster_id: Some("op1-0123456789abcdef0123456789abcdef".into()),
+                catalogue_id: Some("CONT-BP".into()),
+                opportunity_identity_version: Some(1),
+                detector_version: Some("CONT-BP:v1".into()),
+                variant_id: Some("breakout-retest".into()),
+                parameters_sha256: Some(breakout_pullback_parameters_sha256),
+                parameters: Some(breakout_pullback_parameters),
+            }, insights::signals::StructureContinuationProjection {
+                detector_id: "CONT-H1H2-L1L2:v1".into(),
+                result: "match".into(),
+                direction: Some("bearish".into()),
+                timeframe_ms: 60_000,
+                availability: "available".into(),
+                market_stream_status: "continuous".into(),
+                volume_status: "complete".into(),
+                gap_count: 0,
+                rejected_out_of_order: 0,
+                restart_generation: 1,
+                observed_at_ms: Some(1_800_000_000_180),
+                boundary_level: Some(99.0),
+                breakout_at_ms: Some(1_800_000_000_180),
+                retest_at_ms: None,
+                atr_at_breakout: None,
+                retest_tolerance_atr: None,
+                expiry_at_ms: Some(1_800_000_720_000),
+                attempt_number: Some(2),
+                trend_swing_occurrence_at_ms: Some([1_000, 2_000, 3_000, 4_000]),
+                trend_swing_confirmation_at_ms: Some([2_000, 3_000, 4_000, 5_000]),
+                countertrend_close_at_ms: Some(1_800_000_000_120),
+                opportunity_cluster_id: Some("op1-0123456789abcdef0123456789abcdef".into()),
+                catalogue_id: Some("CONT-H1H2-L1L2".into()),
+                opportunity_identity_version: Some(1),
+                detector_version: Some("CONT-H1H2-L1L2:v1".into()),
+                variant_id: Some("default".into()),
+                parameters_sha256: Some(h1h2_parameters_sha256),
+                parameters: Some(h1h2_parameters),
             }],
         };
         let identity = strategy::LiveStrategyEventIdentity::from_source_event_id("structure-test");
@@ -1470,7 +1575,7 @@ mod signal_ingestion_tests {
             signal.candle_reversals[0].parameters.as_ref().unwrap()["lookback_bars"],
             20.0
         );
-        assert_eq!(signal.continuations.len(), 1);
+        assert_eq!(signal.continuations.len(), 3);
         assert_eq!(signal.continuations[0].detector_id, "trend_pullback_v1");
         assert_eq!(
             signal.continuations[0].direction.as_deref(),
@@ -1483,6 +1588,38 @@ mod signal_ingestion_tests {
         assert_eq!(signal.continuations[0].rejected_out_of_order, 2);
         assert_eq!(signal.continuations[0].restart_generation, 5);
         assert_eq!(signal.continuations[0].observed_at_ms, None);
+        assert_eq!(signal.continuations[1].detector_id, "CONT-BP:v1");
+        assert_eq!(signal.continuations[1].boundary_level, Some(100.0));
+        assert_eq!(signal.continuations[1].breakout_at_ms, Some(1_800_000_000_020));
+        assert_eq!(signal.continuations[1].retest_at_ms, Some(1_800_000_000_100));
+        let breakout_pullback_attribution = signal.continuations[1]
+            .source_attribution(Some("range"), Some(300))
+            .expect("durable CONT-BP source identity projects to exact Strategy attribution");
+        assert_eq!(breakout_pullback_attribution.catalogue_id, "CONT-BP");
+        let breakout_context = breakout_pullback_attribution.context.unwrap();
+        assert_eq!(breakout_context.level, Some(100.0));
+        assert_eq!(breakout_context.atr_at_structure, Some(2.0));
+        assert_eq!(breakout_context.retest_tolerance_atr, Some(0.25));
+        assert_eq!(breakout_context.occurred_at_ms, Some(1_800_000_000_020));
+        assert_eq!(breakout_context.confirmed_at_ms, Some(1_800_000_000_100));
+        let h1h2_attribution = signal.continuations[2]
+            .source_attribution(Some("trend"), Some(60))
+            .expect("exact source H1/H2 identity preserves the attempt and trend pivots");
+        assert_eq!(h1h2_attribution.catalogue_id, "CONT-H1H2-L1L2");
+        let h1h2_context = h1h2_attribution.context.unwrap();
+        assert_eq!(h1h2_context.attempt_number, Some(2));
+        assert_eq!(
+            h1h2_context.trend_swing_occurrence_at_ms,
+            Some([1_000, 2_000, 3_000, 4_000])
+        );
+        assert_eq!(
+            h1h2_context.trend_swing_confirmation_at_ms,
+            Some([2_000, 3_000, 4_000, 5_000])
+        );
+        assert_eq!(
+            h1h2_context.countertrend_close_at_ms,
+            Some(1_800_000_000_120)
+        );
         let serialized = serde_json::to_value(&signal).unwrap();
         assert!(serialized.get("structure_attribution").is_none());
         assert!(serialized.get("opportunity_cluster").is_none());

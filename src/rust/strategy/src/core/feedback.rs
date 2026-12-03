@@ -112,8 +112,14 @@ pub struct StructureAttributionContext {
     /// Causal ATR price unit used to compute the sweep penetration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub atr_at_sweep: Option<f64>,
+    /// Causal ATR price unit used by non-sweep structural detectors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub atr_at_structure: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub penetration_atr: Option<f64>,
+    /// Normalized tolerance used by a confirmed structural retest, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub retest_tolerance_atr: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub occurred_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -124,6 +130,15 @@ pub struct StructureAttributionContext {
     pub expiry_at_ms: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confirmation_bars: Option<u8>,
+    /// Number of the source-defined H1/H2 or L1/L2 continuation attempt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attempt_number: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trend_swing_occurrence_at_ms: Option<[u64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub trend_swing_confirmation_at_ms: Option<[u64; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub countertrend_close_at_ms: Option<u64>,
     /// Compact per-arm Scout lineage carried into Learning. Raw executable
     /// paths remain in the durable Scout observation store.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -795,6 +810,12 @@ impl StructureAttributionContext {
                 .atr_at_sweep
                 .is_none_or(|value| value.is_finite() && value > 0.0)
             && self
+                .atr_at_structure
+                .is_none_or(|value| value.is_finite() && value > 0.0)
+            && self
+                .retest_tolerance_atr
+                .is_none_or(|value| value.is_finite() && (0.0..=1.0).contains(&value))
+            && self
                 .scout_arm_evidence
                 .as_ref()
                 .is_none_or(StructureScoutArmEvidence::is_valid)
@@ -802,6 +823,35 @@ impl StructureAttributionContext {
                 .penetration_atr
                 .is_none_or(|value| value.is_finite() && value >= 0.0)
             && self.confirmation_bars.is_none_or(|value| value > 0)
+            && match self.attempt_number {
+                None => {
+                    self.trend_swing_occurrence_at_ms.is_none()
+                        && self.trend_swing_confirmation_at_ms.is_none()
+                        && self.countertrend_close_at_ms.is_none()
+                }
+                Some(1..=2) => {
+                    self.level.is_some()
+                        && self.occurred_at_ms.is_some()
+                        && self.direction.as_deref().is_some_and(|direction| {
+                            matches!(direction, "bullish" | "bearish" | "long" | "short")
+                        })
+                        && self
+                            .trend_swing_occurrence_at_ms
+                            .zip(self.trend_swing_confirmation_at_ms)
+                            .zip(self.countertrend_close_at_ms.zip(self.occurred_at_ms))
+                            .is_some_and(|((occurrences, confirmations), (countertrend, signal))| {
+                                occurrences.windows(2).all(|pair| pair[0] < pair[1])
+                                    && confirmations.windows(2).all(|pair| pair[0] < pair[1])
+                                    && occurrences
+                                        .iter()
+                                        .zip(confirmations.iter())
+                                        .all(|(occurred, confirmed)| occurred <= confirmed)
+                                    && confirmations[3] <= countertrend
+                                    && countertrend < signal
+                            })
+                }
+                Some(_) => false,
+            }
             && self
                 .detected_at_ms
                 .zip(self.occurred_at_ms)
@@ -1020,6 +1070,8 @@ mod structure_attribution_tests {
                 parameters: source.parameters,
                 context: None,
             },
+            action_sha256: None,
+            policy_action: None,
             disposition: "positive".into(),
             policy_status: Some("rejected_not_selected".into()),
             publication_eligible: false,
@@ -1037,6 +1089,7 @@ mod structure_attribution_tests {
             evidence_run_id: Some("run-sfp-1".into()),
             source_certificate_id: None,
             source_certificate_hash: None,
+            action_certificate: None,
             source_event_ids: vec!["insights:event-1".into()],
             alternative_arm_evidence: Vec::new(),
             blockers: vec!["not_independently_certified".into()],
@@ -1141,12 +1194,18 @@ mod structure_attribution_tests {
             sweep_extreme: Some(101.0),
             target_level: Some(95.0),
             atr_at_sweep: Some(2.0),
+            atr_at_structure: None,
             penetration_atr: Some(0.2),
+            retest_tolerance_atr: None,
             occurred_at_ms: Some(1_000),
             detected_at_ms: Some(1_020),
             confirmed_at_ms: Some(1_100),
             expiry_at_ms: Some(1_700),
             confirmation_bars: Some(2),
+            attempt_number: None,
+            trend_swing_occurrence_at_ms: None,
+            trend_swing_confirmation_at_ms: None,
+            countertrend_close_at_ms: None,
             scout_arm_evidence: None,
         };
         assert!(context.is_valid());
@@ -1172,6 +1231,24 @@ mod structure_attribution_tests {
         assert!(!wrong_side_target.is_valid());
         wrong_side_target.target_level = Some(99.0);
         assert!(wrong_side_target.is_valid());
+
+        let attempt = StructureAttributionContext {
+            direction: Some("bearish".into()),
+            level: Some(100.0),
+            occurred_at_ms: Some(2_000),
+            attempt_number: Some(2),
+            trend_swing_occurrence_at_ms: Some([100, 200, 300, 400]),
+            trend_swing_confirmation_at_ms: Some([150, 250, 350, 450]),
+            countertrend_close_at_ms: Some(1_500),
+            expiry_at_ms: Some(5_000),
+            ..Default::default()
+        };
+        assert!(attempt.is_valid());
+        assert_eq!(attempt.policy_scope().attempt_number, None);
+
+        let mut malformed_attempt = attempt;
+        malformed_attempt.trend_swing_occurrence_at_ms = Some([100, 200, 200, 400]);
+        assert!(!malformed_attempt.is_valid());
     }
 
     #[test]
@@ -1279,6 +1356,12 @@ pub struct LearnedStructurePolicy {
     pub source_evidence_run_id: Option<String>,
     pub source_certificate_id: String,
     pub source_certificate_hash: String,
+    /// True only on an isolated test fixture; operational publication rejects it.
+    #[serde(default)]
+    pub synthetic_evidence: bool,
+    /// Test-only capability token carried into serialized policy consumers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub test_only_token: Option<String>,
     #[serde(default)]
     pub source_event_ids: Vec<String>,
     #[serde(default)]
@@ -1290,9 +1373,17 @@ pub struct LearnedStructurePolicy {
 
 impl LearnedStructurePolicy {
     pub fn is_publishable(&self) -> bool {
-        self.publication_eligible
+        !self.synthetic_evidence
+            && self.test_only_token.is_none()
+            && self.publication_eligible
             && self.blockers.is_empty()
-            && !self.policy_id.trim().is_empty()
+            && self.has_valid_contract()
+    }
+
+    /// Structural DTO validation only; this does not grant publication
+    /// eligibility and must not be used to admit test-only policies.
+    pub fn has_valid_contract(&self) -> bool {
+        !self.policy_id.trim().is_empty()
             && self.policy_version > 0
             && is_sha256(&self.policy_hash)
             && !self.profile_id.trim().is_empty()
@@ -1390,6 +1481,10 @@ pub struct LearnedStructurePolicyAssessment {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub horizon_seconds: Option<u64>,
     pub identity: StructurePolicyIdentity,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub policy_action: Option<serde_json::Value>,
     pub disposition: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub policy_status: Option<String>,
@@ -1422,6 +1517,12 @@ pub struct LearnedStructurePolicyAssessment {
     pub source_certificate_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_certificate_hash: Option<String>,
+    /// Exact action certificate emitted only after source-backed action
+    /// portfolio, assignment-census, walk-forward, SPA and holdout gates pass.
+    /// It is retained with the assessment so the snapshot publisher can
+    /// revalidate the action hash and independent certificate lineage.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub action_certificate: Option<serde_json::Value>,
     #[serde(default)]
     pub source_event_ids: Vec<String>,
     #[serde(default)]

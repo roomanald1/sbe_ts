@@ -55,13 +55,13 @@ import {
 
 ModuleRegistry.registerModules([ClientSideRowModelModule]);
 const diagnosticsGridTheme = themeQuartz.withParams({
-  accentColor: '#8296ad',
-  backgroundColor: '#0d0f12',
-  borderColor: '#242a31',
-  foregroundColor: '#e7e7e7',
-  headerBackgroundColor: '#11151a',
-  headerTextColor: '#a0a6ad',
-  rowHoverColor: '#141b24',
+  accentColor: 'var(--ink)',
+  backgroundColor: 'var(--surface-deep)',
+  borderColor: 'var(--muted)',
+  foregroundColor: 'var(--ink)',
+  headerBackgroundColor: 'var(--surface-inset)',
+  headerTextColor: 'var(--ink)',
+  rowHoverColor: 'var(--paper)',
 });
 type StrategyDiagnosticRow = StrategyDiagnostic['symbols'][number];
 const ENTRY_DIAGNOSTIC_STALE_AFTER_MS = 60_000;
@@ -4904,8 +4904,8 @@ export function AutoTraderDiagnostics() {
                       cellStyle: ({ data }) => {
                         if (data?.distance == null)
                           return {
-                            backgroundColor: '#20252c',
-                            color: '#c1cad4',
+                            backgroundColor: 'var(--surface)',
+                            color: 'var(--ink)',
                           };
                         const hue = Math.round(
                           120 * (1 - Math.min(Math.max(data.distance, 0), 1)),
