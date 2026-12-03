@@ -10,8 +10,7 @@ from common import ROOT, save, now
 CACHE = Path.home() / ".cache/sbe-diagnostics"
 
 PLAN = (
-    "src/rust/auto_trader/"
-    "TRADING_IMPROVEMENTS.MD"
+    "research/AUTONOMOUS_TRADING_PLAN_V35.5.md"
 )
 
 MAX_FILE_BYTES = 32 * 1024 * 1024
@@ -235,7 +234,10 @@ def compare(old, new):
         "status": (
             "REFRESH_REQUIRED"
             if added or removed or changed
-            or old["git_head"] != new["git_head"]
+            or old.get("status") != "FINGERPRINTED"
+            or new.get("status") != "FINGERPRINTED"
+            or old.get("skipped")
+            or new.get("skipped")
             else "NO_TRACKED_CONTENT_DRIFT"
         )
     }

@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from common import ROOT, save, now
+from freshness_check import fingerprint, compare
 
 CACHE = Path.home() / ".cache/sbe-diagnostics"
 BUNDLES = CACHE / "work-packages"
@@ -78,8 +79,28 @@ def verify(manifest, max_age_hours):
     if data.get("plan_sha256") != plan_sha:
         blockers.append("Master plan hash mismatch")
 
-    if data.get("git_head") != head:
-        blockers.append("Git HEAD mismatch")
+    recorded_fp = data.get("repository_fingerprint")
+
+    if recorded_fp is None:
+        blockers.append(
+            "Legacy bundle requires content fingerprint refresh"
+        )
+    else:
+        current_fp = fingerprint()
+
+        if recorded_fp.get("schema_version") != current_fp["schema_version"]:
+            blockers.append("Fingerprint schema mismatch")
+        elif recorded_fp.get("git_head") != data.get("git_head"):
+            blockers.append("Fingerprint provenance mismatch")
+        else:
+            delta = compare(recorded_fp, current_fp)
+
+            if delta["status"] != "NO_TRACKED_CONTENT_DRIFT":
+                blockers.append("Repository content fingerprint mismatch")
+            elif delta["head_changed"]:
+                warnings.append(
+                    "Git HEAD changed; fingerprinted content unchanged"
+                )
 
     for name in ("master-plan.md", "shared-invariants.md"):
         path = directory / name

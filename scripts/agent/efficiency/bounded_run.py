@@ -6,6 +6,7 @@ import signal
 import sys
 from pathlib import Path
 from common import CACHE, ROOT
+from failure_history import record
 
 p = argparse.ArgumentParser()
 p.add_argument("--chars", type=int, default=12000)
@@ -63,5 +64,10 @@ with path.open("rb") as f:
 print(f"\nExit code: {rc}")
 print(f"Output bytes: {size}")
 print(f"Full output: {path}")
+
+try:
+    record(cmd, path, rc)
+except Exception as exc:
+    print(f"Failure telemetry unavailable: {exc}", file=sys.stderr)
 
 sys.exit(rc if rc >= 0 else 128-rc)

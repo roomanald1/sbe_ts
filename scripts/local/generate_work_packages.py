@@ -9,6 +9,7 @@ from pathlib import Path
 
 from common import ROOT
 from orchestration import package
+from freshness_check import fingerprint, compare
 
 DEFAULT_PLAN = (
     "research/AUTONOMOUS_TRADING_PLAN_V35.5.md"
@@ -258,7 +259,12 @@ def main():
         if package(plan, number).strip() != block:
             raise ValueError("Extractor mismatch: objective " + str(number))
 
-    head = git("rev-parse", "HEAD").decode().strip()
+    repository_fp = fingerprint()
+
+    if repository_fp["status"] != "FINGERPRINTED":
+        raise ValueError("Incomplete repository fingerprint")
+
+    head = repository_fp["git_head"]
     files = git("ls-files", "-z").decode().split("\0")
     status = git("status", "--porcelain=v1", "-z")
 
@@ -279,6 +285,7 @@ def main():
         "plan_title": text.splitlines()[0],
         "plan_sha256": plan_hash,
         "git_head": head,
+        "repository_fingerprint": repository_fp,
         "git_status_sha256": digest(status),
         "dirty_worktree": bool(status),
         "generated_at": datetime.now(timezone.utc).isoformat(),
@@ -427,6 +434,11 @@ Do not claim acceptance from a dry run or static inspection.
 
     if git("rev-parse", "HEAD").decode().strip() != head:
         raise ValueError("Git HEAD changed during generation")
+
+    final_fp = fingerprint()
+
+    if compare(repository_fp, final_fp)["status"] != "NO_TRACKED_CONTENT_DRIFT":
+        raise ValueError("Repository content changed during generation")
 
     manifest["status"] = "PREPARED"
     manifest["shared_policy_bytes"] = len(shared_text.encode())

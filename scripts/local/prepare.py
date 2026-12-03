@@ -218,7 +218,13 @@ def impact(old, new):
         if not mapped:
             unmapped.append(name)
 
-    if unmapped:
+    incomplete = any(
+        fp.get("status") != "FINGERPRINTED"
+        or fp.get("skipped")
+        for fp in (old, new)
+    )
+
+    if unmapped or incomplete:
         packages.update(range(1, OBJECTIVE_COUNT + 1))
 
     return {
@@ -493,6 +499,8 @@ def self_test():
 
     old = {
         "git_head": "a",
+        "status": "FINGERPRINTED",
+        "skipped": [],
         "files": {
             "src/rust/learning/src/test.rs":
                 file_item("source", "old")
@@ -501,6 +509,8 @@ def self_test():
 
     new = {
         "git_head": "a",
+        "status": "FINGERPRINTED",
+        "skipped": [],
         "files": {
             "src/rust/learning/src/test.rs":
                 file_item("source", "new")
@@ -515,6 +525,14 @@ def self_test():
 
     assert not impact(old, old)["affected_packages"]
     print("PASS: unchanged impact")
+
+    head_only = dict(old, git_head="b")
+    assert not impact(old, head_only)["affected_packages"]
+    print("PASS: HEAD-only change")
+
+    partial = dict(old, status="PARTIAL_FINGERPRINT")
+    assert len(impact(old, partial)["affected_packages"]) == OBJECTIVE_COUNT
+    print("PASS: incomplete fingerprint invalidation")
 
     def regression(status):
         return {
@@ -543,7 +561,7 @@ def self_test():
     )["status"] == "COMMANDS_PASS"
     print("PASS: unchanged passing tests")
 
-    print("COORDINATOR SELF-TEST: 6/6 PASS")
+    print("COORDINATOR SELF-TEST: 8/8 PASS")
 
 def prepare(args):
     previous = (

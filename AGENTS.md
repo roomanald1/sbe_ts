@@ -292,3 +292,45 @@ Before declaring a task complete:
 - Stop once the requested scope is complete.
 
 Do not continue into unrelated refactoring, additional diagnostics, speculative improvements or tooling development without justification.
+
+## Repeated failure and debugging escalation
+
+- Use scripts/agent/efficiency/bounded_run.py for expensive
+  integration tests and repeated failing commands.
+- Treat DEBUGGING REVIEW REQUIRED as a mandatory diagnostic
+  checkpoint, not a reason to abandon the task.
+- After three equivalent failures, stop blind edit/test cycles.
+  Identify the failing invariant, expected versus actual state,
+  responsible subsystem and evidence supporting the next change.
+- Count equivalent test invocations across command variations.
+  Changing command flags does not reset the debugging threshold.
+- Prefer focused subsystem tests and targeted instrumentation
+  before rerunning expensive composed integration tests.
+- After five unsuccessful attempts, checkpoint the evidence
+  and reassess the approach with the coordinator.
+- Preserve full logs on disk; read only relevant failure sections.
+- Record confirmed root causes and reusable diagnostic knowledge
+  using bd remember.
+- Do not weaken assertions, bypass acceptance gates, fabricate
+  evidence or increase timeouts merely to obtain passing tests.
+- Resume full integration testing once the underlying issue
+  has been addressed. Mandatory acceptance tests remain required.
+
+### Context efficiency checkpoints
+
+- Run the incremental context monitor at work-package boundaries,
+  before substantial delegation and after repeated debugging failures:
+
+  `python3 scripts/agent/efficiency/context_watch.py --limit 5`
+
+- Use --session SESSION_ID when the current session ID is known.
+- Review COMPACT_RECOMMENDED and HANDOFF_RECOMMENDED indicators.
+- When substantially above the role target, assess whether a concise
+  checkpoint and fresh session would reduce further reasoning costs.
+- Before handing off, record the Beads ID, changed files, confirmed
+  findings, test evidence, unresolved issue and exact next action.
+- Give fresh specialists only the relevant checkpoint and contracts.
+- Do not reload previous transcripts or the entire master plan.
+- Do not poll context after every command.
+- Context thresholds remain advisory; preserve productive work
+  and all mandatory acceptance requirements.
