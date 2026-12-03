@@ -78,3 +78,37 @@ typecheck:
 # Verify that the current diff has no whitespace errors.
 diff-check:
     git diff --check
+
+# Agent efficiency shortcuts
+
+# Find a symbol definition and callers.
+symbol crate name:
+    python3 scripts/agent/efficiency/symbol_lookup.py {{name}} --crate {{crate}} --definition --callers
+
+# Detailed symbol, dependency and test investigation.
+symbol-report crate name:
+    python3 scripts/agent/efficiency/symbol_report.py {{name}} --crate {{crate}} --limit 5 --brief
+
+# Identify relevant tests.
+affected term:
+    python3 scripts/local/affected_tests.py --term {{term}} --limit 10
+
+# Analyse an existing test failure log.
+failures log:
+    python3 scripts/local/test_failures.py --log "{{log}}"
+
+# Review recent agent context sizes.
+context *args:
+    python3 scripts/agent/efficiency/context_watch.py {{args}}
+
+# Discover existing diagnostic utilities.
+tools +query:
+    python3 scripts/agent/efficiency/tool_catalog.py {{query}} --limit 5
+
+# Execute a command with bounded output and failure tracking.
+bounded +cmd:
+    python3 scripts/agent/efficiency/bounded_run.py -- {{cmd}}
+
+# Refresh incremental agent telemetry.
+agent-index:
+    python3 scripts/agent/rollout_index.py --hours 24

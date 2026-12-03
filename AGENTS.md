@@ -1,5 +1,25 @@
 # Project Guidance
 
+## Quick Tool Reference
+
+Prefer these existing commands for their relevant tasks:
+
+| Task | Command |
+|---|---|
+| Find symbol and callers | `just symbol CRATE NAME` |
+| Investigate symbol and tests | `just symbol-report CRATE NAME` |
+| Identify affected packages | `just affected TERM` |
+| Analyse test failure log | `just failures LOG` |
+| Review context growth | `just context --limit 5` |
+| Discover existing tools | `just tools QUERY` |
+| Run expensive or repeated tests | `just bounded COMMAND` |
+
+Use targeted raw searches when these tools are insufficient.
+Do not repeat equivalent searches already answered by a tool.
+Treat lexical matches and affected-package rankings as candidates,
+not verified dependencies or complete regression coverage.
+Mandatory integration and acceptance gates remain unchanged.
+
 ## 1. Architecture and Scope
 
 - React: `src/typescript/workspace/apps/react-app`; shared UI: `src/typescript/workspace/packages/ui-platform`.
