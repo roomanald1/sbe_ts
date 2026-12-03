@@ -79,7 +79,6 @@ export function usesPositionManagementRSocket(url: string): boolean {
     path.startsWith('/positions/realized-pnl') ||
     path.startsWith('/positions/fee-') ||
     path.startsWith('/positions/usd-rates') ||
-    path === '/account' ||
-    path.startsWith('/users/')
+    path === '/account'
   );
 }

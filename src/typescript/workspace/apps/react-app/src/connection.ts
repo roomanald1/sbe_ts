@@ -13,7 +13,7 @@ import {
 } from './connection_feed_manager';
 
 export type ConnectionState = 'connecting' | 'connected' | 'reconnecting';
-export type FeedSource = 'okx' | 'synthetic';
+export type FeedSource = 'okx';
 
 export type BookFeed = {
   key: string;
@@ -145,18 +145,12 @@ export class Connection {
             this.error_message.next(undefined);
             if (this.source === 'okx') void this.connectInsights(generation);
             this.bookFeeds.resumeAll();
-            if (this.source === 'synthetic') {
-              requestNext = () => sub.request(REQUEST_BATCH_SIZE);
-              sub.request(1000);
-            } else {
-              requestNext = () => sub.request(REQUEST_BATCH_SIZE);
-              requestNext();
-            }
+            requestNext = () => sub.request(REQUEST_BATCH_SIZE);
+            requestNext();
           },
           onNext: (payload) => {
             if (this.cancelled || generation !== this.lifecycleGeneration)
               return;
-            if (this.source === 'synthetic') this.data.next(payload.data);
             updatesSinceRequest += 1;
             if (updatesSinceRequest >= REQUEST_BATCH_SIZE) {
               updatesSinceRequest = 0;

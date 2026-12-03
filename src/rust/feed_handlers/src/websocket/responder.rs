@@ -147,36 +147,8 @@ impl RSocket for ServerResponder {
             );
         }
 
-        let synthetic = is_synthetic_request(&payload);
-        crate::service_log!(
-            "INFO",
-            "RSocket request stream source: {}",
-            if synthetic { "synthetic" } else { "OKX" }
-        );
-        let stream = if synthetic {
-            futures_util::stream::unfold((0_u64, 0_usize), |(round, symbol_index)| async move {
-                if symbol_index == 0 {
-                    sleep(Duration::from_millis(10)).await;
-                }
-
-                let (symbol, price) = synthetic_price_update(round, symbol_index);
-                let result = Ok(Payload::builder()
-                    .set_data(encode_symbol_price_bytes(
-                        &symbol,
-                        price,
-                        round.saturating_mul(1_000),
-                    ))
-                    .build());
-                let next_state = if symbol_index == 99 {
-                    (round.wrapping_add(1), 0)
-                } else {
-                    (round, symbol_index + 1)
-                };
-                Some((result, next_state))
-            })
-            .boxed()
-        } else {
-            futures_util::stream::unfold(self.price_updates.subscribe(), |mut updates| async move {
+        crate::service_log!("INFO", "RSocket request stream source: OKX");
+        let stream = futures_util::stream::unfold(self.price_updates.subscribe(), |mut updates| async move {
                 loop {
                     match updates.recv().await {
                         Ok(data) => {
@@ -194,8 +166,7 @@ impl RSocket for ServerResponder {
                     }
                 }
             })
-            .boxed()
-        };
+            .boxed();
 
         log_stream_end(
             stream,

@@ -1,7 +1,6 @@
 import { createPortal } from 'react-dom';
 import { Fragment, useRef, useState, type ReactNode } from 'react';
 import type { Connection, ConnectionState, FeedSource } from '../connection';
-import { Users } from './Users';
 import { DashboardWidgetContent } from './DashboardWidgetContent';
 import { DashboardWidgetFrame } from '@workspace/ui-platform';
 import { DashboardToolbar } from './DashboardToolbar';
@@ -21,20 +20,15 @@ import {
 } from '@workspace/ui-platform';
 type FeedControlsProps = {
   connection: Connection;
-  feedSource: FeedSource;
   connectionState: ConnectionState;
-  onFeedSourceChange: (source: FeedSource) => void;
 };
 
 const EMPTY_CANDLE_ANALYSES: CandlestickAnalysis[] = [];
 
 export function FeedControls({
   connection,
-  feedSource,
   connectionState,
-  onFeedSourceChange,
 }: FeedControlsProps) {
-  const [dataView, setDataView] = useState<'markets' | 'users'>('markets');
   const [workspaceWidgetMenu, setWorkspaceWidgetMenu] = useState<{
     x: number;
     y: number;
@@ -136,10 +130,6 @@ export function FeedControls({
   return (
     <>
       <DashboardToolbar
-        dataView={dataView}
-        onDataViewChange={setDataView}
-        feedSource={feedSource}
-        onFeedSourceChange={onFeedSourceChange}
         layouts={savedLayouts}
         activeLayoutId={activeLayoutId}
         onChooseLayout={chooseLayout}
@@ -162,189 +152,183 @@ export function FeedControls({
         }}
       />
 
-      {dataView === 'markets' ? (
-        <div
-          className="market-dashboard"
-          onContextMenu={(event) => {
-            const target = event.target as HTMLElement;
-            if (
-              target.closest(
-                'button, input, select, textarea, a, .dashboard-widget',
-              )
+      <div
+        className="market-dashboard"
+        onContextMenu={(event) => {
+          const target = event.target as HTMLElement;
+          if (
+            target.closest(
+              'button, input, select, textarea, a, .dashboard-widget',
             )
-              return;
-            event.preventDefault();
-            setWorkspaceWidgetMenu({ x: event.clientX, y: event.clientY });
-          }}
-          onDragOver={(event) => {
-            event.preventDefault();
-            event.dataTransfer.dropEffect = 'move';
-            const widgetId =
-              event.dataTransfer.getData('text/widget-id') ||
-              draggingWidgetId ||
-              '';
-            if (!widgetId) return;
-            const landing = getLandingPosition(
-              widgetId,
-              event.clientX,
-              event.clientY,
-              event.currentTarget,
-            );
-            const preview = dropPreviewRef.current;
-            if (preview) {
-              if (!landing) {
-                preview.style.display = 'none';
-              } else {
-                preview.style.display = 'block';
-                const draggedWidget = dashboardWidgets.find(
-                  (widget) => widget.id === widgetId,
-                );
-                preview.dataset.collapsed = String(
-                  draggedWidget?.collapsed === true,
-                );
-                preview.style.gridColumn =
-                  landing.x +
-                  1 +
-                  ' / span ' +
-                  (draggedWidget?.w ?? DEFAULT_WIDGET_WIDTH);
-                preview.style.gridRow =
-                  landing.y +
-                  1 +
-                  ' / span ' +
-                  (draggedWidget?.collapsed
-                    ? 2
-                    : (draggedWidget?.h ?? DEFAULT_WIDGET_HEIGHT));
-              }
+          )
+            return;
+          event.preventDefault();
+          setWorkspaceWidgetMenu({ x: event.clientX, y: event.clientY });
+        }}
+        onDragOver={(event) => {
+          event.preventDefault();
+          event.dataTransfer.dropEffect = 'move';
+          const widgetId =
+            event.dataTransfer.getData('text/widget-id') ||
+            draggingWidgetId ||
+            '';
+          if (!widgetId) return;
+          const landing = getLandingPosition(
+            widgetId,
+            event.clientX,
+            event.clientY,
+            event.currentTarget,
+          );
+          const preview = dropPreviewRef.current;
+          if (preview) {
+            if (!landing) {
+              preview.style.display = 'none';
+            } else {
+              preview.style.display = 'block';
+              const draggedWidget = dashboardWidgets.find(
+                (widget) => widget.id === widgetId,
+              );
+              preview.dataset.collapsed = String(
+                draggedWidget?.collapsed === true,
+              );
+              preview.style.gridColumn =
+                landing.x +
+                1 +
+                ' / span ' +
+                (draggedWidget?.w ?? DEFAULT_WIDGET_WIDTH);
+              preview.style.gridRow =
+                landing.y +
+                1 +
+                ' / span ' +
+                (draggedWidget?.collapsed
+                  ? 2
+                  : (draggedWidget?.h ?? DEFAULT_WIDGET_HEIGHT));
             }
-          }}
-          onDragLeave={(event) => {
-            if (
-              !event.currentTarget.contains(event.relatedTarget as Node | null)
-            )
-              if (dropPreviewRef.current)
-                dropPreviewRef.current.style.display = 'none';
-          }}
-          onDrop={(event) => {
-            event.preventDefault();
-            const widgetId =
-              event.dataTransfer.getData('text/widget-id') ||
-              draggingWidgetId ||
-              '';
-            const landing = getLandingPosition(
-              widgetId,
-              event.clientX,
-              event.clientY,
-              event.currentTarget,
-            );
-            if (landing) moveWidget(widgetId, landing.x, landing.y);
-            setDraggingWidgetId(null);
+          }
+        }}
+        onDragLeave={(event) => {
+          if (!event.currentTarget.contains(event.relatedTarget as Node | null))
             if (dropPreviewRef.current)
               dropPreviewRef.current.style.display = 'none';
-          }}
-        >
-          {workspaceWidgetMenu && (
-            <div
-              className="widget-store-dropdown workspace-context-menu"
-              style={{
-                left: Math.min(workspaceWidgetMenu.x, window.innerWidth - 210),
-                top: Math.min(workspaceWidgetMenu.y, window.innerHeight - 190),
-              }}
-              aria-label="Add a dashboard widget"
-              onMouseLeave={() => setWorkspaceWidgetMenu(null)}
-            >
-              {DASHBOARD_WIDGET_GROUPS.map((group) => (
-                <div
-                  className="widget-store-group"
-                  key={group.label}
-                  onMouseEnter={(event) => {
-                    const item = event.currentTarget;
-                    const submenu = item.querySelector<HTMLElement>(
-                      '.widget-store-submenu',
-                    );
-                    if (!submenu) return;
-                    const rect = item.getBoundingClientRect();
-                    const width = Math.min(240, window.innerWidth - 16);
-                    submenu.style.maxHeight = `${window.innerHeight - 16}px`;
-                    submenu.style.setProperty('--submenu-width', `${width}px`);
-                    submenu.style.top = `${Math.max(8, Math.min(rect.top, window.innerHeight - submenu.offsetHeight - 8))}px`;
-                    submenu.style.left = `${rect.right + width <= window.innerWidth ? rect.right : Math.max(8, rect.left - width)}px`;
-                  }}
-                  onFocus={(event) => {
-                    const item = event.currentTarget;
-                    const submenu = item.querySelector<HTMLElement>(
-                      '.widget-store-submenu',
-                    );
-                    if (!submenu) return;
-                    const rect = item.getBoundingClientRect();
-                    const width = Math.min(240, window.innerWidth - 16);
-                    submenu.style.maxHeight = `${window.innerHeight - 16}px`;
-                    submenu.style.setProperty('--submenu-width', `${width}px`);
-                    submenu.style.top = `${Math.max(8, Math.min(rect.top, window.innerHeight - submenu.offsetHeight - 8))}px`;
-                    submenu.style.left = `${rect.right + width <= window.innerWidth ? rect.right : Math.max(8, rect.left - width)}px`;
-                  }}
-                >
-                  <button
-                    type="button"
-                    className="widget-store-group-toggle"
-                    aria-haspopup="true"
-                  >
-                    {group.label}
-                    <span aria-hidden="true">›</span>
-                  </button>
-                  <div className="widget-store-submenu">
-                    {group.types.map((type) => (
-                      <button
-                        type="button"
-                        key={type}
-                        onClick={() => {
-                          addWidget(type);
-                          setWorkspaceWidgetMenu(null);
-                        }}
-                      >
-                        Add {WIDGET_LABELS[type]}
-                      </button>
-                    ))}
-                  </div>
-                </div>
-              ))}
-            </div>
-          )}
-          {dashboardWidgets.map((widget) => (
-            <Fragment key={widget.id}>
-              {renderWidget(
-                widget,
-                true,
-                displayWidgetLayout.find((item) => item.id === widget.id) ??
-                  widget,
-              )}
-            </Fragment>
-          ))}
-          {resizePreview && (
-            <div
-              className="dashboard-resize-preview"
-              aria-hidden="true"
-              style={{
-                gridColumn: resizePreview.x + 1 + ' / span ' + resizePreview.w,
-                gridRow: resizePreview.y + 1 + ' / span ' + resizePreview.h,
-              }}
-            />
-          )}
+        }}
+        onDrop={(event) => {
+          event.preventDefault();
+          const widgetId =
+            event.dataTransfer.getData('text/widget-id') ||
+            draggingWidgetId ||
+            '';
+          const landing = getLandingPosition(
+            widgetId,
+            event.clientX,
+            event.clientY,
+            event.currentTarget,
+          );
+          if (landing) moveWidget(widgetId, landing.x, landing.y);
+          setDraggingWidgetId(null);
+          if (dropPreviewRef.current)
+            dropPreviewRef.current.style.display = 'none';
+        }}
+      >
+        {workspaceWidgetMenu && (
           <div
-            ref={dropPreviewRef}
-            className="dashboard-drop-preview"
+            className="widget-store-dropdown workspace-context-menu"
+            style={{
+              left: Math.min(workspaceWidgetMenu.x, window.innerWidth - 210),
+              top: Math.min(workspaceWidgetMenu.y, window.innerHeight - 190),
+            }}
+            aria-label="Add a dashboard widget"
+            onMouseLeave={() => setWorkspaceWidgetMenu(null)}
+          >
+            {DASHBOARD_WIDGET_GROUPS.map((group) => (
+              <div
+                className="widget-store-group"
+                key={group.label}
+                onMouseEnter={(event) => {
+                  const item = event.currentTarget;
+                  const submenu = item.querySelector<HTMLElement>(
+                    '.widget-store-submenu',
+                  );
+                  if (!submenu) return;
+                  const rect = item.getBoundingClientRect();
+                  const width = Math.min(240, window.innerWidth - 16);
+                  submenu.style.maxHeight = `${window.innerHeight - 16}px`;
+                  submenu.style.setProperty('--submenu-width', `${width}px`);
+                  submenu.style.top = `${Math.max(8, Math.min(rect.top, window.innerHeight - submenu.offsetHeight - 8))}px`;
+                  submenu.style.left = `${rect.right + width <= window.innerWidth ? rect.right : Math.max(8, rect.left - width)}px`;
+                }}
+                onFocus={(event) => {
+                  const item = event.currentTarget;
+                  const submenu = item.querySelector<HTMLElement>(
+                    '.widget-store-submenu',
+                  );
+                  if (!submenu) return;
+                  const rect = item.getBoundingClientRect();
+                  const width = Math.min(240, window.innerWidth - 16);
+                  submenu.style.maxHeight = `${window.innerHeight - 16}px`;
+                  submenu.style.setProperty('--submenu-width', `${width}px`);
+                  submenu.style.top = `${Math.max(8, Math.min(rect.top, window.innerHeight - submenu.offsetHeight - 8))}px`;
+                  submenu.style.left = `${rect.right + width <= window.innerWidth ? rect.right : Math.max(8, rect.left - width)}px`;
+                }}
+              >
+                <button
+                  type="button"
+                  className="widget-store-group-toggle"
+                  aria-haspopup="true"
+                >
+                  {group.label}
+                  <span aria-hidden="true">›</span>
+                </button>
+                <div className="widget-store-submenu">
+                  {group.types.map((type) => (
+                    <button
+                      type="button"
+                      key={type}
+                      onClick={() => {
+                        addWidget(type);
+                        setWorkspaceWidgetMenu(null);
+                      }}
+                    >
+                      Add {WIDGET_LABELS[type]}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+        {dashboardWidgets.map((widget) => (
+          <Fragment key={widget.id}>
+            {renderWidget(
+              widget,
+              true,
+              displayWidgetLayout.find((item) => item.id === widget.id) ??
+                widget,
+            )}
+          </Fragment>
+        ))}
+        {resizePreview && (
+          <div
+            className="dashboard-resize-preview"
             aria-hidden="true"
-            style={{ display: 'none' }}
+            style={{
+              gridColumn: resizePreview.x + 1 + ' / span ' + resizePreview.w,
+              gridRow: resizePreview.y + 1 + ' / span ' + resizePreview.h,
+            }}
           />
-          {dashboardWidgets.length === 0 && (
-            <div className="dashboard-empty-state">
-              <strong>Your dashboard is empty</strong>
-              <span>Open Widgets to add a panel.</span>
-            </div>
-          )}
-        </div>
-      ) : (
-        <Users />
-      )}
+        )}
+        <div
+          ref={dropPreviewRef}
+          className="dashboard-drop-preview"
+          aria-hidden="true"
+          style={{ display: 'none' }}
+        />
+        {dashboardWidgets.length === 0 && (
+          <div className="dashboard-empty-state">
+            <strong>Your dashboard is empty</strong>
+            <span>Open Widgets to add a panel.</span>
+          </div>
+        )}
+      </div>
       {layoutRenameOpen &&
         createPortal(
           <div

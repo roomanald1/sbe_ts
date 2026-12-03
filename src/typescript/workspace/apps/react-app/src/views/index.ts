@@ -5,4 +5,3 @@ export * from './PriceChangeChart';
 export * from './PriceChangeChartView';
 export * from './CandlestickChartWidget';
 export * from './TradeTicketPopup';
-export * from './Users';

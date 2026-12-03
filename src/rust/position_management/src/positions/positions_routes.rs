@@ -199,7 +199,6 @@ fn position_router(store: Arc<PositionStore>) -> Router {
             post(adjust_barrier_trigger),
         )
         .with_state(store)
-        .merge(crate::users::router())
 }
 
 /// Start the real Position Management RSocket adapter against a test-owned
@@ -876,7 +875,6 @@ fn is_position_rpc_path(path: &str) -> bool {
     let path = path.split('?').next().unwrap_or(path);
     (path.starts_with("/positions") && !path.starts_with("/positions/auto-trader"))
         || matches!(path, "/account" | "/account/topups")
-        || path.starts_with("/users/")
         || path == "/internal/persistence-timing"
 }
 
@@ -922,7 +920,6 @@ mod position_rsocket_contract_tests {
             "/positions/account",
             "/positions/trades?limit=100",
             "/account/topups",
-            "/users/1",
             "/internal/persistence-timing",
         ] {
             assert!(is_position_rpc_path(route), "unexpectedly rejected {route}");

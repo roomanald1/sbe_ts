@@ -3390,6 +3390,21 @@ mod financial_snapshot_tests {
         payload
     }
 
+    fn stored_risk_baseline(evidence_id: &str, timestamp_ms: u64) -> serde_json::Value {
+        let mut baseline = stored_risk_interval(evidence_id, timestamp_ms, timestamp_ms, 0.0, true);
+        baseline["is_baseline"] = serde_json::json!(true);
+        baseline["baseline_source"] = serde_json::json!("pm_reporting_baseline_v1");
+        baseline["baseline_evidence_id"] = serde_json::json!(evidence_id);
+        baseline["portfolio_return_complete"] = serde_json::json!(false);
+        baseline["flat_cash_period_net_pnl_usd"] = serde_json::Value::Null;
+        baseline["flat_cash_period_return_pct"] = serde_json::Value::Null;
+        baseline
+    }
+
+    fn reference_risk_baseline(interval: &mut serde_json::Value, evidence_id: &str) {
+        interval["baseline_evidence_id"] = serde_json::json!(evidence_id);
+    }
+
     fn risk_metrics_test_store(path: &std::path::Path, intervals: &[serde_json::Value]) {
         let db = rusqlite::Connection::open(path).unwrap();
         db.execute_batch("CREATE TABLE portfolio_evidence_intervals(evidence_id TEXT PRIMARY KEY, observed_at_ms INTEGER NOT NULL, fill_cursor_end INTEGER NOT NULL, payload TEXT NOT NULL);")
@@ -3415,10 +3430,12 @@ mod financial_snapshot_tests {
             std::process::id(),
             now_ms().unwrap_or_default(),
         ));
-        let intervals = vec![
-            stored_risk_interval("risk-interval-1", 0, 86_400_000, 10.0, true),
-            stored_risk_interval("risk-interval-2", 86_400_000, 172_800_000, -5.0, true),
-        ];
+        let mut first = stored_risk_interval("risk-interval-1", 0, 86_400_000, 10.0, true);
+        reference_risk_baseline(&mut first, "risk-baseline-1");
+        let mut second =
+            stored_risk_interval("risk-interval-2", 86_400_000, 172_800_000, -5.0, true);
+        reference_risk_baseline(&mut second, "risk-baseline-1");
+        let intervals = vec![stored_risk_baseline("risk-baseline-1", 0), first, second];
         risk_metrics_test_store(&path, &intervals);
         let mut store = test_store();
         store.path = path.clone();
@@ -3434,7 +3451,7 @@ mod financial_snapshot_tests {
         .unwrap();
 
         assert_eq!(response["schema_version"], 1);
-        assert_eq!(response["source_interval_count"], 2);
+        assert_eq!(response["source_interval_count"], 3);
         assert_eq!(response["source_history_truncated"], false);
         assert_eq!(
             response["independent_reconciliation"],
@@ -3459,7 +3476,7 @@ mod financial_snapshot_tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(count, 2, "GET metrics must not mutate durable evidence");
+        assert_eq!(count, 3, "GET metrics must not mutate durable evidence");
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
@@ -3472,10 +3489,12 @@ mod financial_snapshot_tests {
             std::process::id(),
             now_ms().unwrap_or_default(),
         ));
-        let intervals = vec![
-            stored_risk_interval("risk-interval-1", 0, 86_400_000, 10.0, true),
-            stored_risk_interval("risk-interval-2", 86_400_000, 172_800_000, -5.0, false),
-        ];
+        let mut first = stored_risk_interval("risk-interval-1", 0, 86_400_000, 10.0, true);
+        reference_risk_baseline(&mut first, "risk-baseline-1");
+        let mut second =
+            stored_risk_interval("risk-interval-2", 86_400_000, 172_800_000, -5.0, false);
+        reference_risk_baseline(&mut second, "risk-baseline-1");
+        let intervals = vec![stored_risk_baseline("risk-baseline-1", 0), first, second];
         risk_metrics_test_store(&path, &intervals);
         let mut store = test_store();
         store.path = path.clone();

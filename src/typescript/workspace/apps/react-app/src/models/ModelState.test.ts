@@ -5,7 +5,6 @@ import { AutoTraderOutcomesModel } from './AutoTraderOutcomesModel';
 import { AutoTraderScoutModel } from './AutoTraderScoutModel';
 import { PriceChangeChartModel } from './PriceChangeChartModel';
 import { TradeTicketModel } from './TradeTicketModel';
-import { UsersModel } from './UsersModel';
 import { fetchFeeRates } from './fee_rates';
 import type { Connection } from '../connection';
 
@@ -62,27 +61,6 @@ describe('model initial state and simple actions', () => {
     assert.equal(model.state$.value.quantity, '2.5');
     assert.equal(model.state$.value.orderType, 'limit');
     model.stop();
-  });
-
-  it('paginates the users view input and blocks invalid page numbers', async () => {
-    const originalFetch = globalThis.fetch;
-    globalThis.fetch = async () =>
-      ({
-        ok: true,
-        json: async () => ({ data: [], has_more: false }),
-      }) as Response;
-    const model = new UsersModel();
-    assert.equal(model.state$.value.rowData.length, 10);
-    model.setPageInput('0');
-    model.goToPage();
-    assert.equal(model.state$.value.page, 0);
-    model.setPageInput('3');
-    model.goToPage();
-    assert.equal(model.state$.value.page, 2);
-    await model.refresh();
-    assert.equal(model.state$.value.isError, false);
-    model.stop();
-    globalThis.fetch = originalFetch;
   });
 });
 

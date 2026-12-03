@@ -8,8 +8,6 @@ mod feed_client;
 #[path = "observability/logging.rs"]
 pub mod logging;
 pub mod positions;
-#[path = "users/users.rs"]
-mod users;
 
 /// Build the Position Management HTTP router and start its configured RSocket
 /// responder, using the existing `POSITIONS_FILE` and port environment settings.

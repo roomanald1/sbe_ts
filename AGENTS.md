@@ -370,3 +370,14 @@ Do not continue into unrelated refactoring, additional diagnostics, speculative 
 - Never substitute diagnostic evidence for mandatory acceptance gates.
 - Validate diagnostic tooling changes with:
   `python3 scripts/agent/efficiency/test_failure_history.py -v`.
+
+### Beads ownership and reassignment
+
+- The coordinator is authoritative for task ownership and delegation.
+- Always use --force when reassigning issues held by our own Beads identity.
+- Automatically retry ownership-related update failures with --force.
+- Do not stop or request user intervention for internal ownership conflicts.
+- Do not force claims belonging to unrelated external users.
+- Ensure another active specialist is not concurrently implementing the same task.
+- Stale claims from completed, restarted or terminated agents must not block progress.
+- Preserve all issue dependencies and acceptance criteria.
