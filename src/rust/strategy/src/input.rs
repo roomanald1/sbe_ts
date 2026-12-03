@@ -69,6 +69,7 @@ pub struct StructureReversalProjection {
     pub confirmed_at_ms: Option<u64>,
     pub expiry_at_ms: Option<u64>,
     pub confirmation_bars: Option<u8>,
+    pub geometry: Option<StructureReversalGeometry>,
     /// These fields are set only by the source detector's durable occurrence
     /// lifecycle. Missing legacy identity remains unknown and is never derived.
     pub opportunity_cluster_id: Option<String>,
@@ -81,6 +82,15 @@ pub struct StructureReversalProjection {
     /// Durable terminal lifecycle event. Informational only; never attribution.
     #[serde(default)]
     pub terminal_disposition: Option<TerminalStructureDisposition>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct StructureReversalGeometry {
+    pub point1: Option<(u64, f64)>,
+    pub point2: Option<(u64, f64)>,
+    pub point3: Option<(u64, f64)>,
+    pub invalidation_level: Option<f64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -174,6 +184,7 @@ impl StructureReversalProjection {
                     .as_deref()
                     .filter(|value| matches!(*value, "bullish" | "bearish"))
                     .map(str::to_owned),
+                structure_geometry: self.geometry.clone(),
                 market_regime: market_regime
                     .filter(|value| matches!(*value, "range" | "trend" | "volatile" | "mixed"))
                     .map(str::to_owned),
@@ -289,6 +300,8 @@ fn source_structure_attribution(
             != Some(catalogue_id)
         || crate::structure_catalogue::structure_catalogue_capability(catalogue_id)
             != Some(crate::structure_catalogue::StructureCatalogueCapability::Supported)
+        || crate::structure_catalogue::structure_catalogue_variant_for_detector(detector_version)
+            .is_some_and(|canonical| canonical != variant_id)
         || opportunity_cluster_id.len() != 36
         || !opportunity_cluster_id.starts_with("op1-")
         || !opportunity_cluster_id[4..]
@@ -1304,8 +1317,8 @@ mod walk_forward_evidence_contract_tests {
 #[cfg(test)]
 mod structure_projection_contract_tests {
     use super::{
-        StrategyInput, StrategyMarketSignal, StructureAttribution,
-        StructureContinuationProjection,
+        StrategyInput, StrategyMarketSignal, StructureAttribution, StructureContinuationProjection,
+        StructureReversalGeometry, StructureReversalProjection,
     };
     use std::collections::BTreeMap;
 
@@ -1524,6 +1537,65 @@ mod structure_projection_contract_tests {
         assert_eq!(context.detected_at_ms, Some(1_020));
         assert_eq!(context.confirmed_at_ms, Some(1_020));
         assert_eq!(context.expiry_at_ms, Some(1_600));
+    }
+
+    #[test]
+    fn rev123_source_geometry_becomes_exact_typed_attribution_context() {
+        let parameters = BTreeMap::from([
+            ("confirmed_pivots".to_owned(), 3.0),
+            ("point1_class_requires_trend_extreme".to_owned(), 1.0),
+            ("point3_class_requires_failed_continuation".to_owned(), 1.0),
+            ("confirmation_close_strictly_beyond_point2".to_owned(), 1.0),
+            ("invalidation_close_beyond_point1".to_owned(), 1.0),
+            ("expiry_bars_after_point3_confirmation".to_owned(), 20.0),
+            ("pivot_left".to_owned(), 2.0),
+            ("pivot_right".to_owned(), 2.0),
+        ]);
+        let geometry = StructureReversalGeometry {
+            point1: Some((120_000, 90.0)),
+            point2: Some((240_000, 105.0)),
+            point3: Some((360_000, 96.0)),
+            invalidation_level: Some(90.0),
+        };
+        let projection = StructureReversalProjection {
+            detector_id: "REV-123:v1".into(),
+            result: "match".into(),
+            direction: Some("bullish".into()),
+            timeframe_ms: 60_000,
+            availability: "available".into(),
+            market_stream_status: "continuous".into(),
+            observed_at_ms: Some(600_000),
+            level: Some(105.0),
+            target_level: Some(110.0),
+            occurred_at_ms: Some(120_000),
+            detected_at_ms: Some(360_000),
+            confirmed_at_ms: Some(599_999),
+            expiry_at_ms: Some(1_560_000),
+            geometry: Some(geometry),
+            opportunity_cluster_id: Some("op1-0123456789abcdef0123456789abcdef".into()),
+            catalogue_id: Some("REV-123".into()),
+            opportunity_identity_version: Some(1),
+            detector_version: Some("REV-123:v1".into()),
+            variant_id: Some("default".into()),
+            parameters_sha256: Some(
+                StructureAttribution::parameters_sha256_for(&parameters)
+                    .strip_prefix("sha256:")
+                    .unwrap()
+                    .to_owned(),
+            ),
+            parameters: Some(parameters),
+            ..Default::default()
+        };
+        let attribution = projection
+            .source_attribution(Some("trend"), Some(300))
+            .expect("registered REV-123 source carries typed geometry and exact identity");
+        let context = attribution.context.unwrap();
+        assert_eq!(context.level, Some(105.0));
+        let geometry = context.structure_geometry.unwrap();
+        assert_eq!(geometry.point1, Some((120_000, 90.0)));
+        assert_eq!(geometry.point2, Some((240_000, 105.0)));
+        assert_eq!(geometry.point3, Some((360_000, 96.0)));
+        assert_eq!(geometry.invalidation_level, Some(90.0));
     }
 }
 pub type Signal = StrategyMarketSignal;

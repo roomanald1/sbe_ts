@@ -96,7 +96,10 @@ pub struct StructureOccurrenceIdentity {
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
-pub enum TerminalStructureReason { Invalidated, Expired }
+pub enum TerminalStructureReason {
+    Invalidated,
+    Expired,
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
@@ -110,8 +113,7 @@ pub struct TerminalStructureDisposition {
 }
 
 /// Causal reversal projection carried with the market signal into Scout input.
-/// REV-SFP fills the optional geometry and lifecycle fields; other reversal
-/// hypotheses leave them absent.
+/// Source detectors fill geometry, lifecycle, and canonical identity when known.
 #[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct StructureReversalProjection {
@@ -140,6 +142,8 @@ pub struct StructureReversalProjection {
     pub expiry_at_ms: Option<u64>,
     pub confirmation_bars: Option<u8>,
     #[serde(default)]
+    pub geometry: Option<StructureReversalGeometry>,
+    #[serde(default)]
     pub opportunity_cluster_id: Option<String>,
     #[serde(default)]
     pub catalogue_id: Option<String>,
@@ -155,6 +159,15 @@ pub struct StructureReversalProjection {
     pub parameters: Option<std::collections::BTreeMap<String, f64>>,
     #[serde(default)]
     pub terminal_disposition: Option<TerminalStructureDisposition>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StructureReversalGeometry {
+    pub point1: Option<(u64, f64)>,
+    pub point2: Option<(u64, f64)>,
+    pub point3: Option<(u64, f64)>,
+    pub invalidation_level: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

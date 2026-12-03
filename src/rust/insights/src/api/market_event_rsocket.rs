@@ -336,6 +336,16 @@ mod market_event_rsocket_tests {
         message_header_codec::MessageHeaderDecoder,
     };
 
+    async fn wait_for_rsocket_listener(address: std::net::SocketAddr) {
+        for _ in 0..100 {
+            if tokio::net::TcpStream::connect(address).await.is_ok() {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        panic!("local test RSocket listener did not become ready");
+    }
+
     #[tokio::test]
     async fn strategy_stream_replays_the_latest_signal_to_new_subscribers() {
         let (events, _) = broadcast::channel(4);
@@ -582,7 +592,7 @@ mod market_event_rsocket_tests {
         let address = listener.local_addr().unwrap();
         drop(listener);
         let server = tokio::spawn(run_insights_scout_rpc_server(app, address.to_string()));
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        wait_for_rsocket_listener(address).await;
 
         let response = strategy::request_scout_service_route(
             &format!("ws://{address}"),
@@ -662,7 +672,7 @@ mod market_event_rsocket_tests {
         let address = listener.local_addr().unwrap();
         drop(listener);
         let server = tokio::spawn(run_insights_scout_rpc_server(app, address.to_string()));
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        wait_for_rsocket_listener(address).await;
 
         for poll in 0..3 {
             let response = strategy::request_scout_service_route(

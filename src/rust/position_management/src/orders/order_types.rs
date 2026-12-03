@@ -101,8 +101,15 @@ struct ActionArmLineageV1 {
     assignment_id: String,
     symbol: String,
     strategy: String,
+    /// Canonical structure registry identity carried from the immutable
+    /// Scout assignment. Legacy fill rows deserialize as empty and remain
+    /// ineligible for action-scoped policy evidence.
+    #[serde(default)]
+    catalogue_id: String,
     detector_id: String,
     detector_version: String,
+    #[serde(default)]
+    variant_id: String,
     parameter_digest: String,
     context_hash: String,
     #[serde(default)]
@@ -136,14 +143,22 @@ impl ActionArmLineageV1 {
             ("profile_id", self.profile_id.as_str()),
             ("source_profile_hash", self.source_profile_hash.as_str()),
             ("source_event_id", self.source_event_id.as_str()),
-            ("source_insight_event_id", self.source_insight_event_id.as_str()),
+            (
+                "source_insight_event_id",
+                self.source_insight_event_id.as_str(),
+            ),
             ("opportunity_id", self.opportunity_id.as_str()),
-            ("opportunity_cluster_id", self.opportunity_cluster_id.as_str()),
+            (
+                "opportunity_cluster_id",
+                self.opportunity_cluster_id.as_str(),
+            ),
             ("assignment_id", self.assignment_id.as_str()),
             ("symbol", self.symbol.as_str()),
             ("strategy", self.strategy.as_str()),
+            ("catalogue_id", self.catalogue_id.as_str()),
             ("detector_id", self.detector_id.as_str()),
             ("detector_version", self.detector_version.as_str()),
+            ("variant_id", self.variant_id.as_str()),
             ("parameter_digest", self.parameter_digest.as_str()),
             ("context_hash", self.context_hash.as_str()),
             ("source_epoch", self.source_epoch.as_str()),
@@ -166,7 +181,9 @@ impl ActionArmLineageV1 {
             blockers.push("synthetic_action_arm_lineage_ineligible".to_owned());
         }
         if self.assigned_at_utc_ms > at_utc_ms
-            || self.expires_at_utc_ms.is_some_and(|expiry| at_utc_ms > expiry)
+            || self
+                .expires_at_utc_ms
+                .is_some_and(|expiry| at_utc_ms > expiry)
         {
             blockers.push("stale_or_future_action_arm_lineage".to_owned());
         }
@@ -379,7 +396,8 @@ impl<'de> Deserialize<'de> for PositionTrade {
             paper_exchange_fee_schedule_version: wire.paper_exchange_fee_schedule_version,
             paper_exchange_fee_order_class: wire.paper_exchange_fee_order_class,
             paper_exchange_fee_schedule_evidence: wire.paper_exchange_fee_schedule_evidence,
-            paper_exchange_settled_execution_evidence: wire.paper_exchange_settled_execution_evidence,
+            paper_exchange_settled_execution_evidence: wire
+                .paper_exchange_settled_execution_evidence,
             symbol: wire.symbol,
             side: wire.side,
             quantity: wire.quantity,
@@ -502,13 +520,19 @@ impl ActionFillCashflowEvidenceV1 {
             || paper_exchange_execution_id.is_none_or(str::is_empty)
             || fill_timestamp_utc_ms == 0
         {
-            blockers.push("action_fill_cash_paper_execution_lineage_or_timestamp_incomplete".to_owned());
+            blockers.push(
+                "action_fill_cash_paper_execution_lineage_or_timestamp_incomplete".to_owned(),
+            );
         }
         if !fee_known || !fee.is_finite() || fee_currency.trim().is_empty() {
             blockers.push("action_fill_cash_fee_or_fee_currency_unknown".to_owned());
         }
 
-        let side_sign = if matches!(side, TradeSide::Buy) { 1.0 } else { -1.0 };
+        let side_sign = if matches!(side, TradeSide::Buy) {
+            1.0
+        } else {
+            -1.0
+        };
         let mut cash_legs = Vec::new();
         if let (Some(base), Some(quote)) = (&base_currency, &quote_currency) {
             cash_legs.push(ActionCashLegV1 {
@@ -579,13 +603,18 @@ impl ActionFillCashflowEvidenceV1 {
             .chain((fee_known && !fee_currency.trim().is_empty()).then_some(fee_currency))
             .map(str::to_ascii_uppercase)
         {
-            if fx_marks.iter().any(|mark: &ActionFxMarkV1| mark.currency == currency) {
+            if fx_marks
+                .iter()
+                .any(|mark: &ActionFxMarkV1| mark.currency == currency)
+            {
                 continue;
             }
             match fx_mark(&currency) {
                 Some(mark) if !mark.synthetic => fx_marks.push(mark),
                 Some(_) => blockers.push(format!("action_fill_cash_synthetic_fx_mark:{currency}")),
-                None => blockers.push(format!("action_fill_cash_source_fx_mark_missing:{currency}")),
+                None => blockers.push(format!(
+                    "action_fill_cash_source_fx_mark_missing:{currency}"
+                )),
             }
         }
         blockers.sort();
@@ -643,8 +672,10 @@ mod action_arm_lineage_tests {
             "assignment_id":"assignment-3",
             "symbol":"BTC-USDT",
             "strategy":"sfp-reclaim",
+            "catalogue_id":"REV-SFP",
             "detector_id":"REV-SFP",
             "detector_version":"2",
+            "variant_id":"confirmation-close",
             "parameter_digest":"sha256:params",
             "context_hash":"sha256:context",
             "direction":"long",
@@ -672,17 +703,28 @@ mod action_arm_lineage_tests {
         let persisted = serde_json::to_value(&linked).unwrap();
         let restored: PositionTrade = serde_json::from_value(persisted.clone()).unwrap();
         assert_eq!(
-            restored.action_arm_lineage.as_ref().map(|identity| identity.action_sha256.as_str()),
+            restored
+                .action_arm_lineage
+                .as_ref()
+                .map(|identity| identity.action_sha256.as_str()),
             Some("sha256:action-a")
         );
         assert!(restored.fee_known);
         assert_eq!(restored.paper_exchange_source_cursor, Some(5));
-        assert!(restored.action_arm_lineage.as_ref().unwrap().completeness_blockers(200).is_empty());
+        let restored_lineage = restored.action_arm_lineage.as_ref().unwrap();
+        assert_eq!(restored_lineage.catalogue_id, "REV-SFP");
+        assert_eq!(restored_lineage.variant_id, "confirmation-close");
+        assert!(restored_lineage.completeness_blockers(200).is_empty());
 
         value.as_object_mut().unwrap().remove("action_arm_lineage");
         let legacy: PositionTrade = serde_json::from_value(value).unwrap();
         assert!(legacy.action_arm_lineage.is_none());
-        assert!(serde_json::to_value(legacy).unwrap().get("action_arm_lineage").is_none());
+        assert!(
+            serde_json::to_value(legacy)
+                .unwrap()
+                .get("action_arm_lineage")
+                .is_none()
+        );
     }
 
     #[test]
@@ -690,17 +732,40 @@ mod action_arm_lineage_tests {
         let mut missing = lineage();
         missing["action_sha256"] = serde_json::json!("");
         let missing: ActionArmLineageV1 = serde_json::from_value(missing).unwrap();
-        assert!(missing.completeness_blockers(200).contains(&"action_arm_lineage_missing_action_sha256".to_owned()));
+        assert!(
+            missing
+                .completeness_blockers(200)
+                .contains(&"action_arm_lineage_missing_action_sha256".to_owned())
+        );
 
         let mut stale = lineage();
         stale["expires_at_utc_ms"] = serde_json::json!(150);
         let stale: ActionArmLineageV1 = serde_json::from_value(stale).unwrap();
-        assert!(stale.completeness_blockers(200).contains(&"stale_or_future_action_arm_lineage".to_owned()));
+        assert!(
+            stale
+                .completeness_blockers(200)
+                .contains(&"stale_or_future_action_arm_lineage".to_owned())
+        );
 
         let mut synthetic = lineage();
         synthetic["synthetic"] = serde_json::json!(true);
         let synthetic: ActionArmLineageV1 = serde_json::from_value(synthetic).unwrap();
-        assert!(synthetic.completeness_blockers(200).contains(&"synthetic_action_arm_lineage_ineligible".to_owned()));
+        assert!(
+            synthetic
+                .completeness_blockers(200)
+                .contains(&"synthetic_action_arm_lineage_ineligible".to_owned())
+        );
+    }
+
+    #[test]
+    fn legacy_structure_identity_defaults_empty_and_fails_closed() {
+        let mut legacy = lineage();
+        legacy.as_object_mut().unwrap().remove("catalogue_id");
+        legacy.as_object_mut().unwrap().remove("variant_id");
+        let legacy: ActionArmLineageV1 = serde_json::from_value(legacy).unwrap();
+        let blockers = legacy.completeness_blockers(200);
+        assert!(blockers.contains(&"action_arm_lineage_missing_catalogue_id".to_owned()));
+        assert!(blockers.contains(&"action_arm_lineage_missing_variant_id".to_owned()));
     }
 
     #[test]
@@ -709,8 +774,14 @@ mod action_arm_lineage_tests {
         let rates = UsdRatesResponse {
             rates: BTreeMap::from([("USD".to_owned(), 1.0), ("USDT".to_owned(), 1.0)]),
             updated_at: 900,
-            updated_at_by_currency: BTreeMap::from([("USD".to_owned(), 0), ("USDT".to_owned(), 900)]),
-            source_record_id_by_currency: BTreeMap::from([("USDT".to_owned(), "USDT-USD:900".to_owned())]),
+            updated_at_by_currency: BTreeMap::from([
+                ("USD".to_owned(), 0),
+                ("USDT".to_owned(), 900),
+            ]),
+            source_record_id_by_currency: BTreeMap::from([(
+                "USDT".to_owned(),
+                "USDT-USD:900".to_owned(),
+            )]),
             source_system: "OKX".to_owned(),
             synthetic: false,
         };
@@ -781,9 +852,11 @@ mod action_arm_lineage_tests {
             Some(&future_rates),
         );
         assert!(!future.complete);
-        assert!(future
-            .blockers
-            .contains(&"action_fill_cash_source_fx_mark_missing:USDT".to_owned()));
+        assert!(
+            future
+                .blockers
+                .contains(&"action_fill_cash_source_fx_mark_missing:USDT".to_owned())
+        );
 
         let mut synthetic_rates = rates;
         synthetic_rates.synthetic = true;

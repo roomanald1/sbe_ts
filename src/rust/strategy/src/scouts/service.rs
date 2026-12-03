@@ -211,6 +211,170 @@ pub fn strategy_worker_router(strategy: strategies::Strategy, state_path: PathBu
     router_with_state(state_path, strategy)
 }
 
+/// Start the real Scout service route router behind the same RSocket worker
+/// request contract used by the Learning coordinator. Test-only so offline
+/// lifecycle tests can exercise durable outcome and replay-instance handlers
+/// without starting the external stream subscriptions.
+#[cfg(feature = "test-support")]
+pub async fn serve_scout_service_routes_for_test(
+    config: crate::ScoutWorkerConfig,
+) -> anyhow::Result<()> {
+    struct Responder {
+        router: Router,
+        strategy: strategies::Strategy,
+        max_payload_bytes: usize,
+    }
+
+    #[rsocket_rust::async_trait]
+    impl rsocket_rust::prelude::RSocket for Responder {
+        async fn metadata_push(
+            &self,
+            _request: rsocket_rust::prelude::Payload,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("Scout service routes require request-response")
+        }
+
+        async fn fire_and_forget(
+            &self,
+            _request: rsocket_rust::prelude::Payload,
+        ) -> anyhow::Result<()> {
+            anyhow::bail!("Scout service routes require request-response")
+        }
+
+        async fn request_response(
+            &self,
+            request: rsocket_rust::prelude::Payload,
+        ) -> anyhow::Result<Option<rsocket_rust::prelude::Payload>> {
+            use axum::body::Body;
+            use http_body_util::BodyExt;
+            use tower::ServiceExt;
+
+            let bytes = request
+                .data()
+                .ok_or_else(|| anyhow::anyhow!("Scout route request payload is empty"))?;
+            anyhow::ensure!(
+                bytes.len() <= self.max_payload_bytes,
+                "Scout service route request exceeds the configured payload limit"
+            );
+            let request: strategies::ScoutWorkerRequest = serde_json::from_slice(bytes)?;
+            let response = match request {
+                strategies::ScoutWorkerRequest::Route(command) => {
+                    let started = std::time::Instant::now();
+                    anyhow::ensure!(
+                        command.strategy == self.strategy,
+                        "Scout service route was routed to the wrong strategy partition"
+                    );
+                    anyhow::ensure!(
+                        matches!(
+                            command.path.split('?').next(),
+                            Some(
+                                "/scout-outcome"
+                                    | "/scout-plan"
+                                    | "/replay/outcomes"
+                                    | "/replay/searches"
+                                    | "/replay/instances"
+                            )
+                        ),
+                        "Scout service test responder does not expose this route"
+                    );
+                    let method = match command.method {
+                        strategies::ScoutWorkerHttpMethod::Get => http::Method::GET,
+                        strategies::ScoutWorkerHttpMethod::Post => http::Method::POST,
+                        strategies::ScoutWorkerHttpMethod::Put => http::Method::PUT,
+                        strategies::ScoutWorkerHttpMethod::Delete => http::Method::DELETE,
+                    };
+                    let body = if matches!(method, http::Method::GET | http::Method::DELETE) {
+                        Vec::new()
+                    } else {
+                        serde_json::to_vec(&command.payload)?
+                    };
+                    anyhow::ensure!(
+                        body.len() <= self.max_payload_bytes,
+                        "Scout service route body exceeds the configured payload limit"
+                    );
+                    let request = http::Request::builder()
+                        .method(method)
+                        .uri(&command.path)
+                        .header(http::header::CONTENT_TYPE, "application/json")
+                        .body(Body::from(body))?;
+                    let response = self.router.clone().oneshot(request).await?;
+                    let status = response.status().as_u16();
+                    let body = response.into_body().collect().await?.to_bytes();
+                    strategies::ScoutWorkerResponse::Route(strategies::ScoutWorkerRouteResult {
+                        request_id: command.request_id,
+                        strategy: command.strategy,
+                        status,
+                        elapsed_ms: Some(started.elapsed().as_millis().min(u64::MAX as u128) as u64),
+                        body: serde_json::from_slice(&body).unwrap_or_else(|_| {
+                            serde_json::Value::String(String::from_utf8_lossy(&body).into_owned())
+                        }),
+                    })
+                }
+            };
+            Ok(Some(
+                rsocket_rust::prelude::Payload::builder()
+                    .set_data(serde_json::to_vec(&response)?)
+                    .build(),
+            ))
+        }
+
+        fn request_stream(
+            &self,
+            _request: rsocket_rust::prelude::Payload,
+        ) -> std::pin::Pin<
+            Box<
+                dyn futures_util::Stream<Item = anyhow::Result<rsocket_rust::prelude::Payload>>
+                    + Send
+                    + 'static,
+            >,
+        > {
+            Box::pin(futures_util::stream::once(async {
+                Err(anyhow::anyhow!(
+                    "Scout service routes do not stream responses"
+                ))
+            }))
+        }
+
+        fn request_channel(
+            &self,
+            _requests: rsocket_rust::prelude::Flux<anyhow::Result<rsocket_rust::prelude::Payload>>,
+        ) -> rsocket_rust::prelude::Flux<anyhow::Result<rsocket_rust::prelude::Payload>> {
+            Box::pin(futures_util::stream::once(async {
+                Err(anyhow::anyhow!(
+                    "Scout service routes do not accept channels"
+                ))
+            }))
+        }
+    }
+
+    let strategy = config.strategy;
+    let responder = std::sync::Arc::new(Responder {
+        router: router_with_state_and_endpoints(
+            config.state_path,
+            strategy,
+            "ws://127.0.0.1:1".into(),
+            "ws://127.0.0.1:1".into(),
+            "ws://127.0.0.1:1".into(),
+        ),
+        strategy,
+        max_payload_bytes: config.max_payload_bytes,
+    });
+    rsocket_rust::prelude::RSocketFactory::receive()
+        .transport(
+            rsocket_rust_transport_websocket::WebsocketServerTransport::from(config.listen_addr),
+        )
+        .acceptor(Box::new(move |_setup, _socket| {
+            Ok(Box::new(Responder {
+                router: responder.router.clone(),
+                strategy: responder.strategy,
+                max_payload_bytes: responder.max_payload_bytes,
+            }))
+        }))
+        .serve()
+        .await?;
+    Ok(())
+}
+
 /// Explicit offline migration for the former shared JSON/SQLite state file.
 /// Existing worker databases are never overwritten.
 pub fn import_strategy_partition(
@@ -405,6 +569,28 @@ fn json_has_strategy(value: &serde_json::Value, strategy: &str) -> bool {
 }
 
 fn router_with_state(state_path: PathBuf, worker_strategy: strategies::Strategy) -> Router {
+    let learning_rsocket_url =
+        std::env::var("LEARNING_RSOCKET_URL").unwrap_or_else(|_| "ws://127.0.0.1:10010".into());
+    let insights_rsocket_url =
+        std::env::var("INSIGHTS_RPC_RSOCKET_URL").unwrap_or_else(|_| "ws://127.0.0.1:10007".into());
+    let auto_trader_rsocket_url =
+        std::env::var("AUTO_TRADER_RSOCKET_URL").unwrap_or_else(|_| "ws://127.0.0.1:10006".into());
+    router_with_state_and_endpoints(
+        state_path,
+        worker_strategy,
+        learning_rsocket_url,
+        insights_rsocket_url,
+        auto_trader_rsocket_url,
+    )
+}
+
+fn router_with_state_and_endpoints(
+    state_path: PathBuf,
+    worker_strategy: strategies::Strategy,
+    learning_rsocket_url: String,
+    insights_rsocket_url: String,
+    auto_trader_rsocket_url: String,
+) -> Router {
     let mut persisted = load_scout_state(&state_path).unwrap_or_default();
     let startup_pair_changes = reconcile_and_expire_scout_pairs(&mut persisted, scout_now_ms());
     if !startup_pair_changes.is_empty() {
@@ -430,12 +616,6 @@ fn router_with_state(state_path: PathBuf, worker_strategy: strategies::Strategy)
     let strategy_outcomes_by_profile = Arc::clone(&persisted.strategy_outcomes_by_profile);
     let portfolio_instances_by_group = Arc::clone(&persisted.portfolio_instances_by_group);
     let strategy_outcome_profile_index_ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let learning_rsocket_url =
-        std::env::var("LEARNING_RSOCKET_URL").unwrap_or_else(|_| "ws://127.0.0.1:10010".into());
-    let insights_rsocket_url =
-        std::env::var("INSIGHTS_RPC_RSOCKET_URL").unwrap_or_else(|_| "ws://127.0.0.1:10007".into());
-    let auto_trader_rsocket_url =
-        std::env::var("AUTO_TRADER_RSOCKET_URL").unwrap_or_else(|_| "ws://127.0.0.1:10006".into());
     let scout = ScoutState {
         data: Arc::new(Mutex::new(persisted)),
         path: state_path,
@@ -779,8 +959,7 @@ async fn cache_learning_snapshot(
     let mut cache = service.live_profile_snapshot_cache.lock().await;
     cache.clear();
     for symbol in symbols {
-        let structure_policy_scope =
-            structure_policy_snapshot_for_symbol(&snapshot, &symbol);
+        let structure_policy_scope = structure_policy_snapshot_for_symbol(&snapshot, &symbol);
         let scoped = serde_json::json!({
             "profiles": profiles.iter().filter(|profile| profile["symbol"].as_str() == Some(symbol.as_str())).cloned().collect::<Vec<_>>(),
             "scout_parameter_variants": variants.iter().filter(|variant| variant["symbol"].as_str() == Some(symbol.as_str())).cloned().collect::<Vec<_>>(),
@@ -2388,9 +2567,7 @@ async fn cached_learning_profile_snapshot(service: &ServiceState) -> serde_json:
     cache.retain(|_, (updated_at, _)| {
         now.duration_since(*updated_at) < std::time::Duration::from_secs(24 * 60 * 60)
     });
-    merge_cached_learning_profile_snapshots(
-        cache.values().map(|(_, snapshot)| snapshot),
-    )
+    merge_cached_learning_profile_snapshots(cache.values().map(|(_, snapshot)| snapshot))
 }
 
 fn merge_cached_learning_profile_snapshots<'a>(
@@ -2427,7 +2604,11 @@ fn merge_cached_learning_profile_snapshots<'a>(
         {
             walk_forward_evidence.insert(key.clone(), evidence.clone());
         }
-        for policy in snapshot["structure_policies"].as_array().into_iter().flatten() {
+        for policy in snapshot["structure_policies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
             let key = format!(
                 "{}|{}|{}",
                 policy["profile_id"].as_str().unwrap_or_default(),
@@ -2511,8 +2692,17 @@ mod learning_structure_policy_snapshot_tests {
         let scoped = structure_policy_snapshot_for_symbol(&snapshot, "BTC-USDT");
         assert_eq!(scoped["structure_policies"].as_array().unwrap().len(), 1);
         assert_eq!(scoped["structure_policies"][0]["policy_id"], "btc");
-        assert_eq!(scoped["structure_policy_assessments"].as_array().unwrap().len(), 1);
-        assert_eq!(scoped["structure_policy_assessments"][0]["evidence_run_id"], "btc-run");
+        assert_eq!(
+            scoped["structure_policy_assessments"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            scoped["structure_policy_assessments"][0]["evidence_run_id"],
+            "btc-run"
+        );
     }
 
     #[test]
@@ -2529,7 +2719,13 @@ mod learning_structure_policy_snapshot_tests {
         });
         let merged = merge_cached_learning_profile_snapshots([&btc, &eth]);
         assert_eq!(merged["structure_policies"].as_array().unwrap().len(), 2);
-        assert_eq!(merged["structure_policy_assessments"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            merged["structure_policy_assessments"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
         assert_eq!(merged["structure_policy_assessments_truncated"], true);
     }
 }
@@ -2641,9 +2837,11 @@ async fn receive_live_scout_inputs(
     let snapshot = cached_learning_profile_snapshot(&service).await;
     let structure_policies = snapshot["structure_policies"]
         .as_array()
-        .map(|_| serde_json::from_value::<Vec<strategies::LearnedStructurePolicy>>(
-            snapshot["structure_policies"].clone(),
-        ))
+        .map(|_| {
+            serde_json::from_value::<Vec<strategies::LearnedStructurePolicy>>(
+                snapshot["structure_policies"].clone(),
+            )
+        })
         .transpose()
         .map_err(|error| {
             (
@@ -6231,6 +6429,7 @@ mod rev_sfp_assignment_delivery_tests {
     use tower::ServiceExt;
 
     static AUTO_TRADER_ENDPOINT_ENV_LOCK: Mutex<()> = Mutex::new(());
+    static LEARNING_ENDPOINT_ENV_LOCK: Mutex<()> = Mutex::new(());
 
     struct AutoTraderEndpointOverride(Option<std::ffi::OsString>);
 
@@ -6247,10 +6446,27 @@ mod rev_sfp_assignment_delivery_tests {
     impl Drop for AutoTraderEndpointOverride {
         fn drop(&mut self) {
             match self.0.take() {
-                Some(previous) => unsafe {
-                    std::env::set_var("AUTO_TRADER_RSOCKET_URL", previous)
-                },
+                Some(previous) => unsafe { std::env::set_var("AUTO_TRADER_RSOCKET_URL", previous) },
                 None => unsafe { std::env::remove_var("AUTO_TRADER_RSOCKET_URL") },
+            }
+        }
+    }
+
+    struct LearningEndpointOverride(Option<std::ffi::OsString>);
+
+    impl LearningEndpointOverride {
+        fn set(url: &str) -> Self {
+            let previous = std::env::var_os("LEARNING_RSOCKET_URL");
+            unsafe { std::env::set_var("LEARNING_RSOCKET_URL", url) };
+            Self(previous)
+        }
+    }
+
+    impl Drop for LearningEndpointOverride {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(previous) => unsafe { std::env::set_var("LEARNING_RSOCKET_URL", previous) },
+                None => unsafe { std::env::remove_var("LEARNING_RSOCKET_URL") },
             }
         }
     }
@@ -6274,16 +6490,14 @@ mod rev_sfp_assignment_delivery_tests {
             &self,
             request: Payload,
         ) -> rsocket_rust::Result<Option<Payload>> {
-            let envelope: strategies::ScoutCoordinatorRequest = serde_json::from_slice(
-                request.data().expect("Strategy route sends request data"),
-            )
-            .expect("Strategy route sends the typed Scout coordinator envelope");
+            let envelope: strategies::ScoutCoordinatorRequest =
+                serde_json::from_slice(request.data().expect("Strategy route sends request data"))
+                    .expect("Strategy route sends the typed Scout coordinator envelope");
             let strategies::ScoutCoordinatorRequest::WorkerRoute(command) = envelope else {
                 anyhow::bail!("expected Strategy service worker-route command")
             };
             if command.path == "/internal/scout-execution-assignment"
-                && command.payload["sourceInsightEventId"]
-                    == "insights:event-revsfp-integration"
+                && command.payload["sourceInsightEventId"] == "insights:event-revsfp-integration"
             {
                 self.assignments
                     .lock()
@@ -6326,10 +6540,58 @@ mod rev_sfp_assignment_delivery_tests {
             ))
         }
 
-        fn request_stream(
+        fn request_stream(&self, _request: Payload) -> Flux<rsocket_rust::Result<Payload>> {
+            Box::pin(futures_util::stream::empty())
+        }
+
+        fn request_channel(
             &self,
-            _request: Payload,
+            requests: Flux<rsocket_rust::Result<Payload>>,
         ) -> Flux<rsocket_rust::Result<Payload>> {
+            requests
+        }
+    }
+
+    #[derive(Clone)]
+    struct LearningSnapshotResponder;
+
+    #[rsocket_rust::async_trait]
+    impl RSocket for LearningSnapshotResponder {
+        async fn metadata_push(&self, _request: Payload) -> rsocket_rust::Result<()> {
+            anyhow::bail!("test Learning endpoint requires request-response")
+        }
+
+        async fn fire_and_forget(&self, _request: Payload) -> rsocket_rust::Result<()> {
+            anyhow::bail!("test Learning endpoint requires request-response")
+        }
+
+        async fn request_response(
+            &self,
+            request: Payload,
+        ) -> rsocket_rust::Result<Option<Payload>> {
+            let envelope: strategies::ScoutCoordinatorRequest =
+                serde_json::from_slice(request.data().expect("Strategy route sends request data"))
+                    .expect("Strategy sends the typed Learning coordinator envelope");
+            if !matches!(
+                envelope,
+                strategies::ScoutCoordinatorRequest::ProfileSnapshotFor { .. }
+            ) {
+                anyhow::bail!("expected Learning profile-snapshot request")
+            }
+            let response = strategies::ScoutCoordinatorResponse::ProfileSnapshot(json!({
+                "profiles": [],
+                "scout_parameter_variants": [],
+                "walk_forward_evidence": {},
+                "structure_policies": []
+            }));
+            Ok(Some(
+                Payload::builder()
+                    .set_data(serde_json::to_vec(&response).expect("serialize profile snapshot"))
+                    .build(),
+            ))
+        }
+
+        fn request_stream(&self, _request: Payload) -> Flux<rsocket_rust::Result<Payload>> {
             Box::pin(futures_util::stream::empty())
         }
 
@@ -6401,7 +6663,12 @@ mod rev_sfp_assignment_delivery_tests {
         audit
     }
 
-    fn plan(request_id: &str, group_id: &str, now_ms: u64, audit: serde_json::Value) -> ScoutPlanRequest {
+    fn plan(
+        request_id: &str,
+        group_id: &str,
+        now_ms: u64,
+        audit: serde_json::Value,
+    ) -> ScoutPlanRequest {
         ScoutPlanRequest {
             request_id: request_id.into(),
             now_ms,
@@ -6456,6 +6723,9 @@ mod rev_sfp_assignment_delivery_tests {
         let _environment_lock = AUTO_TRADER_ENDPOINT_ENV_LOCK
             .lock()
             .expect("AutoTrader endpoint environment lock");
+        let _learning_environment_lock = LEARNING_ENDPOINT_ENV_LOCK
+            .lock()
+            .expect("Learning endpoint environment lock");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind local AutoTrader route endpoint");
@@ -6477,6 +6747,23 @@ mod rev_sfp_assignment_delivery_tests {
 
         let endpoint = format!("ws://{address}");
         let _endpoint_override = AutoTraderEndpointOverride::set(&endpoint);
+        let learning_listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind local Learning route endpoint");
+        let learning_address = learning_listener
+            .local_addr()
+            .expect("local Learning endpoint address");
+        drop(learning_listener);
+        let learning_server = RSocketFactory::receive()
+            .transport(WebsocketServerTransport::from(learning_address.to_string()))
+            .acceptor(Box::new(move |_setup, _socket| {
+                Ok(Box::new(LearningSnapshotResponder))
+            }))
+            .serve();
+        let learning_server_task = tokio::spawn(async move { learning_server.await });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        let _learning_endpoint_override =
+            LearningEndpointOverride::set(&format!("ws://{learning_address}"));
         let state_path = std::env::temp_dir().join(format!(
             "strategy-revsfp-delivery-{}-{}.sqlite",
             std::process::id(),
@@ -6523,7 +6810,10 @@ mod rev_sfp_assignment_delivery_tests {
         assert_eq!(request_ids.len(), first_assignments.len());
 
         let exact_plan_retry = post_scout_plan(&router, &first_plan).await;
-        assert_eq!(exact_plan_retry.selected_groups, first_response.selected_groups);
+        assert_eq!(
+            exact_plan_retry.selected_groups,
+            first_response.selected_groups
+        );
         assert_eq!(
             assignments
                 .lock()
@@ -6566,8 +6856,14 @@ mod rev_sfp_assignment_delivery_tests {
             .collect::<std::collections::BTreeSet<_>>();
         assert_eq!(comparisons.len(), 2);
         for payload in &payloads {
-            assert_eq!(payload["sourceInsightEventId"], "insights:event-revsfp-integration");
-            assert_eq!(payload["opportunityClusterId"], "op1-0123456789abcdef0123456789abcdef");
+            assert_eq!(
+                payload["sourceInsightEventId"],
+                "insights:event-revsfp-integration"
+            );
+            assert_eq!(
+                payload["opportunityClusterId"],
+                "op1-0123456789abcdef0123456789abcdef"
+            );
             assert_eq!(payload["profileId"], "profile-btc-live-v4");
             assert_eq!(payload["profileVersion"], 4);
             assert_eq!(payload["decisionTimeMs"], now_ms);
@@ -6582,15 +6878,33 @@ mod rev_sfp_assignment_delivery_tests {
                 .filter(|payload| payload["comparisonId"] == comparison_id)
                 .collect::<Vec<_>>();
             assert_eq!(pair.len(), 3);
-            let baseline = pair.iter().find(|payload| payload["armRole"] == "baseline").unwrap();
-            let candidate = pair.iter().find(|payload| payload["armRole"] == "candidate").unwrap();
-            let abstention = pair.iter().find(|payload| payload["armRole"] == "abstention").unwrap();
+            let baseline = pair
+                .iter()
+                .find(|payload| payload["armRole"] == "baseline")
+                .unwrap();
+            let candidate = pair
+                .iter()
+                .find(|payload| payload["armRole"] == "candidate")
+                .unwrap();
+            let abstention = pair
+                .iter()
+                .find(|payload| payload["armRole"] == "abstention")
+                .unwrap();
             assert_eq!(baseline["action"]["kind"], "baseline");
             assert_eq!(candidate["action"]["kind"], "structural");
             assert_eq!(abstention["action"]["kind"], "abstention");
-            assert_eq!(candidate["pairedActionSha256"], candidate["action"]["action_sha256"]);
-            assert_eq!(baseline["pairedActionSha256"], candidate["pairedActionSha256"]);
-            assert_eq!(abstention["pairedActionSha256"], candidate["pairedActionSha256"]);
+            assert_eq!(
+                candidate["pairedActionSha256"],
+                candidate["action"]["action_sha256"]
+            );
+            assert_eq!(
+                baseline["pairedActionSha256"],
+                candidate["pairedActionSha256"]
+            );
+            assert_eq!(
+                abstention["pairedActionSha256"],
+                candidate["pairedActionSha256"]
+            );
             assert_eq!(abstention["comparisonId"], candidate["comparisonId"]);
             assert_ne!(abstention["armId"], candidate["armId"]);
             assert_eq!(abstention["armNotionalCapUsd"], 0.0);
@@ -6599,7 +6913,12 @@ mod rev_sfp_assignment_delivery_tests {
 
         let _retry_response = post_scout_plan(
             &router,
-            &plan("rev-sfp-plan-2", "rev-sfp-integration-group-2", now_ms, audit),
+            &plan(
+                "rev-sfp-plan-2",
+                "rev-sfp-integration-group-2",
+                now_ms,
+                audit,
+            ),
         )
         .await;
         let repeated_assignments = assignments
@@ -6648,6 +6967,7 @@ mod rev_sfp_assignment_delivery_tests {
         }
 
         server_task.abort();
+        learning_server_task.abort();
         let _ = std::fs::remove_file(&state_path);
         let _ = std::fs::remove_file(state_path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(state_path.with_extension("sqlite-shm"));

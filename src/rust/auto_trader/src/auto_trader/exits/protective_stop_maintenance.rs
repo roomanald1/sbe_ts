@@ -186,9 +186,17 @@ fn profile_trigger_override(
     let provenance = position.exit_parameter_provenance.as_ref()?;
     let profile_id = provenance["profile_id"].as_str()?.to_owned();
     let profile_version = provenance["profile_version"].as_u64()?;
+    let applied_structure_catalogue = provenance["structure_policy_application"]["catalogue_id"]
+        .as_str()
+        .filter(|catalogue| matches!(*catalogue, "REV-SFP" | "REV-123"));
+    let expected_structure_stop_source = applied_structure_catalogue.map(|catalogue| match catalogue {
+        "REV-SFP" => "validated_rev_sfp_structure_policy",
+        "REV-123" => "validated_rev_123_structure_policy",
+        _ => unreachable!(),
+    });
     if target.reason == "initial-stop-floor"
-        && provenance["stop_loss"]["source"].as_str()
-            == Some("validated_rev_sfp_structure_policy")
+        && expected_structure_stop_source
+            .is_some_and(|source| provenance["stop_loss"]["source"].as_str() == Some(source))
         && provenance["structure_policy_application"]["status"].as_str() == Some("applied")
     {
         let reference = serde_json::from_value::<strategy::StructurePolicyReference>(
@@ -199,11 +207,6 @@ fn profile_trigger_override(
         if lifecycle.structure_policy_reference.as_ref() != Some(&reference)
             || lifecycle.profile_id.as_deref() != Some(profile_id.as_str())
             || lifecycle.profile_version != Some(profile_version)
-        {
-            return None;
-        }
-        if provenance["structure_policy_application"]["catalogue_id"].as_str()
-            != Some("REV-SFP")
         {
             return None;
         }
@@ -220,7 +223,10 @@ fn profile_trigger_override(
             trigger_price,
             target_net_return_percent,
             reason: target.reason,
-            policy_source: "validated_rev_sfp_structure_policy_absolute_stop_anchor".into(),
+            policy_source: format!(
+                "validated_{}_structure_policy_absolute_stop_anchor",
+                applied_structure_catalogue?.to_ascii_lowercase().replace('-', "_")
+            ),
             profile_id,
             profile_version,
         });
@@ -837,7 +843,11 @@ async fn ensure_protective_stops(state: &AutoTraderState) -> Result<(), (StatusC
             position.exit_parameter_provenance.as_ref().and_then(|provenance| {
                 provenance["stop_loss"]["source"].as_str()
             }),
-            Some("validated_rev_sfp_structure_policy" | "exploratory_scout_structural_arm")
+            Some(
+                "validated_rev_sfp_structure_policy"
+                    | "validated_rev_123_structure_policy"
+                    | "exploratory_scout_structural_arm"
+            )
         );
         let initial_stop_floor = position
             .stop_loss_percent
@@ -1053,6 +1063,97 @@ mod profile_protective_barrier_adjustment_tests {
             strategy: Some(strategy.to_owned()),
             ..TraderPosition::default()
         }
+    }
+
+    #[test]
+    fn rev123_policy_uses_exact_fill_risk_bounded_absolute_stop_anchor() {
+        let reference = strategy::StructurePolicyReference {
+            policy_id: "rev123-policy".into(),
+            policy_version: 3,
+            policy_hash: "sha256:policy".into(),
+            profile_id: "profile-1".into(),
+            profile_version: 2,
+        };
+        let context = strategy::StructureAttributionContext {
+            direction: Some("bullish".into()),
+            level: Some(100.0),
+            target_level: Some(103.0),
+            structure_geometry: Some(strategy::StructureReversalGeometry {
+                point1: Some((1, 99.0)),
+                point2: Some((2, 100.0)),
+                point3: Some((3, 101.0)),
+                invalidation_level: Some(99.0),
+            }),
+            ..strategy::StructureAttributionContext::default()
+        };
+        let attribution = strategy::StructureAttribution {
+            schema_version: "structure_attribution:v1".into(),
+            catalogue_id: "REV-123".into(),
+            detector_id: "REV-123:v1".into(),
+            detector_version: "REV-123:v1".into(),
+            variant_id: "default".into(),
+            parameters_sha256: "sha256:parameters".into(),
+            parameters: None,
+            opportunity_cluster_id: "cluster-1".into(),
+            arm_role: "candidate".into(),
+            context: Some(context.clone()),
+        };
+        let mut position = position(1.0, "live-momentum");
+        position.initial_risk_reference = Some(InitialRiskReference {
+            schema_version: 1,
+            quote_amount: Some(1.0),
+            status: "complete".into(),
+            ..InitialRiskReference::default()
+        });
+        position.lifecycle_identity = Some(CanonicalLifecycleIdentity {
+            schema_version: 1,
+            opportunity_id: "opportunity-1".into(),
+            episode_id: "episode-1".into(),
+            trade_id: "trade-1".into(),
+            profile_id: Some("profile-1".into()),
+            profile_hash: None,
+            profile_version: Some(2),
+            structure_attribution: Some(attribution.clone()),
+            structure_policy_reference: Some(reference.clone()),
+            execution_mode: "paper".into(),
+            entry_policy: "strict".into(),
+            source: "auto_trader_entry_reservation".into(),
+        });
+        position.exit_parameter_provenance = Some(serde_json::json!({
+            "profile_id":"profile-1",
+            "profile_version":2,
+            "stop_loss": {
+                "source":"validated_rev_123_structure_policy",
+                "absolute_anchor_price":99.0
+            },
+            "structure_policy_application": {
+                "status":"applied",
+                "catalogue_id":"REV-123",
+                "policy_reference":reference,
+                "detector_id":"REV-123:v1",
+                "detector_version":"REV-123:v1",
+                "variant_id":"default",
+                "parameters_sha256":"sha256:parameters",
+                "opportunity_cluster_id":"cluster-1",
+                "source_structure_geometry":context.structure_geometry
+            }
+        }));
+
+        let override_target = profile_trigger_override(
+            &position,
+            ProfileProtectionTarget {
+                net_return_percent: -0.5,
+                reason: "initial-stop-floor",
+            },
+        )
+        .expect("validated REV-123 anchor should arm the PM absolute trigger");
+        assert_eq!(override_target.trigger_price, 99.0);
+        assert_eq!(
+            override_target.policy_source,
+            "validated_rev_123_structure_policy_absolute_stop_anchor"
+        );
+        assert!(absolute_stop_anchor_within_initial_risk(&position, override_target.trigger_price));
+        assert!(!absolute_stop_anchor_within_initial_risk(&position, 98.9));
     }
 
     #[test]

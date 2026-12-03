@@ -40,8 +40,8 @@ pub use input::{
     StrategyWalkForwardCoverage, StrategyWalkForwardEstimator, StrategyWalkForwardEvidence,
     StrategyWalkForwardEvidenceScope, StrategyWalkForwardValidationLineage,
     StrategyWalkForwardValidationStatus, StructureContinuationProjection,
-    StructureReversalProjection, TerminalStructureDisposition, TerminalStructureReason,
-    WindowedSignalValue, classify_live_market_state, market_regime,
+    StructureReversalGeometry, StructureReversalProjection, TerminalStructureDisposition,
+    TerminalStructureReason, WindowedSignalValue, classify_live_market_state, market_regime,
     prepare_live_strategy_signal, regime_conditioned_parameter_value, strategy_parameter_value,
 };
 pub use live_evaluation::{
@@ -89,8 +89,15 @@ pub use scout_work::{
 pub use scout_work::{request_learning_snapshot_push, request_live_strategy_socket};
 #[cfg(feature = "service")]
 pub use scout_worker::{ScoutWorkerConfig, serve_strategy_worker};
+#[cfg(feature = "test-support")]
+pub use scout_worker::{
+    recover_learning_candidate_batch_for_test, redeliver_learning_candidate_batch_for_test,
+    serve_strategy_worker_routes_for_test,
+};
 #[cfg(feature = "service")]
 pub use scouts::router;
+#[cfg(feature = "test-support")]
+pub use scouts::serve_scout_service_routes_for_test;
 pub fn is_autotrader_symbol_allowed(symbol: &str) -> bool {
     autotrader_allowed_symbols().contains(&symbol)
 }

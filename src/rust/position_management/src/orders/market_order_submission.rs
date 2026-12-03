@@ -1276,8 +1276,10 @@ mod order_ledger_contention_tests {
             "assignment_id":"assignment-offline-1",
             "symbol":"BTC-USD",
             "strategy":"momentum",
-            "detector_id":"BREAKOUT",
-            "detector_version":"1",
+            "catalogue_id":"REV-SFP",
+            "detector_id":"REV-SFP:v1",
+            "detector_version":"REV-SFP:v1",
+            "variant_id":"confirmation-close",
             "parameter_digest":"sha256:offline-parameters",
             "context_hash":"sha256:offline-context",
             "direction":"long",
@@ -1406,6 +1408,9 @@ mod order_ledger_contention_tests {
         assert_eq!(submitted.paper_exchange_source_quantity, Some(0.25));
         assert_eq!(submitted.paper_exchange_source_price, Some(110.0));
         assert_eq!(submitted.paper_exchange_source_complete, Some(true));
+        let persisted_lineage = submitted.action_arm_lineage.as_ref().unwrap();
+        assert_eq!(persisted_lineage.catalogue_id, "REV-SFP");
+        assert_eq!(persisted_lineage.variant_id, "confirmation-close");
         let action_cashflow = submitted
             .action_fill_cashflow_evidence
             .as_ref()
@@ -1416,7 +1421,10 @@ mod order_ledger_contention_tests {
         assert!(action_cashflow.fill_timestamp_utc_ms < submitted.timestamp);
         assert_eq!(action_cashflow.action_sha256, "sha256:offline-action");
         assert_eq!(action_cashflow.quote_currency.as_deref(), Some("USD"));
-        assert_eq!(action_cashflow.fx_marks[0].source_system, "fixed-usd-parity");
+        assert_eq!(
+            action_cashflow.fx_marks[0].source_system,
+            "fixed-usd-parity"
+        );
         drop(before_restart);
 
         let restored = load_sqlite_ledger(&path).unwrap();
@@ -1440,6 +1448,11 @@ mod order_ledger_contention_tests {
             .expect("restarted PM trade-history projection includes the submitted fill");
         assert_eq!(recovered["fill_id"], stable_fill_id);
         assert_eq!(recovered["lifecycle"], lifecycle);
+        assert_eq!(recovered["action_arm_lineage"]["catalogue_id"], "REV-SFP");
+        assert_eq!(
+            recovered["action_arm_lineage"]["variant_id"],
+            "confirmation-close"
+        );
         assert_eq!(
             recovered["paper_exchange_schema_version"],
             "paper_exchange_match:v1"

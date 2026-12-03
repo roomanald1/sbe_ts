@@ -1752,13 +1752,20 @@ name = "strategy"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "axum",
  "flate2",
+ "futures-util",
+ "http 1.5.0",
+ "http-body-util",
+ "libc",
  "rsocket_rust",
  "rsocket_rust_transport_websocket",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
  "tokio",
+ "tower",
 ]
 
 [[package]]

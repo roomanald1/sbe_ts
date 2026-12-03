@@ -161,7 +161,7 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
       fetchedAtMs: 1_000,
     });
     assert.doesNotMatch(html, /operator-panel__header|operator-panel__title/);
-    assert.match(html, /Paper ledger ·/);
+    assert.doesNotMatch(html, /Paper ledger ·/);
     assert.match(html, /Orders and positions summary/);
     assert.match(html, /No open positions reported/);
     assert.doesNotMatch(html, /Gross \/ net unrealised P&amp;L/);
@@ -217,7 +217,7 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
       scoutUpdatedAtMs: 2_000,
       population: 'scouts',
     });
-    assert.match(html, /Scout outcomes ·/);
+    assert.doesNotMatch(html, /Scout outcomes ·/);
     assert.match(html, /Open Scout outcomes/);
     assert.match(html, /Mean visible reported net return/);
     assert.match(html, /Open Scout outcomes[\s\S]*?1/);

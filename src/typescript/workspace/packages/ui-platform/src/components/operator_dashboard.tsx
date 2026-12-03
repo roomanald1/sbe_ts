@@ -37,7 +37,6 @@ export function OperatorKeyValueList({
 
 type OperatorPanelProps = {
   bodyScrollable?: boolean;
-  context?: ReactNode;
   status?: ReactNode;
   children: ReactNode;
   footer?: ReactNode;
@@ -46,7 +45,6 @@ type OperatorPanelProps = {
 /** A compact, source-agnostic shell for operator dashboard panels. */
 export function OperatorPanel({
   bodyScrollable = true,
-  context,
   status,
   children,
   footer,
@@ -58,7 +56,6 @@ export function OperatorPanel({
       <div
         className={`operator-panel__body${bodyScrollable ? '' : ' operator-panel__body--flow'}`}
       >
-        {context}
         {status}
         {children}
       </div>

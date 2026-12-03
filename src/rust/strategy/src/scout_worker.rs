@@ -1581,6 +1581,92 @@ pub async fn serve_strategy_worker(config: ScoutWorkerConfig) -> anyhow::Result<
     Ok(())
 }
 
+/// Start only the production Strategy RSocket route responder for a test.
+/// This deliberately omits the production stream subscriptions and metrics
+/// listener while retaining `StrategyWorker::open`, `WorkerResponder`, route
+/// validation, and the local production router.
+#[cfg(feature = "test-support")]
+pub async fn serve_strategy_worker_routes_for_test(
+    config: ScoutWorkerConfig,
+) -> anyhow::Result<()> {
+    let worker = Arc::new(StrategyWorker::open(config.clone())?);
+    RSocketFactory::receive()
+        .transport(WebsocketServerTransport::from(config.listen_addr))
+        .acceptor(Box::new(move |_setup, _socket| {
+            Ok(Box::new(WorkerResponder(Arc::clone(&worker))))
+        }))
+        .serve()
+        .await
+        .context("Strategy test route responder stopped")?;
+    Ok(())
+}
+
+/// Test-only bridge that drives a typed Insights update through the same live
+/// Scout transformation, bounded batch builder, and durable outbox used by the
+/// production worker. The returned batch is recovered only after reopening the
+/// outbox, so callers can submit it to a real Learning endpoint.
+#[cfg(feature = "test-support")]
+pub async fn recover_learning_candidate_batch_for_test(
+    mut config: ScoutWorkerConfig,
+    update: crate::StrategyInsightUpdate,
+) -> anyhow::Result<ScoutCandidateBatch> {
+    let event_id = update.event_id.clone();
+    config.strategy = Strategy::LiveMomentum;
+    let worker = StrategyWorker::open(config.clone())?;
+    worker.consume_live_insight_batch(vec![update]).await?;
+    drop(worker);
+
+    let recovered_worker = StrategyWorker::open(config)?;
+    let (recovered, _request_hash, _created_at_ms) = recovered_worker
+        .claim_oldest_learning_candidate_batch()
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("durable Evaluate batch was not recovered"))?;
+    anyhow::ensure!(recovered.mode == ScoutWorkMode::Evaluate);
+    anyhow::ensure!(
+        recovered
+            .signals
+            .iter()
+            .any(|signal| signal["source_insight_event_id"] == event_id),
+        "recovered durable batch lost its exact source event identity"
+    );
+    Ok(recovered)
+}
+
+/// Reopen the production durable candidate outbox and run one pending row
+/// through the real Learning request/receipt/Strategy ACK delivery loop.
+#[cfg(feature = "test-support")]
+pub async fn redeliver_learning_candidate_batch_for_test(
+    config: ScoutWorkerConfig,
+    learning_rsocket_url: &str,
+) -> anyhow::Result<()> {
+    let worker = Arc::new(StrategyWorker::open(config)?);
+    let pending = worker.pending_learning_candidate_request_ids().await?;
+    anyhow::ensure!(
+        pending.len() == 1,
+        "expected one pending durable CandidateBatch"
+    );
+    let (batch, request_hash, created_at_ms) = worker
+        .claim_oldest_learning_candidate_batch()
+        .await?
+        .ok_or_else(|| anyhow::anyhow!("durable CandidateBatch disappeared before retry"))?;
+    deliver_learning_candidate_batch(
+        learning_rsocket_url.to_owned(),
+        Arc::clone(&worker),
+        batch,
+        request_hash,
+        created_at_ms,
+    )
+    .await?;
+    anyhow::ensure!(
+        worker
+            .pending_learning_candidate_request_ids()
+            .await?
+            .is_empty(),
+        "production delivery did not durably acknowledge the receipt"
+    );
+    Ok(())
+}
+
 async fn connect_scout_insights_stream(
     url: &str,
     strategy: Strategy,
@@ -2045,10 +2131,11 @@ mod tests {
             ("pivot_left".to_owned(), 2.0),
             ("pivot_right".to_owned(), 2.0),
         ]);
-        let parameters_sha256 = crate::core::feedback::StructureAttribution::parameters_sha256_for(&parameters)
-            .strip_prefix("sha256:")
-            .unwrap()
-            .to_owned();
+        let parameters_sha256 =
+            crate::core::feedback::StructureAttribution::parameters_sha256_for(&parameters)
+                .strip_prefix("sha256:")
+                .unwrap()
+                .to_owned();
         json!({
             "test_only_synthetic":true,
             "symbol":"BTC-USDT",
@@ -2180,9 +2267,16 @@ mod tests {
         let batches = learning_candidate_batches(&[signal], &[event_id]);
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].mode, ScoutWorkMode::Evaluate);
-        assert!(batches[0].request_id.starts_with("insights-scout-evaluate-structure-v1:"));
+        assert!(
+            batches[0]
+                .request_id
+                .starts_with("insights-scout-evaluate-structure-v1:")
+        );
         assert_eq!(batches[0].signals[0]["direction"], "bullish");
-        assert_eq!(batches[0].signals[0]["structure_attribution"]["catalogue_id"], "CONT-BP");
+        assert_eq!(
+            batches[0].signals[0]["structure_attribution"]["catalogue_id"],
+            "CONT-BP"
+        );
         assert_eq!(
             batches[0].signals[0]["structure_attribution"]["opportunity_cluster_id"],
             "op1-0123456789abcdef0123456789abcdef"
@@ -2242,10 +2336,19 @@ mod tests {
         assert_eq!(batches[0].mode, ScoutWorkMode::Evaluate);
         let attribution = &batches[0].signals[0]["structure_attribution"];
         assert_eq!(attribution["catalogue_id"], "CONT-H1H2-L1L2");
-        assert_eq!(attribution["opportunity_cluster_id"], "op1-0123456789abcdef0123456789abcdef");
+        assert_eq!(
+            attribution["opportunity_cluster_id"],
+            "op1-0123456789abcdef0123456789abcdef"
+        );
         assert_eq!(attribution["context"]["attempt_number"], 2);
-        assert_eq!(attribution["context"]["countertrend_close_at_ms"], 1_800_000_000_120_u64);
-        assert_eq!(attribution["context"]["trend_swing_confirmation_at_ms"][3], 5);
+        assert_eq!(
+            attribution["context"]["countertrend_close_at_ms"],
+            1_800_000_000_120_u64
+        );
+        assert_eq!(
+            attribution["context"]["trend_swing_confirmation_at_ms"][3],
+            5
+        );
     }
 
     #[test]
@@ -2420,10 +2523,7 @@ mod tests {
             dated_carry_settlement: None,
         };
         let source_signal = live_scout_signal(update).unwrap().unwrap();
-        assert_eq!(
-            source_signal["source_insight_event_id"],
-            source_event_id
-        );
+        assert_eq!(source_signal["source_insight_event_id"], source_event_id);
         assert_eq!(source_signal["best_bid"], 99.0);
         assert_eq!(source_signal["best_ask"], 101.0);
         let batch = learning_candidate_batches(
@@ -2451,8 +2551,11 @@ mod tests {
             .expect("same durable request must be idempotent");
         let mut changed_source = source_signal.clone();
         changed_source["candle_reversals"][0]["parameters"]["pivot_left"] = json!(3.0);
-        let mut changed_parameters = source_attribution["parameters"].as_object().unwrap()
-            .iter().map(|(key, value)| (key.clone(), value.as_f64().unwrap()))
+        let mut changed_parameters = source_attribution["parameters"]
+            .as_object()
+            .unwrap()
+            .iter()
+            .map(|(key, value)| (key.clone(), value.as_f64().unwrap()))
             .collect::<BTreeMap<_, _>>();
         changed_parameters.insert("pivot_left".to_owned(), 3.0);
         changed_source["candle_reversals"][0]["parameters_sha256"] = json!(

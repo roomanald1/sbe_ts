@@ -109,6 +109,11 @@ pub struct StructureAttributionContext {
     /// Nearest confirmed opposing swing known at the opportunity decision.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_level: Option<f64>,
+    /// Typed source geometry for reversal detectors that publish a point
+    /// sequence and invalidation level. This is occurrence-specific evidence
+    /// and is intentionally excluded from `policy_scope`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure_geometry: Option<crate::StructureReversalGeometry>,
     /// Causal ATR price unit used to compute the sweep penetration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub atr_at_sweep: Option<f64>,
@@ -334,47 +339,41 @@ impl ExecutableAlternativeEvidence {
                     && receipt["disposition"] == "no_order"
                     && self.actual_fill_disposition.source_system.as_deref()
                         == Some("autotrader_scout_assignment")
-                    && receipt["request_id"]
-                        .as_str()
-                        .is_some_and(bounded_identity)
+                    && receipt["request_id"].as_str().is_some_and(bounded_identity)
                     && receipt["assignment_hash"]
                         .as_str()
-                        .is_some_and(|hash| {
-                            hash.starts_with("sha256:") && hash.len() == 71
-                        })
+                        .is_some_and(|hash| hash.starts_with("sha256:") && hash.len() == 71)
                     && receipt["source_insight_event_id"]
                         .as_str()
-                        .is_some_and(|event_id| {
-                            valid_source_insight_event_id(event_id)
-                        })
-                    && receipt["profile_id"]
-                        .as_str()
-                        .is_some_and(bounded_identity)
-                    && receipt["profile_version"].as_u64().is_some_and(|version| version > 0)
+                        .is_some_and(|event_id| valid_source_insight_event_id(event_id))
+                    && receipt["profile_id"].as_str().is_some_and(bounded_identity)
+                    && receipt["profile_version"]
+                        .as_u64()
+                        .is_some_and(|version| version > 0)
                     && receipt["opportunity_cluster_id"].as_str()
                         == Some(self.opportunity_cluster_id.as_str())
-                    && receipt["comparison_id"].as_str()
-                        == Some(self.comparison_id.as_str())
+                    && receipt["comparison_id"].as_str() == Some(self.comparison_id.as_str())
                     && receipt["arm_id"].as_str() == Some(self.arm_id.as_str())
                     && receipt["arm_role"] == "abstention"
-                    && receipt["decision_time_ms"].as_u64()
-                        == Some(self.decision_timestamp_ms)
+                    && receipt["decision_time_ms"].as_u64() == Some(self.decision_timestamp_ms)
                     && receipt["reserved_notional_usd"].as_f64() == Some(0.0)
                     && receipt["reserved_stop_risk_usd"].as_f64() == Some(0.0)
-                    && receipt["pair_notional_budget_usd"].as_f64().is_some_and(|budget| {
-                        budget.is_finite() && budget >= 0.0
-                    })
-                    && receipt["pair_stop_risk_budget_usd"].as_f64().is_some_and(|budget| {
-                        budget.is_finite() && budget >= 0.0
-                    })
+                    && receipt["pair_notional_budget_usd"]
+                        .as_f64()
+                        .is_some_and(|budget| budget.is_finite() && budget >= 0.0)
+                    && receipt["pair_stop_risk_budget_usd"]
+                        .as_f64()
+                        .is_some_and(|budget| budget.is_finite() && budget >= 0.0)
             })
             && matches!(
                 self.depth_evidence.status,
                 ExecutableEvidenceSlotStatus::NotRequired
             )
-            && self.depth_evidence.reason.as_deref().is_some_and(|reason| {
-                reason == "explicit_no_order_no_depth_consumed"
-            })
+            && self
+                .depth_evidence
+                .reason
+                .as_deref()
+                .is_some_and(|reason| reason == "explicit_no_order_no_depth_consumed")
             && matches!(
                 self.modeled_fill_eligibility.status,
                 ExecutableEvidenceSlotStatus::NotRequired
@@ -797,6 +796,24 @@ impl StructureAttributionContext {
             && self
                 .target_level
                 .is_none_or(|value| value.is_finite() && value > 0.0)
+            && self.structure_geometry.as_ref().is_none_or(|geometry| {
+                let (Some((t1, p1)), Some((t2, p2)), Some((t3, p3)), Some(invalidation)) = (
+                    geometry.point1,
+                    geometry.point2,
+                    geometry.point3,
+                    geometry.invalidation_level,
+                ) else {
+                    return false;
+                };
+                t1 > 0
+                    && t1 < t2
+                    && t2 < t3
+                    && [p1, p2, p3, invalidation]
+                        .into_iter()
+                        .all(|value| value.is_finite() && value > 0.0)
+                    && (invalidation - p1).abs()
+                        <= f64::EPSILON * invalidation.abs().max(p1.abs()).max(1.0) * 8.0
+            })
             && self.target_level.is_none_or(|target| {
                 self.level
                     .zip(self.direction.as_deref())
@@ -839,16 +856,18 @@ impl StructureAttributionContext {
                             .trend_swing_occurrence_at_ms
                             .zip(self.trend_swing_confirmation_at_ms)
                             .zip(self.countertrend_close_at_ms.zip(self.occurred_at_ms))
-                            .is_some_and(|((occurrences, confirmations), (countertrend, signal))| {
-                                occurrences.windows(2).all(|pair| pair[0] < pair[1])
-                                    && confirmations.windows(2).all(|pair| pair[0] < pair[1])
-                                    && occurrences
-                                        .iter()
-                                        .zip(confirmations.iter())
-                                        .all(|(occurred, confirmed)| occurred <= confirmed)
-                                    && confirmations[3] <= countertrend
-                                    && countertrend < signal
-                            })
+                            .is_some_and(
+                                |((occurrences, confirmations), (countertrend, signal))| {
+                                    occurrences.windows(2).all(|pair| pair[0] < pair[1])
+                                        && confirmations.windows(2).all(|pair| pair[0] < pair[1])
+                                        && occurrences
+                                            .iter()
+                                            .zip(confirmations.iter())
+                                            .all(|(occurred, confirmed)| occurred <= confirmed)
+                                        && confirmations[3] <= countertrend
+                                        && countertrend < signal
+                                },
+                            )
                 }
                 Some(_) => false,
             }
@@ -1193,6 +1212,7 @@ mod structure_attribution_tests {
             level: Some(100.0),
             sweep_extreme: Some(101.0),
             target_level: Some(95.0),
+            structure_geometry: None,
             atr_at_sweep: Some(2.0),
             atr_at_structure: None,
             penetration_atr: Some(0.2),
@@ -1252,6 +1272,30 @@ mod structure_attribution_tests {
     }
 
     #[test]
+    fn typed_reversal_geometry_requires_complete_chronological_point_identity() {
+        let mut context = StructureAttributionContext {
+            structure_geometry: Some(crate::StructureReversalGeometry {
+                point1: Some((1_000, 90.0)),
+                point2: Some((2_000, 110.0)),
+                point3: Some((3_000, 100.0)),
+                invalidation_level: Some(90.0),
+            }),
+            ..Default::default()
+        };
+        assert!(context.is_valid());
+        assert_eq!(context.policy_scope().structure_geometry, None);
+        context.structure_geometry.as_mut().unwrap().point3 = Some((2_000, 100.0));
+        assert!(!context.is_valid());
+        context.structure_geometry.as_mut().unwrap().point3 = Some((3_000, 100.0));
+        context
+            .structure_geometry
+            .as_mut()
+            .unwrap()
+            .invalidation_level = Some(91.0);
+        assert!(!context.is_valid());
+    }
+
+    #[test]
     fn executable_quote_path_rejects_stale_gaps_and_mismatched_source_epoch() {
         let quote = |cursor, record: &str, timestamp| {
             serde_json::json!({
@@ -1305,9 +1349,9 @@ mod structure_attribution_tests {
         assert!(!executable_quote_path_is_valid(&path, &entry, &exit));
 
         path["sourceEvents"] = serde_json::json!([
-            quote(1,"entry",100),
-            quote(2,"middle",150),
-            quote(3,"exit",220)
+            quote(1, "entry", 100),
+            quote(2, "middle", 150),
+            quote(3, "exit", 220)
         ]);
         path["coverage"]["eventCount"] = serde_json::json!(3);
         path["coverage"]["maximumGapMs"] = serde_json::json!(70);
@@ -1439,10 +1483,14 @@ impl StructurePolicyAction {
                 .is_none_or(|value| value.is_finite() && (0.0..=1.0).contains(&value))
             && matches!(
                 self.stop_anchor.as_str(),
-                "sweep_extreme" | "sweep_extreme_plus_atr_buffer"
+                "sweep_extreme" | "sweep_extreme_plus_atr_buffer" | "point1_invalidation"
             )
             && self.stop_buffer_atr.is_finite()
-            && (0.05..=1.0).contains(&self.stop_buffer_atr)
+            && if self.stop_anchor == "point1_invalidation" {
+                self.stop_buffer_atr == 0.0
+            } else {
+                (0.05..=1.0).contains(&self.stop_buffer_atr)
+            }
             && self.target_anchor == "confirmed_opposing_swing"
             && self.trailing_activation_percent.is_some()
                 == self.trailing_distance_percent.is_some()

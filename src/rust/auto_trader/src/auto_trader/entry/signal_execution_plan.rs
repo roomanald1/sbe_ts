@@ -1705,27 +1705,34 @@ fn scout_exploratory_structural_overlay(
     if assignment.arm_role != "candidate" {
         return Err("Scout action role is not eligible for order execution".into());
     }
-    let (policy, stop_anchor, stop_price, stop_buffer_atr, target_anchor, target_price, action_sha256) =
-        match &assignment.action {
-            ScoutExecutionArmAction::Structural {
-                policy,
-                stop_anchor,
-                stop_price,
-                stop_buffer_atr,
-                target_anchor,
-                target_price,
-                action_sha256,
-            } => (
-                policy.clone(),
-                stop_anchor.clone(),
-                *stop_price,
-                *stop_buffer_atr,
-                target_anchor.clone(),
-                *target_price,
-                action_sha256.clone(),
-            ),
-            _ => return Err("Scout candidate assignment has no structural action".into()),
-        };
+    let (
+        policy,
+        stop_anchor,
+        stop_price,
+        stop_buffer_atr,
+        target_anchor,
+        target_price,
+        action_sha256,
+    ) = match &assignment.action {
+        ScoutExecutionArmAction::Structural {
+            policy,
+            stop_anchor,
+            stop_price,
+            stop_buffer_atr,
+            target_anchor,
+            target_price,
+            action_sha256,
+        } => (
+            policy.clone(),
+            stop_anchor.clone(),
+            *stop_price,
+            *stop_buffer_atr,
+            target_anchor.clone(),
+            *target_price,
+            action_sha256.clone(),
+        ),
+        _ => return Err("Scout candidate assignment has no structural action".into()),
+    };
     let expected_action_hash = policy.sha256();
     if action_sha256 != expected_action_hash {
         return Err("Scout structural action hash mismatch".into());
@@ -1760,7 +1767,8 @@ fn scout_exploratory_structural_overlay(
         return Err("Scout structural stop/target no longer brackets the executable entry".into());
     }
     let stop_percent = (entry_reference_price - stop_price).abs() / entry_reference_price * 100.0;
-    let target_percent = (target_price - entry_reference_price).abs() / entry_reference_price * 100.0;
+    let target_percent =
+        (target_price - entry_reference_price).abs() / entry_reference_price * 100.0;
     let Some(strategy) = strategy else {
         return Err("Scout structural assignment strategy is unsupported".into());
     };
@@ -1777,9 +1785,9 @@ fn scout_exploratory_structural_overlay(
     if !executable_entry_reference_price.is_finite() || executable_entry_reference_price <= 0.0 {
         return Err("Scout structural executable entry reference is invalid".into());
     }
-    let executable_anchor_risk_percent =
-        (executable_entry_reference_price - stop_price).abs() / executable_entry_reference_price
-            * 100.0;
+    let executable_anchor_risk_percent = (executable_entry_reference_price - stop_price).abs()
+        / executable_entry_reference_price
+        * 100.0;
     let stop_budget_percent = if executable_anchor_risk_percent > stop_percent {
         let steps = ((executable_anchor_risk_percent - stop_spec.min) / stop_spec.step).ceil();
         stop_spec.min + steps.max(0.0) * stop_spec.step
@@ -1838,11 +1846,18 @@ fn rev_sfp_anchor_exit_percents(
     attribution: &strategy::StructureAttribution,
     action: &strategy::StructurePolicyAction,
 ) -> Option<(f64, f64, f64, f64)> {
+    let is_rev_123 = attribution.catalogue_id == "REV-123";
+    let expected_stop_anchor = if is_rev_123 {
+        "point1_invalidation"
+    } else {
+        "sweep_extreme_plus_atr_buffer"
+    };
     if !entry_reference_price.is_finite()
         || entry_reference_price <= 0.0
         || action.entry_timing != "confirmation_close"
         || action.entry_buffer_atr.is_some_and(|buffer| buffer != 0.0)
-        || action.stop_anchor != "sweep_extreme_plus_atr_buffer"
+        || action.stop_anchor != expected_stop_anchor
+        || (is_rev_123 && action.stop_buffer_atr != 0.0)
         || action.target_anchor != "confirmed_opposing_swing"
         || action.trailing_activation_percent.is_some()
         || action.trailing_distance_percent.is_some()
@@ -1850,6 +1865,58 @@ fn rev_sfp_anchor_exit_percents(
         return None;
     }
     let context = attribution.context.as_ref()?;
+    if is_rev_123 {
+        let geometry = context.structure_geometry.as_ref()?;
+        let (Some((t1, p1)), Some((t2, p2)), Some((t3, p3)), Some(invalidation)) = (
+            geometry.point1,
+            geometry.point2,
+            geometry.point3,
+            geometry.invalidation_level,
+        ) else {
+            return None;
+        };
+        if !(t1 < t2 && t2 < t3 && t3 <= context.confirmed_at_ms?)
+            || ![p1, p2, p3, invalidation]
+                .into_iter()
+                .all(|price| price.is_finite() && price > 0.0)
+            || (invalidation - p1).abs()
+                > f64::EPSILON * invalidation.abs().max(p1.abs()).max(1.0) * 8.0
+        {
+            return None;
+        }
+        let level = context.level?;
+        let target = context.target_level?;
+        let stop = invalidation;
+        let valid_ordering = match direction {
+            "bullish" | "long"
+                if context.direction.as_deref() == Some("bullish") && p1 < p3 && p3 < p2 =>
+            {
+                level == p2
+                    && stop < entry_reference_price
+                    && target > p2
+                    && target > entry_reference_price
+            }
+            "bearish" | "short"
+                if context.direction.as_deref() == Some("bearish") && p2 < p3 && p3 < p1 =>
+            {
+                level == p2
+                    && stop > entry_reference_price
+                    && target < p2
+                    && target < entry_reference_price
+            }
+            _ => false,
+        };
+        if !valid_ordering {
+            return None;
+        }
+        let stop_percent = (entry_reference_price - stop).abs() / entry_reference_price * 100.0;
+        let target_percent = (target - entry_reference_price).abs() / entry_reference_price * 100.0;
+        return (stop_percent.is_finite()
+            && stop_percent > 0.0
+            && target_percent.is_finite()
+            && target_percent > 0.0)
+            .then_some((stop, target, stop_percent, target_percent));
+    }
     let (level, sweep, atr, target) = context
         .level
         .zip(context.sweep_extreme)
@@ -1899,12 +1966,12 @@ fn rev_sfp_anchor_exit_percents(
 /// A structural stop is an absolute price, while entry sizing stores a
 /// strategy-percent budget. Round that budget upward to the supported step so
 /// quantization can never authorize less risk than the source anchor requires.
-fn round_stop_risk_budget_up(
-    value: f64,
-    spec: &strategy::StrategyParameterSpec,
-) -> Option<f64> {
-    if !value.is_finite() || !spec.min.is_finite() || !spec.max.is_finite()
-        || !spec.step.is_finite() || spec.step <= 0.0
+fn round_stop_risk_budget_up(value: f64, spec: &strategy::StrategyParameterSpec) -> Option<f64> {
+    if !value.is_finite()
+        || !spec.min.is_finite()
+        || !spec.max.is_finite()
+        || !spec.step.is_finite()
+        || spec.step <= 0.0
     {
         return None;
     }
@@ -2023,16 +2090,64 @@ fn resolve_rev_sfp_entry_policy(
             .and_then(serde_json::Value::as_u64)
             .or_else(|| strategy_profile.and_then(|profile| profile.profile_version)),
     );
-    let Some(attribution) = attribution.filter(|value| value.catalogue_id == "REV-SFP") else {
+    let Some(attribution) =
+        attribution.filter(|value| matches!(value.catalogue_id.as_str(), "REV-SFP" | "REV-123"))
+    else {
         return RevSfpPolicyResolution {
             overlay: None,
             audit: rev_sfp_policy_reference_audit(
                 reference.as_ref(),
                 "baseline_no_structure",
-                "no_valid_source_backed_rev_sfp_attribution",
+                "no_valid_source_backed_supported_reversal_attribution",
             ),
         };
     };
+    if attribution.catalogue_id == "REV-123" {
+        let canonical_variant =
+            strategy::structure_catalogue::structure_catalogue_variant_for_detector(
+                &attribution.detector_version,
+            );
+        let source_matches = signal
+            .candle_reversals
+            .iter()
+            .filter(|projection| projection.catalogue_id.as_deref() == Some("REV-123"))
+            .filter_map(|projection| {
+                projection.source_attribution(signal.market_regime.as_deref(), None)
+            })
+            .filter(|source| {
+                source.opportunity_cluster_id == attribution.opportunity_cluster_id
+                    && source.detector_id == attribution.detector_id
+                    && source.detector_version == attribution.detector_version
+                    && source.variant_id == attribution.variant_id
+                    && source.parameters_sha256 == attribution.parameters_sha256
+                    && source.parameters == attribution.parameters
+                    && source
+                        .context
+                        .as_ref()
+                        .and_then(|context| context.structure_geometry.as_ref())
+                        == attribution
+                            .context
+                            .as_ref()
+                            .and_then(|context| context.structure_geometry.as_ref())
+            })
+            .count()
+            == 1;
+        if attribution.detector_version != "REV-123:v1"
+            || attribution.detector_id != "REV-123:v1"
+            || canonical_variant != Some("default")
+            || attribution.variant_id != "default"
+            || !source_matches
+        {
+            return RevSfpPolicyResolution {
+                overlay: None,
+                audit: rev_sfp_policy_reference_audit(
+                    reference.as_ref(),
+                    "baseline_rejected_source_identity",
+                    "rev_123_requires_exact_source_minted_detector_variant_parameters_and_geometry",
+                ),
+            };
+        }
+    }
     let Some(reference) = reference else {
         return RevSfpPolicyResolution {
             overlay: None,
@@ -2118,14 +2233,14 @@ fn resolve_rev_sfp_entry_policy(
         || expected_policy_scope.is_none()
         || policy.identity.context.as_ref() != expected_policy_scope.as_ref()
         || canonical_rev_sfp_policy_direction(policy.direction.as_deref())
-            != source_context
-                .and_then(|context| canonical_rev_sfp_policy_direction(context.direction.as_deref()))
+            != source_context.and_then(|context| {
+                canonical_rev_sfp_policy_direction(context.direction.as_deref())
+            })
         || policy.market_regime.as_deref()
             != source_context.and_then(|context| context.market_regime.as_deref())
         || policy.timeframe.as_deref()
             != source_context.and_then(|context| context.timeframe.as_deref())
-        || policy.horizon_seconds
-            != source_context.and_then(|context| context.horizon_seconds)
+        || policy.horizon_seconds != source_context.and_then(|context| context.horizon_seconds)
     {
         return RevSfpPolicyResolution {
             overlay: None,
@@ -2150,17 +2265,44 @@ fn resolve_rev_sfp_entry_policy(
     let time_is_confirmation_close = context
         .confirmed_at_ms
         .is_some_and(|confirmed| signal.timestamp == confirmed)
-        && context.expiry_at_ms.is_some_and(|expiry| signal.timestamp <= expiry);
+        && context
+            .expiry_at_ms
+            .is_some_and(|expiry| signal.timestamp <= expiry);
+    let source_fields_valid = if attribution.catalogue_id == "REV-123" {
+        context
+            .level
+            .is_some_and(|value| value.is_finite() && value > 0.0)
+            && context
+                .target_level
+                .is_some_and(|value| value.is_finite() && value > 0.0)
+            && context.structure_geometry.is_some()
+    } else {
+        context
+            .level
+            .is_some_and(|value| value.is_finite() && value > 0.0)
+            && context
+                .sweep_extreme
+                .is_some_and(|value| value.is_finite() && value > 0.0)
+            && context
+                .atr_at_sweep
+                .is_some_and(|value| value.is_finite() && value > 0.0)
+            && context
+                .penetration_atr
+                .is_some_and(|value| value.is_finite() && value >= 0.0)
+            && context.confirmation_bars.is_some_and(|bars| bars > 0)
+    };
     if source_event_id.is_none()
         || !attribution.has_verified_parameters()
-        || !context.level.is_some_and(|value| value.is_finite() && value > 0.0)
-        || !context.sweep_extreme.is_some_and(|value| value.is_finite() && value > 0.0)
-        || !context.atr_at_sweep.is_some_and(|value| value.is_finite() && value > 0.0)
-        || !context.penetration_atr.is_some_and(|value| value.is_finite() && value >= 0.0)
-        || !context.target_level.is_some_and(|value| value.is_finite() && value > 0.0)
+        || !source_fields_valid
         || context.occurred_at_ms.is_none()
         || context.detected_at_ms.is_none()
-        || context.confirmation_bars.is_none_or(|bars| bars == 0)
+        || context
+            .occurred_at_ms
+            .zip(context.detected_at_ms)
+            .zip(context.confirmed_at_ms)
+            .is_none_or(|((occurred, detected), confirmed)| {
+                occurred > detected || detected > confirmed
+            })
         || !time_is_confirmation_close
     {
         return RevSfpPolicyResolution {
@@ -2202,9 +2344,15 @@ fn resolve_rev_sfp_entry_policy(
             ),
         };
     }
+    let expected_stop_anchor = if attribution.catalogue_id == "REV-123" {
+        "point1_invalidation"
+    } else {
+        "sweep_extreme_plus_atr_buffer"
+    };
     if action.entry_timing != "confirmation_close"
         || action.entry_buffer_atr.is_some_and(|buffer| buffer != 0.0)
-        || action.stop_anchor != "sweep_extreme_plus_atr_buffer"
+        || action.stop_anchor != expected_stop_anchor
+        || (attribution.catalogue_id == "REV-123" && action.stop_buffer_atr != 0.0)
         || action.target_anchor != "confirmed_opposing_swing"
         || action.trailing_activation_percent.is_some()
         || action.trailing_distance_percent.is_some()
@@ -2229,7 +2377,12 @@ fn resolve_rev_sfp_entry_policy(
         };
     };
     let Some((stop_price, target_price, stop_loss_percent, take_profit_percent)) =
-        rev_sfp_anchor_exit_percents(&signal.direction, entry_reference_price, &attribution, action)
+        rev_sfp_anchor_exit_percents(
+            &signal.direction,
+            entry_reference_price,
+            &attribution,
+            action,
+        )
     else {
         return RevSfpPolicyResolution {
             overlay: None,
@@ -2322,6 +2475,7 @@ fn resolve_rev_sfp_entry_policy(
         "source_sweep_extreme": context.sweep_extreme,
         "source_atr_at_sweep": context.atr_at_sweep,
         "source_target_level": context.target_level,
+        "source_structure_geometry": context.structure_geometry,
         "entry_reference_price": entry_reference_price,
         "selected_stop_price": stop_price,
         "selected_target_price": target_price,
@@ -2602,7 +2756,10 @@ async fn prepare_signal_execution_plan(
         strategy_profile.as_ref(),
         strategy,
         structure_entry_reference_price,
-        matches!(baseline_type, AutoOrderType::Market | AutoOrderType::Ioc | AutoOrderType::Fok),
+        matches!(
+            baseline_type,
+            AutoOrderType::Market | AutoOrderType::Ioc | AutoOrderType::Fok
+        ),
         now_ms,
         explicit_stop,
         explicit_target,
@@ -2613,23 +2770,31 @@ async fn prepare_signal_execution_plan(
         signal,
         strategy,
         mid,
-        if signal.direction == "bullish" { ask } else { bid },
+        if signal.direction == "bullish" {
+            ask
+        } else {
+            bid
+        },
         now_ms,
     )?;
     let selected_stop_loss_percent = scout_exploratory_overlay
         .as_ref()
         .map(|overlay| overlay.stop_loss_percent)
-        .or_else(|| structure_policy_resolution
-        .overlay
-        .as_ref()
-        .map(|overlay| overlay.stop_loss_percent))
-        .unwrap_or_else(|| contextual_stop.unwrap_or_else(|| {
-        selected_exit_percent(
-            configured_stop,
-            active_policy.and_then(|policy| policy.stop_loss_percent),
-            explicit_stop,
-        )
-        }));
+        .or_else(|| {
+            structure_policy_resolution
+                .overlay
+                .as_ref()
+                .map(|overlay| overlay.stop_loss_percent)
+        })
+        .unwrap_or_else(|| {
+            contextual_stop.unwrap_or_else(|| {
+                selected_exit_percent(
+                    configured_stop,
+                    active_policy.and_then(|policy| policy.stop_loss_percent),
+                    explicit_stop,
+                )
+            })
+        });
     let effective_stop_loss_percent = effective_entry_stop(
         strategy,
         selected_stop_loss_percent,
@@ -2840,12 +3005,16 @@ async fn prepare_signal_execution_plan(
         exit_parameter_provenance["take_profit"]["absolute_anchor_price"] =
             serde_json::json!(overlay.target_price);
     } else if let Some(overlay) = structure_policy_resolution.overlay.as_ref() {
-        exit_parameter_provenance["stop_loss"]["source"] =
-            serde_json::json!("validated_rev_sfp_structure_policy");
+        let source =
+            if structure_policy_resolution.audit["catalogue_id"].as_str() == Some("REV-123") {
+                "validated_rev_123_structure_policy"
+            } else {
+                "validated_rev_sfp_structure_policy"
+            };
+        exit_parameter_provenance["stop_loss"]["source"] = serde_json::json!(source);
         exit_parameter_provenance["stop_loss"]["absolute_anchor_price"] =
             serde_json::json!(overlay.stop_price);
-        exit_parameter_provenance["take_profit"]["source"] =
-            serde_json::json!("validated_rev_sfp_structure_policy");
+        exit_parameter_provenance["take_profit"]["source"] = serde_json::json!(source);
         exit_parameter_provenance["take_profit"]["absolute_anchor_price"] =
             serde_json::json!(overlay.target_price);
     }
@@ -3211,12 +3380,10 @@ mod signal_execution_budget_tests {
             round_trip_fee_and_cost_bps + 15.0,
         );
         assert!(with_execution_cost <= base_notional);
-        let higher_cost_risk = with_execution_cost
-            * (1.00 + (round_trip_fee_and_cost_bps + 15.0) / 100.0)
-            / 100.0;
-        let higher_cost_reference = base_notional
-            * (reference_stop + (round_trip_fee_and_cost_bps + 15.0) / 100.0)
-            / 100.0;
+        let higher_cost_risk =
+            with_execution_cost * (1.00 + (round_trip_fee_and_cost_bps + 15.0) / 100.0) / 100.0;
+        let higher_cost_reference =
+            base_notional * (reference_stop + (round_trip_fee_and_cost_bps + 15.0) / 100.0) / 100.0;
         assert!(higher_cost_risk <= higher_cost_reference + 1e-9);
 
         // A narrower profile may reduce risk, but cannot increase the existing
@@ -3322,13 +3489,7 @@ mod signal_execution_budget_tests {
             "fill and cost aggregates cannot promote a learned profile"
         );
         assert_eq!(
-            execution_parameter_profile(
-                context,
-                AutoOrderType::Ioc,
-                &candidate,
-                &learning,
-                true,
-            ),
+            execution_parameter_profile(context, AutoOrderType::Ioc, &candidate, &learning, true,),
             0,
             "profile exploration cannot alter IOC or emergency execution priority"
         );
@@ -3361,10 +3522,7 @@ mod signal_execution_budget_tests {
             .find(|candidate| !should_explore_execution_profile(candidate, AutoOrderType::Limit))
             .expect("bounded search finds a signal outside the 1-in-10 exploration cohort");
         let mut learning = BTreeMap::new();
-        for (kind, cost_bps) in [
-            (AutoOrderType::Limit, 100.0),
-            (AutoOrderType::Market, -1.0),
-        ] {
+        for (kind, cost_bps) in [(AutoOrderType::Limit, 100.0), (AutoOrderType::Market, -1.0)] {
             for profile in 0..PARAMETER_PROFILE_COUNT {
                 learning.insert(
                     format!("{context}:P{profile}:ETH-USDT:exec:{kind:?}"),
@@ -5093,9 +5251,10 @@ mod signal_execution_budget_tests {
                 continue;
             }
             let parameter_specs = strategy.parameter_specs();
-            if !parameter_specs.iter().any(|spec| {
-                spec.key == StrategyParameterKey::ScoutMinimumWalkForwardSamples
-            }) {
+            if !parameter_specs
+                .iter()
+                .any(|spec| spec.key == StrategyParameterKey::ScoutMinimumWalkForwardSamples)
+            {
                 continue;
             }
             let directions: &[&str] = if strategy.is_live_insight() {
@@ -5117,7 +5276,10 @@ mod signal_execution_budget_tests {
                 );
                 let (minimum_samples, _) = strategy_scout_entry_limits(&parameters, strategy)
                     .unwrap_or_else(|error| {
-                        panic!("{} has no bounded strict entry limits: {error}", strategy.as_str())
+                        panic!(
+                            "{} has no bounded strict entry limits: {error}",
+                            strategy.as_str()
+                        )
                     });
                 let profile_id = strategy::profile_id("ETH-USDT", strategy.as_str(), &parameters);
                 let profile_version = 7_u64;
@@ -5188,9 +5350,12 @@ mod signal_execution_budget_tests {
 
                 let mut settings = Settings::default();
                 settings.test_only_synthetic_walk_forward_token = Some(TEST_CAPABILITY.into());
-                let mut marked_evidence = serde_json::from_value::<strategy::StrategyWalkForwardEvidence>(
-                    candidate.strategy_decision.as_ref().unwrap()["strategy_walk_forward"].clone()
-                ).unwrap();
+                let mut marked_evidence = serde_json::from_value::<
+                    strategy::StrategyWalkForwardEvidence,
+                >(
+                    candidate.strategy_decision.as_ref().unwrap()["strategy_walk_forward"].clone(),
+                )
+                .unwrap();
                 assert!(
                     !authorize_synthetic_walk_forward_for_test(
                         &Settings::default(),
@@ -5236,9 +5401,15 @@ mod signal_execution_budget_tests {
                     max_entries_per_auto_position: 3,
                 })
                 .unwrap_or_else(|_| {
-                    panic!("{} {direction} was not selected strictly", strategy.as_str())
+                    panic!(
+                        "{} {direction} was not selected strictly",
+                        strategy.as_str()
+                    )
                 });
-                assert!(!selection.exploratory, "strict certificate fell back to exploration");
+                assert!(
+                    !selection.exploratory,
+                    "strict certificate fell back to exploration"
+                );
 
                 settings.strategies = vec![strategy];
                 settings.daily_notional_limit = 1_000.0;
@@ -5254,13 +5425,26 @@ mod signal_execution_budget_tests {
                         candidate.symbol.clone(),
                         allocation_horizon(strategy).to_owned(),
                     ))
-                    .unwrap_or_else(|| panic!("{} {direction} has no production allocation", strategy.as_str()));
-                assert_eq!(allocation.state, "strict", "{} {direction}", strategy.as_str());
+                    .unwrap_or_else(|| {
+                        panic!(
+                            "{} {direction} has no production allocation",
+                            strategy.as_str()
+                        )
+                    });
+                assert_eq!(
+                    allocation.state,
+                    "strict",
+                    "{} {direction}",
+                    strategy.as_str()
+                );
                 assert_eq!(allocation.evidence_eligible, Some(true));
                 covered += 1;
             }
         }
-        assert_eq!(covered, 23, "strict strategy/direction coverage changed; update the evidence map, not the gates");
+        assert_eq!(
+            covered, 23,
+            "strict strategy/direction coverage changed; update the evidence map, not the gates"
+        );
     }
 
     #[test]
@@ -5404,6 +5588,7 @@ mod rev_sfp_entry_policy_consumer_tests {
                 level: Some(100.0),
                 sweep_extreme: Some(99.0),
                 target_level: Some(105.0),
+                structure_geometry: None,
                 atr_at_sweep: Some(2.0),
                 atr_at_structure: None,
                 penetration_atr: Some(0.2),
@@ -5492,6 +5677,115 @@ mod rev_sfp_entry_policy_consumer_tests {
         signal
     }
 
+    fn rev123_case(now_ms: u64) -> (Signal, Settings, String) {
+        let parameters = BTreeMap::from([("swing_lookback_bars".to_owned(), 4.0)]);
+        let parameters_sha256 = strategy::StructureAttribution::parameters_sha256_for(&parameters)
+            .strip_prefix("sha256:")
+            .expect("canonical SHA-256 prefix")
+            .to_owned();
+        let projection = strategy::StructureReversalProjection {
+            detector_id: "REV-123:v1".into(),
+            result: "match".into(),
+            direction: Some("bullish".into()),
+            timeframe_ms: 60_000,
+            availability: "available".into(),
+            market_stream_status: "continuous".into(),
+            level: Some(100.0),
+            target_level: Some(103.0),
+            occurred_at_ms: Some(1_000),
+            detected_at_ms: Some(3_000),
+            confirmed_at_ms: Some(now_ms),
+            expiry_at_ms: Some(now_ms + 30_000),
+            geometry: Some(strategy::StructureReversalGeometry {
+                point1: Some((1_000, 99.0)),
+                point2: Some((2_000, 100.0)),
+                point3: Some((3_000, 99.5)),
+                invalidation_level: Some(99.0),
+            }),
+            opportunity_cluster_id: Some("op1-00000000000000000000000000000001".into()),
+            catalogue_id: Some("REV-123".into()),
+            opportunity_identity_version: Some(1),
+            detector_version: Some("REV-123:v1".into()),
+            variant_id: Some("default".into()),
+            parameters_sha256: Some(parameters_sha256),
+            parameters: Some(parameters),
+            ..Default::default()
+        };
+        let source = projection
+            .source_attribution(Some("range"), Some(60))
+            .expect("complete source-issued REV-123 projection is attributable");
+        let mut signal = Signal {
+            symbol: "BTC-USDT".into(),
+            strategy: Some("live-momentum".into()),
+            direction: "bullish".into(),
+            market_regime: Some("range".into()),
+            timestamp: now_ms,
+            candle_reversals: vec![projection],
+            ..Signal::default()
+        };
+
+        let mut envelope = learning::test_support::test_only_structure_policy_mechanism_fixture(
+            now_ms,
+            "profile-btc-v4",
+            4,
+            "range",
+        )
+        .qualification;
+        let action = strategy::StructurePolicyAction {
+            schema_version: 1,
+            entry_timing: "confirmation_close".into(),
+            entry_buffer_atr: None,
+            stop_anchor: "point1_invalidation".into(),
+            stop_buffer_atr: 0.0,
+            target_anchor: "confirmed_opposing_swing".into(),
+            trailing_activation_percent: None,
+            trailing_distance_percent: None,
+        };
+        let identity = strategy::StructurePolicyIdentity {
+            schema_version: strategy::StructurePolicyIdentity::SCHEMA_VERSION.into(),
+            catalogue_id: source.catalogue_id.clone(),
+            detector_id: source.detector_id.clone(),
+            detector_version: source.detector_version.clone(),
+            variant_id: source.variant_id.clone(),
+            parameters_sha256: source.parameters_sha256.clone(),
+            parameters: source.parameters.clone(),
+            context: source
+                .context
+                .as_ref()
+                .map(|context| context.policy_scope()),
+        };
+        envelope.qualification.action = action;
+        envelope.qualification.identity = identity;
+        envelope.qualification.attribution = source.clone();
+        envelope.qualification.timeframe = "60000ms".into();
+        envelope.qualification.horizon_seconds = 60;
+        let fixture =
+            learning::test_support::test_only_publish_structure_policy_mechanism(envelope)
+                .expect("test-only mechanism fixture is constructed but not persisted");
+        let reference = strategy::StructurePolicyReference {
+            policy_id: fixture.policy.policy_id.clone(),
+            policy_version: fixture.policy.policy_version,
+            policy_hash: fixture.policy.policy_hash.clone(),
+            profile_id: fixture.policy.profile_id.clone(),
+            profile_version: fixture.policy.profile_version,
+        };
+        signal.strategy_decision = Some(serde_json::json!({
+            "learning_profile_id":"profile-btc-v4",
+            "learning_profile_version":4,
+            "source_insight_event_id":"insights-event:rev-123-policy-consumer",
+            "structure_attribution":source,
+            "structure_policy_reference":reference,
+        }));
+        let mut settings = Settings::default();
+        settings.test_only_structure_policy_token = Some(fixture.capability_token.clone());
+        settings.learned_structure_policies = apply_test_only_structure_policies(
+            vec![fixture.policy],
+            now_ms,
+            &fixture.capability_token,
+        );
+        (signal, settings, fixture.capability_token)
+    }
+
     #[test]
     fn learned_structure_stop_budget_rounds_up_without_understating_anchor_risk() {
         let stop_spec = Strategy::LiveMomentum
@@ -5504,18 +5798,176 @@ mod rev_sfp_entry_policy_consumer_tests {
             .into_iter()
             .find(|spec| spec.key.as_str() == "take_profit_percent")
             .unwrap();
-        assert!(
-            (round_stop_risk_budget_up(1.2, &stop_spec).unwrap() - 1.2).abs() < 1e-9
-        );
-        assert!(
-            (round_stop_risk_budget_up(1.200_001, &stop_spec).unwrap() - 1.25).abs() < 1e-9
-        );
+        assert!((round_stop_risk_budget_up(1.2, &stop_spec).unwrap() - 1.2).abs() < 1e-9);
+        assert!((round_stop_risk_budget_up(1.200_001, &stop_spec).unwrap() - 1.25).abs() < 1e-9);
         assert!(round_stop_risk_budget_up(stop_spec.max + stop_spec.step, &stop_spec).is_none());
         assert_eq!(
             round_parameter_to_nearest_step(2.979, &target_spec),
             Some(3.0)
         );
         assert!(round_parameter_to_nearest_step(target_spec.max + 0.01, &target_spec).is_none());
+    }
+
+    #[test]
+    fn rev123_applies_only_from_exact_complete_source_geometry_and_uses_point1_invalidation() {
+        let now_ms = 1_800_000_000_000;
+        let (signal, settings, _) = rev123_case(now_ms);
+        assert_eq!(settings.learned_structure_policies.len(), 1);
+        let resolution = resolve_rev_sfp_entry_policy(
+            &settings,
+            &signal,
+            None,
+            Some(Strategy::LiveMomentum),
+            100.5,
+            true,
+            now_ms,
+            false,
+            false,
+            false,
+            false,
+        );
+        let overlay = resolution
+            .overlay
+            .expect("complete exact REV-123 source geometry applies the validated action");
+        assert_eq!(overlay.stop_price, 99.0);
+        assert_eq!(overlay.target_price, 103.0);
+        assert_eq!(resolution.audit["catalogue_id"], "REV-123");
+        assert_eq!(resolution.audit["stop_anchor"], "point1_invalidation");
+        assert_eq!(resolution.audit["baseline_preserved"], false);
+    }
+
+    #[test]
+    fn rev123_missing_mismatched_variant_geometry_and_expired_source_preserve_baseline() {
+        let now_ms = 1_800_000_000_000;
+        for mutate in [0_u8, 1, 2, 3, 4, 5, 6] {
+            let (mut signal, settings, _) = rev123_case(now_ms);
+            match mutate {
+                0 => signal.candle_reversals[0].geometry = None,
+                1 => {
+                    signal.candle_reversals[0].geometry.as_mut().unwrap().point1 =
+                        Some((1_000, 98.0));
+                    signal.candle_reversals[0]
+                        .geometry
+                        .as_mut()
+                        .unwrap()
+                        .invalidation_level = Some(98.0);
+                }
+                2 => signal.candle_reversals[0].variant_id = Some("unregistered".into()),
+                3 => {
+                    let expiry = signal.candle_reversals[0].expiry_at_ms.unwrap();
+                    signal.timestamp = expiry + 1;
+                }
+                4 => {
+                    signal.candle_reversals[0].opportunity_cluster_id =
+                        Some("op1-00000000000000000000000000000002".into());
+                }
+                5 => {
+                    signal.candle_reversals[0].detector_id = "REV-123:forged".into();
+                }
+                6 => {
+                    signal.timestamp = signal.candle_reversals[0]
+                        .confirmed_at_ms
+                        .unwrap()
+                        .saturating_sub(1);
+                }
+                _ => unreachable!(),
+            }
+            let decision_time = signal.timestamp.max(now_ms);
+            let resolution = resolve_rev_sfp_entry_policy(
+                &settings,
+                &signal,
+                None,
+                Some(Strategy::LiveMomentum),
+                100.5,
+                true,
+                decision_time,
+                false,
+                false,
+                false,
+                false,
+            );
+            assert!(
+                resolution.overlay.is_none(),
+                "mutation {mutate} must fail closed"
+            );
+            assert_eq!(resolution.audit["baseline_preserved"], true);
+        }
+    }
+
+    #[test]
+    fn rev123_missing_stale_or_unsupported_policy_and_event_lineage_preserve_baseline() {
+        let now_ms = 1_800_000_000_000;
+        for mutate in 0_u8..4 {
+            let (mut signal, mut settings, _) = rev123_case(now_ms);
+            match mutate {
+                0 => {
+                    signal
+                        .strategy_decision
+                        .as_mut()
+                        .unwrap()
+                        .as_object_mut()
+                        .unwrap()
+                        .remove("structure_policy_reference");
+                }
+                1 => {
+                    let policy = settings.learned_structure_policies.values_mut().next().unwrap();
+                    policy.as_of_ms = now_ms.saturating_sub(MAX_STRUCTURE_POLICY_AGE_MS + 1);
+                }
+                2 => {
+                    let policy = settings.learned_structure_policies.values_mut().next().unwrap();
+                    policy.action.as_mut().unwrap().stop_anchor = "unsupported_anchor".into();
+                }
+                3 => {
+                    signal.strategy_decision.as_mut().unwrap()["source_insight_event_id"] =
+                        serde_json::json!("not-a-source-event");
+                }
+                _ => unreachable!(),
+            }
+            let resolution = resolve_rev_sfp_entry_policy(
+                &settings,
+                &signal,
+                None,
+                Some(Strategy::LiveMomentum),
+                100.5,
+                true,
+                now_ms,
+                false,
+                false,
+                false,
+                false,
+            );
+            assert!(resolution.overlay.is_none(), "mutation {mutate} must abstain");
+            assert_eq!(resolution.audit["baseline_preserved"], true);
+        }
+    }
+
+    #[test]
+    fn rev123_policy_does_not_override_explicit_or_validated_protection() {
+        let now_ms = 1_800_000_000_000;
+        for (explicit_stop, explicit_target, validated_policy, contextual_stop) in [
+            (true, false, false, false),
+            (false, true, false, false),
+            (false, false, true, false),
+            (false, false, false, true),
+        ] {
+            let (signal, settings, _) = rev123_case(now_ms);
+            let resolution = resolve_rev_sfp_entry_policy(
+                &settings,
+                &signal,
+                None,
+                Some(Strategy::LiveMomentum),
+                100.5,
+                true,
+                now_ms,
+                explicit_stop,
+                explicit_target,
+                validated_policy,
+                contextual_stop,
+            );
+            assert!(resolution.overlay.is_none());
+            assert_eq!(resolution.audit["status"], "baseline_protection_precedence");
+            assert_eq!(resolution.audit["baseline_preserved"], true);
+        }
     }
 
     #[test]
@@ -5538,19 +5990,15 @@ mod rev_sfp_entry_policy_consumer_tests {
         };
         let mut settings = Settings::default();
         settings.test_only_structure_policy_token = Some(fixture.capability_token.clone());
-        settings.learned_structure_policies = apply_test_only_structure_policies(
-            vec![policy],
-            now_ms,
-            &fixture.capability_token,
-        );
+        settings.learned_structure_policies =
+            apply_test_only_structure_policies(vec![policy], now_ms, &fixture.capability_token);
         assert_eq!(settings.learned_structure_policies.len(), 1);
         let mut signal = source_signal(true);
         signal.timestamp = now_ms;
         let mut mismatched_attribution = fixture.attribution;
         mismatched_attribution.variant_id = "different-test-only-variant".into();
         let decision = signal.strategy_decision.as_mut().unwrap();
-        decision["structure_attribution"] =
-            serde_json::to_value(mismatched_attribution).unwrap();
+        decision["structure_attribution"] = serde_json::to_value(mismatched_attribution).unwrap();
         decision["structure_policy_reference"] = serde_json::to_value(reference).unwrap();
 
         let resolution = resolve_rev_sfp_entry_policy(
@@ -5676,10 +6124,13 @@ mod rev_sfp_entry_policy_consumer_tests {
         context.level = Some(100.0);
         context.sweep_extreme = Some(101.0);
         context.target_level = Some(95.0);
-        let short = rev_sfp_anchor_exit_percents("bearish", 99.5, &short_attribution, &action).unwrap();
+        let short =
+            rev_sfp_anchor_exit_percents("bearish", 99.5, &short_attribution, &action).unwrap();
         assert!((short.0 - 101.2).abs() < 1e-12);
         assert!((short.1 - 95.0).abs() < 1e-12);
-        assert!(rev_sfp_anchor_exit_percents("bullish", 100.5, &short_attribution, &action).is_none());
+        assert!(
+            rev_sfp_anchor_exit_percents("bullish", 100.5, &short_attribution, &action).is_none()
+        );
 
         let risk_cap = 100.0;
         let round_trip_cost_bps = 8.0;

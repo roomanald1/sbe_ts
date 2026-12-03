@@ -32,10 +32,9 @@ describe('shared operator dashboard components', () => {
     assert.doesNotMatch(html, /overflow:/);
   });
 
-  it('places context and state directly in the scroll body without header framing', () => {
+  it('renders widget content directly without operator header or context framing', () => {
     const html = renderToStaticMarkup(
       createElement(OperatorPanel, {
-        context: 'All exchanges',
         status: createElement(OperatorStatus, {
           tone: 'positive',
           children: 'Reconciled',
@@ -47,10 +46,12 @@ describe('shared operator dashboard components', () => {
 
     assert.doesNotMatch(
       html,
-      /operator-panel__header|operator-panel__title|operator-panel__context/,
+      /operator-panel__header|operator-panel__title|operator-panel__context|All exchanges/,
     );
-    assert.match(html, /class="operator-panel__body"[^>]*>All exchanges/);
-    assert.match(html, /All exchanges/);
+    assert.match(
+      html,
+      /class="operator-panel__body"[^>]*><span class="operator-status"/,
+    );
     assert.match(html, /data-tone="positive"/);
     assert.match(html, /No verified intervals available/);
     assert.match(html, /Last checked 12s ago/);

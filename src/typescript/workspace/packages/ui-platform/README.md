@@ -1,4 +1,4 @@
-TODO 
+TODO
 
 - move ag-grid styles here
 
@@ -13,7 +13,7 @@ as `N/A` when a measurement is unavailable and omit it only when the owning
 widget contract calls for omission.
 
 ```tsx
-<OperatorPanel title="Execution quality" context="All exchanges · 24h">
+<OperatorPanel>
   <OperatorMetricStrip
     metrics={[
       { label: 'Submitted', value: view.submitted },

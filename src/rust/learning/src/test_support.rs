@@ -74,6 +74,31 @@ impl Drop for TestSupportPathCleanup {
     }
 }
 
+/// Start a real Learning Scout coordinator/RSocket receipt service with an
+/// isolated durable receipt DB. This is a harness only: the coordinator and
+/// durable request handler are the production implementations.
+#[cfg(feature = "test-support")]
+pub fn start_test_scout_coordinator(
+    state_path: std::path::PathBuf,
+    address: String,
+    worker_endpoints: &str,
+) -> anyhow::Result<tokio::task::JoinHandle<anyhow::Result<()>>> {
+    let service = crate::ServiceState {
+        state: std::sync::Arc::new(tokio::sync::Mutex::new(crate::LearningState::default())),
+        path: state_path,
+        state_updates: std::sync::Arc::new(tokio::sync::Notify::new()),
+    };
+    let coordinator = crate::scout_coordinator::ScoutCoordinator::new(
+        service,
+        worker_endpoints,
+        axum::Router::new(),
+    )
+    .map_err(anyhow::Error::msg)?;
+    Ok(tokio::spawn(
+        async move { coordinator.serve(address).await },
+    ))
+}
+
 /// Build a versioned, synthetic policy contract for isolated consumer tests.
 /// This does not run or override the production action-certificate validator,
 /// Learning snapshot publisher, or persistence path.
@@ -111,6 +136,7 @@ pub fn test_only_structure_policy_qualification_envelope(
         trend_swing_confirmation_at_ms: None,
         countertrend_close_at_ms: None,
         scout_arm_evidence: None,
+        structure_geometry: None,
     };
     let action = strategy::StructurePolicyAction {
         schema_version: 1,
@@ -894,7 +920,10 @@ pub async fn persisted_certificate_handoff(
         .and_then(Value::as_object_mut)
         .map(|evidence| evidence.values_mut().collect::<Vec<_>>())
         .expect("synthetic Strategy handoff includes walk-forward evidence");
-    assert!(!evidence_values.is_empty(), "synthetic handoff evidence is nonempty");
+    assert!(
+        !evidence_values.is_empty(),
+        "synthetic handoff evidence is nonempty"
+    );
     for evidence in evidence_values {
         let lineage = evidence
             .get_mut("validationLineage")

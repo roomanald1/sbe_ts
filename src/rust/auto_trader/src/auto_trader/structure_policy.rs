@@ -11,18 +11,44 @@ fn valid_structure_policy(policy: &strategy::LearnedStructurePolicy, now_ms: u64
     age_valid
         && strategy::is_autotrader_symbol_allowed(&policy.symbol)
         && Strategy::from_name(&policy.strategy).is_some_and(|kind| !kind.is_legacy_composite())
-        && policy.identity.catalogue_id == "REV-SFP"
+        && matches!(policy.identity.catalogue_id.as_str(), "REV-SFP" | "REV-123")
+        && policy_identity_action_supported(policy)
         && policy.is_publishable()
 }
 
-/// Rehydrates a decision-time absolute REV-SFP anchor only from provenance
+fn policy_identity_action_supported(policy: &strategy::LearnedStructurePolicy) -> bool {
+    let Some(action) = policy.action.as_ref() else {
+        return false;
+    };
+    match policy.identity.catalogue_id.as_str() {
+        "REV-SFP" => {
+            policy.identity.detector_id == "REV-SFP:v1"
+                && policy.identity.detector_version == "REV-SFP:v1"
+                && action.stop_anchor == "sweep_extreme_plus_atr_buffer"
+                && action.target_anchor == "confirmed_opposing_swing"
+                && (0.05..=1.0).contains(&action.stop_buffer_atr)
+        }
+        "REV-123" => {
+            policy.identity.detector_id == "REV-123:v1"
+                && policy.identity.detector_version == "REV-123:v1"
+                && policy.identity.variant_id == "default"
+                && action.stop_anchor == "point1_invalidation"
+                && action.stop_buffer_atr == 0.0
+                && action.target_anchor == "confirmed_opposing_swing"
+        }
+        _ => false,
+    }
+}
+
+/// Rehydrates a decision-time absolute reversal anchor only from provenance
 /// written after exact stored-policy validation. The lifecycle reference and
 /// source geometry must still agree with the recorded selected anchor.
 fn validated_rev_sfp_policy_anchor(position: &TraderPosition, kind: &str) -> Option<f64> {
     let provenance = position.exit_parameter_provenance.as_ref()?;
     let application = provenance.get("structure_policy_application")?;
+    let catalogue_id = application["catalogue_id"].as_str()?;
     if application["status"].as_str() != Some("applied")
-        || application["catalogue_id"].as_str() != Some("REV-SFP")
+        || !matches!(catalogue_id, "REV-SFP" | "REV-123")
     {
         return None;
     }
@@ -38,7 +64,7 @@ fn validated_rev_sfp_policy_anchor(position: &TraderPosition, kind: &str) -> Opt
         return None;
     }
     let attribution = lifecycle.structure_attribution.as_ref()?;
-    if attribution.catalogue_id != "REV-SFP"
+    if attribution.catalogue_id != catalogue_id
         || attribution.detector_id != application["detector_id"].as_str()?
         || attribution.detector_version != application["detector_version"].as_str()?
         || attribution.variant_id != application["variant_id"].as_str()?
@@ -48,9 +74,15 @@ fn validated_rev_sfp_policy_anchor(position: &TraderPosition, kind: &str) -> Opt
         return None;
     }
     let context = attribution.context.as_ref()?;
-    let source_key = match kind {
-        "stop_loss" => "validated_rev_sfp_structure_policy",
-        "take_profit" => "validated_rev_sfp_structure_policy",
+    if catalogue_id == "REV-123"
+        && application["source_structure_geometry"]
+            != serde_json::to_value(context.structure_geometry.as_ref()).ok()?
+    {
+        return None;
+    }
+    let source_key = match (catalogue_id, kind) {
+        ("REV-SFP", "stop_loss" | "take_profit") => "validated_rev_sfp_structure_policy",
+        ("REV-123", "stop_loss" | "take_profit") => "validated_rev_123_structure_policy",
         _ => return None,
     };
     if provenance[kind]["source"].as_str() != Some(source_key) {
@@ -61,6 +93,30 @@ fn validated_rev_sfp_policy_anchor(position: &TraderPosition, kind: &str) -> Opt
         return None;
     }
     let expected = match kind {
+        "stop_loss" if catalogue_id == "REV-123" => {
+            let geometry = context.structure_geometry.as_ref()?;
+            let (Some((t1, p1)), Some((t2, _)), Some((t3, _)), Some(invalidation)) = (
+                geometry.point1,
+                geometry.point2,
+                geometry.point3,
+                geometry.invalidation_level,
+            ) else {
+                return None;
+            };
+            if !(t1 < t2 && t2 < t3)
+                || (p1 - invalidation).abs()
+                    > f64::EPSILON * p1.abs().max(invalidation.abs()).max(1.0) * 8.0
+                || application["stop_anchor"].as_str() != Some("point1_invalidation")
+                || application["stop_buffer_atr"].as_f64() != Some(0.0)
+            {
+                return None;
+            }
+            match (position.quantity > 0.0, context.direction.as_deref()) {
+                (true, Some("bullish")) if invalidation < context.level? => invalidation,
+                (false, Some("bearish")) if invalidation > context.level? => invalidation,
+                _ => return None,
+            }
+        }
         "stop_loss" => {
             let sweep = context.sweep_extreme?;
             let atr = context.atr_at_sweep?;
@@ -160,7 +216,8 @@ pub(super) fn valid_test_only_structure_policy(
         && policy.test_only_token.as_deref() == Some(expected_token)
         && strategy::is_autotrader_symbol_allowed(&policy.symbol)
         && Strategy::from_name(&policy.strategy).is_some_and(|kind| !kind.is_legacy_composite())
-        && policy.identity.catalogue_id == "REV-SFP"
+        && matches!(policy.identity.catalogue_id.as_str(), "REV-SFP" | "REV-123")
+        && policy_identity_action_supported(policy)
         && policy.has_valid_contract()
 }
 

@@ -700,20 +700,28 @@ async fn evaluate_position_exit(
         )
     };
     let stop_loss_percent = position.stop_loss_percent.unwrap_or(stop_loss_percent);
-    let structural_take_profit_percent = validated_rev_sfp_policy_anchor(&position, "take_profit")
-        .map(|target_price| {
-            net_exit_return_fraction(&position, target_price, profit_exit_fee_rate) * 100.0
-        })
-        .filter(|value| value.is_finite());
+    let structural_take_profit = validated_rev_sfp_policy_anchor(&position, "take_profit")
+        .and_then(|target_price| {
+            let source = match position
+                .exit_parameter_provenance
+                .as_ref()
+                .and_then(|provenance| provenance["structure_policy_application"]["catalogue_id"].as_str())
+            {
+                Some("REV-SFP") => "validated_rev_sfp_structure_policy",
+                Some("REV-123") => "validated_rev_123_structure_policy",
+                _ => return None,
+            };
+            let target_percent =
+                net_exit_return_fraction(&position, target_price, profit_exit_fee_rate) * 100.0;
+            target_percent
+                .is_finite()
+                .then_some((target_percent, source))
+        });
     let (fallback_take_profit_percent, fallback_take_profit_source) =
         position_take_profit_candidate(&position, configured_take_profit_percent);
     let (take_profit_percent, take_profit_source, structural_policy_target) =
-        if let Some(target_percent) = structural_take_profit_percent {
-            (
-                target_percent,
-                "validated_rev_sfp_structure_policy",
-                true,
-            )
+        if let Some((target_percent, source)) = structural_take_profit {
+            (target_percent, source, true)
         } else {
             (
                 fallback_take_profit_percent,

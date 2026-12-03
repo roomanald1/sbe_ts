@@ -4,7 +4,7 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-test-support = []
+test-support = ["strategy/test-support"]
 
 [dependencies]
 anyhow = "1.0.104"
@@ -25,6 +25,11 @@ strategy = { path = "../strategy", features = ["live_socket_client"] }
 tokio = { version = "1.53.1", features = ["macros", "net", "rt-multi-thread", "sync", "time"] }
 
 [dev-dependencies]
+
+[[test]]
+name = "scout_durable_ingress_lifecycle"
+path = "tests/scout_durable_ingress_lifecycle.rs"
+required-features = ["test-support"]
 
 
 [[bench]]

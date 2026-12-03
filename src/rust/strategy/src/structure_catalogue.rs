@@ -36,6 +36,7 @@ const SUPPORTED_STRUCTURE_CATALOGUE_IDS: &[&str] = &[
     "REV-OUTSIDE",
     "REV-TWEEZER",
     "REV-SFP",
+    "REV-123",
     "CONT-IB",
     "CONT-BP",
     "CONT-H1H2-L1L2",
@@ -280,6 +281,7 @@ pub fn structure_catalogue_id_for_detector(detector_version: &str) -> Option<&'s
         "REV-OUTSIDE:v1" => "REV-OUTSIDE",
         "REV-TWEEZER:v1" => "REV-TWEEZER",
         "REV-SFP:v1" => "REV-SFP",
+        "REV-123:v1" => "REV-123",
         "CONT-IB:v1" => "CONT-IB",
         "CONT-BP:v1" => "CONT-BP",
         "CONT-H1H2-L1L2:v1" => "CONT-H1H2-L1L2",
@@ -288,6 +290,16 @@ pub fn structure_catalogue_id_for_detector(detector_version: &str) -> Option<&'s
         "CONT-SQUEEZE:v1" => "CONT-SQUEEZE",
         _ => return None,
     })
+}
+
+/// Exact supported producer variant where a detector has an explicit
+/// canonical variant contract. `None` means this registry has no separate
+/// variant constraint for that detector (not that arbitrary IDs are known).
+pub fn structure_catalogue_variant_for_detector(detector_version: &str) -> Option<&'static str> {
+    match detector_version {
+        "REV-123:v1" => Some("default"),
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -309,6 +321,14 @@ mod tests {
         );
         assert_eq!(
             structure_catalogue_capability("REV-SFP"),
+            Some(StructureCatalogueCapability::Supported)
+        );
+        assert_eq!(
+            structure_catalogue_entry("REV-123").map(|entry| entry.family),
+            Some(StructureCatalogueFamily::Reversal)
+        );
+        assert_eq!(
+            structure_catalogue_capability("REV-123"),
             Some(StructureCatalogueCapability::Supported)
         );
         assert_eq!(
@@ -338,6 +358,16 @@ mod tests {
             structure_catalogue_id_for_detector("REV-SFP:v1"),
             Some("REV-SFP")
         );
+        assert_eq!(
+            structure_catalogue_id_for_detector("REV-123:v1"),
+            Some("REV-123")
+        );
+        assert_eq!(structure_catalogue_id_for_detector("REV-123:v2"), None);
+        assert_eq!(
+            structure_catalogue_variant_for_detector("REV-123:v1"),
+            Some("default")
+        );
+        assert_eq!(structure_catalogue_variant_for_detector("REV-123:v2"), None);
         assert_eq!(
             structure_catalogue_id_for_detector("CONT-BP:v1"),
             Some("CONT-BP")

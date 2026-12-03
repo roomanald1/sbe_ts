@@ -23,7 +23,6 @@ export function CapitalAllocationPanel({
   const autonomous = state.capitalAllocation?.model === 'shared_pool';
   return (
     <OperatorPanel
-      context="Paper · shared pool"
       status={
         <OperatorStatus
           tone={state.loading ? 'neutral' : autonomous ? 'positive' : 'warning'}

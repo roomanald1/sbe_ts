@@ -2405,26 +2405,6 @@ function DecisionFunnelPanelContent({
     <div className="operator-decision-funnel">
       <OperatorPanel
         bodyScrollable={false}
-        context={
-          persistedMode ? (
-            <span>
-              Insights audit event population · as of{' '}
-              {persistedAutoTraderFunnel.data
-                ? new Date(
-                    persistedAutoTraderFunnel.data.asOfMs,
-                  ).toLocaleString()
-                : 'unavailable'}
-            </span>
-          ) : (
-            <span>
-              {sourceMode === 'auto_trader'
-                ? `${historyNote} · latest ${asOf}`
-                : scoutDecisionFunnel?.data
-                  ? `Scout coordinator · ${scoutDecisionFunnel.data.coverage.respondedWorkers}/${scoutDecisionFunnel.data.coverage.targetWorkers} workers · refreshed ${new Date(scoutDecisionFunnel.fetchedAtMs ?? nowMs).toLocaleTimeString()}`
-                  : 'Scout durable source · no response yet'}
-            </span>
-          )
-        }
         status={
           sourceMode === 'scout' ? (
             <span

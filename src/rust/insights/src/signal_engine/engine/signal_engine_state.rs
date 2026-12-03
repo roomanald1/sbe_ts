@@ -112,6 +112,16 @@ fn occurrence_parameters(detector: &str) -> BTreeMap<String, f64> {
         add("pivot_right", 2.0);
     } else {
         match detector {
+            "REV-123:v1" => {
+                add("confirmed_pivots", 3.0);
+                add("point1_class_requires_trend_extreme", 1.0);
+                add("point3_class_requires_failed_continuation", 1.0);
+                add("confirmation_close_strictly_beyond_point2", 1.0);
+                add("invalidation_close_beyond_point1", 1.0);
+                add("expiry_bars_after_point3_confirmation", 20.0);
+                add("pivot_left", 2.0);
+                add("pivot_right", 2.0);
+            }
             "REV-2BAR:v1" | "REV-OUTSIDE:v1" => add("bars_required", 2.0),
             "REV-3BAR:v1" => {
                 add("bars_required", 3.0);
@@ -177,6 +187,7 @@ fn catalogue_id_for_detector(detector: &str) -> Option<&'static str> {
         "REV-PIN:v1" => Some("REV-PIN"),
         "REV-OUTSIDE:v1" => Some("REV-OUTSIDE"),
         "REV-TWEEZER:v1" => Some("REV-TWEEZER"),
+        "REV-123:v1" => Some("REV-123"),
         "REV-SFP:v1" => Some("REV-SFP"),
         "CONT-IB:v1" => Some("CONT-IB"),
         "CONT-BP:v1" => Some("CONT-BP"),
@@ -235,8 +246,12 @@ fn valid_structure_identity_checkpoint(checkpoint: &StructureIdentityCheckpoint)
         || checkpoint.watermark > i64::MAX as u64
         || checkpoint.closed_bar_epoch.is_none()
         || checkpoint.closed_bar_cursor.is_none()
-        || checkpoint.closed_bar_epoch.is_some_and(|value| value > i64::MAX as u64)
-        || checkpoint.closed_bar_cursor.is_some_and(|value| value > i64::MAX as u64)
+        || checkpoint
+            .closed_bar_epoch
+            .is_some_and(|value| value > i64::MAX as u64)
+        || checkpoint
+            .closed_bar_cursor
+            .is_some_and(|value| value > i64::MAX as u64)
         || checkpoint.occurrences.len() > 64
     {
         return false;
@@ -291,8 +306,12 @@ fn set_projection_identity(
 impl SignalEngine {
     fn advance_structure_bar_event(&mut self, close_time_ms: u64, close: f64) {
         if self.structure_closed_bar_cursor.is_some() {
-            self.structure_closed_bar_cursor = self.structure_closed_bar_cursor.map(|value| value.saturating_add(1));
-            self.structure_closed_bar_epoch = self.structure_closed_bar_epoch.map(|value| value.saturating_add(1));
+            self.structure_closed_bar_cursor = self
+                .structure_closed_bar_cursor
+                .map(|value| value.saturating_add(1));
+            self.structure_closed_bar_epoch = self
+                .structure_closed_bar_epoch
+                .map(|value| value.saturating_add(1));
         } else if self.structure_identity_checkpoint_ready {
             self.structure_closed_bar_cursor = Some(1);
             self.structure_closed_bar_epoch = Some(1);
@@ -352,11 +371,17 @@ impl SignalEngine {
         reversals: &mut [StructureReversalProjection],
         continuations: &mut [StructureContinuationProjection],
     ) {
-        for projection in reversals.iter_mut().filter(|p| p.detector_id == "REV-SFP:v1") {
+        for projection in reversals
+            .iter_mut()
+            .filter(|p| p.detector_id == "REV-SFP:v1")
+        {
             projection.terminal_disposition = None;
             if projection.result != "no_match"
                 || projection.availability != "available"
-                || matches!(projection.market_stream_status.as_str(), "gap" | "out_of_order" | "restarted" | "stale")
+                || matches!(
+                    projection.market_stream_status.as_str(),
+                    "gap" | "out_of_order" | "restarted" | "stale"
+                )
                 || projection.gap_count != 0
                 || projection.rejected_out_of_order != 0
             {
@@ -366,17 +391,44 @@ impl SignalEngine {
                 self.structure_closed_bar_cursor,
                 self.structure_closed_bar_epoch,
                 projection.observed_at_ms,
-            ) else { continue };
+            ) else {
+                continue;
+            };
             let Some(identity) = self.structure_occurrence_identities.get_mut("REV-SFP:v1") else {
                 continue;
             };
-            let reason = match (identity.sfp_direction.as_deref(), identity.sfp_sweep_extreme) {
-                (Some("bearish"), Some(extreme)) if self.structure_last_closed_close.is_some_and(|close| close > extreme) => Some(TerminalStructureReason::Invalidated),
-                (Some("bullish"), Some(extreme)) if self.structure_last_closed_close.is_some_and(|close| close < extreme) => Some(TerminalStructureReason::Invalidated),
+            let reason = match (
+                identity.sfp_direction.as_deref(),
+                identity.sfp_sweep_extreme,
+            ) {
+                (Some("bearish"), Some(extreme))
+                    if self
+                        .structure_last_closed_close
+                        .is_some_and(|close| close > extreme) =>
+                {
+                    Some(TerminalStructureReason::Invalidated)
+                }
+                (Some("bullish"), Some(extreme))
+                    if self
+                        .structure_last_closed_close
+                        .is_some_and(|close| close < extreme) =>
+                {
+                    Some(TerminalStructureReason::Invalidated)
+                }
                 _ => None,
-            }.or_else(|| identity.sfp_expiry_at_ms.filter(|expiry| source_time >= *expiry).map(|_| TerminalStructureReason::Expired));
+            }
+            .or_else(|| {
+                identity
+                    .sfp_expiry_at_ms
+                    .filter(|expiry| source_time >= *expiry)
+                    .map(|_| TerminalStructureReason::Expired)
+            });
             if let Some(reason) = reason {
-                projection.result = match reason { TerminalStructureReason::Invalidated => "terminal_invalidated", TerminalStructureReason::Expired => "terminal_expired" }.to_owned();
+                projection.result = match reason {
+                    TerminalStructureReason::Invalidated => "terminal_invalidated",
+                    TerminalStructureReason::Expired => "terminal_expired",
+                }
+                .to_owned();
                 projection.terminal_disposition = Some(TerminalStructureDisposition {
                     reason,
                     detector_id: "REV-SFP:v1".to_owned(),
@@ -465,15 +517,22 @@ impl SignalEngine {
                 }
             }
         }
-        for projection in reversals.iter().filter(|p| p.detector_id == "REV-SFP:v1" && p.result == "match") {
+        for projection in reversals
+            .iter()
+            .filter(|p| p.detector_id == "REV-SFP:v1" && p.result == "match")
+        {
             if let Some(identity) = self.structure_occurrence_identities.get_mut("REV-SFP:v1") {
                 identity.sfp_direction = projection.direction.clone();
                 identity.sfp_sweep_extreme = projection.sweep_extreme;
                 identity.sfp_expiry_at_ms = projection.expiry_at_ms;
             }
         }
-        for projection in reversals.iter().filter(|p| p.terminal_disposition.is_some()) {
-            self.structure_occurrence_identities.remove(&projection.detector_id);
+        for projection in reversals
+            .iter()
+            .filter(|p| p.terminal_disposition.is_some())
+        {
+            self.structure_occurrence_identities
+                .remove(&projection.detector_id);
         }
         // Never let a malformed checkpoint or future detector expansion grow state unbounded.
         while self.structure_occurrence_identities.len() > 64 {
@@ -668,7 +727,7 @@ impl SignalEngine {
             Some(false) | None => "unknown",
         }
         .to_owned();
-        let reversals: Vec<StructureReversalProjection> = snapshot
+        let mut reversals: Vec<StructureReversalProjection> = snapshot
             .candle_reversals
             .into_iter()
             .map(|a| {
@@ -722,6 +781,7 @@ impl SignalEngine {
                     confirmed_at_ms: None,
                     expiry_at_ms: None,
                     confirmation_bars: None,
+                    geometry: None,
                     opportunity_cluster_id: None,
                     catalogue_id: None,
                     opportunity_identity_version: None,
@@ -786,6 +846,7 @@ impl SignalEngine {
                 confirmed_at_ms: expose_geometry.then_some(a.confirmed_at_ms).flatten(),
                 expiry_at_ms: expose_geometry.then_some(a.expiry_at_ms).flatten(),
                 confirmation_bars: expose_geometry.then_some(a.confirmation_bars).flatten(),
+                geometry: None,
                 opportunity_cluster_id: None,
                 catalogue_id: None,
                 opportunity_identity_version: None,
@@ -869,6 +930,71 @@ impl SignalEngine {
                 }
             })
             .collect();
+        let a = &snapshot.reversal_123;
+        let (result, direction, own_availability) = if force_unavailable {
+            (
+                "unavailable",
+                None,
+                self.structure_input_availability
+                    .unwrap_or(crate::market_structure::Availability::WarmingUp),
+            )
+        } else {
+            match a.result {
+                ReversalResult::Unavailable(status) => ("unavailable", None, status),
+                ReversalResult::NoMatch => ("no_match", None, availability),
+                ReversalResult::Match => (
+                    "match",
+                    a.direction.map(|d| match d {
+                        crate::market_structure::ReversalDirection::Bullish => "bullish".to_owned(),
+                        crate::market_structure::ReversalDirection::Bearish => "bearish".to_owned(),
+                    }),
+                    availability,
+                ),
+            }
+        };
+        reversals.push(StructureReversalProjection {
+            detector_id: a.detector_id.to_owned(),
+            result: result.to_owned(),
+            direction,
+            timeframe_ms: 60_000,
+            availability: structure_availability_label(own_availability).to_owned(),
+            market_stream_status: market_stream_status.clone(),
+            volume_status: volume_status.clone(),
+            gap_count: snapshot.status.gap_count,
+            rejected_out_of_order: snapshot.status.rejected_out_of_order,
+            restart_generation: snapshot
+                .status
+                .restart_generation
+                .saturating_add(self.structure_reset_generation),
+            observed_at_ms: a.observed_at_ms,
+            level: (!force_unavailable)
+                .then_some(a.point2)
+                .flatten()
+                .map(|(_, price)| price),
+            sweep_extreme: None,
+            target_level: (!force_unavailable).then_some(a.target_level).flatten(),
+            atr_at_sweep: None,
+            penetration_atr: None,
+            occurred_at_ms: (!force_unavailable).then_some(a.occurred_at_ms).flatten(),
+            detected_at_ms: (!force_unavailable).then_some(a.detected_at_ms).flatten(),
+            confirmed_at_ms: (!force_unavailable).then_some(a.confirmed_at_ms).flatten(),
+            expiry_at_ms: (!force_unavailable).then_some(a.expiry_at_ms).flatten(),
+            confirmation_bars: None,
+            geometry: (!force_unavailable).then(|| StructureReversalGeometry {
+                point1: a.point1,
+                point2: a.point2,
+                point3: a.point3,
+                invalidation_level: a.invalidation_level,
+            }),
+            opportunity_cluster_id: None,
+            catalogue_id: None,
+            opportunity_identity_version: None,
+            detector_version: None,
+            variant_id: None,
+            parameters_sha256: None,
+            parameters: None,
+            terminal_disposition: None,
+        });
         self.apply_structure_identities(&mut reversals, &mut continuations);
         (reversals, continuations)
     }
@@ -1548,8 +1674,9 @@ fn structure_market_stream_label(
 #[cfg(test)]
 mod live_bar_tests {
     use super::{
-        mint_structure_occurrence_identity, ResearchSetupDetails, SignalEngine, StructureContinuationProjection,
+        ResearchSetupDetails, SignalEngine, StructureContinuationProjection,
         StructureIdentityCheckpoint, StructureReversalProjection,
+        mint_structure_occurrence_identity,
     };
 
     fn reversal(result: &str) -> StructureReversalProjection {
@@ -1593,10 +1720,7 @@ mod live_bar_tests {
         }
     }
 
-    fn sfp_identity(
-        cluster_id: &str,
-        expiry_at_ms: u64,
-    ) -> super::StructureOccurrenceIdentity {
+    fn sfp_identity(cluster_id: &str, expiry_at_ms: u64) -> super::StructureOccurrenceIdentity {
         let mut identity = mint_structure_occurrence_identity("REV-SFP:v1")
             .expect("REV-SFP has a source identity");
         identity.opportunity_cluster_id = cluster_id.to_owned();
@@ -1617,9 +1741,79 @@ mod live_bar_tests {
         }
     }
 
-    fn sfp_checkpoint(
-        identity: super::StructureOccurrenceIdentity,
-    ) -> StructureIdentityCheckpoint {
+    #[test]
+    fn rev123_uses_canonical_detector_and_versioned_parameter_identity() {
+        let identity = mint_structure_occurrence_identity("REV-123:v1")
+            .expect("REV-123 has a stable registered detector identity");
+        assert_eq!(identity.catalogue_id, "REV-123");
+        assert_eq!(identity.detector_version, "REV-123:v1");
+        assert_eq!(identity.variant_id, "default");
+        assert_eq!(
+            identity
+                .parameters
+                .get("expiry_bars_after_point3_confirmation"),
+            Some(&20.0)
+        );
+        assert_eq!(identity.parameters_sha256.len(), 64);
+    }
+
+    #[test]
+    fn rev123_match_projects_exact_source_identity_and_shared_point_geometry() {
+        let mut engine = SignalEngine::default();
+        engine.structure_identity_checkpoint_ready = true;
+        engine
+            .structure_occurrence_armed
+            .insert("REV-123:v1".to_owned());
+        let mut reversals = vec![StructureReversalProjection {
+            detector_id: "REV-123:v1".to_owned(),
+            result: "match".to_owned(),
+            direction: Some("bullish".to_owned()),
+            timeframe_ms: 60_000,
+            availability: "available".to_owned(),
+            market_stream_status: "continuous".to_owned(),
+            observed_at_ms: Some(600_000),
+            level: Some(105.0),
+            occurred_at_ms: Some(120_000),
+            detected_at_ms: Some(360_000),
+            confirmed_at_ms: Some(599_999),
+            expiry_at_ms: Some(1_560_000),
+            geometry: Some(crate::signals::StructureReversalGeometry {
+                point1: Some((120_000, 90.0)),
+                point2: Some((240_000, 105.0)),
+                point3: Some((360_000, 96.0)),
+                invalidation_level: Some(90.0),
+            }),
+            ..Default::default()
+        }];
+        engine.apply_structure_identities(&mut reversals, &mut []);
+        let projection = &reversals[0];
+        assert_eq!(projection.catalogue_id.as_deref(), Some("REV-123"));
+        assert_eq!(projection.detector_version.as_deref(), Some("REV-123:v1"));
+        assert_eq!(projection.variant_id.as_deref(), Some("default"));
+        assert_eq!(projection.opportunity_identity_version, Some(1));
+        assert_eq!(
+            projection.parameters.as_ref().unwrap()["expiry_bars_after_point3_confirmation"],
+            20.0
+        );
+        assert_eq!(
+            projection.geometry.as_ref().unwrap().point1,
+            Some((120_000, 90.0))
+        );
+        assert_eq!(
+            projection.geometry.as_ref().unwrap().point2,
+            Some((240_000, 105.0))
+        );
+        assert_eq!(
+            projection.geometry.as_ref().unwrap().point3,
+            Some((360_000, 96.0))
+        );
+        assert_eq!(
+            projection.geometry.as_ref().unwrap().invalidation_level,
+            Some(90.0)
+        );
+    }
+
+    fn sfp_checkpoint(identity: super::StructureOccurrenceIdentity) -> StructureIdentityCheckpoint {
         StructureIdentityCheckpoint {
             version: 1,
             symbol: "BTC-USDT".to_owned(),
@@ -1650,31 +1844,40 @@ mod live_bar_tests {
             .as_ref()
             .expect("closed close beyond sweep extreme invalidates the exact SFP");
         assert_eq!(reversals[0].result, "terminal_invalidated");
-        assert_eq!(
-            terminal.reason,
-            super::TerminalStructureReason::Invalidated
-        );
+        assert_eq!(terminal.reason, super::TerminalStructureReason::Invalidated);
         assert_eq!(terminal.opportunity_cluster_id, cluster_id);
         assert_eq!(terminal.source_time_ms, 119_999);
         assert_eq!((terminal.event_epoch, terminal.cursor), (8, 21));
-        assert_eq!(reversals[0].opportunity_cluster_id.as_deref(), Some(cluster_id));
+        assert_eq!(
+            reversals[0].opportunity_cluster_id.as_deref(),
+            Some(cluster_id)
+        );
 
         let checkpoint = engine.structure_identity_checkpoint("BTC-USDT");
         assert_eq!(
             (checkpoint.closed_bar_epoch, checkpoint.closed_bar_cursor),
             (Some(8), Some(21))
         );
-        assert!(checkpoint.occurrences.is_empty(), "terminal identity is consumed once");
+        assert!(
+            checkpoint.occurrences.is_empty(),
+            "terminal identity is consumed once"
+        );
         let mut restarted = SignalEngine::default();
         restarted.restore_structure_identity_checkpoint("BTC-USDT", Some(checkpoint));
         assert_eq!(
-            (restarted.structure_closed_bar_epoch, restarted.structure_closed_bar_cursor),
+            (
+                restarted.structure_closed_bar_epoch,
+                restarted.structure_closed_bar_cursor
+            ),
             (Some(8), Some(21))
         );
         restarted.ingest_structure_trade(180_000, 104.0, 1.0, true, Some("third"));
         restarted.ingest_structure_trade(240_000, 103.0, 1.0, true, Some("fourth"));
         assert_eq!(
-            (restarted.structure_closed_bar_epoch, restarted.structure_closed_bar_cursor),
+            (
+                restarted.structure_closed_bar_epoch,
+                restarted.structure_closed_bar_cursor
+            ),
             (Some(9), Some(22))
         );
     }
@@ -1699,10 +1902,7 @@ mod live_bar_tests {
             .as_ref()
             .expect("expiry boundary is inclusive");
         assert_eq!(reversals[0].result, "terminal_expired");
-        assert_eq!(
-            terminal.reason,
-            super::TerminalStructureReason::Expired
-        );
+        assert_eq!(terminal.reason, super::TerminalStructureReason::Expired);
         assert_eq!(terminal.opportunity_cluster_id, cluster_id);
         assert_eq!(terminal.source_time_ms, 119_999);
         assert_eq!((terminal.event_epoch, terminal.cursor), (8, 21));
@@ -1784,8 +1984,14 @@ mod live_bar_tests {
         let first_reversal = reversals[0].opportunity_cluster_id.clone().unwrap();
         let first_continuation = continuations[0].opportunity_cluster_id.clone().unwrap();
         assert_eq!(continuations[0].catalogue_id.as_deref(), Some("CONT-BP"));
-        assert_eq!(continuations[0].detector_version.as_deref(), Some("CONT-BP:v1"));
-        assert_eq!(continuations[0].parameters.as_ref().unwrap()["lookback_bars"], 20.0);
+        assert_eq!(
+            continuations[0].detector_version.as_deref(),
+            Some("CONT-BP:v1")
+        );
+        assert_eq!(
+            continuations[0].parameters.as_ref().unwrap()["lookback_bars"],
+            20.0
+        );
         engine.apply_structure_identities(&mut reversals, &mut continuations);
         assert_eq!(
             reversals[0].opportunity_cluster_id.as_deref(),
@@ -1843,7 +2049,10 @@ mod live_bar_tests {
         assert_eq!(identity.parameters["confirmed_trend_swings"], 4.0);
         assert_eq!(identity.parameters["maximum_attempts"], 2.0);
         assert_eq!(identity.parameters["recent_window_bars"], 12.0);
-        assert_eq!(identity.parameters["strict_close_beyond_prior_extreme"], 1.0);
+        assert_eq!(
+            identity.parameters["strict_close_beyond_prior_extreme"],
+            1.0
+        );
     }
 
     #[test]
@@ -1902,7 +2111,7 @@ mod live_bar_tests {
                 .all(|assessment| assessment.observed_at_ms == Some(59_999))
         );
         let signal = engine.snapshot("BTC-USDT", 60_000).unwrap();
-        assert_eq!(signal.candle_reversals.len(), 7);
+        assert_eq!(signal.candle_reversals.len(), 8);
         assert_eq!(signal.candle_reversals[0].timeframe_ms, 60_000);
         assert_eq!(
             signal.candle_reversals[0].observed_at_ms,
@@ -2099,13 +2308,22 @@ mod live_bar_tests {
         assert_eq!(breakout_pullback.breakout_at_ms, Some(20 * 60_000 + 59_999));
         assert_eq!(breakout_pullback.retest_at_ms, Some(observed_at_ms));
         assert_eq!(breakout_pullback.retest_tolerance_atr, Some(0.25));
-        assert!(breakout_pullback.atr_at_breakout.is_some_and(|atr| atr > 0.0));
-        assert!(breakout_pullback
-            .opportunity_cluster_id
-            .as_deref()
-            .is_some_and(|cluster| cluster.starts_with("op1-") && cluster.len() == 36));
+        assert!(
+            breakout_pullback
+                .atr_at_breakout
+                .is_some_and(|atr| atr > 0.0)
+        );
+        assert!(
+            breakout_pullback
+                .opportunity_cluster_id
+                .as_deref()
+                .is_some_and(|cluster| cluster.starts_with("op1-") && cluster.len() == 36)
+        );
         assert_eq!(breakout_pullback.catalogue_id.as_deref(), Some("CONT-BP"));
-        assert_eq!(breakout_pullback.detector_version.as_deref(), Some("CONT-BP:v1"));
+        assert_eq!(
+            breakout_pullback.detector_version.as_deref(),
+            Some("CONT-BP:v1")
+        );
         assert_eq!(
             breakout_pullback.parameters.as_ref().unwrap()["lookback_bars"],
             20.0
@@ -2185,10 +2403,14 @@ mod live_bar_tests {
         engine.on_trade(20 * 60_000, 10.0, 1.0, true, Some(final_trade_id));
         assert_eq!(engine.structure_clean_bars_since_reset, 16);
         let (after_recovery, _) = engine.structure_projection(20 * 60_000);
+        // The source stream has recovered; REV-123 can still be individually
+        // warming up because these flat candles have not supplied three pivots.
         assert!(
             after_recovery
                 .iter()
-                .all(|assessment| assessment.result != "unavailable")
+                .all(|assessment| assessment.result != "unavailable"
+                    || (assessment.detector_id == "REV-123:v1"
+                        && assessment.availability == "warming_up"))
         );
         assert_eq!(after_recovery[0].restart_generation, 2);
     }

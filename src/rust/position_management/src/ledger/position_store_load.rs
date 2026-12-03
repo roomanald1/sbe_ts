@@ -867,8 +867,14 @@ struct ActionArmPortfolioIntervalV1 {
     assignment_ids: Vec<String>,
     symbol: String,
     strategy: String,
+    /// Exact catalogue identity from the source action assignment. Empty on
+    /// legacy rows, which Learning treats as non-matching evidence.
+    #[serde(default)]
+    catalogue_id: String,
     detector_id: String,
     detector_version: String,
+    #[serde(default)]
+    variant_id: String,
     parameter_digest: String,
     context_hash: String,
     direction: Option<String>,
@@ -976,10 +982,7 @@ struct ActionDailyPortfolioReturnV1 {
     blockers: Vec<String>,
 }
 
-fn action_arm_authorized_capital(
-    trades: &[&PositionTrade],
-    as_of_utc_ms: u64,
-) -> Option<f64> {
+fn action_arm_authorized_capital(trades: &[&PositionTrade], as_of_utc_ms: u64) -> Option<f64> {
     let mut authorized_capital: Option<f64> = None;
     for trade in trades {
         let Some(lineage) = trade.action_arm_lineage.as_ref() else {
@@ -1072,16 +1075,25 @@ fn action_arm_cash_balances_by_currency(
         {
             return None;
         }
-        for leg in evidence.cash_legs.iter().filter(|leg| leg.kind != "base_asset") {
+        for leg in evidence
+            .cash_legs
+            .iter()
+            .filter(|leg| leg.kind != "base_asset")
+        {
             if !leg.amount.is_finite() || leg.currency.trim().is_empty() {
                 return None;
             }
-            *balances.entry(leg.currency.to_ascii_uppercase()).or_default() += leg.amount;
+            *balances
+                .entry(leg.currency.to_ascii_uppercase())
+                .or_default() += leg.amount;
         }
     }
     let authorized_capital = action_arm_authorized_capital(trades, as_of_utc_ms)?;
     *balances.entry("USD".to_owned()).or_default() += authorized_capital;
-    balances.values().all(|amount| amount.is_finite()).then_some(balances)
+    balances
+        .values()
+        .all(|amount| amount.is_finite())
+        .then_some(balances)
 }
 
 fn action_cash_balances_usd(
@@ -1257,14 +1269,22 @@ fn build_action_scoped_portfolio_evidence(
             if let Some(id) = trade.fill_id.as_ref().filter(|id| !id.trim().is_empty()) {
                 source_record_ids.insert(id.clone());
             }
-        } else if trade.fill_id.as_ref().is_some_and(|id| !source_record_ids.contains(id)) {
+        } else if trade
+            .fill_id
+            .as_ref()
+            .is_some_and(|id| !source_record_ids.contains(id))
+        {
             source_record_ids_truncated = true;
         }
         if source_record_ids.len() < MAX_SOURCE_RECORD_IDS {
             if let Some(id) = trade.paper_exchange_execution_id.as_ref() {
                 source_record_ids.insert(id.clone());
             }
-        } else if trade.paper_exchange_execution_id.as_ref().is_some_and(|id| !source_record_ids.contains(id)) {
+        } else if trade
+            .paper_exchange_execution_id
+            .as_ref()
+            .is_some_and(|id| !source_record_ids.contains(id))
+        {
             source_record_ids_truncated = true;
         }
         let key = (
@@ -1278,9 +1298,12 @@ fn build_action_scoped_portfolio_evidence(
     }
     if attributed_fill_count == 0 {
         blockers.push("action_arm_lineage_missing_from_existing_pm_fill_rows".to_owned());
-        blockers.push("action_assignment_nonfill_abstention_and_flat_census_unavailable".to_owned());
+        blockers
+            .push("action_assignment_nonfill_abstention_and_flat_census_unavailable".to_owned());
     } else if attributed_fill_count < trades.len() {
-        blockers.push("action_assignment_census_contains_unattributed_legacy_or_other_fills".to_owned());
+        blockers.push(
+            "action_assignment_census_contains_unattributed_legacy_or_other_fills".to_owned(),
+        );
     }
 
     if comparisons.len() > MAX_ACTION_COMPARISONS {
@@ -1307,9 +1330,11 @@ fn build_action_scoped_portfolio_evidence(
             for reason in lineage.completeness_blockers(action_fill_timestamp_utc_ms(trade)) {
                 comparison_blockers.push(reason);
             }
-            if trade.action_arm_lineage.as_ref().is_some_and(|lineage| {
-                lineage.symbol != trade.symbol
-            }) {
+            if trade
+                .action_arm_lineage
+                .as_ref()
+                .is_some_and(|lineage| lineage.symbol != trade.symbol)
+            {
                 comparison_blockers.push("action_arm_lineage_symbol_mismatch".to_owned());
             }
         }
@@ -1359,8 +1384,10 @@ fn build_action_scoped_portfolio_evidence(
                     || lineage.arm_role != role
                     || lineage.symbol != first.symbol
                     || lineage.strategy != first.strategy
+                    || lineage.catalogue_id != first.catalogue_id
                     || lineage.detector_id != first.detector_id
                     || lineage.detector_version != first.detector_version
+                    || lineage.variant_id != first.variant_id
                     || lineage.parameter_digest != first.parameter_digest
                     || lineage.context_hash != first.context_hash
                     || lineage.direction != first.direction
@@ -1386,18 +1413,26 @@ fn build_action_scoped_portfolio_evidence(
                     interval_open_quantity += signed_quantity;
                 }
                 let reconciled = trade.paper_exchange_source_complete == Some(true)
-                    && trade.paper_exchange_source_epoch.as_deref().is_some_and(|v| !v.is_empty())
+                    && trade
+                        .paper_exchange_source_epoch
+                        .as_deref()
+                        .is_some_and(|v| !v.is_empty())
                     && trade.paper_exchange_source_cursor.is_some_and(|v| v > 0)
-                    && trade.paper_exchange_execution_id.as_deref().is_some_and(|v| !v.is_empty());
+                    && trade
+                        .paper_exchange_execution_id
+                        .as_deref()
+                        .is_some_and(|v| !v.is_empty());
                 reconciled_fill_count += usize::from(reconciled);
-                known_fee_count += usize::from(trade.fee_known && !trade.fee_currency.trim().is_empty());
+                known_fee_count +=
+                    usize::from(trade.fee_known && !trade.fee_currency.trim().is_empty());
                 let paper_fee_matches = trade.fee_known
-                    && trade.paper_exchange_fee_amount.is_some_and(|fee| {
-                        fee.is_finite() && (fee - trade.fee).abs() <= 1e-8
-                    })
-                    && trade.paper_exchange_fee_currency.as_deref().is_some_and(|currency| {
-                        currency.eq_ignore_ascii_case(&trade.fee_currency)
-                    });
+                    && trade
+                        .paper_exchange_fee_amount
+                        .is_some_and(|fee| fee.is_finite() && (fee - trade.fee).abs() <= 1e-8)
+                    && trade
+                        .paper_exchange_fee_currency
+                        .as_deref()
+                        .is_some_and(|currency| currency.eq_ignore_ascii_case(&trade.fee_currency));
                 paper_exchange_fee_match_count += usize::from(paper_fee_matches);
                 let action_cashflow = trade.action_fill_cashflow_evidence.as_ref();
                 let action_cashflow_eligible = action_cashflow.is_some_and(|evidence| {
@@ -1453,27 +1488,40 @@ fn build_action_scoped_portfolio_evidence(
                 action_cashflow_complete_count += usize::from(action_cashflow_eligible);
                 if evidence_rows.len() < MAX_FILL_EVIDENCE_PER_ARM {
                     evidence_rows.push(ActionArmFillEvidenceV1 {
-                    fill_id: trade.fill_id.clone(),
-                    pm_ingested_at_utc_ms: trade.timestamp,
-                    paper_exchange_recorded_at_utc_ms: trade.paper_exchange_recorded_at_utc_ms,
-                    timestamp_utc_ms: fill_timestamp_utc_ms,
-                    side: if matches!(&trade.side, TradeSide::Buy) { "buy" } else { "sell" }.to_owned(),
-                    quantity: trade.quantity,
-                    execution_price: trade.execution_price,
-                    fee: trade.fee_known.then_some(trade.fee),
-                    fee_currency: trade.fee_known.then(|| trade.fee_currency.clone()),
-                    paper_exchange_fee_amount: trade.paper_exchange_fee_amount,
-                    paper_exchange_fee_currency: trade.paper_exchange_fee_currency.clone(),
-                    paper_exchange_fee_schedule_id: trade.paper_exchange_fee_schedule_id.clone(),
-                    paper_exchange_fee_schedule_version: trade.paper_exchange_fee_schedule_version.clone(),
-                    slippage: trade.slippage,
-                    slippage_bps: trade.slippage_bps,
-                    paper_exchange_source_epoch: trade.paper_exchange_source_epoch.clone(),
-                    paper_exchange_source_cursor: trade.paper_exchange_source_cursor,
-                    paper_exchange_execution_id: trade.paper_exchange_execution_id.clone(),
-                    paper_exchange_source_match_complete: reconciled,
-                    paper_exchange_settled_receipt_available: trade.paper_exchange_settled_execution_evidence.is_some(),
-                        settled_execution_evidence: trade.paper_exchange_settled_execution_evidence.clone(),
+                        fill_id: trade.fill_id.clone(),
+                        pm_ingested_at_utc_ms: trade.timestamp,
+                        paper_exchange_recorded_at_utc_ms: trade.paper_exchange_recorded_at_utc_ms,
+                        timestamp_utc_ms: fill_timestamp_utc_ms,
+                        side: if matches!(&trade.side, TradeSide::Buy) {
+                            "buy"
+                        } else {
+                            "sell"
+                        }
+                        .to_owned(),
+                        quantity: trade.quantity,
+                        execution_price: trade.execution_price,
+                        fee: trade.fee_known.then_some(trade.fee),
+                        fee_currency: trade.fee_known.then(|| trade.fee_currency.clone()),
+                        paper_exchange_fee_amount: trade.paper_exchange_fee_amount,
+                        paper_exchange_fee_currency: trade.paper_exchange_fee_currency.clone(),
+                        paper_exchange_fee_schedule_id: trade
+                            .paper_exchange_fee_schedule_id
+                            .clone(),
+                        paper_exchange_fee_schedule_version: trade
+                            .paper_exchange_fee_schedule_version
+                            .clone(),
+                        slippage: trade.slippage,
+                        slippage_bps: trade.slippage_bps,
+                        paper_exchange_source_epoch: trade.paper_exchange_source_epoch.clone(),
+                        paper_exchange_source_cursor: trade.paper_exchange_source_cursor,
+                        paper_exchange_execution_id: trade.paper_exchange_execution_id.clone(),
+                        paper_exchange_source_match_complete: reconciled,
+                        paper_exchange_settled_receipt_available: trade
+                            .paper_exchange_settled_execution_evidence
+                            .is_some(),
+                        settled_execution_evidence: trade
+                            .paper_exchange_settled_execution_evidence
+                            .clone(),
                         action_fill_cashflow_evidence: action_cashflow.cloned(),
                     });
                 }
@@ -1502,21 +1550,18 @@ fn build_action_scoped_portfolio_evidence(
                         && arm.strategy == first.strategy
                         && arm.detector_id == first.detector_id
                 });
-            let opening_capital = action_arm_authorized_capital(
-                &arm_trades,
-                interval_start_utc_ms.unwrap_or(0),
-            );
+            let opening_capital =
+                action_arm_authorized_capital(&arm_trades, interval_start_utc_ms.unwrap_or(0));
             let closing_capital = action_arm_authorized_capital(&arm_trades, interval_end_utc_ms);
-            let opening_cashflow = interval_start_utc_ms
-                .map(|start| action_arm_cashflow_usd(&arm_trades, start));
+            let opening_cashflow =
+                interval_start_utc_ms.map(|start| action_arm_cashflow_usd(&arm_trades, start));
             let closing_cashflow = action_arm_cashflow_usd(&arm_trades, interval_end_utc_ms);
             let opening_quantity = interval_start_utc_ms
                 .map(|start| action_arm_signed_quantity(&arm_trades, start))
                 .unwrap_or_default();
             let closing_quantity = action_arm_signed_quantity(&arm_trades, interval_end_utc_ms);
-            let pre_interval_fills_exist = interval_start_utc_ms.is_some_and(|start| {
-                arm_trades.iter().any(|trade| trade.timestamp < start)
-            });
+            let pre_interval_fills_exist = interval_start_utc_ms
+                .is_some_and(|start| arm_trades.iter().any(|trade| trade.timestamp < start));
             let opening_cash_balances_by_currency = if let Some(previous) = previous_arm {
                 Some(previous.cash_balances_by_currency.clone())
             } else if pre_interval_fills_exist {
@@ -1528,8 +1573,8 @@ fn build_action_scoped_portfolio_evidence(
             let opening_cash_usd = if let Some(previous) = previous_arm {
                 (previous.complete
                     && previous.interval_end_utc_ms <= interval_start_utc_ms.unwrap_or_default())
-                    .then_some(previous.closing_cash_usd)
-                    .flatten()
+                .then_some(previous.closing_cash_usd)
+                .flatten()
             } else if !pre_interval_fills_exist {
                 opening_capital
             } else {
@@ -1562,7 +1607,9 @@ fn build_action_scoped_portfolio_evidence(
                     .filter(|arm| arm.interval_end_utc_ms <= start)
                     .and_then(|arm| arm.position_mark_evidence.clone())
                     .or_else(|| {
-                        (opening_quantity.abs() <= EPSILON).then_some(None).flatten()
+                        (opening_quantity.abs() <= EPSILON)
+                            .then_some(None)
+                            .flatten()
                     })
             });
             let closing_mark = action_position_mark_evidence(
@@ -1593,7 +1640,8 @@ fn build_action_scoped_portfolio_evidence(
                 .filter(|value| value.is_finite());
             let period_return_denominator = opening_equity_usd
                 .filter(|value| value.is_finite() && *value > 0.0)
-                .or(assigned_capital_during_interval.filter(|value| value.is_finite() && *value > 0.0));
+                .or(assigned_capital_during_interval
+                    .filter(|value| value.is_finite() && *value > 0.0));
             let portfolio_return_percent = period_net_pnl_usd
                 .zip(period_return_denominator)
                 .map(|(pnl, capital)| pnl / capital * 100.0)
@@ -1603,10 +1651,8 @@ fn build_action_scoped_portfolio_evidence(
                 .filter(|arm| arm.daily_start_utc_ms == Some(day_start_utc_ms))
                 .and_then(|arm| arm.daily_start_equity_usd);
             let daily_start_equity_usd = previous_daily_start.or(opening_equity_usd);
-            let daily_open_capital = action_arm_authorized_capital(
-                &arm_trades,
-                day_start_utc_ms.saturating_sub(1),
-            );
+            let daily_open_capital =
+                action_arm_authorized_capital(&arm_trades, day_start_utc_ms.saturating_sub(1));
             let daily_capital_contributions = match (daily_open_capital, closing_capital) {
                 (Some(opening), Some(closing)) if opening <= EPSILON => closing,
                 (Some(_), Some(_)) => 0.0,
@@ -1657,7 +1703,10 @@ fn build_action_scoped_portfolio_evidence(
                     }
                     if let Some(evidence) = trade.action_fill_cashflow_evidence.as_ref() {
                         daily_source_ids.extend(
-                            evidence.fx_marks.iter().map(|mark| mark.source_record_id.clone()),
+                            evidence
+                                .fx_marks
+                                .iter()
+                                .map(|mark| mark.source_record_id.clone()),
                         );
                     }
                 }
@@ -1713,7 +1762,8 @@ fn build_action_scoped_portfolio_evidence(
                 arm_blockers.push("fill_fee_or_fee_currency_unknown".to_owned());
             }
             if paper_exchange_fee_match_count != fill_count {
-                arm_blockers.push("pm_fee_not_exactly_matched_to_paper_exchange_fee_evidence".to_owned());
+                arm_blockers
+                    .push("pm_fee_not_exactly_matched_to_paper_exchange_fee_evidence".to_owned());
             }
             if action_cashflow_complete_count != fill_count {
                 arm_blockers.push("action_fill_cashflow_or_point_in_time_fx_incomplete".to_owned());
@@ -1731,7 +1781,10 @@ fn build_action_scoped_portfolio_evidence(
                 }
                 if let Some(evidence) = row.action_fill_cashflow_evidence.as_ref() {
                     arm_record_ids.extend(
-                        evidence.fx_marks.iter().map(|mark| mark.source_record_id.clone()),
+                        evidence
+                            .fx_marks
+                            .iter()
+                            .map(|mark| mark.source_record_id.clone()),
                     );
                 }
             }
@@ -1771,7 +1824,8 @@ fn build_action_scoped_portfolio_evidence(
                             .is_none_or(|quantity| quantity.abs() <= EPSILON)
                             || arm.position_mark_evidence.as_ref().is_some_and(|mark| {
                                 mark.source_timestamp_utc_ms <= previous_day_end_ms
-                                    && previous_day_end_ms.saturating_sub(mark.source_timestamp_utc_ms)
+                                    && previous_day_end_ms
+                                        .saturating_sub(mark.source_timestamp_utc_ms)
                                         <= MARKET_MARK_EVIDENCE_FRESHNESS_MS
                             });
                         let cash_fx_boundary_valid = arm
@@ -1797,12 +1851,16 @@ fn build_action_scoped_portfolio_evidence(
                             && mark_boundary_valid
                             && cash_fx_boundary_valid
                     });
-                    let prior_daily_inputs_complete = last_day.blockers.iter().all(|reason| {
-                        reason == "action_utc_day_observation_in_progress"
-                    });
+                    let prior_daily_inputs_complete = last_day
+                        .blockers
+                        .iter()
+                        .all(|reason| reason == "action_utc_day_observation_in_progress");
                     if checkpoint_near_day_end
                         && prior_daily_inputs_complete
-                        && last_day.baseline_return_pct.or(last_day.candidate_return_pct).is_some()
+                        && last_day
+                            .baseline_return_pct
+                            .or(last_day.candidate_return_pct)
+                            .is_some()
                     {
                         last_day.complete = true;
                         last_day.blockers.clear();
@@ -1848,8 +1906,10 @@ fn build_action_scoped_portfolio_evidence(
                 assignment_ids: assignment_ids.into_iter().collect(),
                 symbol: first.symbol.clone(),
                 strategy: first.strategy.clone(),
+                catalogue_id: first.catalogue_id.clone(),
                 detector_id: first.detector_id.clone(),
                 detector_version: first.detector_version.clone(),
+                variant_id: first.variant_id.clone(),
                 parameter_digest: first.parameter_digest.clone(),
                 context_hash: first.context_hash.clone(),
                 direction: first.direction.clone(),
@@ -1867,7 +1927,9 @@ fn build_action_scoped_portfolio_evidence(
                 paper_exchange_fee_match_count,
                 synthetic,
                 action_cashflow_complete_count,
-                action_cashflow_usd: action_cashflow_usd.is_finite().then_some(action_cashflow_usd),
+                action_cashflow_usd: action_cashflow_usd
+                    .is_finite()
+                    .then_some(action_cashflow_usd),
                 fill_evidence: evidence_rows,
                 opening_cash_usd,
                 closing_cash_usd,
@@ -1907,7 +1969,9 @@ fn build_action_scoped_portfolio_evidence(
             } else if role == "candidate" {
                 candidate_arms.push(projection);
             } else {
-                comparison_blockers.push("unsupported_action_arm_role_for_baseline_candidate_portfolio".to_owned());
+                comparison_blockers.push(
+                    "unsupported_action_arm_role_for_baseline_candidate_portfolio".to_owned(),
+                );
             }
         }
         if baseline_arms.is_empty() {
@@ -1916,9 +1980,16 @@ fn build_action_scoped_portfolio_evidence(
         if candidate_arms.is_empty() {
             comparison_blockers.push("source_backed_candidate_action_arm_missing".to_owned());
         }
-        comparison_blockers.push("complete_assignment_census_with_nonfills_and_abstentions_unavailable".to_owned());
-        if baseline_arms.iter().chain(candidate_arms.iter()).any(|arm| !arm.complete) {
-            comparison_blockers.push("action_specific_portfolio_cash_fx_or_mark_period_incomplete".to_owned());
+        comparison_blockers.push(
+            "complete_assignment_census_with_nonfills_and_abstentions_unavailable".to_owned(),
+        );
+        if baseline_arms
+            .iter()
+            .chain(candidate_arms.iter())
+            .any(|arm| !arm.complete)
+        {
+            comparison_blockers
+                .push("action_specific_portfolio_cash_fx_or_mark_period_incomplete".to_owned());
         }
         comparison_blockers.sort();
         comparison_blockers.dedup();
@@ -1976,7 +2047,8 @@ fn build_action_scoped_portfolio_evidence(
         });
     }
     output.sort_by(|a, b| {
-        a.family.cmp(&b.family)
+        a.family
+            .cmp(&b.family)
             .then_with(|| a.comparison_id.cmp(&b.comparison_id))
             .then_with(|| a.opportunity_cluster_ids.cmp(&b.opportunity_cluster_ids))
     });
@@ -1984,7 +2056,8 @@ fn build_action_scoped_portfolio_evidence(
         blockers.push("no_exact_action_comparison_rows_available".to_owned());
     }
     blockers.push(
-        "position_manager_has_no_durable_action_assignment_census_for_no_order_or_abstention".to_owned(),
+        "position_manager_has_no_durable_action_assignment_census_for_no_order_or_abstention"
+            .to_owned(),
     );
     for comparison in &output {
         for arm in comparison
@@ -3134,8 +3207,10 @@ mod ledger_snapshot_tests {
             "assignment_id":format!("assignment-{arm_id}"),
             "symbol":"BTC-USDT",
             "strategy":"sfp-reclaim",
+            "catalogue_id":"REV-SFP",
             "detector_id":"REV-SFP",
             "detector_version":"2",
+            "variant_id":"confirmation-close",
             "parameter_digest":"sha256:params",
             "context_hash":"sha256:context",
             "direction":"long",
@@ -3146,10 +3221,18 @@ mod ledger_snapshot_tests {
             "assigned_at_utc_ms":100,
             "expires_at_utc_ms":10000,
             "synthetic":true
-        })).unwrap()
+        }))
+        .unwrap()
     }
 
-    fn action_fill(id: &str, side: &str, sequence: u64, role: &str, arm: &str, hash: &str) -> PositionTrade {
+    fn action_fill(
+        id: &str,
+        side: &str,
+        sequence: u64,
+        role: &str,
+        arm: &str,
+        hash: &str,
+    ) -> PositionTrade {
         let mut trade = fill(id, side, sequence, 2_000 + sequence);
         trade.action_arm_lineage = Some(action_lineage(role, arm, hash));
         trade.action_fill_cashflow_evidence = None;
@@ -3277,16 +3360,29 @@ mod ledger_snapshot_tests {
         let path = std::env::temp_dir().join(format!(
             "position-management-action-portfolio-{}-{}.sqlite",
             std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
         ));
-        let mut candidate = action_fill("candidate", "buy", 1, "candidate", "candidate-a", "sha256:candidate");
+        let mut candidate = action_fill(
+            "candidate",
+            "buy",
+            1,
+            "candidate",
+            "candidate-a",
+            "sha256:candidate",
+        );
         candidate.quantity = 0.25;
         candidate.fee = 0.1;
         candidate.fee_currency = "USDT".to_owned();
         candidate.paper_exchange_fee_amount = Some(0.1);
         candidate.paper_exchange_fee_currency = Some("USDT".to_owned());
-        candidate.action_arm_lineage.as_mut().unwrap().opportunity_id =
-            "arm-local-opportunity-candidate".to_owned();
+        candidate
+            .action_arm_lineage
+            .as_mut()
+            .unwrap()
+            .opportunity_id = "arm-local-opportunity-candidate".to_owned();
         let mut later_candidate = action_fill(
             "candidate-later-opportunity",
             "buy",
@@ -3303,7 +3399,14 @@ mod ledger_snapshot_tests {
             lineage.opportunity_cluster_id = "cluster-2".to_owned();
             lineage.assignment_id = "assignment-candidate-a-2".to_owned();
         }
-        let mut baseline = action_fill("baseline", "sell", 2, "baseline", "baseline", "sha256:baseline");
+        let mut baseline = action_fill(
+            "baseline",
+            "sell",
+            2,
+            "baseline",
+            "baseline",
+            "sha256:baseline",
+        );
         baseline.quantity = 0.5;
         baseline.fee = 0.2;
         baseline.fee_currency = "USDT".to_owned();
@@ -3321,37 +3424,77 @@ mod ledger_snapshot_tests {
         save_sqlite_ledger_at(&path, &ledger, 5_000, true).unwrap();
         let persisted = latest_portfolio_evidence(&path).unwrap();
         let comparison = &persisted.action_scoped_portfolio_evidence.comparisons[0];
-        assert_eq!(persisted.action_scoped_portfolio_evidence.comparisons.len(), 1);
+        assert_eq!(
+            persisted.action_scoped_portfolio_evidence.comparisons.len(),
+            1
+        );
         assert_eq!(comparison.opportunity_ids.len(), 3);
         assert_eq!(persisted.action_scoped_portfolio_evidence.status, "partial");
         assert_eq!(comparison.baseline_arms.len(), 1);
         assert_eq!(comparison.candidate_arms.len(), 1);
-        assert_eq!(comparison.candidate_arms[0].closing_position_quantity, Some(1.25));
-        assert_eq!(comparison.baseline_arms[0].closing_position_quantity, Some(-0.5));
+        assert_eq!(
+            comparison.candidate_arms[0].closing_position_quantity,
+            Some(1.25)
+        );
+        assert_eq!(
+            comparison.baseline_arms[0].closing_position_quantity,
+            Some(-0.5)
+        );
         assert_eq!(comparison.candidate_arms[0].known_fee_count, 2);
-        assert_eq!(comparison.candidate_arms[0].paper_exchange_fee_match_count, 2);
+        assert_eq!(
+            comparison.candidate_arms[0].paper_exchange_fee_match_count,
+            2
+        );
         assert_eq!(comparison.candidate_arms[0].reconciled_fill_count, 2);
         assert_eq!(comparison.candidate_arms[0].fill_count, 2);
         assert_eq!(comparison.candidate_arms[0].assignment_ids.len(), 2);
+        assert_eq!(comparison.candidate_arms[0].catalogue_id, "REV-SFP");
+        assert_eq!(
+            comparison.candidate_arms[0].variant_id,
+            "confirmation-close"
+        );
+        assert_eq!(comparison.baseline_arms[0].catalogue_id, "REV-SFP");
+        assert_eq!(comparison.baseline_arms[0].variant_id, "confirmation-close");
         assert_eq!(comparison.source_event_ids.len(), 2);
         assert_eq!(comparison.source_insight_event_ids.len(), 2);
         assert_eq!(comparison.opportunity_cluster_ids.len(), 2);
         assert_eq!(comparison.opportunity_ids.len(), 3);
         assert_eq!(comparison.candidate_arms[0].fill_evidence[0].fee, Some(0.1));
-        assert_eq!(comparison.candidate_arms[0].fill_evidence[0].paper_exchange_source_cursor, Some(101));
+        assert_eq!(
+            comparison.candidate_arms[0].fill_evidence[0].paper_exchange_source_cursor,
+            Some(101)
+        );
         assert_eq!(
             comparison.candidate_arms[0].capital_basis,
             "shared_action_authorized_notional_cap_usd"
         );
         assert!(comparison.candidate_arms[0].synthetic);
-        assert!(!comparison.candidate_arms[0].daily_portfolio_returns.is_empty());
+        assert!(
+            !comparison.candidate_arms[0]
+                .daily_portfolio_returns
+                .is_empty()
+        );
         assert!(!comparison.candidate_arms[0].complete);
-        assert!(comparison.candidate_arms[0].blockers.iter()
-            .any(|reason| reason == "action_fill_cashflow_or_point_in_time_fx_incomplete"));
-        assert!(persisted.action_scoped_portfolio_evidence.comparisons[0].blockers
-            .iter().any(|reason| reason == "synthetic_action_arm_lineage_ineligible"));
-        assert!(comparison.candidate_arms[0].blockers.iter().any(|reason| reason == "action_fill_cashflow_or_point_in_time_fx_incomplete"));
-        assert!(comparison.blockers.iter().any(|reason| reason == "complete_assignment_census_with_nonfills_and_abstentions_unavailable"));
+        assert!(
+            comparison.candidate_arms[0]
+                .blockers
+                .iter()
+                .any(|reason| reason == "action_fill_cashflow_or_point_in_time_fx_incomplete")
+        );
+        assert!(
+            persisted.action_scoped_portfolio_evidence.comparisons[0]
+                .blockers
+                .iter()
+                .any(|reason| reason == "synthetic_action_arm_lineage_ineligible")
+        );
+        assert!(
+            comparison.candidate_arms[0]
+                .blockers
+                .iter()
+                .any(|reason| reason == "action_fill_cashflow_or_point_in_time_fx_incomplete")
+        );
+        assert!(comparison.blockers.iter().any(|reason| reason
+            == "complete_assignment_census_with_nonfills_and_abstentions_unavailable"));
 
         let restarted = load_sqlite_ledger(&path).unwrap();
         let resumed = build_action_scoped_portfolio_evidence(
@@ -3368,8 +3511,22 @@ mod ledger_snapshot_tests {
             &BTreeMap::new(),
         );
         assert_eq!(resumed.comparisons[0].candidate_arms[0].fill_count, 2);
-        assert_eq!(resumed.comparisons[0].candidate_arms[0].action_sha256, "sha256:candidate");
-        assert_eq!(resumed.comparisons[0].baseline_arms[0].action_sha256, "sha256:baseline");
+        assert_eq!(
+            resumed.comparisons[0].candidate_arms[0].action_sha256,
+            "sha256:candidate"
+        );
+        assert_eq!(
+            resumed.comparisons[0].candidate_arms[0].catalogue_id,
+            "REV-SFP"
+        );
+        assert_eq!(
+            resumed.comparisons[0].candidate_arms[0].variant_id,
+            "confirmation-close"
+        );
+        assert_eq!(
+            resumed.comparisons[0].baseline_arms[0].action_sha256,
+            "sha256:baseline"
+        );
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
@@ -3379,31 +3536,148 @@ mod ledger_snapshot_tests {
     fn action_portfolio_projection_rejects_unattributed_gap_and_mismatched_fill_cost_evidence() {
         let legacy = fill("legacy", "buy", 1, 2_001);
         let projection = build_action_scoped_portfolio_evidence(
-            &[legacy], Some("test-epoch"), Some(0), 1, Some(1_000), 3_000,
-            &[], None, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(),
+            &[legacy],
+            Some("test-epoch"),
+            Some(0),
+            1,
+            Some(1_000),
+            3_000,
+            &[],
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
         );
         assert!(projection.comparisons.is_empty());
-        assert!(projection.blockers.iter().any(|reason| reason == "action_arm_lineage_missing_from_existing_pm_fill_rows"));
-        assert!(projection.blockers.iter().any(|reason| reason == "action_assignment_nonfill_abstention_and_flat_census_unavailable"));
+        assert!(
+            projection
+                .blockers
+                .iter()
+                .any(|reason| reason == "action_arm_lineage_missing_from_existing_pm_fill_rows")
+        );
+        assert!(
+            projection.blockers.iter().any(|reason| reason
+                == "action_assignment_nonfill_abstention_and_flat_census_unavailable")
+        );
 
-        let mut missing_reconciliation = action_fill("candidate", "buy", 1, "candidate", "candidate-a", "sha256:candidate");
+        let mut missing_reconciliation = action_fill(
+            "candidate",
+            "buy",
+            1,
+            "candidate",
+            "candidate-a",
+            "sha256:candidate",
+        );
         missing_reconciliation.paper_exchange_source_complete = Some(false);
         missing_reconciliation.paper_exchange_source_cursor = None;
         missing_reconciliation.fee_known = false;
         missing_reconciliation.fee_currency.clear();
         let projection = build_action_scoped_portfolio_evidence(
-            &[missing_reconciliation], Some("test-epoch"), Some(0), 1, Some(1_000), 3_000,
-            &[], None, &BTreeMap::new(), &BTreeMap::new(), &BTreeMap::new(),
+            &[missing_reconciliation],
+            Some("test-epoch"),
+            Some(0),
+            1,
+            Some(1_000),
+            3_000,
+            &[],
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
         );
         let arm = &projection.comparisons[0].candidate_arms[0];
         assert_eq!(arm.reconciled_fill_count, 0);
         assert_eq!(arm.known_fee_count, 0);
-        assert!(arm.blockers.iter().any(|reason| reason == "paper_exchange_exact_fill_reconciliation_incomplete"));
-        assert!(arm.blockers.iter().any(|reason| reason == "fill_fee_or_fee_currency_unknown"));
+        assert!(
+            arm.blockers
+                .iter()
+                .any(|reason| reason == "paper_exchange_exact_fill_reconciliation_incomplete")
+        );
+        assert!(
+            arm.blockers
+                .iter()
+                .any(|reason| reason == "fill_fee_or_fee_currency_unknown")
+        );
     }
 
     #[test]
-    fn isolated_offline_action_cash_fx_marks_daily_returns_and_finalizes_flat_days_after_restart_boundaries() {
+    fn action_portfolio_identity_preserves_exact_variant_and_fails_closed_on_missing_or_mixed_identity()
+     {
+        let mut first = action_fill(
+            "candidate-first",
+            "buy",
+            1,
+            "candidate",
+            "candidate-a",
+            "sha256:candidate",
+        );
+        let mut mixed = action_fill(
+            "candidate-mixed",
+            "buy",
+            2,
+            "candidate",
+            "candidate-a",
+            "sha256:candidate",
+        );
+        let mixed_lineage = mixed.action_arm_lineage.as_mut().unwrap();
+        mixed_lineage.catalogue_id = "CONT-BP".to_owned();
+        mixed_lineage.variant_id = "different-variant".to_owned();
+        let mixed_identity = build_action_scoped_portfolio_evidence(
+            &[first.clone(), mixed],
+            Some("test-epoch"),
+            Some(0),
+            2,
+            Some(1_000),
+            3_000,
+            &[],
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        let mixed_arm = &mixed_identity.comparisons[0].candidate_arms[0];
+        assert_eq!(mixed_arm.catalogue_id, "REV-SFP");
+        assert_eq!(mixed_arm.variant_id, "confirmation-close");
+        assert!(
+            mixed_arm
+                .blockers
+                .contains(&"mismatched_action_identity_within_arm".to_owned())
+        );
+
+        let lineage = first.action_arm_lineage.as_mut().unwrap();
+        lineage.catalogue_id.clear();
+        lineage.variant_id.clear();
+        let missing_identity = build_action_scoped_portfolio_evidence(
+            &[first],
+            Some("test-epoch"),
+            Some(0),
+            1,
+            Some(1_000),
+            3_000,
+            &[],
+            None,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        let missing_arm = &missing_identity.comparisons[0].candidate_arms[0];
+        assert!(missing_arm.catalogue_id.is_empty());
+        assert!(missing_arm.variant_id.is_empty());
+        assert!(
+            missing_arm
+                .blockers
+                .contains(&"action_arm_lineage_missing_catalogue_id".to_owned())
+        );
+        assert!(
+            missing_arm
+                .blockers
+                .contains(&"action_arm_lineage_missing_variant_id".to_owned())
+        );
+    }
+
+    #[test]
+    fn isolated_offline_action_cash_fx_marks_daily_returns_and_finalizes_flat_days_after_restart_boundaries()
+     {
         // Deterministic source-shaped records stay in this test's temporary
         // SQLite database and are never inserted into production evidence.
         const DAY_MS: u64 = 86_400_000;
@@ -3437,18 +3711,27 @@ mod ledger_snapshot_tests {
             "buy",
             0.10,
         );
-        baseline.paper_exchange_settled_execution_evidence = Some(serde_json::json!({"source":"offline-settled-receipt"}));
-        candidate.paper_exchange_settled_execution_evidence = Some(serde_json::json!({"source":"offline-settled-receipt"}));
+        baseline.paper_exchange_settled_execution_evidence =
+            Some(serde_json::json!({"source":"offline-settled-receipt"}));
+        candidate.paper_exchange_settled_execution_evidence =
+            Some(serde_json::json!({"source":"offline-settled-receipt"}));
         let persistence_path = std::env::temp_dir().join(format!(
             "position-management-action-fill-fx-{}-{}.sqlite",
             std::process::id(),
-            SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos(),
         ));
         let source_cashflow = candidate.action_fill_cashflow_evidence.clone().unwrap();
         let ledger = Ledger {
             fill_id_epoch: Some("test-epoch".to_owned()),
             fill_id_sequence: 3,
-            trades: vec![baseline.clone(), candidate.clone(), candidate_partial.clone()],
+            trades: vec![
+                baseline.clone(),
+                candidate.clone(),
+                candidate_partial.clone(),
+            ],
             ..Ledger::default()
         };
         save_sqlite_ledger_at(&persistence_path, &ledger, 1_000, true).unwrap();
@@ -3469,11 +3752,11 @@ mod ledger_snapshot_tests {
             )
         };
         let make_snapshot = |trades: &[PositionTrade],
-                            start: u64,
-                            end: u64,
-                            cursor: u64,
-                            previous: Option<&ActionScopedPortfolioEvidenceV1>,
-                            position_open: bool| {
+                             start: u64,
+                             end: u64,
+                             cursor: u64,
+                             previous: Option<&ActionScopedPortfolioEvidenceV1>,
+                             position_open: bool| {
             let fx = make_fx(end);
             let marks = if position_open {
                 vec![action_mark(end, cursor + 100, 101.0, 102.0)]
@@ -3497,7 +3780,11 @@ mod ledger_snapshot_tests {
 
         let day_one_close = DAY_MS - 2_000;
         let first = make_snapshot(
-            &[baseline.clone(), candidate.clone(), candidate_partial.clone()],
+            &[
+                baseline.clone(),
+                candidate.clone(),
+                candidate_partial.clone(),
+            ],
             0,
             day_one_close,
             2,
@@ -3515,18 +3802,39 @@ mod ledger_snapshot_tests {
             "short positions mark to the executable ask"
         );
         assert!(first_candidate.complete, "{:?}", first_candidate.blockers);
-        assert_eq!(first_candidate.capital_basis, "shared_action_authorized_notional_cap_usd");
+        assert_eq!(
+            first_candidate.capital_basis,
+            "shared_action_authorized_notional_cap_usd"
+        );
         assert_eq!(first_candidate.action_cashflow_complete_count, 2);
         assert_eq!(first_candidate.assignment_ids.len(), 1);
         assert!((first_candidate.closing_equity_usd.unwrap() - 500.315).abs() < 1e-8);
-        assert!(first_candidate.daily_portfolio_returns[0].candidate_return_pct.is_some());
-        assert_eq!(first_candidate.daily_portfolio_returns[0].daily_capital_usd, Some(500.0));
-        assert!((first_candidate.daily_portfolio_returns[0].daily_net_pnl_usd.unwrap() - 0.315).abs() < 1e-8);
+        assert!(
+            first_candidate.daily_portfolio_returns[0]
+                .candidate_return_pct
+                .is_some()
+        );
+        assert_eq!(
+            first_candidate.daily_portfolio_returns[0].daily_capital_usd,
+            Some(500.0)
+        );
+        assert!(
+            (first_candidate.daily_portfolio_returns[0]
+                .daily_net_pnl_usd
+                .unwrap()
+                - 0.315)
+                .abs()
+                < 1e-8
+        );
         assert!(!first_candidate.daily_portfolio_returns[0].complete);
 
         let day_two_start = DAY_MS;
         let second = make_snapshot(
-            &[baseline.clone(), candidate.clone(), candidate_partial.clone()],
+            &[
+                baseline.clone(),
+                candidate.clone(),
+                candidate_partial.clone(),
+            ],
             day_one_close,
             day_two_start + 1_000,
             2,
@@ -3557,7 +3865,13 @@ mod ledger_snapshot_tests {
             "sell",
             0.35,
         );
-        let open_and_close = [baseline, candidate, candidate_partial, baseline_close, candidate_close];
+        let open_and_close = [
+            baseline,
+            candidate,
+            candidate_partial,
+            baseline_close,
+            candidate_close,
+        ];
         let day_two_close = 2 * DAY_MS - 2_000;
         let third = make_snapshot(
             &open_and_close,
@@ -3569,8 +3883,15 @@ mod ledger_snapshot_tests {
         );
         let third_candidate = &third.comparisons[0].candidate_arms[0];
         assert_eq!(third_candidate.closing_position_quantity, Some(0.0));
-        assert!(third_candidate.daily_portfolio_returns[1].candidate_return_pct.is_some());
-        assert_eq!(third_candidate.daily_portfolio_returns[1].candidate_flat, Some(false));
+        assert!(
+            third_candidate.daily_portfolio_returns[1]
+                .candidate_return_pct
+                .is_some()
+        );
+        assert_eq!(
+            third_candidate.daily_portfolio_returns[1].candidate_flat,
+            Some(false)
+        );
 
         let day_three_start = 2 * DAY_MS;
         let fourth = make_snapshot(
@@ -3582,7 +3903,10 @@ mod ledger_snapshot_tests {
             false,
         );
         let fourth_candidate = &fourth.comparisons[0].candidate_arms[0];
-        assert_eq!(fourth_candidate.daily_portfolio_returns[2].candidate_flat, Some(true));
+        assert_eq!(
+            fourth_candidate.daily_portfolio_returns[2].candidate_flat,
+            Some(true)
+        );
         assert!(!fourth_candidate.daily_portfolio_returns[2].complete);
 
         let day_three_close = 3 * DAY_MS - 2_000;
@@ -3605,10 +3929,11 @@ mod ledger_snapshot_tests {
         let sixth_candidate = &sixth.comparisons[0].candidate_arms[0];
         assert!(sixth_candidate.daily_portfolio_returns[2].complete);
         assert!(sixth_candidate.flat_days_utc.iter().any(|day| day == "2"));
-        assert!(sixth_candidate
-            .fill_evidence
-            .iter()
-            .all(|fill| fill.action_fill_cashflow_evidence.as_ref().is_some_and(|evidence| evidence.complete)));
+        assert!(sixth_candidate.fill_evidence.iter().all(|fill| {
+            fill.action_fill_cashflow_evidence
+                .as_ref()
+                .is_some_and(|evidence| evidence.complete)
+        }));
     }
 
     #[test]

@@ -894,11 +894,6 @@ export function AutoTraderExitPoliciesPanel({
   return (
     <div className="auto-trader-exit-policy">
       <OperatorPanel
-        context={
-          state.decisionParametersRefreshedAt === undefined
-            ? 'Profile refresh unavailable'
-            : `Profile refresh ${dateTime(state.decisionParametersRefreshedAt)}`
-        }
         status={
           <OperatorStatus tone={status.tone}>{status.label}</OperatorStatus>
         }

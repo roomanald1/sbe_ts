@@ -2587,23 +2587,6 @@ export function OrdersPositionsPanel({
   return (
     <div className="orders-positions-redesign" data-view={tab}>
       <OperatorPanel
-        context={
-          <span>
-            {population === 'scouts'
-              ? 'Scout outcomes'
-              : state.pmAvailable
-                ? 'Paper ledger'
-                : state.loading
-                  ? 'Loading'
-                  : 'PM unavailable'}{' '}
-            ·{' '}
-            {stamp(
-              population === 'scouts'
-                ? state.scoutUpdatedAtMs
-                : state.fetchedAtMs,
-            )}
-          </span>
-        }
         status={
           population === 'autotrader' && state.pmError ? (
             <span className="operator-status" data-tone="warning">

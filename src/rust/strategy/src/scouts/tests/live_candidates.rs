@@ -9,7 +9,8 @@ mod tests {
             ("lookback_bars".to_owned(), 20.0),
             ("penetration_atr".to_owned(), 0.2),
         ]);
-        let parameters_sha256 = strategies::StructureAttribution::parameters_sha256_for(&parameters);
+        let parameters_sha256 =
+            strategies::StructureAttribution::parameters_sha256_for(&parameters);
         let context = strategies::StructureAttributionContext {
             timeframe: Some("1m".into()),
             direction: Some("bullish".into()),
@@ -32,6 +33,7 @@ mod tests {
             trend_swing_confirmation_at_ms: None,
             countertrend_close_at_ms: None,
             scout_arm_evidence: None,
+            structure_geometry: None,
         };
         let action = strategies::StructurePolicyAction {
             schema_version: 1,
@@ -116,6 +118,7 @@ mod tests {
                 trend_swing_confirmation_at_ms: None,
                 countertrend_close_at_ms: None,
                 scout_arm_evidence: None,
+                structure_geometry: None,
             }),
         }
     }
@@ -230,8 +233,14 @@ mod tests {
 
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0]["strategy"], "live-momentum");
-        assert_eq!(candidates[0]["structure_attribution"]["catalogue_id"], "REV-SFP");
-        assert_eq!(candidates[0]["structure_evidence_disposition"], "incomplete");
+        assert_eq!(
+            candidates[0]["structure_attribution"]["catalogue_id"],
+            "REV-SFP"
+        );
+        assert_eq!(
+            candidates[0]["structure_evidence_disposition"],
+            "incomplete"
+        );
     }
 
     #[tokio::test]
@@ -253,7 +262,10 @@ mod tests {
             }
         });
         let mut policy = test_only_sfp_policy();
-        assert!(!policy.is_publishable(), "synthetic test policy is never operationally publishable");
+        assert!(
+            !policy.is_publishable(),
+            "synthetic test policy is never operationally publishable"
+        );
         let request = LiveScoutCandidatesRequest {
             signals: vec![source.clone()],
             profiles: vec![LiveScoutProfile {
@@ -564,8 +576,14 @@ mod tests {
         assert_eq!(event_id, "scout-1");
         assert_eq!(parameters["minimum_momentum"], 0.4);
         assert_eq!(market_regime.as_deref(), Some("trend"));
-        assert_eq!(structure_attribution.as_ref().unwrap().catalogue_id, "REV-SFP");
-        assert_eq!(structure_evidence_disposition.as_deref(), Some("incomplete"));
+        assert_eq!(
+            structure_attribution.as_ref().unwrap().catalogue_id,
+            "REV-SFP"
+        );
+        assert_eq!(
+            structure_evidence_disposition.as_deref(),
+            Some("incomplete")
+        );
         assert!((net_return_percent - 1.5).abs() < 1e-12);
     }
 }

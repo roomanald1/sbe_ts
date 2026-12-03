@@ -2727,9 +2727,7 @@ fn rev_sfp_execution_assignments(
     {
         return Vec::new();
     }
-    let Ok(mut source_signal) =
-        serde_json::from_value::<strategies::Signal>(audit.clone())
-    else {
+    let Ok(mut source_signal) = serde_json::from_value::<strategies::Signal>(audit.clone()) else {
         return Vec::new();
     };
     let decision = source_signal.strategy_decision.clone().unwrap_or_default();
@@ -2750,7 +2748,9 @@ fn rev_sfp_execution_assignments(
         .collect::<Vec<_>>();
     if let Some(explicit) = decision
         .get("structure_attribution")
-        .and_then(|value| serde_json::from_value::<strategies::StructureAttribution>(value.clone()).ok())
+        .and_then(|value| {
+            serde_json::from_value::<strategies::StructureAttribution>(value.clone()).ok()
+        })
         .filter(|attribution| attribution.catalogue_id == "REV-SFP" && attribution.is_valid())
     {
         if !attributions.iter().any(|source| {
@@ -2769,7 +2769,9 @@ fn rev_sfp_execution_assignments(
         return Vec::new();
     };
     let Some(expiry_at_ms) = context.expiry_at_ms.filter(|expiry| {
-        context.confirmed_at_ms.is_some_and(|confirmed| confirmed <= decision_time_ms)
+        context
+            .confirmed_at_ms
+            .is_some_and(|confirmed| confirmed <= decision_time_ms)
             && decision_time_ms <= *expiry
     }) else {
         return Vec::new();
@@ -2777,7 +2779,10 @@ fn rev_sfp_execution_assignments(
     if source_signal.timestamp > decision_time_ms
         || source_signal.stale
         || !matches!(source_signal.direction.as_str(), "bullish" | "bearish")
-        || source_signal.strategy.as_deref().and_then(strategies::Strategy::from_name)
+        || source_signal
+            .strategy
+            .as_deref()
+            .and_then(strategies::Strategy::from_name)
             .is_none_or(|strategy| !strategy.is_live_insight())
     {
         return Vec::new();
@@ -2884,20 +2889,21 @@ fn rev_sfp_execution_assignments(
             serde_json::json!(profile_version),
         );
     }
-    let make_policy = |entry_timing: &str,
-                       entry_buffer_atr: Option<f64>,
-                       stop_buffer_atr: f64,
-                       target_anchor: &str,
-                       trailing: Option<(f64, f64)>| strategies::StructurePolicyAction {
-        schema_version: 1,
-        entry_timing: entry_timing.to_owned(),
-        entry_buffer_atr,
-        stop_anchor: "sweep_extreme_plus_atr_buffer".to_owned(),
-        stop_buffer_atr,
-        target_anchor: target_anchor.to_owned(),
-        trailing_activation_percent: trailing.map(|pair| pair.0),
-        trailing_distance_percent: trailing.map(|pair| pair.1),
-    };
+    let make_policy =
+        |entry_timing: &str,
+         entry_buffer_atr: Option<f64>,
+         stop_buffer_atr: f64,
+         target_anchor: &str,
+         trailing: Option<(f64, f64)>| strategies::StructurePolicyAction {
+            schema_version: 1,
+            entry_timing: entry_timing.to_owned(),
+            entry_buffer_atr,
+            stop_anchor: "sweep_extreme_plus_atr_buffer".to_owned(),
+            stop_buffer_atr,
+            target_anchor: target_anchor.to_owned(),
+            trailing_activation_percent: trailing.map(|pair| pair.0),
+            trailing_distance_percent: trailing.map(|pair| pair.1),
+        };
     let comparison_for = |action_sha256: &str| {
         let encoded = serde_json::to_vec(&(family_id.as_str(), action_sha256)).unwrap_or_default();
         format!("rev-sfp-pair:v1:{:x}", sha2::Sha256::digest(encoded))
@@ -2916,10 +2922,10 @@ fn rev_sfp_execution_assignments(
         if executable_candidate {
             if let serde_json::Value::Object(action_fields) = &action {
                 let stop_price = action_fields["stop_price"].as_f64().unwrap_or_default();
-                let candidate_stop_percent = (entry_reference - stop_price).abs()
-                    / entry_reference
-                    * 100.0;
-                pair_budget_risk = pair_budget_risk.min(candidate_stop_percent / 100.0 * pair_budget);
+                let candidate_stop_percent =
+                    (entry_reference - stop_price).abs() / entry_reference * 100.0;
+                pair_budget_risk =
+                    pair_budget_risk.min(candidate_stop_percent / 100.0 * pair_budget);
             }
         }
         pair_stop_risk_limits.push(pair_budget_risk);
@@ -3009,15 +3015,33 @@ fn rev_sfp_execution_assignments(
     }
     for (policy, reason) in [
         (
-            make_policy("first_reclaim_retest", Some(0.10), 0.05, "confirmed_opposing_swing", None),
+            make_policy(
+                "first_reclaim_retest",
+                Some(0.10),
+                0.05,
+                "confirmed_opposing_swing",
+                None,
+            ),
             "reclaim_retest_entry_path_unsupported",
         ),
         (
-            make_policy("confirmation_close", None, 0.05, "next_structural_level", None),
+            make_policy(
+                "confirmation_close",
+                None,
+                0.05,
+                "next_structural_level",
+                None,
+            ),
             "alternate_target_path_unsupported",
         ),
         (
-            make_policy("confirmation_close", None, 0.05, "confirmed_opposing_swing", Some((1.0, 0.5))),
+            make_policy(
+                "confirmation_close",
+                None,
+                0.05,
+                "confirmed_opposing_swing",
+                Some((1.0, 0.5)),
+            ),
             "trailing_protection_path_unsupported",
         ),
     ] {
@@ -3039,7 +3063,12 @@ fn rev_sfp_execution_assignments(
     }
     let executable_arm_count = assignments
         .iter()
-        .filter(|assignment| matches!(assignment["armRole"].as_str(), Some("baseline" | "candidate")))
+        .filter(|assignment| {
+            matches!(
+                assignment["armRole"].as_str(),
+                Some("baseline" | "candidate")
+            )
+        })
         .count();
     let per_arm_notional_cap = if executable_arm_count == 0 {
         0.0
@@ -3053,7 +3082,10 @@ fn rev_sfp_execution_assignments(
     };
     for assignment in &mut assignments {
         assignment["pairStopRiskBudgetUsd"] = serde_json::json!(family_risk_cap);
-        if matches!(assignment["armRole"].as_str(), Some("baseline" | "candidate")) {
+        if matches!(
+            assignment["armRole"].as_str(),
+            Some("baseline" | "candidate")
+        ) {
             assignment["armNotionalCapUsd"] = serde_json::json!(per_arm_notional_cap);
             assignment["armStopRiskCapUsd"] = serde_json::json!(per_arm_stop_risk_cap);
         }
@@ -3066,8 +3098,8 @@ async fn submit_rev_sfp_paper_assignments(
     audits: &[serde_json::Value],
     decision_time_ms: u64,
 ) -> Result<(), (StatusCode, String)> {
-    let endpoint = std::env::var("AUTO_TRADER_RSOCKET_URL")
-        .unwrap_or_else(|_| "ws://127.0.0.1:10006".into());
+    let endpoint =
+        std::env::var("AUTO_TRADER_RSOCKET_URL").unwrap_or_else(|_| "ws://127.0.0.1:10006".into());
     let mut seen = std::collections::BTreeSet::new();
     for audit in audits {
         let decision_id = audit["decision_id"].as_str().unwrap_or_default();
@@ -3093,15 +3125,16 @@ async fn submit_rev_sfp_paper_assignments(
                     .and_then(|instance| instance["scout_execution_assignment_receipts"].as_array())
                     .and_then(|receipts| {
                         receipts.iter().find(|receipt| {
-                            receipt["assignment"]["requestId"].as_str()
-                                == Some(request_id.as_str())
+                            receipt["assignment"]["requestId"].as_str() == Some(request_id.as_str())
                         })
                     })
                 {
                     if receipt["assignment"] != assignment {
                         return Err((
                             StatusCode::CONFLICT,
-                            format!("Scout assignment request ID {request_id} was reused with a different payload"),
+                            format!(
+                                "Scout assignment request ID {request_id} was reused with a different payload"
+                            ),
                         ));
                     }
                     continue;
@@ -4252,7 +4285,8 @@ async fn generate_live_candidates(
                 }
                 _ => None,
             };
-            let explicit_structure_policy_reference = match source.get("structure_policy_reference") {
+            let explicit_structure_policy_reference = match source.get("structure_policy_reference")
+            {
                 Some(value) if !value.is_null() => {
                     let reference: strategies::StructurePolicyReference =
                         serde_json::from_value(value.clone()).map_err(|_| {
@@ -4322,9 +4356,8 @@ async fn generate_live_candidates(
                 );
                 if enters {
                     let mut candidate = configured.clone();
-                    let structure_policy_reference = explicit_structure_policy_reference
-                        .clone()
-                        .or_else(|| {
+                    let structure_policy_reference =
+                        explicit_structure_policy_reference.clone().or_else(|| {
                             structure_attribution.as_ref().and_then(|attribution| {
                                 live_structure_policy_reference(
                                     &request.structure_policies,
@@ -4427,7 +4460,10 @@ fn live_structure_policy_reference(
                 && policy.strategy == profile.strategy
                 && profile.profile_id.as_deref() == Some(policy.profile_id.as_str())
                 && profile.profile_version == Some(policy.profile_version)
-                && policy.direction.as_deref().is_none_or(|_| policy_direction == Some(direction))
+                && policy
+                    .direction
+                    .as_deref()
+                    .is_none_or(|_| policy_direction == Some(direction))
                 && policy.market_regime.as_deref() == source_context.market_regime.as_deref()
                 && policy.timeframe.as_deref() == source_context.timeframe.as_deref()
                 && policy.horizon_seconds == source_context.horizon_seconds
@@ -7206,6 +7242,7 @@ mod scout_markout_instance_tests {
                 trend_swing_confirmation_at_ms: None,
                 countertrend_close_at_ms: None,
                 scout_arm_evidence: None,
+                structure_geometry: None,
             }),
         };
         let instance = serde_json::json!({
@@ -7276,9 +7313,18 @@ mod scout_markout_instance_tests {
             .filter(|assignment| assignment["armRole"] == "candidate")
             .map(|assignment| {
                 assert_eq!(assignment["action"]["kind"], "structural");
-                assert_eq!(assignment["action"]["policy"]["entry_timing"], "confirmation_close");
-                assert_eq!(assignment["action"]["policy"]["target_anchor"], "confirmed_opposing_swing");
-                assert_eq!(assignment["action"]["policy"]["trailing_activation_percent"], serde_json::Value::Null);
+                assert_eq!(
+                    assignment["action"]["policy"]["entry_timing"],
+                    "confirmation_close"
+                );
+                assert_eq!(
+                    assignment["action"]["policy"]["target_anchor"],
+                    "confirmed_opposing_swing"
+                );
+                assert_eq!(
+                    assignment["action"]["policy"]["trailing_activation_percent"],
+                    serde_json::Value::Null
+                );
                 assignment["action"]["stop_buffer_atr"].as_f64().unwrap()
             })
             .collect::<Vec<_>>();
@@ -7286,7 +7332,10 @@ mod scout_markout_instance_tests {
         let order_arms = assignments
             .iter()
             .filter(|assignment| {
-                matches!(assignment["armRole"].as_str(), Some("baseline" | "candidate"))
+                matches!(
+                    assignment["armRole"].as_str(),
+                    Some("baseline" | "candidate")
+                )
             })
             .collect::<Vec<_>>();
         let reserved_notional_cap = order_arms
@@ -7321,7 +7370,10 @@ mod scout_markout_instance_tests {
         let pair_ids = assignments
             .iter()
             .filter(|assignment| {
-                matches!(assignment["armRole"].as_str(), Some("baseline" | "candidate"))
+                matches!(
+                    assignment["armRole"].as_str(),
+                    Some("baseline" | "candidate")
+                )
             })
             .map(|assignment| assignment["comparisonId"].as_str().unwrap())
             .collect::<std::collections::BTreeSet<_>>();
@@ -7331,12 +7383,25 @@ mod scout_markout_instance_tests {
                 .iter()
                 .filter(|assignment| assignment["comparisonId"] == pair_id)
                 .collect::<Vec<_>>();
-            assert_eq!(pair.len(), 3, "comparison {pair_id} is missing baseline/candidate/abstention");
-            assert_eq!(pair[0]["sourceInsightEventId"], pair[1]["sourceInsightEventId"]);
-            assert_eq!(pair[0]["opportunityClusterId"], pair[1]["opportunityClusterId"]);
+            assert_eq!(
+                pair.len(),
+                3,
+                "comparison {pair_id} is missing baseline/candidate/abstention"
+            );
+            assert_eq!(
+                pair[0]["sourceInsightEventId"],
+                pair[1]["sourceInsightEventId"]
+            );
+            assert_eq!(
+                pair[0]["opportunityClusterId"],
+                pair[1]["opportunityClusterId"]
+            );
             assert_eq!(pair[0]["profileId"], pair[1]["profileId"]);
             assert_eq!(pair[0]["decisionTimeMs"], pair[1]["decisionTimeMs"]);
-            assert_eq!(pair[0]["pairStopRiskBudgetUsd"], pair[1]["pairStopRiskBudgetUsd"]);
+            assert_eq!(
+                pair[0]["pairStopRiskBudgetUsd"],
+                pair[1]["pairStopRiskBudgetUsd"]
+            );
             assert_eq!(pair[0]["action"]["kind"], "baseline");
             assert_eq!(pair[0]["pairedActionSha256"], pair[1]["pairedActionSha256"]);
             assert_eq!(pair[0]["pairedActionSha256"], pair[2]["pairedActionSha256"]);

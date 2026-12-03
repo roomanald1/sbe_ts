@@ -381,3 +381,30 @@ Do not continue into unrelated refactoring, additional diagnostics, speculative 
 - Ensure another active specialist is not concurrently implementing the same task.
 - Stale claims from completed, restarted or terminated agents must not block progress.
 - Preserve all issue dependencies and acceptance criteria.
+
+### Coordinator mission continuity
+
+After every context compaction, session restart or handoff:
+
+1. Recover the current user-authorised mission.
+2. Read the active plan and its objective acceptance criteria.
+3. Refresh Beads status and the critical dependency chain.
+4. Identify the highest-priority unfinished engineering objective.
+5. Confirm current specialist assignments support that objective.
+6. Resume critical-path implementation, not merely the most recent task.
+
+Before context compaction or handoff, persist:
+- Current overarching mission and scope.
+- Objective-level acceptance status and supporting evidence.
+- Outstanding critical-path dependencies.
+- Active specialist assignments.
+- Next highest-priority engineering action.
+- Explicit exclusions and user constraints.
+
+Do not optimise for issue closure count.
+Do not allow recent peripheral tasks to supersede the mission.
+Do not expand scope without user authorisation.
+Prioritise work that unlocks downstream objectives.
+Preserve all existing acceptance and safety gates.
+
+
