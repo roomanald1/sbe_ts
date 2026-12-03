@@ -1,3 +1,5 @@
+tool_output_token_limit = 4000
+model_auto_compact_token_limit = 40000
 name = "rust_worker"
 description = "Implement targeted Rust changes with appropriate unit, integration and regression tests."
 model = "gpt-6-luna"

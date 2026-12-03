@@ -1,3 +1,5 @@
+tool_output_token_limit = 2000
+model_auto_compact_token_limit = 20000
 name = "explorer"
 description = "Perform narrowly scoped read-only investigations. Return precise file paths, symbols and evidence."
 model = "gpt-6-luna"

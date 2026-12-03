@@ -1,3 +1,5 @@
+tool_output_token_limit = 2000
+model_auto_compact_token_limit = 20000
 name = "documentation"
 description = "Maintain documentation, Beads records and confirmed reusable repository knowledge."
 model = "gpt-6-luna"

@@ -1,3 +1,5 @@
+tool_output_token_limit = 4000
+model_auto_compact_token_limit = 60000
 name = "quantitative"
 description = "Analyse trading strategies, statistical validity, net expectancy, evidence and walk-forward results."
 model = "gpt-6-luna"

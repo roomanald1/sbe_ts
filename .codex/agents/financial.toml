@@ -1,3 +1,5 @@
+tool_output_token_limit = 4000
+model_auto_compact_token_limit = 60000
 name = "financial"
 description = "Ensure financial correctness, accounting, fees, capital conservation, risk and reconciliation."
 model = "gpt-6-luna"

@@ -1,3 +1,5 @@
+tool_output_token_limit = 4000
+model_auto_compact_token_limit = 40000
 name = "integration"
 description = "Implement and execute cross-system integration, regression and deterministic lifecycle tests."
 model = "gpt-6-luna"
