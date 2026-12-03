@@ -14,6 +14,7 @@ import {
 
 let viteServer: ViteDevServer;
 let Panel: typeof import('./OrdersPositionsWidget').OrdersPositionsPanel;
+let ClosedExcursionPath: typeof import('./OrdersPositionsWidget').ClosedExcursionPath;
 
 before(async () => {
   viteServer = await createServer({
@@ -25,6 +26,8 @@ before(async () => {
     '/src/views/OrdersPositionsWidget.tsx',
   );
   Panel = module.OrdersPositionsPanel as typeof Panel;
+  ClosedExcursionPath =
+    module.ClosedExcursionPath as typeof ClosedExcursionPath;
 });
 after(async () => {
   await viteServer?.close();
@@ -107,6 +110,36 @@ function render(
 }
 
 describe('OrdersPositionsPanel compact operator redesign', () => {
+  it('labels persisted structure markers as decision-time with lifecycle and hindsight unknown', () => {
+    const html = renderToStaticMarkup(
+      createElement(ClosedExcursionPath, {
+        path: {
+          entryPrice: 100,
+          entryTimestampMs: 1_000,
+          direction: 1,
+          quotes: [
+            { timestamp: 1_000, bid: 100, ask: 100.1 },
+            { timestamp: 2_000, bid: 101, ask: 101.1 },
+          ],
+        },
+        structureOverlay: {
+          status: 'known',
+          lifecycle: 'unknown',
+          hindsight: 'not_provided',
+          basis: 'decision_time',
+          policyReferenceStatus: 'known',
+          attribution: { detectorId: 'REV-SFP:v1' },
+          policyReference: { policyId: 'policy-1', policyVersion: 3 },
+          points: [{ timestamp: 900, price: 95, role: 'sweep-extreme' }],
+          occurrenceTimeMs: 900,
+        },
+      }),
+    );
+    assert.match(html, /Decision-time REV-SFP:v1 geometry/);
+    assert.match(html, /lifecycle unknown, hindsight not_provided/);
+    assert.match(html, /Policy policy-1 v3 \(known\)/);
+  });
+
   it('keeps the panel body as the only table scrollport so expanded details preserve sticky headers', () => {
     const styles = readFileSync(
       new URL('../styles/autotrader.css', import.meta.url),
