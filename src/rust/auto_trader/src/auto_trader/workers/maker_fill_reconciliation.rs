@@ -27,7 +27,7 @@ fn passive_retest_action_hash_is_valid(value: &str) -> bool {
 /// market_path contains match-response snapshots with a match-request cursor,
 /// not a canonical market-mark record ID or a detector acceptance state, so a
 /// quote beyond the sweep boundary alone is not enough to cancel as invalidated.
-fn passive_retest_source_expiry_ms(order: &TraderOrder) -> Option<u64> {
+pub(super) fn passive_retest_source_expiry_ms(order: &TraderOrder) -> Option<u64> {
     let snapshot = order.revalidation_snapshot.as_ref()?;
     let request = snapshot.submission_request.as_ref()?;
     let body = &request.body;

@@ -40,7 +40,8 @@ pub use input::{
     StrategyWalkForwardCoverage, StrategyWalkForwardEstimator, StrategyWalkForwardEvidence,
     StrategyWalkForwardEvidenceScope, StrategyWalkForwardValidationLineage,
     StrategyWalkForwardValidationStatus, StructureContinuationProjection,
-    StructureReversalProjection, WindowedSignalValue, classify_live_market_state, market_regime,
+    StructureReversalProjection, TerminalStructureDisposition, TerminalStructureReason,
+    WindowedSignalValue, classify_live_market_state, market_regime,
     prepare_live_strategy_signal, regime_conditioned_parameter_value, strategy_parameter_value,
 };
 pub use live_evaluation::{

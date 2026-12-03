@@ -1593,6 +1593,173 @@ mod live_bar_tests {
         }
     }
 
+    fn sfp_identity(
+        cluster_id: &str,
+        expiry_at_ms: u64,
+    ) -> super::StructureOccurrenceIdentity {
+        let mut identity = mint_structure_occurrence_identity("REV-SFP:v1")
+            .expect("REV-SFP has a source identity");
+        identity.opportunity_cluster_id = cluster_id.to_owned();
+        identity.sfp_direction = Some("bearish".to_owned());
+        identity.sfp_sweep_extreme = Some(105.0);
+        identity.sfp_expiry_at_ms = Some(expiry_at_ms);
+        identity
+    }
+
+    fn sfp_projection() -> StructureReversalProjection {
+        StructureReversalProjection {
+            detector_id: "REV-SFP:v1".into(),
+            result: "no_match".into(),
+            availability: "available".into(),
+            market_stream_status: "active".into(),
+            observed_at_ms: Some(60_000),
+            ..Default::default()
+        }
+    }
+
+    fn sfp_checkpoint(
+        identity: super::StructureOccurrenceIdentity,
+    ) -> StructureIdentityCheckpoint {
+        StructureIdentityCheckpoint {
+            version: 1,
+            symbol: "BTC-USDT".to_owned(),
+            watermark: 1,
+            closed_bar_epoch: Some(7),
+            closed_bar_cursor: Some(20),
+            occurrences: vec![identity],
+        }
+    }
+
+    #[test]
+    fn rev_sfp_closed_bar_invalidation_retains_exact_cluster_and_restarts_monotonically() {
+        let cluster_id = "op1-0123456789abcdef0123456789abcdef";
+        let mut engine = SignalEngine::default();
+        engine.restore_structure_identity_checkpoint(
+            "BTC-USDT",
+            Some(sfp_checkpoint(sfp_identity(cluster_id, 90_000))),
+        );
+        engine.ingest_structure_trade(60_000, 106.0, 1.0, true, Some("first"));
+        engine.ingest_structure_trade(120_000, 104.0, 1.0, true, Some("second"));
+
+        let mut projection = sfp_projection();
+        projection.observed_at_ms = engine.structure_last_completed_at;
+        let mut reversals = vec![projection];
+        engine.apply_structure_identities(&mut reversals, &mut []);
+        let terminal = reversals[0]
+            .terminal_disposition
+            .as_ref()
+            .expect("closed close beyond sweep extreme invalidates the exact SFP");
+        assert_eq!(reversals[0].result, "terminal_invalidated");
+        assert_eq!(
+            terminal.reason,
+            super::TerminalStructureReason::Invalidated
+        );
+        assert_eq!(terminal.opportunity_cluster_id, cluster_id);
+        assert_eq!(terminal.source_time_ms, 119_999);
+        assert_eq!((terminal.event_epoch, terminal.cursor), (8, 21));
+        assert_eq!(reversals[0].opportunity_cluster_id.as_deref(), Some(cluster_id));
+
+        let checkpoint = engine.structure_identity_checkpoint("BTC-USDT");
+        assert_eq!(
+            (checkpoint.closed_bar_epoch, checkpoint.closed_bar_cursor),
+            (Some(8), Some(21))
+        );
+        assert!(checkpoint.occurrences.is_empty(), "terminal identity is consumed once");
+        let mut restarted = SignalEngine::default();
+        restarted.restore_structure_identity_checkpoint("BTC-USDT", Some(checkpoint));
+        assert_eq!(
+            (restarted.structure_closed_bar_epoch, restarted.structure_closed_bar_cursor),
+            (Some(8), Some(21))
+        );
+        restarted.ingest_structure_trade(180_000, 104.0, 1.0, true, Some("third"));
+        restarted.ingest_structure_trade(240_000, 103.0, 1.0, true, Some("fourth"));
+        assert_eq!(
+            (restarted.structure_closed_bar_epoch, restarted.structure_closed_bar_cursor),
+            (Some(9), Some(22))
+        );
+    }
+
+    #[test]
+    fn rev_sfp_expiry_is_inclusive_and_retains_exact_cluster() {
+        let cluster_id = "op1-fedcba9876543210fedcba9876543210";
+        let mut engine = SignalEngine::default();
+        engine.restore_structure_identity_checkpoint(
+            "BTC-USDT",
+            Some(sfp_checkpoint(sfp_identity(cluster_id, 60_000))),
+        );
+        engine.ingest_structure_trade(60_000, 104.0, 1.0, true, Some("first"));
+        engine.ingest_structure_trade(120_000, 104.0, 1.0, true, Some("second"));
+        let mut projection = sfp_projection();
+        projection.observed_at_ms = engine.structure_last_completed_at;
+        let mut reversals = vec![projection];
+        engine.apply_structure_identities(&mut reversals, &mut []);
+
+        let terminal = reversals[0]
+            .terminal_disposition
+            .as_ref()
+            .expect("expiry boundary is inclusive");
+        assert_eq!(reversals[0].result, "terminal_expired");
+        assert_eq!(
+            terminal.reason,
+            super::TerminalStructureReason::Expired
+        );
+        assert_eq!(terminal.opportunity_cluster_id, cluster_id);
+        assert_eq!(terminal.source_time_ms, 119_999);
+        assert_eq!((terminal.event_epoch, terminal.cursor), (8, 21));
+    }
+
+    #[test]
+    fn rev_sfp_terminal_disposition_fails_closed_for_legacy_and_unreliable_continuity() {
+        let cluster_id = "op1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let legacy = StructureIdentityCheckpoint {
+            closed_bar_epoch: None,
+            closed_bar_cursor: None,
+            ..sfp_checkpoint(sfp_identity(cluster_id, 60_000))
+        };
+        let mut missing = SignalEngine::default();
+        missing.restore_structure_identity_checkpoint("BTC-USDT", Some(legacy));
+        missing.advance_structure_bar_event(60_000, 106.0);
+        let mut reversals = vec![sfp_projection()];
+        missing.apply_structure_identities(&mut reversals, &mut []);
+        assert!(reversals[0].terminal_disposition.is_none());
+        assert_ne!(reversals[0].result, "terminal_invalidated");
+
+        let mut absent = SignalEngine::default();
+        absent.restore_structure_identity_checkpoint("BTC-USDT", None);
+        absent.advance_structure_bar_event(60_000, 106.0);
+        let mut absent_projection = vec![sfp_projection()];
+        absent.apply_structure_identities(&mut absent_projection, &mut []);
+        assert!(absent_projection[0].terminal_disposition.is_none());
+        assert_ne!(absent_projection[0].result, "terminal_invalidated");
+
+        for (stream_status, availability, gap_count, rejected) in [
+            ("gap", "available", 0, 0),
+            ("active", "available", 1, 0),
+            ("out_of_order", "available", 0, 0),
+            ("active", "available", 0, 1),
+            ("active", "unavailable", 0, 0),
+        ] {
+            let mut engine = SignalEngine::default();
+            engine.restore_structure_identity_checkpoint(
+                "BTC-USDT",
+                Some(sfp_checkpoint(sfp_identity(cluster_id, 60_000))),
+            );
+            engine.advance_structure_bar_event(60_000, 106.0);
+            let mut projection = sfp_projection();
+            projection.market_stream_status = stream_status.into();
+            projection.availability = availability.into();
+            projection.gap_count = gap_count;
+            projection.rejected_out_of_order = rejected;
+            let mut projections = vec![projection];
+            engine.apply_structure_identities(&mut projections, &mut []);
+            assert!(
+                projections[0].terminal_disposition.is_none(),
+                "status={stream_status}, availability={availability}, gaps={gap_count}, rejected={rejected}"
+            );
+            assert_ne!(projections[0].result, "terminal_invalidated");
+        }
+    }
+
     #[test]
     fn structure_occurrence_ids_are_stable_distinct_and_restored() {
         let mut engine = SignalEngine::default();
@@ -1692,6 +1859,8 @@ mod live_bar_tests {
             version: 9,
             symbol: "BTC-USDT".into(),
             watermark: 0,
+            closed_bar_epoch: None,
+            closed_bar_cursor: None,
             occurrences: Vec::new(),
         };
         unsupported
@@ -1707,6 +1876,8 @@ mod live_bar_tests {
                 version: 1,
                 symbol: "BTC-USDT".into(),
                 watermark: 0,
+                closed_bar_epoch: None,
+                closed_bar_cursor: None,
                 occurrences: (0..65)
                     .map(|_| super::mint_structure_occurrence_identity("REV-2BAR:v1").unwrap())
                     .collect::<Vec<_>>(),
@@ -1733,7 +1904,11 @@ mod live_bar_tests {
         let signal = engine.snapshot("BTC-USDT", 60_000).unwrap();
         assert_eq!(signal.candle_reversals.len(), 7);
         assert_eq!(signal.candle_reversals[0].timeframe_ms, 60_000);
-        assert_eq!(signal.candle_reversals[0].observed_at_ms, Some(60_000));
+        assert_eq!(
+            signal.candle_reversals[0].observed_at_ms,
+            Some(59_999),
+            "structure observation time must identify the latest completed causal bar"
+        );
         assert_eq!(
             signal.candle_reversals[0].market_stream_status,
             "developing_only"
@@ -1848,6 +2023,8 @@ mod live_bar_tests {
                 version: 1,
                 symbol: "BTC-USDT".into(),
                 watermark: 0,
+                closed_bar_epoch: Some(1),
+                closed_bar_cursor: Some(1),
                 occurrences: Vec::new(),
             }),
         );

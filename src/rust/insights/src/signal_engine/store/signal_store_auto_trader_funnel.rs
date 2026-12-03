@@ -1561,6 +1561,18 @@ fn funnel_opportunity_group_count(
 }
 
 fn load_auto_trader_funnel_snapshot_sync(path: &PathBuf) -> Result<AutoTraderFunnelSnapshot> {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(i64::MAX as u128) as i64;
+    load_auto_trader_funnel_snapshot_sync_at(path, autotrader_funnel_minute(now_ms))
+}
+
+fn load_auto_trader_funnel_snapshot_sync_at(
+    path: &PathBuf,
+    as_of_ms: i64,
+) -> Result<AutoTraderFunnelSnapshot> {
     let connection = SignalStore::open_database_path(path)?;
     let complete_from_ms: i64 = connection.query_row(
         "SELECT complete_from_ms FROM auto_trader_funnel_metadata WHERE id = 1",
@@ -1572,12 +1584,6 @@ fn load_auto_trader_funnel_snapshot_sync(path: &PathBuf) -> Result<AutoTraderFun
         [],
         |row| row.get(0),
     )?;
-    let now_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis()
-        .min(i64::MAX as u128) as i64;
-    let as_of_ms = autotrader_funnel_minute(now_ms);
     let retained_from_ms = as_of_ms.saturating_sub(AUTOTRADER_FUNNEL_DETAIL_RETENTION_MS);
     let opportunity_identity_retained_from_ms = retained_from_ms;
     let window_specs = [
@@ -3445,7 +3451,7 @@ mod auto_trader_funnel_tests {
         transaction.commit().unwrap();
 
         let started = std::time::Instant::now();
-        let snapshot = load_auto_trader_funnel_snapshot_sync(&path).unwrap();
+        let snapshot = load_auto_trader_funnel_snapshot_sync_at(&path, window_end_ms).unwrap();
         let elapsed = started.elapsed();
         let seven_days = &snapshot.windows[2];
         let rejection = seven_days
@@ -3696,7 +3702,7 @@ mod auto_trader_funnel_tests {
         transaction.commit().unwrap();
 
         let started = std::time::Instant::now();
-        let snapshot = load_auto_trader_funnel_snapshot_sync(&path).unwrap();
+        let snapshot = load_auto_trader_funnel_snapshot_sync_at(&path, window_end_ms).unwrap();
         let elapsed = started.elapsed();
         let seven_days = &snapshot.windows[2];
         let rejection = seven_days

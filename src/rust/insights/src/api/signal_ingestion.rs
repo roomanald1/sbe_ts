@@ -545,6 +545,20 @@ fn strategy_signal_from_snapshot(
                 variant_id: value.variant_id.clone(),
                 parameters_sha256: value.parameters_sha256.clone(),
                 parameters: value.parameters.clone(),
+                terminal_disposition: value.terminal_disposition.as_ref().map(|terminal| {
+                    strategy::TerminalStructureDisposition {
+                        detector_id: terminal.detector_id.clone(),
+                        reason: serde_json::from_value(
+                            serde_json::to_value(&terminal.reason)
+                                .expect("terminal reason is serializable"),
+                        )
+                        .expect("Strategy terminal reason mirrors Insights wire enum"),
+                        opportunity_cluster_id: terminal.opportunity_cluster_id.clone(),
+                        source_time_ms: terminal.source_time_ms,
+                        event_epoch: terminal.event_epoch,
+                        cursor: terminal.cursor,
+                    }
+                }),
             })
             .collect(),
         continuations: snapshot
@@ -1375,8 +1389,8 @@ mod signal_ingestion_tests {
             evidence_coverage: None,
             estimated_accuracy: None,
             candle_reversals: vec![insights::signals::StructureReversalProjection {
-                detector_id: "engulfing_bullish_v1".into(),
-                result: "candidate".into(),
+                detector_id: "REV-SFP:v1".into(),
+                result: "terminal_invalidated".into(),
                 direction: Some("bullish".into()),
                 timeframe_ms: 60_000,
                 availability: "available".into(),
@@ -1408,7 +1422,17 @@ mod signal_ingestion_tests {
                     "lookback_bars".into(),
                     20.0,
                 )])),
-                terminal_disposition: None,
+                terminal_disposition: Some(
+                    serde_json::from_value(serde_json::json!({
+                        "detectorId": "REV-SFP:v1",
+                        "reason": "invalidated",
+                        "opportunityClusterId": "op1-test-fixture-01",
+                        "sourceTimeMs": 1_800_000_000_456u64,
+                        "eventEpoch": 17,
+                        "cursor": 932,
+                    }))
+                    .unwrap(),
+                ),
             }],
             continuations: vec![insights::signals::StructureContinuationProjection {
                 detector_id: "trend_pullback_v1".into(),
@@ -1506,7 +1530,7 @@ mod signal_ingestion_tests {
         assert_eq!(signal.candle_reversals.len(), 1);
         assert_eq!(
             signal.candle_reversals[0].detector_id,
-            "engulfing_bullish_v1"
+            "REV-SFP:v1"
         );
         assert_eq!(
             signal.candle_reversals[0].direction.as_deref(),
@@ -1547,6 +1571,18 @@ mod signal_ingestion_tests {
             Some(1_800_000_000_700)
         );
         assert_eq!(signal.candle_reversals[0].confirmation_bars, Some(2));
+        let terminal = signal.candle_reversals[0].terminal_disposition.as_ref().unwrap();
+        assert_eq!(terminal.detector_id, "REV-SFP:v1");
+        assert_eq!(terminal.opportunity_cluster_id, "op1-test-fixture-01");
+        assert_eq!(terminal.source_time_ms, 1_800_000_000_456);
+        assert_eq!(terminal.event_epoch, 17);
+        assert_eq!(terminal.cursor, 932);
+        assert!(signal.candle_reversals[0].source_attribution(Some("range"), Some(60)).is_none());
+        let terminal_wire = serde_json::to_value(terminal).unwrap();
+        assert_eq!(terminal_wire["reason"], "invalidated");
+        assert_eq!(terminal_wire["sourceTimeMs"], 1_800_000_000_456u64);
+        assert_eq!(terminal_wire["eventEpoch"], 17);
+        assert_eq!(terminal_wire["cursor"], 932);
         assert_eq!(
             signal.candle_reversals[0].opportunity_cluster_id.as_deref(),
             Some("op1-test-fixture-01")

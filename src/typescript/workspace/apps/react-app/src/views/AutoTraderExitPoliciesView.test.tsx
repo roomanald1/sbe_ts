@@ -508,6 +508,97 @@ describe('AutoTraderExitPoliciesPanel', () => {
     );
   });
 
+  it('renders the supported risk-adjusted metric catalogue with exact coverage and unavailable reasons', () => {
+    const source = 'learning.executable_exit_replay';
+    const reason = 'complete only for independently sourced observations';
+    const metrics: ExitPolicyAssessmentRow['metrics'] = [
+      'net_expectancy_percent',
+      'profit_factor',
+      'payoff_ratio',
+      'average_winner_percent',
+      'average_loser_percent',
+      'winner_preservation_rate',
+      'loser_recovery_rate',
+      'max_trade_sequence_drawdown_percent_points',
+      'mean_to_sample_standard_deviation',
+      'capital_efficiency',
+      'modeled_fee_burden_percent',
+      'measured_slippage_percent_of_notional',
+      'worst_market_regime_improvement_percent',
+      'worst_direction_improvement_percent',
+    ].map((key, index) => ({
+      key,
+      value: index + 0.25,
+      coverageStatus: 'complete' as const,
+      sampleCount: 40,
+      sourceFields: [source],
+      reason,
+    }));
+    metrics.push({
+      key: 'expectancy_r',
+      value: undefined,
+      coverageStatus: 'unavailable',
+      sampleCount: 0,
+      sourceFields: [],
+      reason: 'authoritative initial-risk evidence is unavailable',
+    });
+    metrics.push({
+      key: 'mean_position_duration_ms',
+      value: undefined,
+      coverageStatus: 'partial',
+      sampleCount: 12,
+      sourceFields: ['entry_timestamp_ms', 'exit_timestamp_ms'],
+      reason: 'timestamps are missing for other observations',
+    });
+
+    const assessment: ExitPolicyAssessmentRow = {
+      id: 'ETH-USDT:mean-reversion:exit-profile-v4',
+      symbol: 'ETH-USDT',
+      strategy: 'mean-reversion',
+      profileId: 'exit-profile-v4',
+      profileVersion: 4,
+      sampleCount: 40,
+      promotionEligible: false,
+      promotionBlockers: ['holdout_validation_incomplete'],
+      blockersAvailable: true,
+      metrics,
+    };
+    const html = renderToStaticMarkup(
+      createElement(AutoTraderExitPoliciesPanel, {
+        state: state({
+          view: 'assessments',
+          assessmentStatus: 'available',
+          assessments: [assessment],
+          publishedPoliciesAvailable: true,
+          publishedPolicies: [],
+        }),
+        onViewChange() {},
+        onStrategyChange() {},
+        onSymbolChange() {},
+      }),
+    );
+
+    for (const metric of metrics) assert.match(html, new RegExp(metric.key));
+    assert.match(html, /net_expectancy_percent[\s\S]*?0\.25/);
+    assert.match(html, /worst_direction_improvement_percent[\s\S]*?13\.25/);
+    assert.match(html, /learning\.executable_exit_replay/);
+    assert.match(html, /complete only for independently sourced observations/);
+    assert.match(html, /expectancy_r[\s\S]*?Unavailable[\s\S]*?unavailable/);
+    assert.match(html, /authoritative initial-risk evidence is unavailable/);
+    assert.match(
+      html,
+      /mean_position_duration_ms[\s\S]*?Unavailable[\s\S]*?partial/,
+    );
+    assert.match(html, /timestamps are missing for other observations/);
+    assert.match(html, /holdout_validation_incomplete/);
+    assert.match(html, /Not promotion-eligible/);
+    assert.match(html, /No policy is currently published/);
+    assert.match(
+      html,
+      /AutoTrader active-policy application\/readback is unavailable/,
+    );
+  });
+
   it('renders a source-backed maximum-holding candidate only with metric coverage', () => {
     const assessment: ExitPolicyAssessmentRow = {
       id: 'BTC-USDT:trend-50-200:2',

@@ -2620,6 +2620,520 @@ async fn selected_exit_profiles_survive_global_fallback_updates_and_reach_barrie
     server.abort();
 }
 
+fn rev_sfp_terminal_report(
+    now_ms: u64,
+    cluster_id: &str,
+    reason: &str,
+    availability: &str,
+    include_terminal: bool,
+) -> strategy::LiveStrategyDecisionReport {
+    let terminal = include_terminal.then(|| {
+        serde_json::json!({
+            "detectorId":"REV-SFP",
+            "reason":reason,
+            "opportunityClusterId":cluster_id,
+            "sourceTimeMs":now_ms - 2_000,
+            "eventEpoch":7,
+            "cursor":41
+        })
+    });
+    serde_json::from_value(serde_json::json!({
+        "contract_version":1,
+        "event_id":format!("worker-event-{cluster_id}"),
+        "event_identity_version":1,
+        "episode_id":"worker-episode-1",
+        "strategy":"live-momentum",
+        "symbol":"BTC-USDT",
+        "profile_id":"profile-a",
+        "profile_version":3,
+        "parameter_hash":"profile-a",
+        "event_time_ms":now_ms - 1_000,
+        "decision":"enter",
+        "reason":null,
+        "walk_forward_evidence":null,
+        "signal":{
+            "symbol":"BTC-USDT",
+            "direction":"bullish",
+            "strength":0.7,
+            "timestamp":now_ms - 1_000,
+            "stale":false,
+            "score":0.7,
+            "strategy_candidate":true,
+            "strategy":"live-momentum",
+            "realized_pnl":0.0,
+            "candle_reversals":[{
+                "detector_id":"REV-SFP",
+                "result":if include_terminal { format!("terminal_{reason}") } else { "matched".to_owned() },
+                "availability":availability,
+                "market_stream_status":"no_trade_data",
+                "gap_count":0,
+                "rejected_out_of_order":0,
+                "level":100.0,
+                "sweep_extreme":99.0,
+                "terminal_disposition":terminal
+            }]
+        }
+    })).expect("typed live decision report fixture")
+}
+
+fn passive_revalidation_order(execution_id: &str, cluster_id: &str, now_ms: u64) -> TraderOrder {
+    let digest = format!("sha256:{}", "a".repeat(64));
+    let lifecycle = serde_json::json!({
+        "opportunity_id":format!("opportunity-{cluster_id}")
+    });
+    let action_arm_lineage = serde_json::json!({
+        "arm_role":"candidate",
+        "action_sha256":digest,
+        "assignment_id":format!("request-{cluster_id}"),
+        "source_insight_event_id":"insights-event-1",
+        "opportunity_cluster_id":cluster_id,
+        "comparison_id":"comparison-1",
+        "arm_id":"candidate-1",
+        "symbol":"BTC-USDT"
+    });
+    let decision_mark = serde_json::json!({
+        "symbol":"BTC-USDT",
+        "quote_timestamp_ms":now_ms - 6_000,
+        "source_system":"paper_exchange.market_data_cache",
+        "source_epoch":"book-epoch-1",
+        "source_cursor":12,
+        "source_record_id":"paper-book:v1:book-epoch-1:BTC-USDT:12"
+    });
+    let scout_passive_entry_revalidation = serde_json::json!({
+        "schema_version":1,
+        "entry_timing":"first_reclaim_retest",
+        "market_touch_is_not_a_fill":true,
+        "realized_outcomes_require_authoritative_pm_fill":true,
+        "request_id":format!("request-{cluster_id}"),
+        "source_insight_event_id":"insights-event-1",
+        "opportunity_cluster_id":cluster_id,
+        "comparison_id":"comparison-1",
+        "arm_id":"candidate-1",
+        "action_sha256":digest,
+        "source_level":100.0,
+        "sweep_extreme":99.0,
+        "atr_at_sweep":1.0,
+        "limit_price":100.0,
+        "expires_at_ms":now_ms + 60_000,
+        "decision_mark":decision_mark
+    });
+    let body = serde_json::json!({
+        "order_type":"post-only-limit",
+        "limit_price":100.0,
+        "expires_at":now_ms + 60_000,
+        "lifecycle":lifecycle,
+        "action_arm_lineage":action_arm_lineage,
+        "scout_passive_entry_revalidation":scout_passive_entry_revalidation
+    });
+    let submission_request = serde_json::json!({
+        "schema_version":1,
+        "method":"POST",
+        "path":"/positions/orders",
+        "body":body
+    });
+    let revalidation_snapshot = serde_json::json!({
+        "symbol":"BTC-USDT",
+        "strategy":"live-momentum",
+        "direction":"bullish",
+        "signal_timestamp_ms":now_ms - 6_000,
+        "opportunity_id":format!("opportunity-{cluster_id}"),
+        "profile_id":"profile-a",
+        "profile_version":3,
+        "parameter_hash":"profile-a",
+        "event_identity_version":1,
+        "event_id":format!("submission-event-{cluster_id}"),
+        "episode_id":"worker-episode-1",
+        "submission_request":submission_request
+    });
+    let order = serde_json::json!({
+        "timestamp":now_ms - 5_000,
+        "symbol":"BTC-USDT",
+        "side":"buy",
+        "order_type":"PostOnlyLimit · P0",
+        "purpose":"signal",
+        "strategy":"live-momentum",
+        "quantity":1.0,
+        "filled_quantity":0.0,
+        "average_price":null,
+        "status":"partially_filled",
+        "realized_pnl":0.0,
+        "execution_order_id":execution_id,
+        "expires_at":now_ms + 60_000,
+        "submitted_limit_price":100.0,
+        "revalidation_snapshot":revalidation_snapshot
+    });
+    serde_json::from_value(order).expect("persisted passive order fixture")
+}
+
+fn seed_real_pm_ledger(path: &std::path::Path, active_order_ids: &[&str]) {
+    let db = rusqlite::Connection::open(path).expect("isolated PM fixture database");
+    db.execute_batch(
+        "CREATE TABLE ledger_meta(id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL);
+         CREATE TABLE trades(id TEXT PRIMARY KEY, symbol TEXT NOT NULL, timestamp INTEGER NOT NULL, side TEXT NOT NULL, quantity REAL NOT NULL, execution_price REAL NOT NULL, payload TEXT NOT NULL);
+         CREATE TABLE dated_carry_positions(id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+         CREATE TABLE topups(id INTEGER PRIMARY KEY, payload TEXT NOT NULL);
+         CREATE TABLE resting_orders(id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+         CREATE TABLE barrier_orders(id TEXT PRIMARY KEY, payload TEXT NOT NULL);
+         CREATE TABLE scheduled_runs(id TEXT PRIMARY KEY, payload TEXT NOT NULL);",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO ledger_meta(id,payload) VALUES(1,?1)",
+        [r#"{"initial_cash":10000.0,"max_leverage":null,"fill_id_epoch":"test-fill-epoch","fill_id_sequence":2}"#],
+    )
+    .unwrap();
+    for id in active_order_ids {
+        let residual = if *id == "pm-order-cancel" { 0.75 } else { 1.0 };
+        let payload = serde_json::json!({
+            "id":id,
+            "symbol":"BTC-USDT",
+            "side":"buy",
+            "quantity":1.0,
+            "remaining_quantity":residual,
+            "limit_price":100.0,
+            "timestamp":1_000,
+            "maker_fee_rate":0.001,
+            "estimated_fee":-residual * 100.0 * 0.001,
+            "expires_at":4_000_000_000_000_u64,
+            "time_in_force":"GTD",
+            "post_only":true,
+            "source":"auto",
+            "parent_order_id":id,
+            "client_order_id":id,
+            "reduce_only":false,
+            "market_path":[],
+            "market_path_completeness":"unavailable",
+            "market_path_dropped_samples":0
+        });
+        db.execute(
+            "INSERT INTO resting_orders(id,payload) VALUES(?1,?2)",
+            rusqlite::params![id, payload.to_string()],
+        )
+        .unwrap();
+    }
+    for (id, order_id, quantity, sequence) in [
+        ("pm-fill-cancel", "pm-order-cancel", 0.25, 1_u64),
+        ("pm-fill-race", "pm-order-race", 0.40, 2_u64),
+    ] {
+        let payload = serde_json::json!({
+            "id":id,
+            "fill_id":format!("pm-fill:v1:test-fill-epoch:{sequence}"),
+            "symbol":"BTC-USDT",
+            "side":"buy",
+            "quantity":quantity,
+            "execution_price":100.0,
+            "timestamp":2_000 + sequence,
+            "source":"auto",
+            "parent_order_id":order_id,
+            "client_order_id":order_id,
+            "fee":0.025,
+            "fee_known":true,
+            "fee_currency":"USDT",
+            "fee_rate":0.001,
+            "fee_liquidity":"maker",
+            "resting_order_id":order_id
+        });
+        db.execute(
+            "INSERT INTO trades(id,symbol,timestamp,side,quantity,execution_price,payload) VALUES(?1,'BTC-USDT',?2,'buy',?3,100.0,?4)",
+            rusqlite::params![id, 2_000_i64 + sequence as i64, quantity, payload.to_string()],
+        )
+        .unwrap();
+    }
+}
+
+async fn wait_for_real_pm_service(endpoint: &str) {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if crate::service_rpc::position_get_at(endpoint, "/positions/orders")
+                .await
+                .is_ok()
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("real PM service should accept requests within the bounded startup window");
+}
+
+async fn wait_for_pm_ledger_order_count(path: &std::path::Path, expected: i64) {
+    let path = path.to_path_buf();
+    tokio::time::timeout(Duration::from_secs(5), async move {
+        loop {
+            let snapshot_path = path.clone();
+            let count = tokio::task::spawn_blocking(move || {
+                let db = rusqlite::Connection::open(snapshot_path)?;
+                db.query_row("SELECT COUNT(*) FROM resting_orders", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .map_err(anyhow::Error::from)
+            })
+            .await
+            .expect("PM persistence observation task should complete");
+            if count.as_ref().is_ok_and(|count| *count == expected) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the production PM writer should durably persist terminal cancellations");
+}
+
+#[tokio::test]
+async fn rev_sfp_terminal_cancellation_uses_real_pm_ledger_and_reconciles_restart_races() {
+    let _environment = super::service_endpoint_environment_lock();
+    crate::service_rpc::clear_rpc_client_pool_for_tests();
+    let first_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let first_address = first_listener.local_addr().unwrap();
+    drop(first_listener);
+    let second_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let second_address = second_listener.local_addr().unwrap();
+    drop(second_listener);
+    let first_endpoint = format!("ws://{first_address}");
+    let second_endpoint = format!("ws://{second_address}");
+    let pm_db_path = unique_path("rev-sfp-terminal-real-pm").with_extension("sqlite");
+    let settings_path = unique_path("rev-sfp-terminal-auto-trader").with_extension("json");
+    let mut cleanup = LifecycleArtifactCleanup(Vec::new());
+    cleanup.add(pm_db_path.clone());
+    cleanup.add(settings_path.clone());
+    cleanup.add(settings_database_path(&settings_path));
+    seed_real_pm_ledger(
+        &pm_db_path,
+        &[
+            "pm-order-cancel",
+            "pm-order-stale",
+            "pm-order-unavailable",
+            "pm-order-no-terminal",
+            "pm-order-expired",
+        ],
+    );
+    let pm_server = position_management::positions::start_test_rsocket_service_with_writer(
+        pm_db_path.clone(),
+        first_address.to_string(),
+    )
+    .await
+    .expect("real test PM service starts on the isolated ledger");
+    wait_for_real_pm_service(&first_endpoint).await;
+    let _restore_endpoints = EndpointEnvironmentRestore {
+        position: std::env::var_os("POSITION_MANAGEMENT_RSOCKET_URL"),
+        learning: std::env::var_os("LEARNING_RSOCKET_URL"),
+        paper_exchange: std::env::var_os("PAPER_EXCHANGE_RSOCKET_URL"),
+    };
+    unsafe { std::env::set_var("POSITION_MANAGEMENT_RSOCKET_URL", &first_endpoint) };
+    let now_ms = current_time_ms();
+    let mut state = strategy_cleanup_integration_tests::test_state(Settings::default());
+    state.settings_path = settings_path.clone();
+    state.benchmark_clock = Some(Arc::new(move || now_ms));
+    {
+        let mut settings = state.settings.lock().await;
+        for (id, cluster) in [
+            ("pm-order-cancel", "cluster-cancel"),
+            ("pm-order-race", "cluster-race"),
+            ("pm-order-stale", "cluster-stale"),
+            ("pm-order-unavailable", "cluster-unavailable"),
+            ("pm-order-no-terminal", "cluster-no-terminal"),
+            ("pm-order-expired", "cluster-expired"),
+        ] {
+            settings
+                .orders
+                .push(passive_revalidation_order(id, cluster, now_ms));
+        }
+    }
+    let decision_key = (
+        "BTC-USDT".to_owned(),
+        "live-momentum".to_owned(),
+        "profile-a".to_owned(),
+    );
+    let mut stale = rev_sfp_terminal_report(
+        now_ms - 30_000,
+        "cluster-stale",
+        "invalidated",
+        "available",
+        true,
+    );
+    stale.signal.stale = true;
+    state
+        .latest_worker_decisions
+        .lock()
+        .await
+        .insert(decision_key.clone(), stale);
+    revalidate_resting_signal_orders(&state)
+        .await
+        .expect("stale terminal evidence cannot cancel");
+    state.latest_worker_decisions.lock().await.insert(
+        decision_key.clone(),
+        rev_sfp_terminal_report(
+            now_ms,
+            "cluster-unavailable",
+            "invalidated",
+            "unavailable",
+            false,
+        ),
+    );
+    revalidate_resting_signal_orders(&state)
+        .await
+        .expect("unavailable evidence cannot cancel");
+    state.latest_worker_decisions.lock().await.insert(
+        decision_key.clone(),
+        rev_sfp_terminal_report(
+            now_ms,
+            "cluster-no-terminal",
+            "invalidated",
+            "available",
+            false,
+        ),
+    );
+    revalidate_resting_signal_orders(&state)
+        .await
+        .expect("quote/geometry observation without a terminal event cannot cancel");
+
+    let fresh_invalidation =
+        rev_sfp_terminal_report(now_ms, "cluster-cancel", "invalidated", "available", true);
+    let terminal = fresh_invalidation.signal.candle_reversals[0]
+        .terminal_disposition
+        .as_ref()
+        .expect("typed terminal event is carried in the live strategy report");
+    assert_eq!(terminal.detector_id, "REV-SFP");
+    assert_eq!(terminal.opportunity_cluster_id, "cluster-cancel");
+    assert_eq!(terminal.event_epoch, 7);
+    assert_eq!(terminal.cursor, 41);
+    state
+        .latest_worker_decisions
+        .lock()
+        .await
+        .insert(decision_key.clone(), fresh_invalidation.clone());
+    revalidate_resting_signal_orders(&state)
+        .await
+        .expect("fresh exact-cluster event cancels through real PM DELETE");
+    state.latest_worker_decisions.lock().await.insert(
+        decision_key.clone(),
+        rev_sfp_terminal_report(now_ms, "cluster-race", "invalidated", "available", true),
+    );
+    revalidate_resting_signal_orders(&state)
+        .await
+        .expect("real PM not-found after already committed fill is idempotent");
+    state.latest_worker_decisions.lock().await.insert(
+        decision_key,
+        rev_sfp_terminal_report(now_ms, "cluster-expired", "expired", "available", true),
+    );
+    revalidate_resting_signal_orders(&state)
+        .await
+        .expect("fresh source-expired event cancels the exact passive order");
+
+    let orders = crate::service_rpc::position_get_at(&first_endpoint, "/positions/orders")
+        .await
+        .expect("read production PM active-order ledger");
+    let active_ids = orders["orders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|order| order["id"].as_str())
+        .collect::<std::collections::HashSet<_>>();
+    assert!(!active_ids.contains("pm-order-cancel"));
+    assert!(!active_ids.contains("pm-order-expired"));
+    assert!(active_ids.contains("pm-order-stale"));
+    assert!(active_ids.contains("pm-order-unavailable"));
+    assert!(active_ids.contains("pm-order-no-terminal"));
+    assert!(!active_ids.contains("pm-order-race"));
+    let history =
+        crate::service_rpc::position_get_at(&first_endpoint, "/positions/orders/history?limit=20")
+            .await
+            .expect("read production PM cancellation history");
+    let execution_paths = history["execution_paths"].as_array().unwrap();
+    for id in ["pm-order-cancel", "pm-order-expired"] {
+        let terminal = execution_paths
+            .iter()
+            .find(|path| path["order"]["id"] == id && path["terminal_reason"] == "cancelled")
+            .unwrap_or_else(|| panic!("real PM ledger must retain cancelled residual for {id}"));
+        if id == "pm-order-cancel" {
+            assert_eq!(terminal["order"]["remaining_quantity"], 0.75);
+            assert!(
+                terminal["order"]["market_path"]
+                    .as_array()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+    }
+    {
+        let settings = state.settings.lock().await;
+        for id in ["pm-order-cancel", "pm-order-race", "pm-order-expired"] {
+            let order = settings
+                .orders
+                .iter()
+                .find(|order| order.execution_order_id.as_deref() == Some(id))
+                .unwrap();
+            assert!(order.failure_reason.as_deref().is_some_and(|reason| {
+                reason.starts_with("revalidation_cancel_requested: REV-SFP source cluster")
+            }));
+        }
+    }
+
+    wait_for_pm_ledger_order_count(&pm_db_path, 3).await;
+    pm_server.abort();
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    unsafe { std::env::set_var("POSITION_MANAGEMENT_RSOCKET_URL", &second_endpoint) };
+    crate::service_rpc::clear_rpc_client_pool_for_tests();
+    let restarted_pm = position_management::positions::start_test_rsocket_service(
+        pm_db_path,
+        second_address.to_string(),
+    )
+    .await
+    .expect("PM restart restores the same isolated durable ledger");
+    wait_for_real_pm_service(&second_endpoint).await;
+    let restarted_orders =
+        crate::service_rpc::position_get_at(&second_endpoint, "/positions/orders")
+            .await
+            .expect("read restarted PM active-order ledger");
+    assert!(
+        restarted_orders["orders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|order| order["id"] != "pm-order-cancel" && order["id"] != "pm-order-race")
+    );
+
+    let mut restarted_state = strategy_cleanup_integration_tests::test_state(Settings::default());
+    restarted_state.settings_path = settings_path.clone();
+    restarted_state.benchmark_clock = Some(Arc::new(move || now_ms));
+    let durable_settings = read_settings_database(&settings_path)
+        .expect("AutoTrader restart settings read succeeds")
+        .expect("AutoTrader cancellation intent persisted before restart");
+    *restarted_state.settings.lock().await = durable_settings;
+    reconcile_maker_fills(&second_endpoint, &restarted_state)
+        .await
+        .expect("restart reconciliation consumes authoritative PM fill rows");
+    {
+        let settings = restarted_state.settings.lock().await;
+        for (id, expected_quantity) in [("pm-order-cancel", 0.25), ("pm-order-race", 0.40)] {
+            let order = settings
+                .orders
+                .iter()
+                .find(|order| order.execution_order_id.as_deref() == Some(id))
+                .unwrap();
+            assert!((order.filled_quantity - expected_quantity).abs() < 1e-12);
+            assert_eq!(order.status, "partially_filled_closed");
+            assert_eq!(order.processed_fill_trade_ids.len(), 1);
+        }
+        for id in [
+            "pm-order-stale",
+            "pm-order-unavailable",
+            "pm-order-no-terminal",
+        ] {
+            let order = settings
+                .orders
+                .iter()
+                .find(|order| order.execution_order_id.as_deref() == Some(id))
+                .unwrap();
+            assert!(order.failure_reason.is_none());
+            assert_eq!(order.filled_quantity, 0.0);
+        }
+    }
+    restarted_pm.abort();
+    crate::service_rpc::clear_rpc_client_pool_for_tests();
+}
 #[tokio::test]
 async fn scout_assignment_route_persists_fail_closed_revsfp_dispositions() {
     // This bounded route test exercises source identity, stale/mismatched

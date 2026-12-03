@@ -14,10 +14,10 @@
   --surface-hover: #2b2d30;
   --surface-control: #141516;
   --surface-control-raised: #202224;
-  --surface-control-inset: #191a1c;
+  --surface-control-inset: #111113;
   --surface-scrollbar: #55595e;
   --shadow-dark: rgb(0 0 0 / 45%);
-  --shadow-highlight: rgb(255 255 255 / 8%);
+  --shadow-highlight: rgba(255, 255, 255, 0.26);
   --green: #48c49a;
   --green-dark: #75d9b4;
   --green-wash: #17342f;
@@ -32,7 +32,7 @@
      neutral values remove the legacy blue cast throughout the application. */
   --blue: #aeb2b7;
   --blue-wash: #303236;
-  --blue-bright: #e0e1e3;
+  --blue-bright: #191d27;
   --mono: 'IBM Plex Mono', 'SFMono-Regular', Consolas, monospace;
   --heading: 'Avenir Next', Avenir, 'Segoe UI', sans-serif;
 

@@ -1102,16 +1102,16 @@
   font: 10px var(--mono);
 }
 .news-signal-bullish {
-  color: var(--green);
-  background: var(--green);
+  color: var(--ink);
+  background: var(--green-wash);
 }
 .news-signal-bearish {
-  color: var(--coral);
-  background: var(--coral);
+  color: var(--ink);
+  background: var(--coral-wash);
 }
 .news-signal-neutral {
-  color: var(--amber);
-  background: var(--amber);
+  color: var(--ink);
+  background: var(--amber-wash);
 }
 .news-widget-note {
   display: block;
@@ -1905,27 +1905,27 @@
   background: var(--surface-inset);
 }
 .auto-trader-strategy-winrate-grid .ag-cell.strategy-column-learning-cell {
-  background: rgba(74, 127, 151, 0.035);
+  background: color-mix(in srgb, var(--blue-wash) 12%, transparent);
 }
 .auto-trader-strategy-winrate-grid .ag-cell.strategy-column-sample-cell {
-  background: rgba(161, 139, 75, 0.035);
+  background: color-mix(in srgb, var(--amber-wash) 12%, transparent);
 }
 .auto-trader-strategy-winrate-grid .ag-cell.strategy-column-performance-cell {
-  background: rgba(77, 132, 91, 0.035);
+  background: color-mix(in srgb, var(--green-wash) 12%, transparent);
 }
 .auto-trader-strategy-winrate-grid .ag-cell.strategy-column-profile-cell {
-  background: rgba(125, 100, 157, 0.035);
+  background: color-mix(in srgb, var(--surface-inset) 24%, transparent);
 }
 
 .auto-trader-strategy-winrate-grid .ag-header-cell.strategy-group-start,
 .auto-trader-strategy-winrate-grid .ag-header-group-cell.strategy-group-start,
 .auto-trader-strategy-winrate-grid .ag-cell.strategy-group-start {
-  border-left: 1px solid rgba(151, 165, 180, 0.34);
+  border-left: 1px solid var(--line);
 }
 .auto-trader-strategy-winrate-grid .ag-header-cell.strategy-group-end,
 .auto-trader-strategy-winrate-grid .ag-header-group-cell.strategy-group-end,
 .auto-trader-strategy-winrate-grid .ag-cell.strategy-group-end {
-  border-right: 1px solid rgba(151, 165, 180, 0.34);
+  border-right: 1px solid var(--line);
 }
 
 .auto-trader-strategy-winrate-grid .ag-header-group-cell.strategy-group-status {

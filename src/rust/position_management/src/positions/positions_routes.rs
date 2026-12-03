@@ -213,6 +213,21 @@ pub async fn start_test_rsocket_service(
     Ok(start_position_rsocket(router, store, address))
 }
 
+/// Start the real test PM adapter with the existing durable snapshot writer.
+/// This is for lifecycle tests that must verify persistence/restart semantics;
+/// the ordinary test starter keeps background writers disabled.
+#[cfg(feature = "test-support")]
+pub async fn start_test_rsocket_service_with_writer(
+    path: PathBuf,
+    address: String,
+) -> anyhow::Result<tokio::task::JoinHandle<()>> {
+    crate::positions::paper_exchange_client::clear_paper_exchange_client_for_tests();
+    let store = Arc::new(PositionStore::load_from_path(path).await?);
+    let _ = POSITION_STORE_FOR_QUEUE_METRICS.set(Arc::clone(&store));
+    let router = position_router(Arc::clone(&store));
+    Ok(start_position_rsocket(router, store, address))
+}
+
 /// Start the real test RSocket service with only its existing barrier matcher
 /// worker enabled and a caller-owned virtual clock. Other service pollers stay
 /// disabled so this fixture has no unrelated feed or exchange dependencies.

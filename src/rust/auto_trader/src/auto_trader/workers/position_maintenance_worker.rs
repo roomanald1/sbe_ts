@@ -417,6 +417,9 @@ fn resting_order_invalidation_reason(
     {
         return None;
     }
+    if let Some(reason) = passive_retest_terminal_invalidation_reason(order, report) {
+        return Some(reason);
+    }
     if snapshot.episode_id.as_deref() != Some(report.episode_id.as_str()) {
         return Some("fresh worker report belongs to a new trading thesis episode".to_owned());
     }
@@ -441,6 +444,58 @@ fn resting_order_invalidation_reason(
             )
         });
     Some(reason)
+}
+
+/// A typed, durable Insights terminal event may cancel only the exact
+/// source-cluster residual of a persisted passive first-reclaim retest. This
+/// remains cancellation evidence, never entry attribution or a fill.
+fn passive_retest_terminal_invalidation_reason(
+    order: &TraderOrder,
+    report: &strategy::LiveStrategyDecisionReport,
+) -> Option<String> {
+    use strategy::TerminalStructureReason;
+
+    if passive_retest_source_expiry_ms(order).is_none() {
+        return None;
+    }
+    let snapshot = order.revalidation_snapshot.as_ref()?;
+    let body = &snapshot.submission_request.as_ref()?.body;
+    let expected_cluster = body["scout_passive_entry_revalidation"]["opportunity_cluster_id"]
+        .as_str()?;
+    report
+        .signal
+        .candle_reversals
+        .iter()
+        .filter(|projection| {
+            projection.detector_id == "REV-SFP"
+                && projection.availability == "available"
+                && projection.gap_count == 0
+                && projection.rejected_out_of_order == 0
+                && !matches!(
+                    projection.market_stream_status.as_str(),
+                    "gap" | "out_of_order" | "unavailable" | "stale" | "restarted"
+                )
+        })
+        .find_map(|projection| {
+            let terminal = projection.terminal_disposition.as_ref()?;
+            if terminal.detector_id != "REV-SFP"
+                || terminal.opportunity_cluster_id != expected_cluster
+                || terminal.source_time_ms <= order.timestamp
+                || terminal.source_time_ms > report.event_time_ms
+                || terminal.source_time_ms > report.signal.timestamp
+                || terminal.event_epoch == 0
+                || terminal.cursor == 0
+            {
+                return None;
+            }
+            let (expected_result, label) = match &terminal.reason {
+                TerminalStructureReason::Invalidated => ("terminal_invalidated", "invalidated"),
+                TerminalStructureReason::Expired => ("terminal_expired", "expired"),
+            };
+            (projection.result == expected_result).then(|| {
+                format!("REV-SFP source cluster {expected_cluster} {label} at {}", terminal.source_time_ms)
+            })
+        })
 }
 
 #[derive(Deserialize)]
@@ -1018,8 +1073,55 @@ mod inactive_execution_order_tests {
             "decision": decision, "reason": "fresh evaluator rejection", "walk_forward_evidence": null,
             "signal": { "symbol": "BTC-USDT", "direction": "bullish", "strength": 0.4,
                 "timestamp": signal_time, "stale": false, "score": 0.2,
-                "strategy_candidate": true, "strategy": "live-momentum" }
+                "strategy_candidate": true, "strategy": "live-momentum", "realized_pnl": 0.0 }
         })).unwrap()
+    }
+
+    fn passive_order() -> super::TraderOrder {
+        let digest = format!("sha256:{}", "a".repeat(64));
+        let body = json!({
+            "order_type":"post-only-limit", "limit_price":100.0, "expires_at":20_000,
+            "lifecycle":{"opportunity_id":"opp-1"},
+            "action_arm_lineage":{"arm_role":"candidate", "action_sha256":digest,
+                "assignment_id":"request-1", "source_insight_event_id":"event-source",
+                "opportunity_cluster_id":"cluster-1", "comparison_id":"cmp-1",
+                "arm_id":"arm-1", "symbol":"BTC-USDT"},
+            "scout_passive_entry_revalidation":{"schema_version":1,
+                "entry_timing":"first_reclaim_retest", "market_touch_is_not_a_fill":true,
+                "realized_outcomes_require_authoritative_pm_fill":true,
+                "request_id":"request-1", "source_insight_event_id":"event-source",
+                "opportunity_cluster_id":"cluster-1", "comparison_id":"cmp-1",
+                "arm_id":"arm-1", "action_sha256":digest,
+                "source_level":100.0, "sweep_extreme":99.0, "atr_at_sweep":1.0,
+                "limit_price":100.0, "expires_at_ms":20_000,
+                "decision_mark":{"symbol":"BTC-USDT", "quote_timestamp_ms":1_100,
+                    "source_system":"paper_exchange.market_data_cache", "source_epoch":"epoch-1",
+                    "source_cursor":7, "source_record_id":"paper-book:v1:epoch-1:BTC-USDT:7"}}
+        });
+        serde_json::from_value(json!({
+            "timestamp":2_000, "symbol":"BTC-USDT", "side":"buy",
+            "order_type":"PostOnlyLimit · P0", "purpose":"signal", "strategy":"live-momentum",
+            "quantity":1.0, "filled_quantity":0.25, "realized_pnl":0.0,
+            "status":"partially_filled",
+            "execution_order_id":"pm-order-1", "submitted_limit_price":100.0,
+            "revalidation_snapshot":{"symbol":"BTC-USDT", "strategy":"live-momentum",
+                "direction":"bullish", "signal_timestamp_ms":1_000, "opportunity_id":"opp-1",
+                "profile_id":"profile-a", "profile_version":3, "parameter_hash":"profile-a",
+                "event_identity_version":1, "event_id":"event-1", "episode_id":"episode-1",
+                "submission_request":{"schema_version":1, "method":"POST", "path":"/positions/orders", "body":body}}
+        })).unwrap()
+    }
+
+    fn terminal_report(reason: &str, cluster: &str, gaps: u64) -> strategy::LiveStrategyDecisionReport {
+        let mut value = serde_json::to_value(report(strategy::LiveStrategyDecision::Enter, 4_500, 4_400)).unwrap();
+        value["signal"]["candle_reversals"] = json!([{
+            "detector_id":"REV-SFP", "result":format!("terminal_{reason}"),
+            "availability":"available", "market_stream_status":"no_trade_data",
+            "gap_count":gaps, "rejected_out_of_order":0,
+            "terminal_disposition":{"detectorId":"REV-SFP", "reason":reason,
+                "opportunityClusterId":cluster, "sourceTimeMs":3_000, "eventEpoch":4, "cursor":8}
+        }]);
+        serde_json::from_value(value).unwrap()
     }
 
     #[test]
@@ -1130,6 +1232,35 @@ mod inactive_execution_order_tests {
         assert!(is_idempotent_cancel_response(204));
         assert!(is_idempotent_cancel_response(404));
         assert!(!is_idempotent_cancel_response(409));
+    }
+
+    #[test]
+    fn typed_terminal_event_cancels_only_exact_passive_retest_cluster() {
+        let candidate = passive_order();
+        assert!(resting_order_invalidation_reason(
+            &candidate,
+            &terminal_report("invalidated", "cluster-1", 0),
+            5_000
+        )
+        .is_some());
+        assert!(resting_order_invalidation_reason(
+            &candidate,
+            &terminal_report("invalidated", "other-cluster", 0),
+            5_000
+        )
+        .is_none());
+        assert!(resting_order_invalidation_reason(
+            &candidate,
+            &terminal_report("invalidated", "cluster-1", 1),
+            5_000
+        )
+        .is_none());
+        assert!(resting_order_invalidation_reason(
+            &candidate,
+            &terminal_report("expired", "cluster-1", 0),
+            5_000
+        )
+        .is_some());
     }
 
     #[test]

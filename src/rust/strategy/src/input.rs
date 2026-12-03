@@ -78,6 +78,27 @@ pub struct StructureReversalProjection {
     pub variant_id: Option<String>,
     pub parameters_sha256: Option<String>,
     pub parameters: Option<BTreeMap<String, f64>>,
+    /// Durable terminal lifecycle event. Informational only; never attribution.
+    #[serde(default)]
+    pub terminal_disposition: Option<TerminalStructureDisposition>,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TerminalStructureReason {
+    Invalidated,
+    Expired,
+}
+
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TerminalStructureDisposition {
+    pub detector_id: String,
+    pub reason: TerminalStructureReason,
+    pub opportunity_cluster_id: String,
+    pub source_time_ms: u64,
+    pub event_epoch: u64,
+    pub cursor: u64,
 }
 
 /// Causal continuation projection carried with the market signal into Scout input.
