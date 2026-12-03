@@ -36,8 +36,6 @@ export function OperatorKeyValueList({
 }
 
 type OperatorPanelProps = {
-  title: string;
-  hideTitle?: boolean;
   bodyScrollable?: boolean;
   context?: ReactNode;
   status?: ReactNode;
@@ -47,8 +45,6 @@ type OperatorPanelProps = {
 
 /** A compact, source-agnostic shell for operator dashboard panels. */
 export function OperatorPanel({
-  title,
-  hideTitle = false,
   bodyScrollable = true,
   context,
   status,
@@ -58,18 +54,12 @@ export function OperatorPanel({
   return (
     <section
       className={`operator-panel${bodyScrollable ? '' : ' operator-panel--flow-body'}`}
-      aria-label={title}
     >
-      <header className="operator-panel__header">
-        {!hideTitle && <h2 className="operator-panel__title">{title}</h2>}
-        <div className="operator-panel__context">
-          {context}
-          {status}
-        </div>
-      </header>
       <div
         className={`operator-panel__body${bodyScrollable ? '' : ' operator-panel__body--flow'}`}
       >
+        {context}
+        {status}
         {children}
       </div>
       {footer !== undefined && (

@@ -252,14 +252,6 @@
   font: inherit;
 }
 
-.orders-positions-redesign .operator-panel__header {
-  display: none;
-}
-
-.orders-positions-redesign .operator-panel__header .operator-panel__context {
-  margin-left: auto;
-}
-
 /* The dashboard widget frame provides the visible Orders & positions title. */
 
 .orders-positions-redesign .operator-panel__body {
@@ -3252,6 +3244,19 @@
   font-variant-numeric: tabular-nums;
 }
 
+.execution-quality-overview .operator-compact-table-scroll,
+.execution-quality-orders-view .operator-compact-table-scroll {
+  overflow-x: auto;
+}
+
+.execution-quality-orders-view .operator-compact-table {
+  min-width: 620px;
+}
+
+.execution-quality-overview .operator-compact-table {
+  min-width: 520px;
+}
+
 .auto-trader-execution-quality .operator-compact-table th,
 .auto-trader-execution-quality .operator-compact-table td {
   padding: 5px 6px;
@@ -3451,6 +3456,31 @@
   min-width: 640px;
 }
 
+@media (max-width: 620px) {
+  .auto-trader-execution-quality .operator-metrics {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .execution-quality-section-heading {
+    align-items: flex-start;
+    flex-direction: column;
+  }
+
+  .execution-quality-section-heading > span {
+    text-align: left;
+  }
+
+  .execution-quality-selected-grid {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 6px;
+  }
+
+  .execution-quality-outcome-coverage {
+    width: 100%;
+    margin-left: 0;
+  }
+}
+
 /* Portfolio and reconciliation: compact account view backed by PM evidence. */
 .portfolio-reconciliation-widget {
   display: grid;
@@ -3550,6 +3580,7 @@
   gap: 12px;
 }
 
+.portfolio-risk-metrics,
 .portfolio-overview-chart,
 .portfolio-pnl-attribution {
   min-width: 0;
@@ -3557,6 +3588,11 @@
   border-top: 1px solid var(--operator-border);
 }
 
+.portfolio-risk-metrics {
+  grid-column: 1 / -1;
+}
+
+.portfolio-risk-metrics > header,
 .portfolio-overview-chart > header,
 .portfolio-pnl-attribution > header,
 .portfolio-section-heading {
@@ -3565,11 +3601,33 @@
   font-size: 11px;
 }
 
+.portfolio-risk-metrics > header span,
 .portfolio-overview-chart > header span,
 .portfolio-pnl-attribution > header span,
 .portfolio-section-heading > span {
   color: var(--operator-muted);
   font-size: 10px;
+}
+
+.portfolio-risk-metrics details {
+  margin-top: 6px;
+  color: var(--operator-muted);
+  font-size: 10px;
+}
+
+.portfolio-risk-metrics details dl {
+  display: grid;
+  gap: 4px 12px;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.portfolio-risk-metrics details dl > div {
+  min-width: 0;
+}
+
+.portfolio-risk-metrics details dd {
+  margin: 2px 0 0;
+  overflow-wrap: anywhere;
 }
 
 .portfolio-overview-chart figure {
@@ -4298,6 +4356,10 @@
   .portfolio-reconciliation-widget .operator-metrics,
   .portfolio-balance-evidence .operator-metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .portfolio-risk-metrics details dl {
+    grid-template-columns: minmax(0, 1fr);
   }
 
   .portfolio-widget-updated {

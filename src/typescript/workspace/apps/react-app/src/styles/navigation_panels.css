@@ -213,7 +213,7 @@
   min-height: 0;
   border: 3px dashed var(--blue-bright);
   border-radius: 9px;
-  background: var(--ink);
+  background: var(--surface-inset);
   box-shadow:
     inset 0 0 32px var(--shadow-highlight),
     0 0 26px var(--shadow-highlight);
@@ -226,7 +226,7 @@
   min-height: 0;
   border: 3px dashed var(--blue-bright);
   border-radius: 9px;
-  background: var(--ink);
+  background: var(--surface-inset);
   box-shadow:
     inset 0 0 32px var(--shadow-highlight),
     0 0 26px var(--shadow-highlight);
@@ -247,11 +247,11 @@
 @keyframes dashboard-drop-pulse {
   from {
     border-color: var(--blue);
-    background: var(--ink);
+    background: var(--surface-inset);
   }
   to {
     border-color: var(--blue-bright);
-    background: var(--ink);
+    background: var(--surface-inset);
   }
 }
 
@@ -264,9 +264,9 @@
   min-height: 72px;
   align-items: center;
   padding: 14px;
-  border: 1px solid var(--blue);
+  border: 1px solid var(--line);
   border-radius: 8px;
-  background: var(--surface-control-raised);
+  background: var(--surface-raised);
   box-shadow: 0 12px 28px var(--shadow-dark);
   color: var(--ink);
   font: 600 11px/1.3 var(--mono);

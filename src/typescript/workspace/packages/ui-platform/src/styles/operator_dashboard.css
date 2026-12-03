@@ -31,7 +31,6 @@
     sans-serif;
 }
 
-.operator-panel__header,
 .operator-panel__footer {
   display: flex;
   min-width: 0;
@@ -40,28 +39,6 @@
   gap: 12px;
   padding: 10px 12px;
   flex: 0 0 auto;
-}
-
-.operator-panel__header {
-  border-bottom: 1px solid var(--operator-border);
-}
-
-.operator-panel__title {
-  margin: 0;
-  color: inherit;
-  font-size: 14px;
-  font-weight: 650;
-  line-height: 1.3;
-}
-
-.operator-panel__context {
-  display: flex;
-  min-width: 0;
-  align-items: center;
-  justify-content: flex-end;
-  gap: 8px;
-  color: var(--operator-muted);
-  font-size: 11px;
 }
 
 .operator-panel__body {
@@ -662,24 +639,6 @@
   font: inherit;
 }
 
-.operator-decision-funnel .operator-panel__header {
-  min-width: 0;
-  flex-wrap: wrap;
-  padding: 8px 14px;
-  background: var(--surface);
-}
-
-.operator-decision-funnel .operator-panel__title {
-  font-size: 13px;
-}
-
-.operator-decision-funnel .operator-panel__context {
-  max-width: 65%;
-  flex-wrap: wrap;
-  text-align: right;
-  overflow-wrap: anywhere;
-}
-
 .operator-decision-funnel .operator-panel__body {
   display: grid;
   min-width: 0;
@@ -1034,7 +993,6 @@
   }
 }
 
-
 @media (max-width: 420px) {
   .operator-decision-funnel .operator-metrics {
     grid-template-columns: repeat(2, minmax(0, 1fr));
@@ -1045,12 +1003,7 @@
 }
 
 @media (max-width: 520px) {
-  .operator-panel__header,
   .operator-panel__footer {
     align-items: flex-start;
-  }
-
-  .operator-panel__context {
-    flex-wrap: wrap;
   }
 }

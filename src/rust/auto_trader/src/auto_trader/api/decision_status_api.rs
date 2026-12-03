@@ -204,19 +204,49 @@ fn walk_forward_evidence_for_profile(
         .get(profile_id)
         .cloned()
     {
+        if !authorize_synthetic_walk_forward_for_test(settings, &mut evidence) {
+            return None;
+        }
         evidence.evidence_scope =
             strategy::StrategyWalkForwardEvidenceScope::ExactProfileUnconditioned;
         return Some(evidence);
     }
-    settings
+    let mut evidence = settings
         .learned_walk_forward_evidence
         .get(&format!("{profile_symbol}|{}", strategy.as_str()))
-        .cloned()
-        .map(|mut evidence| {
-            evidence.evidence_scope =
-                strategy::StrategyWalkForwardEvidenceScope::SymbolStrategyUnconditionedFallback;
-            evidence
-        })
+        .cloned()?;
+    if !authorize_synthetic_walk_forward_for_test(settings, &mut evidence) {
+        return None;
+    }
+    evidence.evidence_scope =
+        strategy::StrategyWalkForwardEvidenceScope::SymbolStrategyUnconditionedFallback;
+    Some(evidence)
+}
+
+fn authorize_synthetic_walk_forward_for_test(
+    settings: &Settings,
+    evidence: &mut strategy::StrategyWalkForwardEvidence,
+) -> bool {
+    let Some(lineage) = evidence.validation_lineage.as_mut() else {
+        return true;
+    };
+    let Some(certificate_id) = lineage.source_certificate_id.as_deref() else {
+        return true;
+    };
+    let Some(production_id) = certificate_id.strip_prefix("test-only-synthetic-walk-forward:")
+    else {
+        return true;
+    };
+    #[cfg(test)]
+    if settings.test_only_synthetic_walk_forward_token.as_deref()
+        == Some("TEST_ONLY_SYNTHETIC_WALK_FORWARD_MECHANISM_V1")
+    {
+        lineage.source_certificate_id = Some(production_id.to_owned());
+        return true;
+    }
+    #[cfg(not(test))]
+    let _ = (settings, production_id);
+    false
 }
 
 fn walk_forward_evidence_by_regime_for_profile(
@@ -247,6 +277,9 @@ fn walk_forward_evidence_by_regime_for_profile(
                 else {
                     continue;
                 };
+                if !authorize_synthetic_walk_forward_for_test(settings, &mut evidence) {
+                    continue;
+                }
                 let Some(lineage) = evidence.validation_lineage.as_ref() else {
                     continue;
                 };

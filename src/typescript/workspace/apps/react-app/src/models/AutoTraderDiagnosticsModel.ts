@@ -434,6 +434,32 @@ export type LearningEvidenceGainSummary = {
   blockedOrUnreconciledRecords: number;
 };
 
+export type LearningEvidenceGainRecord = {
+  recordId: string;
+  outcomeEventId: string;
+  evidenceRequestId: string | null;
+  evidenceRequestAttempt: number | null;
+  evidenceCohortId: string | null;
+  requestProfileId: string | null;
+  coverageProfileId: string | null;
+  sourceProfileId: string | null;
+  sourceProfileVersion: number | null;
+  requestProfileVersion: number | null;
+  observedAtMs: number;
+  coverageBeforeStatus: string;
+  coverageAfterStatus: string;
+  sampleCountBefore: number | null;
+  sampleCountAfter: number | null;
+  effectiveSampleSizeBefore: number | null;
+  effectiveSampleSizeAfter: number | null;
+  effectiveSampleDelta: number | null;
+  newCoverageObserved: boolean;
+  costStatus: string;
+  reconciliationStatus: string;
+  eligibilityStatus: string;
+  blockedReasons: string[];
+};
+
 export type LearningEvidenceGainWindow = {
   asOfMs: number;
   recordCount: number;
@@ -443,6 +469,8 @@ export type LearningEvidenceGainWindow = {
   retentionLimit: number;
   retentionOverflowed: boolean;
   summary: LearningEvidenceGainSummary;
+  recentRecords: LearningEvidenceGainRecord[];
+  omittedRecentRecords: number;
 };
 
 export type LearningEvidenceGainState = {
@@ -523,6 +551,86 @@ export function parseLearningEvidenceGainWindow(
     !summary
   )
     return null;
+  const recentRecords = row.records.flatMap(
+    (raw): LearningEvidenceGainRecord[] => {
+      const record = funnelRecord(raw);
+      const requiredText = (value: unknown): value is string =>
+        typeof value === 'string' && value.trim().length > 0;
+      const nullableSafeNumber = (value: unknown): value is number | null =>
+        value === null || funnelSafeNumber(value);
+      const nullableEffectiveSample = (
+        value: unknown,
+      ): value is number | null =>
+        value === null ||
+        (typeof value === 'number' && Number.isFinite(value) && value >= 0);
+      const reasons = (value: unknown): value is string[] =>
+        Array.isArray(value) && value.every(requiredText);
+      if (
+        !record ||
+        !funnelSafeNumber(record.schema_version) ||
+        !requiredText(record.record_id) ||
+        !requiredText(record.outcome_event_id) ||
+        !funnelNullableText(record.evidence_request_id) ||
+        !nullableSafeNumber(record.evidence_request_attempt) ||
+        !funnelNullableText(record.evidence_cohort_id) ||
+        !funnelNullableText(record.profile_id) ||
+        !funnelNullableText(record.coverage_profile_id) ||
+        !funnelNullableText(record.coverage_source_profile_id) ||
+        !nullableSafeNumber(record.coverage_source_profile_version) ||
+        !nullableSafeNumber(record.profile_version) ||
+        !funnelSafeNumber(record.observed_at_ms) ||
+        !requiredText(record.coverage_before_status) ||
+        !requiredText(record.coverage_after_status) ||
+        !nullableSafeNumber(record.sample_count_before) ||
+        !nullableSafeNumber(record.sample_count_after) ||
+        !nullableEffectiveSample(record.effective_sample_size_before) ||
+        !nullableEffectiveSample(record.effective_sample_size_after) ||
+        typeof record.new_coverage_observed !== 'boolean' ||
+        !requiredText(record.cost_status) ||
+        !requiredText(record.reconciliation_status) ||
+        !requiredText(record.eligibility_status) ||
+        !reasons(record.blocked_reasons) ||
+        !reasons(record.coverage_blocked_reasons) ||
+        !reasons(record.reconciliation_blocked_reasons)
+      )
+        return [];
+      const before = record.effective_sample_size_before;
+      const after = record.effective_sample_size_after;
+      return [
+        {
+          recordId: record.record_id,
+          outcomeEventId: record.outcome_event_id,
+          evidenceRequestId: record.evidence_request_id,
+          evidenceRequestAttempt: record.evidence_request_attempt,
+          evidenceCohortId: record.evidence_cohort_id,
+          requestProfileId: record.profile_id,
+          coverageProfileId: record.coverage_profile_id,
+          sourceProfileId: record.coverage_source_profile_id,
+          sourceProfileVersion: record.coverage_source_profile_version,
+          requestProfileVersion: record.profile_version,
+          observedAtMs: record.observed_at_ms,
+          coverageBeforeStatus: record.coverage_before_status,
+          coverageAfterStatus: record.coverage_after_status,
+          sampleCountBefore: record.sample_count_before,
+          sampleCountAfter: record.sample_count_after,
+          effectiveSampleSizeBefore: before,
+          effectiveSampleSizeAfter: after,
+          effectiveSampleDelta:
+            before !== null && after !== null ? after - before : null,
+          newCoverageObserved: record.new_coverage_observed,
+          costStatus: record.cost_status,
+          reconciliationStatus: record.reconciliation_status,
+          eligibilityStatus: record.eligibility_status,
+          blockedReasons: [
+            ...record.blocked_reasons,
+            ...record.coverage_blocked_reasons,
+            ...record.reconciliation_blocked_reasons,
+          ],
+        },
+      ];
+    },
+  );
+  if (recentRecords.length !== row.records.length) return null;
   return {
     asOfMs: row.as_of_ms,
     recordCount: row.summary_record_count,
@@ -532,6 +640,8 @@ export function parseLearningEvidenceGainWindow(
     retentionLimit: row.retention_limit,
     retentionOverflowed: overflowed,
     summary,
+    recentRecords,
+    omittedRecentRecords: row.omitted_count,
   };
 }
 
@@ -2865,10 +2975,10 @@ export class AutoTraderDiagnosticsModel {
       this.project(this.source.state$.value, this.scoutSource.state$.value),
     );
     try {
-      // The retained-window summary is cursor independent. A one-row page
-      // keeps the transport bounded; the response's page summary is ignored.
+      // The retained-window summary is cursor independent. Keep recent detail
+      // bounded, and never substitute the page summary for the retained one.
       const response = await this.fetchLearningEvidenceGains(
-        '/evidence-gains?limit=1',
+        '/evidence-gains?limit=25',
       );
       if (!response.ok) throw new Error(`HTTP ${response.status}`);
       const data = parseLearningEvidenceGainWindow(await response.json());

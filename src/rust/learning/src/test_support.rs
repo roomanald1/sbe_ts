@@ -6,6 +6,10 @@ use std::collections::BTreeSet;
 
 pub const TEST_ONLY_SYNTHETIC_ACTION_TOKEN: &str =
     crate::scout_replay::TEST_ONLY_SYNTHETIC_ACTION_TOKEN;
+pub const TEST_ONLY_SYNTHETIC_WALK_FORWARD_TOKEN: &str =
+    "TEST_ONLY_SYNTHETIC_WALK_FORWARD_MECHANISM_V1";
+pub const TEST_ONLY_SYNTHETIC_WALK_FORWARD_CERTIFICATE_PREFIX: &str =
+    "test-only-synthetic-walk-forward:";
 
 /// Test-only qualification result. This records that a mechanism fixture is
 /// suitable for exercising the consumer contract; it is not an empirical
@@ -882,9 +886,31 @@ pub async fn persisted_certificate_handoff(
     let _ = std::fs::remove_file(&state_path);
     let _ = std::fs::remove_file(state_path.with_extension("json-wal"));
     let _ = std::fs::remove_file(state_path.with_extension("json-shm"));
+    // Keep the producer fixture's synthetic provenance scoped to this helper's
+    // Strategy handoff. The durable Learning certificate remains production-shaped.
+    let mut strategy_snapshot = serde_json::to_value(strategy_snapshot).unwrap();
+    let evidence_values = strategy_snapshot
+        .get_mut("walk_forward_evidence")
+        .and_then(Value::as_object_mut)
+        .map(|evidence| evidence.values_mut().collect::<Vec<_>>())
+        .expect("synthetic Strategy handoff includes walk-forward evidence");
+    assert!(!evidence_values.is_empty(), "synthetic handoff evidence is nonempty");
+    for evidence in evidence_values {
+        let lineage = evidence
+            .get_mut("validationLineage")
+            .and_then(Value::as_object_mut)
+            .expect("synthetic handoff contains validation lineage");
+        let certificate_id = lineage
+            .get("sourceCertificateId")
+            .and_then(Value::as_str)
+            .expect("synthetic handoff contains certificate ID");
+        lineage["sourceCertificateId"] = json!(format!(
+            "{TEST_ONLY_SYNTHETIC_WALK_FORWARD_CERTIFICATE_PREFIX}{certificate_id}"
+        ));
+    }
     PersistedCertificateHandoff {
         certificate,
         snapshot: public_snapshot.snapshot,
-        strategy_snapshot: serde_json::to_value(strategy_snapshot).unwrap(),
+        strategy_snapshot,
     }
 }

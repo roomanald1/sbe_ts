@@ -81,7 +81,42 @@ fn sync_registered_profile_ids(settings: &mut Settings, incoming: BTreeSet<Strin
 
 async fn apply_learning_snapshot(
     state: &AutoTraderState,
+    snapshot: strategy::LearnedProfileSnapshot,
+) {
+    apply_learning_snapshot_inner(state, snapshot, false).await;
+}
+
+#[cfg(test)]
+pub(crate) async fn apply_test_only_synthetic_walk_forward_snapshot(
+    state: &AutoTraderState,
     mut snapshot: strategy::LearnedProfileSnapshot,
+    capability: &str,
+) -> bool {
+    const CAPABILITY: &str = "TEST_ONLY_SYNTHETIC_WALK_FORWARD_MECHANISM_V1";
+    if capability != CAPABILITY {
+        return false;
+    }
+    let has_marker = snapshot.walk_forward_evidence.values().any(|evidence| {
+        evidence
+            .validation_lineage
+            .as_ref()
+            .and_then(|lineage| lineage.source_certificate_id.as_deref())
+            .is_some_and(|id| id.starts_with("test-only-synthetic-walk-forward:"))
+    });
+    if !has_marker {
+        return false;
+    }
+    // Exercise the production ingestion and qualification gates in memory;
+    // never persist or serialize this synthetic capability path.
+    apply_learning_snapshot_inner(state, snapshot, true).await;
+    state.settings.lock().await.test_only_synthetic_walk_forward_token = Some(CAPABILITY.into());
+    true
+}
+
+async fn apply_learning_snapshot_inner(
+    state: &AutoTraderState,
+    mut snapshot: strategy::LearnedProfileSnapshot,
+    test_only_synthetic_walk_forward: bool,
 ) {
     const MAX_EXIT_POLICY_ASSESSMENTS: usize = 512;
     let exit_protection_policies =
@@ -116,6 +151,15 @@ async fn apply_learning_snapshot(
                 || allowed_profile_ids.contains(identity)
         })
     });
+    if !test_only_synthetic_walk_forward {
+        snapshot.walk_forward_evidence.retain(|_, evidence| {
+            !evidence
+                .validation_lineage
+                .as_ref()
+                .and_then(|lineage| lineage.source_certificate_id.as_deref())
+                .is_some_and(|id| id.starts_with("test-only-synthetic-walk-forward:"))
+        });
+    }
     snapshot.recent_profile_context_returns.retain(|key, _| {
         key.split('|')
             .next()
@@ -216,7 +260,7 @@ async fn apply_learning_snapshot(
     }
     drop(settings);
     *state.latest_missed_opportunity_bands.lock().await = Arc::new(bands);
-    if changed {
+    if changed && !test_only_synthetic_walk_forward {
         notify_live_profile_updates(state);
         if let Err(error) = request_settings_persist(state) {
             crate::service_log!(

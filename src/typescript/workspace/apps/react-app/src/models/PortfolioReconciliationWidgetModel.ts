@@ -30,6 +30,8 @@ export type PortfolioReconciliationState = {
   loading: boolean;
   error?: string;
   intervalError?: string;
+  riskMetricsError?: string;
+  riskMetricsStale?: boolean;
   stale: boolean;
   dataStatus: 'inactive' | 'loading' | 'available' | 'partial' | 'unavailable';
   tab: 'summary' | 'balances' | 'intervals';
@@ -37,6 +39,7 @@ export type PortfolioReconciliationState = {
   snapshot: JsonObject | null;
   intervalCoverage: string | null;
   intervals: PortfolioInterval[];
+  riskMetrics?: JsonObject | null;
   truncated: boolean | null;
   allocation: CapitalAllocation | null;
   refreshedAtMs: number | null;
@@ -231,6 +234,8 @@ export class PortfolioReconciliationWidgetModel {
     snapshot: null,
     intervalCoverage: null,
     intervals: [],
+    riskMetrics: null,
+    riskMetricsStale: false,
     truncated: null,
     allocation: null,
     refreshedAtMs: null,
@@ -315,10 +320,15 @@ export class PortfolioReconciliationWidgetModel {
         previous.refreshedAtMs === null ? 'loading' : previous.dataStatus,
     });
     try {
-      const [snapshotResult, intervalsResult] = await Promise.allSettled([
-        this.fetcher('/positions/financial-snapshot', controller.signal),
-        fetchPortfolioIntervals(this.fetcher, controller.signal),
-      ]);
+      const [snapshotResult, intervalsResult, riskMetricsResult] =
+        await Promise.allSettled([
+          this.fetcher('/positions/financial-snapshot', controller.signal),
+          fetchPortfolioIntervals(this.fetcher, controller.signal),
+          this.fetcher(
+            '/positions/portfolio-evidence/risk-metrics',
+            controller.signal,
+          ),
+        ]);
       if (generation !== this.generation || controller.signal.aborted) return;
       if (snapshotResult.status === 'rejected') throw snapshotResult.reason;
       const snapshotResponse = snapshotResult.value;
@@ -333,6 +343,28 @@ export class PortfolioReconciliationWidgetModel {
       const intervalPayload = intervalsResponse?.payload ?? null;
       if (generation !== this.generation || controller.signal.aborted) return;
       const projected = projectPortfolioIntervals(intervalPayload);
+      let riskMetrics: JsonObject | null = null;
+      let riskMetricsError: string | undefined;
+      if (riskMetricsResult.status === 'rejected') {
+        riskMetricsError = `Portfolio risk metrics unavailable: ${riskMetricsResult.reason instanceof Error ? riskMetricsResult.reason.message : 'request failed'}`;
+      } else if (!riskMetricsResult.value.ok) {
+        riskMetricsError = `Portfolio risk metrics unavailable (${riskMetricsResult.value.status})`;
+      } else {
+        const riskPayload = object(await riskMetricsResult.value.json());
+        const metrics = object(riskPayload?.metrics);
+        if (riskPayload?.schema_version !== 1 || !metrics) {
+          riskMetricsError = 'Portfolio risk metrics contract unavailable';
+        } else {
+          riskMetrics = {
+            ...metrics,
+            source_interval_count: finite(riskPayload.source_interval_count),
+            source_history_truncated:
+              riskPayload.source_history_truncated === true,
+            independent_reconciliation:
+              text(riskPayload.independent_reconciliation) ?? 'unavailable',
+          };
+        }
+      }
       const intervalError =
         intervalsResult.status === 'rejected'
           ? `Portfolio intervals unavailable: ${intervalsResult.reason instanceof Error ? intervalsResult.reason.message : 'request failed'}`
@@ -346,9 +378,14 @@ export class PortfolioReconciliationWidgetModel {
         loading: false,
         error: undefined,
         intervalError,
+        riskMetricsError,
+        riskMetricsStale:
+          riskMetricsError !== undefined &&
+          this.state$.value.riskMetrics !== null,
         snapshot,
         intervalCoverage: projected.coverage,
         intervals: projected.intervals,
+        riskMetrics: riskMetrics ?? this.state$.value.riskMetrics ?? null,
         truncated: projected.truncated,
         refreshedAtMs: this.now(),
         stale: false,

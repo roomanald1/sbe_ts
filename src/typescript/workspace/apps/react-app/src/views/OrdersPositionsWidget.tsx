@@ -680,7 +680,11 @@ function OpenRowDetails({
             </dd>
           </div>
           <div>
-            <dt>Effective stop / target</dt>
+            <dt>
+              {signalManagedExits
+                ? 'Active stop / target'
+                : 'Effective stop / target'}
+            </dt>
             <dd>
               {signalManagedExits
                 ? 'Signal-managed exits'
@@ -2583,14 +2587,6 @@ export function OrdersPositionsPanel({
   return (
     <div className="orders-positions-redesign" data-view={tab}>
       <OperatorPanel
-        hideTitle
-        title={
-          population === 'scouts'
-            ? 'Scout outcomes'
-            : tab === 'closed'
-              ? 'Orders & positions · closed'
-              : 'Orders & positions'
-        }
         context={
           <span>
             {population === 'scouts'

@@ -160,8 +160,7 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
       pmAvailable: true,
       fetchedAtMs: 1_000,
     });
-    assert.match(html, /Orders &amp; positions/);
-    assert.doesNotMatch(html, /<h2[^>]*>Orders &amp; positions<\/h2>/);
+    assert.doesNotMatch(html, /operator-panel__header|operator-panel__title/);
     assert.match(html, /Paper ledger ·/);
     assert.match(html, /Orders and positions summary/);
     assert.match(html, /No open positions reported/);
@@ -599,10 +598,7 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     );
     assert.match(html, /Holding duration/);
     assert.match(html, /Symbol \/ strategy[\s\S]*?BTC-USDT \/ trend-50-200/);
-    assert.match(
-      html,
-      /<details class="position-more-details"><summary>More closed trade details<\/summary><dl class="operator-details-grid position-details-grid">/,
-    );
+    assert.doesNotMatch(html, /More closed trade details/);
     assert.match(html, /decision-1/);
     assert.match(html, /btc-trend-v2 \/ — \/ exploratory/);
     assert.doesNotMatch(html, /Position context for BTC-USDT/);
@@ -700,20 +696,20 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.match(html, /operator-net-pnl__marker is-entry/);
     assert.match(html, /Entry<\/span>/);
     assert.match(html, /Current entry-price move \+0\.32%/);
-    assert.match(html, /background-color:#fff/);
-    assert.match(html, /width:3px;height:14px;background-color:#fff/);
-    assert.match(html, /width:1px;height:14px;background-color:#fff/);
-    assert.match(html, /style="color:#fff;font-weight:700"/);
+    assert.match(html, /background-color:var\(--ink\)/);
+    assert.match(html, /width:3px;height:14px;background-color:var\(--ink\)/);
+    assert.match(html, /width:1px;height:14px;background-color:var\(--ink\)/);
+    assert.match(html, /style="color:var\(--ink\);font-weight:700"/);
     assert.match(html, /Close now \+0\.32% · \+\$0\.080/);
     assert.match(html, /operator-net-pnl__fill is-positive/);
-    assert.match(html, /background-color:#35c49a/);
+    assert.match(html, /background-color:var\(--green\)/);
     assert.match(html, /TP \+1\.06% · net target \+0\.90%/);
     assert.match(
       html,
       /PP activation level \+0\.29% · net activation \+0\.15%/,
     );
     assert.match(html, /Break-even 100\.16 USDT/);
-    assert.match(html, /background-color:#4da3ff/);
+    assert.match(html, /background-color:var\(--ink\)/);
     assert.match(html, /operator-net-pnl__breakeven-dot/);
     assert.match(
       html,
@@ -742,7 +738,7 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
       ],
     });
     assert.match(negativeHtml, /operator-net-pnl__fill is-negative/);
-    assert.match(negativeHtml, /background-color:#ef7180/);
+    assert.match(negativeHtml, /background-color:var\(--coral\)/);
     assert.match(
       html,
       /Exit fee schedule evidence[\s\S]*?ledger pex-ledger-4 through 812 · pex-fees-epoch-7 \/ 799 \/ fee-schedule-record-22/,
@@ -1250,8 +1246,8 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
         status: 'Closed',
         closedAt: 1_500,
         tradeId: 'filled-trade',
-        exitExecutionPrice: 101,
       }),
+      exitExecutionPrice: 101,
       fillDetails: [
         position({
           rowId: 'ledger-trade:fill-1',

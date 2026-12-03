@@ -23,8 +23,6 @@ export function CapitalAllocationPanel({
   const autonomous = state.capitalAllocation?.model === 'shared_pool';
   return (
     <OperatorPanel
-      hideTitle
-      title="Autonomous capital allocation"
       context="Paper · shared pool"
       status={
         <OperatorStatus

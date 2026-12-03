@@ -165,6 +165,12 @@ struct PortfolioEvidenceIntervalsQuery {
     limit: Option<usize>,
 }
 
+#[derive(Deserialize)]
+struct PortfolioRiskMetricsQuery {
+    annual_risk_free_rate: Option<f64>,
+    confidence_level: Option<f64>,
+}
+
 async fn request_portfolio_evidence_baseline(
     State(store): State<Arc<PositionStore>>,
 ) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
@@ -242,6 +248,58 @@ async fn get_portfolio_evidence_intervals(
         "truncated": truncated,
         "next_cursor": next_cursor,
         "intervals": intervals,
+    })))
+}
+
+async fn get_portfolio_risk_metrics(
+    State(store): State<Arc<PositionStore>>,
+    Query(query): Query<PortfolioRiskMetricsQuery>,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    // The zero risk-free rate is a descriptive default assumption, returned
+    // in the response. This endpoint does not read or mutate active settings.
+    let annual_risk_free_rate = query.annual_risk_free_rate.unwrap_or(0.0);
+    let confidence_level = query.confidence_level.unwrap_or(0.95);
+    let path = store.path.clone();
+    let intervals = tokio::task::spawn_blocking(move || -> anyhow::Result<Vec<PortfolioEvidenceIntervalV1>> {
+        if !path.exists() {
+            return Ok(Vec::new());
+        }
+        let db = rusqlite::Connection::open(path)?;
+        let table_exists: bool = db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='portfolio_evidence_intervals')",
+            [],
+            |row| row.get(0),
+        )?;
+        if !table_exists {
+            return Ok(Vec::new());
+        }
+        let mut statement = db.prepare(
+            "SELECT payload FROM portfolio_evidence_intervals ORDER BY rowid ASC",
+        )?;
+        let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+        rows.map(|row| {
+            let payload = row?;
+            Ok(serde_json::from_str::<PortfolioEvidenceIntervalV1>(&payload)?)
+        })
+        .collect()
+    })
+    .await
+    .map_err(internal_error)?
+    .map_err(internal_error)?;
+    let source_interval_count = intervals.len();
+    let metrics = calculate_pm_portfolio_risk_metrics(
+        &intervals,
+        annual_risk_free_rate,
+        confidence_level,
+        &[7, 30, 90],
+    );
+    let metrics_json = serde_json::to_value(metrics).map_err(internal_error)?;
+    Ok(Json(serde_json::json!({
+        "schema_version": 1,
+        "source_interval_count": source_interval_count,
+        "source_history_truncated": false,
+        "independent_reconciliation": "not_asserted_by_pm_interval_contract",
+        "metrics": metrics_json,
     })))
 }
 
@@ -2404,7 +2462,7 @@ async fn current_operational_fee_schedules(
     result
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Default, Serialize)]
 struct OperationalPositionResponse {
     #[serde(skip_serializing_if = "Option::is_none")]
     trade_id: Option<String>,
@@ -2464,6 +2522,270 @@ struct OperationalPositionResponse {
     protection_exception: Option<bool>,
     protection_orders: Vec<BarrierOrder>,
     protection_markers: Vec<OperationalProtectionMarker>,
+}
+
+/// Apply the production, trade-scoped valuation gates to one exact active PM
+/// lifecycle. Keeping this projection independent from the HTTP aggregation
+/// makes the same validated path available to deterministic ledger tests.
+fn project_trade_scoped_operational_position(
+    base: &OperationalPositionResponse,
+    active_trade: ActiveTradePosition,
+    trades: &[PositionTrade],
+    _source: Option<&str>,
+    entry_execution_evidence: &std::collections::HashMap<String, serde_json::Value>,
+    fee_schedule: Option<&OperationalFeeSchedule>,
+    mark: Option<&MarketMark>,
+    rates: Option<&UsdRatesResponse>,
+    captured_at_ms: u64,
+) -> (
+    OperationalPositionResponse,
+    ActivePositionIdentity,
+    Position,
+    bool,
+    bool,
+    Option<f64>,
+) {
+    const MAX_MARK_AGE_MS: u64 = 5_000;
+    let position = active_trade.position;
+    let identity = active_trade.identity;
+    let quote = position.symbol.split_once('-').map(|(_, quote)| quote);
+    let close_side = if position.quantity > 0.0 {
+        "bid"
+    } else {
+        "ask"
+    };
+    let close_mark = mark.and_then(|mark| {
+        if position.quantity > 0.0 {
+            mark.bid
+        } else {
+            mark.ask
+        }
+    });
+    let mark_age_ms = mark.map(|mark| captured_at_ms.saturating_sub(mark.updated_at_ms));
+    let mark_is_valid = mark.zip(close_mark).is_some_and(|(mark, price)| {
+        price.is_finite()
+            && price > 0.0
+            && mark.updated_at_ms > 0
+            && mark.bid.is_some_and(|bid| bid.is_finite() && bid > 0.0)
+            && mark.ask.is_some_and(|ask| ask.is_finite() && ask > 0.0)
+            && mark.bid.zip(mark.ask).is_some_and(|(bid, ask)| ask >= bid)
+            && mark.updated_at_ms <= captured_at_ms
+            && captured_at_ms.saturating_sub(mark.updated_at_ms) <= MAX_MARK_AGE_MS
+            && mark.source_system.as_deref() == Some("paper_exchange.market_data_cache")
+            && mark
+                .source_epoch
+                .as_deref()
+                .is_some_and(|value| !value.is_empty())
+            && mark.source_cursor.is_some_and(|cursor| cursor > 0)
+            && mark
+                .source_record_id
+                .as_deref()
+                .is_some_and(|value| !value.is_empty())
+    });
+    let valid_quantity = position.quantity.is_finite() && position.quantity.abs() > EPSILON;
+    let entry_value_quote = (valid_quantity
+        && position.average_entry_price.is_finite()
+        && position.average_entry_price > 0.0)
+        .then_some(position.quantity.abs() * position.average_entry_price);
+    let active_fill_ids = identity
+        .entry_fill_ids
+        .iter()
+        .cloned()
+        .collect::<std::collections::BTreeSet<_>>();
+    let active_fills = trades
+        .iter()
+        .filter(|trade| {
+            trade
+                .fill_id
+                .as_ref()
+                .is_some_and(|id| active_fill_ids.contains(id))
+        })
+        .collect::<Vec<_>>();
+    let fee_currency_is_quote = quote.is_some()
+        && identity.position_identity.is_some()
+        && identity.all_entry_fills_known
+        && identity.entry_fee_currency_is_quote
+        && !active_fills.is_empty()
+        && active_fills.len() == identity.entry_fill_ids.len();
+    let entry_fee_evidence_valid = fee_currency_is_quote
+        && active_fills.iter().all(|trade| {
+            let exact_evidence = trade
+                .paper_exchange_execution_id
+                .as_ref()
+                .and_then(|execution_id| entry_execution_evidence.get(execution_id));
+            let execution_timestamp_ms = exact_evidence
+                .and_then(|evidence| evidence.get("entry"))
+                .and_then(|entry| entry.get("settlement"))
+                .and_then(|settlement| settlement.get("source_timestamp_utc_ms"))
+                .and_then(serde_json::Value::as_u64)
+                .unwrap_or(trade.timestamp);
+            quote.is_some_and(|quote| {
+                active_entry_fee_evidence_valid(
+                    trade,
+                    &position.symbol,
+                    quote,
+                    execution_timestamp_ms,
+                    exact_evidence,
+                ) && exact_evidence.is_some_and(|evidence| {
+                    exact_settled_entry_execution_valid(
+                        trade,
+                        &position.symbol,
+                        quote,
+                        Some(evidence),
+                    )
+                })
+            })
+        });
+    let valid_schedule = fee_schedule.filter(|schedule| {
+        valid_exit_fee_schedule(Some(schedule), &position.symbol, captured_at_ms)
+    });
+    let fx = if quote == Some("USD") {
+        Some(1.0)
+    } else {
+        quote.and_then(|quote| rates.and_then(|rates| rates.rates.get(quote).copied()))
+    };
+    let fx_at = quote
+        .and_then(|quote| rates.and_then(|rates| rates.updated_at_by_currency.get(quote).copied()));
+    let fx_id = quote
+        .and_then(|quote| rates.and_then(|rates| rates.source_record_id_by_currency.get(quote)));
+    let fx_valid = quote == Some("USD")
+        || fx.zip(fx_at).zip(fx_id).is_some_and(|((rate, at), id)| {
+            rate.is_finite()
+                && rate > 0.0
+                && at > 0
+                && at <= captured_at_ms
+                && captured_at_ms.saturating_sub(at) <= USD_RATE_STREAM_MAX_AGE.as_millis() as u64
+                && !id.trim().is_empty()
+        });
+    let valid_fx = fx.filter(|_| fx_valid);
+    let exit_fee_rate = valid_schedule.map(|schedule| schedule.taker_rate);
+    let exit_fee_rate_valid =
+        exit_fee_rate.is_some_and(|rate| rate.is_finite() && (0.0..1.0).contains(&rate));
+    let gross = (mark_is_valid
+        && position.average_entry_price.is_finite()
+        && position.average_entry_price > 0.0)
+        .then(|| position.quantity * (close_mark.unwrap() - position.average_entry_price));
+    let exit_fee = (mark_is_valid && exit_fee_rate_valid)
+        .then(|| position.quantity.abs() * close_mark.unwrap() * exit_fee_rate.unwrap());
+    let fees_complete = entry_fee_evidence_valid && valid_schedule.is_some();
+    let net = net_unrealized_quote(gross, position.entry_fees, exit_fee, fees_complete);
+    let breakeven = executable_breakeven_price(
+        position.quantity,
+        position.average_entry_price,
+        position.entry_fees,
+        exit_fee_rate.unwrap_or_default(),
+        fees_complete,
+    );
+    let exposure_quote = mark_is_valid.then(|| position.quantity * close_mark.unwrap());
+    let entry_value_usd = entry_value_quote
+        .zip(valid_fx)
+        .map(|(value, rate)| value * rate);
+    let net_usd = net.zip(valid_fx).map(|(value, rate)| value * rate);
+    let exposure_usd = exposure_quote
+        .zip(valid_fx)
+        .map(|(value, rate)| value * rate);
+    let mut reasons = Vec::new();
+    if !valid_quantity {
+        reasons.push("position_quantity_invalid_or_flat");
+    }
+    if entry_value_quote.is_none() {
+        reasons.push("entry_value_unavailable");
+    }
+    if mark.is_none() {
+        reasons.push("executable_mark_missing");
+    } else if !mark_is_valid {
+        reasons.push("executable_mark_stale_or_unproven");
+    }
+    if !fx_valid {
+        reasons.push("quote_fx_missing_stale_or_unproven");
+    }
+    if !identity.all_entry_fills_known {
+        reasons.push("active_entry_fee_unknown_or_identity_missing");
+    }
+    if !fee_currency_is_quote {
+        reasons.push("fee_currency_not_proven_in_quote_currency");
+    }
+    if !entry_fee_evidence_valid {
+        reasons.push("active_entry_fee_source_evidence_missing_or_mismatched");
+    }
+    if valid_schedule.is_none() {
+        reasons.push("authoritative_exit_fee_schedule_missing_ambiguous_or_stale");
+    }
+    if !exit_fee_rate_valid {
+        reasons.push("estimated_exit_fee_rate_unavailable_or_invalid");
+    }
+    let complete = reasons.is_empty() && net.is_some() && exposure_usd.is_some();
+    let mut scoped = base.clone();
+    scoped.trade_id = Some(active_trade.trade_id);
+    scoped.position_identity = identity.position_identity.clone();
+    scoped.canonical_trade_ids = identity.canonical_trade_ids.clone();
+    scoped.symbol = position.symbol.clone();
+    scoped.quantity = position.quantity;
+    scoped.average_entry_price = position.average_entry_price;
+    scoped.realized_pnl = position.realized_pnl;
+    scoped.entry_fees = position.entry_fees;
+    scoped.fees_paid = position.fees_paid;
+    scoped.last_trade_timestamp = position.last_trade_timestamp;
+    scoped.quote_currency = quote.map(str::to_owned);
+    scoped.entry_value_quote = entry_value_quote;
+    scoped.entry_value_usd = entry_value_usd;
+    scoped.quote_fx_rate = valid_fx;
+    scoped.quote_fx_updated_at_ms = fx_at.filter(|_| fx_valid);
+    scoped.quote_fx_source_record_id = fx_id.filter(|_| fx_valid).cloned();
+    scoped.executable_close_side = mark_is_valid.then(|| close_side.to_owned());
+    scoped.executable_mark = close_mark.filter(|_| mark_is_valid);
+    scoped.executable_bid = mark.filter(|_| mark_is_valid).and_then(|mark| mark.bid);
+    scoped.executable_ask = mark.filter(|_| mark_is_valid).and_then(|mark| mark.ask);
+    scoped.mark_age_ms = mark_age_ms;
+    scoped.mark_source_system = mark.and_then(|mark| mark.source_system.clone());
+    scoped.mark_source_epoch = mark.and_then(|mark| mark.source_epoch.clone());
+    scoped.mark_source_cursor = mark.and_then(|mark| mark.source_cursor);
+    scoped.mark_source_record_id = mark.and_then(|mark| mark.source_record_id.clone());
+    scoped.mark_updated_at_ms = mark.map(|mark| mark.updated_at_ms);
+    scoped.gross_unrealized_quote = gross;
+    scoped.net_unrealized_quote = net;
+    scoped.net_unrealized_usd = net_usd;
+    scoped.entry_fees_quote = entry_fee_evidence_valid.then_some(position.entry_fees);
+    scoped.projected_exit_fee_rate = exit_fee_rate;
+    scoped.fee_schedule_status = if valid_schedule.is_some() {
+        "authoritative_versioned_taker_schedule"
+    } else {
+        "unavailable_or_unproven"
+    };
+    scoped.exit_fee_schedule_id = valid_schedule.map(|schedule| schedule.id.clone());
+    scoped.exit_fee_schedule_version = valid_schedule.map(|schedule| schedule.version.clone());
+    scoped.exit_fee_schedule_ledger_epoch =
+        valid_schedule.map(|schedule| schedule.ledger_epoch.clone());
+    scoped.exit_fee_schedule_ledger_high_water_cursor =
+        valid_schedule.map(|schedule| schedule.ledger_high_water_cursor);
+    scoped.exit_fee_schedule_source_epoch =
+        valid_schedule.map(|schedule| schedule.source_epoch.clone());
+    scoped.exit_fee_schedule_source_cursor = valid_schedule.map(|schedule| schedule.source_cursor);
+    scoped.exit_fee_schedule_source_record_id =
+        valid_schedule.map(|schedule| schedule.source_record_id.clone());
+    scoped.exit_fee_schedule_source_timestamp_ms =
+        valid_schedule.map(|schedule| schedule.source_timestamp_ms);
+    scoped.known_fee_fills = position.known_fee_fills;
+    scoped.unknown_fee_fills = position.unknown_fee_fills;
+    scoped.signed_exposure_quote = exposure_quote;
+    scoped.gross_exposure_quote = exposure_quote.map(f64::abs);
+    scoped.signed_exposure_usd = exposure_usd;
+    scoped.gross_exposure_usd = exposure_usd.map(f64::abs);
+    scoped.breakeven_price = breakeven;
+    scoped.net_edge_vs_breakeven_quote = net;
+    scoped.net_edge_vs_breakeven_percent = net
+        .zip(entry_value_quote)
+        .map(|(value, entry)| value / entry * 100.0);
+    scoped.valuation_status = if complete { "complete" } else { "incomplete" };
+    scoped.valuation_reasons = reasons;
+    (
+        scoped,
+        identity,
+        position,
+        fees_complete,
+        exit_fee_rate_valid,
+        exit_fee_rate,
+    )
 }
 
 #[derive(Clone, Serialize)]
@@ -2748,126 +3070,21 @@ async fn get_operational_positions(
             continue;
         };
         for active_trade in active_trade_rows {
-            let position = active_trade.position;
-            let identity = active_trade.identity;
-            let quote = aggregate.quote_currency.as_deref();
-            let active_fill_ids = identity
-                .entry_fill_ids
-                .iter()
-                .cloned()
-                .collect::<std::collections::BTreeSet<_>>();
-            let active_fills = trades
-                .iter()
-                .filter(|trade| {
-                    trade
-                        .fill_id
-                        .as_ref()
-                        .is_some_and(|id| active_fill_ids.contains(id))
-                })
-                .collect::<Vec<_>>();
-            let entry_fee_evidence_valid = quote.is_some()
-                && identity.position_identity.is_some()
-                && identity.all_entry_fills_known
-                && identity.entry_fee_currency_is_quote
-                && !active_fills.is_empty()
-                && active_fills.len() == identity.entry_fill_ids.len()
-                && active_fills.iter().all(|trade| {
-                    let exact_evidence = trade
-                        .paper_exchange_execution_id
-                        .as_ref()
-                        .and_then(|execution_id| entry_execution_evidence.get(execution_id));
-                    let execution_timestamp_ms = exact_evidence
-                        .and_then(|evidence| evidence.get("entry"))
-                        .and_then(|entry| entry.get("settlement"))
-                        .and_then(|settlement| settlement.get("source_timestamp_utc_ms"))
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(trade.timestamp);
-                    active_entry_fee_evidence_valid(
-                        trade,
-                        &position.symbol,
-                        quote.unwrap(),
-                        execution_timestamp_ms,
-                        exact_evidence,
-                    ) && exact_evidence.is_some_and(|evidence| {
-                        exact_settled_entry_execution_valid(
-                            trade,
-                            &position.symbol,
-                            quote.unwrap(),
-                            Some(evidence),
-                        )
-                    })
-                });
-            let close_side = if position.quantity > 0.0 {
-                "bid"
-            } else {
-                "ask"
-            };
-            let close_mark = if position.quantity > 0.0 {
-                aggregate.executable_bid
-            } else {
-                aggregate.executable_ask
-            };
-            let valid_quantity = position.quantity.is_finite() && position.quantity.abs() > EPSILON;
-            let entry_value_quote = (valid_quantity
-                && position.average_entry_price.is_finite()
-                && position.average_entry_price > 0.0)
-                .then_some(position.quantity.abs() * position.average_entry_price);
-            let valid_fx = quote == Some("USD") || aggregate.quote_fx_rate.is_some();
-            let exit_fee_rate = aggregate.projected_exit_fee_rate;
-            let exit_fee_rate_valid =
-                exit_fee_rate.is_some_and(|rate| rate.is_finite() && (0.0..1.0).contains(&rate));
-            let fee_schedule_valid = aggregate.fee_schedule_status
-                == "authoritative_versioned_taker_schedule"
-                && exit_fee_rate_valid;
-            let mark_is_valid = close_mark.is_some() && aggregate.executable_mark.is_some();
-            let gross = (mark_is_valid && position.average_entry_price.is_finite())
-                .then(|| position.quantity * (close_mark.unwrap() - position.average_entry_price));
-            let exit_fee = (mark_is_valid && exit_fee_rate_valid)
-                .then(|| position.quantity.abs() * close_mark.unwrap() * exit_fee_rate.unwrap());
-            let fees_complete = entry_fee_evidence_valid && fee_schedule_valid;
-            let net = net_unrealized_quote(gross, position.entry_fees, exit_fee, fees_complete);
-            let breakeven = executable_breakeven_price(
-                position.quantity,
-                position.average_entry_price,
-                position.entry_fees,
-                exit_fee_rate.unwrap_or_default(),
-                fees_complete,
-            );
-            let entry_value_usd = entry_value_quote
-                .zip(aggregate.quote_fx_rate)
-                .map(|(value, rate)| value * rate);
-            let net_usd = net
-                .zip(aggregate.quote_fx_rate)
-                .map(|(value, rate)| value * rate);
-            let exposure_quote = mark_is_valid.then(|| position.quantity * close_mark.unwrap());
-            let exposure_usd = exposure_quote
-                .zip(aggregate.quote_fx_rate)
-                .map(|(value, rate)| value * rate);
-            let mut reasons = Vec::new();
-            if !valid_quantity {
-                reasons.push("position_quantity_invalid_or_flat");
-            }
-            if entry_value_quote.is_none() {
-                reasons.push("entry_value_unavailable");
-            }
-            if !mark_is_valid {
-                reasons.push("executable_mark_stale_or_unproven");
-            }
-            if !valid_fx {
-                reasons.push("quote_fx_missing_stale_or_unproven");
-            }
-            if !identity.all_entry_fills_known {
-                reasons.push("active_entry_fee_unknown_or_identity_missing");
-            }
-            if !identity.entry_fee_currency_is_quote {
-                reasons.push("fee_currency_not_proven_in_quote_currency");
-            }
-            if !entry_fee_evidence_valid {
-                reasons.push("active_entry_fee_source_evidence_missing_or_mismatched");
-            }
-            if !fee_schedule_valid {
-                reasons.push("authoritative_exit_fee_schedule_missing_ambiguous_or_stale");
-            }
+            let (mut scoped, identity, position, fees_complete, exit_fee_rate_valid, exit_fee_rate) =
+                project_trade_scoped_operational_position(
+                    aggregate,
+                    active_trade,
+                    &trades,
+                    query.source.as_deref(),
+                    &entry_execution_evidence,
+                    fee_schedules
+                        .get(&aggregate.symbol)
+                        .and_then(Option::as_ref),
+                    marks.get(&aggregate.symbol),
+                    rates.as_ref(),
+                    captured_at_ms,
+                );
+            let entry_value_quote = scoped.entry_value_quote;
             let protection_orders = barrier_ledger
                 .iter()
                 .filter(|barrier| {
@@ -2944,38 +3161,6 @@ async fn get_operational_positions(
             };
             let protection_exception =
                 (!protection_orders.is_empty()).then_some(protection_exception);
-            let complete = reasons.is_empty() && net.is_some() && exposure_usd.is_some();
-            let mut scoped = aggregate.clone();
-            scoped.trade_id = Some(active_trade.trade_id);
-            scoped.position_identity = identity.position_identity;
-            scoped.canonical_trade_ids = identity.canonical_trade_ids;
-            scoped.quantity = position.quantity;
-            scoped.average_entry_price = position.average_entry_price;
-            scoped.realized_pnl = position.realized_pnl;
-            scoped.entry_fees = position.entry_fees;
-            scoped.fees_paid = position.fees_paid;
-            scoped.last_trade_timestamp = position.last_trade_timestamp;
-            scoped.executable_close_side = mark_is_valid.then(|| close_side.to_owned());
-            scoped.executable_mark = close_mark.filter(|_| mark_is_valid);
-            scoped.entry_value_quote = entry_value_quote;
-            scoped.entry_value_usd = entry_value_usd;
-            scoped.gross_unrealized_quote = gross;
-            scoped.net_unrealized_quote = net;
-            scoped.net_unrealized_usd = net_usd;
-            scoped.entry_fees_quote = entry_fee_evidence_valid.then_some(position.entry_fees);
-            scoped.known_fee_fills = position.known_fee_fills;
-            scoped.unknown_fee_fills = position.unknown_fee_fills;
-            scoped.signed_exposure_quote = exposure_quote;
-            scoped.gross_exposure_quote = exposure_quote.map(f64::abs);
-            scoped.signed_exposure_usd = exposure_usd;
-            scoped.gross_exposure_usd = exposure_usd.map(f64::abs);
-            scoped.breakeven_price = breakeven;
-            scoped.net_edge_vs_breakeven_quote = net;
-            scoped.net_edge_vs_breakeven_percent = net
-                .zip(entry_value_quote)
-                .map(|(value, entry_value)| value / entry_value * 100.0);
-            scoped.valuation_status = if complete { "complete" } else { "incomplete" };
-            scoped.valuation_reasons = reasons;
             scoped.protection_status = protection_status;
             scoped.protection_exception = protection_exception;
             scoped.protection_orders = protection_orders;
@@ -3124,6 +3309,199 @@ mod financial_snapshot_tests {
         }
     }
 
+    fn stored_risk_interval(
+        evidence_id: &str,
+        start_ms: u64,
+        end_ms: u64,
+        return_percent: f64,
+        complete: bool,
+    ) -> serde_json::Value {
+        let mut payload = serde_json::json!({
+            "schema_version": 1,
+            "evidence_id": evidence_id,
+            "portfolio_id": "pm-risk-test-portfolio",
+            "execution_mode": "paper",
+            "interval_start_utc_ms": start_ms,
+            "interval_end_utc_ms": end_ms,
+            "ledger_epoch": "pm-risk-test-epoch",
+            "fill_cursor_start": 1,
+            "fill_cursor_end": 1,
+            "trade_row_cursor_end": 0,
+            "topup_cursor_start": 1,
+            "topup_cursor_end": 1,
+            "baseline_source": null,
+            "baseline_evidence_id": null,
+            "is_baseline": false,
+            "opening_cash_total_usd": 1000.0,
+            "known_symbols": [],
+            "positions": [],
+            "explicit_flat_symbols": [],
+            "all_symbols_covered": true,
+            "cashflow_since_origin_by_currency": {},
+            "cash_balances_by_currency": {"USD": 1000.0},
+            "cash_movements_by_currency": {},
+            "external_contributions_by_currency": {},
+            "external_contribution_events": [],
+            "position_valuations": [],
+            "open_position_valuation_complete": true,
+            "open_position_valuation_reasons": [],
+            "closing_cash_value_usd_by_currency": {"USD": 1000.0},
+            "closing_cash_total_usd": 1000.0,
+        });
+        payload
+            .as_object_mut()
+            .expect("risk interval fixture is an object")
+            .extend(serde_json::json!({
+            "portfolio_return_complete": complete,
+            "flat_cash_period_net_pnl_usd": 1000.0 * return_percent / 100.0,
+            "flat_cash_period_return_pct": return_percent,
+            "portfolio_return_scope": "pm_internal_flat_cash_only",
+            "unknown_cashflow_fills": 0,
+            "known_fee_fills": 0,
+            "unknown_fee_fills": 0,
+            "legacy_fill_rows_without_allocator_identity": 0,
+            "provenance": ["deterministic PM interval test fixture"],
+            "heartbeat_at_utc_ms": end_ms,
+            "heartbeat_source": "test",
+            "heartbeat_gap": false,
+            "gap_before_baseline": false,
+            "ledger_epoch_changed": false,
+            "valuation_status": "complete",
+            "market_mark_at_utc_ms": null,
+            "coverage_gap": false,
+            "truncated": false,
+            "complete": complete,
+            "completeness_scope": "pm_internal_flat_cash_only",
+            "independent_execution_ledger_reconciled": false,
+            "quantitative_eligibility": "blocked_pending_independent_reconciliation",
+            "action_scoped_portfolio_evidence": {
+                "schema_version": 1,
+                "status": "unavailable",
+                "source_epoch": null,
+                "source_cursor_start": null,
+                "source_cursor_end": null,
+                "source_record_ids": [],
+                "comparisons": [],
+                "blockers": [],
+            },
+            "completeness_reasons": [],
+            "portfolio_return_completeness_reasons": if complete { vec![] } else { vec!["test_incomplete"] },
+        }).as_object().expect("risk interval fixture extension is an object").clone());
+        payload
+    }
+
+    fn risk_metrics_test_store(path: &std::path::Path, intervals: &[serde_json::Value]) {
+        let db = rusqlite::Connection::open(path).unwrap();
+        db.execute_batch("CREATE TABLE portfolio_evidence_intervals(evidence_id TEXT PRIMARY KEY, observed_at_ms INTEGER NOT NULL, fill_cursor_end INTEGER NOT NULL, payload TEXT NOT NULL);")
+            .unwrap();
+        for (index, interval) in intervals.iter().enumerate() {
+            db.execute(
+                "INSERT INTO portfolio_evidence_intervals(evidence_id, observed_at_ms, fill_cursor_end, payload) VALUES(?1, ?2, ?3, ?4)",
+                rusqlite::params![
+                    interval["evidence_id"].as_str().unwrap(),
+                    interval["interval_end_utc_ms"].as_i64().unwrap(),
+                    index as i64,
+                    interval.to_string(),
+                ],
+            )
+            .unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn portfolio_risk_metrics_endpoint_reads_complete_persisted_pm_intervals() {
+        let path = std::env::temp_dir().join(format!(
+            "pm-portfolio-risk-metrics-{}-{}.sqlite",
+            std::process::id(),
+            now_ms().unwrap_or_default(),
+        ));
+        let intervals = vec![
+            stored_risk_interval("risk-interval-1", 0, 86_400_000, 10.0, true),
+            stored_risk_interval("risk-interval-2", 86_400_000, 172_800_000, -5.0, true),
+        ];
+        risk_metrics_test_store(&path, &intervals);
+        let mut store = test_store();
+        store.path = path.clone();
+
+        let Json(response) = get_portfolio_risk_metrics(
+            State(Arc::new(store)),
+            Query(PortfolioRiskMetricsQuery {
+                annual_risk_free_rate: None,
+                confidence_level: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response["schema_version"], 1);
+        assert_eq!(response["source_interval_count"], 2);
+        assert_eq!(response["source_history_truncated"], false);
+        assert_eq!(
+            response["independent_reconciliation"],
+            "not_asserted_by_pm_interval_contract"
+        );
+        assert_eq!(response["metrics"]["status"], "available");
+        assert_eq!(response["metrics"]["sample_count"], 2);
+        assert_eq!(response["metrics"]["population"], "pm_portfolio");
+        assert_eq!(
+            response["metrics"]["source_scope"],
+            "pm_internal_flat_cash_only"
+        );
+        assert_eq!(response["metrics"]["annual_risk_free_rate"], 0.0);
+        assert!(response["metrics"].get("strategy").is_none());
+        assert!(response["metrics"].get("exchange").is_none());
+
+        let count: i64 = rusqlite::Connection::open(&path)
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM portfolio_evidence_intervals",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 2, "GET metrics must not mutate durable evidence");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[tokio::test]
+    async fn portfolio_risk_metrics_endpoint_withholds_incomplete_persisted_rows() {
+        let path = std::env::temp_dir().join(format!(
+            "pm-portfolio-risk-incomplete-{}-{}.sqlite",
+            std::process::id(),
+            now_ms().unwrap_or_default(),
+        ));
+        let intervals = vec![
+            stored_risk_interval("risk-interval-1", 0, 86_400_000, 10.0, true),
+            stored_risk_interval("risk-interval-2", 86_400_000, 172_800_000, -5.0, false),
+        ];
+        risk_metrics_test_store(&path, &intervals);
+        let mut store = test_store();
+        store.path = path.clone();
+
+        let Json(response) = get_portfolio_risk_metrics(
+            State(Arc::new(store)),
+            Query(PortfolioRiskMetricsQuery {
+                annual_risk_free_rate: None,
+                confidence_level: None,
+            }),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response["metrics"]["status"], "withheld");
+        assert_eq!(response["metrics"]["sample_count"], 2);
+        assert_eq!(
+            response["metrics"]["annualised_sharpe"],
+            serde_json::Value::Null
+        );
+        assert_eq!(response["metrics"]["reason"], "interval 1 is incomplete");
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
     #[tokio::test]
     async fn live_position_snapshot_always_carries_operational_valuation_contract() {
         let snapshot = super::position_ui_snapshot(&Arc::new(test_store())).await;
@@ -3131,7 +3509,10 @@ mod financial_snapshot_tests {
             .get("operational_positions")
             .and_then(serde_json::Value::as_object)
             .expect("PM live snapshot must carry the operational valuation contract");
-        assert_eq!(operational.get("schema_version"), Some(&serde_json::json!(1)));
+        assert_eq!(
+            operational.get("schema_version"),
+            Some(&serde_json::json!(1))
+        );
         assert!(operational.get("captured_at_ms").is_some());
         assert!(operational
             .get("positions")
@@ -3568,6 +3949,11 @@ mod financial_snapshot_tests {
             true,
             Some("entry-order"),
         );
+        fill.fill_id = Some("entry-fill-id".into());
+        fill.lifecycle = Some(CanonicalLifecycleLink {
+            trade_id: "trade-1".into(),
+            ..complete_lifecycle_link()
+        });
         fill.paper_exchange_schema_version = Some("paper_exchange_match:v1".into());
         fill.paper_exchange_source_epoch = Some("pex-epoch-1".into());
         fill.paper_exchange_source_cursor = Some(30);
@@ -3628,6 +4014,280 @@ mod financial_snapshot_tests {
             }
         });
         (fill, lookup)
+    }
+
+    #[test]
+    fn production_trade_projection_requires_exact_settlement_schedule_mark_and_fx() {
+        let (fill, lookup) = exact_settled_execution_fixture();
+        let evidence =
+            std::collections::HashMap::from([("paper-match-1204-0".to_owned(), lookup.clone())]);
+        // The earlier short is completely covered by a later unlinked buy.
+        // Chronological PM netting must leave the exact canonical fill as the
+        // sole active lot, rather than contaminating its fee or identity.
+        let mut prior_short = trade(
+            "prior-short",
+            TradeSide::Sell,
+            0.25,
+            99.0,
+            800,
+            0.0,
+            true,
+            None,
+        );
+        prior_short.fill_id = Some("prior-short-fill".into());
+        prior_short.lifecycle = Some(CanonicalLifecycleLink {
+            trade_id: "closed-prior-trade".into(),
+            ..complete_lifecycle_link()
+        });
+        let mut unlinked_residual_close = trade(
+            "unlinked-residual-close",
+            TradeSide::Buy,
+            0.25,
+            99.5,
+            900,
+            0.0,
+            true,
+            None,
+        );
+        unlinked_residual_close.fill_id = Some("unlinked-residual-close-fill".into());
+        unlinked_residual_close.lifecycle = None;
+        let trades = vec![prior_short, unlinked_residual_close, fill.clone()];
+        let aggregate = summarize_positions_from(trades.iter())
+            .positions
+            .into_iter()
+            .find(|position| position.symbol == "BTC-USDT")
+            .expect("real PM ledger summary contains active BTC-USDT");
+        let active = active_trade_positions(&trades, &aggregate, Some("auto"))
+            .expect("exact remaining fill has canonical lifecycle");
+        assert_eq!(active.len(), 1);
+        let active = active.into_iter().next().unwrap();
+        assert_eq!(active.trade_id, "trade-1");
+        assert_eq!(active.position.quantity, 1.0);
+        assert_eq!(
+            active.identity.entry_fill_ids,
+            vec!["entry-fill-id".to_owned()]
+        );
+
+        let valid_schedule = OperationalFeeSchedule {
+            symbol: "BTC-USDT".into(),
+            ledger_epoch: "pm-ledger-epoch".into(),
+            ledger_high_water_cursor: 40,
+            id: "spot-fees".into(),
+            version: "v1".into(),
+            source_epoch: "fee-config-epoch".into(),
+            source_cursor: 29,
+            source_record_id: "schedule-record-29".into(),
+            source_timestamp_ms: 1_800,
+            effective_from_ms: 100,
+            effective_to_ms: None,
+            taker_rate: 0.001,
+        };
+        let valid_mark = MarketMark {
+            symbol: Some("BTC-USDT".into()),
+            bid: Some(104.0),
+            ask: Some(105.0),
+            mid: Some(104.5),
+            worst_ask: None,
+            updated_at_ms: 1_999,
+            source_system: Some("paper_exchange.market_data_cache".into()),
+            source_epoch: Some("mark-epoch".into()),
+            source_cursor: Some(42),
+            source_record_id: Some("mark-record-42".into()),
+            source_evidence_checked: true,
+            source_evidence_verified: true,
+        };
+        let valid_rates = UsdRatesResponse {
+            rates: std::collections::BTreeMap::from([("USDT".into(), 1.0)]),
+            updated_at: 1_999,
+            updated_at_by_currency: std::collections::BTreeMap::from([("USDT".into(), 1_999)]),
+            source_record_id_by_currency: std::collections::BTreeMap::from([(
+                "USDT".into(),
+                "fx-record-1".into(),
+            )]),
+            source_system: "test-source".into(),
+            synthetic: false,
+        };
+        let (projected, _, _, _, _, _) = project_trade_scoped_operational_position(
+            &OperationalPositionResponse::default(),
+            active,
+            &trades,
+            Some("auto"),
+            &evidence,
+            Some(&valid_schedule),
+            Some(&valid_mark),
+            Some(&valid_rates),
+            2_000,
+        );
+        assert_eq!(projected.trade_id.as_deref(), Some("trade-1"));
+        assert_eq!(
+            projected.position_identity.as_deref(),
+            Some("pm-position:v1:entry-fill-id")
+        );
+        assert_eq!(projected.canonical_trade_ids, vec!["trade-1".to_owned()]);
+        assert_eq!(projected.quantity, 1.0);
+        assert_eq!(projected.average_entry_price, 100.0);
+        assert_eq!(projected.entry_value_quote, Some(100.0));
+        assert_eq!(projected.entry_fees_quote, Some(-0.1));
+        assert_eq!(projected.exit_fee_schedule_id.as_deref(), Some("spot-fees"));
+        assert_eq!(projected.exit_fee_schedule_version.as_deref(), Some("v1"));
+        assert!((projected.net_unrealized_quote.unwrap() - 3.796).abs() < 1e-12);
+        assert!((projected.net_edge_vs_breakeven_percent.unwrap() - 3.796).abs() < 1e-12);
+        assert_eq!(projected.valuation_status, "complete");
+
+        let (mut mismatched, _, _, _, _, _) = project_trade_scoped_operational_position(
+            &OperationalPositionResponse::default(),
+            active_trade_positions(&trades, &aggregate, Some("auto"))
+                .unwrap()
+                .remove(0),
+            &trades,
+            Some("auto"),
+            &std::collections::HashMap::new(),
+            Some(&valid_schedule),
+            Some(&valid_mark),
+            Some(&valid_rates),
+            2_000,
+        );
+        assert_eq!(mismatched.net_unrealized_quote, None);
+        assert!(mismatched
+            .valuation_reasons
+            .contains(&"active_entry_fee_source_evidence_missing_or_mismatched"));
+
+        let mut wrong_settlement = lookup.clone();
+        wrong_settlement["entry"]["settlement"]["event"]["price"] = serde_json::json!(101.0);
+        let wrong_evidence =
+            std::collections::HashMap::from([("paper-match-1204-0".to_owned(), wrong_settlement)]);
+        mismatched = project_trade_scoped_operational_position(
+            &OperationalPositionResponse::default(),
+            active_trade_positions(&trades, &aggregate, Some("auto"))
+                .unwrap()
+                .remove(0),
+            &trades,
+            Some("auto"),
+            &wrong_evidence,
+            Some(&valid_schedule),
+            Some(&valid_mark),
+            Some(&valid_rates),
+            2_000,
+        )
+        .0;
+        assert_eq!(mismatched.net_unrealized_quote, None);
+
+        let mut expired_schedule = valid_schedule.clone();
+        expired_schedule.effective_to_ms = Some(2_000);
+        mismatched = project_trade_scoped_operational_position(
+            &OperationalPositionResponse::default(),
+            active_trade_positions(&trades, &aggregate, Some("auto"))
+                .unwrap()
+                .remove(0),
+            &trades,
+            Some("auto"),
+            &evidence,
+            Some(&expired_schedule),
+            Some(&valid_mark),
+            Some(&valid_rates),
+            2_000,
+        )
+        .0;
+        assert_eq!(mismatched.net_unrealized_quote, None);
+        assert!(mismatched
+            .valuation_reasons
+            .contains(&"authoritative_exit_fee_schedule_missing_ambiguous_or_stale"));
+
+        let mut unproven_schedule = valid_schedule.clone();
+        unproven_schedule.ledger_high_water_cursor = 28;
+        mismatched = project_trade_scoped_operational_position(
+            &OperationalPositionResponse::default(),
+            active_trade_positions(&trades, &aggregate, Some("auto"))
+                .unwrap()
+                .remove(0),
+            &trades,
+            Some("auto"),
+            &evidence,
+            Some(&unproven_schedule),
+            Some(&valid_mark),
+            Some(&valid_rates),
+            2_000,
+        )
+        .0;
+        assert_eq!(mismatched.net_unrealized_quote, None);
+
+        let mut stale_mark = valid_mark.clone();
+        stale_mark.updated_at_ms = 0;
+        mismatched = project_trade_scoped_operational_position(
+            &OperationalPositionResponse::default(),
+            active_trade_positions(&trades, &aggregate, Some("auto"))
+                .unwrap()
+                .remove(0),
+            &trades,
+            Some("auto"),
+            &evidence,
+            Some(&valid_schedule),
+            Some(&stale_mark),
+            Some(&valid_rates),
+            2_000,
+        )
+        .0;
+        assert_eq!(mismatched.net_unrealized_quote, None);
+        assert!(mismatched
+            .valuation_reasons
+            .contains(&"executable_mark_stale_or_unproven"));
+
+        let mut unproven_mark = valid_mark.clone();
+        unproven_mark.source_record_id = None;
+        mismatched = project_trade_scoped_operational_position(
+            &OperationalPositionResponse::default(),
+            active_trade_positions(&trades, &aggregate, Some("auto"))
+                .unwrap()
+                .remove(0),
+            &trades,
+            Some("auto"),
+            &evidence,
+            Some(&valid_schedule),
+            Some(&unproven_mark),
+            Some(&valid_rates),
+            2_000,
+        )
+        .0;
+        assert_eq!(mismatched.net_unrealized_quote, None);
+
+        mismatched = project_trade_scoped_operational_position(
+            &OperationalPositionResponse::default(),
+            active_trade_positions(&trades, &aggregate, Some("auto"))
+                .unwrap()
+                .remove(0),
+            &trades,
+            Some("auto"),
+            &evidence,
+            Some(&valid_schedule),
+            None,
+            Some(&valid_rates),
+            2_000,
+        )
+        .0;
+        assert_eq!(mismatched.net_unrealized_quote, None);
+        assert!(mismatched
+            .valuation_reasons
+            .contains(&"executable_mark_missing"));
+
+        let (without_fx, _, _, _, _, _) = project_trade_scoped_operational_position(
+            &OperationalPositionResponse::default(),
+            active_trade_positions(&trades, &aggregate, Some("auto"))
+                .unwrap()
+                .remove(0),
+            &trades,
+            Some("auto"),
+            &evidence,
+            Some(&valid_schedule),
+            Some(&valid_mark),
+            None,
+            2_000,
+        );
+        assert!((without_fx.net_unrealized_quote.unwrap() - 3.796).abs() < 1e-12);
+        assert_eq!(without_fx.net_unrealized_usd, None);
+        assert_eq!(without_fx.valuation_status, "incomplete");
+        assert!(without_fx
+            .valuation_reasons
+            .contains(&"quote_fx_missing_stale_or_unproven"));
     }
 
     #[test]

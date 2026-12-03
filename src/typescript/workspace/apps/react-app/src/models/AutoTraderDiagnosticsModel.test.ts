@@ -38,6 +38,57 @@ afterEach(() => {
   setScoutWorkerRpcRequesterForTests();
 });
 
+function evidenceGainRecord(overrides: Record<string, unknown> = {}) {
+  return {
+    schema_version: 3,
+    record_id: 'gain-record-1',
+    outcome_event_id: 'outcome-1',
+    coverage_event_id: 'coverage-event-1',
+    coverage_source_event_id: 'source-event-1',
+    coverage_profile_id: 'profile-1',
+    coverage_source_profile_id: 'profile-1',
+    coverage_source_profile_version: 5,
+    coverage_attempt_started_at_ms: 1_799_999_999_000,
+    coverage_observed_at_ms: 1_800_000_000_100,
+    reconciliation_event_id: 'reconciliation-event-1',
+    reconciliation_source_event_id: 'source-event-1',
+    reconciliation_profile_id: 'profile-1',
+    reconciliation_opportunity_id: 'opportunity-1',
+    reconciliation_observed_at_ms: 1_800_000_000_200,
+    reconciliation_match_ledger_epoch: 'match-epoch-1',
+    reconciliation_financial_evidence_epoch: 'financial-epoch-1',
+    reconciliation_observed_max_cursor: 10,
+    coverage_blocked_reasons: [],
+    reconciliation_blocked_reasons: [],
+    source_event_id: 'source-event-1',
+    trade_id: 'trade-1',
+    episode_id: 'episode-1',
+    profile_id: 'profile-1',
+    profile_hash: 'hash-1',
+    profile_version: 5,
+    execution_mode: 'paper',
+    evidence_cohort_id: 'BTC-USDT|live-momentum|profile:profile-1',
+    evidence_request_id: 'request-1',
+    evidence_request_attempt: 2,
+    observed_at_ms: 1_800_000_000_300,
+    coverage_before_status: 'stale',
+    coverage_after_status: 'fresh',
+    sample_count_before: 8,
+    sample_count_after: 10,
+    effective_sample_size_before: 7.25,
+    effective_sample_size_after: 8.5,
+    last_sample_before_ms: 1_799_900_000_000,
+    last_sample_after_ms: 1_800_000_000_100,
+    new_coverage_observed: true,
+    request_closed_at_ms: 1_800_000_000_250,
+    cost_status: 'complete',
+    reconciliation_status: 'reconciled',
+    eligibility_status: 'accepted',
+    blocked_reasons: [],
+    ...overrides,
+  };
+}
+
 function evidenceGainsResponse(overrides: Record<string, unknown> = {}) {
   const summary = {
     observed_fresh_coverage_transitions: 3,
@@ -65,7 +116,7 @@ function evidenceGainsResponse(overrides: Record<string, unknown> = {}) {
     next_before_record_id: null,
     summary,
     retained_window_summary: summary,
-    records: [{}],
+    records: [evidenceGainRecord()],
     ...overrides,
   };
 }
@@ -863,6 +914,67 @@ describe('AutoTraderDiagnosticsModel', () => {
     assert.equal(complete.recordCount, 1);
     assert.equal(complete.summary.independentlyAcceptedGainRecords, 1);
     assert.match(complete.scope, /not all ScoutOutcome events/);
+    assert.deepEqual(complete.recentRecords[0], {
+      recordId: 'gain-record-1',
+      outcomeEventId: 'outcome-1',
+      evidenceRequestId: 'request-1',
+      evidenceRequestAttempt: 2,
+      evidenceCohortId: 'BTC-USDT|live-momentum|profile:profile-1',
+      requestProfileId: 'profile-1',
+      coverageProfileId: 'profile-1',
+      sourceProfileId: 'profile-1',
+      sourceProfileVersion: 5,
+      requestProfileVersion: 5,
+      observedAtMs: 1_800_000_000_300,
+      coverageBeforeStatus: 'stale',
+      coverageAfterStatus: 'fresh',
+      sampleCountBefore: 8,
+      sampleCountAfter: 10,
+      effectiveSampleSizeBefore: 7.25,
+      effectiveSampleSizeAfter: 8.5,
+      effectiveSampleDelta: 1.25,
+      newCoverageObserved: true,
+      costStatus: 'complete',
+      reconciliationStatus: 'reconciled',
+      eligibilityStatus: 'accepted',
+      blockedReasons: [],
+    });
+
+    const legacy = parseLearningEvidenceGainWindow(
+      evidenceGainsResponse({
+        records: [
+          evidenceGainRecord({
+            schema_version: 2,
+            effective_sample_size_before: null,
+            effective_sample_size_after: null,
+            coverage_profile_id: null,
+            coverage_source_profile_version: null,
+            profile_version: null,
+            eligibility_status: 'blocked',
+            cost_status: 'unknown',
+            reconciliation_status: 'unknown',
+            blocked_reasons: ['legacy_unlinked_accepted_record'],
+            coverage_blocked_reasons: ['coverage_incomplete'],
+          }),
+        ],
+      }),
+    );
+    assert.equal(legacy?.recentRecords[0]?.effectiveSampleDelta, null);
+    assert.equal(legacy?.recentRecords[0]?.requestProfileVersion, null);
+    assert.equal(legacy?.recentRecords[0]?.coverageProfileId, null);
+    assert.deepEqual(legacy?.recentRecords[0]?.blockedReasons, [
+      'legacy_unlinked_accepted_record',
+      'coverage_incomplete',
+    ]);
+
+    assert.equal(
+      parseLearningEvidenceGainWindow(
+        evidenceGainsResponse({
+          records: [evidenceGainRecord({ effective_sample_size_after: -1 })],
+        }),
+      ),
+      null,
+    );
 
     const partial = parseLearningEvidenceGainWindow(
       evidenceGainsResponse({
@@ -1030,7 +1142,7 @@ describe('AutoTraderDiagnosticsModel', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     assert.equal(model.state$.value.learningEvidenceGains.status, 'available');
     assert.equal(model.state$.value.learningEvidenceGains.data?.complete, true);
-    assert.deepEqual(requests, ['/evidence-gains?limit=1']);
+    assert.deepEqual(requests, ['/evidence-gains?limit=25']);
 
     responseMode = 'overflow';
     await model.refreshLearningEvidenceGains();
@@ -1042,6 +1154,11 @@ describe('AutoTraderDiagnosticsModel', () => {
       model.state$.value.learningEvidenceGains.data?.summary
         .independentlyAcceptedGainRecords,
       1,
+    );
+    assert.equal(
+      model.state$.value.learningEvidenceGains.data?.omittedRecentRecords,
+      1,
+      'recent detail is paged while the retained summary continues to cover both records',
     );
 
     responseMode = 'failure';
@@ -1158,7 +1275,7 @@ describe('AutoTraderDiagnosticsModel', () => {
     );
     model.start();
     await new Promise((resolve) => setTimeout(resolve, 0));
-    assert.deepEqual(learningRequests, ['GET /evidence-gains?limit=1']);
+    assert.deepEqual(learningRequests, ['GET /evidence-gains?limit=25']);
     assert.deepEqual(scoutWorkerRequests, []);
     assert.equal(model.state$.value.learningEvidenceGains.status, 'available');
     model.stop();

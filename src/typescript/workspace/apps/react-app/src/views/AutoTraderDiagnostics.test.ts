@@ -92,6 +92,84 @@ function learningEvidenceGainState(
         independentlyAcceptedEffectiveSampleDelta: 1.5,
         blockedOrUnreconciledRecords: 10,
       },
+      recentRecords: [
+        {
+          recordId: 'gain-accepted',
+          outcomeEventId: 'outcome-accepted',
+          evidenceRequestId: 'request-accepted',
+          evidenceRequestAttempt: 2,
+          evidenceCohortId: 'BTC-USDT|live-momentum|profile:profile-1',
+          requestProfileId: 'profile-1',
+          coverageProfileId: 'profile-1',
+          sourceProfileId: 'profile-1',
+          sourceProfileVersion: 5,
+          requestProfileVersion: 5,
+          observedAtMs: 1_800_000_000_000,
+          coverageBeforeStatus: 'stale',
+          coverageAfterStatus: 'fresh',
+          sampleCountBefore: 8,
+          sampleCountAfter: 10,
+          effectiveSampleSizeBefore: 7.25,
+          effectiveSampleSizeAfter: 8.5,
+          effectiveSampleDelta: 1.25,
+          newCoverageObserved: true,
+          costStatus: 'complete',
+          reconciliationStatus: 'reconciled',
+          eligibilityStatus: 'accepted',
+          blockedReasons: [],
+        },
+        {
+          recordId: 'gain-observed-v4',
+          outcomeEventId: 'outcome-observed-v4',
+          evidenceRequestId: 'request-observed-v4',
+          evidenceRequestAttempt: 1,
+          evidenceCohortId: 'BTC-USDT|live-momentum|profile:profile-1',
+          requestProfileId: 'profile-1',
+          coverageProfileId: 'profile-1',
+          sourceProfileId: 'profile-1',
+          sourceProfileVersion: 4,
+          requestProfileVersion: 4,
+          observedAtMs: 1_799_999_998_000,
+          coverageBeforeStatus: 'missing',
+          coverageAfterStatus: 'partial',
+          sampleCountBefore: null,
+          sampleCountAfter: 2,
+          effectiveSampleSizeBefore: null,
+          effectiveSampleSizeAfter: 0.5,
+          effectiveSampleDelta: null,
+          newCoverageObserved: false,
+          costStatus: 'pending',
+          reconciliationStatus: 'unreconciled',
+          eligibilityStatus: 'blocked',
+          blockedReasons: ['cost_pending'],
+        },
+        {
+          recordId: 'gain-blocked-legacy',
+          outcomeEventId: 'outcome-blocked',
+          evidenceRequestId: null,
+          evidenceRequestAttempt: null,
+          evidenceCohortId: null,
+          requestProfileId: null,
+          coverageProfileId: null,
+          sourceProfileId: null,
+          sourceProfileVersion: null,
+          requestProfileVersion: null,
+          observedAtMs: 1_799_999_999_000,
+          coverageBeforeStatus: 'unknown',
+          coverageAfterStatus: 'partial',
+          sampleCountBefore: null,
+          sampleCountAfter: null,
+          effectiveSampleSizeBefore: null,
+          effectiveSampleSizeAfter: null,
+          effectiveSampleDelta: null,
+          newCoverageObserved: false,
+          costStatus: 'unknown',
+          reconciliationStatus: 'unreconciled',
+          eligibilityStatus: 'blocked',
+          blockedReasons: ['missing_cost_lineage'],
+        },
+      ],
+      omittedRecentRecords: 9,
     },
   };
 }
@@ -682,6 +760,26 @@ describe('DecisionFunnelPanel', () => {
     assert.match(completeHtml, /Complete for currently retained records/);
     assert.match(completeHtml, /Independently accepted gain records[\s\S]*?2/);
     assert.match(completeHtml, /Accepted effective-sample delta[\s\S]*?1\.500/);
+    assert.match(completeHtml, /Latest Learning coverage transitions/);
+    assert.match(completeHtml, /request-accepted/);
+    assert.match(completeHtml, /stale → fresh/);
+    assert.match(completeHtml, /effective sample delta[\s\S]*?1\.250/);
+    assert.match(
+      completeHtml,
+      /Request-profile versions observed \(not publication evidence\)/,
+    );
+    assert.match(completeHtml, /profile-1: v4 → v5/);
+    assert.match(completeHtml, /Blocked or unreconciled/);
+    assert.match(completeHtml, /missing_cost_lineage/);
+    assert.match(completeHtml, /effective sample delta[\s\S]*?Unavailable/);
+    assert.match(
+      completeHtml,
+      /Profile version lineage[\s\S]*?Unavailable \(legacy identity\)/,
+    );
+    assert.match(
+      completeHtml,
+      /Showing 3 recent records; 9 older records omitted/,
+    );
     assert.match(completeHtml, /not all ScoutOutcome events/);
     assert.doesNotMatch(
       completeHtml,
@@ -711,11 +809,11 @@ describe('DecisionFunnelPanel', () => {
     );
     assert.match(
       noAcceptedHtml,
-      /Accepted effective-sample delta[\s\S]*?No accepted delta yet/,
+      /Accepted effective-sample delta<\/dt><dd[^>]*>No accepted delta yet<\/dd>/,
     );
     assert.doesNotMatch(
       noAcceptedHtml,
-      /Accepted effective-sample delta[\s\S]*?Unavailable/,
+      /Accepted effective-sample delta<\/dt><dd[^>]*>Unavailable<\/dd>/,
     );
   });
 

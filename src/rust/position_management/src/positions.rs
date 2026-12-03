@@ -1,12 +1,12 @@
 use arc_swap::ArcSwapOption;
 use axum::{
-    Json, Router,
     body::Body,
     extract::{Path, Query, State},
-    http::{Request, StatusCode, header::HeaderName},
+    http::{header::HeaderName, Request, StatusCode},
     middleware::{self, Next},
     response::Response,
     routing::{get, post},
+    Json, Router,
 };
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -18,14 +18,14 @@ use std::{
     path::PathBuf,
     pin::Pin,
     sync::{
-        Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock,
         atomic::{AtomicBool, Ordering},
+        Arc, Mutex as StdMutex, OnceLock, RwLock as StdRwLock,
     },
     time::{SystemTime, UNIX_EPOCH},
 };
 use tokio::{
-    sync::{Mutex, Notify, broadcast, mpsc},
-    time::{Duration, Instant, timeout},
+    sync::{broadcast, mpsc, Mutex, Notify},
+    time::{timeout, Duration, Instant},
 };
 
 const NUM_VWAP_BINS: usize = 78;
@@ -70,6 +70,8 @@ include!("account/account_capacity.rs");
 include!("account/account_routes.rs");
 
 include!("positions/position_reporting.rs");
+
+include!("positions/portfolio_risk_metrics.rs");
 
 include!("positions/position_trade_history.rs");
 
@@ -130,24 +132,18 @@ mod coverage_tests {
         .unwrap();
         assert!(positions.positions.is_empty());
         assert_eq!(positions.trade_count, 0);
-        assert!(
-            cached_position_summary(&store, &Ledger::default(), None)
-                .positions
-                .is_empty()
-        );
-        assert!(
-            get_orders(State(Arc::clone(&store)))
-                .await
-                .0
-                .orders
-                .is_empty()
-        );
-        assert!(
-            get_barrier_orders(State(Arc::clone(&store)))
-                .await
-                .0
-                .is_empty()
-        );
+        assert!(cached_position_summary(&store, &Ledger::default(), None)
+            .positions
+            .is_empty());
+        assert!(get_orders(State(Arc::clone(&store)))
+            .await
+            .0
+            .orders
+            .is_empty());
+        assert!(get_barrier_orders(State(Arc::clone(&store)))
+            .await
+            .0
+            .is_empty());
         let trades = get_position_trades(State(store), Query(PositionTradesQuery::default()))
             .await
             .0;
@@ -289,13 +285,11 @@ mod coverage_tests {
     #[tokio::test]
     async fn scheduling_subscription_and_ui_snapshot_cover_in_memory_paths() {
         let store = store();
-        assert!(
-            get_vwap_runs(State(Arc::clone(&store)))
-                .await
-                .0
-                .runs
-                .is_empty()
-        );
+        assert!(get_vwap_runs(State(Arc::clone(&store)))
+            .await
+            .0
+            .runs
+            .is_empty());
         let request = || NewVwapRun {
             symbol: "bad symbol".into(),
             side: TradeSide::Buy,
@@ -330,12 +324,10 @@ mod coverage_tests {
         let account =
             account_ui_snapshot(&store, &serde_json::json!({"rates": {"USD": 1.0}})).await;
         assert_eq!(account["currency"], "USD");
-        assert!(
-            position_ui_snapshot(&store).await["positions"]["positions"]
-                .as_array()
-                .unwrap()
-                .is_empty()
-        );
+        assert!(position_ui_snapshot(&store).await["positions"]["positions"]
+            .as_array()
+            .unwrap()
+            .is_empty());
     }
 
     #[tokio::test]

@@ -871,6 +871,172 @@ function LearningEvidenceGainPanel({
             and positive-delta checks; they are not accepted ScoutOutcome event
             totals.
           </p>
+          <h4>Latest Learning coverage transitions</h4>
+          <p className="decision-funnel-caveat">
+            Showing {data.recentRecords.length} recent records
+            {data.omittedRecentRecords > 0
+              ? `; ${data.omittedRecentRecords.toLocaleString()} older records omitted from this page`
+              : ''}
+            . Per-record details are bounded and do not change the retained
+            summary above.
+          </p>
+          {(() => {
+            const versionsByProfile = new Map<string, number[]>();
+            [...data.recentRecords]
+              .sort((a, b) => a.observedAtMs - b.observedAtMs)
+              .forEach((record) => {
+                const { requestProfileId, coverageProfileId, sourceProfileId } =
+                  record;
+                const version = record.requestProfileVersion;
+                if (
+                  !requestProfileId ||
+                  coverageProfileId !== requestProfileId ||
+                  sourceProfileId !== requestProfileId ||
+                  version === null ||
+                  record.sourceProfileVersion !== version
+                ) {
+                  return;
+                }
+                const versions = versionsByProfile.get(requestProfileId) ?? [];
+                if (versions[versions.length - 1] !== version) {
+                  versions.push(version);
+                }
+                versionsByProfile.set(requestProfileId, versions);
+              });
+            return (
+              <>
+                <h4>
+                  Request-profile versions observed (not publication evidence)
+                </h4>
+                <p className="decision-funnel-caveat">
+                  The API records source/request versions only; this sequence
+                  cannot establish promotion, publication, or causal effect.
+                </p>
+                {versionsByProfile.size > 0 ? (
+                  <ul aria-label="Observed request-profile versions">
+                    {[...versionsByProfile].map(([profileId, versions]) => (
+                      <li key={profileId}>
+                        {profileId}:{' '}
+                        {versions.map((version) => `v${version}`).join(' → ')}
+                      </li>
+                    ))}
+                  </ul>
+                ) : (
+                  <p>Unavailable</p>
+                )}
+              </>
+            );
+          })()}
+          {data.recentRecords.length === 0 ? (
+            <p role="status">No retained evidence-gain records in this page.</p>
+          ) : (
+            <ul aria-label="Recent Learning evidence-gain records">
+              {data.recentRecords.map((record) => {
+                const effectiveDelta =
+                  record.effectiveSampleDelta === null
+                    ? 'Unavailable'
+                    : record.effectiveSampleDelta.toFixed(3);
+                const accepted =
+                  record.eligibilityStatus === 'accepted' &&
+                  record.costStatus === 'complete' &&
+                  record.reconciliationStatus === 'reconciled' &&
+                  record.effectiveSampleDelta !== null &&
+                  record.effectiveSampleDelta > 0;
+                const blocked =
+                  record.eligibilityStatus === 'blocked' ||
+                  record.costStatus !== 'complete' ||
+                  record.reconciliationStatus !== 'reconciled';
+                const disposition = accepted
+                  ? 'Independently accepted'
+                  : blocked
+                    ? 'Blocked or unreconciled'
+                    : 'Observed, not independently accepted';
+                const identitiesAvailable = Boolean(
+                  record.requestProfileId &&
+                    record.coverageProfileId &&
+                    record.sourceProfileId,
+                );
+                const identityMatches =
+                  identitiesAvailable &&
+                  record.requestProfileId === record.coverageProfileId &&
+                  record.requestProfileId === record.sourceProfileId;
+                const profileLineage = !identitiesAvailable
+                  ? 'Unavailable (legacy identity)'
+                  : !identityMatches
+                    ? 'Identity mismatch; version lineage unverified'
+                    : record.sourceProfileVersion === null ||
+                        record.requestProfileVersion === null
+                      ? 'Unavailable (legacy version)'
+                      : record.sourceProfileVersion ===
+                          record.requestProfileVersion
+                        ? `v${record.sourceProfileVersion} source/request version match`
+                        : `Version mismatch (source v${record.sourceProfileVersion}; request v${record.requestProfileVersion})`;
+                const reasons = [...new Set(record.blockedReasons)];
+                const numberOrUnavailable = (value: number | null) =>
+                  value === null ? 'Unavailable' : value.toLocaleString();
+                return (
+                  <li key={record.recordId}>
+                    <details>
+                      <summary>
+                        {disposition} ·{' '}
+                        {record.evidenceRequestId ?? 'request unavailable'} ·{' '}
+                        {record.coverageBeforeStatus} →{' '}
+                        {record.coverageAfterStatus}
+                      </summary>
+                      <dl>
+                        <dt>Outcome / request attempt</dt>
+                        <dd>
+                          {record.outcomeEventId} ·{' '}
+                          {numberOrUnavailable(record.evidenceRequestAttempt)}
+                        </dd>
+                        <dt>Evidence cohort</dt>
+                        <dd>{record.evidenceCohortId ?? 'Unavailable'}</dd>
+                        <dt>Observed coverage transition</dt>
+                        <dd>
+                          {record.newCoverageObserved
+                            ? 'New coverage observed'
+                            : 'No new coverage observed'}
+                          {' · raw samples '}
+                          {numberOrUnavailable(record.sampleCountBefore)} →{' '}
+                          {numberOrUnavailable(record.sampleCountAfter)}
+                        </dd>
+                        <dt>Effective sample size</dt>
+                        <dd>
+                          {numberOrUnavailable(
+                            record.effectiveSampleSizeBefore,
+                          )}{' '}
+                          →{' '}
+                          {numberOrUnavailable(record.effectiveSampleSizeAfter)}
+                          {' · effective sample delta '}
+                          {effectiveDelta}
+                        </dd>
+                        <dt>Profile version lineage</dt>
+                        <dd>
+                          {profileLineage} · source{' '}
+                          {record.sourceProfileId ?? 'Unavailable'} · coverage{' '}
+                          {record.coverageProfileId ?? 'Unavailable'} · request{' '}
+                          {record.requestProfileId ?? 'Unavailable'}
+                        </dd>
+                        <dt>Cost / reconciliation / eligibility</dt>
+                        <dd>
+                          {record.costStatus} / {record.reconciliationStatus} /{' '}
+                          {record.eligibilityStatus}
+                        </dd>
+                        <dt>Blockers</dt>
+                        <dd>
+                          {reasons.length > 0
+                            ? reasons.join(', ')
+                            : blocked
+                              ? 'No blocker reason supplied'
+                              : 'None reported'}
+                        </dd>
+                      </dl>
+                    </details>
+                  </li>
+                );
+              })}
+            </ul>
+          )}
         </>
       )}
     </section>
@@ -2238,7 +2404,6 @@ function DecisionFunnelPanelContent({
   return (
     <div className="operator-decision-funnel">
       <OperatorPanel
-        title="Decision funnel"
         bodyScrollable={false}
         context={
           persistedMode ? (

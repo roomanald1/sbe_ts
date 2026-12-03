@@ -105,7 +105,7 @@ describe('Capital Allocation dashboard widget', () => {
         group.types.includes('capital-allocation'),
       ),
     );
-    assert.equal(WIDGET_LABELS['capital-allocation'], 'Capital allocation');
+    assert.equal(WIDGET_LABELS['capital-allocation'], 'Capital Allocation');
   });
 
   it('renders compact shared-pool totals and source-backed candidate detail', () => {

@@ -645,12 +645,12 @@ async fn attach_strategy_walk_forward_evidence(
     signals: &mut [Signal],
     now: u64,
 ) {
-    let evidence_by_profile = state
-        .settings
-        .lock()
-        .await
-        .learned_walk_forward_evidence
-        .clone();
+    let settings = state.settings.lock().await;
+    let mut evidence_by_profile = settings.learned_walk_forward_evidence.clone();
+    evidence_by_profile.retain(|_, evidence| {
+        authorize_synthetic_walk_forward_for_test(&settings, evidence)
+    });
+    drop(settings);
     for signal in signals {
         if !signal_is_fresh(signal, now) || live_worker_pre_evaluated(signal) {
             continue;

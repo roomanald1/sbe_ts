@@ -372,6 +372,21 @@ export function PortfolioReconciliationPanel({
         ? 'incomplete'
         : 'unavailable';
   const latest = state.intervals.at(-1);
+  const riskMetrics = state.riskMetrics;
+  const riskMetricNumber = (key: string) => {
+    const value = riskMetrics?.[key];
+    return typeof value === 'number' && Number.isFinite(value) ? value : null;
+  };
+  const riskMetricPercent = (key: string) => {
+    const value = riskMetricNumber(key);
+    return value === null ? 'Unavailable' : `${(value * 100).toFixed(2)}%`;
+  };
+  const rollingRisk =
+    riskMetrics?.rolling !== null &&
+    typeof riskMetrics?.rolling === 'object' &&
+    !Array.isArray(riskMetrics.rolling)
+      ? (riskMetrics.rolling as Record<string, unknown>)
+      : {};
   const openingBalances = new Map(
     currencyRows(latest?.raw.opening_cash_balances_by_currency),
   );
@@ -556,6 +571,112 @@ export function PortfolioReconciliationPanel({
 
       {state.tab === 'summary' && (
         <div className="portfolio-overview">
+          <section
+            className="portfolio-risk-metrics"
+            aria-label="Portfolio risk-adjusted metrics"
+          >
+            <header>
+              <strong>Risk-adjusted performance</strong>
+              <span>PM portfolio · net of costs</span>
+            </header>
+            {state.riskMetricsError && (
+              <p className="portfolio-widget-message is-warning" role="status">
+                {state.riskMetricsStale ? 'Showing stale risk metrics. ' : ''}
+                {state.riskMetricsError}
+              </p>
+            )}
+            {riskMetrics ? (
+              <>
+                <p className="portfolio-widget-message">
+                  Status:{' '}
+                  {statusLabel(String(riskMetrics.status ?? 'unavailable'))}
+                  {riskMetrics.reason
+                    ? ` · ${String(riskMetrics.reason).replaceAll('_', ' ')}`
+                    : ''}
+                  {' · '}
+                  {count(riskMetrics.sample_count)} periods ·{' '}
+                  {count(riskMetrics.source_interval_count)} source intervals
+                </p>
+                <OperatorMetricStrip
+                  label="PM portfolio risk statistics"
+                  metrics={[
+                    {
+                      label: 'Annualised Sharpe',
+                      value:
+                        riskMetricNumber('annualised_sharpe')?.toFixed(3) ??
+                        'Unavailable',
+                    },
+                    {
+                      label: 'Sortino',
+                      value:
+                        riskMetricNumber('sortino')?.toFixed(3) ??
+                        'Unavailable',
+                    },
+                    {
+                      label: 'Calmar',
+                      value:
+                        riskMetricNumber('calmar')?.toFixed(3) ?? 'Unavailable',
+                    },
+                    {
+                      label: 'Maximum drawdown',
+                      value: riskMetricPercent('maximum_drawdown'),
+                    },
+                    {
+                      label: 'Annualised volatility',
+                      value: riskMetricPercent('annualised_volatility'),
+                    },
+                    {
+                      label: 'Downside deviation',
+                      value: riskMetricPercent('annualised_downside_deviation'),
+                    },
+                  ]}
+                />
+                <p className="portfolio-widget-message">
+                  Scope: {String(riskMetrics.source_scope ?? 'Unavailable')} ·
+                  capital: {String(riskMetrics.capital_basis ?? 'Unavailable')}{' '}
+                  · annual risk-free rate:{' '}
+                  {riskMetricPercent('annual_risk_free_rate')} · independent
+                  reconciliation is not asserted. No strategy, Scout, exchange
+                  or symbol attribution is available from this PM series.
+                </p>
+                <details>
+                  <summary>Rolling 7/30/90-day metrics</summary>
+                  <dl>
+                    {[7, 30, 90].map((days) => {
+                      const rolling = rollingRisk[String(days)];
+                      const row =
+                        rolling !== null && typeof rolling === 'object'
+                          ? (rolling as Record<string, unknown>)
+                          : null;
+                      return (
+                        <div key={days}>
+                          <dt>{days} days</dt>
+                          <dd>
+                            {row && typeof row.annualised_sharpe === 'number'
+                              ? `Sharpe ${row.annualised_sharpe.toFixed(3)}`
+                              : 'Unavailable'}
+                            {' · '}
+                            {row && typeof row.sample_count === 'number'
+                              ? `${row.sample_count} periods`
+                              : 'no periods'}
+                            {row?.reason
+                              ? ` · ${String(row.reason).replaceAll('_', ' ')}`
+                              : ''}
+                          </dd>
+                        </div>
+                      );
+                    })}
+                  </dl>
+                </details>
+              </>
+            ) : (
+              <p className="portfolio-widget-message">
+                {state.loading
+                  ? 'Loading risk metrics…'
+                  : 'Risk metric evidence unavailable; no values are inferred from the displayed portfolio summary.'}
+              </p>
+            )}
+          </section>
           <section
             className="portfolio-overview-chart"
             aria-label="Portfolio interval return history"

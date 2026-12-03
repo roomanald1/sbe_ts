@@ -34,6 +34,9 @@ describe('PortfolioReconciliationWidgetModel', () => {
         '/positions/portfolio-evidence/intervals?limit=250',
       ),
     );
+    assert.ok(
+      requestedPaths.includes('/positions/portfolio-evidence/risk-metrics'),
+    );
     assert.equal(
       financialSnapshotValue(model.state$.value.snapshot, 'account', 'cash'),
       0,
@@ -67,7 +70,7 @@ describe('PortfolioReconciliationWidgetModel', () => {
       });
     });
     await model.refresh();
-    assert.equal(requestedPaths.length, 3);
+    assert.equal(requestedPaths.length, 4);
     assert.ok(
       requestedPaths.includes(
         '/positions/portfolio-evidence/intervals?limit=250&after_cursor=250',
@@ -80,6 +83,41 @@ describe('PortfolioReconciliationWidgetModel', () => {
     assert.equal(model.state$.value.intervalCoverage, 'pm_internal_complete');
     assert.equal(model.state$.value.truncated, false);
     assert.equal(model.state$.value.dataStatus, 'available');
+    model.stop();
+  });
+
+  it('keeps authoritative PM risk metrics and source assumptions separate', async () => {
+    const model = new PortfolioReconciliationWidgetModel(async (path) => {
+      if (path.includes('financial-snapshot'))
+        return response({ account: { cash: 1000 } });
+      if (path.includes('/intervals'))
+        return response({
+          coverage: 'pm_internal_complete',
+          truncated: false,
+          intervals: [],
+        });
+      return response({
+        schema_version: 1,
+        source_interval_count: 5,
+        source_history_truncated: false,
+        independent_reconciliation: 'not_asserted_by_pm_interval_contract',
+        metrics: {
+          status: 'available',
+          annualised_sharpe: 1.25,
+          sample_count: 5,
+          population: 'pm_portfolio',
+          source_scope: 'pm_internal_flat_cash_only',
+        },
+      });
+    });
+    await model.refresh();
+    assert.equal(model.state$.value.riskMetrics?.annualised_sharpe, 1.25);
+    assert.equal(model.state$.value.riskMetrics?.population, 'pm_portfolio');
+    assert.equal(
+      model.state$.value.riskMetrics?.independent_reconciliation,
+      'not_asserted_by_pm_interval_contract',
+    );
+    assert.equal(model.state$.value.riskMetricsError, undefined);
     model.stop();
   });
 

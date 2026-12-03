@@ -160,6 +160,9 @@ struct Settings {
         BTreeMap<String, strategy::LearnedExitPolicyAssessment>,
     #[serde(default)]
     learned_walk_forward_evidence: BTreeMap<String, strategy::StrategyWalkForwardEvidence>,
+    #[cfg(test)]
+    #[serde(skip)]
+    pub(crate) test_only_synthetic_walk_forward_token: Option<String>,
     #[serde(default)]
     learned_context_thresholds: BTreeMap<String, strategy::ContextThresholds>,
     /// Explicitly selected concurrent live parameter profiles, keyed by strategy.
@@ -486,6 +489,8 @@ impl Default for Settings {
             test_only_structure_policy_token: None,
             learned_exit_policy_assessments: BTreeMap::new(),
             learned_walk_forward_evidence: BTreeMap::new(),
+            #[cfg(test)]
+            test_only_synthetic_walk_forward_token: None,
             learned_context_thresholds: BTreeMap::new(),
             active_live_strategy_profiles: BTreeMap::new(),
             learned_scout_parameter_variants: Vec::new(),

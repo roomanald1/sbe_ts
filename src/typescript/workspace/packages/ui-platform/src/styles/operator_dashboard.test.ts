@@ -55,7 +55,7 @@ describe('shared operator table sizing', () => {
     );
     assert.match(
       styles,
-      /\.operator-panel__body table\s*>\s*thead\s*>\s*tr\s*>\s*th:not\([\s\S]*?\)\s*\{[^}]*pointer-events:\s*none/s,
+      /\.operator-panel__body\s+table\s*>\s*thead\s*>\s*tr\s*>\s*th:not\([\s\S]*?\)\s*\{[^}]*pointer-events:\s*none/s,
     );
     assert.match(
       styles,

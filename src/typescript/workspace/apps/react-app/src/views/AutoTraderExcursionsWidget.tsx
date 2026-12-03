@@ -110,11 +110,8 @@ export function AutoTraderExcursionsPanel({
     return `Acquisition snapshot unavailable${freshness.error ? ` · ${freshness.error}` : ''}`;
   };
   return (
-    <section
-      className="operator-panel auto-trader-excursions"
-      aria-label="Excursions and exit analysis"
-    >
-      <header className="operator-panel__header">
+    <section className="operator-panel auto-trader-excursions">
+      <div className="operator-panel__body">
         <div className="execution-quality-toolbar">
           <span>AutoTrader / Scouts</span>
           <select
@@ -152,8 +149,6 @@ export function AutoTraderExcursionsPanel({
             records
           </span>
         </div>
-      </header>
-      <div className="operator-panel__body">
         <OperatorTabBar
           tabs={tabs}
           selectedId={state.view}

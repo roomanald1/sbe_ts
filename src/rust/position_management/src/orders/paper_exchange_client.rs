@@ -1,7 +1,7 @@
 use anyhow::Context;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use rsocket_rust::{Client, prelude::*, utils::EchoRSocket};
+use rsocket_rust::{prelude::*, utils::EchoRSocket, Client};
 use rsocket_rust_transport_websocket::WebsocketClientTransport;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;

@@ -5083,6 +5083,187 @@ mod signal_execution_budget_tests {
     }
 
     #[test]
+    fn synthetic_test_only_walk_forward_certificates_reach_every_supported_strict_direction() {
+        const TEST_CAPABILITY: &str = "TEST_ONLY_SYNTHETIC_WALK_FORWARD_MECHANISM_V1";
+        let now_ms = 2_000_000_000_000_u64;
+        let mut covered = 0usize;
+
+        for strategy in Strategy::all() {
+            if strategy.is_dated_carry() || strategy.is_legacy_composite() {
+                continue;
+            }
+            let parameter_specs = strategy.parameter_specs();
+            if !parameter_specs.iter().any(|spec| {
+                spec.key == StrategyParameterKey::ScoutMinimumWalkForwardSamples
+            }) {
+                continue;
+            }
+            let directions: &[&str] = if strategy.is_live_insight() {
+                &["bullish", "bearish"]
+            } else {
+                &["bullish"]
+            };
+            for direction in directions {
+                let learned_parameters = parameter_specs
+                    .iter()
+                    .map(|spec| (spec.key.as_str().to_owned(), spec.default))
+                    .collect::<BTreeMap<_, _>>();
+                let parameters = strategy::effective_parameter_values(
+                    strategy,
+                    "ETH-USDT",
+                    &learned_parameters,
+                    &BTreeMap::new(),
+                    None,
+                );
+                let (minimum_samples, _) = strategy_scout_entry_limits(&parameters, strategy)
+                    .unwrap_or_else(|error| {
+                        panic!("{} has no bounded strict entry limits: {error}", strategy.as_str())
+                    });
+                let profile_id = strategy::profile_id("ETH-USDT", strategy.as_str(), &parameters);
+                let profile_version = 7_u64;
+                let mut candidate = signal(strategy.as_str(), 0.9, now_ms - 1_000);
+                candidate.direction = (*direction).to_owned();
+                candidate.score = if *direction == "bullish" { 0.9 } else { -0.9 };
+                candidate.market_regime = Some("trend".into());
+                candidate.entry_gate = Some(serde_json::json!({"selection_mode":"strict"}));
+                candidate.strategy_decision = Some(serde_json::json!({
+                    "strategy_parameters": parameters,
+                    "learning_profile_id": profile_id,
+                    "learning_profile_version": profile_version,
+                    "strategy_walk_forward": serde_json::to_value(
+                        strategy::StrategyWalkForwardEvidence {
+                            evidence_contract_version: 3,
+                            estimator: strategy::StrategyWalkForwardEstimator::RollingOriginPortfolio,
+                            history_coverage: strategy::StrategyWalkForwardCoverage::Complete,
+                            cost_coverage: strategy::StrategyWalkForwardCoverage::Complete,
+                            search_family_coverage: strategy::StrategyWalkForwardCoverage::Complete,
+                            point_in_time_cutoff_timestamp_ms: Some(now_ms - 3_000),
+                            final_holdout_status: strategy::StrategyWalkForwardValidationStatus::Validated,
+                            validation_lineage: Some(strategy::StrategyWalkForwardValidationLineage {
+                                schema_version: 3,
+                                profile_id: Some(profile_id.clone()),
+                                profile_version: Some(profile_version),
+                                cost_evidence_class: Some("source_backed_modeled_counterfactual_spot".into()),
+                                market_regime: Some("trend".into()),
+                                direction: Some(if *direction == "bullish" { "long" } else { "short" }.into()),
+                                horizon_seconds: None,
+                                horizon_scope: Some("strategy_exit_unconditioned".into()),
+                                source_certificate_id: Some(format!(
+                                    "{}matrix-{}-{direction}",
+                                    learning::test_support::TEST_ONLY_SYNTHETIC_WALK_FORWARD_CERTIFICATE_PREFIX
+                                    , strategy.as_str()
+                                )),
+                                source_epoch: Some("offline-test-epoch".into()),
+                                source_cursor_start: Some("1".into()),
+                                source_cursor_end: Some("24".into()),
+                                source_lineage_sha256: Some(format!("sha256:{}", "5".repeat(64))),
+                                oos_fold_count: 2,
+                                oos_source_event_count: 8,
+                                oos_source_event_ids_sha256: Some(format!("sha256:{}", "1".repeat(64))),
+                                oos_fold_ranges_sha256: Some(format!("sha256:{}", "2".repeat(64))),
+                                oos_start_timestamp_ms: now_ms - 30_000,
+                                oos_end_timestamp_ms: now_ms - 25_000,
+                                final_holdout_source_event_count: 4,
+                                final_holdout_source_event_ids_sha256: Some(format!("sha256:{}", "3".repeat(64))),
+                                final_holdout_start_timestamp_ms: now_ms - 20_000,
+                                final_holdout_end_timestamp_ms: now_ms - 15_000,
+                                oos_holdout_intersection_count: 0,
+                                oos_holdout_intersection_ids_sha256: Some(
+                                    "sha256:e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855".into()
+                                ),
+                            }),
+                            independence_status: strategy::StrategyWalkForwardValidationStatus::Validated,
+                            oos_fold_count: 2,
+                            sample_count: minimum_samples,
+                            positive_net_rate: Some(0.7),
+                            average_net_return_percent: Some(0.3),
+                            last_sample_timestamp_ms: now_ms - 4_000,
+                            expectancy_ci_low_percent: Some(0.05),
+                            effective_sample_size: Some(minimum_samples as f64),
+                            evidence_scope: strategy::StrategyWalkForwardEvidenceScope::ExactProfileRegime,
+                            ..Default::default()
+                        }
+                    ).unwrap()
+                }));
+
+                let mut settings = Settings::default();
+                settings.test_only_synthetic_walk_forward_token = Some(TEST_CAPABILITY.into());
+                let mut marked_evidence = serde_json::from_value::<strategy::StrategyWalkForwardEvidence>(
+                    candidate.strategy_decision.as_ref().unwrap()["strategy_walk_forward"].clone()
+                ).unwrap();
+                assert!(
+                    !authorize_synthetic_walk_forward_for_test(
+                        &Settings::default(),
+                        &mut marked_evidence.clone()
+                    ),
+                    "{} {direction}: operational selection must reject the marked certificate",
+                    strategy.as_str()
+                );
+                assert!(authorize_synthetic_walk_forward_for_test(
+                    &settings,
+                    &mut marked_evidence
+                ));
+                candidate.strategy_decision.as_mut().unwrap()["strategy_walk_forward"] =
+                    serde_json::to_value(marked_evidence).unwrap();
+
+                assert_eq!(
+                    validated_strategy_entry_edge_at(&candidate, strategy, now_ms),
+                    Ok(0.05),
+                    "{} {direction} did not reach unchanged strict evidence gates",
+                    strategy.as_str()
+                );
+                let signals = [candidate.clone()];
+                let fresh_directional = [&signals[0]];
+                let dashboard = dashboard(signals.to_vec());
+                let thresholds = BTreeMap::new();
+                let positions = BTreeMap::new();
+                let selection = select_cycle_signal(SignalSelectionInput {
+                    dashboard: &dashboard,
+                    signals: &signals,
+                    fresh_directional: &fresh_directional,
+                    now: now_ms / 1_000,
+                    inferred_direction_count: 0,
+                    neutral_direction_floor: 0.15,
+                    stale_signal_count: 0,
+                    stalest_signal_age_seconds: 0,
+                    stale_symbols: &[],
+                    non_directional_count: 0,
+                    position_blocked_count: 0,
+                    position_block_details: &[],
+                    learning_thresholds: &thresholds,
+                    risk_appetite: 1.0,
+                    open_positions: &positions,
+                    max_entries_per_auto_position: 3,
+                })
+                .unwrap_or_else(|_| {
+                    panic!("{} {direction} was not selected strictly", strategy.as_str())
+                });
+                assert!(!selection.exploratory, "strict certificate fell back to exploration");
+
+                settings.strategies = vec![strategy];
+                settings.daily_notional_limit = 1_000.0;
+                let allocations = shared_candidate_allocations(
+                    &settings,
+                    &dashboard,
+                    now_ms,
+                    Some((selection.signal, selection.exploratory)),
+                );
+                let allocation = allocations
+                    .get(&(
+                        strategy.as_str().to_owned(),
+                        candidate.symbol.clone(),
+                        allocation_horizon(strategy).to_owned(),
+                    ))
+                    .unwrap_or_else(|| panic!("{} {direction} has no production allocation", strategy.as_str()));
+                assert_eq!(allocation.state, "strict", "{} {direction}", strategy.as_str());
+                assert_eq!(allocation.evidence_eligible, Some(true));
+                covered += 1;
+            }
+        }
+        assert_eq!(covered, 23, "strict strategy/direction coverage changed; update the evidence map, not the gates");
+    }
+
+    #[test]
     fn signal_profile_identity_uses_effective_symbol_parameters_and_explicit_version() {
         let strategy = Strategy::LiveTradeFlow;
         let mut candidate = signal(strategy.as_str(), 0.8, 100_000);

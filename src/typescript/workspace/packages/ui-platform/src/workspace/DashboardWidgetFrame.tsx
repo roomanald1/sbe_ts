@@ -145,6 +145,9 @@ export function DashboardWidgetFrame(props: Props) {
           ghost.dataset.collapsed = String(widget.collapsed);
           ghost.textContent = description;
           document.body.appendChild(ghost);
+          // Force style/layout before the browser snapshots the custom drag image;
+          // this ensures the global theme variables are resolved for the capture.
+          ghost.getBoundingClientRect();
           event.dataTransfer.setDragImage(ghost, 18, 18);
           window.setTimeout(() => ghost.remove(), 0);
           onDragStart(widget);

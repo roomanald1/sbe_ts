@@ -154,6 +154,10 @@ fn position_router(store: Arc<PositionStore>) -> Router {
             "/positions/portfolio-evidence/intervals",
             get(get_portfolio_evidence_intervals).post(request_portfolio_evidence_baseline),
         )
+        .route(
+            "/positions/portfolio-evidence/risk-metrics",
+            get(get_portfolio_risk_metrics),
+        )
         .route("/positions/account", get(get_account))
         .route("/account", get(get_account))
         .route("/positions/account/topups", post(top_up_account))
@@ -907,7 +911,7 @@ fn start_position_rsocket(
 
 #[cfg(test)]
 mod position_rsocket_contract_tests {
-    use super::{PositionRpcRequest, is_position_rpc_path};
+    use super::{is_position_rpc_path, PositionRpcRequest};
 
     #[test]
     fn accepts_only_position_management_rpc_routes() {

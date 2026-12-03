@@ -76,6 +76,48 @@ describe('PortfolioReconciliationPanel', () => {
     assert.match(html, /Reconciliation/);
   });
 
+  it('renders PM-only risk metrics with assumptions, coverage, rolling values and attribution limits', () => {
+    const state: PortfolioReconciliationState = {
+      loading: false,
+      stale: false,
+      dataStatus: 'available',
+      tab: 'summary',
+      intervalFilter: 'all',
+      snapshot: null,
+      intervalCoverage: 'pm_internal_complete',
+      intervals: [],
+      truncated: false,
+      allocation: null,
+      refreshedAtMs: 1_800_000_000_000,
+      riskMetrics: {
+        status: 'available',
+        annualised_sharpe: 1.25,
+        sortino: 1.5,
+        calmar: 0.75,
+        maximum_drawdown: 0.1,
+        annualised_volatility: 0.2,
+        annualised_downside_deviation: 0.08,
+        annual_risk_free_rate: 0,
+        sample_count: 40,
+        source_interval_count: 41,
+        source_scope: 'pm_internal_flat_cash_only',
+        capital_basis: 'opening_cash_total_usd',
+        rolling: {
+          7: { status: 'available', annualised_sharpe: 0.8, sample_count: 7 },
+        },
+      },
+    };
+    const html = renderToStaticMarkup(createElement(Panel, { state }));
+    assert.match(html, /Risk-adjusted performance/);
+    assert.match(html, /Annualised Sharpe[\s\S]*?1\.250/);
+    assert.match(html, /Maximum drawdown[\s\S]*?10\.00%/);
+    assert.match(html, /40 periods · 41 source intervals/);
+    assert.match(html, /Scope: pm_internal_flat_cash_only/);
+    assert.match(html, /independent reconciliation is not asserted/);
+    assert.match(html, /No strategy, Scout, exchange or symbol attribution/);
+    assert.match(html, /Rolling 7\/30\/90-day metrics/);
+  });
+
   it('shows complete returns only when the PM interval declares return completeness', () => {
     const state: PortfolioReconciliationState = {
       loading: false,

@@ -32,10 +32,9 @@ describe('shared operator dashboard components', () => {
     assert.doesNotMatch(html, /overflow:/);
   });
 
-  it('renders a labelled panel with optional context, state, and footer', () => {
+  it('places context and state directly in the scroll body without header framing', () => {
     const html = renderToStaticMarkup(
       createElement(OperatorPanel, {
-        title: 'Portfolio',
         context: 'All exchanges',
         status: createElement(OperatorStatus, {
           tone: 'positive',
@@ -46,7 +45,11 @@ describe('shared operator dashboard components', () => {
       }),
     );
 
-    assert.match(html, /aria-label="Portfolio"/);
+    assert.doesNotMatch(
+      html,
+      /operator-panel__header|operator-panel__title|operator-panel__context/,
+    );
+    assert.match(html, /class="operator-panel__body"[^>]*>All exchanges/);
     assert.match(html, /All exchanges/);
     assert.match(html, /data-tone="positive"/);
     assert.match(html, /No verified intervals available/);
@@ -56,7 +59,6 @@ describe('shared operator dashboard components', () => {
   it('allows a nested panel to flow content into its outer scroll owner', () => {
     const html = renderToStaticMarkup(
       createElement(OperatorPanel, {
-        title: 'Nested diagnostics',
         bodyScrollable: false,
         children: createElement('p', null, 'Scrollable by the parent'),
       }),
