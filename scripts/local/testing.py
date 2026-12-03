@@ -6,6 +6,70 @@ from pathlib import Path
 from common import ROOT, run, emit, save, now, collect, compact
 from repository import impact, api_contracts
 
+
+def structured_failures(lines, limit=20):
+    """Extract Rust panic evidence without inferring root causes."""
+    results = []
+    seen = set()
+
+    for i, line in enumerate(lines):
+        match = re.search(
+            r"thread '([^']+)'(?: \(\d+\))? panicked at (.+):(\d+):(\d+):",
+            line
+        )
+        if not match:
+            continue
+
+        test, source, lineno, column = match.groups()
+        block = []
+
+        for following in lines[i+1:i+30]:
+            if (
+                "panicked at" in following
+                or following.startswith("note: run with")
+                or following.startswith("test ")
+                or following.startswith("stack backtrace:")
+                or following.strip() == "failures:"
+            ):
+                break
+            block.append(following)
+
+        evidence = "\n".join(block).strip()
+        left = re.search(r"(?m)^\s*left:\s*(.*)$", evidence)
+        right = re.search(r"(?m)^\s*right:\s*(.*)$", evidence)
+
+        key = (test, source, lineno, column, evidence)
+        if key in seen:
+            continue
+        seen.add(key)
+
+        item = {
+            "test": test,
+            "source": source,
+            "source_line": int(lineno),
+            "source_column": int(column),
+            "message": evidence[:4000],
+            "left": left.group(1)[:1000] if left else None,
+            "right": right.group(1)[:1000] if right else None,
+            "evidence_truncated": len(evidence) > 4000,
+        }
+
+        response = re.search(
+            r'response=String\("((?:\\.|[^"\\])*)"\)',
+            evidence
+        )
+        if response:
+            item["reported_response"] = response.group(1)[:1000]
+
+        results.append(item)
+
+    return {
+        "unique_panics": len(results),
+        "panics": results[-limit:],
+        "scope": "Observed panic evidence, not root-cause analysis",
+    }
+
+
 def failures(path):
     path = Path(path)
     with path.open("rb") as f:
@@ -27,6 +91,7 @@ def failures(path):
         "log": str(path),
         "matches": len(matches),
         "failures": matches[-30:],
+        "structured": structured_failures(lines),
         "scope": "Last 2 MB of log; line numbers relative to tail"
     }
 

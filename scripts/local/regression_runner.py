@@ -177,6 +177,8 @@ def execute(command, timeout):
         summary = failures(path)
         result["failure_matches"] = summary["matches"]
         result["failure_summary"] = summary["failures"][-5:]
+        result["structured_failures"] = summary["structured"]
+
 
     return result
 

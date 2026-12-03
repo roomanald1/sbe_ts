@@ -354,3 +354,19 @@ Do not continue into unrelated refactoring, additional diagnostics, speculative 
 - Do not poll context after every command.
 - Context thresholds remain advisory; preserve productive work
   and all mandatory acceptance requirements.
+
+
+## Integration Failure Diagnostics
+
+- Prefer bounded execution for targeted integration-test debugging.
+- Inspect automatic failure diagnostics before rerunning.
+- Use `just failures <log>` for structured assertion evidence.
+- Compare consecutive failures before attempting another fix.
+- After three recurring failures, inspect the failing invariant
+  and subsystem boundary before rerunning.
+- After five recurring failures, escalate to the coordinator.
+- Unchanged assertion operands do not prove an unchanged root cause.
+- Preserve full logs and original exit codes.
+- Never substitute diagnostic evidence for mandatory acceptance gates.
+- Validate diagnostic tooling changes with:
+  `python3 scripts/agent/efficiency/test_failure_history.py -v`.
