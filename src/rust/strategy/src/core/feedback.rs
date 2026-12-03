@@ -500,6 +500,16 @@ fn executable_quote_path_is_valid(
     let Some(events) = path["sourceEvents"].as_array() else {
         return false;
     };
+    let actual_maximum_gap_ms = events
+        .windows(2)
+        .filter_map(|pair| {
+            pair[0]["timestampMs"]
+                .as_u64()
+                .zip(pair[1]["timestampMs"].as_u64())
+                .map(|(left, right)| right.saturating_sub(left))
+        })
+        .max()
+        .unwrap_or_default();
     let valid_event = |event: &serde_json::Value| {
         event["sourceSystem"]
             .as_str()
@@ -557,7 +567,9 @@ fn executable_quote_path_is_valid(
                     .as_u64()
                     .zip(path["coverage"]["freshnessMaxAgeMs"].as_u64()),
             )
-            .is_some_and(|(gap, (sample, freshness))| gap <= sample.saturating_add(freshness))
+            .is_some_and(|(gap, (sample, freshness))| {
+                actual_maximum_gap_ms <= gap && gap <= sample.saturating_add(freshness)
+            })
         && !events.is_empty()
         && path["symbol"].as_str().is_some_and(bounded_identity)
         && events.first().is_some_and(valid_event)
@@ -1160,6 +1172,71 @@ mod structure_attribution_tests {
         assert!(!wrong_side_target.is_valid());
         wrong_side_target.target_level = Some(99.0);
         assert!(wrong_side_target.is_valid());
+    }
+
+    #[test]
+    fn executable_quote_path_rejects_stale_gaps_and_mismatched_source_epoch() {
+        let quote = |cursor, record: &str, timestamp| {
+            serde_json::json!({
+                "sourceSystem":"paper_exchange.market_mark_evidence",
+                "sourceEpoch":"market-epoch",
+                "sourceCursor":cursor,
+                "sourceRecordId":record,
+                "timestampMs":timestamp,
+                "bid":100.0,
+                "ask":100.1
+            })
+        };
+        let entry = ExecutableEvidenceQuote {
+            source_system: "paper_exchange.market_mark_evidence".into(),
+            source_epoch: "market-epoch".into(),
+            source_cursor: 1,
+            source_record_id: "entry".into(),
+            timestamp_ms: 100,
+            bid: 100.0,
+            ask: 100.1,
+        };
+        let exit = ExecutableEvidenceQuote {
+            source_system: "paper_exchange.market_mark_evidence".into(),
+            source_epoch: "market-epoch".into(),
+            source_cursor: 3,
+            source_record_id: "exit".into(),
+            timestamp_ms: 220,
+            bid: 100.0,
+            ask: 100.1,
+        };
+        let mut path = serde_json::json!({
+            "schemaVersion":1,
+            "status":"complete",
+            "sourceSystem":"paper_exchange.market_mark_evidence",
+            "sourceEpoch":"market-epoch",
+            "symbol":"BTC-USDT",
+            "entryQuote":quote(1,"entry",100),
+            "exitQuote":quote(3,"exit",220),
+            "sourceEvents":[quote(1,"entry",100),quote(3,"exit",220)],
+            "coverage":{
+                "sourceEpoch":"market-epoch",
+                "eventCount":2,
+                "sourceCursorStart":1,
+                "sourceCursorEnd":3,
+                "maximumGapMs":120,
+                "sampleIntervalMs":100,
+                "freshnessMaxAgeMs":10,
+                "sourceEventIdsSha256":format!("sha256:{}", "a".repeat(64))
+            }
+        });
+        assert!(!executable_quote_path_is_valid(&path, &entry, &exit));
+
+        path["sourceEvents"] = serde_json::json!([
+            quote(1,"entry",100),
+            quote(2,"middle",150),
+            quote(3,"exit",220)
+        ]);
+        path["coverage"]["eventCount"] = serde_json::json!(3);
+        path["coverage"]["maximumGapMs"] = serde_json::json!(70);
+        assert!(executable_quote_path_is_valid(&path, &entry, &exit));
+        path["sourceEvents"][1]["sourceEpoch"] = serde_json::json!("other-epoch");
+        assert!(!executable_quote_path_is_valid(&path, &entry, &exit));
     }
 }
 
