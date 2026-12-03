@@ -12,6 +12,23 @@ ROOT = HERE.parent.parent
 EVIDENCE = Path.home() / ".cache/sbe-diagnostics"
 EVIDENCE.mkdir(parents=True, exist_ok=True, mode=0o700)
 
+ROUTINE_ENDPOINTS = {
+    "learning": {"summary", "profiles"},
+    "autotrader": {"status", "feedback-queues", "open-position-counts"},
+    "insights": {
+        "decision-quality", "execution-quality", "auto-trader-audit",
+        "auto-trader-funnel", "auto-trader-funnel-details",
+    },
+    "positions": {
+        "positions", "account", "realized-pnl", "fee-summary", "fee-rates",
+        "usd-rates", "financial-snapshot", "barriers", "persistence-timing",
+        "trades", "portfolio-evidence-intervals",
+    },
+    "paper_exchange": {
+        "financial-evidence", "market-mark-evidence", "match-evidence-ledger",
+    },
+}
+
 def now():
     return datetime.now(timezone.utc).isoformat()
 
@@ -64,22 +81,7 @@ def emit(data):
         }, indent=2))
 
 def api(service, endpoint, params=None, max_bytes=4_000_000):
-    allowed = {
-        "learning": {"summary", "profiles"},
-        "autotrader": {"status", "feedback-queues", "open-position-counts"},
-        "insights": {"dashboard", "best"},
-        "positions": {
-            "positions", "account", "realized-pnl",
-            "fee-summary", "fee-rates", "usd-rates",
-            "financial-snapshot", "barriers", "persistence-timing", "trades",
-            "portfolio-evidence-intervals"
-        },
-        "paper_exchange": {
-            "financial-evidence", "market-mark-evidence",
-            "match-evidence-ledger",
-        },
-    }
-    if endpoint not in allowed.get(service, set()):
+    if endpoint not in ROUTINE_ENDPOINTS.get(service, set()):
         raise RuntimeError("Endpoint excluded from routine diagnostics")
 
     # Import the existing API client in an isolated process.

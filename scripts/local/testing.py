@@ -6,6 +6,13 @@ from pathlib import Path
 from common import ROOT, run, emit, save, now, collect, compact
 from repository import impact, api_contracts
 
+INTEGRATION_CHECK_PROBES = (
+    ("learning", "summary"),
+    ("autotrader", "feedback-queues"),
+    ("insights", "decision-quality"),
+    ("positions", "fee-summary"),
+)
+
 
 def structured_failures(lines, limit=20):
     """Extract Rust panic evidence without inferring root causes."""
@@ -203,13 +210,7 @@ def main(name):
         )
 
     elif name == "integration_check":
-        probes = [
-            ("learning", "summary"),
-            ("autotrader", "feedback-queues"),
-            ("insights", "best"),
-            ("positions", "fee-summary")
-        ]
-        results = [compact(collect(*x)) for x in probes]
+        results = [compact(collect(*probe)) for probe in INTEGRATION_CHECK_PROBES]
         data = {
             "status": "PASS" if all(
                 r["status"] == "COLLECTED" for r in results
