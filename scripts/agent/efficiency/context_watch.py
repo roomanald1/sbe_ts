@@ -13,7 +13,7 @@ from rollout_index import connect, ingest
 from rollouts import rollout_files, thread_metadata
 
 BUDGETS = {
-    "coordinator": (80000, 131072),
+    "coordinator": (200000, 300000),
     "architect": (60000, 98304),
     "quant": (60000, 98304),
     "financial": (60000, 98304),

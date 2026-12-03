@@ -1,5 +1,5 @@
 tool_output_token_limit = 4000
-model_auto_compact_token_limit = 80000
+model_auto_compact_token_limit = 200000
 name = "coordinator"
 description = "Coordinate work, manage dependencies, delegate tasks, review evidence and enforce acceptance gates."
 model = "gpt-6-luna"

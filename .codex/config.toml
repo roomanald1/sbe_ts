@@ -1,5 +1,5 @@
 model = "gpt-6-luna"
-model_auto_compact_token_limit = 80000
+model_auto_compact_token_limit = 200000
 tool_output_token_limit = 4000
 
 
