@@ -37,7 +37,6 @@ include!("publishers.rs");
 include!("trade_stream_requests.rs");
 include!("book_stream_requests.rs");
 include!("dated_future_stream_requests.rs");
-include!("synthetic_feed.rs");
 
 #[cfg(test)]
 mod websocket_request_tests {

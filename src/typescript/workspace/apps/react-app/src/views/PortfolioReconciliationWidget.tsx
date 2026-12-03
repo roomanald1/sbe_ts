@@ -387,6 +387,28 @@ export function PortfolioReconciliationPanel({
     !Array.isArray(riskMetrics.rolling)
       ? (riskMetrics.rolling as Record<string, unknown>)
       : {};
+  const riskConfidence =
+    riskMetrics?.confidence !== null &&
+    typeof riskMetrics?.confidence === 'object' &&
+    !Array.isArray(riskMetrics.confidence)
+      ? (riskMetrics.confidence as Record<string, unknown>)
+      : null;
+  const riskAnnualisation =
+    riskMetrics?.annualisation !== null &&
+    typeof riskMetrics?.annualisation === 'object' &&
+    !Array.isArray(riskMetrics.annualisation)
+      ? (riskMetrics.annualisation as Record<string, unknown>)
+      : null;
+  const confidenceBounds = [
+    riskConfidence?.annualised_excess_return_low,
+    riskConfidence?.annualised_excess_return_high,
+  ];
+  const confidenceInterval = confidenceBounds.every(
+    (value): value is number =>
+      typeof value === 'number' && Number.isFinite(value),
+  )
+    ? `${((confidenceBounds[0] as number) * 100).toFixed(2)}% to ${((confidenceBounds[1] as number) * 100).toFixed(2)}%`
+    : 'Unavailable';
   const openingBalances = new Map(
     currencyRows(latest?.raw.opening_cash_balances_by_currency),
   );
@@ -595,7 +617,13 @@ export function PortfolioReconciliationPanel({
                     : ''}
                   {' · '}
                   {count(riskMetrics.sample_count)} periods ·{' '}
-                  {count(riskMetrics.source_interval_count)} source intervals
+                  {count(riskMetrics.source_interval_count)} source intervals ·{' '}
+                  {riskMetricNumber('observation_duration_days')?.toFixed(2) ??
+                    'Unavailable'}{' '}
+                  observed days ·{' '}
+                  {riskMetrics.source_history_truncated === true
+                    ? 'source history truncated'
+                    : 'full persisted source history'}
                 </p>
                 <OperatorMetricStrip
                   label="PM portfolio risk statistics"
@@ -638,6 +666,19 @@ export function PortfolioReconciliationPanel({
                   {riskMetricPercent('annual_risk_free_rate')} · independent
                   reconciliation is not asserted. No strategy, Scout, exchange
                   or symbol attribution is available from this PM series.
+                </p>
+                <p className="portfolio-widget-message">
+                  Annualisation:{' '}
+                  {riskAnnualisation
+                    ? `${String(riskAnnualisation.calendar_days_per_year ?? 'Unavailable')} calendar days/year, ${String(riskAnnualisation.interval_milliseconds ?? 'Unavailable')} ms/period, ${String(riskAnnualisation.serial_correlation ?? 'Unavailable')} serial-correlation adjustment`
+                    : 'Unavailable'}
+                  . Confidence:{' '}
+                  {riskConfidence
+                    ? `${typeof riskConfidence.level === 'number' ? `${(riskConfidence.level * 100).toFixed(1)}%` : 'Unavailable'} ${String(riskConfidence.method ?? 'method unavailable')}; annualised excess return ${confidenceInterval}`
+                    : String(
+                        riskMetrics.confidence_unavailable_reason ??
+                          'Unavailable',
+                      )}
                 </p>
                 <details>
                   <summary>Rolling 7/30/90-day metrics</summary>

@@ -1,6 +1,6 @@
 import { createPortal } from 'react-dom';
 import { Fragment, useRef, useState, type ReactNode } from 'react';
-import type { Connection, ConnectionState, FeedSource } from '../connection';
+import type { Connection, ConnectionState } from '../connection';
 import { DashboardWidgetContent } from './DashboardWidgetContent';
 import { DashboardWidgetFrame } from '@workspace/ui-platform';
 import { DashboardToolbar } from './DashboardToolbar';

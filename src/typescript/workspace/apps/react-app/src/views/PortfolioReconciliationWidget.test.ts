@@ -98,10 +98,23 @@ describe('PortfolioReconciliationPanel', () => {
         annualised_volatility: 0.2,
         annualised_downside_deviation: 0.08,
         annual_risk_free_rate: 0,
+        observation_duration_days: 40,
         sample_count: 40,
         source_interval_count: 41,
+        source_history_truncated: false,
         source_scope: 'pm_internal_flat_cash_only',
         capital_basis: 'opening_cash_total_usd',
+        annualisation: {
+          calendar_days_per_year: 365.2425,
+          interval_milliseconds: 86_400_000,
+          serial_correlation: 'newey_west_bartlett',
+        },
+        confidence: {
+          level: 0.95,
+          method: 'normal_approximation_hac',
+          annualised_excess_return_low: -0.05,
+          annualised_excess_return_high: 0.15,
+        },
         rolling: {
           7: { status: 'available', annualised_sharpe: 0.8, sample_count: 7 },
         },
@@ -112,9 +125,13 @@ describe('PortfolioReconciliationPanel', () => {
     assert.match(html, /Annualised Sharpe[\s\S]*?1\.250/);
     assert.match(html, /Maximum drawdown[\s\S]*?10\.00%/);
     assert.match(html, /40 periods · 41 source intervals/);
+    assert.match(html, /40\.00 observed days · full persisted source history/);
     assert.match(html, /Scope: pm_internal_flat_cash_only/);
     assert.match(html, /independent reconciliation is not asserted/);
     assert.match(html, /No strategy, Scout, exchange or symbol attribution/);
+    assert.match(html, /365\.2425 calendar days\/year/);
+    assert.match(html, /95\.0% normal_approximation_hac/);
+    assert.match(html, /annualised excess return -5\.00% to 15\.00%/);
     assert.match(html, /Rolling 7\/30\/90-day metrics/);
   });
 

@@ -13,7 +13,6 @@ import {
 } from './connection_feed_manager';
 
 export type ConnectionState = 'connecting' | 'connected' | 'reconnecting';
-export type FeedSource = 'okx';
 
 export type BookFeed = {
   key: string;
@@ -37,11 +36,7 @@ const BufferDataEncoder: Encoder<Buffer> = {
 };
 
 export class Connection {
-  private readonly source: FeedSource;
-
-  public constructor(source: FeedSource = 'okx') {
-    this.source = source;
-  }
+  public constructor() {}
 
   public readonly url =
     import.meta.env.VITE_RSOCKET_URL ??
@@ -130,7 +125,7 @@ export class Connection {
 
       rsocket
         .requestStream({
-          data: Buffer.from(this.source),
+          data: Buffer.from('okx'),
         })
         .subscribe({
           onSubscribe: (sub) => {
@@ -143,12 +138,12 @@ export class Connection {
             this.subscription = sub;
             this.connection_state.next('connected');
             this.error_message.next(undefined);
-            if (this.source === 'okx') void this.connectInsights(generation);
+            void this.connectInsights(generation);
             this.bookFeeds.resumeAll();
             requestNext = () => sub.request(REQUEST_BATCH_SIZE);
             requestNext();
           },
-          onNext: (payload) => {
+          onNext: () => {
             if (this.cancelled || generation !== this.lifecycleGeneration)
               return;
             updatesSinceRequest += 1;
@@ -234,11 +229,7 @@ export class Connection {
         : 'wss://sbe-ts.onrender.com');
     try {
       const client = await this.createClientForUrl(url);
-      if (
-        this.cancelled ||
-        generation !== this.lifecycleGeneration ||
-        this.source !== 'okx'
-      ) {
+      if (this.cancelled || generation !== this.lifecycleGeneration) {
         client.close();
         return;
       }
@@ -299,11 +290,7 @@ export class Connection {
     this.insightsRetryAttempt += 1;
     this.insightsRetryTimer = setTimeout(() => {
       this.insightsRetryTimer = undefined;
-      if (
-        generation === this.lifecycleGeneration &&
-        !this.cancelled &&
-        this.source === 'okx'
-      )
+      if (generation === this.lifecycleGeneration && !this.cancelled)
         void this.connectInsights(generation);
     }, delay);
   }
