@@ -233,6 +233,8 @@ mod account_capacity_tests {
             vwap_runs: Mutex::new(HashMap::new()),
             #[cfg(feature = "test-support")]
             test_clock: None,
+            #[cfg(feature = "test-support")]
+            test_paper_exchange_endpoint: None,
         }
     }
 

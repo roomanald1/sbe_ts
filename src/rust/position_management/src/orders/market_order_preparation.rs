@@ -8,6 +8,7 @@ struct PreparedMarketMatch {
 }
 
 async fn prepare_market_match(
+    paper_exchange_endpoint: &str,
     symbol: &str,
     request: &NewOrder,
     options: &MarketOrderOptions,
@@ -15,7 +16,8 @@ async fn prepare_market_match(
     let mut timings = BTreeMap::new();
     let matching_started = Instant::now();
     let requested_parent_order_id = request.client_order_id.as_deref();
-    let execution_origin = if requested_parent_order_id.is_some_and(|id| id.starts_with("barrier-")) {
+    let execution_origin = if requested_parent_order_id.is_some_and(|id| id.starts_with("barrier-"))
+    {
         "protective_barrier"
     } else if matches!(&request.order_type, OrderType::PostOnlyLimit) {
         "match_probe"
@@ -23,16 +25,23 @@ async fn prepare_market_match(
         "market_match"
     };
     let barrier_request_id = (execution_origin == "protective_barrier").then(|| {
-        format!("{}:barrier:{:016x}", requested_parent_order_id.unwrap(), request.quantity.to_bits())
+        format!(
+            "{}:barrier:{:016x}",
+            requested_parent_order_id.unwrap(),
+            request.quantity.to_bits()
+        )
     });
     let request_order_id = barrier_request_id.as_deref().or(requested_parent_order_id);
     let mut matched = paper_exchange_match(
+        paper_exchange_endpoint,
         symbol,
         &request.side,
         request.quantity,
         options.limit_price,
         request_order_id,
-        (execution_origin == "protective_barrier").then_some(requested_parent_order_id).flatten(),
+        (execution_origin == "protective_barrier")
+            .then_some(requested_parent_order_id)
+            .flatten(),
         execution_origin,
         None,
     )
@@ -267,25 +276,22 @@ fn paper_exchange_fill_evidence(
                 source_quantity: linked.then_some(fill.source_quantity).flatten(),
                 source_price: linked.then_some(fill.source_price).flatten(),
                 complete: Some(complete),
-                fee: linked.then_some(fill.fee).flatten().filter(|fee| fee.is_finite()),
+                fee: linked
+                    .then_some(fill.fee)
+                    .flatten()
+                    .filter(|fee| fee.is_finite()),
                 fee_currency: linked
                     .then(|| fill.fee_currency.clone())
                     .flatten()
                     .filter(|currency| !currency.trim().is_empty()),
                 fee_schedule_id: linked.then(|| fill.fee_schedule_id.clone()).flatten(),
-                fee_schedule_version: linked
-                    .then(|| fill.fee_schedule_version.clone())
-                    .flatten(),
+                fee_schedule_version: linked.then(|| fill.fee_schedule_version.clone()).flatten(),
                 fee_order_class: linked.then(|| fill.fee_order_class.clone()).flatten(),
                 fee_schedule_evidence: linked
                     .then(|| fill.fee_schedule_evidence.clone())
                     .flatten()
                     .filter(|event| {
-                        paper_exchange_fee_schedule_evidence_matches(
-                            event,
-                            fill,
-                            expected_symbol,
-                        )
+                        paper_exchange_fee_schedule_evidence_matches(event, fill, expected_symbol)
                     }),
             }
         })
@@ -320,13 +326,21 @@ fn paper_exchange_fee_schedule_evidence_matches(
     let effective_to = event["effective_to_utc_ms"].as_u64();
     let expected_fee = -(quantity * price * applied_rate);
     event["event_type"] == "fee_schedule"
-        && event["source_system"].as_str().is_some_and(|value| !value.trim().is_empty())
-        && event["source_epoch"].as_str().is_some_and(|value| !value.trim().is_empty())
+        && event["source_system"]
+            .as_str()
+            .is_some_and(|value| !value.trim().is_empty())
+        && event["source_epoch"]
+            .as_str()
+            .is_some_and(|value| !value.trim().is_empty())
         && event["source_record_id"]
             .as_str()
             .is_some_and(|value| !value.trim().is_empty())
-        && event["source_cursor"].as_u64().is_some_and(|cursor| cursor > 0)
-        && event["source_timestamp_utc_ms"].as_u64().is_some_and(|timestamp| timestamp > 0)
+        && event["source_cursor"]
+            .as_u64()
+            .is_some_and(|cursor| cursor > 0)
+        && event["source_timestamp_utc_ms"]
+            .as_u64()
+            .is_some_and(|timestamp| timestamp > 0)
         && event["symbol"] == expected_symbol
         && event["fee_schedule_id"] == schedule_id
         && event["fee_schedule_version"] == schedule_version
@@ -345,6 +359,7 @@ fn paper_exchange_fee_schedule_evidence_matches(
 }
 
 async fn paper_exchange_match(
+    paper_exchange_endpoint: &str,
     symbol: &str,
     side: &TradeSide,
     quantity: f64,
@@ -358,7 +373,8 @@ async fn paper_exchange_match(
         TradeSide::Buy => "buy",
         TradeSide::Sell => "sell",
     };
-    let result = paper_exchange_client::paper_exchange_post(
+    let result = paper_exchange_client::paper_exchange_post_at(
+        paper_exchange_endpoint,
         "/internal/orders/match",
         serde_json::json!({
             "symbol": symbol,

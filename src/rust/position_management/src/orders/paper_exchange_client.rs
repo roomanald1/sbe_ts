@@ -1,12 +1,13 @@
 use anyhow::Context;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt};
-use rsocket_rust::{prelude::*, utils::EchoRSocket, Client};
+use rsocket_rust::{Client, prelude::*, utils::EchoRSocket};
 use rsocket_rust_transport_websocket::WebsocketClientTransport;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::pin::Pin;
 use std::{
+    collections::HashMap,
     sync::{Arc, Mutex as StdMutex, OnceLock},
     time::Duration,
 };
@@ -28,32 +29,37 @@ struct PaperExchangeResponse {
     body: Value,
 }
 
-fn paper_exchange_client() -> &'static StdMutex<Option<Arc<Client>>> {
-    static CLIENT: OnceLock<StdMutex<Option<Arc<Client>>>> = OnceLock::new();
-    CLIENT.get_or_init(|| StdMutex::new(None))
+fn paper_exchange_clients() -> &'static StdMutex<HashMap<String, Arc<Client>>> {
+    static CLIENTS: OnceLock<StdMutex<HashMap<String, Arc<Client>>>> = OnceLock::new();
+    CLIENTS.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
 #[cfg(feature = "test-support")]
 pub(crate) fn clear_paper_exchange_client_for_tests() {
-    *paper_exchange_client()
+    paper_exchange_clients()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = None;
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .clear();
 }
 
-async fn get_paper_exchange_client() -> anyhow::Result<Arc<Client>> {
-    if let Some(client) = paper_exchange_client()
+fn default_paper_exchange_endpoint() -> String {
+    std::env::var("PAPER_EXCHANGE_RSOCKET_URL")
+        .unwrap_or_else(|_| "ws://127.0.0.1:10006".to_owned())
+}
+
+async fn get_paper_exchange_client(endpoint: &str) -> anyhow::Result<Arc<Client>> {
+    if let Some(client) = paper_exchange_clients()
         .lock()
         .unwrap_or_else(|p| p.into_inner())
-        .clone()
+        .get(endpoint)
+        .cloned()
     {
         return Ok(client);
     }
-    let endpoint = std::env::var("PAPER_EXCHANGE_RSOCKET_URL")
-        .unwrap_or_else(|_| "ws://127.0.0.1:10006".to_owned());
     let connected = tokio::time::timeout(
         PAPER_EXCHANGE_CONNECT_TIMEOUT,
         RSocketFactory::connect()
-            .transport(WebsocketClientTransport::from(endpoint.as_str()))
+            .transport(WebsocketClientTransport::from(endpoint))
             .acceptor(Box::new(|| Box::new(EchoRSocket)))
             .start(),
     )
@@ -61,21 +67,24 @@ async fn get_paper_exchange_client() -> anyhow::Result<Arc<Client>> {
     .with_context(|| format!("timed out connecting to Paper Exchange at {endpoint}"))?
     .with_context(|| format!("could not connect to Paper Exchange at {endpoint}"))?;
     let connected = Arc::new(connected);
-    let mut client = paper_exchange_client()
+    let mut clients = paper_exchange_clients()
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    Ok(client.get_or_insert(connected).clone())
+    Ok(clients
+        .entry(endpoint.to_owned())
+        .or_insert(connected)
+        .clone())
 }
 
-fn invalidate_paper_exchange_client(failed_client: &Arc<Client>) {
-    let mut slot = paper_exchange_client()
+fn invalidate_paper_exchange_client(endpoint: &str, failed_client: &Arc<Client>) {
+    let mut clients = paper_exchange_clients()
         .lock()
         .unwrap_or_else(|p| p.into_inner());
-    if slot
-        .as_ref()
+    if clients
+        .get(endpoint)
         .is_some_and(|current| Arc::ptr_eq(current, failed_client))
     {
-        *slot = None;
+        clients.remove(endpoint);
     }
 }
 
@@ -84,7 +93,16 @@ async fn paper_exchange_request(
     path: &str,
     body: Option<Value>,
 ) -> anyhow::Result<Value> {
-    let client = get_paper_exchange_client().await?;
+    paper_exchange_request_at(&default_paper_exchange_endpoint(), method, path, body).await
+}
+
+async fn paper_exchange_request_at(
+    endpoint: &str,
+    method: &str,
+    path: &str,
+    body: Option<Value>,
+) -> anyhow::Result<Value> {
+    let client = get_paper_exchange_client(endpoint).await?;
     let request = PaperExchangeRequest {
         method: method.to_owned(),
         path: path.to_owned(),
@@ -102,15 +120,15 @@ async fn paper_exchange_request(
     let reply = match response {
         Ok(Ok(Some(reply))) => reply,
         Ok(Ok(None)) => {
-            invalidate_paper_exchange_client(&client);
+            invalidate_paper_exchange_client(&endpoint, &client);
             anyhow::bail!("Paper Exchange returned an empty response");
         }
         Ok(Err(error)) => {
-            invalidate_paper_exchange_client(&client);
+            invalidate_paper_exchange_client(endpoint, &client);
             return Err(error).context("Paper Exchange RSocket request failed");
         }
         Err(_) => {
-            invalidate_paper_exchange_client(&client);
+            invalidate_paper_exchange_client(endpoint, &client);
             anyhow::bail!(
                 "Paper Exchange {method} {path} RSocket request timed out after {PAPER_EXCHANGE_REQUEST_TIMEOUT:?}"
             );
@@ -136,14 +154,34 @@ pub(super) async fn paper_exchange_get(path: &str) -> anyhow::Result<Value> {
     paper_exchange_request("GET", path, None).await
 }
 
+pub(super) async fn paper_exchange_get_at(endpoint: &str, path: &str) -> anyhow::Result<Value> {
+    paper_exchange_request_at(endpoint, "GET", path, None).await
+}
+
 pub(super) async fn paper_exchange_post(path: &str, body: Value) -> anyhow::Result<Value> {
     paper_exchange_request("POST", path, Some(body)).await
+}
+
+pub(super) async fn paper_exchange_post_at(
+    endpoint: &str,
+    path: &str,
+    body: Value,
+) -> anyhow::Result<Value> {
+    paper_exchange_request_at(endpoint, "POST", path, Some(body)).await
 }
 
 pub(super) async fn paper_exchange_market_mark_stream(
     symbol: &str,
 ) -> anyhow::Result<Pin<Box<dyn Stream<Item = anyhow::Result<Bytes>> + Send>>> {
-    let client = get_paper_exchange_client().await?;
+    paper_exchange_market_mark_stream_at(&default_paper_exchange_endpoint(), symbol).await
+}
+
+pub(super) async fn paper_exchange_market_mark_stream_at(
+    endpoint: &str,
+    symbol: &str,
+) -> anyhow::Result<Pin<Box<dyn Stream<Item = anyhow::Result<Bytes>> + Send>>> {
+    let client = get_paper_exchange_client(endpoint).await?;
+    let endpoint = endpoint.to_owned();
     let request = Payload::builder()
         .set_data(serde_json::to_vec(
             &serde_json::json!({ "symbol": symbol }),
@@ -153,7 +191,7 @@ pub(super) async fn paper_exchange_market_mark_stream(
     Ok(Box::pin(source.map(move |item| {
         let _client = &client;
         item.map_err(|error| {
-            invalidate_paper_exchange_client(&client);
+            invalidate_paper_exchange_client(&endpoint, &client);
             anyhow::Error::from(error)
         })
         .and_then(|payload| {
@@ -162,4 +200,79 @@ pub(super) async fn paper_exchange_market_mark_stream(
             })
         })
     })))
+}
+
+#[cfg(all(test, feature = "test-support"))]
+mod endpoint_tests {
+    use super::*;
+    use rsocket_rust_transport_websocket::WebsocketServerTransport;
+
+    struct EndpointResponder(&'static str);
+
+    #[rsocket_rust::async_trait]
+    impl RSocket for EndpointResponder {
+        async fn metadata_push(&self, _: Payload) -> rsocket_rust::Result<()> {
+            anyhow::bail!("unsupported")
+        }
+
+        async fn fire_and_forget(&self, _: Payload) -> rsocket_rust::Result<()> {
+            anyhow::bail!("unsupported")
+        }
+
+        async fn request_response(&self, _: Payload) -> rsocket_rust::Result<Option<Payload>> {
+            let response = serde_json::json!({"status":200,"body":{"endpoint":self.0}});
+            Ok(Some(
+                Payload::builder()
+                    .set_data(serde_json::to_vec(&response).unwrap())
+                    .build(),
+            ))
+        }
+
+        fn request_stream(&self, _: Payload) -> Flux<rsocket_rust::Result<Payload>> {
+            Box::pin(futures_util::stream::empty())
+        }
+
+        fn request_channel(
+            &self,
+            _: Flux<rsocket_rust::Result<Payload>>,
+        ) -> Flux<rsocket_rust::Result<Payload>> {
+            Box::pin(futures_util::stream::empty())
+        }
+    }
+
+    async fn start_endpoint(label: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let server = RSocketFactory::receive()
+            .transport(WebsocketServerTransport::from(address.to_string()))
+            .acceptor(Box::new(move |_, _| Ok(Box::new(EndpointResponder(label)))));
+        (format!("ws://{address}"), tokio::spawn(server.serve()))
+    }
+
+    #[tokio::test]
+    async fn explicit_endpoints_use_independent_paper_exchange_clients() {
+        clear_paper_exchange_client_for_tests();
+        let (first_endpoint, first_server) = start_endpoint("arm-a").await;
+        let (second_endpoint, second_server) = start_endpoint("arm-b").await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        assert_eq!(
+            paper_exchange_get_at(&first_endpoint, "/internal/mark")
+                .await
+                .unwrap()["endpoint"],
+            "arm-a"
+        );
+        assert_eq!(
+            paper_exchange_get_at(&second_endpoint, "/internal/mark")
+                .await
+                .unwrap()["endpoint"],
+            "arm-b"
+        );
+        assert_eq!(paper_exchange_clients().lock().unwrap().len(), 2);
+
+        first_server.abort();
+        second_server.abort();
+        clear_paper_exchange_client_for_tests();
+    }
 }

@@ -3306,6 +3306,8 @@ mod financial_snapshot_tests {
             vwap_runs: Mutex::new(HashMap::new()),
             #[cfg(feature = "test-support")]
             test_clock: None,
+            #[cfg(feature = "test-support")]
+            test_paper_exchange_endpoint: None,
         }
     }
 
@@ -3533,14 +3535,18 @@ mod financial_snapshot_tests {
             Some(&serde_json::json!(1))
         );
         assert!(operational.get("captured_at_ms").is_some());
-        assert!(operational
-            .get("positions")
-            .and_then(serde_json::Value::as_array)
-            .is_some());
-        assert!(operational
-            .get("trade_positions")
-            .and_then(serde_json::Value::as_array)
-            .is_some());
+        assert!(
+            operational
+                .get("positions")
+                .and_then(serde_json::Value::as_array)
+                .is_some()
+        );
+        assert!(
+            operational
+                .get("trade_positions")
+                .and_then(serde_json::Value::as_array)
+                .is_some()
+        );
     }
 
     #[test]
@@ -4167,9 +4173,11 @@ mod financial_snapshot_tests {
             2_000,
         );
         assert_eq!(mismatched.net_unrealized_quote, None);
-        assert!(mismatched
-            .valuation_reasons
-            .contains(&"active_entry_fee_source_evidence_missing_or_mismatched"));
+        assert!(
+            mismatched
+                .valuation_reasons
+                .contains(&"active_entry_fee_source_evidence_missing_or_mismatched")
+        );
 
         let mut wrong_settlement = lookup.clone();
         wrong_settlement["entry"]["settlement"]["event"]["price"] = serde_json::json!(101.0);
@@ -4208,9 +4216,11 @@ mod financial_snapshot_tests {
         )
         .0;
         assert_eq!(mismatched.net_unrealized_quote, None);
-        assert!(mismatched
-            .valuation_reasons
-            .contains(&"authoritative_exit_fee_schedule_missing_ambiguous_or_stale"));
+        assert!(
+            mismatched
+                .valuation_reasons
+                .contains(&"authoritative_exit_fee_schedule_missing_ambiguous_or_stale")
+        );
 
         let mut unproven_schedule = valid_schedule.clone();
         unproven_schedule.ledger_high_water_cursor = 28;
@@ -4247,9 +4257,11 @@ mod financial_snapshot_tests {
         )
         .0;
         assert_eq!(mismatched.net_unrealized_quote, None);
-        assert!(mismatched
-            .valuation_reasons
-            .contains(&"executable_mark_stale_or_unproven"));
+        assert!(
+            mismatched
+                .valuation_reasons
+                .contains(&"executable_mark_stale_or_unproven")
+        );
 
         let mut unproven_mark = valid_mark.clone();
         unproven_mark.source_record_id = None;
@@ -4284,9 +4296,11 @@ mod financial_snapshot_tests {
         )
         .0;
         assert_eq!(mismatched.net_unrealized_quote, None);
-        assert!(mismatched
-            .valuation_reasons
-            .contains(&"executable_mark_missing"));
+        assert!(
+            mismatched
+                .valuation_reasons
+                .contains(&"executable_mark_missing")
+        );
 
         let (without_fx, _, _, _, _, _) = project_trade_scoped_operational_position(
             &OperationalPositionResponse::default(),
@@ -4304,9 +4318,11 @@ mod financial_snapshot_tests {
         assert!((without_fx.net_unrealized_quote.unwrap() - 3.796).abs() < 1e-12);
         assert_eq!(without_fx.net_unrealized_usd, None);
         assert_eq!(without_fx.valuation_status, "incomplete");
-        assert!(without_fx
-            .valuation_reasons
-            .contains(&"quote_fx_missing_stale_or_unproven"));
+        assert!(
+            without_fx
+                .valuation_reasons
+                .contains(&"quote_fx_missing_stale_or_unproven")
+        );
     }
 
     #[test]
@@ -4572,9 +4588,11 @@ mod financial_snapshot_tests {
         assert_eq!(position.gross_unrealized_quote, Some(8.0));
         assert_eq!(position.net_unrealized_quote, None);
         assert_eq!(position.net_edge_vs_breakeven_percent, None);
-        assert!(position
-            .valuation_reasons
-            .contains(&"active_entry_fee_source_evidence_missing_or_mismatched"));
+        assert!(
+            position
+                .valuation_reasons
+                .contains(&"active_entry_fee_source_evidence_missing_or_mismatched")
+        );
         assert_eq!(
             position.mark_source_record_id.as_deref(),
             Some("pex-mark:9")

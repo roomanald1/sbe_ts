@@ -2685,6 +2685,60 @@ pub fn router(market: Arc<MarketData>) -> anyhow::Result<Router> {
     Ok(router_with_path(market, ledger_path))
 }
 
+/// A test-only Paper Exchange instance with an instance-owned market source
+/// and explicit execution ledger. Callers should start a separate RSocket
+/// listener for each returned router and keep the supplied feed endpoint and
+/// clock isolated from other instances.
+#[cfg(feature = "test-support")]
+pub struct PaperExchangeTestInstance {
+    pub market: Arc<MarketData>,
+    pub router: Router,
+    pub execution_ledger_path: PathBuf,
+    pub market_mark_evidence_path: PathBuf,
+}
+
+/// Build a Paper Exchange test instance without process-environment routing.
+/// The market source keeps its own cache, clock and explicit FeedHandlers
+/// connection; execution fills and financial evidence use the supplied ledger.
+#[cfg(feature = "test-support")]
+pub fn isolated_test_instance_for_test(
+    clock: Arc<std::sync::atomic::AtomicU64>,
+    feed_endpoint: impl Into<String>,
+    execution_ledger_path: PathBuf,
+) -> PaperExchangeTestInstance {
+    isolated_test_instance_with_mark_evidence_path_for_test(
+        clock,
+        feed_endpoint,
+        execution_ledger_path.clone(),
+        execution_ledger_path,
+    )
+}
+
+/// Build an isolated test instance with independently selected execution and
+/// market-mark evidence ledgers. The usual test constructor directs both
+/// evidence families to its execution ledger; this variant is available when
+/// the harness needs separate physical database paths.
+#[cfg(feature = "test-support")]
+pub fn isolated_test_instance_with_mark_evidence_path_for_test(
+    clock: Arc<std::sync::atomic::AtomicU64>,
+    feed_endpoint: impl Into<String>,
+    execution_ledger_path: PathBuf,
+    market_mark_evidence_path: PathBuf,
+) -> PaperExchangeTestInstance {
+    let market = MarketData::new_with_feed_endpoint_and_mark_evidence_path_for_test(
+        clock,
+        feed_endpoint,
+        market_mark_evidence_path.clone(),
+    );
+    let router = router_with_path(Arc::clone(&market), execution_ledger_path.clone());
+    PaperExchangeTestInstance {
+        market,
+        router,
+        execution_ledger_path,
+        market_mark_evidence_path,
+    }
+}
+
 fn initialize_simulator_account_evidence(path: &PathBuf) -> anyhow::Result<()> {
     let mut connection = open_ledger(path)?;
     let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -2725,7 +2779,10 @@ pub(crate) fn router_with_path(market: Arc<MarketData>, ledger_path: PathBuf) ->
 mod tests {
     use super::*;
     use crate::market_data::BookLevel;
+    use axum::{body::Body, http::Request};
+    use http_body_util::BodyExt;
     use std::collections::BTreeMap;
+    use tower::ServiceExt;
 
     fn book() -> BookSnapshot {
         BookSnapshot {
@@ -2806,6 +2863,83 @@ mod tests {
                 taker_rate: 0.002,
             },
         )
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn isolated_test_instances_keep_execution_evidence_in_separate_ledgers() {
+        let path_a = temp_db("isolated-instance-a");
+        let path_b = temp_db("isolated-instance-b");
+        let instance_a = isolated_test_instance_for_test(
+            Arc::new(std::sync::atomic::AtomicU64::new(10_000)),
+            "127.0.0.1:41001",
+            path_a.clone(),
+        );
+        let instance_b = isolated_test_instance_for_test(
+            Arc::new(std::sync::atomic::AtomicU64::new(10_000)),
+            "127.0.0.1:41002",
+            path_b.clone(),
+        );
+
+        assert!(!Arc::ptr_eq(&instance_a.market, &instance_b.market));
+        assert_ne!(
+            instance_a.execution_ledger_path,
+            instance_b.execution_ledger_path
+        );
+
+        for (router, event_id) in [
+            (instance_a.router.clone(), "arm-a-fee-schedule"),
+            (instance_b.router.clone(), "arm-b-fee-schedule"),
+        ] {
+            let mut event = fixture_fee_schedule();
+            event.event_id = event_id.to_owned();
+            let response = router
+                .oneshot(
+                    Request::post("/internal/financial/evidence")
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::to_vec(&event).unwrap()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+
+        for (router, expected, absent) in [
+            (
+                instance_a.router.clone(),
+                "arm-a-fee-schedule",
+                "arm-b-fee-schedule",
+            ),
+            (
+                instance_b.router.clone(),
+                "arm-b-fee-schedule",
+                "arm-a-fee-schedule",
+            ),
+        ] {
+            let response = router
+                .oneshot(
+                    Request::get("/internal/financial/evidence?after_cursor=0&limit=10")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = response.into_body().collect().await.unwrap().to_bytes();
+            let page: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let events = page["events"].as_array().unwrap();
+            assert_eq!(events.len(), 1);
+            assert_eq!(events[0]["event"]["event_id"], expected);
+            assert!(
+                !body
+                    .windows(absent.len())
+                    .any(|window| window == absent.as_bytes())
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(path_a.parent().unwrap());
+        let _ = std::fs::remove_dir_all(path_b.parent().unwrap());
     }
 
     #[test]

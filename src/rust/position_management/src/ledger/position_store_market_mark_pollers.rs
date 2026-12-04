@@ -116,11 +116,15 @@ fn market_mark_source_evidence_matches(
         && evidence.ask >= evidence.bid
 }
 
-async fn verify_market_mark_source_evidence(symbol: &str, mark: &MarketMark) -> bool {
+async fn verify_market_mark_source_evidence(
+    endpoint: &str,
+    symbol: &str,
+    mark: &MarketMark,
+) -> bool {
     let Some(path) = market_mark_evidence_query_path(symbol, mark) else {
         return false;
     };
-    let Ok(value) = paper_exchange_client::paper_exchange_get(&path).await else {
+    let Ok(value) = paper_exchange_client::paper_exchange_get_at(endpoint, &path).await else {
         return false;
     };
     let Ok(page) = serde_json::from_value::<MarketMarkEvidencePage>(value) else {
@@ -134,8 +138,9 @@ async fn refresh_market_mark_from_paper_exchange(
     symbol: &str,
 ) -> anyhow::Result<()> {
     let symbol = symbol.to_ascii_uppercase();
+    let endpoint = store.paper_exchange_endpoint();
     let path = format!("/internal/market-mark?symbol={symbol}");
-    let value = paper_exchange_client::paper_exchange_get(&path).await?;
+    let value = paper_exchange_client::paper_exchange_get_at(&endpoint, &path).await?;
     let mut mark = serde_json::from_value::<MarketMark>(value)?;
     let previous = store.market_mark(&symbol);
     if let Some(previous) = previous.as_ref() {
@@ -143,7 +148,8 @@ async fn refresh_market_mark_from_paper_exchange(
     }
     if !mark.source_evidence_checked && market_mark_has_complete_source_identity(&symbol, &mark) {
         mark.source_evidence_checked = true;
-        mark.source_evidence_verified = verify_market_mark_source_evidence(&symbol, &mark).await;
+        mark.source_evidence_verified =
+            verify_market_mark_source_evidence(&endpoint, &symbol, &mark).await;
     }
     let is_new = previous
         .as_ref()
@@ -154,7 +160,7 @@ async fn refresh_market_mark_from_paper_exchange(
         .expect("market mark map poisoned")
         .insert(symbol.clone(), mark);
     if is_new {
-        store.match_resting(&symbol).await?;
+        store.match_resting(&symbol, &endpoint).await?;
     }
     Ok(())
 }
@@ -229,6 +235,7 @@ mod executable_mark_stream_tests {
             market_mark_pollers: StdMutex::new(HashSet::new()),
             vwap_runs: Mutex::new(HashMap::new()),
             test_clock: Some(Arc::new(AtomicU64::new(now_ms))),
+            test_paper_exchange_endpoint: None,
         })
     }
 
@@ -254,12 +261,10 @@ mod executable_mark_stream_tests {
         let store = store(now_ms);
         let mut updates = store.state_updates.subscribe();
 
-        assert!(ingest_execution_market_mark(
-            &store,
-            "BTC-USDT",
-            &stream_mark(now_ms, 1, 99.0, 100.0)
-        )
-        .unwrap());
+        assert!(
+            ingest_execution_market_mark(&store, "BTC-USDT", &stream_mark(now_ms, 1, 99.0, 100.0))
+                .unwrap()
+        );
         updates.try_recv().unwrap();
         let first = store.execution_market_mark("BTC-USDT").unwrap();
         assert_eq!(first.bid, Some(99.0));
@@ -271,36 +276,45 @@ mod executable_mark_stream_tests {
             Some("paper-book:v1:epoch-1:BTC-USDT:1")
         );
 
-        assert!(ingest_execution_market_mark(
-            &store,
-            "BTC-USDT",
-            &stream_mark(now_ms + 1, 2, 98.0, 99.0)
-        )
-        .unwrap());
+        assert!(
+            ingest_execution_market_mark(
+                &store,
+                "BTC-USDT",
+                &stream_mark(now_ms + 1, 2, 98.0, 99.0)
+            )
+            .unwrap()
+        );
         updates.try_recv().unwrap();
-        assert!(!ingest_execution_market_mark(
-            &store,
-            "BTC-USDT",
-            &stream_mark(now_ms + 1, 2, 98.0, 99.0)
-        )
-        .unwrap());
-        assert!(!ingest_execution_market_mark(
-            &store,
-            "BTC-USDT",
-            &stream_mark(now_ms, 3, 97.0, 98.0)
-        )
-        .unwrap());
+        assert!(
+            !ingest_execution_market_mark(
+                &store,
+                "BTC-USDT",
+                &stream_mark(now_ms + 1, 2, 98.0, 99.0)
+            )
+            .unwrap()
+        );
+        assert!(
+            !ingest_execution_market_mark(&store, "BTC-USDT", &stream_mark(now_ms, 3, 97.0, 98.0))
+                .unwrap()
+        );
         assert!(matches!(
             updates.try_recv(),
             Err(broadcast::error::TryRecvError::Empty)
         ));
 
-        assert!(ingest_execution_market_mark(
-            &store,
-            "BTC-USDT",
-            &stream_mark(now_ms - MARKET_MARK_EVIDENCE_FRESHNESS_MS - 1, 4, 96.0, 97.0)
-        )
-        .is_err());
+        assert!(
+            ingest_execution_market_mark(
+                &store,
+                "BTC-USDT",
+                &stream_mark(
+                    now_ms - MARKET_MARK_EVIDENCE_FRESHNESS_MS - 1,
+                    4,
+                    96.0,
+                    97.0
+                )
+            )
+            .is_err()
+        );
         let retained = store.execution_market_mark("BTC-USDT").unwrap();
         assert_eq!(retained.source_cursor, Some(2));
         assert_eq!(retained.bid, Some(98.0));
@@ -342,6 +356,7 @@ impl PositionStore {
             return None;
         }
         let store = Arc::clone(self);
+        let paper_exchange_endpoint = self.paper_exchange_endpoint();
         Some(tokio::spawn(async move {
             // Establish a source-verified snapshot before waiting on the
             // streaming subscription. This avoids a startup hole when the
@@ -353,9 +368,12 @@ impl PositionStore {
                 );
             }
             let mut market_mark_stream =
-                paper_exchange_client::paper_exchange_market_mark_stream(&symbol)
-                    .await
-                    .ok();
+                paper_exchange_client::paper_exchange_market_mark_stream_at(
+                    &paper_exchange_endpoint,
+                    &symbol,
+                )
+                .await
+                .ok();
             let mut refresh_timer = tokio::time::interval(Duration::from_secs(1));
             refresh_timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             // Consume interval's immediate first tick; the explicit initial
@@ -391,9 +409,12 @@ impl PositionStore {
                 if market_mark_stream.is_none() {
                     tokio::time::sleep(Duration::from_secs(1)).await;
                     market_mark_stream =
-                        paper_exchange_client::paper_exchange_market_mark_stream(&symbol)
-                            .await
-                            .ok();
+                        paper_exchange_client::paper_exchange_market_mark_stream_at(
+                            &paper_exchange_endpoint,
+                            &symbol,
+                        )
+                        .await
+                        .ok();
                 }
             }
         }))
@@ -435,9 +456,11 @@ impl PositionStore {
                     "source_evidence_verified":mark.source_evidence_verified,
                 })
             });
-            let exchange_mark = paper_exchange_client::paper_exchange_get(&format!(
-                "/internal/market-mark?symbol={symbol}"
-            ))
+            let endpoint = self.paper_exchange_endpoint();
+            let exchange_mark = paper_exchange_client::paper_exchange_get_at(
+                &endpoint,
+                &format!("/internal/market-mark?symbol={symbol}"),
+            )
             .await;
             let exchange_evidence = if let Ok(mark) = &exchange_mark {
                 match (
@@ -446,9 +469,10 @@ impl PositionStore {
                     mark["source_record_id"].as_str(),
                 ) {
                     (Some(epoch), Some(cursor), Some(record_id)) => {
-                        paper_exchange_client::paper_exchange_get(&format!(
-                            "/internal/market-mark-evidence?symbol={symbol}&source_epoch={epoch}&source_cursor={cursor}&source_record_id={record_id}"
-                        ))
+                        paper_exchange_client::paper_exchange_get_at(
+                            &endpoint,
+                            &format!("/internal/market-mark-evidence?symbol={symbol}&source_epoch={epoch}&source_cursor={cursor}&source_record_id={record_id}"),
+                        )
                         .await
                     }
                     _ => Err(anyhow::anyhow!("Paper Exchange market mark omitted source identity")),
@@ -464,7 +488,7 @@ impl PositionStore {
         }
         Ok(worker)
     }
-    async fn match_resting(&self, symbol: &str) -> anyhow::Result<()> {
+    async fn match_resting(&self, symbol: &str, endpoint: &str) -> anyhow::Result<()> {
         let now = self.now_ms()?;
         {
             let mut ledger = self.ledger.lock().await;
@@ -537,6 +561,7 @@ impl PositionStore {
                 .as_deref()
                 .or(order.client_order_id.as_deref());
             let mut response = paper_exchange_match(
+                endpoint,
                 &order.symbol,
                 &order.side,
                 match_quantity,

@@ -150,23 +150,55 @@ pub struct MarketData {
     source_epoch: Option<String>,
     #[cfg(feature = "test-support")]
     test_clock: Option<Arc<AtomicU64>>,
+    #[cfg(feature = "test-support")]
+    test_feed_endpoint: Option<String>,
     source_cursor: AtomicU64,
     mark_evidence_path: PathBuf,
 }
 
 impl MarketData {
     pub fn new() -> Arc<Self> {
-        Self::new_inner(None)
+        Self::new_inner(None, None, None)
     }
 
     #[cfg(feature = "test-support")]
     pub fn new_with_virtual_clock_for_test(clock: Arc<AtomicU64>) -> Arc<Self> {
-        Self::new_inner(Some(clock))
+        Self::new_inner(Some(clock), None, None)
     }
 
-    fn new_inner(test_clock: Option<Arc<AtomicU64>>) -> Arc<Self> {
+    /// Create an independently clocked test market source connected to an
+    /// explicit FeedHandlers endpoint. Production construction continues to
+    /// resolve `FEED_HANDLERS_RSOCKET_URL` per existing behavior.
+    #[cfg(feature = "test-support")]
+    pub fn new_with_feed_endpoint_for_test(
+        clock: Arc<AtomicU64>,
+        feed_endpoint: impl Into<String>,
+    ) -> Arc<Self> {
+        Self::new_inner(Some(clock), Some(feed_endpoint.into()), None)
+    }
+
+    /// Create an isolated test source whose append-only mark evidence is also
+    /// written to an explicit per-instance ledger path.
+    #[cfg(feature = "test-support")]
+    pub fn new_with_feed_endpoint_and_mark_evidence_path_for_test(
+        clock: Arc<AtomicU64>,
+        feed_endpoint: impl Into<String>,
+        mark_evidence_path: PathBuf,
+    ) -> Arc<Self> {
+        Self::new_inner(
+            Some(clock),
+            Some(feed_endpoint.into()),
+            Some(mark_evidence_path),
+        )
+    }
+
+    fn new_inner(
+        _test_clock: Option<Arc<AtomicU64>>,
+        _test_feed_endpoint: Option<String>,
+        _mark_evidence_path: Option<PathBuf>,
+    ) -> Arc<Self> {
         #[cfg(feature = "test-support")]
-        let source_timestamp = test_clock
+        let source_timestamp = _test_clock
             .as_ref()
             .map(|clock| clock.load(Ordering::Acquire))
             .or_else(|| now_ms().ok());
@@ -185,15 +217,32 @@ impl MarketData {
                 )
             }),
             #[cfg(feature = "test-support")]
-            test_clock,
+            test_clock: _test_clock,
+            #[cfg(feature = "test-support")]
+            test_feed_endpoint: _test_feed_endpoint,
             source_cursor: AtomicU64::new(0),
-            mark_evidence_path: std::env::var_os("PAPER_EXCHANGE_EXECUTION_LEDGER_FILE")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| {
-                    std::env::current_dir()
-                        .unwrap_or_else(|_| PathBuf::from("."))
-                        .join("paper_exchange_matches.sqlite")
-                }),
+            mark_evidence_path: {
+                #[cfg(feature = "test-support")]
+                if let Some(path) = _mark_evidence_path {
+                    path
+                } else {
+                    std::env::var_os("PAPER_EXCHANGE_EXECUTION_LEDGER_FILE")
+                        .map(PathBuf::from)
+                        .unwrap_or_else(|| {
+                            std::env::current_dir()
+                                .unwrap_or_else(|_| PathBuf::from("."))
+                                .join("paper_exchange_matches.sqlite")
+                        })
+                }
+                #[cfg(not(feature = "test-support"))]
+                std::env::var_os("PAPER_EXCHANGE_EXECUTION_LEDGER_FILE")
+                    .map(PathBuf::from)
+                    .unwrap_or_else(|| {
+                        std::env::current_dir()
+                            .unwrap_or_else(|_| PathBuf::from("."))
+                            .join("paper_exchange_matches.sqlite")
+                    })
+            },
         });
         Self::start_ticker_history(Arc::clone(&data));
         data
@@ -212,6 +261,12 @@ impl MarketData {
         if let Some(client) = slot.as_ref() {
             return Ok(Arc::clone(client));
         }
+        #[cfg(feature = "test-support")]
+        let url = self.test_feed_endpoint.clone().unwrap_or_else(|| {
+            std::env::var("FEED_HANDLERS_RSOCKET_URL")
+                .unwrap_or_else(|_| "ws://127.0.0.1:10001".to_owned())
+        });
+        #[cfg(not(feature = "test-support"))]
         let url = std::env::var("FEED_HANDLERS_RSOCKET_URL")
             .unwrap_or_else(|_| "ws://127.0.0.1:10001".to_owned());
         let client = tokio::time::timeout(
@@ -1746,6 +1801,8 @@ mod tests {
             source_epoch: Some("paper-exchange-market-data:v1:test".to_owned()),
             #[cfg(feature = "test-support")]
             test_clock: None,
+            #[cfg(feature = "test-support")]
+            test_feed_endpoint: None,
             source_cursor: AtomicU64::new(0),
             mark_evidence_path: test_database_path("empty"),
         }
@@ -1757,6 +1814,90 @@ mod tests {
             std::process::id(),
             now_ms().unwrap_or_default()
         ))
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn explicit_feed_endpoints_keep_replay_clock_and_source_identity_instance_scoped() {
+        let first_clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+        let second_clock = Arc::new(AtomicU64::new(1_800_000_000_000));
+        let first = MarketData::new_with_feed_endpoint_for_test(
+            Arc::clone(&first_clock),
+            "ws://127.0.0.1:41001",
+        );
+        let second = MarketData::new_with_feed_endpoint_for_test(
+            Arc::clone(&second_clock),
+            "ws://127.0.0.1:41002",
+        );
+
+        assert_eq!(
+            first.test_feed_endpoint.as_deref(),
+            Some("ws://127.0.0.1:41001")
+        );
+        assert_eq!(
+            second.test_feed_endpoint.as_deref(),
+            Some("ws://127.0.0.1:41002")
+        );
+        assert_eq!(first.source_epoch, second.source_epoch);
+        assert_eq!(first.source_cursor.load(Ordering::Acquire), 0);
+        assert_eq!(second.source_cursor.load(Ordering::Acquire), 0);
+
+        first_clock.fetch_add(500, Ordering::AcqRel);
+        assert_eq!(first.now_ms().unwrap(), 1_800_000_000_500);
+        assert_eq!(second.now_ms().unwrap(), 1_800_000_000_000);
+        second_clock.fetch_add(500, Ordering::AcqRel);
+        assert_eq!(second.now_ms().unwrap(), 1_800_000_000_500);
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn explicit_mark_evidence_paths_keep_durable_samples_instance_scoped() {
+        let first_path = test_database_path("isolated-instance-first");
+        let second_path = test_database_path("isolated-instance-second");
+        let first = MarketData::new_with_feed_endpoint_and_mark_evidence_path_for_test(
+            Arc::new(AtomicU64::new(1_800_000_000_000)),
+            "ws://127.0.0.1:41001",
+            first_path.clone(),
+        );
+        let second = MarketData::new_with_feed_endpoint_and_mark_evidence_path_for_test(
+            Arc::new(AtomicU64::new(1_800_000_000_000)),
+            "ws://127.0.0.1:41002",
+            second_path.clone(),
+        );
+
+        assert_eq!(first.mark_evidence_path, first_path);
+        assert_eq!(second.mark_evidence_path, second_path);
+        assert_ne!(first.mark_evidence_path, second.mark_evidence_path);
+        persist_mark_evidence_sync(
+            &first.mark_evidence_path,
+            &sample_evidence("arm-a", 1, 1_800_000_000_000),
+        )
+        .unwrap();
+        persist_mark_evidence_sync(
+            &second.mark_evidence_path,
+            &sample_evidence("arm-b", 1, 1_800_000_000_000),
+        )
+        .unwrap();
+
+        for (path, expected, absent) in [
+            (&first_path, "arm-a", "arm-b"),
+            (&second_path, "arm-b", "arm-a"),
+        ] {
+            let connection = Connection::open(path).unwrap();
+            let mut statement = connection
+                .prepare("SELECT source_epoch FROM market_mark_evidence")
+                .unwrap();
+            let epochs = statement
+                .query_map([], |row| row.get::<_, String>(0))
+                .unwrap()
+                .collect::<rusqlite::Result<Vec<_>>>()
+                .unwrap();
+            assert_eq!(epochs, vec![expected]);
+            assert!(!epochs.iter().any(|epoch| epoch == absent));
+        }
+
+        remove_test_database(&first_path);
+        remove_test_database(&second_path);
     }
 
     fn sample_evidence(epoch: &str, cursor: u64, timestamp: u64) -> MarketMarkEvidence {

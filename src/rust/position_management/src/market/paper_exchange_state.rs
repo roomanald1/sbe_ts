@@ -317,6 +317,8 @@ struct PositionStore {
     vwap_runs: Mutex<HashMap<String, VwapRunEntry>>,
     #[cfg(feature = "test-support")]
     test_clock: Option<Arc<std::sync::atomic::AtomicU64>>,
+    #[cfg(feature = "test-support")]
+    test_paper_exchange_endpoint: Option<String>,
 }
 
 impl PositionStore {
@@ -341,6 +343,15 @@ impl PositionStore {
             return Ok(clock.load(Ordering::Acquire));
         }
         now_ms()
+    }
+
+    fn paper_exchange_endpoint(&self) -> String {
+        #[cfg(feature = "test-support")]
+        if let Some(endpoint) = &self.test_paper_exchange_endpoint {
+            return endpoint.clone();
+        }
+        std::env::var("PAPER_EXCHANGE_RSOCKET_URL")
+            .unwrap_or_else(|_| "ws://127.0.0.1:10006".to_owned())
     }
 }
 

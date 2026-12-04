@@ -177,6 +177,8 @@ impl PositionStore {
             vwap_runs: Mutex::new(vwap_runs),
             #[cfg(feature = "test-support")]
             test_clock: None,
+            #[cfg(feature = "test-support")]
+            test_paper_exchange_endpoint: None,
         };
         {
             let ledger = store.ledger.lock().await;

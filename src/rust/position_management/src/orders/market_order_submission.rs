@@ -131,7 +131,10 @@ async fn submit_order_inner(
     // network I/O; do not hold the position ledger lock while waiting on it.
     let prepared = match prepared_override {
         Some(prepared) => prepared,
-        None => prepare_market_match(&symbol, &request, &options).await?,
+        None => {
+            let paper_exchange_endpoint = store.paper_exchange_endpoint();
+            prepare_market_match(&paper_exchange_endpoint, &symbol, &request, &options).await?
+        }
     };
     // Keep the post-only acceptance invariant at the handler boundary too. The
     // production preparation path already checks this before returning; this
@@ -670,6 +673,8 @@ mod order_ledger_contention_tests {
             vwap_runs: Mutex::new(HashMap::new()),
             #[cfg(feature = "test-support")]
             test_clock: None,
+            #[cfg(feature = "test-support")]
+            test_paper_exchange_endpoint: None,
         }
     }
 

@@ -163,7 +163,9 @@ async fn execute_vwap_child(
     execution_index: u64,
 ) -> Result<(f64, Option<f64>), String> {
     let request_order_id = format!("{parent_order_id}:{execution_origin}:{execution_index}");
+    let paper_exchange_endpoint = store.paper_exchange_endpoint();
     let mut matched = paper_exchange_match(
+        &paper_exchange_endpoint,
         symbol,
         side,
         quantity,

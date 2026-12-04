@@ -310,6 +310,33 @@ pub async fn start_test_rsocket_service_with_barrier_worker_and_market_mark_poll
     Ok((server, barrier_worker, market_mark_poller))
 }
 
+/// Start an isolated test PM service whose market-source client is bound to
+/// the supplied per-arm Paper Exchange endpoint and durable ledger path.
+/// Production startup continues to use its process-level endpoint setting.
+#[cfg(feature = "test-support")]
+pub async fn start_test_rsocket_service_with_barrier_worker_and_market_mark_poller_at(
+    path: PathBuf,
+    address: String,
+    clock: Arc<std::sync::atomic::AtomicU64>,
+    symbol: &str,
+    paper_exchange_endpoint: String,
+) -> anyhow::Result<(
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+)> {
+    let mut store = PositionStore::load_from_path_without_writer(path).await?;
+    store.test_clock = Some(clock);
+    store.test_paper_exchange_endpoint = Some(paper_exchange_endpoint);
+    let store = Arc::new(store);
+    let _ = POSITION_STORE_FOR_QUEUE_METRICS.set(Arc::clone(&store));
+    let market_mark_poller = store.start_test_market_mark_poller(symbol).await?;
+    let router = position_router(Arc::clone(&store));
+    let barrier_worker = tokio::spawn(barrier_order_loop(Arc::clone(&store)));
+    let server = start_position_rsocket(router, store, address);
+    Ok((server, barrier_worker, market_mark_poller))
+}
+
 pub fn queue_metrics() -> Vec<serde_json::Value> {
     let Some(store) = POSITION_STORE_FOR_QUEUE_METRICS.get() else {
         return Vec::new();
@@ -942,7 +969,7 @@ fn start_position_rsocket(
 
 #[cfg(test)]
 mod position_rsocket_contract_tests {
-    use super::{is_position_rpc_path, PositionRpcRequest};
+    use super::{PositionRpcRequest, is_position_rpc_path};
 
     #[test]
     fn accepts_only_position_management_rpc_routes() {
