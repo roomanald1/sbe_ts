@@ -2097,9 +2097,10 @@ fn read_trade_price_path_post_exit_page(
         for (path_epoch, sequence, timestamp, serialized) in &window_rows {
             let sample: serde_json::Value =
                 serde_json::from_str(serialized).map_err(settings_persistence_error)?;
-            let (Some(timestamp), Some(sequence)) =
-                (u64::try_from(*timestamp).ok(), u64::try_from(*sequence).ok())
-            else {
+            let (Some(timestamp), Some(sequence)) = (
+                u64::try_from(*timestamp).ok(),
+                u64::try_from(*sequence).ok(),
+            ) else {
                 valid_identity = false;
                 continue;
             };
@@ -2112,14 +2113,22 @@ fn read_trade_price_path_post_exit_page(
             if let Some((source_system, source_epoch, cursor, previous_sequence)) = &previous_source
                 && (sample["quote_source_system"].as_str() != Some(source_system.as_str())
                     || sample["quote_source_epoch"].as_str() != Some(source_epoch.as_str())
-                    || sample["quote_source_cursor"].as_u64().is_none_or(|current| current <= *cursor)
+                    || sample["quote_source_cursor"]
+                        .as_u64()
+                        .is_none_or(|current| current <= *cursor)
                     || sequence != previous_sequence.saturating_add(1))
             {
                 valid_identity = false;
             }
             previous_source = Some((
-                sample["quote_source_system"].as_str().unwrap_or_default().to_owned(),
-                sample["quote_source_epoch"].as_str().unwrap_or_default().to_owned(),
+                sample["quote_source_system"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
+                sample["quote_source_epoch"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_owned(),
                 sample["quote_source_cursor"].as_u64().unwrap_or_default(),
                 sequence,
             ));
@@ -2161,11 +2170,21 @@ fn read_trade_price_path_post_exit_page(
             "complete":window_complete,
             "missing_reasons":window_reasons
         });
-        coverage["status"] = serde_json::json!(if timestamps.is_empty() { "not_recorded" } else if window_complete { "complete" } else { "incomplete" });
+        coverage["status"] = serde_json::json!(if timestamps.is_empty() {
+            "not_recorded"
+        } else if window_complete {
+            "complete"
+        } else {
+            "incomplete"
+        });
         coverage["complete"] = serde_json::json!(window_complete);
         coverage["sample_count"] = serde_json::json!(timestamps.len());
         coverage["segments"] = serde_json::json!([segment]);
-        coverage["missing_reasons"] = serde_json::json!(if window_complete { Vec::<String>::new() } else { window_reasons });
+        coverage["missing_reasons"] = serde_json::json!(if window_complete {
+            Vec::<String>::new()
+        } else {
+            window_reasons
+        });
     }
 
     let limit = limit.clamp(1, MAX_POST_EXIT_PATH_PAGE_SIZE);
@@ -2393,11 +2412,8 @@ fn read_trade_price_path_graph_for_lifecycle(
     decision_alias: Option<&str>,
     graph_limit: usize,
 ) -> Result<(serde_json::Value, String), (StatusCode, String)> {
-    let (mut page, storage_trade_id) = read_trade_price_path_progress_for_lifecycle(
-        path,
-        canonical_trade_id,
-        decision_alias,
-    )?;
+    let (mut page, storage_trade_id) =
+        read_trade_price_path_progress_for_lifecycle(path, canonical_trade_id, decision_alias)?;
     let total_count = page["total_sample_count"].as_u64().unwrap_or_default();
     let event_evidence = &page["lifetime_excursion_evidence"];
     let mfe_timestamp = event_evidence["gross_mfe_at_ms"]
@@ -2461,20 +2477,18 @@ fn read_trade_price_path_graph_for_lifecycle(
 
     page["trade_id"] = serde_json::json!(canonical_trade_id);
     page["storage_trade_id"] = serde_json::json!(storage_trade_id);
-    page["storage_identity_status"] = serde_json::json!(
-        if page["storage_trade_id"] == page["trade_id"] {
+    page["storage_identity_status"] =
+        serde_json::json!(if page["storage_trade_id"] == page["trade_id"] {
             "canonical"
         } else {
             "exact_entry_decision_alias"
-        }
-    );
+        });
     page["samples"] = serde_json::json!(samples);
     page["graph_sampled"] = serde_json::json!(true);
     page["graph_sample_limit"] = serde_json::json!(graph_limit);
     page["graph_sample_count"] = serde_json::json!(page["samples"].as_array().map_or(0, Vec::len));
-    page["graph_downsampled"] = serde_json::json!(
-        page["graph_sample_count"].as_u64().unwrap_or_default() < total_count
-    );
+    page["graph_downsampled"] =
+        serde_json::json!(page["graph_sample_count"].as_u64().unwrap_or_default() < total_count);
     page["has_more"] = serde_json::json!(false);
     page["next_timestamp_ms"] = serde_json::Value::Null;
     page["next_cursor"] = serde_json::Value::Null;
@@ -2549,9 +2563,9 @@ async fn get_trade_price_path(
         ));
     }
     let graph_limit = query.graph_limit;
-    if requested_horizon_ms.is_some_and(|horizon| {
-        !is_post_exit || horizon == 0 || horizon > 30 * 24 * 60 * 60 * 1_000
-    }) {
+    if requested_horizon_ms
+        .is_some_and(|horizon| !is_post_exit || horizon == 0 || horizon > 30 * 24 * 60 * 60 * 1_000)
+    {
         return Err((
             StatusCode::BAD_REQUEST,
             "horizon_ms is only valid for post_exit and must be at most 30 days".into(),
@@ -2608,19 +2622,20 @@ async fn get_trade_price_path(
             .find(|observation| observation["event_id"].as_str() == Some(event_id.as_str()))
             .and_then(|observation| observation["exit_timestamp_ms"].as_u64())
     });
-    let horizon_evidence_complete = requested_horizon_ms
-        .zip(event_id.as_deref())
-        .is_some_and(|(horizon, event_id)| {
-            settings
-                .post_exit_adaptation_history
-                .iter()
-                .find(|observation| observation["event_id"].as_str() == Some(event_id))
-                .is_some_and(|observation| {
-                    observation["horizon_ms"].as_u64().unwrap_or_default() >= horizon
-                        && observation["price_path_evidence"]["complete"].as_bool()
-                            == Some(true)
-                })
-        });
+    let horizon_evidence_complete =
+        requested_horizon_ms
+            .zip(event_id.as_deref())
+            .is_some_and(|(horizon, event_id)| {
+                settings
+                    .post_exit_adaptation_history
+                    .iter()
+                    .find(|observation| observation["event_id"].as_str() == Some(event_id))
+                    .is_some_and(|observation| {
+                        observation["horizon_ms"].as_u64().unwrap_or_default() >= horizon
+                            && observation["price_path_evidence"]["complete"].as_bool()
+                                == Some(true)
+                    })
+            });
     let horizon_end_ms = requested_horizon_ms
         .zip(post_exit_exit_timestamp_ms)
         .map(|(horizon, exit_at)| exit_at.saturating_add(horizon));
@@ -2647,13 +2662,12 @@ async fn get_trade_price_path(
         .await
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))??;
         page["scope"] = serde_json::json!("pre_exit");
-        page["acquisition_classification"] = serde_json::json!(
-            trade_path_acquisition_classification(
+        page["acquisition_classification"] =
+            serde_json::json!(trade_path_acquisition_classification(
                 position_open,
                 post_exit_pending,
                 page["history_complete"].as_bool() == Some(true),
-            )
-        );
+            ));
         page["acquisition_classification_basis"] =
             serde_json::json!("current_open_position_or_post_exit_queue_and_durable_path_segments");
         page = label_trade_path_storage_identity(page, &trade_id, &storage_trade_id);
@@ -2723,8 +2737,9 @@ async fn get_trade_price_path(
                 page["history_complete"].as_bool() == Some(true),
             );
             page["acquisition_classification"] = serde_json::json!(classification);
-            page["acquisition_classification_basis"] =
-                serde_json::json!("current_open_position_or_post_exit_queue_and_durable_path_segments");
+            page["acquisition_classification_basis"] = serde_json::json!(
+                "current_open_position_or_post_exit_queue_and_durable_path_segments"
+            );
         }
         let encoded_len = serde_json::to_vec(&page)
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
@@ -3997,13 +4012,14 @@ fn persist_trade_price_path_post_exit_samples(
                 i64::try_from(first_timestamp).map_err(settings_persistence_error)?,
                 i64::try_from(last_timestamp).map_err(settings_persistence_error)?,
                 i64::try_from(maximum_gap).map_err(settings_persistence_error)?,
-                i64::try_from(if observe_at.saturating_sub(exit_timestamp)
-                    > POST_EXIT_OBSERVATION_HORIZON_MS
-                {
-                    POST_EXIT_EXTENDED_SAMPLE_INTERVAL_MS
-                } else {
-                    POST_EXIT_SAMPLE_INTERVAL_MS
-                })
+                i64::try_from(
+                    if observe_at.saturating_sub(exit_timestamp) > POST_EXIT_OBSERVATION_HORIZON_MS
+                    {
+                        POST_EXIT_EXTENDED_SAMPLE_INTERVAL_MS
+                    } else {
+                        POST_EXIT_SAMPLE_INTERVAL_MS
+                    }
+                )
                 .map_err(settings_persistence_error)?,
                 if complete { 1_i64 } else { 0_i64 },
                 serde_json::to_string(&reasons.into_iter().collect::<Vec<_>>())
@@ -4200,12 +4216,11 @@ fn backfill_historical_excursion_summaries(
             reasons.push("source_cost_complete_excursion_evidence_unavailable");
         }
 
-        let (sample_count, segment_valid) = if let (Some(epoch), Some(entry), Some(exit)) =
-            (path_epoch, entry_ms, exit_ms)
-        {
-            transaction
-                .query_row(
-                    "SELECT COUNT(*),EXISTS(
+        let (sample_count, segment_valid) =
+            if let (Some(epoch), Some(entry), Some(exit)) = (path_epoch, entry_ms, exit_ms) {
+                transaction
+                    .query_row(
+                        "SELECT COUNT(*),EXISTS(
                         SELECT 1 FROM trade_price_path_segments p
                         WHERE p.trade_id=?1 AND p.path_epoch=?2 AND p.complete=1
                           AND p.first_timestamp_ms>=?3 AND p.last_timestamp_ms<=?4
@@ -4214,13 +4229,13 @@ fn backfill_historical_excursion_summaries(
                                 AND q.timestamp_ms>=?3 AND q.timestamp_ms<=?4)
                     ) FROM trade_price_path_samples
                     WHERE trade_id=?1 AND path_epoch=?2 AND timestamp_ms>=?3 AND timestamp_ms<=?4",
-                    rusqlite::params![trade_id, epoch, entry as i64, exit as i64],
-                    |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? != 0)),
-                )
-                .map_err(settings_persistence_error)?
-        } else {
-            (0, false)
-        };
+                        rusqlite::params![trade_id, epoch, entry as i64, exit as i64],
+                        |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)? != 0)),
+                    )
+                    .map_err(settings_persistence_error)?
+            } else {
+                (0, false)
+            };
         if sample_count <= 0 || !segment_valid {
             reasons.push("authoritative_persisted_path_segment_missing_or_incomplete");
         }
@@ -4248,8 +4263,8 @@ fn backfill_historical_excursion_summaries(
             let mut valid_quote_costs = true;
             let mut validated_count = 0_i64;
             while let Some(row) = path_rows.next().map_err(settings_persistence_error)? {
-                let sample = decode_trade_price_sample_column(row, 0)
-                    .map_err(settings_persistence_error)?;
+                let sample =
+                    decode_trade_price_sample_column(row, 0).map_err(settings_persistence_error)?;
                 validated_count += 1;
                 valid_quote_costs &= historical_sample_cost_lineage_complete(&sample, symbol);
             }
@@ -4261,9 +4276,11 @@ fn backfill_historical_excursion_summaries(
             if !valid_quote_costs {
                 reasons.push("per_quote_fee_or_fx_source_lineage_missing_or_invalid");
             }
-            if evidence["total_sample_count"].as_i64()
+            if evidence["total_sample_count"]
+                .as_i64()
                 .is_some_and(|expected| expected != sample_count)
-                || evidence["total_sample_count"].as_u64()
+                || evidence["total_sample_count"]
+                    .as_u64()
                     .is_some_and(|expected| expected != sample_count as u64)
             {
                 reasons.push("immutable_evidence_sample_count_mismatch");
@@ -4304,12 +4321,21 @@ fn backfill_historical_excursion_summaries(
                         entry_ms.unwrap() as i64,
                         evidence["gross_executable_mfe_percent"].as_f64(),
                         evidence["gross_executable_mae_percent"].as_f64(),
-                        evidence["event_driven_sample_count"].as_u64().unwrap_or_default() as i64,
-                        evidence["event_driven_maximum_gap_ms"].as_u64().unwrap_or_default() as i64,
+                        evidence["event_driven_sample_count"]
+                            .as_u64()
+                            .unwrap_or_default() as i64,
+                        evidence["event_driven_maximum_gap_ms"]
+                            .as_u64()
+                            .unwrap_or_default() as i64,
                         serde_json::to_string(&crossings).map_err(settings_persistence_error)?,
-                        evidence["gross_mfe_at_ms"].as_u64().map(|value| value as i64),
-                        evidence["gross_mae_at_ms"].as_u64().map(|value| value as i64),
-                        serde_json::to_string(&recovered_evidence).map_err(settings_persistence_error)?
+                        evidence["gross_mfe_at_ms"]
+                            .as_u64()
+                            .map(|value| value as i64),
+                        evidence["gross_mae_at_ms"]
+                            .as_u64()
+                            .map(|value| value as i64),
+                        serde_json::to_string(&recovered_evidence)
+                            .map_err(settings_persistence_error)?
                     ],
                 )
                 .map_err(settings_persistence_error)?;
@@ -4323,7 +4349,11 @@ fn backfill_historical_excursion_summaries(
                 rusqlite::params![
                     trade_id,
                     event_id,
-                    if reasons.is_empty() { "recovered" } else { "unavailable" },
+                    if reasons.is_empty() {
+                        "recovered"
+                    } else {
+                        "unavailable"
+                    },
                     (!reasons.is_empty()).then(|| reasons.join(",")),
                     path_epoch,
                     sample_count.max(0),
@@ -4394,8 +4424,12 @@ fn historical_sample_cost_lineage_complete(sample: &TradePriceSample, symbol: &s
                             timestamp.saturating_sub(fx_timestamp) <= max_age
                         }))
             })
-            && fx["bid"].as_f64().is_some_and(|bid| bid.is_finite() && bid > 0.0)
-            && fx["ask"].as_f64().is_some_and(|ask| ask.is_finite() && ask > 0.0)
+            && fx["bid"]
+                .as_f64()
+                .is_some_and(|bid| bid.is_finite() && bid > 0.0)
+            && fx["ask"]
+                .as_f64()
+                .is_some_and(|ask| ask.is_finite() && ask > 0.0)
             && fx["source_system"]
                 .as_str()
                 .is_some_and(|value| !value.trim().is_empty())
@@ -4652,6 +4686,10 @@ fn schedule_durable_entry_reservation_batch(state: &AutoTraderState) {
         );
         let write_lock_started = Instant::now();
         let _write_guard = state.settings_persist_write_lock.clone().lock_owned().await;
+        let _writer_lock_hold = SettingsPersistWriterLockTiming::new(
+            Arc::clone(&state.settings_persist_timings_ms),
+            "entry_intent_writer_lock_hold",
+        );
         let writer_lock_wait_ms = write_lock_started.elapsed().as_secs_f64() * 1_000.0;
         record_settings_persist_sample(
             &state.settings_persist_timings_ms,
@@ -5268,6 +5306,35 @@ fn record_settings_persist_sample(
     }
 }
 
+struct SettingsPersistWriterLockTiming {
+    timings: Arc<std::sync::Mutex<BTreeMap<String, Vec<f64>>>>,
+    phase: &'static str,
+    started_at: Instant,
+}
+
+impl SettingsPersistWriterLockTiming {
+    fn new(
+        timings: Arc<std::sync::Mutex<BTreeMap<String, Vec<f64>>>>,
+        phase: &'static str,
+    ) -> Self {
+        Self {
+            timings,
+            phase,
+            started_at: Instant::now(),
+        }
+    }
+}
+
+impl Drop for SettingsPersistWriterLockTiming {
+    fn drop(&mut self) {
+        record_settings_persist_sample(
+            &self.timings,
+            self.phase,
+            self.started_at.elapsed().as_secs_f64() * 1_000.0,
+        );
+    }
+}
+
 fn request_settings_persist(state: &AutoTraderState) -> Result<(), (StatusCode, String)> {
     state
         .settings_persist_revision
@@ -5365,8 +5432,14 @@ mod entry_diagnostic_history_persistence_tests {
             .remove("entry_diagnostic_history");
         let legacy: Settings = serde_json::from_value(legacy).unwrap();
         assert!(legacy.entry_diagnostic_history.is_empty());
-        assert_eq!(legacy.entry_diagnostic_history_checkpoint_requested_cycles, 0);
-        assert_eq!(legacy.entry_diagnostic_history_checkpoint_requested_bytes, 0);
+        assert_eq!(
+            legacy.entry_diagnostic_history_checkpoint_requested_cycles,
+            0
+        );
+        assert_eq!(
+            legacy.entry_diagnostic_history_checkpoint_requested_bytes,
+            0
+        );
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
@@ -5478,6 +5551,10 @@ async fn persist_settings_snapshot_durable(
     let _write_guard = Arc::clone(&state.settings_persist_write_lock)
         .lock_owned()
         .await;
+    let _writer_lock_hold = SettingsPersistWriterLockTiming::new(
+        Arc::clone(&state.settings_persist_timings_ms),
+        "durable_writer_lock_hold",
+    );
     record_settings_persist_sample(
         &state.settings_persist_timings_ms,
         "durable_writer_lock_wait",
@@ -5607,7 +5684,8 @@ async fn request_entry_diagnostic_history_persist_if_due(
     }
     settings.entry_diagnostic_history_checkpoint_requested_through_ms = checkpoint_through_ms;
     settings.entry_diagnostic_history = checkpoint_history;
-    settings.entry_diagnostic_history_checkpoint_requested_cycles = settings.entry_diagnostic_history.len();
+    settings.entry_diagnostic_history_checkpoint_requested_cycles =
+        settings.entry_diagnostic_history.len();
     settings.entry_diagnostic_history_checkpoint_requested_bytes = checkpoint_bytes.len();
     drop(settings);
     request_settings_persist(state)
@@ -5641,12 +5719,23 @@ fn start_settings_persistence_worker(state: &AutoTraderState) {
         loop {
             notify.notified().await;
             tokio::time::sleep(SETTINGS_PERSIST_COALESCE_WINDOW).await;
+            let writer_lock_wait_started = Instant::now();
             let write_guard = Arc::clone(&write_lock).lock_owned().await;
+            record_settings_persist_sample(
+                &timings,
+                "snapshot_writer_lock_wait",
+                writer_lock_wait_started.elapsed().as_secs_f64() * 1_000.0,
+            );
+            let writer_lock_hold = SettingsPersistWriterLockTiming::new(
+                Arc::clone(&timings),
+                "snapshot_writer_lock_hold",
+            );
             let lock_wait_started = Instant::now();
             let settings_guard = Arc::clone(&settings).lock_owned().await;
             let target_revision = persist_revision.load(Ordering::Acquire);
             if target_revision <= durable_revision.load(Ordering::Acquire) {
                 drop(settings_guard);
+                drop(writer_lock_hold);
                 drop(write_guard);
                 continue;
             }
@@ -5660,6 +5749,7 @@ fn start_settings_persistence_worker(state: &AutoTraderState) {
                 match tokio::task::spawn_blocking(move || settings_guard.clone()).await {
                     Ok(snapshot) => snapshot,
                     Err(error) => {
+                        drop(writer_lock_hold);
                         drop(write_guard);
                         crate::service_log!(
                             "ERROR",
@@ -5689,6 +5779,7 @@ fn start_settings_persistence_worker(state: &AutoTraderState) {
                         "snapshot_write",
                         write_started.elapsed().as_secs_f64() * 1_000.0,
                     );
+                    drop(writer_lock_hold);
                     drop(write_guard);
                     // Normalized setting_* rows remain useful to diagnostic
                     // queries, while recovery reads the atomic durable JSON
@@ -5699,6 +5790,10 @@ fn start_settings_persistence_worker(state: &AutoTraderState) {
                             >= SETTINGS_NORMALIZED_PROJECTION_INTERVAL
                     {
                         if let Ok(projection_guard) = Arc::clone(&write_lock).try_lock_owned() {
+                            let projection_lock_hold = SettingsPersistWriterLockTiming::new(
+                                Arc::clone(&timings),
+                                "normalized_projection_writer_lock_hold",
+                            );
                             tokio::task::yield_now().await;
                             if durable_waiters.load(Ordering::Acquire) == 0
                                 && persist_revision.load(Ordering::Acquire)
@@ -5712,6 +5807,7 @@ fn start_settings_persistence_worker(state: &AutoTraderState) {
                                 {
                                     Ok(projection) => projection,
                                     Err(error) => {
+                                        drop(projection_lock_hold);
                                         drop(projection_guard);
                                         crate::service_log!(
                                             "ERROR",
@@ -5746,11 +5842,13 @@ fn start_settings_persistence_worker(state: &AutoTraderState) {
                                     ),
                                 }
                             }
+                            drop(projection_lock_hold);
                             drop(projection_guard);
                         }
                     }
                 }
                 Ok(Err((_, error))) => {
+                    drop(writer_lock_hold);
                     drop(write_guard);
                     crate::service_log!(
                         "ERROR",
@@ -5760,6 +5858,7 @@ fn start_settings_persistence_worker(state: &AutoTraderState) {
                     notify.notify_one();
                 }
                 Err(error) => {
+                    drop(writer_lock_hold);
                     drop(write_guard);
                     crate::service_log!(
                         "ERROR",
@@ -6235,7 +6334,8 @@ fn quote_usd_rate_for_map(rates: &BTreeMap<String, f64>, symbol: &str) -> f64 {
 }
 
 async fn refresh_usd_rates(state: &AutoTraderState) -> Result<(), (StatusCode, String)> {
-    let response = crate::service_rpc::position_get("/positions/usd-rates")
+    let response = state
+        .position_management_get("/positions/usd-rates")
         .await
         .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
     let Some(rates) = response.get("rates").and_then(serde_json::Value::as_object) else {
@@ -6687,8 +6787,8 @@ mod trade_price_path_persistence_tests {
                 profile_version: None,
                 execution_mode: "paper".into(),
                 entry_policy: "strict".into(),
-            structure_attribution: None,
-            structure_policy_reference: None,
+                structure_attribution: None,
+                structure_policy_reference: None,
                 source: "auto_trader_entry_reservation".into(),
             },
         );
@@ -6977,7 +7077,10 @@ mod trade_price_path_persistence_tests {
         assert_eq!(summary["gross_mae_percent"], -0.1);
         assert_eq!(summary["complete"], true);
         assert_eq!(summary["net_executable_mfe_percent"], 0.15);
-        assert_eq!(summary["historical_backfill_provenance"]["source"], "trade_price_path_replay_context_and_trade_price_path_samples");
+        assert_eq!(
+            summary["historical_backfill_provenance"]["source"],
+            "trade_price_path_replay_context_and_trade_price_path_samples"
+        );
         assert_eq!(summary["historical_backfill_provenance"]["sample_count"], 2);
 
         let transaction = connection.unchecked_transaction().unwrap();
@@ -6990,7 +7093,10 @@ mod trade_price_path_persistence_tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(row_count, 1, "re-running backfill must not duplicate summaries");
+        assert_eq!(
+            row_count, 1,
+            "re-running backfill must not duplicate summaries"
+        );
 
         drop(connection);
         let _ = std::fs::remove_file(&path);
@@ -7005,10 +7111,8 @@ mod trade_price_path_persistence_tests {
         let trade_id = "trade-history-no-costs";
         let event_id = "event-history-no-costs";
         let epoch = "history-no-costs-epoch";
-        let mut settings = position_with_samples(
-            vec![sample(1, 1_000, epoch), sample(2, 2_000, epoch)],
-            true,
-        );
+        let mut settings =
+            position_with_samples(vec![sample(1, 1_000, epoch), sample(2, 2_000, epoch)], true);
         let position = settings
             .strategy_positions
             .get_mut("BTC-USDT")
@@ -7040,14 +7144,22 @@ mod trade_price_path_persistence_tests {
         transaction.commit().unwrap();
 
         let summary = read_trade_price_path_event_summary(&connection, trade_id).unwrap();
-        assert_eq!(summary["net_executable_mfe_percent"], serde_json::Value::Null);
-        assert_eq!(summary["net_executable_mae_percent"], serde_json::Value::Null);
+        assert_eq!(
+            summary["net_executable_mfe_percent"],
+            serde_json::Value::Null
+        );
+        assert_eq!(
+            summary["net_executable_mae_percent"],
+            serde_json::Value::Null
+        );
         assert_eq!(summary["complete"], false);
-        assert!(summary["missing_reasons"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|reason| reason == "source_cost_complete_excursion_evidence_unavailable"));
+        assert!(
+            summary["missing_reasons"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|reason| reason == "source_cost_complete_excursion_evidence_unavailable")
+        );
 
         drop(connection);
         let _ = std::fs::remove_file(&path);
@@ -7243,13 +7355,8 @@ mod trade_price_path_persistence_tests {
         persist_trade_price_path_event_summary(&transaction, "trade-path-test", position).unwrap();
         transaction.commit().unwrap();
 
-        let (graph, storage_key) = read_trade_price_path_graph_for_lifecycle(
-            &path,
-            "trade-path-test",
-            None,
-            10,
-        )
-        .unwrap();
+        let (graph, storage_key) =
+            read_trade_price_path_graph_for_lifecycle(&path, "trade-path-test", None, 10).unwrap();
         assert_eq!(storage_key, "trade-path-test");
         assert_eq!(graph["total_sample_count"], 1_000);
         assert_eq!(graph["graph_sample_limit"], 10);
@@ -7261,7 +7368,11 @@ mod trade_price_path_persistence_tests {
         let extrema = &graph["lifetime_excursion_evidence"];
         for key in ["gross_mfe_at_ms", "gross_mae_at_ms"] {
             let timestamp = extrema[key].as_u64().unwrap();
-            assert!(points.iter().any(|point| point["timestamp_ms"] == timestamp));
+            assert!(
+                points
+                    .iter()
+                    .any(|point| point["timestamp_ms"] == timestamp)
+            );
         }
 
         drop(connection);
@@ -7866,9 +7977,10 @@ mod trade_price_path_persistence_tests {
             .unwrap();
         assert_eq!(pre_exit_count, 2);
         assert_eq!(post_exit_count, 30);
-        let first_page =
-            read_trade_price_path_post_exit_page(&path, trade_id, event_id, None, None, None, None, false, 10)
-                .unwrap();
+        let first_page = read_trade_price_path_post_exit_page(
+            &path, trade_id, event_id, None, None, None, None, false, 10,
+        )
+        .unwrap();
         assert_eq!(first_page["scope"], "post_exit");
         assert_eq!(first_page["trade_id"], trade_id);
         assert_eq!(first_page["event_id"], event_id);
@@ -7979,9 +8091,18 @@ mod trade_price_path_persistence_tests {
             .0,
             StatusCode::BAD_REQUEST
         );
-        let wrong_trade_page =
-            read_trade_price_path_post_exit_page(&path, "another-trade", event_id, None, None, None, None, false, 10)
-                .unwrap();
+        let wrong_trade_page = read_trade_price_path_post_exit_page(
+            &path,
+            "another-trade",
+            event_id,
+            None,
+            None,
+            None,
+            None,
+            false,
+            10,
+        )
+        .unwrap();
         assert_eq!(wrong_trade_page["samples"].as_array().unwrap().len(), 0);
         assert_eq!(wrong_trade_page["total_sample_count"], 0);
         let pre_exit_replay_rows =
@@ -8446,9 +8567,10 @@ mod trade_price_path_persistence_tests {
         assert_eq!(pre_exit["history_complete"], true);
         assert_eq!(pre_exit["total_sample_count"], pre_exit_samples.len());
         assert_eq!(pre_exit["replay_eligibility"]["status"], "eligible");
-        let post_exit =
-            read_trade_price_path_post_exit_page(&path, trade_id, event_id, None, None, None, None, false, 100)
-                .unwrap();
+        let post_exit = read_trade_price_path_post_exit_page(
+            &path, trade_id, event_id, None, None, None, None, false, 100,
+        )
+        .unwrap();
         assert_eq!(post_exit["coverage"]["complete"], true);
         assert_eq!(post_exit["total_sample_count"], post_exit_samples.len());
 

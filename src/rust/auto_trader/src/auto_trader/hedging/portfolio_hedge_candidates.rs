@@ -1,18 +1,20 @@
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 
-async fn portfolio_hedge_candidates() -> anyhow::Result<Value> {
-    static CACHE: std::sync::OnceLock<Mutex<Option<(Instant, Value)>>> =
-        std::sync::OnceLock::new();
+async fn portfolio_hedge_candidates(state: &AutoTraderState) -> anyhow::Result<Value> {
+    static CACHE: std::sync::OnceLock<Mutex<Option<(Instant, Value)>>> = std::sync::OnceLock::new();
     let cache = CACHE.get_or_init(|| Mutex::new(None));
-    if let Some(value) = cache.lock().await.as_ref()
+    if let Some(value) = cache
+        .lock()
+        .await
+        .as_ref()
         .filter(|(updated, _)| updated.elapsed() < Duration::from_secs(10))
         .map(|(_, value)| value.clone())
     {
         return Ok(value);
     }
 
-    let ledger = crate::service_rpc::position_get("/positions").await?;
+    let ledger = state.position_management_get("/positions").await?;
     let positions = ledger
         .get("positions")
         .and_then(Value::as_array)
@@ -55,7 +57,11 @@ async fn portfolio_hedge_candidates() -> anyhow::Result<Value> {
         .and_then(|contract| contract["market_mark_freshness_ms"].as_u64())
         .filter(|value| *value > 0)
         .unwrap_or(0);
-    let histories = market.get("histories").and_then(Value::as_object).cloned().unwrap_or_default();
+    let histories = market
+        .get("histories")
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
     let market_marks = market
         .get("market_marks")
         .and_then(Value::as_object)
@@ -67,7 +73,10 @@ async fn portfolio_hedge_candidates() -> anyhow::Result<Value> {
         .cloned()
         .unwrap_or_default();
     let (open, unknown_position_records) = open_position_records(positions);
-    let symbols = open.iter().filter_map(|position| position["symbol"].as_str()).collect::<Vec<_>>();
+    let symbols = open
+        .iter()
+        .filter_map(|position| position["symbol"].as_str())
+        .collect::<Vec<_>>();
     let mut rows = Vec::with_capacity(open.len());
     let mut correlations = Vec::new();
     for position in &open {
@@ -75,9 +84,16 @@ async fn portfolio_hedge_candidates() -> anyhow::Result<Value> {
         let samples = history_for(&histories, symbol);
         let history_latest_price = samples.last().map(|(_, price)| *price);
         let latest_sample_at_ms = latest_history_timestamp(&samples);
-        let (market_mark_price, market_mark_updated_at_ms, market_mark_fresh) =
-            fresh_market_mark(&market_marks, symbol, now_ms, market_mark_freshness_limit_ms);
-        let quote = symbol.split_once('-').map(|(_, quote)| quote).unwrap_or_default();
+        let (market_mark_price, market_mark_updated_at_ms, market_mark_fresh) = fresh_market_mark(
+            &market_marks,
+            symbol,
+            now_ms,
+            market_mark_freshness_limit_ms,
+        );
+        let quote = symbol
+            .split_once('-')
+            .map(|(_, quote)| quote)
+            .unwrap_or_default();
         let mut candidates = Vec::new();
         for (candidate_symbol, candidate_history) in &histories {
             if candidate_symbol == symbol
@@ -123,8 +139,11 @@ async fn portfolio_hedge_candidates() -> anyhow::Result<Value> {
                 (Some(a), Some(b)) => a.total_cmp(&b),
                 (Some(_), None) => std::cmp::Ordering::Less,
                 (None, Some(_)) => std::cmp::Ordering::Greater,
-                (None, None) => right["paired_samples"].as_u64().cmp(&left["paired_samples"].as_u64()),
-            }.then_with(|| left["symbol"].as_str().cmp(&right["symbol"].as_str()))
+                (None, None) => right["paired_samples"]
+                    .as_u64()
+                    .cmp(&left["paired_samples"].as_u64()),
+            }
+            .then_with(|| left["symbol"].as_str().cmp(&right["symbol"].as_str()))
         });
         candidates.truncate(10);
         rows.push(serde_json::json!({
@@ -172,10 +191,22 @@ async fn portfolio_hedge_candidates() -> anyhow::Result<Value> {
     let mut result = Map::new();
     result.insert("positions".into(), serde_json::json!(rows));
     result.insert("pair_correlations".into(), serde_json::json!(correlations));
-    result.insert("history_timing_contract_version".into(), serde_json::json!(history_timing_contract_version));
-    result.insert("per_symbol_freshness_limit_ms".into(), serde_json::json!(per_symbol_freshness_limit_ms));
-    result.insert("market_mark_freshness_limit_ms".into(), serde_json::json!(market_mark_freshness_limit_ms));
-    result.insert("unknown_position_records".into(), serde_json::json!(unknown_position_records));
+    result.insert(
+        "history_timing_contract_version".into(),
+        serde_json::json!(history_timing_contract_version),
+    );
+    result.insert(
+        "per_symbol_freshness_limit_ms".into(),
+        serde_json::json!(per_symbol_freshness_limit_ms),
+    );
+    result.insert(
+        "market_mark_freshness_limit_ms".into(),
+        serde_json::json!(market_mark_freshness_limit_ms),
+    );
+    result.insert(
+        "unknown_position_records".into(),
+        serde_json::json!(unknown_position_records),
+    );
     let result = Value::Object(result);
     *cache.lock().await = Some((Instant::now(), result.clone()));
     Ok(result)
@@ -245,7 +276,11 @@ async fn market_histories_for_held_symbols(held_symbols: &[&str]) -> anyhow::Res
                 combined[field].as_object_mut(),
                 response.get(field).and_then(Value::as_object),
             ) {
-                target.extend(source.iter().map(|(key, value)| (key.clone(), value.clone())));
+                target.extend(
+                    source
+                        .iter()
+                        .map(|(key, value)| (key.clone(), value.clone())),
+                );
             }
         }
         if let (Some(target), Some(source)) = (
@@ -334,36 +369,66 @@ fn fresh_market_mark(
 }
 
 fn parse_history(value: &Value) -> Vec<(u64, f64)> {
-    value.as_array().into_iter().flatten().filter_map(|sample| {
-        Some((sample.get(0)?.as_u64()?, sample.get(1)?.as_f64()?))
-    }).collect()
+    value
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|sample| Some((sample.get(0)?.as_u64()?, sample.get(1)?.as_f64()?)))
+        .collect()
 }
 
 fn return_correlation(a: &[(u64, f64)], b: &[(u64, f64)]) -> (Option<f64>, usize) {
     const BUCKET_MS: u64 = 10_000;
     let bucket_prices = |samples: &[(u64, f64)]| {
-        samples.iter().filter(|(_, price)| price.is_finite() && *price > 0.0)
+        samples
+            .iter()
+            .filter(|(_, price)| price.is_finite() && *price > 0.0)
             .map(|(timestamp, price)| (timestamp / BUCKET_MS, *price))
             .collect::<HashMap<_, _>>()
     };
     let left = bucket_prices(a);
     let right = bucket_prices(b);
-    let mut buckets = left.keys().copied().filter(|bucket| right.contains_key(bucket)).collect::<Vec<_>>();
+    let mut buckets = left
+        .keys()
+        .copied()
+        .filter(|bucket| right.contains_key(bucket))
+        .collect::<Vec<_>>();
     buckets.sort_unstable();
-    let returns = buckets.windows(2).map(|window| {
-        let prior = window[0]; let current = window[1];
-        ((left[&current] / left[&prior]).ln(), (right[&current] / right[&prior]).ln())
-    }).filter(|(x, y)| x.is_finite() && y.is_finite()).collect::<Vec<_>>();
+    let returns = buckets
+        .windows(2)
+        .map(|window| {
+            let prior = window[0];
+            let current = window[1];
+            (
+                (left[&current] / left[&prior]).ln(),
+                (right[&current] / right[&prior]).ln(),
+            )
+        })
+        .filter(|(x, y)| x.is_finite() && y.is_finite())
+        .collect::<Vec<_>>();
     let count = returns.len();
-    if count < 10 { return (None, count); }
+    if count < 10 {
+        return (None, count);
+    }
     let mean_a = returns.iter().map(|(x, _)| x).sum::<f64>() / count as f64;
     let mean_b = returns.iter().map(|(_, y)| y).sum::<f64>() / count as f64;
-    let covariance = returns.iter().map(|(x, y)| (x - mean_a) * (y - mean_b)).sum::<f64>();
-    let variance_a = returns.iter().map(|(x, _)| (x - mean_a).powi(2)).sum::<f64>();
-    let variance_b = returns.iter().map(|(_, y)| (y - mean_b).powi(2)).sum::<f64>();
+    let covariance = returns
+        .iter()
+        .map(|(x, y)| (x - mean_a) * (y - mean_b))
+        .sum::<f64>();
+    let variance_a = returns
+        .iter()
+        .map(|(x, _)| (x - mean_a).powi(2))
+        .sum::<f64>();
+    let variance_b = returns
+        .iter()
+        .map(|(_, y)| (y - mean_b).powi(2))
+        .sum::<f64>();
     let correlation = if variance_a > 0.0 && variance_b > 0.0 {
         Some((covariance / (variance_a * variance_b).sqrt()).clamp(-1.0, 1.0))
-    } else { None };
+    } else {
+        None
+    };
     (correlation.filter(|value| value.is_finite()), count)
 }
 
@@ -421,12 +486,18 @@ mod portfolio_hedge_candidates_tests {
         assert!(valid_market_history_symbol("BTC-USDT"));
         assert!(!valid_market_history_symbol("BTC/USDT"));
         assert!(!valid_market_history_symbol("-USDT"));
-        assert!(!valid_market_history_symbol(&format!("{}-USDT", "A".repeat(28))));
+        assert!(!valid_market_history_symbol(&format!(
+            "{}-USDT",
+            "A".repeat(28)
+        )));
         let market = with_invalid_held_symbol_failures(
             serde_json::json!({"history_freshness": {}, "held_symbol_subscriptions": []}),
             &["BAD/PAIR"],
         );
-        assert_eq!(market["history_freshness"]["BAD/PAIR"]["state"], "unavailable");
+        assert_eq!(
+            market["history_freshness"]["BAD/PAIR"]["state"],
+            "unavailable"
+        );
         assert_eq!(
             market["held_symbol_subscriptions"][0]["status"],
             "invalid_symbol"
@@ -469,12 +540,15 @@ mod portfolio_hedge_candidates_tests {
 
     #[test]
     fn correlation_requires_history_and_detects_aligned_returns() {
-        let left = (0..12).map(|i| (i * 10_000, 100.0 + i as f64)).collect::<Vec<_>>();
-        let right = (0..12).map(|i| (i * 10_000, 200.0 + 2.0 * i as f64)).collect::<Vec<_>>();
+        let left = (0..12)
+            .map(|i| (i * 10_000, 100.0 + i as f64))
+            .collect::<Vec<_>>();
+        let right = (0..12)
+            .map(|i| (i * 10_000, 200.0 + 2.0 * i as f64))
+            .collect::<Vec<_>>();
         let (correlation, samples) = return_correlation(&left, &right);
         assert_eq!(samples, 11);
         assert!((correlation.unwrap() - 1.0).abs() < 1e-10);
         assert_eq!(return_correlation(&left[..3], &right[..3]), (None, 2));
     }
 }
-

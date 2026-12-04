@@ -2997,27 +2997,23 @@ mod selected_signal_order_fee_tests {
         );
         assert!(order_body.get("fill_id").is_none());
         let mut crossing_body = serde_json::json!({"order_type":"ioc"});
-        assert!(
-            apply_scout_passive_retest_request(
-                &mut crossing_body,
-                &assignment,
-                100.0,
-                1_500,
-                1_100,
-                &decision_mark,
-            )
-            .is_err()
-        );
-        assert!(
-            scout_passive_retest_request_metadata(
-                &assignment,
-                100.0,
-                assignment.expires_at_ms + 1,
-                1_100,
-                &decision_mark,
-            )
-            .is_err()
-        );
+        assert!(apply_scout_passive_retest_request(
+            &mut crossing_body,
+            &assignment,
+            100.0,
+            1_500,
+            1_100,
+            &decision_mark,
+        )
+        .is_err());
+        assert!(scout_passive_retest_request_metadata(
+            &assignment,
+            100.0,
+            assignment.expires_at_ms + 1,
+            1_100,
+            &decision_mark,
+        )
+        .is_err());
 
         let mut invalid_source = assignment;
         invalid_source.attribution.context.as_mut().unwrap().level = None;
@@ -3211,11 +3207,9 @@ mod selected_signal_order_fee_tests {
             "scout-arm-no-order:v1:restart-abstention-request"
         );
         assert!(!recovered.execution_feedback_outbox[0].filled);
-        assert!(
-            recovered.execution_feedback_outbox[0]
-                .execution_order_id
-                .is_none()
-        );
+        assert!(recovered.execution_feedback_outbox[0]
+            .execution_order_id
+            .is_none());
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
@@ -3277,12 +3271,10 @@ mod selected_signal_order_fee_tests {
             strategy::ExecutableEvidenceDisposition::Incomplete
         );
         assert!(!evidence.is_source_lineage_complete());
-        assert!(
-            evidence
-                .blockers
-                .iter()
-                .any(|blocker| blocker.starts_with("unsupported_action_no_order:"))
-        );
+        assert!(evidence
+            .blockers
+            .iter()
+            .any(|blocker| blocker.starts_with("unsupported_action_no_order:")));
         assert!(!recovered.execution_feedback_outbox[0].filled);
         assert!(matches!(
             recovered.scout_execution_assignments["unsupported-retest-request"]
@@ -3425,10 +3417,8 @@ mod selected_signal_order_fee_tests {
             assignment.attribution
         );
         assert!(assignment.attribution.has_verified_parameters());
-        assert!(
-            Strategy::from_name(&assignment.strategy)
-                .is_some_and(|strategy| strategy.is_live_insight())
-        );
+        assert!(Strategy::from_name(&assignment.strategy)
+            .is_some_and(|strategy| strategy.is_live_insight()));
         assert!(strategy::core::feedback::valid_source_insight_event_id(
             &assignment.source_insight_event_id
         ));
@@ -3574,12 +3564,10 @@ mod selected_signal_order_fee_tests {
             evidence.disposition,
             strategy::ExecutableEvidenceDisposition::Incomplete
         );
-        assert!(
-            evidence
-                .blockers
-                .iter()
-                .any(|blocker| blocker.starts_with("unsupported_action_no_order:"))
-        );
+        assert!(evidence
+            .blockers
+            .iter()
+            .any(|blocker| blocker.starts_with("unsupported_action_no_order:")));
         assert!(!evidence.certification_eligible);
         assert!(matches!(
             receipt.action,
@@ -3660,6 +3648,77 @@ mod selected_signal_order_fee_tests {
             structure_lineage_for_decision(&signal, None, None, None),
             (None, None)
         );
+    }
+
+    #[test]
+    fn selected_entry_policy_boundary_revalidates_exact_source_at_decision_time() {
+        let decision_time_ms = 1_800_000_000_000;
+        let (signal, settings, _) =
+            super::rev_sfp_entry_policy_consumer_tests::rev123_case(decision_time_ms);
+
+        let exact = resolve_rev_sfp_entry_policy(
+            &settings,
+            &signal,
+            None,
+            Some(Strategy::LiveMomentum),
+            100.5,
+            true,
+            decision_time_ms,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            exact.overlay.is_some(),
+            "the existing selected-entry boundary permits exact current source and policy binding"
+        );
+
+        let expired = resolve_rev_sfp_entry_policy(
+            &settings,
+            &signal,
+            None,
+            Some(Strategy::LiveMomentum),
+            100.5,
+            true,
+            decision_time_ms + 30_001,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            expired.overlay.is_none(),
+            "source expiry at the decision time must prevent structural stop selection"
+        );
+        assert_eq!(
+            expired.audit["status"],
+            "baseline_stale_or_incomplete_source"
+        );
+        assert_eq!(expired.audit["baseline_preserved"], true);
+
+        let mut mismatched_policy = signal;
+        mismatched_policy.strategy_decision.as_mut().unwrap()["structure_policy_reference"]
+            ["policy_hash"] = serde_json::json!(format!("sha256:{}", "d".repeat(64)));
+        let mismatched = resolve_rev_sfp_entry_policy(
+            &settings,
+            &mismatched_policy,
+            None,
+            Some(Strategy::LiveMomentum),
+            100.5,
+            true,
+            decision_time_ms,
+            false,
+            false,
+            false,
+            false,
+        );
+        assert!(
+            mismatched.overlay.is_none(),
+            "a different policy certificate cannot select the structural stop"
+        );
+        assert_eq!(mismatched.audit["status"], "baseline_rejected_policy");
+        assert_eq!(mismatched.audit["baseline_preserved"], true);
     }
 
     #[test]
@@ -3754,41 +3813,35 @@ mod selected_signal_order_fee_tests {
         );
 
         let stale_decision = serde_json::json!({"live_worker_event_id":"invalid\nevent"});
-        assert!(
-            structure_lineage_for_decision(
-                &signal,
-                Some(&stale_decision),
-                Some("profile-btc-v4"),
-                Some(4)
-            )
-            .0
-            .is_none()
-        );
+        assert!(structure_lineage_for_decision(
+            &signal,
+            Some(&stale_decision),
+            Some("profile-btc-v4"),
+            Some(4)
+        )
+        .0
+        .is_none());
 
         signal.candle_reversals[0].detected_at_ms = Some(1_799_999_999_999);
-        assert!(
-            structure_lineage_for_decision(
-                &signal,
-                Some(&decision),
-                Some("profile-btc-v4"),
-                Some(4)
-            )
-            .0
-            .is_none()
-        );
+        assert!(structure_lineage_for_decision(
+            &signal,
+            Some(&decision),
+            Some("profile-btc-v4"),
+            Some(4)
+        )
+        .0
+        .is_none());
 
         signal.candle_reversals[0].detected_at_ms = Some(1_800_000_000_020);
         signal.candle_reversals[0].market_stream_status = "stale".into();
-        assert!(
-            structure_lineage_for_decision(
-                &signal,
-                Some(&decision),
-                Some("profile-btc-v4"),
-                Some(4)
-            )
-            .0
-            .is_none()
-        );
+        assert!(structure_lineage_for_decision(
+            &signal,
+            Some(&decision),
+            Some("profile-btc-v4"),
+            Some(4)
+        )
+        .0
+        .is_none());
     }
 
     #[test]
@@ -4009,12 +4062,10 @@ mod selected_signal_order_fee_tests {
             "live_worker_event_id": "event-2"
         });
         assert!(source_episode_id_for_decision(Some(&malformed)).is_err());
-        assert!(
-            source_episode_id_for_decision(Some(&serde_json::json!({
-                "live_worker_event_identity_version": 65_536
-            })))
-            .is_err()
-        );
+        assert!(source_episode_id_for_decision(Some(&serde_json::json!({
+            "live_worker_event_identity_version": 65_536
+        })))
+        .is_err());
         assert_eq!(source_episode_id_for_decision(None).unwrap(), None);
     }
 

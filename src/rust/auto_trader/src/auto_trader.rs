@@ -122,6 +122,10 @@ mod strategy_cleanup_integration_tests {
         AutoTraderState {
             #[cfg(any(feature = "benchmark-support", test))]
             benchmark_clock: None,
+            #[cfg(test)]
+            test_position_management_endpoint: None,
+            #[cfg(test)]
+            test_paper_exchange_endpoint: None,
             latest_live_strategy_signals: Arc::new(Mutex::new(BTreeMap::new())),
             strategy_diagnostic: Arc::new(std::sync::Mutex::new(Vec::new())),
             latest_strategy_blockers: Arc::new(std::sync::Mutex::new(BTreeMap::new())),

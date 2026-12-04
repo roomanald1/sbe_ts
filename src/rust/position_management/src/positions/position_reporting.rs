@@ -1587,6 +1587,7 @@ fn exact_settled_entry_execution_valid(
 }
 
 async fn current_operational_settled_execution_evidence(
+    paper_exchange_endpoint: &str,
     execution_ids: &[String],
 ) -> std::collections::HashMap<String, serde_json::Value> {
     const MAX_EXECUTION_IDS: usize = 128;
@@ -1616,7 +1617,11 @@ async fn current_operational_settled_execution_evidence(
     if path.len() > 8_192 {
         return std::collections::HashMap::new();
     }
-    let Some(snapshot) = paper_exchange_client::paper_exchange_get(&path).await.ok() else {
+    let Some(snapshot) =
+        paper_exchange_client::paper_exchange_get_at(paper_exchange_endpoint, &path)
+            .await
+            .ok()
+    else {
         return std::collections::HashMap::new();
     };
     let (
@@ -1685,7 +1690,10 @@ async fn current_operational_settled_execution_evidence(
 }
 
 #[cfg(not(test))]
-async fn attach_exact_settled_fee_evidence(trades: &mut [PositionTrade]) {
+async fn attach_exact_settled_fee_evidence(
+    trades: &mut [PositionTrade],
+    paper_exchange_endpoint: &str,
+) {
     const MAX_TRADE_ROWS: usize = 500;
     if trades.is_empty() || trades.len() > MAX_TRADE_ROWS {
         return;
@@ -1705,7 +1713,9 @@ async fn attach_exact_settled_fee_evidence(trades: &mut [PositionTrade]) {
     }
     let mut settled = std::collections::HashMap::new();
     for chunk in execution_ids.chunks(128) {
-        settled.extend(current_operational_settled_execution_evidence(chunk).await);
+        settled.extend(
+            current_operational_settled_execution_evidence(paper_exchange_endpoint, chunk).await,
+        );
     }
     for trade in trades {
         let Some(execution_id) = trade.paper_exchange_execution_id.as_deref() else {
@@ -1738,7 +1748,11 @@ async fn attach_exact_settled_fee_evidence(trades: &mut [PositionTrade]) {
 }
 
 #[cfg(test)]
-async fn attach_exact_settled_fee_evidence(_trades: &mut [PositionTrade]) {}
+async fn attach_exact_settled_fee_evidence(
+    _trades: &mut [PositionTrade],
+    _paper_exchange_endpoint: &str,
+) {
+}
 
 #[derive(Deserialize)]
 struct ClosedTradeReconciliationQuery {
@@ -1827,7 +1841,10 @@ async fn get_closed_trade_reconciliation(
             serde_json::json!({"status":"partial","reason":"paper_exchange_execution_identity_missing_or_duplicate","receipt":null}),
         ));
     }
-    let evidence = current_operational_settled_execution_evidence(&execution_ids).await;
+    let paper_exchange_endpoint = store.paper_exchange_endpoint();
+    let evidence =
+        current_operational_settled_execution_evidence(&paper_exchange_endpoint, &execution_ids)
+            .await;
     let reconciled_at_ms = store.now_ms().map_err(internal_error)?;
     let lifecycle = first.lifecycle.as_ref().expect("filtered lifecycle row");
     let (receipt, reason) = closed_trade_reconciliation_receipt(
@@ -2871,8 +2888,12 @@ async fn get_operational_positions(
                 .and_then(|trade| trade.paper_exchange_execution_id.clone())
         })
         .collect::<Vec<_>>();
-    let entry_execution_evidence =
-        current_operational_settled_execution_evidence(&active_entry_execution_ids).await;
+    let paper_exchange_endpoint = store.paper_exchange_endpoint();
+    let entry_execution_evidence = current_operational_settled_execution_evidence(
+        &paper_exchange_endpoint,
+        &active_entry_execution_ids,
+    )
+    .await;
     let positions: Vec<OperationalPositionResponse> = summary.positions.into_iter().filter(|position| position.quantity.abs() > EPSILON).map(|position| {
         const MAX_MARK_AGE_MS: u64 = 5_000;
         let mut reasons = Vec::new();
@@ -3309,6 +3330,113 @@ mod financial_snapshot_tests {
             #[cfg(feature = "test-support")]
             test_paper_exchange_endpoint: None,
         }
+    }
+
+    #[cfg(feature = "test-support")]
+    #[tokio::test]
+    async fn settled_execution_lookup_uses_the_store_selected_paper_exchange_endpoint() {
+        use rsocket_rust::prelude::*;
+        use rsocket_rust_transport_websocket::WebsocketServerTransport;
+
+        struct SettledExecutionResponder(Arc<StdMutex<Vec<String>>>);
+
+        #[rsocket_rust::async_trait]
+        impl RSocket for SettledExecutionResponder {
+            async fn metadata_push(&self, _: Payload) -> rsocket_rust::Result<()> {
+                anyhow::bail!("unsupported")
+            }
+
+            async fn fire_and_forget(&self, _: Payload) -> rsocket_rust::Result<()> {
+                anyhow::bail!("unsupported")
+            }
+
+            async fn request_response(
+                &self,
+                payload: Payload,
+            ) -> rsocket_rust::Result<Option<Payload>> {
+                let request: serde_json::Value = serde_json::from_slice(payload.data().unwrap())?;
+                let path = request
+                    .get("path")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or_default()
+                    .to_owned();
+                self.0.lock().unwrap().push(path);
+                let response = serde_json::json!({
+                    "status": 200,
+                    "body": {
+                        "schema_version": "paper_exchange_financial_evidence:v1",
+                        "evidence_kind": "paper_exchange_settled_execution_exact_id_lookup",
+                        "match_ledger_epoch": "isolated-match-ledger",
+                        "financial_evidence_epoch": "isolated-financial-evidence",
+                        "observed_max_cursor": 4,
+                        "executions": [{"execution_id": "paper-match-exact-1"}]
+                    }
+                });
+                Ok(Some(
+                    Payload::builder()
+                        .set_data(serde_json::to_vec(&response).unwrap())
+                        .build(),
+                ))
+            }
+
+            fn request_stream(&self, _: Payload) -> Flux<rsocket_rust::Result<Payload>> {
+                Box::pin(futures_util::stream::empty())
+            }
+
+            fn request_channel(
+                &self,
+                _: Flux<rsocket_rust::Result<Payload>>,
+            ) -> Flux<rsocket_rust::Result<Payload>> {
+                Box::pin(futures_util::stream::empty())
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let paths = Arc::new(StdMutex::new(Vec::new()));
+        let responder_paths = Arc::clone(&paths);
+        let server = RSocketFactory::receive()
+            .transport(WebsocketServerTransport::from(address.to_string()))
+            .acceptor(Box::new(move |_, _| {
+                Ok(Box::new(SettledExecutionResponder(Arc::clone(
+                    &responder_paths,
+                ))))
+            }))
+            .serve();
+        let server_task = tokio::spawn(server);
+        let endpoint = format!("ws://{address}");
+        let mut store = test_store();
+        store.test_paper_exchange_endpoint = Some(endpoint.clone());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let selected_endpoint = store.paper_exchange_endpoint();
+        let execution_ids = ["paper-match-exact-1".to_owned()];
+        let evidence =
+            current_operational_settled_execution_evidence(&selected_endpoint, &execution_ids)
+                .await;
+
+        assert_eq!(
+            paths.lock().unwrap().clone(),
+            vec![
+                "/internal/financial/settled-executions?execution_ids=paper-match-exact-1"
+                    .to_owned()
+            ]
+        );
+        let exact_execution = evidence
+            .get("paper-match-exact-1")
+            .expect("selected endpoint returns the exact requested execution identity");
+        assert_eq!(
+            exact_execution["match_ledger_epoch"],
+            "isolated-match-ledger"
+        );
+        assert_eq!(
+            exact_execution["financial_evidence_epoch"],
+            "isolated-financial-evidence"
+        );
+        assert_eq!(exact_execution["observed_max_cursor"], 4);
+
+        server_task.abort();
     }
 
     fn stored_risk_interval(

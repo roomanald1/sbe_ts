@@ -179,6 +179,10 @@ fn profile_protective_barrier_target_return_percent(
                             Some("CLASS-FALLING-WEDGE"),
                             Some("validated_class_falling_wedge_structure_policy")
                         )
+                        | (
+                            Some("CLASS-TRIPLE"),
+                            Some("validated_class_triple_structure_policy")
+                        )
                 )
             });
     (target > -stop_percent + 1e-9 || (reason == "initial-stop-floor" && selected_structure_stop))
@@ -246,6 +250,7 @@ pub(super) fn profile_trigger_override_at(
                     | "CLASS-SYMMETRIC-TRIANGLE"
                     | "CLASS-RISING-WEDGE"
                     | "CLASS-FALLING-WEDGE"
+                    | "CLASS-TRIPLE"
             )
         });
     let expected_structure_stop_source =
@@ -258,6 +263,7 @@ pub(super) fn profile_trigger_override_at(
             "CLASS-SYMMETRIC-TRIANGLE" => "validated_class_symmetric_triangle_structure_policy",
             "CLASS-RISING-WEDGE" => "validated_class_rising_wedge_structure_policy",
             "CLASS-FALLING-WEDGE" => "validated_class_falling_wedge_structure_policy",
+            "CLASS-TRIPLE" => "validated_class_triple_structure_policy",
             _ => unreachable!(),
         });
     if target.reason == "initial-stop-floor"
@@ -662,13 +668,14 @@ async fn adjust_protective_barrier_trigger(
         "observed_source_record_id": source_mark.source_record_id,
         "observed_source_timestamp_ms": source_mark.timestamp_ms,
     });
-    let response = crate::service_rpc::position_request(
-        "POST",
-        &format!("/positions/orders/{barrier_id}/trigger"),
-        Some(request),
-    )
-    .await
-    .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+    let response = state
+        .position_management_request(
+            "POST",
+            &format!("/positions/orders/{barrier_id}/trigger"),
+            Some(request),
+        )
+        .await
+        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
     let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::BAD_GATEWAY);
     if !status.is_success() {
         return Err((
@@ -728,7 +735,8 @@ async fn adjust_protective_barrier_trigger(
 
 async fn ensure_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCode, String)> {
     let barriers: Vec<serde_json::Value> = serde_json::from_value(
-        crate::service_rpc::position_get("/positions/barriers")
+        state
+            .position_management_get("/positions/barriers")
             .await
             .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?,
     )
@@ -910,6 +918,7 @@ async fn ensure_protective_stops(state: &AutoTraderState) -> Result<(), (StatusC
                 "validated_rev_sfp_structure_policy"
                     | "validated_rev_123_structure_policy"
                     | "validated_class_rectangle_structure_policy"
+                    | "validated_class_triple_structure_policy"
                     | "exploratory_scout_structural_arm"
             )
         );
@@ -1129,6 +1138,197 @@ mod profile_protective_barrier_adjustment_tests {
         }
     }
 
+    fn class_triple_policy_position(bullish: bool, now_ms: u64) -> TraderPosition {
+        let detector_id = "CLASS-TRIPLE:v1";
+        let parameters = BTreeMap::from([
+            ("confirmed_pivots".to_owned(), 6.0),
+            ("maximum_extreme_difference_atr".to_owned(), 0.25),
+            ("minimum_reaction_depth_atr".to_owned(), 0.75),
+            ("minimum_prior_extension_atr".to_owned(), 0.75),
+            ("minimum_reaction_separation_bars".to_owned(), 2.0),
+            ("maximum_formation_bars".to_owned(), 100.0),
+            (
+                "confirmation_close_strictly_beyond_projected_neckline".to_owned(),
+                1.0,
+            ),
+            ("invalidation_strictly_beyond_outer_extreme".to_owned(), 1.0),
+            (
+                "expiry_bars_after_third_extreme_confirmation".to_owned(),
+                20.0,
+            ),
+            ("pivot_left".to_owned(), 2.0),
+            ("pivot_right".to_owned(), 2.0),
+        ]);
+        let prices = if bullish {
+            [111.0, 100.0, 105.0, 99.0, 104.0, 99.5]
+        } else {
+            [89.0, 100.0, 95.0, 101.0, 96.0, 100.5]
+        };
+        let pivots = prices
+            .into_iter()
+            .enumerate()
+            .map(|(index, price)| (now_ms - 600 + index as u64 * 100, price))
+            .collect::<Vec<_>>();
+        let detections = pivots.iter().map(|(at, _)| at + 1).collect::<Vec<_>>();
+        let confirmations = pivots.iter().map(|(at, _)| at + 2).collect::<Vec<_>>();
+        let confirmed_at_ms = now_ms - 1;
+        let neckline = pivots[2].1
+            + (pivots[4].1 - pivots[2].1) * confirmed_at_ms.saturating_sub(pivots[2].0) as f64
+                / (pivots[4].0 - pivots[2].0) as f64;
+        let stop = if bullish {
+            pivots[1].1.min(pivots[3].1).min(pivots[5].1)
+        } else {
+            pivots[1].1.max(pivots[3].1).max(pivots[5].1)
+        };
+        let target = if bullish {
+            neckline + (pivots[2].1 + pivots[4].1) / 2.0
+                - (pivots[1].1 + pivots[3].1 + pivots[5].1) / 3.0
+        } else {
+            neckline - (pivots[1].1 + pivots[3].1 + pivots[5].1) / 3.0
+                + (pivots[2].1 + pivots[4].1) / 2.0
+        };
+        let geometry = strategy::StructurePatternGeometry {
+            detector_id: detector_id.into(),
+            observed_at_ms: Some(now_ms),
+            pivots: Some(pivots.clone()),
+            pivot_detection_at_ms: Some(detections.clone()),
+            pivot_confirmation_at_ms: Some(confirmations.clone()),
+            invalidation_anchor_index: Some(3),
+            invalidation_level: Some(stop),
+            target_level: Some(target),
+            occurred_at_ms: Some(pivots[0].0),
+            detected_at_ms: detections.iter().copied().max(),
+            confirmed_at_ms: Some(confirmed_at_ms),
+            expiry_at_ms: Some(now_ms + 2_000),
+            ..Default::default()
+        };
+        let source_parameters_hash =
+            strategy::StructureAttribution::parameters_sha256_for(&parameters);
+        let projection = strategy::StructureReversalProjection {
+            detector_id: detector_id.into(),
+            result: "match".into(),
+            direction: Some(if bullish { "bullish" } else { "bearish" }.into()),
+            timeframe_ms: 60_000,
+            availability: "available".into(),
+            market_stream_status: "continuous".into(),
+            level: Some(stop),
+            target_level: Some(target),
+            occurred_at_ms: geometry.occurred_at_ms,
+            detected_at_ms: geometry.detected_at_ms,
+            confirmed_at_ms: geometry.confirmed_at_ms,
+            expiry_at_ms: geometry.expiry_at_ms,
+            pattern_geometry: Some(geometry.clone()),
+            opportunity_cluster_id: Some("op1-33333333333333333333333333333333".into()),
+            catalogue_id: Some("CLASS-TRIPLE".into()),
+            opportunity_identity_version: Some(1),
+            detector_version: Some(detector_id.into()),
+            variant_id: Some("default".into()),
+            parameters_sha256: Some(
+                source_parameters_hash
+                    .strip_prefix("sha256:")
+                    .unwrap()
+                    .to_owned(),
+            ),
+            parameters: Some(parameters),
+            ..Default::default()
+        };
+        let attribution = projection
+            .source_attribution(Some("trend"), None)
+            .expect("canonical CLASS-TRIPLE source projection has typed attribution");
+        assert!(attribution.is_valid());
+        let reference = strategy::StructurePolicyReference {
+            policy_id: "policy-class-triple".into(),
+            policy_version: 1,
+            policy_hash: format!("sha256:{}", "b".repeat(64)),
+            profile_id: "profile-structure-v1".into(),
+            profile_version: 1,
+        };
+        let identity = structure_policy_identity(&attribution).unwrap();
+        let action = strategy::StructurePolicyAction {
+            schema_version: 1,
+            entry_timing: "confirmation_close".into(),
+            entry_buffer_atr: None,
+            stop_anchor: "pattern_invalidation".into(),
+            stop_buffer_atr: 0.0,
+            target_anchor: "pattern_target".into(),
+            trailing_activation_percent: None,
+            trailing_distance_percent: None,
+            pattern_boundary: Some(strategy::core::feedback::StructurePatternBoundarySelector {
+                pattern_id: "CLASS-TRIPLE".into(),
+                stop_anchor: "pattern_invalidation".into(),
+                target_anchor: "pattern_target".into(),
+            }),
+        };
+        let source = "validated_class_triple_structure_policy";
+        let mut position = TraderPosition {
+            quantity: if bullish { 1.0 } else { -1.0 },
+            average_entry_price: if bullish { stop + 1.0 } else { stop - 1.0 },
+            entry_timestamp_ms: confirmed_at_ms,
+            initial_risk_reference: Some(InitialRiskReference {
+                schema_version: 1,
+                quote_amount: Some(1.0),
+                status: "complete".into(),
+                ..InitialRiskReference::default()
+            }),
+            ..TraderPosition::default()
+        };
+        position.lifecycle_identity = Some(CanonicalLifecycleIdentity {
+            schema_version: 1,
+            opportunity_id: "opportunity-class-triple".into(),
+            episode_id: "episode-class-triple".into(),
+            trade_id: "trade-class-triple".into(),
+            profile_id: Some(reference.profile_id.clone()),
+            profile_version: Some(reference.profile_version),
+            structure_attribution: Some(attribution.clone()),
+            structure_policy_reference: Some(reference.clone()),
+            profile_hash: None,
+            execution_mode: "paper".into(),
+            entry_policy: "strict".into(),
+            source: "auto_trader_entry_reservation".into(),
+        });
+        position.exit_parameter_provenance = Some(serde_json::json!({
+            "profile_id": reference.profile_id,
+            "profile_version": reference.profile_version,
+            "stop_loss": {"source":source, "absolute_anchor_price":stop},
+            "take_profit": {"source":source, "absolute_anchor_price":target},
+            "structure_policy_application": {
+                "status":"applied", "catalogue_id":"CLASS-TRIPLE",
+                "policy_reference":reference, "detector_id":detector_id,
+                "detector_version":detector_id, "variant_id":"default",
+                "parameters_sha256":attribution.parameters_sha256,
+                "opportunity_cluster_id":attribution.opportunity_cluster_id,
+                "confirmed_at_ms":confirmed_at_ms, "expiry_at_ms":now_ms + 2_000,
+                "decision_timestamp_ms":confirmed_at_ms, "policy_as_of_ms":now_ms,
+                "source_insight_event_id":"insights-event:class-triple-protective-test",
+                "source_pattern_geometry":geometry,
+                "policy_identity":identity, "selected_policy_action":action,
+                "action_sha256":action.sha256(),
+                "stop_anchor":"pattern_invalidation", "target_anchor":"pattern_target",
+                "selected_stop_price":stop, "selected_target_price":target
+            }
+        }));
+        position
+    }
+
+    fn replace_class_triple_source_geometry(
+        position: &mut TraderPosition,
+        geometry: strategy::StructurePatternGeometry,
+    ) {
+        position
+            .lifecycle_identity
+            .as_mut()
+            .unwrap()
+            .structure_attribution
+            .as_mut()
+            .unwrap()
+            .context
+            .as_mut()
+            .unwrap()
+            .structure_pattern_geometry = Some(geometry.clone());
+        position.exit_parameter_provenance.as_mut().unwrap()["structure_policy_application"]["source_pattern_geometry"] =
+            serde_json::to_value(geometry).unwrap();
+    }
+
     #[test]
     fn rev123_policy_uses_exact_fill_risk_bounded_absolute_stop_anchor() {
         let reference = strategy::StructurePolicyReference {
@@ -1224,6 +1424,162 @@ mod profile_protective_barrier_adjustment_tests {
             override_target.trigger_price
         ));
         assert!(!absolute_stop_anchor_within_initial_risk(&position, 98.9));
+    }
+
+    #[test]
+    fn class_triple_protective_policy_requires_exact_fresh_risk_bounded_provenance() {
+        let now_ms = 1_800_000_000_500;
+        for bullish in [true, false] {
+            let valid = class_triple_policy_position(bullish, now_ms);
+            let provenance = valid.exit_parameter_provenance.as_ref().unwrap();
+            let stop = provenance["stop_loss"]["absolute_anchor_price"]
+                .as_f64()
+                .unwrap();
+            let target = provenance["take_profit"]["absolute_anchor_price"]
+                .as_f64()
+                .unwrap();
+            let override_target = profile_trigger_override_at(
+                &valid,
+                ProfileProtectionTarget {
+                    net_return_percent: -0.5,
+                    reason: "initial-stop-floor",
+                },
+                now_ms,
+            )
+            .expect("exact fresh CLASS-TRIPLE policy should supply the PM stop trigger");
+            assert_eq!(override_target.trigger_price, stop);
+            assert_eq!(
+                override_target.policy_source,
+                "validated_class_triple_structure_policy_absolute_stop_anchor"
+            );
+            assert_eq!(
+                validated_structure_policy_anchor(&valid, "stop_loss", now_ms),
+                Some(stop),
+                "exact policy stop remains the selected absolute boundary"
+            );
+            assert_eq!(
+                validated_structure_policy_anchor(&valid, "take_profit", now_ms),
+                Some(target),
+                "exact policy target remains the selected absolute boundary"
+            );
+            assert!(absolute_stop_anchor_within_initial_risk(&valid, stop));
+            let gross_fill_risk = valid.quantity.abs() * (valid.average_entry_price - stop).abs();
+            assert!(
+                gross_fill_risk
+                    <= valid
+                        .initial_risk_reference
+                        .as_ref()
+                        .unwrap()
+                        .quote_amount
+                        .unwrap()
+            );
+
+            let mut malformed = valid.clone();
+            let mut malformed_geometry = malformed
+                .lifecycle_identity
+                .as_ref()
+                .unwrap()
+                .structure_attribution
+                .as_ref()
+                .unwrap()
+                .context
+                .as_ref()
+                .unwrap()
+                .structure_pattern_geometry
+                .clone()
+                .unwrap();
+            malformed_geometry.pivots = Some(vec![(now_ms, stop)]);
+            replace_class_triple_source_geometry(&mut malformed, malformed_geometry);
+            assert!(
+                profile_trigger_override_at(
+                    &malformed,
+                    ProfileProtectionTarget {
+                        net_return_percent: -0.5,
+                        reason: "initial-stop-floor",
+                    },
+                    now_ms,
+                )
+                .is_none(),
+                "malformed source abstains without widening or fallback"
+            );
+
+            let mut terminal = valid.clone();
+            let mut terminal_geometry = terminal
+                .lifecycle_identity
+                .as_ref()
+                .unwrap()
+                .structure_attribution
+                .as_ref()
+                .unwrap()
+                .context
+                .as_ref()
+                .unwrap()
+                .structure_pattern_geometry
+                .clone()
+                .unwrap();
+            terminal_geometry.invalidated_at_ms = Some(now_ms);
+            replace_class_triple_source_geometry(&mut terminal, terminal_geometry);
+            assert!(
+                profile_trigger_override_at(
+                    &terminal,
+                    ProfileProtectionTarget {
+                        net_return_percent: -0.5,
+                        reason: "initial-stop-floor",
+                    },
+                    now_ms,
+                )
+                .is_none(),
+                "terminal source abstains without widening or fallback"
+            );
+
+            assert!(
+                profile_trigger_override_at(
+                    &valid,
+                    ProfileProtectionTarget {
+                        net_return_percent: -0.5,
+                        reason: "initial-stop-floor",
+                    },
+                    now_ms + 2_001,
+                )
+                .is_none(),
+                "stale/expired source abstains without widening or fallback"
+            );
+
+            let mut inexact = valid.clone();
+            inexact.exit_parameter_provenance.as_mut().unwrap()["structure_policy_application"]["selected_stop_price"] =
+                serde_json::json!(stop - if bullish { 0.01 } else { -0.01 });
+            assert!(
+                profile_trigger_override_at(
+                    &inexact,
+                    ProfileProtectionTarget {
+                        net_return_percent: -0.5,
+                        reason: "initial-stop-floor",
+                    },
+                    now_ms,
+                )
+                .is_none(),
+                "inexact selected anchor abstains without fallback"
+            );
+
+            let mut over_budget = valid.clone();
+            over_budget
+                .initial_risk_reference
+                .as_mut()
+                .unwrap()
+                .quote_amount = Some(gross_fill_risk * 0.99);
+            assert!(
+                profile_trigger_override_at(
+                    &over_budget,
+                    ProfileProtectionTarget {
+                        net_return_percent: -0.5,
+                        reason: "initial-stop-floor",
+                    },
+                    now_ms,
+                )
+                .is_none(),
+                "stop outside authorized fill-risk budget abstains instead of widening risk"
+            );
+        }
     }
 
     #[test]

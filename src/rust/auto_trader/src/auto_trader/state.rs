@@ -2,6 +2,10 @@
 struct AutoTraderState {
     #[cfg(any(feature = "benchmark-support", test))]
     benchmark_clock: Option<Arc<dyn Fn() -> u64 + Send + Sync>>,
+    #[cfg(test)]
+    test_position_management_endpoint: Option<String>,
+    #[cfg(test)]
+    test_paper_exchange_endpoint: Option<String>,
     latest_live_strategy_signals: Arc<Mutex<BTreeMap<(String, String), Vec<Signal>>>>,
     strategy_diagnostic: Arc<std::sync::Mutex<Vec<StrategyDiagnostic>>>,
     latest_strategy_blockers: Arc<std::sync::Mutex<BTreeMap<String, StrategyBlocker>>>,
@@ -69,6 +73,68 @@ struct AutoTraderState {
 }
 
 impl AutoTraderState {
+    #[cfg(test)]
+    pub(super) fn set_position_management_endpoint_for_test(
+        &mut self,
+        endpoint: impl Into<String>,
+    ) {
+        self.test_position_management_endpoint = Some(endpoint.into());
+    }
+
+    #[cfg(test)]
+    pub(super) fn position_management_endpoint_for_test(&self) -> Option<&str> {
+        self.test_position_management_endpoint.as_deref()
+    }
+
+    #[cfg(test)]
+    pub(super) fn set_paper_exchange_endpoint_for_test(&mut self, endpoint: impl Into<String>) {
+        self.test_paper_exchange_endpoint = Some(endpoint.into());
+    }
+
+    #[cfg(test)]
+    pub(super) fn paper_exchange_endpoint_for_test(&self) -> Option<&str> {
+        self.test_paper_exchange_endpoint.as_deref()
+    }
+
+    pub(super) async fn paper_exchange_get(&self, path: &str) -> anyhow::Result<serde_json::Value> {
+        #[cfg(test)]
+        if let Some(endpoint) = self.test_paper_exchange_endpoint.as_deref() {
+            return crate::service_rpc::execution_get_at(
+                endpoint,
+                path,
+                std::time::Duration::from_secs(5),
+                std::time::Duration::from_secs(10),
+                2,
+            )
+            .await;
+        }
+        crate::service_rpc::execution_get(path).await
+    }
+
+    pub(super) async fn position_management_request(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<serde_json::Value>,
+    ) -> anyhow::Result<crate::service_rpc::RpcResponse> {
+        #[cfg(test)]
+        if let Some(endpoint) = self.position_management_endpoint_for_test() {
+            return crate::service_rpc::position_request_at(endpoint, method, path, body).await;
+        }
+        crate::service_rpc::position_request(method, path, body).await
+    }
+
+    pub(super) async fn position_management_get(
+        &self,
+        path: &str,
+    ) -> anyhow::Result<serde_json::Value> {
+        #[cfg(test)]
+        if let Some(endpoint) = self.position_management_endpoint_for_test() {
+            return crate::service_rpc::position_get_at(endpoint, path).await;
+        }
+        crate::service_rpc::position_get(path).await
+    }
+
     pub(super) fn now_ms(&self) -> u64 {
         #[cfg(any(feature = "benchmark-support", test))]
         if let Some(clock) = &self.benchmark_clock {
@@ -948,10 +1014,7 @@ fn scout_assignment_for_signal(signal: &Signal) -> Option<ScoutExecutionAssignme
     .ok()
 }
 
-fn strategy_position_key(
-    strategy: &str,
-    assignment: Option<&ScoutExecutionAssignment>,
-) -> String {
+fn strategy_position_key(strategy: &str, assignment: Option<&ScoutExecutionAssignment>) -> String {
     let Some(assignment) = assignment else {
         return strategy.to_owned();
     };

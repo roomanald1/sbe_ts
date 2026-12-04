@@ -121,18 +121,19 @@ fn build_order_request(
             });
             match kind {
                 AutoOrderType::Limit => {
-                    body["limit_price"] = serde_json::json!(offset_limit(side, bid, ask, params.limit_offset_bps));
+                    body["limit_price"] =
+                        serde_json::json!(offset_limit(side, bid, ask, params.limit_offset_bps));
                 }
                 AutoOrderType::Gtd => {
-                    body["limit_price"] = serde_json::json!(offset_limit(side, bid, ask, params.limit_offset_bps));
+                    body["limit_price"] =
+                        serde_json::json!(offset_limit(side, bid, ask, params.limit_offset_bps));
                     body["time_in_force"] = serde_json::json!("gtd");
                     body["expires_at"] = serde_json::json!(now_ms + 300_000);
                 }
                 AutoOrderType::PostOnlyLimit => {
                     body["limit_price"] = serde_json::json!(if side == "buy" { bid } else { ask });
-                    body["expires_at"] = serde_json::json!(
-                        now_ms + params.post_only_timeout_minutes * 60_000
-                    );
+                    body["expires_at"] =
+                        serde_json::json!(now_ms + params.post_only_timeout_minutes * 60_000);
                     if reduce_only {
                         body["time_in_force"] = serde_json::json!("gtd");
                     }
@@ -143,7 +144,8 @@ fn build_order_request(
                     } else {
                         bid * (1.0 - params.trigger_offset_bps / 10_000.0)
                     });
-                    body["trigger_direction"] = serde_json::json!(if side == "buy" { "above" } else { "below" });
+                    body["trigger_direction"] =
+                        serde_json::json!(if side == "buy" { "above" } else { "below" });
                 }
                 AutoOrderType::StopLimit => {
                     let trigger = if side == "buy" {
@@ -152,7 +154,8 @@ fn build_order_request(
                         bid * (1.0 - params.trigger_offset_bps / 10_000.0)
                     };
                     body["trigger_price"] = serde_json::json!(trigger);
-                    body["trigger_direction"] = serde_json::json!(if side == "buy" { "above" } else { "below" });
+                    body["trigger_direction"] =
+                        serde_json::json!(if side == "buy" { "above" } else { "below" });
                     body["limit_price"] = serde_json::json!(if side == "buy" {
                         trigger * (1.0 + params.limit_offset_bps / 10_000.0)
                     } else {
@@ -160,7 +163,8 @@ fn build_order_request(
                     });
                 }
                 AutoOrderType::TrailingStop => {
-                    body["trailing_percent"] = serde_json::json!(params.trailing_distance_percent / 100.0);
+                    body["trailing_percent"] =
+                        serde_json::json!(params.trailing_distance_percent / 100.0);
                 }
                 _ => {}
             }
@@ -206,6 +210,7 @@ async fn submit_configured_order(
     reduce_only: bool,
     lifecycle_identity: Option<&CanonicalLifecycleIdentity>,
     action_arm_lineage: Option<serde_json::Value>,
+    state: Option<&AutoTraderState>,
 ) -> Result<serde_json::Value, (StatusCode, String)> {
     let request_prepare_started = Instant::now();
     let now_ms = std::time::SystemTime::now()
@@ -213,20 +218,36 @@ async fn submit_configured_order(
         .unwrap_or_default()
         .as_millis() as u64;
     let (endpoint, mut body) = build_order_request(
-        symbol, side, quantity, bid, ask, kind, params, &client_order_id, now_ms,
-        reduce_only, lifecycle_identity,
+        symbol,
+        side,
+        quantity,
+        bid,
+        ask,
+        kind,
+        params,
+        &client_order_id,
+        now_ms,
+        reduce_only,
+        lifecycle_identity,
     );
     if let Some(lineage) = action_arm_lineage {
         body["action_arm_lineage"] = lineage;
     }
     let request_prepare_ms = request_prepare_started.elapsed().as_secs_f64() * 1_000.0;
     let request_started = Instant::now();
-    let response = crate::service_rpc::position_request("POST", endpoint, Some(body))
-        .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+    let response = match state {
+        Some(state) => {
+            state
+                .position_management_request("POST", endpoint, Some(body))
+                .await
+        }
+        None => crate::service_rpc::position_request("POST", endpoint, Some(body)).await,
+    }
+    .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
     let rsocket_request_response_ms = request_started.elapsed().as_secs_f64() * 1_000.0;
     let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::BAD_GATEWAY);
-    let position_manager_ms = response.headers
+    let position_manager_ms = response
+        .headers
         .get("x-position-manager-handler-ms")
         .map(String::as_str)
         .and_then(|value| value.parse::<f64>().ok());
@@ -244,7 +265,11 @@ async fn submit_configured_order(
     payload["client_response_headers_ms"] = serde_json::json!(rsocket_request_response_ms);
     payload["client_body_read_ms"] = serde_json::json!(body_read_ms);
     payload["client_response_decode_local_ms"] = serde_json::json!(response_decode_ms);
-    add_order_submission_timing_metadata(&mut payload, request_prepare_ms, rsocket_request_response_ms);
+    add_order_submission_timing_metadata(
+        &mut payload,
+        request_prepare_ms,
+        rsocket_request_response_ms,
+    );
     if let Some(handler_ms) = position_manager_ms.or(Some(rsocket_request_response_ms)) {
         payload["position_manager_handler_ms"] = serde_json::json!(handler_ms);
     }
@@ -253,8 +278,11 @@ async fn submit_configured_order(
             StatusCode::BAD_GATEWAY,
             format!(
                 "Configured paper order rejected ({status}): {}",
-                payload.get("error").and_then(serde_json::Value::as_str)
-                    .map(str::to_owned).unwrap_or_else(|| payload.to_string())
+                payload
+                    .get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| payload.to_string())
             ),
         ));
     }
@@ -267,8 +295,6 @@ async fn submit_configured_order(
     let _ = notional;
     Ok(payload)
 }
-
-
 
 #[cfg(test)]
 mod order_request_tests {
@@ -291,7 +317,10 @@ mod order_request_tests {
         add_order_submission_timing_metadata(&mut response, 0.125, 1.75);
 
         let boundaries = &response["performance_timing_boundaries"];
-        assert_eq!(boundaries["submit_ready_boundary"], SUBMIT_READY_TIMING_BOUNDARY);
+        assert_eq!(
+            boundaries["submit_ready_boundary"],
+            SUBMIT_READY_TIMING_BOUNDARY
+        );
         assert_eq!(boundaries["request_prepare_local_ms"], 0.125);
         assert_eq!(boundaries["rsocket_boundary"], RSOCKET_TIMING_BOUNDARY);
         assert_eq!(boundaries["rsocket_request_response_ms"], 1.75);
@@ -303,7 +332,19 @@ mod order_request_tests {
     }
 
     fn request(kind: AutoOrderType, side: &str) -> (&'static str, serde_json::Value) {
-        build_order_request("BTC-USDT", side, 2.0, 99.0, 101.0, kind, params(), "client-1", 1_000, false, None)
+        build_order_request(
+            "BTC-USDT",
+            side,
+            2.0,
+            99.0,
+            101.0,
+            kind,
+            params(),
+            "client-1",
+            1_000,
+            false,
+            None,
+        )
     }
 
     #[test]
@@ -335,8 +376,17 @@ mod order_request_tests {
             source: "auto_trader_entry_reservation".into(),
         };
         let (_, body) = build_order_request(
-            "BTC-USDT", "buy", 1.0, 99.0, 101.0, AutoOrderType::Ioc,
-            params(), &identity.opportunity_id, 1_000, false, Some(&identity),
+            "BTC-USDT",
+            "buy",
+            1.0,
+            99.0,
+            101.0,
+            AutoOrderType::Ioc,
+            params(),
+            &identity.opportunity_id,
+            1_000,
+            false,
+            Some(&identity),
         );
         assert_eq!(body["client_order_id"], identity.opportunity_id);
         assert_eq!(body["lifecycle"]["schema_version"], 1);
@@ -375,8 +425,16 @@ mod order_request_tests {
         let mut configured = params();
         configured.post_only_timeout_minutes = 9;
         let (_, body) = build_order_request(
-            "BTC-USDT", "buy", 2.0, 99.0, 101.0,
-            AutoOrderType::PostOnlyLimit, configured, "client-2", 1_000, false,
+            "BTC-USDT",
+            "buy",
+            2.0,
+            99.0,
+            101.0,
+            AutoOrderType::PostOnlyLimit,
+            configured,
+            "client-2",
+            1_000,
+            false,
             None,
         );
         assert_eq!(body["expires_at"], 541_000);

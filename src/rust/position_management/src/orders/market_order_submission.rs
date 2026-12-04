@@ -11,8 +11,9 @@ async fn submit_order(
     State(store): State<Arc<PositionStore>>,
     Json(request): Json<NewOrder>,
 ) -> Result<Json<OrderResponse>, (StatusCode, String)> {
+    let paper_exchange_endpoint = store.paper_exchange_endpoint();
     let mut response = submit_order_inner(store, request, None).await?;
-    attach_exact_settled_fee_evidence(&mut response.fill_evidence).await;
+    attach_exact_settled_fee_evidence(&mut response.fill_evidence, &paper_exchange_endpoint).await;
     response.unknown_fee_fills = response
         .fill_evidence
         .iter()

@@ -296,13 +296,15 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
         return Ok(());
     }
     let barriers: Vec<serde_json::Value> = serde_json::from_value(
-        crate::service_rpc::position_get("/positions/barriers")
+        state
+            .position_management_get("/positions/barriers")
             .await
             .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?,
     )
     .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
-    let trade_records_response =
-        crate::service_rpc::position_get("/positions/trades?source=auto").await;
+    let trade_records_response = state
+        .position_management_get("/positions/trades?source=auto")
+        .await;
     let (trade_records, trade_records_error) = match trade_records_response {
         Ok(response) => (
             response["trades"].as_array().cloned().unwrap_or_default(),
@@ -437,7 +439,9 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                 && pre_fill_quantity.abs() > 1e-12
             {
                 match reconciliation_identity.as_ref() {
-                    Some(identity) => fetch_independent_closed_trade_reconciliation(identity).await,
+                    Some(identity) => {
+                        fetch_independent_closed_trade_reconciliation(state, identity).await
+                    }
                     None => None,
                 }
             } else {
@@ -798,20 +802,23 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                         if let Some(failure) = replay_context_failure.as_ref() {
                             format!("protective_stop_{failure}")
                         } else {
-                        let blockers = lifecycle_identity
-                            .as_ref()
-                            .map(|identity| {
-                                authoritative_outcome_lineage_blockers(
-                                    identity,
-                                    replay_context.as_ref(),
-                                    &format!("trade:{}", trade_id.as_deref().unwrap_or_default()),
-                                )
-                            })
-                            .unwrap_or_else(|| vec!["lifecycle_identity_missing"]);
-                        format!(
-                            "protective_stop_authoritative_outcome_lineage_incomplete:{}",
-                            blockers.join(",")
-                        )
+                            let blockers = lifecycle_identity
+                                .as_ref()
+                                .map(|identity| {
+                                    authoritative_outcome_lineage_blockers(
+                                        identity,
+                                        replay_context.as_ref(),
+                                        &format!(
+                                            "trade:{}",
+                                            trade_id.as_deref().unwrap_or_default()
+                                        ),
+                                    )
+                                })
+                                .unwrap_or_else(|| vec!["lifecycle_identity_missing"]);
+                            format!(
+                                "protective_stop_authoritative_outcome_lineage_incomplete:{}",
+                                blockers.join(",")
+                            )
                         }
                     });
                 }

@@ -326,7 +326,7 @@ pub async fn execution_get(path: &str) -> anyhow::Result<Value> {
     .await
 }
 
-async fn execution_get_at(
+pub(crate) async fn execution_get_at(
     endpoint: &str,
     path: &str,
     connect_timeout: Duration,
@@ -365,6 +365,25 @@ pub async fn position_get_at(endpoint: &str, path: &str) -> anyhow::Result<Value
         },
     )
     .await?;
+    anyhow::ensure!(
+        (200..300).contains(&response.status),
+        "Position Management returned status {}: {}",
+        response.status,
+        response.body
+    );
+    Ok(response.body)
+}
+
+/// Submit a Position Management mutation to an explicit service endpoint.
+/// This is additive to the environment-routed helpers and is intended for
+/// isolated service instances in deterministic test harnesses.
+pub async fn position_send_at(
+    endpoint: &str,
+    method: &str,
+    path: &str,
+    body: Value,
+) -> anyhow::Result<Value> {
+    let response = position_request_at(endpoint, method, path, Some(body)).await?;
     anyhow::ensure!(
         (200..300).contains(&response.status),
         "Position Management returned status {}: {}",
@@ -593,6 +612,107 @@ mod tests {
         }
         assert_eq!(connections.load(Ordering::Relaxed), 1);
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn explicit_position_endpoints_route_request_and_get_to_isolated_clients() {
+        use rsocket_rust_transport_websocket::WebsocketServerTransport;
+
+        clear_rpc_client_pool_for_tests();
+        let _pool_test_lock = rpc_client_pool_test_lock();
+
+        struct EndpointResponder(&'static str);
+
+        #[rsocket_rust::async_trait]
+        impl RSocket for EndpointResponder {
+            async fn metadata_push(&self, _request: Payload) -> rsocket_rust::Result<()> {
+                anyhow::bail!("unsupported")
+            }
+
+            async fn fire_and_forget(&self, _request: Payload) -> rsocket_rust::Result<()> {
+                anyhow::bail!("unsupported")
+            }
+
+            async fn request_response(
+                &self,
+                payload: Payload,
+            ) -> rsocket_rust::Result<Option<Payload>> {
+                let request: RpcRequest = serde_json::from_slice(payload.data().unwrap())?;
+                let response = RpcResponse {
+                    status: 200,
+                    body: serde_json::json!({
+                        "endpoint": self.0,
+                        "method": request.method,
+                        "path": request.path,
+                    }),
+                    headers: Default::default(),
+                };
+                Ok(Some(
+                    Payload::builder()
+                        .set_data(serde_json::to_vec(&response).unwrap())
+                        .build(),
+                ))
+            }
+
+            fn request_stream(&self, _request: Payload) -> Flux<rsocket_rust::Result<Payload>> {
+                Box::pin(futures_util::stream::empty())
+            }
+
+            fn request_channel(
+                &self,
+                _requests: Flux<rsocket_rust::Result<Payload>>,
+            ) -> Flux<rsocket_rust::Result<Payload>> {
+                Box::pin(futures_util::stream::empty())
+            }
+        }
+
+        async fn start_endpoint(label: &'static str) -> (String, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let address = listener.local_addr().unwrap();
+            drop(listener);
+            let server = RSocketFactory::receive()
+                .transport(WebsocketServerTransport::from(address.to_string()))
+                .acceptor(Box::new(move |_, _| Ok(Box::new(EndpointResponder(label)))));
+            (
+                format!("ws://{address}"),
+                tokio::spawn(async move {
+                    server
+                        .serve()
+                        .await
+                        .expect("isolated endpoint server remains available");
+                }),
+            )
+        }
+
+        let (first_endpoint, first_server) = start_endpoint("first").await;
+        let (second_endpoint, second_server) = start_endpoint("second").await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let first = position_request_at(
+            &first_endpoint,
+            "POST",
+            "/positions/isolated",
+            Some(serde_json::json!({"arm":"candidate"})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(first.body["endpoint"], "first");
+        assert_eq!(first.body["method"], "POST");
+        assert_eq!(first.body["path"], "/positions/isolated");
+
+        let second = position_get_at(&second_endpoint, "/positions/isolated")
+            .await
+            .unwrap();
+        assert_eq!(second["endpoint"], "second");
+        assert_eq!(second["method"], "GET");
+        assert_eq!(second["path"], "/positions/isolated");
+
+        let first_read = position_get_at(&first_endpoint, "/positions/isolated")
+            .await
+            .unwrap();
+        assert_eq!(first_read["endpoint"], "first");
+        first_server.abort();
+        second_server.abort();
     }
 
     #[tokio::test]

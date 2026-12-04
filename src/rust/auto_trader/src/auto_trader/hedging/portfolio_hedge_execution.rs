@@ -79,6 +79,7 @@ async fn execute_portfolio_hedge(
         false,
         None,
         None,
+        Some(state),
     )
     .await
     {
@@ -111,22 +112,28 @@ async fn execute_portfolio_hedge(
         .and_then(serde_json::Value::as_f64)
         .unwrap_or(0.0)
         .abs();
-    let fill_rate = if quantity > 0.0 { (filled / quantity).clamp(0.0, 1.0) } else { 0.0 };
-    settings.execution_feedback_outbox.push(strategy::ExecutionOutcomeEvent {
-        event_id: format!("portfolio-hedge:{timestamp}"),
-        observed_at_ms: timestamp,
-        context: "portfolio-hedge".into(),
-        order_type: "Ioc".into(),
-        filled: filled > 0.0,
-        fill_rate,
-        // This route has no durable source quote identity or complete fee
-        // marker, so legacy cost slots must not claim inferred completeness.
-        cost_notional: 0.0,
-        all_in_cost_notional_bps: 0.0,
-        horizon_ms: Some(5_000),
-        horizon_status: Some(strategy::ExecutionOutcomeHorizonStatus::Unavailable),
-        ..Default::default()
-    });
+    let fill_rate = if quantity > 0.0 {
+        (filled / quantity).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    settings
+        .execution_feedback_outbox
+        .push(strategy::ExecutionOutcomeEvent {
+            event_id: format!("portfolio-hedge:{timestamp}"),
+            observed_at_ms: timestamp,
+            context: "portfolio-hedge".into(),
+            order_type: "Ioc".into(),
+            filled: filled > 0.0,
+            fill_rate,
+            // This route has no durable source quote identity or complete fee
+            // marker, so legacy cost slots must not claim inferred completeness.
+            cost_notional: 0.0,
+            all_in_cost_notional_bps: 0.0,
+            horizon_ms: Some(5_000),
+            horizon_status: Some(strategy::ExecutionOutcomeHorizonStatus::Unavailable),
+            ..Default::default()
+        });
     let (realized_pnl, _) = if filled > 0.0 {
         average_price
             .map(|execution| {
@@ -192,7 +199,6 @@ async fn execute_portfolio_hedge(
     }))
 }
 
-
 fn new_portfolio_hedge_order(
     timestamp: u64,
     symbol: &str,
@@ -246,7 +252,6 @@ fn new_portfolio_hedge_order(
         strategy_realized_pnl_day: None,
     }
 }
-
 
 #[cfg(test)]
 mod portfolio_hedge_order_tests {

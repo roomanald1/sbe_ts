@@ -21,20 +21,24 @@ mod scheduled_order_reconciliation_tests {
     #[test]
     fn recovers_scheduled_orders_misclassified_by_resting_order_reconciliation() {
         assert!(is_scheduled_order_reconcilable(
-            "Vwap · P0", "expired_or_cancelled", Some("removed_from_execution_ledger")
+            "Vwap · P0",
+            "expired_or_cancelled",
+            Some("removed_from_execution_ledger")
         ));
         assert!(is_scheduled_order_reconcilable(
-            "Twap · P1", "partially_filled_closed", Some("removed_from_execution_ledger")
+            "Twap · P1",
+            "partially_filled_closed",
+            Some("removed_from_execution_ledger")
         ));
         assert!(!is_scheduled_order_reconcilable(
-            "PostOnlyLimit · P0", "expired_or_cancelled", Some("removed_from_execution_ledger")
+            "PostOnlyLimit · P0",
+            "expired_or_cancelled",
+            Some("removed_from_execution_ledger")
         ));
     }
 }
 
-async fn reconcile_scheduled_fills(
-    state: &AutoTraderState,
-) -> Result<(), (StatusCode, String)> {
+async fn reconcile_scheduled_fills(state: &AutoTraderState) -> Result<(), (StatusCode, String)> {
     let is_reconcilable = |order: &&TraderOrder| {
         is_scheduled_order_reconcilable(
             &order.order_type,
@@ -55,8 +59,8 @@ async fn reconcile_scheduled_fills(
         return Ok(());
     }
     let (trades, runs) = tokio::try_join!(
-        crate::service_rpc::position_get("/positions/trades"),
-        crate::service_rpc::position_get("/positions/vwap"),
+        state.position_management_get("/positions/trades"),
+        state.position_management_get("/positions/vwap"),
     )
     .map_err(|error| {
         (
@@ -113,7 +117,11 @@ async fn reconcile_scheduled_fills(
                     order.status = "failed".into();
                     order.failure_reason =
                         Some("Scheduled run could not be found in the position manager".into());
-                    record_execution_order_quality(execution_feedback_outbox, execution_learning_order_ids, order);
+                    record_execution_order_quality(
+                        execution_feedback_outbox,
+                        execution_learning_order_ids,
+                        order,
+                    );
                     changed = true;
                     continue;
                 }
@@ -174,9 +182,8 @@ async fn reconcile_scheduled_fills(
                     .is_some();
                 if scout_assignment_marker && strategy_decision.is_none() {
                     order.status = "failed".into();
-                    order.failure_reason = Some(
-                        "Scout arm scheduled-fill recovery identity is incomplete".into(),
-                    );
+                    order.failure_reason =
+                        Some("Scout arm scheduled-fill recovery identity is incomplete".into());
                     record_execution_order_quality(
                         execution_feedback_outbox,
                         execution_learning_order_ids,
@@ -243,28 +250,27 @@ async fn reconcile_scheduled_fills(
                 if delta_quantity > 1e-12 && price.is_finite() && price > 0.0 {
                     let fee = delta_quantity * price * configured_taker_fee_rate();
                     let count_entry = order.filled_quantity <= 1e-12;
-                let strategy_decision = maker_fill_strategy_decision(order);
-                let scout_assignment_marker = order
-                    .revalidation_snapshot
-                    .as_ref()
-                    .and_then(|snapshot| snapshot.submission_recovery_context.as_ref())
-                    .and_then(|context| context.get("signal"))
-                    .and_then(|signal| signal.get("strategy_decision"))
-                    .and_then(|decision| decision.get("scout_execution_assignment"))
-                    .is_some();
-                if scout_assignment_marker && strategy_decision.is_none() {
-                    order.status = "failed".into();
-                    order.failure_reason = Some(
-                        "Scout arm scheduled-fill recovery identity is incomplete".into(),
-                    );
-                    record_execution_order_quality(
-                        execution_feedback_outbox,
-                        execution_learning_order_ids,
-                        order,
-                    );
-                    changed = true;
-                    continue;
-                }
+                    let strategy_decision = maker_fill_strategy_decision(order);
+                    let scout_assignment_marker = order
+                        .revalidation_snapshot
+                        .as_ref()
+                        .and_then(|snapshot| snapshot.submission_recovery_context.as_ref())
+                        .and_then(|context| context.get("signal"))
+                        .and_then(|signal| signal.get("strategy_decision"))
+                        .and_then(|decision| decision.get("scout_execution_assignment"))
+                        .is_some();
+                    if scout_assignment_marker && strategy_decision.is_none() {
+                        order.status = "failed".into();
+                        order.failure_reason =
+                            Some("Scout arm scheduled-fill recovery identity is incomplete".into());
+                        record_execution_order_quality(
+                            execution_feedback_outbox,
+                            execution_learning_order_ids,
+                            order,
+                        );
+                        changed = true;
+                        continue;
+                    }
                     let (realized, _learned) = apply_auto_fill(
                         positions,
                         &order.symbol,
@@ -339,7 +345,11 @@ async fn reconcile_scheduled_fills(
                     changed = true;
                 }
             }
-            record_execution_order_quality(execution_feedback_outbox, execution_learning_order_ids, order);
+            record_execution_order_quality(
+                execution_feedback_outbox,
+                execution_learning_order_ids,
+                order,
+            );
         }
     }
     if changed {

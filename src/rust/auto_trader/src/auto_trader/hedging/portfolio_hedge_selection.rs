@@ -2,9 +2,10 @@ async fn maybe_place_portfolio_hedge(
     state: &AutoTraderState,
 ) -> Result<Option<CycleResult>, (StatusCode, String)> {
     let (candidates, rates_response) = tokio::try_join!(
-        portfolio_hedge_candidates(),
-        crate::service_rpc::position_get("/positions/usd-rates"),
-    ).map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+        portfolio_hedge_candidates(state),
+        state.position_management_get("/positions/usd-rates"),
+    )
+    .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
     let rates = &rates_response["rates"];
     let positions = candidates["positions"]
         .as_array()
@@ -13,13 +14,10 @@ async fn maybe_place_portfolio_hedge(
     let now_ms = current_time_ms();
     let (holdings, fallback_marks, unknown_marks) =
         calculate_risk_holdings(&positions, rates, now_ms);
-    let unknown_position_records = candidates["unknown_position_records"]
-        .as_u64()
-        .unwrap_or(0) as usize;
-    let pair_correlations: Vec<HedgePairCorrelationData> = serde_json::from_value(
-        candidates["pair_correlations"].clone(),
-    )
-    .unwrap_or_default();
+    let unknown_position_records =
+        candidates["unknown_position_records"].as_u64().unwrap_or(0) as usize;
+    let pair_correlations: Vec<HedgePairCorrelationData> =
+        serde_json::from_value(candidates["pair_correlations"].clone()).unwrap_or_default();
     let variance_estimate = calculate_portfolio_variance(&holdings, &pair_correlations, now_ms);
     update_risk_coverage_note(
         state,
@@ -73,4 +71,3 @@ async fn maybe_place_portfolio_hedge(
     };
     execute_portfolio_hedge(state, candidate, now_ms, portfolio_shock_risk).await
 }
-

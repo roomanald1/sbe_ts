@@ -24,7 +24,10 @@ fn reconstructed_unattributed_lot(
 }
 
 fn position_record_can_reconcile_lifecycle(position: &serde_json::Value) -> bool {
-    let Some(quantity) = position["quantity"].as_f64().filter(|value| value.is_finite()) else {
+    let Some(quantity) = position["quantity"]
+        .as_f64()
+        .filter(|value| value.is_finite())
+    else {
         return false;
     };
     quantity.abs() > 1e-12
@@ -47,7 +50,8 @@ fn position_is_ledger_flat(
 async fn reconcile_auto_positions_with_ledger(
     state: &AutoTraderState,
 ) -> Result<(), (StatusCode, String)> {
-    let response = crate::service_rpc::position_get("/positions?source=auto")
+    let response = state
+        .position_management_get("/positions?source=auto")
         .await
         .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
     // A finite zero quantity is authoritative flat evidence even when other
@@ -78,15 +82,27 @@ async fn reconcile_auto_positions_with_ledger(
                 position["quantity"].as_f64()?,
                 position["average_entry_price"].as_f64()?,
                 position["entry_fees"].as_f64().unwrap_or_default(),
-                position["last_trade_timestamp"].as_u64().unwrap_or_default(),
+                position["last_trade_timestamp"]
+                    .as_u64()
+                    .unwrap_or_default(),
             ))
         })
         .filter(|(_, quantity, average_entry_price, entry_fees, _)| {
             quantity.is_finite() && average_entry_price.is_finite() && entry_fees.is_finite()
         })
-        .map(|(symbol, quantity, average_entry_price, entry_fees, last_trade_timestamp)| {
-            (symbol, (quantity, average_entry_price, entry_fees, last_trade_timestamp))
-        })
+        .map(
+            |(symbol, quantity, average_entry_price, entry_fees, last_trade_timestamp)| {
+                (
+                    symbol,
+                    (
+                        quantity,
+                        average_entry_price,
+                        entry_fees,
+                        last_trade_timestamp,
+                    ),
+                )
+            },
+        )
         .collect::<BTreeMap<_, _>>();
 
     let mut settings = state.settings.lock().await;
@@ -121,7 +137,9 @@ async fn reconcile_auto_positions_with_ledger(
             }
             continue;
         }
-        let Some((quantity, average_entry_price, entry_fees, last_trade_timestamp)) = ledger_positions.get(symbol) else {
+        let Some((quantity, average_entry_price, entry_fees, last_trade_timestamp)) =
+            ledger_positions.get(symbol)
+        else {
             continue;
         };
         let quantity_changed = (position.quantity - quantity).abs() > 1e-12;
@@ -153,40 +171,55 @@ async fn reconcile_auto_positions_with_ledger(
     }
 
     for symbol in &flat_symbols {
-        if settings.strategy_positions.remove(symbol).is_some() { changed = true; }
+        if settings.strategy_positions.remove(symbol).is_some() {
+            changed = true;
+        }
     }
 
     // Preserve independent strategy lots while matching their combined size to the authoritative ledger.
-    for (symbol, (ledger_quantity, ledger_average_price, ledger_fees, last_trade_timestamp)) in &ledger_positions {
+    for (symbol, (ledger_quantity, ledger_average_price, ledger_fees, last_trade_timestamp)) in
+        &ledger_positions
+    {
         // The position manager ledger is authoritative. AutoTrader settings may
         // have been reset or may predate this position, so recreate the missing
         // aggregate before rebuilding strategy lots.
-        let aggregate = settings.positions.entry(symbol.clone()).or_insert_with(|| {
-            changed = true;
-            let mut position = TraderPosition {
-                quantity: *ledger_quantity,
-                average_entry_price: *ledger_average_price,
-                entry_fees: ledger_fees.abs(),
-                entries: 1,
-                entry_timestamp_ms: *last_trade_timestamp,
-                strategy: Some("unattributed".into()),
-                ..TraderPosition::default()
-            };
-            position.trade_id = position.entry_decision_id.clone();
-            position
-        }).clone();
+        let aggregate = settings
+            .positions
+            .entry(symbol.clone())
+            .or_insert_with(|| {
+                changed = true;
+                let mut position = TraderPosition {
+                    quantity: *ledger_quantity,
+                    average_entry_price: *ledger_average_price,
+                    entry_fees: ledger_fees.abs(),
+                    entries: 1,
+                    entry_timestamp_ms: *last_trade_timestamp,
+                    strategy: Some("unattributed".into()),
+                    ..TraderPosition::default()
+                };
+                position.trade_id = position.entry_decision_id.clone();
+                position
+            })
+            .clone();
         let aggregate_quantity = aggregate.quantity;
-        if aggregate_quantity.abs() <= 1e-12 { continue; }
+        if aggregate_quantity.abs() <= 1e-12 {
+            continue;
+        }
         if let Some(lots) = settings.strategy_positions.get_mut(symbol) {
             let lot_quantity = lots.values().map(|lot| lot.quantity).sum::<f64>();
-            let same_direction = lot_quantity.abs() > 1e-12 && lot_quantity.signum() == ledger_quantity.signum();
+            let same_direction =
+                lot_quantity.abs() > 1e-12 && lot_quantity.signum() == ledger_quantity.signum();
             if same_direction && (lot_quantity - ledger_quantity).abs() > 1e-12 {
                 let scale = ledger_quantity.abs() / lot_quantity.abs();
                 let fee_total = lots.values().map(|lot| lot.entry_fees).sum::<f64>();
                 for lot in lots.values_mut() {
                     let old_quantity = lot.quantity.abs();
                     lot.quantity *= scale;
-                    lot.entry_fees = if fee_total > 1e-12 { *ledger_fees * (lot.entry_fees / fee_total) } else { *ledger_fees * old_quantity / lot_quantity.abs() };
+                    lot.entry_fees = if fee_total > 1e-12 {
+                        *ledger_fees * (lot.entry_fees / fee_total)
+                    } else {
+                        *ledger_fees * old_quantity / lot_quantity.abs()
+                    };
                     lot.protective_stops.clear();
                 }
                 changed = true;
@@ -208,7 +241,10 @@ async fn reconcile_auto_positions_with_ledger(
                 *ledger_fees,
                 *last_trade_timestamp,
             );
-            settings.strategy_positions.entry(symbol.clone()).or_default()
+            settings
+                .strategy_positions
+                .entry(symbol.clone())
+                .or_default()
                 .insert("unattributed".into(), restored);
             changed = true;
         }
@@ -294,4 +330,3 @@ mod reconstructed_position_tests {
         assert_eq!(aggregate.realized_pnl, account_realized_pnl);
     }
 }
-

@@ -83,16 +83,25 @@ pub(super) fn passive_retest_source_expiry_ms(order: &TraderOrder) -> Option<u64
         && source_mark["symbol"] == order.symbol
         && source_mark["source_system"] == "paper_exchange.market_data_cache"
         && source_mark["source_record_id"]
-            == format!("paper-book:v1:{source_epoch}:{}:{source_cursor}", order.symbol)
+            == format!(
+                "paper-book:v1:{source_epoch}:{}:{source_cursor}",
+                order.symbol
+            )
         && source_mark["quote_timestamp_ms"].as_u64().is_some()
-        && revalidation["source_level"].as_f64().is_some_and(|value| value.is_finite() && value > 0.0)
-        && revalidation["sweep_extreme"].as_f64().is_some_and(|value| value.is_finite() && value > 0.0)
-        && revalidation["atr_at_sweep"].as_f64().is_some_and(|value| value.is_finite() && value > 0.0)
+        && revalidation["source_level"]
+            .as_f64()
+            .is_some_and(|value| value.is_finite() && value > 0.0)
+        && revalidation["sweep_extreme"]
+            .as_f64()
+            .is_some_and(|value| value.is_finite() && value > 0.0)
+        && revalidation["atr_at_sweep"]
+            .as_f64()
+            .is_some_and(|value| value.is_finite() && value > 0.0)
         && source_limit_price.is_finite()
         && source_limit_price > 0.0
         && body["limit_price"].as_f64() == Some(source_limit_price)
         && body["expires_at"].as_u64() == Some(expiry_ms))
-        .then_some(expiry_ms)
+    .then_some(expiry_ms)
 }
 
 fn passive_retest_order_expiry_cancel_reason(order: &TraderOrder, now_ms: u64) -> Option<String> {
@@ -266,8 +275,7 @@ fn authoritative_maker_entry_fill_response(
     let settled_fee_is_exact = settlement.is_some_and(|evidence| {
         evidence["validation_status"].as_str() == Some("verified")
             && settlement_lookup.is_some_and(|lookup| {
-                lookup["match_ledger_epoch"].as_str()
-                    == fill.paper_exchange_source_epoch.as_deref()
+                lookup["match_ledger_epoch"].as_str() == fill.paper_exchange_source_epoch.as_deref()
                     && lookup["entry"]["execution_id"].as_str()
                         == fill.paper_exchange_execution_id.as_deref()
                     && lookup["entry"]["execution_status"].as_str() == Some("matched")
@@ -275,11 +283,18 @@ fn authoritative_maker_entry_fill_response(
             })
             && settlement_receipt.is_some_and(|receipt| {
                 receipt["source_system"].as_str() == Some("paper_exchange_simulator")
-                    && receipt["source_epoch"].as_str().is_some_and(|value| !value.trim().is_empty())
+                    && receipt["source_epoch"]
+                        .as_str()
+                        .is_some_and(|value| !value.trim().is_empty())
                     && receipt["provider_cursor"].as_u64() == fill.paper_exchange_source_cursor
-                    && receipt["source_record_id"].as_str() == fill.paper_exchange_execution_id.as_deref()
-                    && receipt["local_cursor"].as_u64().is_some_and(|value| value > 0)
-                    && receipt["source_timestamp_utc_ms"].as_u64().is_some_and(|value| value > 0)
+                    && receipt["source_record_id"].as_str()
+                        == fill.paper_exchange_execution_id.as_deref()
+                    && receipt["local_cursor"]
+                        .as_u64()
+                        .is_some_and(|value| value > 0)
+                    && receipt["source_timestamp_utc_ms"]
+                        .as_u64()
+                        .is_some_and(|value| value > 0)
             })
             && settlement_event.is_some_and(|event| {
                 event["event_type"].as_str() == Some("settled_execution")
@@ -291,14 +306,24 @@ fn authoritative_maker_entry_fill_response(
                     && amount_matches(event["price"].as_f64(), fill.execution_price)
                     && amount_matches(event["fee"].as_f64(), fill.fee)
                     && event["fee_currency"].as_str() == fill.fee_currency.as_deref()
-                    && event["fee_schedule_id"].as_str() == fill.paper_exchange_fee_schedule_id.as_deref()
-                    && event["fee_schedule_version"].as_str() == fill.paper_exchange_fee_schedule_version.as_deref()
+                    && event["fee_schedule_id"].as_str()
+                        == fill.paper_exchange_fee_schedule_id.as_deref()
+                    && event["fee_schedule_version"].as_str()
+                        == fill.paper_exchange_fee_schedule_version.as_deref()
             })
             && fee_schedule_receipt.is_some_and(|receipt| {
-                receipt["source_epoch"].as_str().is_some_and(|value| !value.trim().is_empty())
-                    && receipt["provider_cursor"].as_u64().is_some_and(|value| value > 0)
-                    && receipt["source_record_id"].as_str().is_some_and(|value| !value.trim().is_empty())
-                    && receipt["local_cursor"].as_u64().is_some_and(|value| value > 0)
+                receipt["source_epoch"]
+                    .as_str()
+                    .is_some_and(|value| !value.trim().is_empty())
+                    && receipt["provider_cursor"]
+                        .as_u64()
+                        .is_some_and(|value| value > 0)
+                    && receipt["source_record_id"]
+                        .as_str()
+                        .is_some_and(|value| !value.trim().is_empty())
+                    && receipt["local_cursor"]
+                        .as_u64()
+                        .is_some_and(|value| value > 0)
             })
             && fee_schedule_receipt.and_then(|receipt| receipt.get("event")) == Some(fee_schedule)
     });
@@ -487,10 +512,15 @@ fn maker_fill_exit_parameter_provenance(
         || identity.episode_id == snapshot.episode_id.as_deref().unwrap_or_default(),
         |assignment| {
             identity.entry_policy == "exploratory"
-                && identity.structure_attribution.as_ref().is_some_and(|attribution| {
-                    attribution.opportunity_cluster_id
-                        == assignment["opportunity_cluster_id"].as_str().unwrap_or_default()
-                })
+                && identity
+                    .structure_attribution
+                    .as_ref()
+                    .is_some_and(|attribution| {
+                        attribution.opportunity_cluster_id
+                            == assignment["opportunity_cluster_id"]
+                                .as_str()
+                                .unwrap_or_default()
+                    })
                 && assignment["comparison_id"].as_str().is_some()
                 && assignment["arm_id"].as_str().is_some()
         },
@@ -513,8 +543,7 @@ fn maker_fill_exit_parameter_provenance(
     if (decision["learning_profile_id"].as_str() != Some(profile_id)
         || decision["learning_profile_version"].as_u64() != Some(profile_version))
         && (!scout_assignment_present
-            || decision["scout_execution_assignment"]["profile_id"].as_str()
-                != Some(profile_id)
+            || decision["scout_execution_assignment"]["profile_id"].as_str() != Some(profile_id)
             || decision["scout_execution_assignment"]["profile_version"].as_u64()
                 != Some(profile_version))
     {
@@ -601,6 +630,19 @@ fn apply_maker_entry_fill_evidence(
     }
 }
 
+fn inactive_maker_order_failure_reason(existing: Option<&str>, expired: bool) -> String {
+    if let Some(reason) =
+        existing.filter(|reason| reason.starts_with("revalidation_cancel_requested:"))
+    {
+        return reason.to_owned();
+    }
+    if expired {
+        "expired_without_full_fill".to_owned()
+    } else {
+        "removed_before_expiry".to_owned()
+    }
+}
+
 async fn reconcile_maker_fills(
     endpoint: &str,
     state: &AutoTraderState,
@@ -650,7 +692,10 @@ async fn reconcile_maker_fills(
             .filter(|order| {
                 order.purpose == "signal"
                     && is_maker_execution_order_type(&order.order_type)
-                    && matches!(order.status.as_str(), "accepted" | "resting" | "partially_filled")
+                    && matches!(
+                        order.status.as_str(),
+                        "accepted" | "resting" | "partially_filled"
+                    )
                     && order.failure_reason.is_none()
                     && order
                         .execution_order_id
@@ -802,9 +847,10 @@ async fn reconcile_maker_fills(
                 take_profit_percent,
             );
             if let Some(decision_id) = order.decision_id.as_deref() {
-                if let Some(position) = strategy_positions.get_mut(&order.symbol).and_then(|lots| {
-                    lots.get_mut(&arm_position_key)
-                }) {
+                if let Some(position) = strategy_positions
+                    .get_mut(&order.symbol)
+                    .and_then(|lots| lots.get_mut(&arm_position_key))
+                {
                     attach_maker_fill_exit_parameter_provenance(
                         position,
                         decision_id,
@@ -813,9 +859,10 @@ async fn reconcile_maker_fills(
                 }
             }
             if order.exploratory && order.purpose == "signal" {
-                if let Some(position) = strategy_positions.get_mut(&order.symbol).and_then(|lots| {
-                    lots.get_mut(&arm_position_key)
-                }) {
+                if let Some(position) = strategy_positions
+                    .get_mut(&order.symbol)
+                    .and_then(|lots| lots.get_mut(&arm_position_key))
+                {
                     position.exploratory = true;
                 }
                 if let Some(position) = positions.get_mut(&order.symbol) {
@@ -837,10 +884,9 @@ async fn reconcile_maker_fills(
                     if let Some(position) = positions.get_mut(&order.symbol) {
                         attach_maker_fill_lifecycle_identity(position, decision_id, identity);
                     }
-                    if let Some(position) =
-                        strategy_positions.get_mut(&order.symbol).and_then(|lots| {
-                            lots.get_mut(&arm_position_key)
-                        })
+                    if let Some(position) = strategy_positions
+                        .get_mut(&order.symbol)
+                        .and_then(|lots| lots.get_mut(&arm_position_key))
                     {
                         attach_maker_fill_lifecycle_identity(position, decision_id, identity);
                     }
@@ -850,10 +896,9 @@ async fn reconcile_maker_fills(
                     if let Some(position) = positions.get_mut(&order.symbol) {
                         apply_maker_entry_fill_evidence(position, evidence.as_ref());
                     }
-                    if let Some(position) =
-                        strategy_positions.get_mut(&order.symbol).and_then(|lots| {
-                            lots.get_mut(&arm_position_key)
-                        })
+                    if let Some(position) = strategy_positions
+                        .get_mut(&order.symbol)
+                        .and_then(|lots| lots.get_mut(&arm_position_key))
                     {
                         apply_maker_entry_fill_evidence(position, evidence.as_ref());
                     }
@@ -861,10 +906,9 @@ async fn reconcile_maker_fills(
                     if let Some(position) = positions.get_mut(&order.symbol) {
                         apply_maker_entry_fill_evidence(position, None);
                     }
-                    if let Some(position) =
-                        strategy_positions.get_mut(&order.symbol).and_then(|lots| {
-                            lots.get_mut(&arm_position_key)
-                        })
+                    if let Some(position) = strategy_positions
+                        .get_mut(&order.symbol)
+                        .and_then(|lots| lots.get_mut(&arm_position_key))
                     {
                         apply_maker_entry_fill_evidence(position, None);
                     }
@@ -910,19 +954,17 @@ async fn reconcile_maker_fills(
                 "expired_or_cancelled"
             }
             .into();
-            order.failure_reason = Some(
-                if order.expires_at.is_some_and(|expires| {
-                    expires
-                        <= SystemTime::now()
-                            .duration_since(UNIX_EPOCH)
-                            .unwrap_or_default()
-                            .as_millis() as u64
-                }) {
-                    "expired_without_full_fill".to_owned()
-                } else {
-                    "removed_before_expiry".to_owned()
-                },
-            );
+            let expired = order.expires_at.is_some_and(|expires| {
+                expires
+                    <= SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as u64
+            });
+            order.failure_reason = Some(inactive_maker_order_failure_reason(
+                order.failure_reason.as_deref(),
+                expired,
+            ));
         }
         if fill_updated && order.decision_id.is_some() {
             queue_auto_trader_audit(
@@ -1000,7 +1042,8 @@ async fn reconcile_maker_fills(
     // an inferred no-fill.
     for (execution_order_id, reason) in source_expiry_cancellations {
         let path = format!("/positions/orders/{execution_order_id}");
-        let response = crate::service_rpc::position_request("DELETE", &path, None)
+        let response = state
+            .position_management_request("DELETE", &path, None)
             .await
             .map_err(|error| {
                 (
@@ -1020,7 +1063,10 @@ async fn reconcile_maker_fills(
         let mut settings = state.settings.lock().await;
         if let Some(order) = settings.orders.iter_mut().find(|order| {
             order.execution_order_id.as_deref() == Some(execution_order_id.as_str())
-                && matches!(order.status.as_str(), "accepted" | "resting" | "partially_filled")
+                && matches!(
+                    order.status.as_str(),
+                    "accepted" | "resting" | "partially_filled"
+                )
                 && order.failure_reason.is_none()
         }) {
             order.failure_reason = Some(format!("passive_source_expiry_cancel_requested:{reason}"));
@@ -1035,6 +1081,34 @@ async fn reconcile_maker_fills(
 #[cfg(test)]
 mod maker_reconciliation_tests {
     use super::*;
+
+    #[test]
+    fn inactive_order_preserves_exact_revalidation_cancellation_intent() {
+        let reason = "revalidation_cancel_requested: REV-SFP source cluster invalidated";
+
+        assert_eq!(
+            inactive_maker_order_failure_reason(Some(reason), false),
+            reason
+        );
+        assert_eq!(
+            inactive_maker_order_failure_reason(Some(reason), true),
+            reason,
+            "the durable cancellation reason remains authoritative after restart even past expiry"
+        );
+        assert_eq!(
+            inactive_maker_order_failure_reason(None, false),
+            "removed_before_expiry"
+        );
+        assert_eq!(
+            inactive_maker_order_failure_reason(None, true),
+            "expired_without_full_fill"
+        );
+        assert_eq!(
+            inactive_maker_order_failure_reason(Some("other prior reason"), false),
+            "removed_before_expiry",
+            "unrelated inactive-order reason mapping is unchanged"
+        );
+    }
 
     fn test_lifecycle_identity() -> CanonicalLifecycleIdentity {
         CanonicalLifecycleIdentity {
@@ -1251,17 +1325,28 @@ mod maker_reconciliation_tests {
             .is_some_and(|reason| reason.contains("not_enforced_by_pm_order")));
 
         order.expires_at = Some(2_000);
-        assert_eq!(passive_retest_order_expiry_cancel_reason(&order, 1_999), None);
+        assert_eq!(
+            passive_retest_order_expiry_cancel_reason(&order, 1_999),
+            None
+        );
         assert_eq!(
             passive_retest_order_expiry_cancel_reason(&order, 2_000).as_deref(),
             Some("passive_source_expired")
         );
 
-        order.revalidation_snapshot.as_mut().unwrap().submission_request
-            .as_mut().unwrap().body["scout_passive_entry_revalidation"]["decision_mark"] =
-            serde_json::Value::Null;
+        order
+            .revalidation_snapshot
+            .as_mut()
+            .unwrap()
+            .submission_request
+            .as_mut()
+            .unwrap()
+            .body["scout_passive_entry_revalidation"]["decision_mark"] = serde_json::Value::Null;
         assert_eq!(passive_retest_source_expiry_ms(&order), None);
-        assert_eq!(passive_retest_order_expiry_cancel_reason(&order, 2_500), None);
+        assert_eq!(
+            passive_retest_order_expiry_cancel_reason(&order, 2_500),
+            None
+        );
     }
 
     #[test]

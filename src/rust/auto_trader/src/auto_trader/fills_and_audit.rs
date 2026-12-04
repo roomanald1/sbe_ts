@@ -3347,3 +3347,199 @@ mod strategy_lot_pnl_tests {
         assert_eq!(restored.positions["BTC-USDT"].quantity, 1.0);
     }
 }
+
+#[cfg(test)]
+mod audit_retry_tests {
+    use super::*;
+    use rsocket_rust::prelude::*;
+    use rsocket_rust_transport_websocket::WebsocketServerTransport;
+    use std::sync::{Arc, Mutex};
+
+    struct InsightsEndpointGuard(Option<String>);
+
+    impl InsightsEndpointGuard {
+        fn set(endpoint: String) -> Self {
+            let previous = std::env::var("INSIGHTS_BROWSER_RSOCKET_URL").ok();
+            unsafe { std::env::set_var("INSIGHTS_BROWSER_RSOCKET_URL", endpoint) };
+            Self(previous)
+        }
+    }
+
+    impl Drop for InsightsEndpointGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(previous) => unsafe {
+                    std::env::set_var("INSIGHTS_BROWSER_RSOCKET_URL", previous)
+                },
+                None => unsafe { std::env::remove_var("INSIGHTS_BROWSER_RSOCKET_URL") },
+            }
+        }
+    }
+
+    struct RetryResponder {
+        requests: Arc<Mutex<Vec<crate::service_rpc::RpcRequest>>>,
+    }
+
+    #[rsocket_rust::async_trait]
+    impl RSocket for RetryResponder {
+        async fn metadata_push(&self, _request: Payload) -> rsocket_rust::Result<()> {
+            anyhow::bail!("unsupported")
+        }
+
+        async fn fire_and_forget(&self, _request: Payload) -> rsocket_rust::Result<()> {
+            anyhow::bail!("unsupported")
+        }
+
+        async fn request_response(
+            &self,
+            payload: Payload,
+        ) -> rsocket_rust::Result<Option<Payload>> {
+            let request: crate::service_rpc::RpcRequest =
+                serde_json::from_slice(payload.data().unwrap())?;
+            let mut requests = self.requests.lock().unwrap();
+            requests.push(request);
+            let status = if requests.len() == 1 { 503 } else { 202 };
+            let response = crate::service_rpc::RpcResponse {
+                status,
+                body: serde_json::json!({"accepted": status == 202}),
+                headers: Default::default(),
+            };
+            Ok(Some(
+                Payload::builder()
+                    .set_data(serde_json::to_vec(&response).unwrap())
+                    .build(),
+            ))
+        }
+
+        fn request_stream(&self, _request: Payload) -> Flux<rsocket_rust::Result<Payload>> {
+            Box::pin(futures_util::stream::empty())
+        }
+
+        fn request_channel(
+            &self,
+            _requests: Flux<rsocket_rust::Result<Payload>>,
+        ) -> Flux<rsocket_rust::Result<Payload>> {
+            Box::pin(futures_util::stream::empty())
+        }
+    }
+
+    #[tokio::test]
+    async fn failed_insights_audit_request_retries_same_event_without_reopening_entries() {
+        let _environment = service_endpoint_environment_lock();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let responder_requests = Arc::clone(&requests);
+        let server = RSocketFactory::receive()
+            .transport(WebsocketServerTransport::from(address.to_string()))
+            .acceptor(Box::new(move |_, _| {
+                Ok(Box::new(RetryResponder {
+                    requests: Arc::clone(&responder_requests),
+                }))
+            }))
+            .serve();
+        let server_task = tokio::spawn(server);
+        let _endpoint = InsightsEndpointGuard::set(format!("ws://{address}"));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let payload = serde_json::json!({
+            "decision_id": "decision:v1:audit-retry-once",
+            "stage": "decision",
+            "timestamp": 1_800_000_000_000_u64,
+            "symbol": "BTC-USDT",
+            "decision": {"status": "held"}
+        });
+        let audit_health = AtomicU64::new(1);
+        store_execution_audit_until_saved(&payload, &audit_health, 1).await;
+
+        let attempts = requests.lock().unwrap().clone();
+        assert_eq!(attempts.len(), 2, "one failed write is retried once");
+        assert_eq!(
+            attempts[0], attempts[1],
+            "retry preserves exact audit identity and body"
+        );
+        assert_eq!(attempts[0].method, "POST");
+        assert_eq!(attempts[0].path, "/signals/auto-trader-audit");
+        assert_eq!(attempts[0].body.as_ref(), Some(&payload));
+        assert_eq!(audit_health.load(Ordering::Relaxed) & 1, 0);
+
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn sustained_execution_audit_saturation_is_bounded_and_loss_remains_accounted_after_drain()
+     {
+        const QUEUE_CAPACITY: usize = 2;
+        const QUEUE_MAX_BYTES: usize = 4_096;
+        const OVERFLOW_EVENTS: u64 = 24;
+        const HOUR_MS: u64 = 60 * 60 * 1_000;
+        let now_ms = 10 * 24 * HOUR_MS;
+        let queue = AuditQueue::new_at(QUEUE_CAPACITY, QUEUE_MAX_BYTES, now_ms - 2 * HOUR_MS);
+        let event = |id: &str, timestamp_ms: u64| {
+            serde_json::json!({
+                "decision_id": id,
+                "stage": "exit_fill",
+                "status": "filled",
+                "timestamp": timestamp_ms,
+                "symbol": "BTC-USDT",
+                "trade_id": id,
+                "detail": "execution audit fixture"
+            })
+        };
+
+        let first = event("execution:bounded:first", now_ms - 1_000);
+        let second = event("execution:bounded:second", now_ms - 900);
+        assert_eq!(
+            queue.enqueue_at(first.clone(), now_ms - 1_000),
+            AuditEnqueueResult::Queued
+        );
+        assert_eq!(
+            queue.enqueue_at(second.clone(), now_ms - 900),
+            AuditEnqueueResult::Queued
+        );
+        assert_eq!(queue.depth(), QUEUE_CAPACITY);
+
+        for index in 0..OVERFLOW_EVENTS {
+            assert_eq!(
+                queue.enqueue_at(
+                    event(
+                        &format!("execution:bounded:dropped:{index}"),
+                        now_ms - 800 + index,
+                    ),
+                    now_ms - 800 + index,
+                ),
+                AuditEnqueueResult::Dropped,
+                "critical execution audit {index} must not evict queued records"
+            );
+            assert_eq!(queue.depth(), QUEUE_CAPACITY);
+            assert!(queue.estimated_bytes() <= QUEUE_MAX_BYTES);
+        }
+
+        let saturated = queue.loss_watermark(now_ms);
+        assert_eq!(queue.dropped.load(Ordering::Relaxed), OVERFLOW_EVENTS);
+        assert_eq!(saturated.one_hour.dropped_events, OVERFLOW_EVENTS);
+        assert!(saturated.one_hour.complete);
+
+        assert_eq!(queue.recv().await, first);
+        let recovered = event("execution:bounded:after-drain", now_ms);
+        assert_eq!(
+            queue.enqueue_at(recovered.clone(), now_ms),
+            AuditEnqueueResult::Queued,
+            "draining frees bounded capacity for subsequent durable work"
+        );
+        assert_eq!(queue.depth(), QUEUE_CAPACITY);
+        assert!(queue.estimated_bytes() <= QUEUE_MAX_BYTES);
+        assert_eq!(queue.recv().await, second);
+        assert_eq!(queue.recv().await, recovered);
+        assert_eq!(queue.depth(), 0);
+
+        let recovered_watermark = queue.loss_watermark(now_ms);
+        assert_eq!(
+            recovered_watermark.one_hour.dropped_events, OVERFLOW_EVENTS,
+            "successful drain/re-admission must not erase explicit loss history"
+        );
+        assert!(recovered_watermark.one_hour.complete);
+    }
+}

@@ -1,4 +1,18 @@
 async fn run_position_maintenance(state: &AutoTraderState) -> Result<(), (StatusCode, String)> {
+    #[cfg(test)]
+    let position_rsocket_url = state
+        .position_management_endpoint_for_test()
+        .map(str::to_owned);
+    #[cfg(test)]
+    let position_rsocket_url = position_rsocket_url
+        .or_else(|| std::env::var("POSITION_MANAGEMENT_RSOCKET_URL").ok())
+        .ok_or_else(|| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                "POSITION_MANAGEMENT_RSOCKET_URL is required".to_owned(),
+            )
+        })?;
+    #[cfg(not(test))]
     let position_rsocket_url = std::env::var("POSITION_MANAGEMENT_RSOCKET_URL")
         .map_err(|error| (StatusCode::SERVICE_UNAVAILABLE, error.to_string()))?;
     recover_submitting_entry_orders(state).await;
@@ -332,7 +346,8 @@ async fn revalidate_resting_signal_orders(
 
     for (execution_order_id, reason) in invalidated {
         let path = format!("/positions/orders/{execution_order_id}");
-        let response = crate::service_rpc::position_request("DELETE", &path, None)
+        let response = state
+            .position_management_request("DELETE", &path, None)
             .await
             .map_err(|error| {
                 (
@@ -685,13 +700,16 @@ struct LedgerRealizedPnl {
     realized_pnl_all_time_usd: Option<f64>,
 }
 
-async fn fetch_ledger_realized_pnl() -> Result<LedgerRealizedPnl, (StatusCode, String)> {
-    let value = crate::service_rpc::position_get(&format!(
-        "/positions/realized-pnl?source=auto&since_ms={}",
-        utc_day_start_ms()
-    ))
-    .await
-    .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+async fn fetch_ledger_realized_pnl(
+    state: &AutoTraderState,
+) -> Result<LedgerRealizedPnl, (StatusCode, String)> {
+    let value = state
+        .position_management_get(&format!(
+            "/positions/realized-pnl?source=auto&since_ms={}",
+            utc_day_start_ms()
+        ))
+        .await
+        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
     serde_json::from_value(value).map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))
 }
 
@@ -705,7 +723,7 @@ struct SourcePositionRecord {
 }
 
 async fn sync_auto_positions(state: &AutoTraderState) -> Result<(), (StatusCode, String)> {
-    let ledger_pnl = fetch_ledger_realized_pnl().await?;
+    let ledger_pnl = fetch_ledger_realized_pnl(state).await?;
     let rates = state.settings.lock().await.usd_rates.clone();
     let realized_all_time_usd = match ledger_pnl.realized_pnl_all_time_usd {
         Some(value) => value,
@@ -733,7 +751,8 @@ async fn sync_auto_positions(state: &AutoTraderState) -> Result<(), (StatusCode,
             ));
         }
     };
-    let positions = crate::service_rpc::position_get("/positions?source=auto")
+    let positions = state
+        .position_management_get("/positions?source=auto")
         .await
         .map_err(|error| {
             (
@@ -958,11 +977,12 @@ async fn sync_auto_positions(state: &AutoTraderState) -> Result<(), (StatusCode,
         payload["realized_pnl"] = serde_json::json!(realized_pnl);
         payload["duration_ms"] =
             serde_json::json!((entry_timestamp > 0).then_some(now.saturating_sub(entry_timestamp)));
-        let trades = crate::service_rpc::position_get(&format!(
-            "/positions/trades?symbol={symbol}&source=auto&since_ms={entry_timestamp}"
-        ))
-        .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+        let trades = state
+            .position_management_get(&format!(
+                "/positions/trades?symbol={symbol}&source=auto&since_ms={entry_timestamp}"
+            ))
+            .await
+            .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
         let close_side = if payload["entry_position_side"].as_str() == Some("long") {
             "sell"
         } else {
@@ -1091,7 +1111,8 @@ async fn sync_auto_positions(state: &AutoTraderState) -> Result<(), (StatusCode,
 async fn reconcile_inactive_execution_orders(
     state: &AutoTraderState,
 ) -> Result<(), (StatusCode, String)> {
-    let response = crate::service_rpc::position_get("/positions/orders")
+    let response = state
+        .position_management_get("/positions/orders")
         .await
         .map_err(|error| {
             (
@@ -1645,5 +1666,207 @@ mod submitting_entry_recovery_contract_tests {
             .unwrap()
             .remove("client_order_id");
         assert!(!super::persisted_entry_request_is_replayable(&missing_key));
+    }
+}
+
+#[cfg(test)]
+mod degraded_audit_protection_worker_tests {
+    use super::*;
+    use rsocket_rust::prelude::*;
+    use rsocket_rust_transport_websocket::WebsocketServerTransport;
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Clone)]
+    struct PositionMaintenanceFixture {
+        requests: Arc<Mutex<Vec<crate::service_rpc::RpcRequest>>>,
+    }
+
+    #[rsocket_rust::async_trait]
+    impl RSocket for PositionMaintenanceFixture {
+        async fn metadata_push(&self, _: Payload) -> anyhow::Result<()> {
+            anyhow::bail!("unsupported")
+        }
+
+        async fn fire_and_forget(&self, _: Payload) -> anyhow::Result<()> {
+            anyhow::bail!("unsupported")
+        }
+
+        async fn request_response(&self, payload: Payload) -> anyhow::Result<Option<Payload>> {
+            let request: crate::service_rpc::RpcRequest =
+                serde_json::from_slice(payload.data().unwrap())?;
+            self.requests.lock().unwrap().push(request.clone());
+            let body = match request.path.split('?').next().unwrap_or_default() {
+                "/positions/realized-pnl" => serde_json::json!({
+                    "realized_pnl_by_quote": {},
+                    "realized_pnl_usd": 0.0,
+                    "realized_pnl_by_parent_order": {},
+                    "realized_pnl_by_barrier_created_at": {},
+                    "realized_pnl_all_time_by_quote": {},
+                    "realized_pnl_all_time_usd": 0.0
+                }),
+                "/positions" => serde_json::json!({"positions": [{
+                    "symbol": "BTC-USDT",
+                    "quantity": 1.0,
+                    "average_entry_price": 100.0,
+                    "realized_pnl": 0.0,
+                    "entry_fees": 0.0,
+                    "last_trade_timestamp": 1_800_000_000_000_u64
+                }]}),
+                "/positions/barriers" => serde_json::json!([{
+                    "id": "protective-barrier-1",
+                    "symbol": "BTC-USDT",
+                    "source": "auto",
+                    "status": "armed",
+                    "side": "sell",
+                    "quantity": 1.0,
+                    "filled_quantity": 0.0,
+                    "trigger_price": 90.0,
+                    "created_at": 1_800_000_000_000_u64,
+                    "client_order_id": "auto-stop-protective-barrier-1",
+                    "parent_order_id": "auto-stop-protective-barrier-1",
+                    "trigger_adjustments": []
+                }]),
+                "/positions/trades" => serde_json::json!({"trades": []}),
+                "/internal/market-mark" => serde_json::Value::Null,
+                unexpected => anyhow::bail!("unexpected PM request path: {unexpected}"),
+            };
+            let response = crate::service_rpc::RpcResponse {
+                status: 200,
+                body,
+                headers: Default::default(),
+            };
+            Ok(Some(
+                Payload::builder()
+                    .set_data(serde_json::to_vec(&response)?)
+                    .build(),
+            ))
+        }
+
+        fn request_stream(&self, _: Payload) -> Flux<anyhow::Result<Payload>> {
+            Box::pin(futures_util::stream::empty())
+        }
+
+        fn request_channel(
+            &self,
+            _: Flux<anyhow::Result<Payload>>,
+        ) -> Flux<anyhow::Result<Payload>> {
+            Box::pin(futures_util::stream::empty())
+        }
+    }
+
+    struct PaperEndpointGuard(Option<std::ffi::OsString>);
+
+    impl PaperEndpointGuard {
+        fn set(endpoint: &str) -> Self {
+            let previous = std::env::var_os("PAPER_EXCHANGE_RSOCKET_URL");
+            unsafe { std::env::set_var("PAPER_EXCHANGE_RSOCKET_URL", endpoint) };
+            Self(previous)
+        }
+    }
+
+    impl Drop for PaperEndpointGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(previous) => unsafe {
+                    std::env::set_var("PAPER_EXCHANGE_RSOCKET_URL", previous)
+                },
+                None => unsafe { std::env::remove_var("PAPER_EXCHANGE_RSOCKET_URL") },
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn degraded_audit_health_does_not_skip_pm_protective_barrier_reconciliation() {
+        let _environment = service_endpoint_environment_lock();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let responder = PositionMaintenanceFixture {
+            requests: Arc::clone(&requests),
+        };
+        let server = RSocketFactory::receive()
+            .transport(WebsocketServerTransport::from(address.to_string()))
+            .acceptor(Box::new(move |_, _| Ok(Box::new(responder.clone()))))
+            .serve();
+        let server_task = tokio::spawn(server);
+
+        let paper_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let paper_address = paper_listener.local_addr().unwrap();
+        drop(paper_listener);
+        let paper_requests = Arc::new(Mutex::new(Vec::new()));
+        let paper_responder = PositionMaintenanceFixture {
+            requests: Arc::clone(&paper_requests),
+        };
+        let paper_server = RSocketFactory::receive()
+            .transport(WebsocketServerTransport::from(paper_address.to_string()))
+            .acceptor(Box::new(move |_, _| Ok(Box::new(paper_responder.clone()))))
+            .serve();
+        let paper_server_task = tokio::spawn(paper_server);
+        let _paper_endpoint = PaperEndpointGuard::set(&format!("ws://{paper_address}"));
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let mut settings = Settings::default();
+        let mut position = TraderPosition {
+            quantity: 1.0,
+            average_entry_price: 100.0,
+            entry_timestamp_ms: 1_800_000_000_000,
+            stop_loss_percent: Some(10.0),
+            strategy: Some("live-momentum".into()),
+            ..TraderPosition::default()
+        };
+        position.protective_stops.push(ProtectiveStop {
+            barrier_id: "protective-barrier-1".into(),
+            strategy: "live-momentum".into(),
+            order_timestamp: 1_800_000_000_000,
+            quantity: 1.0,
+            ..ProtectiveStop::default()
+        });
+        settings
+            .positions
+            .insert("BTC-USDT".into(), position.clone());
+        settings.strategy_positions.insert(
+            "BTC-USDT".into(),
+            BTreeMap::from([("live-momentum".into(), position)]),
+        );
+        let mut state = strategy_cleanup_integration_tests::test_state(settings);
+        state.set_position_management_endpoint_for_test(format!("ws://{address}"));
+        state.audit_health.store(0, Ordering::Relaxed);
+        state.audit_failure_latched.store(true, Ordering::Relaxed);
+
+        run_position_maintenance(&state)
+            .await
+            .expect("protective maintenance remains independent of degraded audit persistence");
+
+        let requests = requests.lock().unwrap();
+        assert!(requests
+            .iter()
+            .any(|request| { request.method == "GET" && request.path == "/positions/barriers" }));
+        assert!(requests.iter().any(|request| {
+            request.method == "GET" && request.path == "/positions/trades?source=auto"
+        }));
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|request| request.path == "/positions/barriers")
+                .count(),
+            2,
+            "worker sync and protective coverage both reconcile durable PM barriers"
+        );
+        assert!(paper_requests
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|request| { request.path == "/internal/market-mark?symbol=BTC-USDT" }));
+        let settings = state.settings.lock().await;
+        assert_eq!(
+            settings.strategy_positions["BTC-USDT"]["live-momentum"].protective_stops[0].barrier_id,
+            "protective-barrier-1",
+            "the real armed PM barrier remains represented in local protective state"
+        );
+        assert_eq!(state.audit_health.load(Ordering::Relaxed), 0);
+        assert!(state.audit_failure_latched.load(Ordering::Relaxed));
+        server_task.abort();
+        paper_server_task.abort();
     }
 }

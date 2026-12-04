@@ -1133,6 +1133,153 @@ async fn wait_for_safe_pair_book(
     }
 }
 
+async fn latest_fresh_executable_quote_sample(
+    state: &AutoTraderState,
+    symbol: &str,
+) -> Option<serde_json::Value> {
+    let path = state
+        .paper_exchange_get(&format!(
+            "/internal/market-quote-path?symbol={symbol}&limit=20"
+        ))
+        .await
+        .ok()?;
+    let epoch = path["source_epoch"].as_str()?;
+    let sample = path["samples"].as_array()?.last()?.clone();
+    let cursor = sample["source_cursor"].as_u64()?;
+    let source_record_id = sample["source_record_id"].as_str()?;
+    let now_ms = current_time_ms();
+    let timestamp_ms = sample["timestamp_ms"].as_u64()?;
+    (path["schema_version"] == 1
+        && path["source_system"] == "feed_handlers.book_stream"
+        && path["persistence_status"] == "volatile_process_epoch"
+        && path["sample_interval_ms"] == 1_000
+        && path["truncated"] == false
+        && path["latest_sample_age_ms"]
+            .as_u64()
+            .is_some_and(|age| age <= 5_000)
+        && cursor > 0
+        && timestamp_ms <= now_ms
+        && now_ms.saturating_sub(timestamp_ms) <= 5_000
+        && source_record_id == format!("paper-book:v1:{epoch}:{symbol}:{cursor}")
+        && sample["bid"]
+            .as_f64()
+            .is_some_and(|bid| bid.is_finite() && bid > 0.0)
+        && sample["ask"].as_f64().is_some_and(|ask| {
+            ask.is_finite() && ask >= sample["bid"].as_f64().unwrap_or_default()
+        }))
+    .then_some(sample)
+}
+
+async fn wait_for_isolated_safe_pair_book(
+    market: &paper_exchange::market_data::MarketData,
+    clock: &AtomicU64,
+    feed_paused: &Arc<std::sync::atomic::AtomicBool>,
+) {
+    let mut last_book = None;
+    let result = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let book = market.book("BTC-USDT");
+            let now_ms = clock.load(Ordering::Acquire);
+            let safe = book.as_ref().is_some_and(|book| {
+                book.bids
+                    .first()
+                    .is_some_and(|level| (level.price - 99.99).abs() < 1e-9)
+                    && book
+                        .asks
+                        .first()
+                        .is_some_and(|level| (level.price - 100.01).abs() < 1e-9)
+                    && book
+                        .source_epoch
+                        .as_deref()
+                        .is_some_and(|epoch| !epoch.is_empty())
+                    && book.source_cursor.is_some_and(|cursor| cursor > 0)
+                    && book
+                        .source_record_id
+                        .as_deref()
+                        .is_some_and(|record| !record.is_empty())
+                    && book.updated_at_ms <= now_ms
+                    && now_ms.saturating_sub(book.updated_at_ms) <= 5_000
+            });
+            last_book = book.as_ref().map(|book| {
+                serde_json::json!({
+                    "bid":book.bids.first().map(|level|level.price),
+                    "ask":book.asks.first().map(|level|level.price),
+                    "source_epoch":book.source_epoch,
+                    "source_cursor":book.source_cursor,
+                    "source_record_id":book.source_record_id,
+                    "updated_at_ms":book.updated_at_ms,
+                    "now_ms":now_ms,
+                })
+            });
+            if safe {
+                feed_paused.store(true, Ordering::Release);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    assert!(
+        result.is_ok(),
+        "isolated Paper MarketData did not publish the exact safe source quote; last_book={last_book:?}"
+    );
+}
+
+async fn start_deterministic_book_feed(
+    clock: Arc<AtomicU64>,
+    initial_timestamp_ms: u64,
+    paused: Arc<std::sync::atomic::AtomicBool>,
+    crossed: Arc<std::sync::atomic::AtomicBool>,
+    exit_quote: Arc<StdMutex<Option<(f64, f64)>>>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("isolated deterministic feed listener binds");
+    let address = listener
+        .local_addr()
+        .expect("isolated feed listener has an address");
+    drop(listener);
+    let endpoint = format!("ws://{address}");
+    let feed = DeterministicBookFeed {
+        clock,
+        initial_timestamp_ms,
+        paused,
+        crossed,
+        exit_quote,
+    };
+    let server = tokio::spawn(async move {
+        RSocketFactory::receive()
+            .transport(WebsocketServerTransport::from(address.to_string()))
+            .acceptor(Box::new(move |_, _| Ok(Box::new(feed.clone()))))
+            .serve()
+            .await
+            .expect("isolated deterministic FeedHandlers boundary serves book events");
+    });
+    (endpoint, server)
+}
+
+async fn start_lifecycle_responder_service(
+    service: LifecycleResponder,
+) -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("isolated lifecycle service listener binds");
+    let address = listener
+        .local_addr()
+        .expect("isolated lifecycle service listener has an address");
+    drop(listener);
+    let endpoint = format!("ws://{address}");
+    let server = tokio::spawn(async move {
+        RSocketFactory::receive()
+            .transport(WebsocketServerTransport::from(address.to_string()))
+            .acceptor(Box::new(move |_, _| Ok(Box::new(service.clone()))))
+            .serve()
+            .await
+            .expect("isolated lifecycle RSocket service serves its local router");
+    });
+    (endpoint, server)
+}
+
 async fn execute_scout_arm_through_real_pm(
     state: &AutoTraderState,
     app: &axum::Router,
@@ -1143,6 +1290,15 @@ async fn execute_scout_arm_through_real_pm(
     feed_paused: &Arc<std::sync::atomic::AtomicBool>,
     pm_endpoint: &str,
 ) -> (serde_json::Value, CanonicalLifecycleIdentity, FeedbackEvent) {
+    let admission_now_ms = state.now_ms();
+    assert!(
+        assignment.source_signal.timestamp <= admission_now_ms
+            && admission_now_ms.saturating_sub(assignment.source_signal.timestamp)
+                <= MAX_SIGNAL_AGE_SECONDS * 1_000,
+        "paired arm enters with its immutable source event inside the production freshness bound: now={admission_now_ms}, source_timestamp={}, max_age_ms={}",
+        assignment.source_signal.timestamp,
+        MAX_SIGNAL_AGE_SECONDS * 1_000
+    );
     let (status, receipt) = post_scout_assignment(app, assignment).await;
     assert_eq!(status, axum::http::StatusCode::OK, "{receipt}");
     let (cooldown_snapshot, pair_allocator_diagnostics) = {
@@ -1202,9 +1358,10 @@ async fn execute_scout_arm_through_real_pm(
     if resting.status != "filled" {
         let pm_order_wait = tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let pm_orders = crate::service_rpc::position_get("/positions/orders")
-                    .await
-                    .expect("real PM order ledger is readable before crossing");
+                let pm_orders =
+                    crate::service_rpc::position_get_at(pm_endpoint, "/positions/orders")
+                        .await
+                        .expect("real PM order ledger is readable before crossing");
                 if pm_orders["orders"].as_array().is_some_and(|orders| {
                     orders.iter().any(|order| {
                         order["symbol"] == assignment.symbol
@@ -1232,7 +1389,7 @@ async fn execute_scout_arm_through_real_pm(
                 .find(|order| order.decision_id.as_deref() == Some(decision_id.as_str()))
                 .cloned()
                 .and_then(|order| serde_json::to_value(order).ok());
-            let pm_orders = crate::service_rpc::position_get("/positions/orders")
+            let pm_orders = crate::service_rpc::position_get_at(pm_endpoint, "/positions/orders")
                 .await
                 .ok();
             panic!(
@@ -1243,10 +1400,10 @@ async fn execute_scout_arm_through_real_pm(
         crossed_book.store(true, Ordering::Release);
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
-                let book =
-                    crate::service_rpc::execution_get("/internal/market-book?symbol=BTC-USDT")
-                        .await
-                        .ok();
+                let book = state
+                    .paper_exchange_get("/internal/market-book?symbol=BTC-USDT")
+                    .await
+                    .ok();
                 if book.as_ref().is_some_and(|book| {
                     book["bids"][0]["price"].as_f64() == Some(99.97)
                         && book["asks"][0]["price"].as_f64() == Some(99.98)
@@ -1263,10 +1420,10 @@ async fn execute_scout_arm_through_real_pm(
             .expect("resting passive order has its submitted limit");
         tokio::time::timeout(Duration::from_secs(8), async {
             loop {
-                let mark =
-                    crate::service_rpc::execution_get("/internal/market-mark?symbol=BTC-USDT")
-                        .await
-                        .ok();
+                let mark = state
+                    .paper_exchange_get("/internal/market-mark?symbol=BTC-USDT")
+                    .await
+                    .ok();
                 if mark.as_ref().is_some_and(|mark| {
                     mark["ask"].as_f64().is_some_and(|ask| ask <= resting_limit)
                 }) {
@@ -1309,7 +1466,7 @@ async fn execute_scout_arm_through_real_pm(
                 .find(|order| order.decision_id.as_deref() == Some(decision_id.as_str()))
                 .cloned();
             let order_summary = serde_json::to_value(order).unwrap_or(serde_json::Value::Null);
-            let pm_orders = crate::service_rpc::position_get("/positions/orders")
+            let pm_orders = crate::service_rpc::position_get_at(pm_endpoint, "/positions/orders")
                 .await
                 .ok();
             let match_requests = responder
@@ -1348,7 +1505,8 @@ async fn execute_scout_arm_through_real_pm(
             } else {
                 None
             };
-            let mark = crate::service_rpc::execution_get("/internal/market-mark?symbol=BTC-USDT")
+            let mark = state
+                .paper_exchange_get("/internal/market-mark?symbol=BTC-USDT")
                 .await
                 .ok();
             panic!(
@@ -1455,7 +1613,7 @@ async fn execute_scout_arm_through_real_pm(
         .expect("the active arm captures source-identified executable excursion data");
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let account = crate::service_rpc::position_get("/positions/account")
+            let account = crate::service_rpc::position_get_at(pm_endpoint, "/positions/account")
                 .await
                 .ok();
             if account
@@ -1490,20 +1648,20 @@ async fn execute_scout_arm_through_real_pm(
     let barrier_id = if let Some(barrier_id) = barrier_id {
         barrier_id
     } else {
-        let account = crate::service_rpc::position_get("/positions/account")
+        let account = crate::service_rpc::position_get_at(pm_endpoint, "/positions/account")
             .await
             .ok();
-        let market_mark =
-            crate::service_rpc::execution_get("/internal/market-mark?symbol=BTC-USDT")
-                .await
-                .ok();
+        let market_mark = state
+            .paper_exchange_get("/internal/market-mark?symbol=BTC-USDT")
+            .await
+            .ok();
         panic!(
             "assigned position retains its real protective stop; diagnostics={stop_diagnostics}; account={account:?}; market_mark={market_mark:?}"
         );
     };
-    let barriers = crate::service_rpc::position_get("/positions/barriers")
+    let barriers = crate::service_rpc::position_get_at(pm_endpoint, "/positions/barriers")
         .await
-        .expect("PM barrier ledger is available");
+        .expect("arm-local PM barrier ledger is available");
     let barrier_rows = barriers
         .as_array()
         .expect("PM barrier response is an array");
@@ -1520,15 +1678,16 @@ async fn execute_scout_arm_through_real_pm(
             "PM stop trigger {trigger_price} remains anchored to the assigned structural stop {stop_price}"
         );
     }
-    let before_cursor = crate::service_rpc::execution_get("/internal/market-mark?symbol=BTC-USDT")
+    let before_cursor = latest_fresh_executable_quote_sample(state, "BTC-USDT")
         .await
-        .expect("Paper Exchange exposes the prior sourced mark")["source_cursor"]
-        .as_u64()
-        .expect("prior sourced mark has a cursor");
+        .expect("Paper Exchange exposes the current source-identified executable quote")
+        ["source_cursor"]
+            .as_u64()
+            .expect("prior executable quote has a cursor");
     // Exercise the same production sampler on its normal one-second cadence.
-    // The deterministic source publishes marks every ten seconds, so manually
-    // polling only at lifecycle checkpoints leaves gaps the production
-    // executable-path validator correctly rejects.
+    // PM's durable market-mark identity is sampled every ten seconds, while
+    // the exact volatile executable quote path retains the one-second source
+    // events needed here without keeping account marks stale during the wait.
     let sampler_state = (*state).clone();
     let sampler_failure = Arc::new(StdMutex::new(None::<String>));
     let sampler_failure_task = Arc::clone(&sampler_failure);
@@ -1559,16 +1718,14 @@ async fn execute_scout_arm_through_real_pm(
     // 5s freshness gate; the deterministic feed continues at its 500ms cadence.
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let mark = crate::service_rpc::execution_get("/internal/market-mark?symbol=BTC-USDT")
-                .await
-                .ok();
-            let has_pretrigger_mark = mark.as_ref().is_some_and(|mark| {
-                mark["source_cursor"]
+            let quote = latest_fresh_executable_quote_sample(state, "BTC-USDT").await;
+            let has_pretrigger_quote = quote.as_ref().is_some_and(|quote| {
+                quote["source_cursor"]
                     .as_u64()
                     .is_some_and(|cursor| cursor > before_cursor)
-                    && mark["bid"].as_f64().is_some_and(|bid| bid > trigger_price)
+                    && quote["bid"].as_f64().is_some_and(|bid| bid > trigger_price)
             });
-            if has_pretrigger_mark {
+            if has_pretrigger_quote {
                 run_trade_price_path_sampling(state)
                     .await
                     .expect("the actual pre-trigger source quote is sampled");
@@ -1599,24 +1756,21 @@ async fn execute_scout_arm_through_real_pm(
     })
     .await
     .expect("a source quote is persisted before the structural stop crosses");
-    let first_pretrigger_cursor =
-        crate::service_rpc::execution_get("/internal/market-mark?symbol=BTC-USDT")
-            .await
-            .expect("Paper Exchange exposes the first persisted pre-trigger mark")["source_cursor"]
-            .as_u64()
-            .expect("first pre-trigger mark has a cursor");
+    let first_pretrigger_cursor = latest_fresh_executable_quote_sample(state, "BTC-USDT")
+        .await
+        .expect("Paper Exchange exposes the first fresh pre-trigger source quote")["source_cursor"]
+        .as_u64()
+        .expect("first pre-trigger quote has a cursor");
     tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let mark = crate::service_rpc::execution_get("/internal/market-mark?symbol=BTC-USDT")
-                .await
-                .ok();
-            let next_pretrigger_mark = mark.as_ref().is_some_and(|mark| {
-                mark["source_cursor"]
+            let quote = latest_fresh_executable_quote_sample(state, "BTC-USDT").await;
+            let next_pretrigger_quote = quote.as_ref().is_some_and(|quote| {
+                quote["source_cursor"]
                     .as_u64()
                     .is_some_and(|cursor| cursor > first_pretrigger_cursor)
-                    && mark["bid"].as_f64().is_some_and(|bid| bid > trigger_price)
+                    && quote["bid"].as_f64().is_some_and(|bid| bid > trigger_price)
             });
-            if next_pretrigger_mark {
+            if next_pretrigger_quote {
                 run_trade_price_path_sampling(state)
                     .await
                     .expect("the second pre-trigger source quote is sampled");
@@ -1665,21 +1819,21 @@ async fn execute_scout_arm_through_real_pm(
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) =
         Some((trigger_price - 0.03, trigger_price - 0.01));
-    let (mark, filled_barriers) = tokio::time::timeout(Duration::from_secs(15), async {
+    let (crossing_quote, filled_barriers) = tokio::time::timeout(Duration::from_secs(15), async {
         loop {
-            let mark = crate::service_rpc::execution_get("/internal/market-mark?symbol=BTC-USDT")
+            let quote = latest_fresh_executable_quote_sample(state, "BTC-USDT").await;
+            let barriers = crate::service_rpc::position_get_at(pm_endpoint, "/positions/barriers")
                 .await
                 .ok();
-            let barriers = crate::service_rpc::position_get("/positions/barriers")
-                .await
-                .ok();
-            let mark_is_crossing = mark.as_ref().is_some_and(|mark| {
-                mark["source_cursor"]
+            let quote_is_crossing = quote.as_ref().is_some_and(|quote| {
+                quote["source_cursor"]
                     .as_u64()
                     .is_some_and(|cursor| cursor > before_cursor)
-                    && mark["bid"].as_f64().is_some_and(|bid| bid <= trigger_price)
+                    && quote["bid"]
+                        .as_f64()
+                        .is_some_and(|bid| bid <= trigger_price)
             });
-            if mark_is_crossing {
+            if quote_is_crossing {
                 run_trade_price_path_sampling(state)
                     .await
                     .expect("the actual crossing quote is sampled before close reconciliation");
@@ -1691,15 +1845,15 @@ async fn execute_scout_arm_through_real_pm(
                         .any(|barrier| barrier["id"] == barrier_id && barrier["status"] == "filled")
                 })
             });
-            if mark_is_crossing && barrier_is_filled {
-                break (mark.unwrap(), barriers.unwrap());
+            if quote_is_crossing && barrier_is_filled {
+                break (quote.unwrap(), barriers.unwrap());
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
     .await
     .expect("the actual source quote triggers and Paper Exchange fills the PM stop");
-    assert!(mark["bid"].as_f64().unwrap() <= trigger_price);
+    assert!(crossing_quote["bid"].as_f64().unwrap() <= trigger_price);
     let barrier_fill = filled_barriers
         .as_array()
         .unwrap()
@@ -3103,6 +3257,45 @@ fn policy_bound_rev_sfp_report(
     )
 }
 
+fn reprofile_live_strategy_report(
+    report: strategy::LiveStrategyDecisionReport,
+    profile_id: &str,
+) -> strategy::LiveStrategyDecisionReport {
+    let mut value = serde_json::to_value(report).expect("serialize typed worker report");
+    value["profile_id"] = serde_json::json!(profile_id);
+    value["parameter_hash"] = serde_json::json!(profile_id);
+    if let Some(reference) = value.pointer_mut(
+        "/signal/strategy_decision/live_worker_structure_policy_binding/policy_reference",
+    ) {
+        reference["profile_id"] = serde_json::json!(profile_id);
+    }
+    serde_json::from_value(value).expect("reprofiled worker report retains its typed contract")
+}
+
+fn policy_bound_passive_order(
+    execution_id: &str,
+    cluster_id: &str,
+    now_ms: u64,
+    profile_id: &str,
+    reference: &strategy::StructurePolicyReference,
+    opportunity: &strategy::StructureAttribution,
+) -> TraderOrder {
+    let mut order =
+        serde_json::to_value(passive_revalidation_order(execution_id, cluster_id, now_ms))
+            .expect("serialize persisted passive-order fixture");
+    let snapshot = &mut order["revalidation_snapshot"];
+    snapshot["profile_id"] = serde_json::json!(profile_id);
+    snapshot["parameter_hash"] = serde_json::json!(profile_id);
+    let lifecycle = &mut snapshot["submission_request"]["body"]["lifecycle"];
+    lifecycle["structure_policy_reference"] = serde_json::to_value(reference).unwrap();
+    lifecycle["structure_attribution"] = serde_json::to_value(opportunity).unwrap();
+    snapshot["submission_request"]["body"]["action_arm_lineage"]["assignment_id"] =
+        serde_json::json!(format!("request-{execution_id}"));
+    snapshot["submission_request"]["body"]["scout_passive_entry_revalidation"]["request_id"] =
+        serde_json::json!(format!("request-{execution_id}"));
+    serde_json::from_value(order).expect("persisted exact policy order fixture")
+}
+
 fn passive_revalidation_order(execution_id: &str, cluster_id: &str, now_ms: u64) -> TraderOrder {
     let digest = format!("sha256:{}", "a".repeat(64));
     let lifecycle = serde_json::json!({
@@ -3336,6 +3529,9 @@ async fn rev_sfp_terminal_cancellation_uses_real_pm_ledger_and_reconciles_restar
             "pm-order-stale-terminal",
             "pm-order-expired",
             "pm-order-policy-bound",
+            "pm-order-policy-missing",
+            "pm-order-policy-expired",
+            "pm-order-policy-baseline",
         ],
     );
     let pm_server = position_management::positions::start_test_rsocket_service_with_writer(
@@ -3474,9 +3670,120 @@ async fn rev_sfp_terminal_cancellation_uses_real_pm_ledger_and_reconciles_restar
         .lock()
         .await
         .insert(decision_key.clone(), bound_policy_report);
+
+    let missing_profile = "profile-missing-binding";
+    let missing_cluster = "op1-1123456789abcdef0123456789abcdef";
+    let missing_reference = strategy::StructurePolicyReference {
+        profile_id: missing_profile.into(),
+        ..policy_reference.clone()
+    };
+    let (_, missing_opportunity) =
+        policy_bound_rev_sfp_report(now_ms, missing_cluster, &missing_reference);
+    let missing_order = policy_bound_passive_order(
+        "pm-order-policy-missing",
+        missing_cluster,
+        now_ms,
+        missing_profile,
+        &missing_reference,
+        &missing_opportunity,
+    );
+
+    let expired_profile = "profile-expired-binding";
+    let expired_cluster = "op1-2123456789abcdef0123456789abcdef";
+    let expired_reference = strategy::StructurePolicyReference {
+        profile_id: expired_profile.into(),
+        ..policy_reference.clone()
+    };
+    let (expired_report, mut expired_opportunity) =
+        policy_bound_rev_sfp_report(now_ms, expired_cluster, &expired_reference);
+    expired_opportunity
+        .context
+        .as_mut()
+        .expect("exact source opportunity has typed lifecycle context")
+        .expiry_at_ms = Some(now_ms.saturating_sub(1));
+    let expired_order = policy_bound_passive_order(
+        "pm-order-policy-expired",
+        expired_cluster,
+        now_ms,
+        expired_profile,
+        &expired_reference,
+        &expired_opportunity,
+    );
+
+    let baseline_profile = "profile-baseline-no-policy";
+    let baseline_cluster = "op1-3123456789abcdef0123456789abcdef";
+    let mut baseline_order = serde_json::to_value(passive_revalidation_order(
+        "pm-order-policy-baseline",
+        baseline_cluster,
+        now_ms,
+    ))
+    .expect("serialize passive baseline order");
+    baseline_order["revalidation_snapshot"]["profile_id"] = serde_json::json!(baseline_profile);
+    baseline_order["revalidation_snapshot"]["parameter_hash"] = serde_json::json!(baseline_profile);
+    let baseline_order: TraderOrder =
+        serde_json::from_value(baseline_order).expect("baseline order has no policy reference");
+    {
+        let mut settings = state.settings.lock().await;
+        settings
+            .orders
+            .extend([missing_order, expired_order, baseline_order]);
+    }
+    {
+        let mut decisions = state.latest_worker_decisions.lock().await;
+        decisions.insert(
+            (
+                "BTC-USDT".into(),
+                "live-momentum".into(),
+                missing_profile.into(),
+            ),
+            reprofile_live_strategy_report(
+                rev_sfp_terminal_report(now_ms, missing_cluster, "invalidated", "available", false),
+                missing_profile,
+            ),
+        );
+        decisions.insert(
+            (
+                "BTC-USDT".into(),
+                "live-momentum".into(),
+                expired_profile.into(),
+            ),
+            reprofile_live_strategy_report(expired_report, expired_profile),
+        );
+        decisions.insert(
+            (
+                "BTC-USDT".into(),
+                "live-momentum".into(),
+                baseline_profile.into(),
+            ),
+            reprofile_live_strategy_report(
+                rev_sfp_terminal_report(
+                    now_ms,
+                    baseline_cluster,
+                    "invalidated",
+                    "available",
+                    false,
+                ),
+                baseline_profile,
+            ),
+        );
+    }
     revalidate_resting_signal_orders(&state)
         .await
         .expect("an exact current policy/source binding keeps the real PM order active");
+    let active_after_exact_binding =
+        crate::service_rpc::position_get_at(&first_endpoint, "/positions/orders")
+            .await
+            .expect("read real PM active orders after exact policy binding");
+    let active_after_exact_binding = active_after_exact_binding["orders"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|order| order["id"].as_str())
+        .collect::<std::collections::HashSet<_>>();
+    assert!(active_after_exact_binding.contains("pm-order-policy-bound"));
+    assert!(active_after_exact_binding.contains("pm-order-policy-baseline"));
+    assert!(!active_after_exact_binding.contains("pm-order-policy-expired"));
+    assert!(!active_after_exact_binding.contains("pm-order-policy-missing"));
     let mut revoked_reference = policy_reference.clone();
     revoked_reference.policy_version += 1;
     let (revoked_policy_report, _) = policy_bound_rev_sfp_report(
@@ -3546,6 +3853,13 @@ async fn rev_sfp_terminal_cancellation_uses_real_pm_ledger_and_reconciles_restar
     assert!(active_ids.contains("pm-order-unavailable"));
     assert!(active_ids.contains("pm-order-no-terminal"));
     assert!(!active_ids.contains("pm-order-race"));
+    assert!(!active_ids.contains("pm-order-policy-bound"));
+    assert!(!active_ids.contains("pm-order-policy-missing"));
+    assert!(!active_ids.contains("pm-order-policy-expired"));
+    assert!(
+        active_ids.contains("pm-order-policy-baseline"),
+        "a passive baseline order without policy binding retains the existing no-policy behavior"
+    );
     let history =
         crate::service_rpc::position_get_at(&first_endpoint, "/positions/orders/history?limit=20")
             .await
@@ -3555,6 +3869,8 @@ async fn rev_sfp_terminal_cancellation_uses_real_pm_ledger_and_reconciles_restar
         "pm-order-cancel",
         "pm-order-expired",
         "pm-order-policy-bound",
+        "pm-order-policy-missing",
+        "pm-order-policy-expired",
     ] {
         let terminal = execution_paths
             .iter()
@@ -3599,12 +3915,42 @@ async fn rev_sfp_terminal_cancellation_uses_real_pm_ledger_and_reconciles_restar
                 .failure_reason
                 .as_deref()
                 .is_some_and(|reason| {
-                    reason.starts_with("revalidation_cancel_requested: fresh worker report changed")
+                    reason.starts_with(
+                        "revalidation_cancel_requested: fresh worker report changed the bound structure policy reference"
+                    )
                 })
         );
+        for (id, expected_reason) in [
+            (
+                "pm-order-policy-missing",
+                "revalidation_cancel_requested: fresh worker report omitted structure policy binding",
+            ),
+            (
+                "pm-order-policy-expired",
+                "revalidation_cancel_requested: persisted structure policy opportunity is expired",
+            ),
+        ] {
+            let order = settings
+                .orders
+                .iter()
+                .find(|order| order.execution_order_id.as_deref() == Some(id))
+                .unwrap();
+            assert!(
+                order
+                    .failure_reason
+                    .as_deref()
+                    .is_some_and(|reason| reason.starts_with(expected_reason))
+            );
+        }
+        let baseline_order = settings
+            .orders
+            .iter()
+            .find(|order| order.execution_order_id.as_deref() == Some("pm-order-policy-baseline"))
+            .unwrap();
+        assert!(baseline_order.failure_reason.is_none());
     }
 
-    wait_for_pm_ledger_order_count(&pm_db_path, 4).await;
+    wait_for_pm_ledger_order_count(&pm_db_path, 5).await;
     pm_server.abort();
     tokio::time::sleep(Duration::from_millis(20)).await;
     unsafe { std::env::set_var("POSITION_MANAGEMENT_RSOCKET_URL", &second_endpoint) };
@@ -3627,8 +3973,35 @@ async fn rev_sfp_terminal_cancellation_uses_real_pm_ledger_and_reconciles_restar
             .iter()
             .all(|order| order["id"] != "pm-order-cancel"
                 && order["id"] != "pm-order-race"
-                && order["id"] != "pm-order-policy-bound")
+                && order["id"] != "pm-order-policy-bound"
+                && order["id"] != "pm-order-policy-missing"
+                && order["id"] != "pm-order-policy-expired")
     );
+    assert!(
+        restarted_orders["orders"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|order| { order["id"] == "pm-order-policy-baseline" })
+    );
+    let restarted_history =
+        crate::service_rpc::position_get_at(&second_endpoint, "/positions/orders/history?limit=30")
+            .await
+            .expect("read durable cancellation history after PM restart");
+    let restarted_execution_paths = restarted_history["execution_paths"]
+        .as_array()
+        .expect("restarted PM exposes durable execution history");
+    for id in [
+        "pm-order-policy-bound",
+        "pm-order-policy-missing",
+        "pm-order-policy-expired",
+    ] {
+        assert!(
+            restarted_execution_paths.iter().any(|path| {
+                path["order"]["id"] == id && path["terminal_reason"] == "cancelled"
+            })
+        );
+    }
 
     let mut restarted_state = strategy_cleanup_integration_tests::test_state(Settings::default());
     restarted_state.settings_path = settings_path.clone();
@@ -3666,6 +4039,29 @@ async fn rev_sfp_terminal_cancellation_uses_real_pm_ledger_and_reconciles_restar
             assert!(order.failure_reason.is_none());
             assert_eq!(order.filled_quantity, 0.0);
         }
+        for id in [
+            "pm-order-policy-bound",
+            "pm-order-policy-missing",
+            "pm-order-policy-expired",
+        ] {
+            let order = settings
+                .orders
+                .iter()
+                .find(|order| order.execution_order_id.as_deref() == Some(id))
+                .unwrap();
+            assert!(
+                order
+                    .failure_reason
+                    .as_deref()
+                    .is_some_and(|reason| { reason.starts_with("revalidation_cancel_requested:") })
+            );
+        }
+        let baseline_order = settings
+            .orders
+            .iter()
+            .find(|order| order.execution_order_id.as_deref() == Some("pm-order-policy-baseline"))
+            .unwrap();
+        assert!(baseline_order.failure_reason.is_none());
     }
     restarted_pm.abort();
     crate::service_rpc::clear_rpc_client_pool_for_tests();
@@ -4424,6 +4820,7 @@ async fn selected_entry_exit_outbox_and_sqlite_restart_keep_one_lifecycle() {
         identity.opportunity_id.clone(),
         false,
         Some(&identity),
+        None,
         None,
     )
     .await
@@ -5247,6 +5644,7 @@ async fn triangle_and_wedge_entry_plan_stop_target_reach_real_pm_ledger_and_surv
         false,
         Some(&lifecycle),
         None,
+        None,
     )
     .await
     .expect("production PM order endpoint accepts the isolated market fill");
@@ -5405,6 +5803,7 @@ async fn triangle_and_wedge_entry_plan_stop_target_reach_real_pm_ledger_and_surv
         "rev123-entry-pm-order".into(),
         false,
         Some(&rev123_lifecycle),
+        None,
         None,
     )
     .await
@@ -5578,6 +5977,7 @@ async fn triangle_and_wedge_entry_plan_stop_target_reach_real_pm_ledger_and_surv
         false,
         Some(&short_lifecycle),
         None,
+        None,
     )
     .await
     .expect("real PM accepts the isolated deterministic short fill");
@@ -5721,6 +6121,7 @@ async fn triangle_and_wedge_entry_plan_stop_target_reach_real_pm_ledger_and_surv
         "rising-wedge-entry-pm-order".into(),
         false,
         Some(&wedge_lifecycle),
+        None,
         None,
     )
     .await
@@ -8231,14 +8632,12 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         pair_settings.learned_exit_protection_policies =
             prior_settings.learned_exit_protection_policies;
     }
-    let pair_now_ms = pair_state.now_ms();
     let mut pair_dashboard = versioned_lifecycle_dashboard(700_201, "revsfp-paired-700201");
     let mut pair_signal = pair_dashboard.best.remove(0);
-    // Keep the exact source-confirmation signal inside live-momentum's
-    // 20-second freshness bound for both sequential counterfactual arms; the
-    // later arm is still executed against the same immutable source event.
-    pair_signal.timestamp = pair_now_ms.saturating_sub(500);
-    pair_signal.stale = false;
+    // Preserve the source event's exact timestamp. The paired arm clocks are
+    // seeded from this common decision instant and then advance independently.
+    let pair_now_ms = current_time_ms();
+    assert!(pair_signal.timestamp <= pair_now_ms);
     prepare_strict_lifecycle_signal(&mut pair_signal);
     // This fixture exercises the long SFP branch; source levels, action
     // geometry, execution side, and deterministic crossing quotes must agree.
@@ -8385,6 +8784,19 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         candidate_assignment.source_insight_event_id
     );
     assert_eq!(
+        baseline_assignment.source_signal.timestamp, candidate_assignment.source_signal.timestamp,
+        "both isolated arms retain the exact same immutable source event time"
+    );
+    assert_eq!(
+        serde_json::to_value(&baseline_assignment.source_signal).unwrap(),
+        serde_json::to_value(&candidate_assignment.source_signal).unwrap(),
+        "both isolated arms consume the exact same source Insight event"
+    );
+    assert_eq!(
+        baseline_assignment.decision_time_ms, candidate_assignment.decision_time_ms,
+        "both isolated arm clocks are seeded at the same paired decision instant"
+    );
+    assert_eq!(
         baseline_assignment.profile_id,
         candidate_assignment.profile_id
     );
@@ -8405,34 +8817,165 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         poller.abort();
         let _ = poller.await;
     }
-    let pair_pm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let pair_pm_address = pair_pm_listener.local_addr().unwrap();
-    let pair_pm_endpoint = format!("ws://{pair_pm_address}");
-    drop(pair_pm_listener);
-    let pair_pm_db_path = unique_path("real-pm-revsfp-pair-ledger").with_extension("sqlite");
-    artifact_cleanup.add(pair_pm_db_path.clone());
+    let mut baseline_state = benchmark_precomputed_ingress_state("real-pm-revsfp-baseline");
+    baseline_state.settings_path = unique_path("real-pm-revsfp-baseline");
+    baseline_state.dated_carry_path = unique_path("real-pm-revsfp-baseline-carry");
+    artifact_cleanup.add(baseline_state.settings_path.clone());
+    artifact_cleanup.add(baseline_state.dated_carry_path.clone());
+    *baseline_state.settings.lock().await = pair_state.settings.lock().await.clone();
+    assert_eq!(
+        serde_json::to_vec(&pair_state.settings.lock().await.clone()).unwrap(),
+        serde_json::to_vec(&baseline_state.settings.lock().await.clone()).unwrap(),
+        "paired arms begin with byte-identical AutoTrader Settings and separate durable paths"
+    );
+
+    let candidate_clock = Arc::new(AtomicU64::new(pair_decision_time_ms));
+    let baseline_clock = Arc::new(AtomicU64::new(pair_decision_time_ms));
+    let candidate_state_clock = Arc::clone(&candidate_clock);
+    pair_state.benchmark_clock = Some(Arc::new(move || {
+        candidate_state_clock.load(Ordering::Acquire)
+    }));
+    let baseline_state_clock = Arc::clone(&baseline_clock);
+    baseline_state.benchmark_clock = Some(Arc::new(move || {
+        baseline_state_clock.load(Ordering::Acquire)
+    }));
+
+    let candidate_feed_paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let baseline_feed_paused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let candidate_crossed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let baseline_crossed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let candidate_exit_quote = Arc::new(StdMutex::new(Some((99.99, 100.01))));
+    let baseline_exit_quote = Arc::new(StdMutex::new(Some((99.99, 100.01))));
+    let (candidate_feed_endpoint, candidate_feed_server) = start_deterministic_book_feed(
+        Arc::clone(&candidate_clock),
+        pair_decision_time_ms,
+        Arc::clone(&candidate_feed_paused),
+        Arc::clone(&candidate_crossed),
+        Arc::clone(&candidate_exit_quote),
+    )
+    .await;
+    let _candidate_feed_abort = AbortOnDrop(candidate_feed_server.abort_handle());
+    let (baseline_feed_endpoint, baseline_feed_server) = start_deterministic_book_feed(
+        Arc::clone(&baseline_clock),
+        pair_decision_time_ms,
+        Arc::clone(&baseline_feed_paused),
+        Arc::clone(&baseline_crossed),
+        Arc::clone(&baseline_exit_quote),
+    )
+    .await;
+    let _baseline_feed_abort = AbortOnDrop(baseline_feed_server.abort_handle());
+
+    let candidate_paper_ledger_path =
+        unique_path("real-paper-revsfp-candidate-ledger").with_extension("sqlite");
+    let candidate_mark_evidence_path =
+        unique_path("real-paper-revsfp-candidate-marks").with_extension("sqlite");
+    let baseline_paper_ledger_path =
+        unique_path("real-paper-revsfp-baseline-ledger").with_extension("sqlite");
+    let baseline_mark_evidence_path =
+        unique_path("real-paper-revsfp-baseline-marks").with_extension("sqlite");
+    artifact_cleanup.add(candidate_paper_ledger_path.clone());
+    artifact_cleanup.add(candidate_mark_evidence_path.clone());
+    artifact_cleanup.add(baseline_paper_ledger_path.clone());
+    artifact_cleanup.add(baseline_mark_evidence_path.clone());
+    let candidate_paper =
+        paper_exchange::orders_api::isolated_test_instance_with_mark_evidence_path_for_test(
+            Arc::clone(&candidate_clock),
+            candidate_feed_endpoint,
+            candidate_paper_ledger_path,
+            candidate_mark_evidence_path,
+        );
+    let baseline_paper =
+        paper_exchange::orders_api::isolated_test_instance_with_mark_evidence_path_for_test(
+            Arc::clone(&baseline_clock),
+            baseline_feed_endpoint,
+            baseline_paper_ledger_path,
+            baseline_mark_evidence_path,
+        );
+    for market in [&candidate_paper.market, &baseline_paper.market] {
+        market
+            .ensure_book_subscription("BTC-USDT")
+            .await
+            .expect("isolated paired-arm Paper MarketData subscribes to BTC-USDT");
+        market
+            .ensure_book_subscription("USDT-USD")
+            .await
+            .expect("isolated paired-arm Paper MarketData subscribes to USDT-USD");
+    }
+
+    let mut candidate_paper_responder = LifecycleResponder::default();
+    candidate_paper_responder.learning_router = Arc::clone(&responder.learning_router);
+    candidate_paper_responder.paper_exchange_router = Arc::new(StdMutex::new(Some(
+        paper_exchange::market_data::router(Arc::clone(&candidate_paper.market))
+            .merge(candidate_paper.router.clone()),
+    )));
+    candidate_paper_responder.paper_market =
+        Arc::new(StdMutex::new(Some(Arc::clone(&candidate_paper.market))));
+    let (candidate_paper_endpoint, candidate_paper_server) =
+        start_lifecycle_responder_service(candidate_paper_responder.clone()).await;
+    let _candidate_paper_abort = AbortOnDrop(candidate_paper_server.abort_handle());
+
+    let mut baseline_paper_responder = LifecycleResponder::default();
+    baseline_paper_responder.learning_router = Arc::clone(&responder.learning_router);
+    baseline_paper_responder.paper_exchange_router = Arc::new(StdMutex::new(Some(
+        paper_exchange::market_data::router(Arc::clone(&baseline_paper.market))
+            .merge(baseline_paper.router.clone()),
+    )));
+    baseline_paper_responder.paper_market =
+        Arc::new(StdMutex::new(Some(Arc::clone(&baseline_paper.market))));
+    let (baseline_paper_endpoint, baseline_paper_server) =
+        start_lifecycle_responder_service(baseline_paper_responder.clone()).await;
+    let _baseline_paper_abort = AbortOnDrop(baseline_paper_server.abort_handle());
+
+    let candidate_pm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let candidate_pm_address = candidate_pm_listener.local_addr().unwrap();
+    let candidate_pm_endpoint = format!("ws://{candidate_pm_address}");
+    drop(candidate_pm_listener);
+    let baseline_pm_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let baseline_pm_address = baseline_pm_listener.local_addr().unwrap();
+    let baseline_pm_endpoint = format!("ws://{baseline_pm_address}");
+    drop(baseline_pm_listener);
+    let candidate_pm_db_path =
+        unique_path("real-pm-revsfp-candidate-ledger").with_extension("sqlite");
+    let baseline_pm_db_path =
+        unique_path("real-pm-revsfp-baseline-ledger").with_extension("sqlite");
+    artifact_cleanup.add(candidate_pm_db_path.clone());
+    artifact_cleanup.add(baseline_pm_db_path.clone());
     position_management::positions::set_test_usd_rates(BTreeMap::from([
         ("USD".to_owned(), 1.0),
         ("USDT".to_owned(), 1.0),
     ]));
-    // SAFETY: this test owns the endpoint environment lock and restores the
-    // original PM endpoint after the isolated local pair ledger is stopped.
-    unsafe { std::env::set_var("POSITION_MANAGEMENT_RSOCKET_URL", &pair_pm_endpoint) };
-    crate::service_rpc::clear_rpc_client_pool_for_tests();
-    let (pair_pm_server, pair_barrier_worker, pair_market_mark_poller) =
-        position_management::positions::start_test_rsocket_service_with_barrier_worker_and_market_mark_poller(
-            pair_pm_db_path.clone(),
-            pair_pm_address.to_string(),
-            Arc::clone(&paper_clock),
+    let (candidate_pm_server, candidate_barrier_worker, candidate_market_mark_poller) =
+        position_management::positions::start_test_rsocket_service_with_barrier_worker_and_market_mark_poller_at(
+            candidate_pm_db_path.clone(),
+            candidate_pm_address.to_string(),
+            Arc::clone(&candidate_clock),
             "BTC-USDT",
+            candidate_paper_endpoint.clone(),
         )
         .await
-        .expect("paired REV-SFP arms use a fresh real PM ledger");
-    let _pair_pm_abort = AbortOnDrop(pair_pm_server.abort_handle());
-    let _pair_barrier_abort = AbortOnDrop(pair_barrier_worker.abort_handle());
-    let _pair_mark_poller_abort = AbortOnDrop(pair_market_mark_poller.abort_handle());
-    tokio::time::sleep(Duration::from_millis(20)).await;
+        .expect("candidate uses isolated real PM/Paper ledgers and sourced mark worker");
+    let _candidate_pm_abort = AbortOnDrop(candidate_pm_server.abort_handle());
+    let _candidate_barrier_abort = AbortOnDrop(candidate_barrier_worker.abort_handle());
+    let _candidate_mark_poller_abort = AbortOnDrop(candidate_market_mark_poller.abort_handle());
+    let (baseline_pm_server, baseline_barrier_worker, baseline_market_mark_poller) =
+        position_management::positions::start_test_rsocket_service_with_barrier_worker_and_market_mark_poller_at(
+            baseline_pm_db_path,
+            baseline_pm_address.to_string(),
+            Arc::clone(&baseline_clock),
+            "BTC-USDT",
+            baseline_paper_endpoint.clone(),
+        )
+        .await
+        .expect("baseline uses isolated real PM/Paper ledgers and sourced mark worker");
+    let _baseline_pm_abort = AbortOnDrop(baseline_pm_server.abort_handle());
+    let _baseline_barrier_abort = AbortOnDrop(baseline_barrier_worker.abort_handle());
+    let _baseline_mark_poller_abort = AbortOnDrop(baseline_market_mark_poller.abort_handle());
+    pair_state.set_position_management_endpoint_for_test(candidate_pm_endpoint.clone());
+    pair_state.set_paper_exchange_endpoint_for_test(candidate_paper_endpoint.clone());
+    baseline_state.set_position_management_endpoint_for_test(baseline_pm_endpoint.clone());
+    baseline_state.set_paper_exchange_endpoint_for_test(baseline_paper_endpoint.clone());
     let pair_router = scout_assignment_router_for_test(pair_state.clone());
+    let baseline_router = scout_assignment_router_for_test(baseline_state.clone());
     // Keep each real source frame long enough for the four-second durable
     // evidence sampler and the endpoint-backed consumer to observe the exact
     // persisted identity; two-second cadence remains inside the five-second
@@ -8443,49 +8986,42 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((99.99, 100.01));
     crossed_book.store(false, Ordering::Release);
     wait_for_safe_pair_book(&paper_market, &feed_paused).await;
-    // Execute the structural alternative first at the shared source
-    // opportunity, then reset the deterministic book to the same entry zone
-    // and execute its baseline pair. Both records retain identical canonical
-    // opportunity/comparison identity; no synthetic observation is used for
-    // empirical qualification.
-    let (candidate_receipt, candidate_identity, candidate_outcome) =
-        execute_scout_arm_through_real_pm(
-            &pair_state,
-            &pair_router,
-            &responder,
-            &candidate_assignment,
-            &crossed_book,
-            &exit_quote,
-            &feed_paused,
-            &pair_pm_endpoint,
-        )
-        .await;
-    *exit_quote
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((99.99, 100.01));
-    crossed_book.store(false, Ordering::Release);
-    wait_for_safe_pair_book(&paper_market, &feed_paused).await;
-    let baseline_clock_ms = pair_state.now_ms();
-    assert!(
-        baseline_assignment.source_signal.timestamp <= baseline_clock_ms
-            && baseline_clock_ms.saturating_sub(baseline_assignment.source_signal.timestamp)
-                <= MAX_SIGNAL_AGE_SECONDS * 1_000,
-        "paired baseline keeps the unchanged confirmed source within the production signal freshness bound: now={baseline_clock_ms}, source_timestamp={}, max_age_ms={}",
-        baseline_assignment.source_signal.timestamp,
-        MAX_SIGNAL_AGE_SECONDS * 1_000
+    tokio::join!(
+        wait_for_isolated_safe_pair_book(
+            &candidate_paper.market,
+            &candidate_clock,
+            &candidate_feed_paused,
+        ),
+        wait_for_isolated_safe_pair_book(
+            &baseline_paper.market,
+            &baseline_clock,
+            &baseline_feed_paused,
+        ),
     );
-    let (baseline_receipt, baseline_identity, baseline_outcome) =
-        execute_scout_arm_through_real_pm(
-            &pair_state,
-            &pair_router,
-            &responder,
-            &baseline_assignment,
-            &crossed_book,
-            &exit_quote,
-            &feed_paused,
-            &pair_pm_endpoint,
-        )
-        .await;
+    let candidate_arm = execute_scout_arm_through_real_pm(
+        &pair_state,
+        &pair_router,
+        &candidate_paper_responder,
+        &candidate_assignment,
+        &candidate_crossed,
+        &candidate_exit_quote,
+        &candidate_feed_paused,
+        &candidate_pm_endpoint,
+    );
+    let baseline_arm = execute_scout_arm_through_real_pm(
+        &baseline_state,
+        &baseline_router,
+        &baseline_paper_responder,
+        &baseline_assignment,
+        &baseline_crossed,
+        &baseline_exit_quote,
+        &baseline_feed_paused,
+        &baseline_pm_endpoint,
+    );
+    let (
+        (candidate_receipt, candidate_identity, candidate_outcome),
+        (baseline_receipt, baseline_identity, baseline_outcome),
+    ) = tokio::join!(candidate_arm, baseline_arm);
     assert!(
         baseline_receipt["reserved_notional_usd"].as_f64().unwrap() <= pair_notional_budget_usd
     );
@@ -8500,14 +9036,18 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
             .opportunity_cluster_id,
         baseline_assignment.opportunity_cluster_id
     );
-    let action_fill_rows = crate::service_rpc::position_request("GET", "/positions/trades", None)
-        .await
-        .expect("real PM exposes durable action-attributed pair fills");
-    assert_eq!(action_fill_rows.status, 200);
-    let fills = action_fill_rows.body["trades"]
-        .as_array()
-        .expect("PM returns durable fill rows");
-    for assignment in [&candidate_assignment, &baseline_assignment] {
+    for (assignment, endpoint) in [
+        (&candidate_assignment, candidate_pm_endpoint.as_str()),
+        (&baseline_assignment, baseline_pm_endpoint.as_str()),
+    ] {
+        let action_fill_rows =
+            crate::service_rpc::position_request_at(endpoint, "GET", "/positions/trades", None)
+                .await
+                .expect("each isolated real PM exposes durable action-attributed arm fills");
+        assert_eq!(action_fill_rows.status, 200);
+        let fills = action_fill_rows.body["trades"]
+            .as_array()
+            .expect("isolated PM returns durable fill rows");
         let arm_fills = fills
             .iter()
             .filter(|fill| fill["action_arm_lineage"]["assignment_id"] == assignment.request_id)
@@ -8607,6 +9147,10 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         pair_state.settings.lock().await.positions["BTC-USDT"].quantity,
         0.0
     );
+    assert_eq!(
+        baseline_state.settings.lock().await.positions["BTC-USDT"].quantity,
+        0.0
+    );
     assert!(
         candidate_receipt["reserved_notional_usd"].as_f64().unwrap() <= pair_notional_budget_usd
     );
@@ -8675,54 +9219,72 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         false,
         "deterministic offline Paper evidence cannot qualify a production policy"
     );
+    let candidate_settings = pair_state.settings.lock().await.clone();
+    let baseline_settings = baseline_state.settings.lock().await.clone();
+    assert!(candidate_settings.positions["BTC-USDT"].quantity.abs() < 1e-12);
+    assert!(baseline_settings.positions["BTC-USDT"].quantity.abs() < 1e-12);
     {
-        let settings = pair_state.settings.lock().await;
-        assert!(settings.positions["BTC-USDT"].quantity.abs() < 1e-12);
-        let receipts = settings
+        let candidate_receipts = candidate_settings
+            .scout_execution_assignments
+            .values()
+            .filter(|receipt| receipt.family_id == candidate_assignment.family_id)
+            .collect::<Vec<_>>();
+        let baseline_receipts = baseline_settings
             .scout_execution_assignments
             .values()
             .filter(|receipt| receipt.family_id == baseline_assignment.family_id)
             .collect::<Vec<_>>();
-        assert_eq!(receipts.len(), 2);
+        assert_eq!(candidate_receipts.len(), 1);
+        assert_eq!(baseline_receipts.len(), 1);
         assert!(
-            receipts
+            candidate_receipts
                 .iter()
                 .all(|receipt| receipt.disposition == "reserved")
         );
         assert!(
-            receipts
+            baseline_receipts
                 .iter()
-                .map(|receipt| receipt.reserved_notional_usd)
-                .sum::<f64>()
+                .all(|receipt| receipt.disposition == "reserved")
+        );
+        assert!(
+            candidate_receipts[0].reserved_notional_usd
+                + baseline_receipts[0].reserved_notional_usd
                 <= pair_notional_budget_usd + 1e-9
         );
         assert!(
-            receipts
-                .iter()
-                .map(|receipt| receipt.reserved_stop_risk_usd)
-                .sum::<f64>()
+            candidate_receipts[0].reserved_stop_risk_usd
+                + baseline_receipts[0].reserved_stop_risk_usd
                 <= pair_stop_risk_budget_usd + 1e-9
         );
-        assert!(settings.learned_structure_policies.is_empty());
+        assert!(candidate_settings.learned_structure_policies.is_empty());
+        assert!(baseline_settings.learned_structure_policies.is_empty());
     }
     persist_settings_snapshot_durable(&pair_state)
         .await
-        .expect("both assigned arms and outcomes persist before AutoTrader restart recovery");
-    let pair_database_path = pair_state.settings_path.clone();
-    let recovered_pair_settings = read_settings_database(&pair_database_path)
-        .expect("paired AutoTrader state can be reloaded")
-        .expect("paired assignments were persisted to SQLite");
+        .expect("candidate arm and outcome persist before AutoTrader restart recovery");
+    persist_settings_snapshot_durable(&baseline_state)
+        .await
+        .expect("baseline arm and outcome persist before AutoTrader restart recovery");
+    let candidate_database_path = pair_state.settings_path.clone();
+    let baseline_database_path = baseline_state.settings_path.clone();
+    let recovered_candidate_settings = read_settings_database(&candidate_database_path)
+        .expect("candidate AutoTrader state can be reloaded")
+        .expect("candidate assignment was persisted to SQLite");
+    let recovered_baseline_settings = read_settings_database(&baseline_database_path)
+        .expect("baseline AutoTrader state can be reloaded")
+        .expect("baseline assignment was persisted to SQLite");
     let mut recovered_pair_state = benchmark_precomputed_ingress_state("revsfp-pair-restart");
     artifact_cleanup.add(recovered_pair_state.settings_path.clone());
-    let recovered_pair_clock = Arc::clone(&paper_clock);
+    let recovered_pair_clock = Arc::clone(&baseline_clock);
     recovered_pair_state.benchmark_clock = Some(Arc::new(move || {
         recovered_pair_clock.load(Ordering::Acquire)
     }));
-    recovered_pair_state.settings_path = pair_state.settings_path.clone();
-    recovered_pair_state.dated_carry_path = pair_state.dated_carry_path.clone();
-    *recovered_pair_state.settings.lock().await = recovered_pair_settings;
+    recovered_pair_state.settings_path = baseline_database_path.clone();
+    recovered_pair_state.dated_carry_path = baseline_state.dated_carry_path.clone();
+    recovered_pair_state.set_position_management_endpoint_for_test(baseline_pm_endpoint.clone());
+    *recovered_pair_state.settings.lock().await = recovered_baseline_settings;
     let recovered_pair_router = scout_assignment_router_for_test(recovered_pair_state.clone());
-    let previous_pair_matches = responder
+    let previous_pair_matches = baseline_paper_responder
         .requests
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -8738,7 +9300,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         baseline_receipt["assignment_hash"]
     );
     assert_eq!(
-        responder
+        baseline_paper_responder
             .requests
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -8748,6 +9310,18 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         previous_pair_matches,
         "recovered assignment retry does not submit or match a duplicate order"
     );
+    let mut recovered_candidate_state =
+        benchmark_precomputed_ingress_state("revsfp-candidate-restart");
+    artifact_cleanup.add(recovered_candidate_state.settings_path.clone());
+    let recovered_candidate_clock = Arc::clone(&candidate_clock);
+    recovered_candidate_state.benchmark_clock = Some(Arc::new(move || {
+        recovered_candidate_clock.load(Ordering::Acquire)
+    }));
+    recovered_candidate_state.settings_path = candidate_database_path.clone();
+    recovered_candidate_state.dated_carry_path = pair_state.dated_carry_path.clone();
+    recovered_candidate_state
+        .set_position_management_endpoint_for_test(candidate_pm_endpoint.clone());
+    *recovered_candidate_state.settings.lock().await = recovered_candidate_settings;
     let persisted_learning_arms = learning_coordinator
         .persisted_actual_trades_for_test()
         .await;
@@ -8770,14 +9344,20 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     // Invoke Position Management's production checkpoint route so the action
     // projection is captured at an explicit durable interval boundary. This
     // fixture remains synthetic and the PM projection must remain partial.
-    let portfolio_checkpoint = crate::service_rpc::position_request(
-        "POST",
-        "/positions/portfolio-evidence/intervals",
-        None,
-    )
-    .await
-    .expect("PM portfolio checkpoint route is available to Learning replay");
-    assert_eq!(portfolio_checkpoint.status, 200);
+    for endpoint in [
+        candidate_pm_endpoint.as_str(),
+        baseline_pm_endpoint.as_str(),
+    ] {
+        let portfolio_checkpoint = crate::service_rpc::position_request_at(
+            endpoint,
+            "POST",
+            "/positions/portfolio-evidence/intervals",
+            None,
+        )
+        .await
+        .expect("each isolated PM portfolio checkpoint route is available to Learning replay");
+        assert_eq!(portfolio_checkpoint.status, 200);
+    }
     let paired_learning_replay = learning_coordinator
         .run_learning_route_for_test(strategy::ScoutCoordinatorRouteCommand {
             request_id: format!("revsfp-paired-replay:{}", baseline_assignment.comparison_id),
@@ -8942,27 +9522,26 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         post_pair_snapshot.body
     );
 
-    pair_pm_server.abort();
-    let _ = pair_pm_server.await;
-    pair_barrier_worker.abort();
-    let _ = pair_barrier_worker.await;
-    pair_market_mark_poller.abort();
-    let _ = pair_market_mark_poller.await;
-    unsafe { std::env::set_var("POSITION_MANAGEMENT_RSOCKET_URL", &second_pm_endpoint) };
-    crate::service_rpc::clear_rpc_client_pool_for_tests();
+    candidate_pm_server.abort();
+    let _ = candidate_pm_server.await;
+    candidate_barrier_worker.abort();
+    let _ = candidate_barrier_worker.await;
+    candidate_market_mark_poller.abort();
+    let _ = candidate_market_mark_poller.await;
     position_management::positions::set_test_usd_rates(BTreeMap::from([
         ("USD".to_owned(), 1.0),
         ("USDT".to_owned(), 1.0),
     ]));
     let (restarted_pair_pm_server, restarted_pair_barrier_worker, restarted_pair_market_poller) =
-        position_management::positions::start_test_rsocket_service_with_barrier_worker_and_market_mark_poller(
-            pair_pm_db_path.clone(),
-            second_pm_address.to_string(),
-            Arc::clone(&paper_clock),
+        position_management::positions::start_test_rsocket_service_with_barrier_worker_and_market_mark_poller_at(
+            candidate_pm_db_path.clone(),
+            candidate_pm_address.to_string(),
+            Arc::clone(&candidate_clock),
             "BTC-USDT",
+            candidate_paper_endpoint.clone(),
         )
         .await
-        .expect("paired PM service reopens its own persisted execution ledger");
+        .expect("candidate PM service reopens its own isolated persisted execution ledger");
     let _restarted_pair_pm_abort = AbortOnDrop(restarted_pair_pm_server.abort_handle());
     let _restarted_pair_barrier_abort = AbortOnDrop(restarted_pair_barrier_worker.abort_handle());
     let _restarted_pair_poller_abort = AbortOnDrop(restarted_pair_market_poller.abort_handle());
@@ -8970,7 +9549,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     let candidate_decision_id = candidate_receipt["decision_id"]
         .as_str()
         .expect("candidate assignment receipt retains its order decision ID");
-    let candidate_entry_order = recovered_pair_state
+    let candidate_entry_order = recovered_candidate_state
         .settings
         .lock()
         .await
@@ -8985,10 +9564,14 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         .as_ref()
         .and_then(|snapshot| snapshot.submission_request.as_ref())
         .expect("candidate entry retains its exact durable PM request");
-    let pair_pm_trades_before_retry =
-        crate::service_rpc::position_request("GET", "/positions/trades", None)
-            .await
-            .expect("restarted pair PM exposes its persisted fill ledger");
+    let pair_pm_trades_before_retry = crate::service_rpc::position_request_at(
+        &candidate_pm_endpoint,
+        "GET",
+        "/positions/trades",
+        None,
+    )
+    .await
+    .expect("restarted pair PM exposes its persisted fill ledger");
     let pair_pm_trade_count_before_retry = pair_pm_trades_before_retry.body["trades"]
         .as_array()
         .unwrap()
@@ -9008,14 +9591,15 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         "restarted pair PM retains candidate idempotency lineage for {candidate_client_order_id}: {}",
         pair_pm_trades_before_retry.body["trades"]
     );
-    let pair_match_count_before_retry = responder
+    let pair_match_count_before_retry = candidate_paper_responder
         .requests
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
         .iter()
         .filter(|request| request.path == "/internal/orders/match")
         .count();
-    let candidate_retry = crate::service_rpc::position_request(
+    let candidate_retry = crate::service_rpc::position_request_at(
+        &candidate_pm_endpoint,
         &candidate_persisted_request.method,
         &candidate_persisted_request.path,
         Some(candidate_persisted_request.body.clone()),
@@ -9031,10 +9615,14 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         candidate_retry.body["filled_quantity"].as_f64(),
         Some(candidate_entry_order.quantity)
     );
-    let pair_pm_trades_after_retry =
-        crate::service_rpc::position_request("GET", "/positions/trades", None)
-            .await
-            .expect("restarted pair PM still exposes its persisted fill ledger");
+    let pair_pm_trades_after_retry = crate::service_rpc::position_request_at(
+        &candidate_pm_endpoint,
+        "GET",
+        "/positions/trades",
+        None,
+    )
+    .await
+    .expect("restarted pair PM still exposes its persisted fill ledger");
     assert_eq!(
         pair_pm_trades_after_retry.body["trades"]
             .as_array()
@@ -9044,7 +9632,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         "replayed candidate request adds no PM fill rows"
     );
     assert_eq!(
-        responder
+        candidate_paper_responder
             .requests
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -9060,11 +9648,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     let _ = restarted_pair_barrier_worker.await;
     restarted_pair_market_poller.abort();
     let _ = restarted_pair_market_poller.await;
-    unsafe { std::env::set_var("POSITION_MANAGEMENT_RSOCKET_URL", &first_pm_endpoint) };
     crate::service_rpc::clear_rpc_client_pool_for_tests();
-    let _ = std::fs::remove_file(&pair_pm_db_path);
-    let _ = std::fs::remove_file(pair_pm_db_path.with_extension("sqlite-wal"));
-    let _ = std::fs::remove_file(pair_pm_db_path.with_extension("sqlite-shm"));
 
     // Insert one genuine legacy-format ledger payload while the service is
     // stopped. Deserialization must retain its unknown provenance as None.
@@ -9186,6 +9770,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         identity.opportunity_id.clone(),
         false,
         Some(&identity),
+        None,
         None,
     )
     .await
@@ -11824,6 +12409,7 @@ async fn rectangle_entry_exit_persists_in_real_position_management_ledger_across
         identity.opportunity_id.clone(),
         false,
         Some(&identity),
+        None,
         None,
     )
     .await

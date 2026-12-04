@@ -126,7 +126,8 @@ async fn arm_protective_stop(
         lifecycle_identity.as_ref(),
         action_arm_lineage,
     );
-    let response = crate::service_rpc::position_request("POST", "/positions/orders", Some(request))
+    let response = state
+        .position_management_request("POST", "/positions/orders", Some(request))
         .await
         .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
     let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -171,15 +172,12 @@ async fn arm_protective_stop(
                 && position.quantity.signum() == if is_long { 1.0 } else { -1.0 }
         });
     if aggregate_active && lot_active {
-        let aggregate_stop_exists = settings
-            .positions
-            .get(symbol)
-            .is_some_and(|position| {
-                position
-                    .protective_stops
-                    .iter()
-                    .any(|existing| existing.barrier_id == id)
-            });
+        let aggregate_stop_exists = settings.positions.get(symbol).is_some_and(|position| {
+            position
+                .protective_stops
+                .iter()
+                .any(|existing| existing.barrier_id == id)
+        });
         let lot_stop_exists = settings
             .strategy_positions
             .get(symbol)
@@ -258,12 +256,9 @@ async fn arm_protective_stop(
         }
     } else {
         drop(settings);
-        let _ = crate::service_rpc::position_request(
-            "DELETE",
-            &format!("/positions/orders/{id}"),
-            None,
-        )
-        .await;
+        let _ = state
+            .position_management_request("DELETE", &format!("/positions/orders/{id}"), None)
+            .await;
     }
     Ok(())
 }

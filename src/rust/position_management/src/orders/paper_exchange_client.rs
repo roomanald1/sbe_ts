@@ -247,7 +247,13 @@ mod endpoint_tests {
         let server = RSocketFactory::receive()
             .transport(WebsocketServerTransport::from(address.to_string()))
             .acceptor(Box::new(move |_, _| Ok(Box::new(EndpointResponder(label)))));
-        (format!("ws://{address}"), tokio::spawn(server.serve()))
+        let server_task = tokio::spawn(async move {
+            server
+                .serve()
+                .await
+                .expect("Paper Exchange endpoint test server remains available");
+        });
+        (format!("ws://{address}"), server_task)
     }
 
     #[tokio::test]

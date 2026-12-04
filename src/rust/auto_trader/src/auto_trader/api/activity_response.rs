@@ -1,4 +1,5 @@
 async fn apply_protection_order_failure_reasons(
+    state: &AutoTraderState,
     orders: &mut [TraderOrder],
     fallback_open_symbols: &[String],
 ) {
@@ -9,7 +10,8 @@ async fn apply_protection_order_failure_reasons(
     }) {
         return;
     }
-    let ledger_open_symbols = crate::service_rpc::position_get("/positions?source=auto")
+    let ledger_open_symbols = state
+        .position_management_get("/positions?source=auto")
         .await
         .ok()
         .and_then(|body| {
@@ -287,8 +289,11 @@ fn activity_barrier_rows(response: &serde_json::Value) -> Option<&[serde_json::V
         .map(Vec::as_slice)
 }
 
-async fn attach_activity_protective_barriers(positions: &mut [OpenStrategyPosition]) {
-    let Ok(response) = crate::service_rpc::position_get("/positions/barriers").await else {
+async fn attach_activity_protective_barriers(
+    state: &AutoTraderState,
+    positions: &mut [OpenStrategyPosition],
+) {
+    let Ok(response) = state.position_management_get("/positions/barriers").await else {
         return;
     };
     let Some(barriers) = activity_barrier_rows(&response) else {
@@ -518,7 +523,9 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
             }
             if observation["path_resource_limit_exceeded"].as_bool() == Some(true) {
                 live_missing_reasons.push(serde_json::json!(
-                    observation["last_collection_status"].as_str().unwrap_or("post_exit_path_resource_limit_exceeded")
+                    observation["last_collection_status"]
+                        .as_str()
+                        .unwrap_or("post_exit_path_resource_limit_exceeded")
                 ));
             }
             if let Some(collection_status) = observation["last_collection_status"].as_str()
@@ -547,7 +554,7 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
         position_exit_policies,
     } = position_snapshot;
     attach_durable_trade_path_progress(state, &mut strategy_positions).await;
-    attach_activity_protective_barriers(&mut strategy_positions).await;
+    attach_activity_protective_barriers(state, &mut strategy_positions).await;
     let carry_positions = state.dated_carry.lock().await.positions.clone();
     strategy_positions.extend(
         carry_positions
@@ -596,28 +603,29 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
                 })),
             }),
     );
-    apply_protection_order_failure_reasons(&mut orders, &open_position_symbols).await;
+    apply_protection_order_failure_reasons(state, &mut orders, &open_position_symbols).await;
     // Read the fill ledger and realized P&L once per background snapshot. The
     // browser route serves the cached JSON and never opens ledger queries.
-    let ledger_trades = crate::service_rpc::position_get("/positions/trades?source=auto")
+    let ledger_trades = state
+        .position_management_get("/positions/trades?source=auto")
         .await
         .map_err(|error| format!("fetching Auto position fills: {error}"))?;
     if !ledger_trades["trades"].is_array() {
         return Err("Position Manager fills response has no trades array".into());
     }
-    let ledger_pnl = fetch_ledger_realized_pnl()
+    let ledger_pnl = fetch_ledger_realized_pnl(state)
         .await
         .map_err(|(_, error)| format!("fetching Auto realized P&L: {error}"))?;
-    let realized_by_parent =
-        crate::service_rpc::position_get("/positions/realized-pnl?source=auto&since_ms=0")
-            .await
+    let realized_by_parent = state
+        .position_management_get("/positions/realized-pnl?source=auto&since_ms=0")
+        .await
+        .ok()
+        .and_then(|value| {
+            serde_json::from_value::<BTreeMap<String, f64>>(
+                value["realized_pnl_all_time_by_parent_order"].clone(),
+            )
             .ok()
-            .and_then(|value| {
-                serde_json::from_value::<BTreeMap<String, f64>>(
-                    value["realized_pnl_all_time_by_parent_order"].clone(),
-                )
-                .ok()
-            });
+        });
     let (mut realized_pnl, mut realized_pnl_by_quote, mut pnl_breakdown) =
         activity_realized_pnl(&mut orders, Some(&ledger_pnl));
     // Closed-position ledger rows are supplied by the backend activity contract

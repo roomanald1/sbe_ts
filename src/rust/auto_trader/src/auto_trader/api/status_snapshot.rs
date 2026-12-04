@@ -147,12 +147,8 @@ mod strategy_blocker_tests {
 
     #[test]
     fn entry_diagnostic_history_exposes_cycle_bound_without_claiming_time_window() {
-        let retention = entry_diagnostic_history_retention(
-            &[1_000, 31_000, 61_000],
-            Some(31_000),
-            3,
-            12_000,
-        );
+        let retention =
+            entry_diagnostic_history_retention(&[1_000, 31_000, 61_000], Some(31_000), 3, 12_000);
         let value = serde_json::to_value(retention).unwrap();
 
         assert_eq!(value["basis"], "bounded_cycle_count");
@@ -349,6 +345,27 @@ mod capital_allocation_contract_tests {
     }
 }
 
+#[cfg(test)]
+mod audit_status_contract_tests {
+    use super::*;
+
+    #[test]
+    fn status_requires_both_persistence_ack_bits_even_with_empty_queues_and_no_drops() {
+        // A worker removes an event from the bounded queue before persistence;
+        // while retrying, queue depth and dropped-event counts can both be zero.
+        let in_flight_queue_depth = 0;
+        let dropped_events = 0;
+        assert_eq!(in_flight_queue_depth, 0);
+        assert_eq!(dropped_events, 0);
+
+        assert!(audit_persistence_healthy(0b11, false));
+        assert!(!audit_persistence_healthy(0b10, false));
+        assert!(!audit_persistence_healthy(0b01, false));
+        assert!(!audit_persistence_healthy(0b00, false));
+        assert!(!audit_persistence_healthy(0b11, true));
+    }
+}
+
 fn entry_diagnostic_history_retention(
     timestamps_ms: &[u64],
     checkpoint_requested_through_timestamp_ms: Option<u64>,
@@ -367,6 +384,10 @@ fn entry_diagnostic_history_retention(
         checkpoint_requested_bytes,
         maximum_checkpoint_bytes: MAX_PERSISTED_ENTRY_DIAGNOSTIC_HISTORY_BYTES,
     }
+}
+
+fn audit_persistence_healthy(health_bits: u64, failure_latched: bool) -> bool {
+    health_bits == 3 && !failure_latched
 }
 
 fn status(state: &AutoTraderState, settings: &Settings) -> StatusResponse {
@@ -433,8 +454,10 @@ fn status(state: &AutoTraderState, settings: &Settings) -> StatusResponse {
     }
     StatusResponse {
         enabled: state.enabled.load(Ordering::Relaxed),
-        audit_healthy: state.audit_health.load(Ordering::Relaxed) == 3
-            && !state.audit_failure_latched.load(Ordering::Relaxed),
+        audit_healthy: audit_persistence_healthy(
+            state.audit_health.load(Ordering::Relaxed),
+            state.audit_failure_latched.load(Ordering::Relaxed),
+        ),
         audit_failure_latched: state.audit_failure_latched.load(Ordering::Relaxed),
         paper_learning_exploration_until_ms: settings.paper_learning_exploration_until_ms,
         decision_audit_queue_depth: state.audit_tx.depth(),

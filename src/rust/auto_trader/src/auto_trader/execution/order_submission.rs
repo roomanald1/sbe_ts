@@ -1,3 +1,63 @@
+#[cfg(feature = "benchmark-support")]
+#[derive(Clone, Debug)]
+pub struct BenchmarkOrderResponseTiming {
+    pub decision_id: String,
+    pub request_prepare_local_ms: f64,
+    pub rsocket_request_response_ms: f64,
+}
+
+#[cfg(feature = "benchmark-support")]
+fn benchmark_order_response_timings() -> &'static std::sync::Mutex<Vec<BenchmarkOrderResponseTiming>>
+{
+    static TIMINGS: std::sync::OnceLock<std::sync::Mutex<Vec<BenchmarkOrderResponseTiming>>> =
+        std::sync::OnceLock::new();
+    TIMINGS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+#[cfg(feature = "benchmark-support")]
+fn benchmark_order_response_timing_enabled() -> &'static std::sync::atomic::AtomicBool {
+    static ENABLED: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
+    ENABLED.get_or_init(|| std::sync::atomic::AtomicBool::new(false))
+}
+
+/// Enable capture of exact production order-request preparation and
+/// Position Management request/response durations for benchmark-support
+/// builds. The ordinary service build has no collector or capture branch.
+#[cfg(feature = "benchmark-support")]
+pub(super) fn begin_benchmark_order_response_timing_capture() {
+    let _ = take_benchmark_order_response_timings();
+    benchmark_order_response_timing_enabled().store(true, Ordering::Release);
+}
+
+#[cfg(feature = "benchmark-support")]
+fn record_benchmark_order_response_timing(
+    decision_id: &str,
+    request_prepare_local_ms: f64,
+    rsocket_request_response_ms: f64,
+) {
+    if !benchmark_order_response_timing_enabled().load(Ordering::Acquire) {
+        return;
+    }
+    benchmark_order_response_timings()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(BenchmarkOrderResponseTiming {
+            decision_id: decision_id.to_owned(),
+            request_prepare_local_ms,
+            rsocket_request_response_ms,
+        });
+}
+
+#[cfg(feature = "benchmark-support")]
+pub(super) fn take_benchmark_order_response_timings() -> Vec<BenchmarkOrderResponseTiming> {
+    benchmark_order_response_timing_enabled().store(false, Ordering::Release);
+    std::mem::take(
+        &mut *benchmark_order_response_timings()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
+}
+
 async fn submit_and_record_selected_order(
     input: SelectedOrderExecution,
 ) -> Result<CycleResult, (StatusCode, String)> {
@@ -84,6 +144,7 @@ async fn submit_and_record_selected_order(
         .and_then(|decision| decision.get("live_worker_event_id"))
         .and_then(serde_json::Value::as_str);
     let response = match submit_persisted_entry_request(
+        state,
         &persisted_request,
         decision_id,
         source_event_id,
@@ -183,7 +244,7 @@ async fn submit_and_record_selected_order(
     };
     let independent_reconciliation = if let Some(identity) = completed_trade_reconciliation.as_ref()
     {
-        fetch_independent_closed_trade_reconciliation(identity).await
+        fetch_independent_closed_trade_reconciliation(state, identity).await
     } else {
         None
     };
@@ -378,10 +439,9 @@ async fn submit_and_record_selected_order(
                 }
             }
             if exploratory {
-                if let Some(position) =
-                    strategy_positions.get_mut(&signal.symbol).and_then(|lots| {
-                        lots.get_mut(&arm_position_key)
-                    })
+                if let Some(position) = strategy_positions
+                    .get_mut(&signal.symbol)
+                    .and_then(|lots| lots.get_mut(&arm_position_key))
                 {
                     position.exploratory = true;
                 }
@@ -734,6 +794,7 @@ async fn submit_and_record_selected_order(
 /// matching/starting a run, so repeating this request returns the original
 /// result rather than creating a second fill.
 async fn submit_persisted_entry_request(
+    state: &AutoTraderState,
     request: &PersistedEntryRequest,
     decision_id: &str,
     source_event_id: Option<&str>,
@@ -756,11 +817,13 @@ async fn submit_persisted_entry_request(
     #[cfg(not(feature = "benchmark-support"))]
     let _ = (decision_id, source_event_id);
     let started = Instant::now();
-    let response =
-        crate::service_rpc::position_request(&request.method, &request.path, Some(request_body))
-            .await
-            .map_err(|error| transport_submission_error(error.to_string()))?;
+    let response = state
+        .position_management_request(&request.method, &request.path, Some(request_body))
+        .await
+        .map_err(|error| transport_submission_error(error.to_string()))?;
     let response_ms = started.elapsed().as_secs_f64() * 1_000.0;
+    #[cfg(feature = "benchmark-support")]
+    record_benchmark_order_response_timing(decision_id, request_prepare_ms, response_ms);
     let status = StatusCode::from_u16(response.status).unwrap_or(StatusCode::BAD_GATEWAY);
     let mut payload = response.body;
     if !payload.is_object() {

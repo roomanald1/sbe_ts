@@ -5,6 +5,7 @@ const TRADE_PRICE_PATH_COARSE_INTERVAL_MS: u64 = 60 * 1_000;
 const TRADE_PRICE_PATH_COARSE_SAMPLE_LEAD_MS: u64 = 5_000;
 
 async fn fetch_independent_closed_trade_reconciliation(
+    state: &AutoTraderState,
     identity: &CanonicalLifecycleIdentity,
 ) -> Option<strategy::IndependentClosedTradeReconciliation> {
     if identity.schema_version != 1
@@ -17,12 +18,13 @@ async fn fetch_independent_closed_trade_reconciliation(
     {
         return None;
     }
-    let response = crate::service_rpc::position_get(&format!(
-        "/positions/closed-trade-reconciliation?trade_id={}",
-        identity.trade_id
-    ))
-    .await
-    .ok()?;
+    let response = state
+        .position_management_get(&format!(
+            "/positions/closed-trade-reconciliation?trade_id={}",
+            identity.trade_id
+        ))
+        .await
+        .ok()?;
     if response.get("status").and_then(serde_json::Value::as_str) != Some("reconciled") {
         return None;
     }
@@ -1934,15 +1936,16 @@ fn queue_post_exit_observation(
     } else {
         -1.0
     };
-    let strategy_horizon_ms = payload["exit_parameter_provenance"]["maximum_holding_duration"]
-        ["effective_ms"]
-        .as_u64()
-        .zip(payload["entry_context"]["timestamp_ms"].as_u64())
-        .map(|(maximum_hold_ms, entry_at_ms)| {
-            maximum_hold_ms.saturating_sub(now.saturating_sub(entry_at_ms))
-        })
-        .unwrap_or(0);
-    let target_horizon_ms = POST_EXIT_OBSERVATION_HORIZON_MS.max(strategy_horizon_ms)
+    let strategy_horizon_ms =
+        payload["exit_parameter_provenance"]["maximum_holding_duration"]["effective_ms"]
+            .as_u64()
+            .zip(payload["entry_context"]["timestamp_ms"].as_u64())
+            .map(|(maximum_hold_ms, entry_at_ms)| {
+                maximum_hold_ms.saturating_sub(now.saturating_sub(entry_at_ms))
+            })
+            .unwrap_or(0);
+    let target_horizon_ms = POST_EXIT_OBSERVATION_HORIZON_MS
+        .max(strategy_horizon_ms)
         .min(30 * 24 * 60 * 60 * 1_000);
     let event_id = format!("exit-timing:{trade_id}");
     if settings
@@ -2052,7 +2055,9 @@ fn new_position_exit_order(
             execution_profile_version: Some(1),
             parameter_hash: assignment["profile_id"].as_str().map(str::to_owned),
             event_identity_version: None,
-            event_id: assignment["source_insight_event_id"].as_str().map(str::to_owned),
+            event_id: assignment["source_insight_event_id"]
+                .as_str()
+                .map(str::to_owned),
             episode_id: None,
             submission_request: None,
             submission_recovery_context: Some(serde_json::json!({
@@ -2874,8 +2879,8 @@ mod tests {
                 profile_version: Some(1),
                 execution_mode: "paper".into(),
                 entry_policy: "strict".into(),
-            structure_attribution: None,
-            structure_policy_reference: None,
+                structure_attribution: None,
+                structure_policy_reference: None,
                 source: "auto_trader_entry_reservation".into(),
             }),
             entry_timestamp_ms: 1_000,
@@ -3475,8 +3480,14 @@ mod tests {
         queue_post_exit_observation(&mut settings, &payload, exit_at);
 
         let observation = &settings.post_exit_observations[0];
-        assert_eq!(observation["observe_at_ms"], exit_at + POST_EXIT_OBSERVATION_HORIZON_MS);
-        assert_eq!(observation["horizon_source"], "minimum_sixty_minute_horizon");
+        assert_eq!(
+            observation["observe_at_ms"],
+            exit_at + POST_EXIT_OBSERVATION_HORIZON_MS
+        );
+        assert_eq!(
+            observation["horizon_source"],
+            "minimum_sixty_minute_horizon"
+        );
 
         let mut longer_settings = Settings::default();
         let longer_payload = serde_json::json!({
@@ -3495,6 +3506,9 @@ mod tests {
         queue_post_exit_observation(&mut longer_settings, &longer_payload, exit_at);
         let longer = &longer_settings.post_exit_observations[0];
         assert_eq!(longer["observe_at_ms"], exit_at + 2 * 86_400_000_u64);
-        assert_eq!(longer["horizon_source"], "remaining_strategy_holding_horizon");
+        assert_eq!(
+            longer["horizon_source"],
+            "remaining_strategy_holding_horizon"
+        );
     }
 }

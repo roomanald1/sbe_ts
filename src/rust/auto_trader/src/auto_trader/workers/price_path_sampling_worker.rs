@@ -416,11 +416,13 @@ async fn run_trade_price_path_sampling(
         .collect::<BTreeSet<_>>();
     let mut input_tasks = JoinSet::new();
     for (symbol, since_ms) in path_since_by_symbol {
+        let paper_exchange_state = state.clone();
         input_tasks.spawn(async move {
-            let result = crate::service_rpc::execution_get(&format!(
-                "/internal/market-quote-path?symbol={symbol}&since_ms={since_ms}&limit=600"
-            ))
-            .await;
+            let result = paper_exchange_state
+                .paper_exchange_get(&format!(
+                    "/internal/market-quote-path?symbol={symbol}&since_ms={since_ms}&limit=600"
+                ))
+                .await;
             (symbol, since_ms, result)
         });
     }
@@ -438,11 +440,11 @@ async fn run_trade_price_path_sampling(
     }
     let mut fx_tasks = JoinSet::new();
     for symbol in fx_symbols {
+        let paper_exchange_state = state.clone();
         fx_tasks.spawn(async move {
-            let result = crate::service_rpc::execution_get(&format!(
-                "/internal/market-mark?symbol={symbol}"
-            ))
-            .await;
+            let result = paper_exchange_state
+                .paper_exchange_get(&format!("/internal/market-mark?symbol={symbol}"))
+                .await;
             (symbol, result)
         });
     }

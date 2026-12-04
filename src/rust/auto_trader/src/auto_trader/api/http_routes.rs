@@ -109,7 +109,11 @@ pub(crate) async fn apply_test_only_synthetic_walk_forward_snapshot(
     // Exercise the production ingestion and qualification gates in memory;
     // never persist or serialize this synthetic capability path.
     apply_learning_snapshot_inner(state, snapshot, true).await;
-    state.settings.lock().await.test_only_synthetic_walk_forward_token = Some(CAPABILITY.into());
+    state
+        .settings
+        .lock()
+        .await
+        .test_only_synthetic_walk_forward_token = Some(CAPABILITY.into());
     true
 }
 
@@ -1024,6 +1028,45 @@ pub fn router() -> Router {
     router_with_socket().0
 }
 
+fn spawn_decision_audit_worker(
+    decision_queue: AuditQueue,
+    decision_health: Arc<AtomicU64>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(async move {
+        const WATERMARK_INTERVAL: Duration = Duration::from_secs(5 * 60);
+        let mut watermark_interval = tokio::time::interval_at(
+            tokio::time::Instant::now() + WATERMARK_INTERVAL,
+            WATERMARK_INTERVAL,
+        );
+        let watermark_in_flight = Arc::new(AtomicBool::new(false));
+        loop {
+            tokio::select! {
+                payload = decision_queue.recv() => {
+                    store_execution_audit_until_saved(&payload, &decision_health, 1).await;
+                    if decision_queue.depth() == 0 {
+                        decision_health.fetch_or(1, Ordering::Relaxed);
+                    }
+                }
+                _ = watermark_interval.tick() => {
+                    if !watermark_in_flight.swap(true, Ordering::AcqRel) {
+                        let observed_at_ms = current_epoch_ms();
+                        let watermark = decision_queue.loss_watermark(observed_at_ms);
+                        let payload = decision_audit_queue_loss_watermark_payload(
+                            watermark,
+                            observed_at_ms,
+                        );
+                        let in_flight = Arc::clone(&watermark_in_flight);
+                        tokio::spawn(async move {
+                            let _ = store_auto_trader_audit(&payload).await;
+                            in_flight.store(false, Ordering::Release);
+                        });
+                    }
+                }
+            }
+        }
+    })
+}
+
 pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
     let state_file_path = settings_path();
     let settings_path = settings_database_path(&state_file_path);
@@ -1166,39 +1209,7 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
     });
     let decision_queue = audit_tx.clone();
     let decision_health = Arc::clone(&audit_health);
-    tokio::spawn(async move {
-        const WATERMARK_INTERVAL: Duration = Duration::from_secs(5 * 60);
-        let mut watermark_interval = tokio::time::interval_at(
-            tokio::time::Instant::now() + WATERMARK_INTERVAL,
-            WATERMARK_INTERVAL,
-        );
-        let watermark_in_flight = Arc::new(AtomicBool::new(false));
-        loop {
-            tokio::select! {
-                payload = decision_queue.recv() => {
-                    store_execution_audit_until_saved(&payload, &decision_health, 1).await;
-                    if decision_queue.depth() == 0 {
-                        decision_health.fetch_or(1, Ordering::Relaxed);
-                    }
-                }
-                _ = watermark_interval.tick() => {
-                    if !watermark_in_flight.swap(true, Ordering::AcqRel) {
-                        let observed_at_ms = current_epoch_ms();
-                        let watermark = decision_queue.loss_watermark(observed_at_ms);
-                        let payload = decision_audit_queue_loss_watermark_payload(
-                            watermark,
-                            observed_at_ms,
-                        );
-                        let in_flight = Arc::clone(&watermark_in_flight);
-                        tokio::spawn(async move {
-                            let _ = store_auto_trader_audit(&payload).await;
-                            in_flight.store(false, Ordering::Release);
-                        });
-                    }
-                }
-            }
-        }
-    });
+    let _decision_audit_worker = spawn_decision_audit_worker(decision_queue, decision_health);
     let carry_legacy_path = std::env::var_os("POSITIONS_FILE")
         .map(PathBuf::from)
         .and_then(|path| {
@@ -1241,6 +1252,10 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
     let state = AutoTraderState {
         #[cfg(any(feature = "benchmark-support", test))]
         benchmark_clock: None,
+        #[cfg(test)]
+        test_position_management_endpoint: None,
+        #[cfg(test)]
+        test_paper_exchange_endpoint: None,
         latest_live_strategy_signals: Arc::new(Mutex::new(BTreeMap::new())),
         strategy_diagnostic: Arc::new(std::sync::Mutex::new(Vec::new())),
         latest_strategy_blockers: Arc::new(std::sync::Mutex::new(BTreeMap::new())),
@@ -1262,8 +1277,9 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
         price_path_sampler_last_error: Arc::new(Mutex::new(None)),
         settings_persist_notify: Arc::new(Notify::new()),
         settings_persist_write_lock: Arc::new(Mutex::new(())),
-        entry_diagnostic_history_last_checkpoint_requested_at:
-            Arc::new(std::sync::Mutex::new(None)),
+        entry_diagnostic_history_last_checkpoint_requested_at: Arc::new(std::sync::Mutex::new(
+            None,
+        )),
         settings_persist_revision: Arc::new(AtomicU64::new(0)),
         settings_persist_durable_revision: Arc::new(AtomicU64::new(0)),
         settings_persist_durable_waiters: Arc::new(AtomicU64::new(0)),
@@ -2236,14 +2252,14 @@ fn start_learning_feedback_worker(state: &AutoTraderState) {
                         == Some(strategy::ExecutionOutcomeHorizonStatus::Pending)
                     {
                         let horizon_observed_at_ms = current_time_ms();
-                        match resolve_execution_outcome_horizon(&mut event, horizon_observed_at_ms).await {
+                        match resolve_execution_outcome_horizon(&mut event, horizon_observed_at_ms)
+                            .await
+                        {
                             Ok(true) => {
                                 event.observed_at_ms = horizon_observed_at_ms;
-                                if let Err(error) = persist_resolved_execution_outcome(
-                                    &publisher_state,
-                                    &event,
-                                )
-                                .await
+                                if let Err(error) =
+                                    persist_resolved_execution_outcome(&publisher_state, &event)
+                                        .await
                                 {
                                     crate::service_log!(
                                         "WARN",
@@ -2292,11 +2308,8 @@ fn start_learning_feedback_worker(state: &AutoTraderState) {
                     let prior_after_cost_status = event.after_cost_status;
                     update_execution_after_cost_status(&mut event);
                     if event.after_cost_status != prior_after_cost_status {
-                        if let Err(error) = persist_resolved_execution_outcome(
-                            &publisher_state,
-                            &event,
-                        )
-                        .await
+                        if let Err(error) =
+                            persist_resolved_execution_outcome(&publisher_state, &event).await
                         {
                             crate::service_log!(
                                 "WARN",
@@ -2346,11 +2359,9 @@ fn start_learning_feedback_worker(state: &AutoTraderState) {
                             let _ = request_settings_persist(&publisher_state);
                         }
                         FeedbackDeliveryOutcome::Retained => {
-                            if let Err(error) = rotate_execution_outcome_durably(
-                                &publisher_state,
-                                &event.event_id,
-                            )
-                            .await
+                            if let Err(error) =
+                                rotate_execution_outcome_durably(&publisher_state, &event.event_id)
+                                    .await
                             {
                                 crate::service_log!(
                                     "WARN",
@@ -2391,10 +2402,8 @@ async fn rotate_execution_outcome_durably(
     event_id: &str,
 ) -> Result<(), (StatusCode, String)> {
     let mut settings = state.settings.lock().await;
-    let rotated = rotate_execution_outcome_to_back(
-        &mut settings.execution_feedback_outbox,
-        event_id,
-    );
+    let rotated =
+        rotate_execution_outcome_to_back(&mut settings.execution_feedback_outbox, event_id);
     drop(settings);
     if rotated {
         request_settings_persist(state)?;
@@ -2507,9 +2516,7 @@ fn resolve_execution_horizon_pages(
     now_ms: u64,
     pages: &[serde_json::Value],
 ) -> ExecutionHorizonResolution {
-    if !execution_market_mark_valid(decision)
-        || horizon_ms != EXECUTION_OUTCOME_HORIZON_MS
-    {
+    if !execution_market_mark_valid(decision) || horizon_ms != EXECUTION_OUTCOME_HORIZON_MS {
         return ExecutionHorizonResolution::Unavailable;
     }
     let target_ms = decision.quote_timestamp_ms.saturating_add(horizon_ms);
@@ -2616,7 +2623,9 @@ async fn resolve_execution_outcome_horizon(
             all_pages_read = true;
             break;
         }
-        let Some(next_cursor) = page["next_cursor"].as_i64().filter(|cursor| *cursor > after_cursor)
+        let Some(next_cursor) = page["next_cursor"]
+            .as_i64()
+            .filter(|cursor| *cursor > after_cursor)
         else {
             event.horizon_status = Some(strategy::ExecutionOutcomeHorizonStatus::Unavailable);
             return Ok(true);
@@ -3473,12 +3482,7 @@ mod execution_horizon_contract_tests {
         let mut malformed = evidence(15_000, 6);
         malformed["source_record_id"] = serde_json::json!("wrong-id");
         assert_eq!(
-            resolve_execution_horizon_pages(
-                &decision,
-                5_000,
-                20_000,
-                &[page(vec![malformed])]
-            ),
+            resolve_execution_horizon_pages(&decision, 5_000, 20_000, &[page(vec![malformed])]),
             ExecutionHorizonResolution::Unavailable
         );
 
@@ -3486,12 +3490,7 @@ mod execution_horizon_contract_tests {
         reset["source_epoch"] = serde_json::json!("epoch-2");
         reset["source_record_id"] = serde_json::json!("paper-book:v1:epoch-2:BTC-USDT:6");
         assert_eq!(
-            resolve_execution_horizon_pages(
-                &decision,
-                5_000,
-                20_000,
-                &[page(vec![reset])]
-            ),
+            resolve_execution_horizon_pages(&decision, 5_000, 20_000, &[page(vec![reset])]),
             ExecutionHorizonResolution::Unavailable
         );
 
@@ -3566,9 +3565,11 @@ mod execution_horizon_contract_tests {
             .cloned()
             .unwrap();
         assert_eq!(selected.event_id, "complete-second");
-        assert!(resolve_execution_outcome_horizon(&mut selected.clone(), 20_000)
-            .await
-            .unwrap());
+        assert!(
+            resolve_execution_outcome_horizon(&mut selected.clone(), 20_000)
+                .await
+                .unwrap()
+        );
 
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
@@ -3658,16 +3659,19 @@ mod execution_horizon_contract_tests {
         let mut resolved = pending;
         resolved.horizon_status = Some(strategy::ExecutionOutcomeHorizonStatus::Complete);
         resolved.observed_at_ms = 20_000;
-        resolved.outcome_mark = Some(serde_json::from_value(serde_json::json!({
-            "symbol":"BTC-USDT",
-            "quote_timestamp_ms":18_000,
-            "bid":99.0,
-            "ask":101.0,
-            "source_system":"paper_exchange.market_data_cache",
-            "source_epoch":"epoch-1",
-            "source_cursor":7,
-            "source_record_id":"paper-book:v1:epoch-1:BTC-USDT:7"
-        })).unwrap());
+        resolved.outcome_mark = Some(
+            serde_json::from_value(serde_json::json!({
+                "symbol":"BTC-USDT",
+                "quote_timestamp_ms":18_000,
+                "bid":99.0,
+                "ask":101.0,
+                "source_system":"paper_exchange.market_data_cache",
+                "source_epoch":"epoch-1",
+                "source_cursor":7,
+                "source_record_id":"paper-book:v1:epoch-1:BTC-USDT:7"
+            }))
+            .unwrap(),
+        );
 
         persist_resolved_execution_outcome(&state, &resolved)
             .await
@@ -3804,5 +3808,172 @@ mod closed_trade_metrics_migration_tests {
             scout_feedback_parameter_keys(strategy, Some(&key)),
             combination.keys().cloned().collect()
         );
+    }
+}
+
+#[cfg(test)]
+mod decision_audit_worker_tests {
+    use super::*;
+    use rsocket_rust::prelude::*;
+    use rsocket_rust_transport_websocket::WebsocketServerTransport;
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+
+    struct InsightsEndpointGuard(Option<String>);
+
+    impl InsightsEndpointGuard {
+        fn set(endpoint: String) -> Self {
+            let previous = std::env::var("INSIGHTS_BROWSER_RSOCKET_URL").ok();
+            unsafe { std::env::set_var("INSIGHTS_BROWSER_RSOCKET_URL", endpoint) };
+            Self(previous)
+        }
+    }
+
+    impl Drop for InsightsEndpointGuard {
+        fn drop(&mut self) {
+            match self.0.take() {
+                Some(previous) => unsafe {
+                    std::env::set_var("INSIGHTS_BROWSER_RSOCKET_URL", previous)
+                },
+                None => unsafe { std::env::remove_var("INSIGHTS_BROWSER_RSOCKET_URL") },
+            }
+        }
+    }
+
+    #[derive(Clone)]
+    struct FailingThenRecoveringInsights {
+        requests: Arc<Mutex<Vec<crate::service_rpc::RpcRequest>>>,
+        retry_seen: Arc<Notify>,
+        release_retry: Arc<Notify>,
+    }
+
+    #[rsocket_rust::async_trait]
+    impl RSocket for FailingThenRecoveringInsights {
+        async fn metadata_push(&self, _request: Payload) -> rsocket_rust::Result<()> {
+            anyhow::bail!("unsupported")
+        }
+
+        async fn fire_and_forget(&self, _request: Payload) -> rsocket_rust::Result<()> {
+            anyhow::bail!("unsupported")
+        }
+
+        async fn request_response(
+            &self,
+            payload: Payload,
+        ) -> rsocket_rust::Result<Option<Payload>> {
+            let request: crate::service_rpc::RpcRequest =
+                serde_json::from_slice(payload.data().unwrap())?;
+            let attempt = {
+                let mut requests = self.requests.lock().unwrap();
+                requests.push(request);
+                requests.len()
+            };
+            let status = if attempt == 1 {
+                503
+            } else {
+                self.retry_seen.notify_one();
+                self.release_retry.notified().await;
+                202
+            };
+            let response = crate::service_rpc::RpcResponse {
+                status,
+                body: serde_json::json!({"persisted": status == 202}),
+                headers: Default::default(),
+            };
+            Ok(Some(
+                Payload::builder()
+                    .set_data(serde_json::to_vec(&response).unwrap())
+                    .build(),
+            ))
+        }
+
+        fn request_stream(&self, _request: Payload) -> Flux<rsocket_rust::Result<Payload>> {
+            Box::pin(futures_util::stream::empty())
+        }
+
+        fn request_channel(
+            &self,
+            _requests: Flux<rsocket_rust::Result<Payload>>,
+        ) -> Flux<rsocket_rust::Result<Payload>> {
+            Box::pin(futures_util::stream::empty())
+        }
+    }
+
+    #[tokio::test]
+    async fn decision_queue_recovers_health_only_after_retry_is_durable_and_drained() {
+        let _environment = service_endpoint_environment_lock();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let retry_seen = Arc::new(Notify::new());
+        let release_retry = Arc::new(Notify::new());
+        let responder = FailingThenRecoveringInsights {
+            requests: Arc::clone(&requests),
+            retry_seen: Arc::clone(&retry_seen),
+            release_retry: Arc::clone(&release_retry),
+        };
+        let server = RSocketFactory::receive()
+            .transport(WebsocketServerTransport::from(address.to_string()))
+            .acceptor(Box::new(move |_, _| Ok(Box::new(responder.clone()))))
+            .serve();
+        let server_task = tokio::spawn(server);
+        let _endpoint = InsightsEndpointGuard::set(format!("ws://{address}"));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let queue = AuditQueue::new(
+            DECISION_AUDIT_QUEUE_CAPACITY,
+            DECISION_AUDIT_QUEUE_MAX_BYTES,
+        );
+        let health = Arc::new(AtomicU64::new(3));
+        let payload = serde_json::json!({
+            "decision_id": "decision:v1:worker-retry-once",
+            "stage": "decision",
+            "timestamp": 1_800_000_000_000_u64,
+            "symbol": "BTC-USDT",
+            "decision": {"status": "held"}
+        });
+        assert_eq!(queue.enqueue(payload), AuditEnqueueResult::Queued);
+        let worker = spawn_decision_audit_worker(queue.clone(), Arc::clone(&health));
+
+        tokio::time::timeout(Duration::from_secs(3), retry_seen.notified())
+            .await
+            .expect("failed first request reaches the controlled retry");
+        assert_eq!(queue.depth(), 0, "event is in flight during retry");
+        assert_eq!(queue.dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(health.load(Ordering::Relaxed) & 1, 0);
+        assert_eq!(health.load(Ordering::Relaxed) & 2, 2);
+
+        release_retry.notify_one();
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while health.load(Ordering::Relaxed) & 1 == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("health recovers after the successful retry and empty queue");
+        assert_eq!(queue.depth(), 0);
+        assert_eq!(queue.dropped.load(Ordering::Relaxed), 0);
+
+        let attempts = requests.lock().unwrap().clone();
+        assert_eq!(
+            attempts.len(),
+            2,
+            "the single failed request is retried once"
+        );
+        assert_eq!(
+            attempts[0], attempts[1],
+            "retry keeps the exact decision identity"
+        );
+        assert_eq!(attempts[0].method, "POST");
+        assert_eq!(attempts[0].path, "/signals/auto-trader-audit");
+        assert_eq!(
+            attempts[0].body.as_ref().unwrap()["decision_id"],
+            "decision:v1:worker-retry-once"
+        );
+
+        worker.abort();
+        server_task.abort();
     }
 }

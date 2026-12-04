@@ -202,6 +202,7 @@ async fn submit_position_exit_order(
             .executable_entry_context
             .as_ref()
             .and_then(|context| context.get("action_arm_lineage").cloned()),
+        Some(state),
     )
     .await
     {
@@ -241,7 +242,7 @@ async fn submit_position_exit_order(
         .is_some_and(|filled| filled.is_finite() && filled + 1e-12 >= quantity);
     let independent_reconciliation = if reconciliation_fill_complete {
         match canonical_lifecycle_identity {
-            Some(identity) => fetch_independent_closed_trade_reconciliation(identity).await,
+            Some(identity) => fetch_independent_closed_trade_reconciliation(state, identity).await,
             None => None,
         }
     } else {
