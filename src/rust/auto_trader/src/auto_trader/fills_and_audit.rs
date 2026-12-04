@@ -2757,8 +2757,11 @@ mod strategy_lot_pnl_tests {
         let entry = strategy::ExecutionMarketMark {
             symbol: symbol.into(),
             quote_timestamp_ms: 10_000,
-            bid: 99.9,
-            ask: 100.0,
+            // The cache-mark identity is also persisted as the first
+            // feed-handler path row, so both projections must carry the
+            // exact same quote values as well as the exact same record ID.
+            bid: 100.0,
+            ask: 100.1,
             source_system: "paper_exchange.market_data_cache".into(),
             source_epoch: epoch.into(),
             source_cursor: 10,
