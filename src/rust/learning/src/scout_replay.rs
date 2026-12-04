@@ -695,6 +695,7 @@ fn structure_policy_assessments(pairs: &[Value], run_id: &str) -> (Value, bool) 
             Some(
                 "REV-123"
                     | "REV-3DRIVE"
+                    | "CLASS-CUP"
                     | "CLASS-DOUBLE"
                     | "CLASS-HS"
                     | "CLASS-TRIPLE"
@@ -1902,6 +1903,7 @@ fn structure_policy_source_occurrence_is_complete(attribution: &Value) -> bool {
         source.catalogue_id.as_str(),
         "REV-123"
             | "REV-3DRIVE"
+            | "CLASS-CUP"
             | "CLASS-DOUBLE"
             | "CLASS-HS"
             | "CLASS-TRIPLE"
@@ -1923,6 +1925,54 @@ fn structure_policy_source_occurrence_is_complete(attribution: &Value) -> bool {
     let Some(context) = source.context.as_ref() else {
         return false;
     };
+    if source.catalogue_id == "CLASS-CUP" {
+        if source.detector_version != "CLASS-CUP:v1" {
+            return false;
+        }
+        let Some(geometry) = context.cup_geometry.as_ref() else {
+            return false;
+        };
+        let (
+            Some(pivots),
+            Some(detected),
+            Some(confirmed),
+            Some(occurred),
+            Some(detected_at),
+            Some(confirmed_at),
+            Some(expiry),
+        ) = (
+            geometry.pivots.as_ref(),
+            geometry.pivot_detection_at_ms.as_ref(),
+            geometry.pivot_confirmation_at_ms.as_ref(),
+            geometry.occurred_at_ms,
+            geometry.detected_at_ms,
+            geometry.confirmed_at_ms,
+            geometry.expiry_at_ms,
+        )
+        else {
+            return false;
+        };
+        return context.direction.as_deref() == Some("bullish")
+            && context.level == geometry.rim_level
+            && context.target_level == geometry.target_level
+            && context.occurred_at_ms == Some(occurred)
+            && context.detected_at_ms == Some(detected_at)
+            && context.confirmed_at_ms == Some(confirmed_at)
+            && context.expiry_at_ms == Some(expiry)
+            && pivots.len() == 9
+            && detected.len() == 9
+            && confirmed.len() == 9
+            && occurred <= detected_at
+            && detected_at <= confirmed_at
+            && expiry >= confirmed_at
+            && pivots.last().is_some_and(|(at, _)| *at <= confirmed_at)
+            && detected.iter().copied().max() == Some(detected_at)
+            && confirmed
+                .iter()
+                .copied()
+                .max()
+                .is_some_and(|at| at < confirmed_at);
+    }
     if matches!(
         source.catalogue_id.as_str(),
         "CLASS-CHANNEL"
@@ -7739,6 +7789,134 @@ mod tests {
                 ));
             }
         }
+    }
+
+    #[test]
+    fn class_cup_replay_groups_only_complete_source_geometry_and_keeps_it_nonpublishing() {
+        let parameters = BTreeMap::from([
+            ("confirmed_pivots".into(), 9.0),
+            ("left_right_rim_tolerance_depth".into(), 0.15),
+            ("minimum_cup_depth_fraction".into(), 0.05),
+            ("maximum_cup_depth_fraction".into(), 0.35),
+            ("minimum_cup_duration_bars".into(), 6.0),
+            ("maximum_cup_duration_bars".into(), 200.0),
+            ("maximum_inner_pivot_asymmetry_depth".into(), 0.75),
+            ("maximum_handle_retrace_depth".into(), 0.50),
+            ("minimum_prior_advance_depth".into(), 0.50),
+            ("maximum_cup_midpoint_offset_fraction".into(), 0.30),
+            ("expiry_bars_after_handle_confirmation".into(), 30.0),
+            ("confirmation_close_strictly_above_rim".into(), 1.0),
+            ("invalidation_low_strictly_below_handle".into(), 1.0),
+            ("target_rim_height_projection".into(), 1.0),
+            ("pivot_left".into(), 2.0),
+            ("pivot_right".into(), 2.0),
+        ]);
+        let at = [
+            60_000, 120_000, 180_000, 240_000, 300_000, 360_000, 420_000, 480_000, 540_000,
+        ];
+        let source = strategy::StructureAttribution {
+            schema_version: strategy::StructureAttribution::SCHEMA_VERSION.into(),
+            catalogue_id: "CLASS-CUP".into(),
+            detector_id: "CLASS-CUP:v1".into(),
+            detector_version: "CLASS-CUP:v1".into(),
+            variant_id: "default".into(),
+            parameters_sha256: strategy::StructureAttribution::parameters_sha256_for(&parameters),
+            parameters: Some(parameters),
+            opportunity_cluster_id: "op1-0123456789abcdef0123456789abcdef".into(),
+            arm_role: "context".into(),
+            context: Some(strategy::StructureAttributionContext {
+                timeframe: Some("60000ms".into()),
+                direction: Some("bullish".into()),
+                market_regime: Some("trend".into()),
+                horizon_seconds: Some(60),
+                level: Some(100.0),
+                target_level: Some(120.0),
+                occurred_at_ms: Some(at[7]),
+                detected_at_ms: Some(at[8]),
+                confirmed_at_ms: Some(659_999),
+                expiry_at_ms: Some(2_340_000),
+                cup_geometry: Some(strategy::StructureCupGeometry {
+                    pivots: Some(vec![
+                        (at[0], 90.0),
+                        (at[1], 100.0),
+                        (at[2], 88.0),
+                        (at[3], 84.0),
+                        (at[4], 80.0),
+                        (at[5], 84.0),
+                        (at[6], 88.0),
+                        (at[7], 100.0),
+                        (at[8], 92.0),
+                    ]),
+                    pivot_detection_at_ms: Some(at.to_vec()),
+                    pivot_confirmation_at_ms: Some(at.to_vec()),
+                    rim_level: Some(100.0),
+                    base_level: Some(80.0),
+                    invalidation_level: Some(92.0),
+                    target_level: Some(120.0),
+                    occurred_at_ms: Some(at[7]),
+                    detected_at_ms: Some(at[8]),
+                    confirmed_at_ms: Some(659_999),
+                    expiry_at_ms: Some(2_340_000),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+        };
+        assert!(source.is_valid());
+        let source_value = serde_json::to_value(&source).unwrap();
+        let source_geometry = source_value["context"]["cup_geometry"].clone();
+        let mut pair = json!({
+            "candidate":{"structure_attribution":source_value,"profile_id":"p1","profile_version":2},
+            "symbol":"BTC-USDT","strategy":"live-momentum","direction":"bullish",
+            "market_regime":"trend","horizon_seconds":60,"evaluated_timestamp_ms":659999
+        });
+        let attribution = &pair["candidate"]["structure_attribution"];
+        assert!(structure_policy_source_occurrence_is_complete(attribution));
+        let (assessments, truncated) =
+            structure_policy_assessments(&[pair.clone()], "class-cup-source");
+        assert!(!truncated);
+        assert_eq!(assessments.as_array().unwrap().len(), 1);
+        assert_eq!(assessments[0]["identity"]["catalogue_id"], "CLASS-CUP");
+        assert_eq!(
+            assessments[0]["identity"]["parameters"],
+            pair["candidate"]["structure_attribution"]["parameters"]
+        );
+        assert_eq!(assessments[0]["baseline_preserved"], true);
+        assert_ne!(assessments[0]["publication_eligible"], true);
+        assert_ne!(assessments[0]["selected"], true);
+        assert_eq!(
+            pair["candidate"]["structure_attribution"]["context"]["cup_geometry"]["pivots"]
+                .as_array()
+                .unwrap()
+                .len(),
+            9
+        );
+
+        pair["candidate"]["structure_attribution"]["context"]["cup_geometry"] = Value::Null;
+        assert!(!structure_policy_source_occurrence_is_complete(
+            &pair["candidate"]["structure_attribution"]
+        ));
+        assert!(
+            structure_policy_assessments(&[pair.clone()], "class-cup-missing")
+                .0
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+
+        pair["candidate"]["structure_attribution"]["context"]["cup_geometry"] = source_geometry;
+        pair["candidate"]["structure_attribution"]["context"]["cup_geometry"]["pivot_detection_at_ms"]
+            [8] = 700_000.into();
+        assert!(!structure_policy_source_occurrence_is_complete(
+            &pair["candidate"]["structure_attribution"]
+        ));
+        assert!(
+            structure_policy_assessments(&[pair], "class-cup-mismatch")
+                .0
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
     }
 
     #[test]

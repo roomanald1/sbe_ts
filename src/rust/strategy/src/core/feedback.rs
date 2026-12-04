@@ -118,6 +118,11 @@ pub struct StructureAttributionContext {
     /// Validated independently from the legacy REV-3DRIVE point contract.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structure_pattern_geometry: Option<crate::StructurePatternGeometry>,
+    /// Exact source-issued CLASS-CUP geometry. Kept separate from generic
+    /// pattern geometry so all nine pivots and Cup-specific levels survive
+    /// durable attribution and replay grouping without reconstruction.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cup_geometry: Option<crate::StructureCupGeometry>,
     /// Causal ATR price unit used to compute the sweep penetration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub atr_at_sweep: Option<f64>,
@@ -1152,6 +1157,81 @@ impl StructureAttributionContext {
                             .is_none_or(|target| target.is_finite() && target > 0.0)
                         && lifecycle
                 })
+            && self.cup_geometry.as_ref().is_none_or(|geometry| {
+                let (
+                    Some(pivots),
+                    Some(detected),
+                    Some(confirmed),
+                    Some(rim),
+                    Some(base),
+                    Some(invalidation),
+                    Some(target),
+                    Some(occurred),
+                    Some(detected_at),
+                    Some(confirmed_at),
+                    Some(expiry),
+                ) = (
+                    geometry.pivots.as_ref(),
+                    geometry.pivot_detection_at_ms.as_ref(),
+                    geometry.pivot_confirmation_at_ms.as_ref(),
+                    geometry.rim_level,
+                    geometry.base_level,
+                    geometry.invalidation_level,
+                    geometry.target_level,
+                    geometry.occurred_at_ms,
+                    geometry.detected_at_ms,
+                    geometry.confirmed_at_ms,
+                    geometry.expiry_at_ms,
+                )
+                else {
+                    return false;
+                };
+                let latest_detection = detected.iter().copied().max();
+                let latest_confirmation = confirmed.iter().copied().max();
+                pivots.len() == 9
+                    && detected.len() == 9
+                    && confirmed.len() == 9
+                    && pivots
+                        .windows(2)
+                        .all(|pair| pair[0].0 > 0 && pair[0].0 < pair[1].0)
+                    && pivots
+                        .iter()
+                        .all(|(at, price)| *at > 0 && price.is_finite() && *price > 0.0)
+                    && detected
+                        .iter()
+                        .zip(pivots)
+                        .all(|(at, (pivot_at, _))| *at >= *pivot_at)
+                    && confirmed
+                        .iter()
+                        .zip(detected)
+                        .all(|(confirmed_at, detected_at)| confirmed_at >= detected_at)
+                    && [rim, base, invalidation, target]
+                        .into_iter()
+                        .all(|value| value.is_finite() && value > 0.0)
+                    && pivots[1].1 == rim
+                    && pivots[4].1 == base
+                    && pivots[7].1 == rim
+                    && rim > base
+                    && invalidation < rim
+                    && target > rim
+                    && occurred > 0
+                    && occurred <= detected_at
+                    && detected_at <= confirmed_at
+                    && latest_detection == Some(detected_at)
+                    && latest_confirmation.is_some_and(|latest| latest < confirmed_at)
+                    && self.level == Some(rim)
+                    && self.target_level == Some(target)
+                    && self.occurred_at_ms == Some(occurred)
+                    && self.detected_at_ms == Some(detected_at)
+                    && self.confirmed_at_ms == Some(confirmed_at)
+                    && self.expiry_at_ms == Some(expiry)
+                    && expiry >= confirmed_at
+                    && geometry
+                        .invalidated_at_ms
+                        .is_none_or(|at| confirmed_at <= at && at <= expiry)
+                    && geometry.expired_at_ms.is_none_or(|at| expiry < at)
+                    && !(geometry.invalidated_at_ms.is_some() && geometry.expired_at_ms.is_some())
+            })
             && self.target_level.is_none_or(|target| {
                 self.level
                     .zip(self.direction.as_deref())
@@ -1686,7 +1766,13 @@ impl StructureAttribution {
                     .structure_pattern_geometry
                     .as_ref()
                     .is_none_or(|geometry| geometry.detector_id == self.detector_id)
+                    && context.cup_geometry.is_some() == (self.detector_id == "CLASS-CUP:v1")
             })
+            && (self.detector_id != "CLASS-CUP:v1"
+                || self
+                    .context
+                    .as_ref()
+                    .is_some_and(|context| context.cup_geometry.is_some()))
             && self.canonical_triangle_contract()
             && self.canonical_wedge_contract()
             && self.canonical_triple_contract()
@@ -1736,6 +1822,61 @@ mod structure_attribution_tests {
         }
     }
 
+    fn class_cup_attribution() -> StructureAttribution {
+        let parameters = BTreeMap::from([("confirmed_pivots".into(), 9.0)]);
+        let pivots = vec![
+            (60_000, 90.0),
+            (120_000, 100.0),
+            (180_000, 88.0),
+            (240_000, 84.0),
+            (300_000, 80.0),
+            (360_000, 84.0),
+            (420_000, 88.0),
+            (480_000, 100.0),
+            (540_000, 92.0),
+        ];
+        let geometry = crate::StructureCupGeometry {
+            pivots: Some(pivots),
+            pivot_detection_at_ms: Some(vec![
+                60_000, 120_000, 180_000, 240_000, 300_000, 360_000, 420_000, 480_000, 540_000,
+            ]),
+            pivot_confirmation_at_ms: Some(vec![
+                60_000, 120_000, 180_000, 240_000, 300_000, 360_000, 420_000, 480_000, 540_000,
+            ]),
+            rim_level: Some(100.0),
+            base_level: Some(80.0),
+            invalidation_level: Some(92.0),
+            target_level: Some(120.0),
+            occurred_at_ms: Some(480_000),
+            detected_at_ms: Some(540_000),
+            confirmed_at_ms: Some(659_999),
+            expiry_at_ms: Some(2_340_000),
+            ..Default::default()
+        };
+        StructureAttribution {
+            schema_version: StructureAttribution::SCHEMA_VERSION.into(),
+            catalogue_id: "CLASS-CUP".into(),
+            detector_id: "CLASS-CUP:v1".into(),
+            detector_version: "CLASS-CUP:v1".into(),
+            variant_id: "default".into(),
+            parameters_sha256: StructureAttribution::parameters_sha256_for(&parameters),
+            parameters: Some(parameters),
+            opportunity_cluster_id: "op1-0123456789abcdef0123456789abcdef".into(),
+            arm_role: "context".into(),
+            context: Some(StructureAttributionContext {
+                direction: Some("bullish".into()),
+                level: Some(100.0),
+                target_level: Some(120.0),
+                occurred_at_ms: Some(480_000),
+                detected_at_ms: Some(540_000),
+                confirmed_at_ms: Some(659_999),
+                expiry_at_ms: Some(2_340_000),
+                cup_geometry: Some(geometry),
+                ..Default::default()
+            }),
+        }
+    }
+
     #[test]
     fn structure_attribution_is_versioned_and_validates_identity() {
         let valid = attribution();
@@ -1759,6 +1900,40 @@ mod structure_attribution_tests {
         hash_only.parameters = None;
         assert!(hash_only.is_valid());
         assert!(!hash_only.has_verified_parameters());
+    }
+
+    #[test]
+    fn class_cup_attribution_requires_and_retains_exact_nine_pivot_geometry() {
+        let source = class_cup_attribution();
+        assert!(source.is_valid());
+        let encoded = serde_json::to_value(&source).unwrap();
+        let decoded: StructureAttribution = serde_json::from_value(encoded.clone()).unwrap();
+        assert_eq!(decoded, source);
+        assert!(
+            decoded
+                .context
+                .as_ref()
+                .unwrap()
+                .policy_scope()
+                .cup_geometry
+                .is_none()
+        );
+
+        let mut missing = encoded.clone();
+        missing["context"]["cup_geometry"] = serde_json::Value::Null;
+        assert!(
+            !serde_json::from_value::<StructureAttribution>(missing)
+                .unwrap()
+                .is_valid()
+        );
+
+        let mut mismatched = encoded;
+        mismatched["context"]["cup_geometry"]["pivot_confirmation_at_ms"][8] = 1_000_000.into();
+        assert!(
+            !serde_json::from_value::<StructureAttribution>(mismatched)
+                .unwrap()
+                .is_valid()
+        );
     }
 
     #[test]

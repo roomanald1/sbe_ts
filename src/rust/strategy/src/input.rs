@@ -242,6 +242,7 @@ impl StructureReversalProjection {
                     .map(str::to_owned),
                 structure_geometry: self.geometry.clone(),
                 structure_pattern_geometry: self.pattern_geometry.clone(),
+                cup_geometry: None,
                 market_regime: market_regime
                     .filter(|value| matches!(*value, "range" | "trend" | "volatile" | "mixed"))
                     .map(str::to_owned),
@@ -287,6 +288,9 @@ impl StructureContinuationProjection {
         market_regime: Option<&str>,
         horizon_seconds: Option<u64>,
     ) -> Option<StructureAttribution> {
+        let cup = (self.detector_id == "CLASS-CUP:v1")
+            .then_some(self.cup_geometry.as_ref())
+            .flatten();
         source_structure_attribution(
             &self.detector_id,
             &self.result,
@@ -310,17 +314,30 @@ impl StructureContinuationProjection {
                     .filter(|value| matches!(*value, "range" | "trend" | "volatile" | "mixed"))
                     .map(str::to_owned),
                 horizon_seconds,
-                level: self.boundary_level,
+                level: cup
+                    .and_then(|geometry| geometry.rim_level)
+                    .or(self.boundary_level),
+                target_level: cup.and_then(|geometry| geometry.target_level),
                 atr_at_structure: self.atr_at_breakout,
                 retest_tolerance_atr: self.retest_tolerance_atr,
-                occurred_at_ms: self.breakout_at_ms,
-                detected_at_ms: self.retest_at_ms.or(self.observed_at_ms),
-                confirmed_at_ms: self.retest_at_ms,
-                expiry_at_ms: self.expiry_at_ms,
+                occurred_at_ms: cup
+                    .and_then(|geometry| geometry.occurred_at_ms)
+                    .or(self.breakout_at_ms),
+                detected_at_ms: cup
+                    .and_then(|geometry| geometry.detected_at_ms)
+                    .or(self.retest_at_ms)
+                    .or(self.observed_at_ms),
+                confirmed_at_ms: cup
+                    .and_then(|geometry| geometry.confirmed_at_ms)
+                    .or(self.retest_at_ms),
+                expiry_at_ms: cup
+                    .and_then(|geometry| geometry.expiry_at_ms)
+                    .or(self.expiry_at_ms),
                 attempt_number: self.attempt_number,
                 trend_swing_occurrence_at_ms: self.trend_swing_occurrence_at_ms,
                 trend_swing_confirmation_at_ms: self.trend_swing_confirmation_at_ms,
                 countertrend_close_at_ms: self.countertrend_close_at_ms,
+                cup_geometry: cup.cloned(),
                 ..Default::default()
             },
         )
@@ -391,8 +408,7 @@ fn source_structure_attribution(
             .bytes()
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
         || StructureAttribution::parameters_sha256_for(parameters).strip_prefix("sha256:")
-            != Some(parameters_sha256)
-    ;
+            != Some(parameters_sha256);
     if rejected {
         return None;
     }
@@ -1751,6 +1767,92 @@ mod structure_projection_contract_tests {
                 .pivots,
             Some(pivots)
         );
+    }
+
+    #[test]
+    fn class_cup_nine_pivot_source_geometry_survives_typed_attribution() {
+        let parameters = BTreeMap::from([
+            ("confirmed_pivots".into(), 9.0),
+            ("left_right_rim_tolerance_depth".into(), 0.15),
+            ("minimum_cup_depth_fraction".into(), 0.05),
+            ("maximum_cup_depth_fraction".into(), 0.35),
+            ("minimum_cup_duration_bars".into(), 6.0),
+            ("maximum_cup_duration_bars".into(), 200.0),
+            ("maximum_inner_pivot_asymmetry_depth".into(), 0.75),
+            ("maximum_handle_retrace_depth".into(), 0.50),
+            ("minimum_prior_advance_depth".into(), 0.50),
+            ("maximum_cup_midpoint_offset_fraction".into(), 0.30),
+            ("expiry_bars_after_handle_confirmation".into(), 30.0),
+            ("confirmation_close_strictly_above_rim".into(), 1.0),
+            ("invalidation_low_strictly_below_handle".into(), 1.0),
+            ("target_rim_height_projection".into(), 1.0),
+            ("pivot_left".into(), 2.0),
+            ("pivot_right".into(), 2.0),
+        ]);
+        let at = [
+            60_000, 120_000, 180_000, 240_000, 300_000, 360_000, 420_000, 480_000, 540_000,
+        ];
+        let geometry = StructureCupGeometry {
+            pivots: Some(vec![
+                (at[0], 90.0),
+                (at[1], 100.0),
+                (at[2], 88.0),
+                (at[3], 84.0),
+                (at[4], 80.0),
+                (at[5], 84.0),
+                (at[6], 88.0),
+                (at[7], 100.0),
+                (at[8], 92.0),
+            ]),
+            pivot_detection_at_ms: Some(at.to_vec()),
+            pivot_confirmation_at_ms: Some(at.to_vec()),
+            rim_level: Some(100.0),
+            base_level: Some(80.0),
+            invalidation_level: Some(92.0),
+            target_level: Some(120.0),
+            occurred_at_ms: Some(at[7]),
+            detected_at_ms: Some(at[8]),
+            confirmed_at_ms: Some(659_999),
+            expiry_at_ms: Some(2_340_000),
+            ..Default::default()
+        };
+        let projection = StructureContinuationProjection {
+            detector_id: "CLASS-CUP:v1".into(),
+            result: "match".into(),
+            direction: Some("bullish".into()),
+            timeframe_ms: 60_000,
+            availability: "available".into(),
+            market_stream_status: "continuous".into(),
+            observed_at_ms: Some(659_999),
+            boundary_level: Some(100.0),
+            breakout_at_ms: Some(659_999),
+            expiry_at_ms: Some(2_340_000),
+            cup_geometry: Some(geometry.clone()),
+            opportunity_cluster_id: Some("op1-0123456789abcdef0123456789abcdef".into()),
+            catalogue_id: Some("CLASS-CUP".into()),
+            opportunity_identity_version: Some(1),
+            detector_version: Some("CLASS-CUP:v1".into()),
+            variant_id: Some("default".into()),
+            parameters_sha256: Some(
+                StructureAttribution::parameters_sha256_for(&parameters)
+                    .strip_prefix("sha256:")
+                    .unwrap()
+                    .to_owned(),
+            ),
+            parameters: Some(parameters),
+            ..Default::default()
+        };
+        let attribution = projection
+            .source_attribution(Some("trend"), Some(60))
+            .expect("source-issued CLASS-CUP identity with complete geometry becomes attribution");
+        assert!(attribution.is_valid());
+        assert_eq!(
+            attribution.context.as_ref().unwrap().cup_geometry,
+            Some(geometry.clone())
+        );
+        let wire = serde_json::to_value(&attribution).unwrap();
+        let decoded: StructureAttribution = serde_json::from_value(wire).unwrap();
+        assert_eq!(decoded.context.unwrap().cup_geometry, Some(geometry));
     }
 }
 pub type Signal = StrategyMarketSignal;

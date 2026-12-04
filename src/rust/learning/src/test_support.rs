@@ -138,6 +138,7 @@ pub fn test_only_structure_policy_qualification_envelope(
         scout_arm_evidence: None,
         structure_geometry: None,
         structure_pattern_geometry: None,
+        cup_geometry: None,
     };
     let action = strategy::StructurePolicyAction {
         schema_version: 1,

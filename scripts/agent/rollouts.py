@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 from pathlib import Path
 from datetime import datetime, timezone
@@ -17,6 +18,26 @@ def rollout_files(hours=24, limit=100):
     return sorted(
         paths, key=lambda p: p.stat().st_mtime, reverse=True
     )[:limit]
+
+def session_identity(path):
+    match = re.search(
+        r'([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-'
+        r'[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-'
+        r'[0-9a-fA-F]{12})[.]jsonl$',
+        Path(path).name
+    )
+    return match.group(1).lower() if match else str(path)
+
+
+def rollout_groups(hours=24, limit=100):
+    groups = {}
+
+    for path in rollout_files(hours, None):
+        key = session_identity(path)
+        groups.setdefault(key, []).append(path)
+
+    return dict(list(groups.items())[:limit])
+
 
 def events(path):
     with path.open(errors="replace") as f:

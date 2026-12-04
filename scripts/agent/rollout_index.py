@@ -31,6 +31,33 @@ def connect():
         CREATE INDEX IF NOT EXISTS events_kind_time
         ON events(kind, timestamp);
     """)
+    db.executescript("""
+        DROP VIEW IF EXISTS unique_events;
+        CREATE VIEW unique_events AS
+        WITH identified AS (
+            SELECT *,
+                CASE
+                    WHEN substr(path, -6) = '.jsonl'
+                     AND substr(path, -42, 36) GLOB
+                         '????????-????-????-????-????????????'
+                    THEN substr(path, -42, 36)
+                    ELSE path
+                END AS session_id
+            FROM events
+        ),
+        ranked AS (
+            SELECT *,
+                ROW_NUMBER() OVER (
+                    PARTITION BY session_id, offset,
+                                 timestamp, kind, payload
+                    ORDER BY path
+                ) AS copy_rank
+            FROM identified
+        )
+        SELECT session_id, path, offset, timestamp, kind, payload
+        FROM ranked
+        WHERE copy_rank = 1;
+    """)
     return db
 
 def ingest(db, path):
@@ -142,6 +169,70 @@ def ingest(db, path):
         db.rollback()
         raise
 
+def prune_duplicate_paths(db):
+    """Remove missing paths only when all events survive elsewhere."""
+    from rollouts import session_identity
+
+    db.execute("BEGIN IMMEDIATE")
+
+    try:
+        paths = [
+            row[0] for row in db.execute("SELECT path FROM files")
+        ]
+
+        surviving = {}
+        for path in paths:
+            if Path(path).is_file():
+                surviving.setdefault(
+                    session_identity(path), []
+                ).append(path)
+
+        removed_paths = removed_events = 0
+
+        for path in paths:
+            if Path(path).exists():
+                continue
+
+            candidates = surviving.get(session_identity(path), [])
+            if not candidates:
+                continue
+
+            placeholders = ",".join("?" for _ in candidates)
+
+            unmatched = db.execute(f"""
+                SELECT COUNT(*) FROM events e
+                WHERE e.path = ?
+                AND NOT EXISTS (
+                    SELECT 1 FROM events s
+                    WHERE s.path IN ({placeholders})
+                      AND s.offset = e.offset
+                      AND s.timestamp = e.timestamp
+                      AND s.kind = e.kind
+                      AND s.payload = e.payload
+                )
+            """, (path, *candidates)).fetchone()[0]
+
+            if unmatched or Path(path).exists():
+                continue
+
+            if not all(Path(c).is_file() for c in candidates):
+                continue
+
+            removed_events += db.execute(
+                "DELETE FROM events WHERE path=?", (path,)
+            ).rowcount
+
+            db.execute("DELETE FROM files WHERE path=?", (path,))
+            removed_paths += 1
+
+        db.commit()
+        return removed_paths, removed_events
+
+    except BaseException:
+        db.rollback()
+        raise
+
+
 def main():
     import argparse
     import time
@@ -162,8 +253,13 @@ def main():
             count += n
             size += b
 
+        removed_paths, removed_events = prune_duplicate_paths(db)
+
+        print("Stale duplicate paths removed:", removed_paths)
+        print("Duplicate records removed:", removed_events)
+
         total = db.execute(
-            "SELECT COUNT(*) FROM events"
+            "SELECT COUNT(*) FROM unique_events"
         ).fetchone()[0]
 
     print("Session files:", len(paths))

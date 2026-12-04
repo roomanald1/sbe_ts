@@ -5754,6 +5754,7 @@ mod rev_sfp_entry_policy_consumer_tests {
                 trend_swing_confirmation_at_ms: None,
                 countertrend_close_at_ms: None,
                 scout_arm_evidence: None,
+                cup_geometry: None,
             }),
         }
     }

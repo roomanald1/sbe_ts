@@ -235,7 +235,16 @@ Review context growth, repeated reads, overlapping searches, oversized outputs, 
 - Provide specialists with the relevant work-package requirements rather than the entire master plan when possible.
 - Avoid overlapping implementation ownership across agents.
 - Use one build owner for expensive shared Rust builds.
-- Avoid frequent agent polling, status requests and micromanagement. Keep specialist communications concise and report material progress, defects and blockers.
+- Treat waiting as a last resort, not the default coordination activity.
+- While specialists execute, perform independent critical-path implementation, regression testing, evidence review or integration work within disjoint ownership boundaries.
+- After two consecutive waits without material progress, reassess independent work and specialist blockers before waiting again.
+- When genuinely blocked, record the dependency and prefer a longer supported wait over repeated short polling calls.
+- Do not create unnecessary work merely to avoid waiting.
+- Prioritise finishing, integrating, validating and closing existing work packages before opening additional packages.
+- Give specialists bounded investigation budgets and explicit completion criteria. Reassess prolonged investigations that produce no new evidence.
+- At work-package boundaries, review completion throughput, repeated failures, unnecessary delegation and coordinator waiting. Adjust execution when progress stalls.
+- Measure progress through verified acceptance criteria and dependency unlocks, not command counts, code volume or agent activity.
+- Keep specialist communications concise. Preserve all mandatory financial, integration and regression acceptance requirements.
 - Do not spawn additional agents merely to repeat investigation or review already completed work.
 - Verify that required agent capabilities are available before relying on delegation.
 - Respect actual agent configuration and runtime limits.
@@ -408,3 +417,16 @@ Prioritise work that unlocks downstream objectives.
 Preserve all existing acceptance and safety gates.
 
 
+
+
+## Development efficiency review
+
+- Run `just agent-efficiency 1` approximately hourly during sustained autonomous development, or when progress materially stalls.
+- Review coordinator waiting, repeated command failures, reasoning time, context compaction and completed work packages together.
+- Treat waiting above 10% of recorded coordinator activity as a review trigger, not a hard limit.
+- When a command repeatedly fails, apply the existing failure escalation rules before retrying. Identify changed evidence, hypotheses or implementation.
+- Compare verified work-package closures and dependency unlocks against elapsed time.
+- Prefer completing existing critical-path work over starting additional investigations.
+- Do not optimise command counts, token counts or issue closures at the expense of engineering correctness.
+- Keep efficiency reviews brief and actionable. Do not repeatedly run diagnostics without a material change.
+- Never weaken financial correctness, integration, regression or acceptance gates to improve measured throughput.

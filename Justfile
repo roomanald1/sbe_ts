@@ -112,3 +112,8 @@ bounded +cmd:
 # Refresh incremental agent telemetry.
 agent-index:
     python3 scripts/agent/rollout_index.py --hours 24
+
+# Review development throughput and coordination overhead.
+agent-efficiency hours="4":
+    python3 scripts/agent/rollout_index.py --hours 24 --files 1000
+    python3 scripts/agent/efficiency/development_report.py --hours {{hours}}

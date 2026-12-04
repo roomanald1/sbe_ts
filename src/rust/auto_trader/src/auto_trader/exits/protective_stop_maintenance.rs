@@ -140,10 +140,36 @@ fn profile_protective_barrier_target_return_percent(
         target = 0.0;
         reason = "breakeven-protection";
     }
-    (target > -stop_percent + 1e-9).then_some(ProfileProtectionTarget {
-        net_return_percent: target,
-        reason,
-    })
+    let selected_structure_stop = position
+        .exit_parameter_provenance
+        .as_ref()
+        .is_some_and(|provenance| {
+            if provenance["structure_policy_application"]["status"] != "applied" {
+                return false;
+            }
+            matches!(
+                (
+                    provenance["structure_policy_application"]["catalogue_id"].as_str(),
+                    provenance["stop_loss"]["source"].as_str(),
+                ),
+                (
+                    Some("REV-SFP"),
+                    Some("validated_rev_sfp_structure_policy")
+                ) | (
+                    Some("REV-123"),
+                    Some("validated_rev_123_structure_policy")
+                ) | (
+                    Some("CLASS-RECTANGLE"),
+                    Some("validated_class_rectangle_structure_policy")
+                )
+            )
+        });
+    (target > -stop_percent + 1e-9
+        || (reason == "initial-stop-floor" && selected_structure_stop))
+        .then_some(ProfileProtectionTarget {
+            net_return_percent: target,
+            reason,
+        })
 }
 
 fn protective_barrier_trigger_for_net_return(

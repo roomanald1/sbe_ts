@@ -52,6 +52,7 @@ struct DurablePathPageResponder {
 struct DeterministicBookFeed {
     clock: Arc<AtomicU64>,
     initial_timestamp_ms: u64,
+    interval_ms: Arc<AtomicU64>,
     crossed: Arc<std::sync::atomic::AtomicBool>,
     exit_quote: Arc<StdMutex<Option<(f64, f64)>>>,
 }
@@ -135,17 +136,20 @@ impl RSocket for DeterministicBookFeed {
         };
         let clock = Arc::clone(&self.clock);
         let initial_timestamp_ms = self.initial_timestamp_ms;
+        let interval_ms = Arc::clone(&self.interval_ms);
         let crossed = Arc::clone(&self.crossed);
         let exit_quote = Arc::clone(&self.exit_quote);
         Box::pin(futures_util::stream::unfold(0_u64, move |sequence| {
             let symbol = symbol.clone();
             let clock = Arc::clone(&clock);
             let initial_timestamp_ms = initial_timestamp_ms;
+            let interval_ms = Arc::clone(&interval_ms);
             let crossed = Arc::clone(&crossed);
             let exit_quote = Arc::clone(&exit_quote);
             async move {
                 if sequence > 0 {
-                    tokio::time::sleep(Duration::from_millis(DETERMINISTIC_FEED_INTERVAL_MS)).await;
+                    tokio::time::sleep(Duration::from_millis(interval_ms.load(Ordering::Acquire)))
+                        .await;
                 }
                 let sequence_time_ms = initial_timestamp_ms
                     .saturating_add(sequence.saturating_mul(DETERMINISTIC_FEED_INTERVAL_MS));
@@ -158,6 +162,7 @@ impl RSocket for DeterministicBookFeed {
                 let current_book = Self {
                     clock,
                     initial_timestamp_ms,
+                    interval_ms,
                     crossed,
                     exit_quote,
                 };
@@ -930,27 +935,78 @@ async fn post_scout_assignment(
 
 async fn wait_for_safe_pair_book(paper_market: &paper_exchange::market_data::MarketData) {
     let mut last_book = None;
-    tokio::time::timeout(Duration::from_secs(20), async {
+    let wait_result = tokio::time::timeout(Duration::from_secs(20), async {
         loop {
             let book = paper_market.book("BTC-USDT");
-            last_book = book.as_ref().map(|book| serde_json::json!({
-                "bid":book.bids.first().map(|level|level.price),
-                "ask":book.asks.first().map(|level|level.price),
-                "cursor":book.source_cursor,
-                "updated_at_ms":book.updated_at_ms,
-            }));
-            if book.is_some_and(|book| {
-                book.bids.first().is_some_and(|level| (level.price - 99.99).abs() < 1e-9)
-                    && book.asks.first().is_some_and(|level| (level.price - 100.01).abs() < 1e-9)
+            let memory_book_is_safe = book.as_ref().is_some_and(|book| {
+                book.bids
+                    .first()
+                    .is_some_and(|level| (level.price - 99.99).abs() < 1e-9)
+                    && book
+                        .asks
+                        .first()
+                        .is_some_and(|level| (level.price - 100.01).abs() < 1e-9)
                     && book.source_cursor.is_some_and(|cursor| cursor > 0)
-            }) {
+            });
+            let now_ms = current_time_ms();
+            let rpc_book = if memory_book_is_safe {
+                crate::service_rpc::execution_get("/internal/market-book?symbol=BTC-USDT")
+                    .await
+                    .ok()
+            } else {
+                None
+            };
+            let rpc_book_is_safe = rpc_book.as_ref().is_some_and(|book| {
+                let updated_at_ms = book["updated_at_ms"].as_u64().unwrap_or_default();
+                book["symbol"] == "BTC-USDT"
+                    && book["bids"][0]["price"].as_f64() == Some(99.99)
+                    && book["asks"][0]["price"].as_f64() == Some(100.01)
+                    && book["source_epoch"]
+                        .as_str()
+                        .is_some_and(|epoch| !epoch.trim().is_empty())
+                    && book["source_cursor"]
+                        .as_u64()
+                        .is_some_and(|cursor| cursor > 0)
+                    && book["source_record_id"]
+                        .as_str()
+                        .is_some_and(|record_id| !record_id.trim().is_empty())
+                    && updated_at_ms > 0
+                    && updated_at_ms <= now_ms
+                    && now_ms.saturating_sub(updated_at_ms) <= 5_000
+            });
+            last_book = Some(serde_json::json!({
+                "memory_book":book.as_ref().map(|book| serde_json::json!({
+                    "bid":book.bids.first().map(|level|level.price),
+                    "ask":book.asks.first().map(|level|level.price),
+                    "cursor":book.source_cursor,
+                    "updated_at_ms":book.updated_at_ms,
+                })),
+                "rpc_book":rpc_book,
+                "memory_book_is_safe":memory_book_is_safe,
+                "rpc_book_is_safe":rpc_book_is_safe,
+            }));
+            if memory_book_is_safe && rpc_book_is_safe {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
     })
-    .await
-    .unwrap_or_else(|_| panic!("deterministic FeedHandlers source did not publish the safe non-crossing pair book; last_book={last_book:?}"));
+    .await;
+    if wait_result.is_err() {
+        let quote_path = crate::service_rpc::execution_get(
+            "/internal/market-quote-path?symbol=BTC-USDT&limit=20",
+        )
+        .await
+        .ok();
+        let mark_evidence = crate::service_rpc::execution_get(
+            "/internal/market-mark-evidence?symbol=BTC-USDT&limit=20",
+        )
+        .await
+        .ok();
+        panic!(
+            "deterministic FeedHandlers source did not publish the safe non-crossing pair book; last_book={last_book:?}; quote_path={quote_path:?}; mark_evidence={mark_evidence:?}"
+        );
+    }
 }
 
 async fn execute_scout_arm_through_real_pm(
@@ -4448,11 +4504,13 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     // emission cadence so PM and Learning retain their production freshness checks.
     let initial_paper_timestamp_ms = current_time_ms().saturating_sub(1_000);
     let paper_clock = Arc::new(AtomicU64::new(initial_paper_timestamp_ms));
+    let feed_interval_ms = Arc::new(AtomicU64::new(DETERMINISTIC_FEED_INTERVAL_MS));
     let crossed_book = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let exit_quote = Arc::new(StdMutex::new(None));
     let feed = DeterministicBookFeed {
         clock: Arc::clone(&paper_clock),
         initial_timestamp_ms: initial_paper_timestamp_ms,
+        interval_ms: Arc::clone(&feed_interval_ms),
         crossed: Arc::clone(&crossed_book),
         exit_quote: Arc::clone(&exit_quote),
     };
@@ -6742,6 +6800,12 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     let _pair_mark_poller_abort = AbortOnDrop(pair_market_mark_poller.abort_handle());
     tokio::time::sleep(Duration::from_millis(20)).await;
     let pair_router = scout_assignment_router_for_test(pair_state.clone());
+    // Keep each real source frame long enough for the four-second durable
+    // evidence sampler and the endpoint-backed consumer to observe the exact
+    // persisted identity; two-second cadence remains inside the five-second
+    // production freshness window.
+    // SAFETY: this is an isolated deterministic feed used by this test only.
+    feed_interval_ms.store(2_000, Ordering::Release);
     *exit_quote
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((99.99, 100.01));
@@ -7672,11 +7736,13 @@ async fn rectangle_entry_exit_persists_in_real_position_management_ledger_across
     // emission cadence so PM and Learning retain their production freshness checks.
     let initial_paper_timestamp_ms = current_time_ms().saturating_sub(1_000);
     let paper_clock = Arc::new(AtomicU64::new(initial_paper_timestamp_ms));
+    let feed_interval_ms = Arc::new(AtomicU64::new(DETERMINISTIC_FEED_INTERVAL_MS));
     let crossed_book = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let exit_quote = Arc::new(StdMutex::new(None));
     let feed = DeterministicBookFeed {
         clock: Arc::clone(&paper_clock),
         initial_timestamp_ms: initial_paper_timestamp_ms,
+        interval_ms: Arc::clone(&feed_interval_ms),
         crossed: Arc::clone(&crossed_book),
         exit_quote: Arc::clone(&exit_quote),
     };
@@ -8986,7 +9052,9 @@ async fn rectangle_entry_exit_persists_in_real_position_management_ledger_across
     let source_cursor_before_rally = mark_before_rally["source_cursor"]
         .as_u64()
         .expect("pre-rally market mark has a source cursor");
-    let favorable_bid = position.average_entry_price + 0.75;
+    // Keep the favorable excursion above the profile's trailing activation
+    // while remaining below the source-authored rectangle target (100.75).
+    let favorable_bid = position.average_entry_price + 0.60;
     let favorable_ask = favorable_bid + 0.02;
     assert!(favorable_bid > trigger_price);
     *exit_quote
@@ -9057,7 +9125,9 @@ async fn rectangle_entry_exit_persists_in_real_position_management_ledger_across
     let favorable_observation = maybe_exit_auto_position(&state).await.unwrap();
     assert!(
         favorable_observation.is_none(),
-        "a favorable mark activates trailing protection without closing the position"
+        "a favorable mark activates trailing protection without closing the position; result={}, average_entry={}, quote_bid={favorable_bid}, source_target=100.75",
+        serde_json::to_value(favorable_observation.as_ref()).unwrap(),
+        position.average_entry_price,
     );
     let trailing_maintenance = maybe_exit_auto_position(&state).await.unwrap();
     assert!(
@@ -10169,6 +10239,9 @@ async fn rectangle_entry_exit_persists_in_real_position_management_ledger_across
     let _pair_mark_poller_abort = AbortOnDrop(pair_market_mark_poller.abort_handle());
     tokio::time::sleep(Duration::from_millis(20)).await;
     let pair_router = scout_assignment_router_for_test(pair_state.clone());
+    // Keep exact source frames stable through the durable evidence sampling
+    // interval while staying within Paper Exchange's five-second freshness.
+    feed_interval_ms.store(2_000, Ordering::Release);
     *exit_quote
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some((99.99, 100.01));

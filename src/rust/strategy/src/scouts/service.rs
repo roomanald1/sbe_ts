@@ -1386,6 +1386,24 @@ fn live_scout_source_opportunity_key(signal: &serde_json::Value) -> String {
     )
 }
 
+/// Keep the bounded live-profile selection budget independent for each exact
+/// source opportunity. Signals without structural attribution retain the
+/// shared legacy budget so an empty identity cannot multiply acquisition.
+fn live_scout_profile_capacity_key(
+    strategy: &str,
+    symbol: &str,
+    direction: &str,
+    market_state_key: &str,
+    source_opportunity_key: &str,
+) -> String {
+    let profile_key = format!("{strategy}|{symbol}|{direction}|{market_state_key}");
+    if source_opportunity_key.is_empty() {
+        profile_key
+    } else {
+        format!("{profile_key}|source-opportunity:{source_opportunity_key}")
+    }
+}
+
 fn attach_live_scout_market_regime(signal: &mut serde_json::Value) {
     if let Some(regime) = live_scout_evidence_regime(signal) {
         signal["market_regime"] = serde_json::json!(regime);
@@ -1409,7 +1427,7 @@ fn live_scout_learning_context(
 mod live_scout_regime_attach_tests {
     use super::{
         attach_live_scout_market_regime, live_scout_evidence_regime,
-        live_scout_source_opportunity_key,
+        live_scout_profile_capacity_key, live_scout_source_opportunity_key,
     };
     use serde_json::json;
 
@@ -1513,6 +1531,50 @@ mod live_scout_regime_attach_tests {
             "different Insights event identities must not share a live probe batch"
         );
         assert!(live_scout_source_opportunity_key(&json!({"symbol":"BTC-USDT"})).is_empty());
+    }
+
+    #[test]
+    fn live_profile_capacity_is_shared_by_arms_but_separate_by_opportunity() {
+        let baseline = json!({
+            "source_insight_event_id":"insights-event:test-1",
+            "structure_attribution":{
+                "catalogue_id":"CLASS-RECTANGLE",
+                "detector_id":"CLASS-RECTANGLE:v1",
+                "detector_version":"CLASS-RECTANGLE:v1",
+                "variant_id":"default",
+                "parameters_sha256":"sha256:rectangle",
+                "opportunity_cluster_id":"cluster-rectangle"
+            }
+        });
+        let variant = baseline.clone();
+        let other_opportunity = json!({
+            "source_insight_event_id":"insights-event:test-1",
+            "structure_attribution":{
+                "catalogue_id":"CLASS-DOUBLE",
+                "detector_id":"CLASS-DOUBLE:v1",
+                "detector_version":"CLASS-DOUBLE:v1",
+                "variant_id":"default",
+                "parameters_sha256":"sha256:double",
+                "opportunity_cluster_id":"cluster-double"
+            }
+        });
+        let capacity_key = |signal: &serde_json::Value| {
+            live_scout_profile_capacity_key(
+                "trend_following",
+                "BTC-USDT",
+                "bullish",
+                "trend",
+                &live_scout_source_opportunity_key(signal),
+            )
+        };
+
+        assert_eq!(capacity_key(&baseline), capacity_key(&variant));
+        assert_ne!(capacity_key(&baseline), capacity_key(&other_opportunity));
+        assert_eq!(
+            live_scout_profile_capacity_key("trend_following", "BTC-USDT", "bullish", "trend", ""),
+            "trend_following|BTC-USDT|bullish|trend",
+            "unattributed input must retain the bounded legacy budget"
+        );
     }
 }
 
@@ -3221,9 +3283,18 @@ async fn receive_live_scout_inputs(
             .or_else(|| batch.variants.values().next().map(|(signal, _)| signal))
             .map(live_scout_market_state_key)
             .unwrap_or_else(|| "unknown".to_owned());
-        let symbol_direction_key = format!(
-            "{}|{}|{}|{}",
-            batch.strategy, batch.symbol, batch.direction, market_state_key
+        let source_opportunity_key = batch
+            .baseline_signal
+            .as_ref()
+            .or_else(|| batch.variants.values().next().map(|(signal, _)| signal))
+            .map(live_scout_source_opportunity_key)
+            .unwrap_or_default();
+        let symbol_direction_key = live_scout_profile_capacity_key(
+            &batch.strategy,
+            &batch.symbol,
+            &batch.direction,
+            &market_state_key,
+            &source_opportunity_key,
         );
         let selected_count = selected_live_profiles
             .entry(symbol_direction_key)
