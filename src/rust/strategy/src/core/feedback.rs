@@ -1884,6 +1884,71 @@ impl StructureAttribution {
             })
     }
 
+    fn canonical_fakey_contract(&self) -> bool {
+        if self.detector_id != "CONT-FAKEY:v1" {
+            return true;
+        }
+        let expected = BTreeMap::from([
+            ("bars_required", 3.0),
+            ("inside_bar_containment_inclusive", 1.0),
+            ("single_boundary_break_only", 1.0),
+            ("breakout_close_strictly_beyond_boundary", 1.0),
+            ("reentry_close_inclusive_inside_range", 1.0),
+            ("maximum_reentry_bars", 5.0),
+            ("invalidation_close_beyond_failed_break_extreme", 1.0),
+            ("expiry_bars_after_breakout", 5.0),
+        ]);
+        let Some(context) = self.context.as_ref() else {
+            return false;
+        };
+        let Some((occurred, detected, confirmed, expiry)) = context
+            .occurred_at_ms
+            .zip(context.detected_at_ms)
+            .zip(context.confirmed_at_ms)
+            .zip(context.expiry_at_ms)
+            .map(|(((occurred, detected), confirmed), expiry)| {
+                (occurred, detected, confirmed, expiry)
+            })
+        else {
+            return false;
+        };
+        self.catalogue_id == "CONT-FAKEY"
+            && self.detector_version == "CONT-FAKEY:v1"
+            && self.variant_id == "default"
+            && self.parameters.as_ref().is_some_and(|parameters| {
+                parameters.len() == expected.len()
+                    && expected.iter().all(|(key, value)| {
+                        parameters.get(*key).is_some_and(|actual| actual == value)
+                    })
+            })
+            && context.timeframe.as_deref() == Some("60000ms")
+            && context
+                .direction
+                .as_deref()
+                .is_some_and(|direction| matches!(direction, "bullish" | "bearish"))
+            && context
+                .level
+                .is_some_and(|level| level.is_finite() && level > 0.0)
+            && occurred > 0
+            && occurred < detected
+            && detected == confirmed
+            && confirmed < expiry
+            && context.sweep_extreme.is_none()
+            && context.target_level.is_none()
+            && context.structure_geometry.is_none()
+            && context.structure_pattern_geometry.is_none()
+            && context.cup_geometry.is_none()
+            && context.atr_at_sweep.is_none()
+            && context.atr_at_structure.is_none()
+            && context.penetration_atr.is_none()
+            && context.retest_tolerance_atr.is_none()
+            && context.confirmation_bars.is_none()
+            && context.attempt_number.is_none()
+            && context.trend_swing_occurrence_at_ms.is_none()
+            && context.trend_swing_confirmation_at_ms.is_none()
+            && context.countertrend_close_at_ms.is_none()
+    }
+
     pub fn is_valid(&self) -> bool {
         let nonempty = |value: &str| !value.trim().is_empty() && value.len() <= 256;
         self.schema_version == Self::SCHEMA_VERSION
@@ -1943,6 +2008,7 @@ impl StructureAttribution {
             && self.canonical_wedge_contract()
             && self.canonical_triple_contract()
             && self.canonical_harmonic_contract()
+            && self.canonical_fakey_contract()
     }
 
     pub fn has_verified_parameters(&self) -> bool {
@@ -1987,6 +2053,97 @@ mod structure_attribution_tests {
             arm_role: "context".into(),
             context: None,
         }
+    }
+
+    fn fakey_attribution() -> StructureAttribution {
+        let parameters = BTreeMap::from([
+            ("bars_required".into(), 3.0),
+            ("inside_bar_containment_inclusive".into(), 1.0),
+            ("single_boundary_break_only".into(), 1.0),
+            ("breakout_close_strictly_beyond_boundary".into(), 1.0),
+            ("reentry_close_inclusive_inside_range".into(), 1.0),
+            ("maximum_reentry_bars".into(), 5.0),
+            ("invalidation_close_beyond_failed_break_extreme".into(), 1.0),
+            ("expiry_bars_after_breakout".into(), 5.0),
+        ]);
+        StructureAttribution {
+            schema_version: StructureAttribution::SCHEMA_VERSION.into(),
+            catalogue_id: "CONT-FAKEY".into(),
+            detector_id: "CONT-FAKEY:v1".into(),
+            detector_version: "CONT-FAKEY:v1".into(),
+            variant_id: "default".into(),
+            parameters_sha256: StructureAttribution::parameters_sha256_for(&parameters),
+            parameters: Some(parameters),
+            opportunity_cluster_id: "op1-0123456789abcdef0123456789abcdef".into(),
+            arm_role: "context".into(),
+            context: Some(StructureAttributionContext {
+                timeframe: Some("60000ms".into()),
+                direction: Some("bearish".into()),
+                level: Some(102.0),
+                occurred_at_ms: Some(179_999),
+                detected_at_ms: Some(239_999),
+                confirmed_at_ms: Some(239_999),
+                expiry_at_ms: Some(480_000),
+                ..Default::default()
+            }),
+        }
+    }
+
+    #[test]
+    fn fakey_attribution_is_exact_source_lineage_and_rejects_malformed_contracts() {
+        let valid = fakey_attribution();
+        assert!(valid.is_valid());
+        assert!(valid.has_verified_parameters());
+
+        let mut malformed = valid.clone();
+        malformed.catalogue_id = "CONT-BP".into();
+        assert!(!malformed.is_valid());
+
+        let mut malformed = valid.clone();
+        malformed.detector_version = "CONT-FAKEY:v2".into();
+        assert!(!malformed.is_valid());
+
+        let mut malformed = valid.clone();
+        malformed.variant_id = "breakout-retest".into();
+        assert!(!malformed.is_valid());
+
+        let mut malformed = valid.clone();
+        malformed
+            .parameters
+            .as_mut()
+            .unwrap()
+            .insert("unrecognized".into(), 1.0);
+        malformed.parameters_sha256 =
+            StructureAttribution::parameters_sha256_for(malformed.parameters.as_ref().unwrap());
+        assert!(!malformed.is_valid());
+
+        let mut malformed = valid.clone();
+        malformed.context.as_mut().unwrap().direction = Some("sideways".into());
+        assert!(!malformed.is_valid());
+
+        let mut malformed = valid.clone();
+        malformed.context.as_mut().unwrap().level = Some(f64::NAN);
+        assert!(!malformed.is_valid());
+
+        let mut malformed = valid.clone();
+        malformed.context.as_mut().unwrap().detected_at_ms = Some(179_999);
+        assert!(!malformed.is_valid());
+
+        let mut malformed = valid.clone();
+        malformed.context.as_mut().unwrap().expiry_at_ms = Some(239_999);
+        assert!(!malformed.is_valid());
+
+        let mut malformed = valid;
+        malformed.context.as_mut().unwrap().atr_at_structure = Some(2.0);
+        assert!(!malformed.is_valid());
+
+        let mut malformed = fakey_attribution();
+        malformed.context.as_mut().unwrap().timeframe = Some("300000ms".into());
+        assert!(!malformed.is_valid());
+
+        let mut malformed = fakey_attribution();
+        malformed.context.as_mut().unwrap().attempt_number = Some(1);
+        assert!(!malformed.is_valid());
     }
 
     fn class_cup_attribution() -> StructureAttribution {
@@ -2400,6 +2557,22 @@ mod structure_attribution_tests {
 
     fn pattern_boundary_policy_identity(pattern_id: &str) -> StructurePolicyIdentity {
         let parameters = match pattern_id {
+            "CLASS-TRIPLE" => BTreeMap::from([
+                ("confirmed_pivots".into(), 6.0),
+                ("maximum_extreme_difference_atr".into(), 0.25),
+                ("minimum_reaction_depth_atr".into(), 0.75),
+                ("minimum_prior_extension_atr".into(), 0.75),
+                ("minimum_reaction_separation_bars".into(), 2.0),
+                ("maximum_formation_bars".into(), 100.0),
+                (
+                    "confirmation_close_strictly_beyond_projected_neckline".into(),
+                    1.0,
+                ),
+                ("invalidation_strictly_beyond_outer_extreme".into(), 1.0),
+                ("expiry_bars_after_third_extreme_confirmation".into(), 20.0),
+                ("pivot_left".into(), 2.0),
+                ("pivot_right".into(), 2.0),
+            ]),
             "CLASS-ASCENDING-TRIANGLE"
             | "CLASS-DESCENDING-TRIANGLE"
             | "CLASS-SYMMETRIC-TRIANGLE" => {
@@ -2572,8 +2745,9 @@ mod structure_attribution_tests {
     }
 
     #[test]
-    fn pattern_boundary_selector_accepts_only_exact_triangle_and_wedge_contracts() {
+    fn pattern_boundary_selector_accepts_only_exact_triangle_wedge_and_triple_contracts() {
         for pattern_id in [
+            "CLASS-TRIPLE",
             "CLASS-ASCENDING-TRIANGLE",
             "CLASS-DESCENDING-TRIANGLE",
             "CLASS-SYMMETRIC-TRIANGLE",
@@ -2604,6 +2778,8 @@ mod structure_attribution_tests {
             altered.parameters.as_mut().unwrap().insert(
                 if pattern_id.contains("TRIANGLE") {
                     "triangle_shape".into()
+                } else if pattern_id == "CLASS-TRIPLE" {
+                    "maximum_extreme_difference_atr".into()
                 } else {
                     "wedge_shape".into()
                 },
@@ -3481,6 +3657,7 @@ impl StructurePatternBoundarySelector {
         matches!(
             self.pattern_id.as_str(),
             "CLASS-RECTANGLE"
+                | "CLASS-TRIPLE"
                 | "CLASS-ASCENDING-TRIANGLE"
                 | "CLASS-DESCENDING-TRIANGLE"
                 | "CLASS-SYMMETRIC-TRIANGLE"
@@ -3571,6 +3748,22 @@ impl StructurePolicyAction {
     fn canonical_pattern_boundary_parameters(identity: &StructurePolicyIdentity) -> bool {
         match identity.catalogue_id.as_str() {
             "CLASS-RECTANGLE" => Self::canonical_rectangle_parameters(identity),
+            "CLASS-TRIPLE" => Self::canonical_parameter_map(
+                identity,
+                BTreeMap::from([
+                    ("confirmed_pivots", 6.0),
+                    ("maximum_extreme_difference_atr", 0.25),
+                    ("minimum_reaction_depth_atr", 0.75),
+                    ("minimum_prior_extension_atr", 0.75),
+                    ("minimum_reaction_separation_bars", 2.0),
+                    ("maximum_formation_bars", 100.0),
+                    ("confirmation_close_strictly_beyond_projected_neckline", 1.0),
+                    ("invalidation_strictly_beyond_outer_extreme", 1.0),
+                    ("expiry_bars_after_third_extreme_confirmation", 20.0),
+                    ("pivot_left", 2.0),
+                    ("pivot_right", 2.0),
+                ]),
+            ),
             "CLASS-ASCENDING-TRIANGLE"
             | "CLASS-DESCENDING-TRIANGLE"
             | "CLASS-SYMMETRIC-TRIANGLE" => {

@@ -302,6 +302,34 @@ impl StructureContinuationProjection {
         market_regime: Option<&str>,
         horizon_seconds: Option<u64>,
     ) -> Option<StructureAttribution> {
+        if self.detector_id == "CONT-FAKEY:v1" {
+            let (Some(boundary), Some(breakout), Some(reentry), Some(observed), Some(expiry)) = (
+                self.boundary_level,
+                self.breakout_at_ms,
+                self.retest_at_ms,
+                self.observed_at_ms,
+                self.expiry_at_ms,
+            ) else {
+                return None;
+            };
+            if self.result != "match"
+                || self.lifecycle_state.as_deref() != Some("confirmed")
+                || !boundary.is_finite()
+                || boundary <= 0.0
+                || self
+                    .direction
+                    .as_deref()
+                    .is_none_or(|direction| !matches!(direction, "bullish" | "bearish"))
+                || breakout == 0
+                || breakout >= reentry
+                || reentry > observed
+                || observed >= expiry
+                || self.atr_at_breakout.is_some()
+                || self.retest_tolerance_atr.is_some()
+            {
+                return None;
+            }
+        }
         let cup = (self.detector_id == "CLASS-CUP:v1")
             .then_some(self.cup_geometry.as_ref())
             .flatten();
@@ -1653,6 +1681,136 @@ mod structure_projection_contract_tests {
         assert_eq!(context.detected_at_ms, Some(1_020));
         assert_eq!(context.confirmed_at_ms, Some(1_020));
         assert_eq!(context.expiry_at_ms, Some(1_600));
+    }
+
+    fn fakey_projection() -> StructureContinuationProjection {
+        let parameters = BTreeMap::from([
+            ("bars_required".to_owned(), 3.0),
+            ("inside_bar_containment_inclusive".to_owned(), 1.0),
+            ("single_boundary_break_only".to_owned(), 1.0),
+            ("breakout_close_strictly_beyond_boundary".to_owned(), 1.0),
+            ("reentry_close_inclusive_inside_range".to_owned(), 1.0),
+            ("maximum_reentry_bars".to_owned(), 5.0),
+            (
+                "invalidation_close_beyond_failed_break_extreme".to_owned(),
+                1.0,
+            ),
+            ("expiry_bars_after_breakout".to_owned(), 5.0),
+        ]);
+        StructureContinuationProjection {
+            detector_id: "CONT-FAKEY:v1".into(),
+            result: "match".into(),
+            direction: Some("bearish".into()),
+            timeframe_ms: 60_000,
+            availability: "available".into(),
+            market_stream_status: "continuous".into(),
+            gap_count: 0,
+            rejected_out_of_order: 0,
+            restart_generation: 1,
+            observed_at_ms: Some(239_999),
+            boundary_level: Some(102.0),
+            breakout_at_ms: Some(179_999),
+            retest_at_ms: Some(239_999),
+            expiry_at_ms: Some(480_000),
+            lifecycle_state: Some("confirmed".into()),
+            opportunity_cluster_id: Some("op1-0123456789abcdef0123456789abcdef".into()),
+            catalogue_id: Some("CONT-FAKEY".into()),
+            opportunity_identity_version: Some(1),
+            detector_version: Some("CONT-FAKEY:v1".into()),
+            variant_id: Some("default".into()),
+            parameters_sha256: Some(
+                StructureAttribution::parameters_sha256_for(&parameters)
+                    .strip_prefix("sha256:")
+                    .unwrap()
+                    .to_owned(),
+            ),
+            parameters: Some(parameters),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn fakey_projection_becomes_exact_typed_source_attribution() {
+        let projection = fakey_projection();
+        let attribution = projection
+            .source_attribution(Some("range"), Some(300))
+            .expect("confirmed source-issued FAKey identity is attributable");
+        assert_eq!(attribution.catalogue_id, "CONT-FAKEY");
+        assert_eq!(attribution.detector_id, "CONT-FAKEY:v1");
+        assert_eq!(attribution.detector_version, "CONT-FAKEY:v1");
+        assert!(attribution.has_verified_parameters());
+        assert!(attribution.is_valid());
+        let context = attribution.context.unwrap();
+        assert_eq!(context.direction.as_deref(), Some("bearish"));
+        assert_eq!(context.level, Some(102.0));
+        assert_eq!(context.occurred_at_ms, Some(179_999));
+        assert_eq!(context.detected_at_ms, Some(239_999));
+        assert_eq!(context.confirmed_at_ms, Some(239_999));
+        assert_eq!(context.expiry_at_ms, Some(480_000));
+        assert_eq!(context.atr_at_structure, None);
+        assert_eq!(context.retest_tolerance_atr, None);
+    }
+
+    #[test]
+    fn fakey_projection_fails_closed_on_lifecycle_identity_and_geometry_mismatch() {
+        let mut malformed = fakey_projection();
+        malformed.lifecycle_state = Some("developing".into());
+        assert!(malformed.source_attribution(None, None).is_none());
+
+        let mut malformed = fakey_projection();
+        malformed.result = "terminal_invalidated".into();
+        assert!(malformed.source_attribution(None, None).is_none());
+
+        let mut malformed = fakey_projection();
+        malformed.direction = Some("sideways".into());
+        assert!(malformed.source_attribution(None, None).is_none());
+
+        let mut malformed = fakey_projection();
+        malformed.boundary_level = Some(f64::NAN);
+        assert!(malformed.source_attribution(None, None).is_none());
+
+        let mut malformed = fakey_projection();
+        malformed.retest_at_ms = malformed.breakout_at_ms;
+        assert!(malformed.source_attribution(None, None).is_none());
+
+        let mut malformed = fakey_projection();
+        malformed.expiry_at_ms = malformed.observed_at_ms;
+        assert!(malformed.source_attribution(None, None).is_none());
+
+        let mut malformed = fakey_projection();
+        malformed.catalogue_id = Some("CONT-BP".into());
+        assert!(malformed.source_attribution(None, None).is_none());
+
+        let mut malformed = fakey_projection();
+        malformed.detector_version = Some("CONT-FAKEY:v2".into());
+        assert!(malformed.source_attribution(None, None).is_none());
+
+        let mut malformed = fakey_projection();
+        malformed.opportunity_cluster_id = Some("timestamp-derived".into());
+        assert!(malformed.source_attribution(None, None).is_none());
+
+        let mut malformed = fakey_projection();
+        malformed.availability = "stale".into();
+        assert!(malformed.source_attribution(None, None).is_none());
+
+        let mut malformed = fakey_projection();
+        malformed.market_stream_status = "gap".into();
+        assert!(malformed.source_attribution(None, None).is_none());
+
+        let mut malformed = fakey_projection();
+        malformed
+            .parameters
+            .as_mut()
+            .unwrap()
+            .insert("unrecognized_parameter".into(), 1.0);
+        let parameters = malformed.parameters.as_ref().unwrap();
+        malformed.parameters_sha256 = Some(
+            StructureAttribution::parameters_sha256_for(parameters)
+                .strip_prefix("sha256:")
+                .unwrap()
+                .to_owned(),
+        );
+        assert!(malformed.source_attribution(None, None).is_none());
     }
 
     #[test]

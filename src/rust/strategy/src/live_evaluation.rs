@@ -631,7 +631,13 @@ pub fn strategy_structure_evidence(
                 .lifecycle_state
                 .as_deref()
                 .filter(|state| *state == "confirmed")
-                .and_then(|_| projection.cup_geometry.as_ref()?.confirmed_at_ms)
+                .and_then(|_| {
+                    projection
+                        .cup_geometry
+                        .as_ref()
+                        .and_then(|geometry| geometry.confirmed_at_ms)
+                        .or(projection.retest_at_ms)
+                })
         } else {
             projection
                 .retest_at_ms
@@ -795,6 +801,63 @@ mod strategy_structure_evidence_tests {
         signal
     }
 
+    fn source_fakey() -> StrategyMarketSignal {
+        let parameters = BTreeMap::from([
+            ("bars_required".to_owned(), 3.0),
+            ("inside_bar_containment_inclusive".to_owned(), 1.0),
+            ("single_boundary_break_only".to_owned(), 1.0),
+            ("breakout_close_strictly_beyond_boundary".to_owned(), 1.0),
+            ("reentry_close_inclusive_inside_range".to_owned(), 1.0),
+            ("maximum_reentry_bars".to_owned(), 5.0),
+            (
+                "invalidation_close_beyond_failed_break_extreme".to_owned(),
+                1.0,
+            ),
+            ("expiry_bars_after_breakout".to_owned(), 5.0),
+        ]);
+        let mut signal = StrategyMarketSignal {
+            symbol: "BTC-USDT".into(),
+            direction: "bullish".into(),
+            strength: 0.8,
+            timestamp: 239_999,
+            components: crate::SignalComponents {
+                momentum_10s_percent: Some(0.1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        signal
+            .continuations
+            .push(crate::StructureContinuationProjection {
+                detector_id: "CONT-FAKEY:v1".into(),
+                result: "match".into(),
+                direction: Some("bearish".into()),
+                timeframe_ms: 60_000,
+                availability: "available".into(),
+                market_stream_status: "continuous".into(),
+                observed_at_ms: Some(239_999),
+                boundary_level: Some(102.0),
+                breakout_at_ms: Some(179_999),
+                retest_at_ms: Some(239_999),
+                expiry_at_ms: Some(480_000),
+                lifecycle_state: Some("confirmed".into()),
+                opportunity_cluster_id: Some("op1-0123456789abcdef0123456789abcdef".into()),
+                catalogue_id: Some("CONT-FAKEY".into()),
+                opportunity_identity_version: Some(1),
+                detector_version: Some("CONT-FAKEY:v1".into()),
+                variant_id: Some("default".into()),
+                parameters_sha256: Some(
+                    crate::StructureAttribution::parameters_sha256_for(&parameters)
+                        .strip_prefix("sha256:")
+                        .unwrap()
+                        .to_owned(),
+                ),
+                parameters: Some(parameters),
+                ..Default::default()
+            });
+        signal
+    }
+
     #[test]
     fn validated_source_evidence_is_additive_and_does_not_change_strategy_decision() {
         let with_source = source_continuation(200, true);
@@ -863,6 +926,48 @@ mod strategy_structure_evidence_tests {
         );
         assert!(feature_off_evidence.observations.is_empty());
         assert!(feature_off_evidence.gap.is_some());
+    }
+
+    #[test]
+    fn fakey_source_evidence_reaches_existing_live_momentum_without_changing_decision() {
+        let with_source = source_fakey();
+        let mut feature_off = with_source.clone();
+        feature_off.continuations.clear();
+        let parameters = BTreeMap::from([
+            ("minimum_momentum".into(), 0.0),
+            ("minimum_signal_strength".into(), 0.0),
+        ]);
+        let with_input = StrategySignal::entry(&with_source, &parameters);
+        let off_input = StrategySignal::entry(&feature_off, &parameters);
+        assert_eq!(
+            Strategy::LiveMomentum.evaluate(&with_input).unwrap(),
+            StrategyDecision::Enter
+        );
+        assert_eq!(
+            Strategy::LiveMomentum.evaluate(&with_input).unwrap(),
+            Strategy::LiveMomentum.evaluate(&off_input).unwrap(),
+            "FAKEY is source evidence only and cannot alter the existing strategy decision"
+        );
+
+        let evidence = strategy_structure_evidence(Strategy::LiveMomentum, &with_source);
+        assert_eq!(evidence.status, StructureEvidenceStatus::Available);
+        assert!(
+            evidence
+                .relevant_catalogue_ids
+                .contains(&"CONT-FAKEY".to_owned())
+        );
+        let observation = evidence
+            .observations
+            .iter()
+            .find(|observation| observation.catalogue_id == "CONT-FAKEY")
+            .expect("existing LiveMomentum route exposes exact FAKey lineage");
+        assert_eq!(
+            observation.opportunity_cluster_id,
+            "op1-0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(observation.detector_id, "CONT-FAKEY:v1");
+        assert_eq!(observation.direction, "bearish");
+        assert_eq!(observation.confirmed_at_ms, 239_999);
     }
 
     #[test]

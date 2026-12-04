@@ -40,6 +40,7 @@ const SUPPORTED_STRUCTURE_CATALOGUE_IDS: &[&str] = &[
     "REV-3DRIVE",
     "REV-QM",
     "CONT-IB",
+    "CONT-FAKEY",
     "CONT-BP",
     "CONT-H1H2-L1L2",
     "CONT-NR4",
@@ -340,7 +341,7 @@ pub const STRUCTURE_CATALOGUE_CONSUMER_DISPOSITIONS: &[StructureCatalogueConsume
     StructureCatalogueConsumerDisposition { catalogue_id: "CONT-IB", existing_consumers: &["live_momentum"], non_consumption_reason: None },
     StructureCatalogueConsumerDisposition { catalogue_id: "CONT-NR4", existing_consumers: &["live_momentum"], non_consumption_reason: None },
     StructureCatalogueConsumerDisposition { catalogue_id: "NR7", existing_consumers: &[], non_consumption_reason: Some("No existing Strategy evaluator maps NR7 independently; it remains research-only.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "CONT-FAKEY", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
+    StructureCatalogueConsumerDisposition { catalogue_id: "CONT-FAKEY", existing_consumers: &["live_momentum"], non_consumption_reason: None },
     StructureCatalogueConsumerDisposition { catalogue_id: "CONT-BP", existing_consumers: &["live_momentum", "live_trade_flow_breakout"], non_consumption_reason: None },
     StructureCatalogueConsumerDisposition { catalogue_id: "CONT-H1H2-L1L2", existing_consumers: &["live_momentum", "live_trade_flow_breakout"], non_consumption_reason: None },
     StructureCatalogueConsumerDisposition { catalogue_id: "CONT-MICRO-DB", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
@@ -575,6 +576,7 @@ pub fn structure_catalogue_id_for_detector(detector_version: &str) -> Option<&'s
         "REV-3DRIVE:v1" => "REV-3DRIVE",
         "REV-QM:v1" => "REV-QM",
         "CONT-IB:v1" => "CONT-IB",
+        "CONT-FAKEY:v1" => "CONT-FAKEY",
         "CONT-BP:v1" => "CONT-BP",
         "CONT-H1H2-L1L2:v1" => "CONT-H1H2-L1L2",
         "CONT-NR4:v1" => "CONT-NR4",
@@ -604,6 +606,7 @@ pub fn structure_catalogue_variant_for_detector(detector_version: &str) -> Optio
         "REV-123:v1" => Some("default"),
         "REV-3DRIVE:v1" => Some("default"),
         "REV-QM:v1" => Some("default"),
+        "CONT-FAKEY:v1" => Some("default"),
         "CLASS-CUP:v1" => Some("default"),
         "CLASS-DOUBLE:v1" => Some("default"),
         "CLASS-HS:v1" => Some("default"),
@@ -655,6 +658,10 @@ mod tests {
         );
         assert_eq!(
             structure_catalogue_capability("CONT-BP"),
+            Some(StructureCatalogueCapability::Supported)
+        );
+        assert_eq!(
+            structure_catalogue_capability("CONT-FAKEY"),
             Some(StructureCatalogueCapability::Supported)
         );
         assert_eq!(
@@ -805,6 +812,14 @@ mod tests {
             Some("CONT-BP")
         );
         assert_eq!(
+            structure_catalogue_id_for_detector("CONT-FAKEY:v1"),
+            Some("CONT-FAKEY")
+        );
+        assert_eq!(
+            structure_catalogue_variant_for_detector("CONT-FAKEY:v1"),
+            Some("default")
+        );
+        assert_eq!(
             structure_catalogue_id_for_detector("CONT-H1H2-L1L2:v1"),
             Some("CONT-H1H2-L1L2")
         );
@@ -864,6 +879,12 @@ mod tests {
             .unwrap()
             .existing_consumers
             .contains(&"live_trade_flow_breakout"));
+        assert_eq!(
+            structure_catalogue_consumer_disposition("CONT-FAKEY")
+                .unwrap()
+                .existing_consumers,
+            &["live_momentum"]
+        );
         assert!(structure_catalogue_consumer_disposition("CLASS-RECTANGLE")
             .unwrap()
             .existing_consumers
