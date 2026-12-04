@@ -497,11 +497,11 @@ pub fn strategy_structure_evidence(
         Strategy::LiveMomentum => ("momentum_continuation", Family::Continuation),
         Strategy::LiveTradeFlow => ("trade_flow_breakout", Family::Continuation),
         Strategy::LiveOrderBook => ("order_book_sweep", Family::Reversal),
-        Strategy::LiveAbsorptionPressure => {
-            return unsupported_structure_evidence(
-                "No dedicated absorption-pressure structure detector is registered.",
-            );
-        }
+        // Absorption pressure has no dedicated pattern detector, but its
+        // validated evaluator can consume exact source-issued REV-SFP/REV-123
+        // opportunities. Expose those existing source occurrences without
+        // treating diagnostic evidence as an executable decision input.
+        Strategy::LiveAbsorptionPressure => ("absorption_pressure", Family::Reversal),
         Strategy::LiveRangeMeanReversion => ("range_reversal", Family::Reversal),
         Strategy::LiveVwapDislocation => {
             return unsupported_structure_evidence(
@@ -536,6 +536,7 @@ pub fn strategy_structure_evidence(
         }
         "trade_flow_breakout" => matches!(catalogue_id, "CONT-BP" | "CONT-H1H2-L1L2"),
         "order_book_sweep" => catalogue_id == "REV-SFP",
+        "absorption_pressure" => matches!(catalogue_id, "REV-SFP" | "REV-123"),
         "range_reversal" => matches!(
             catalogue_id,
             "REV-SFP" | "CLASS-CUP" | "CLASS-DOUBLE" | "CLASS-HS"
@@ -974,11 +975,30 @@ mod strategy_structure_evidence_tests {
         );
         assert_eq!(vwap.status, StructureEvidenceStatus::Unsupported);
         assert!(vwap.gap.unwrap().contains("No supported VWAP"));
-        for strategy in [
+        let absorption_reversal =
+            strategy_structure_evidence(Strategy::LiveAbsorptionPressure, &source_reversal());
+        assert_eq!(
+            absorption_reversal.status,
+            StructureEvidenceStatus::Available,
+            "absorption consumes only its exact supported reversal policy sources"
+        );
+        assert!(
+            absorption_reversal
+                .relevant_catalogue_ids
+                .contains(&"REV-SFP".to_owned())
+        );
+        let absorption_continuation = strategy_structure_evidence(
             Strategy::LiveAbsorptionPressure,
-            Strategy::DatedCarry,
-            Strategy::Donchian55Btc200,
-        ] {
+            &source_continuation(200, true),
+        );
+        assert_eq!(
+            absorption_continuation.status,
+            StructureEvidenceStatus::Unavailable
+        );
+        assert!(absorption_continuation.observations.is_empty());
+        assert!(absorption_continuation.gap.is_some());
+
+        for strategy in [Strategy::DatedCarry, Strategy::Donchian55Btc200] {
             let evidence = strategy_structure_evidence(strategy, &source_continuation(200, true));
             assert_eq!(evidence.status, StructureEvidenceStatus::Unsupported);
             assert!(evidence.observations.is_empty());
@@ -1259,6 +1279,246 @@ mod strategy_structure_evidence_tests {
                 ..Default::default()
             });
         signal
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Objective9SourceDisposition {
+        ExistingConsumer {
+            catalogue_ids: &'static [&'static str],
+            directions: &'static [&'static str],
+            horizon: &'static str,
+        },
+        AcquisitionGap {
+            reason: &'static str,
+            direction_scope: &'static str,
+            horizon: &'static str,
+        },
+        NotApplicable {
+            reason: &'static str,
+            horizon: &'static str,
+        },
+    }
+
+    fn objective9_source_disposition(strategy: Strategy) -> Objective9SourceDisposition {
+        use Objective9SourceDisposition as Disposition;
+
+        match strategy {
+            Strategy::LiveMomentum => Disposition::ExistingConsumer {
+                catalogue_ids: &["CONT-BP", "CLASS-CHANNEL", "CLASS-ASCENDING-TRIANGLE"],
+                directions: &["bullish", "bearish"],
+                horizon: "source-declared projection timeframe",
+            },
+            Strategy::LiveTradeFlow => Disposition::ExistingConsumer {
+                catalogue_ids: &["CONT-BP", "CONT-H1H2-L1L2"],
+                directions: &["bullish", "bearish"],
+                horizon: "source-declared projection timeframe",
+            },
+            Strategy::LiveOrderBook => Disposition::ExistingConsumer {
+                catalogue_ids: &["REV-SFP"],
+                directions: &["bullish", "bearish"],
+                horizon: "source-declared projection timeframe",
+            },
+            Strategy::LiveAbsorptionPressure => Disposition::ExistingConsumer {
+                catalogue_ids: &["REV-SFP", "REV-123"],
+                directions: &["bullish", "bearish"],
+                horizon: "source-declared projection timeframe",
+            },
+            Strategy::LiveRangeMeanReversion => Disposition::ExistingConsumer {
+                catalogue_ids: &["REV-SFP", "CLASS-CUP", "CLASS-DOUBLE", "CLASS-HS"],
+                directions: &["bullish", "bearish"],
+                horizon: "source-declared projection timeframe",
+            },
+            Strategy::LiveVwapDislocation => Disposition::AcquisitionGap {
+                reason: "No source-backed VWAP reclaim/rejection pattern consumer is registered.",
+                direction_scope: "live long/short; no applicable structural source",
+                horizon: "VWAP lookback is not a structure-projection horizon",
+            },
+            Strategy::DatedCarry => Disposition::NotApplicable {
+                reason: "Dated carry is sourced from candidate/settlement contracts, not price structures.",
+                horizon: "dated-futures expiry/settlement contract",
+            },
+            _ => Disposition::AcquisitionGap {
+                reason: "Daily higher-timeframe structure source acquisition/projection is absent.",
+                direction_scope: "registered daily entries are bullish-only",
+                horizon: "daily higher-timeframe source unavailable",
+            },
+        }
+    }
+
+    #[test]
+    fn objective9_source_disposition_matrix_covers_every_registered_strategy() {
+        use Objective9SourceDisposition as Disposition;
+
+        // This explicit registry lock forces each newly registered strategy
+        // to receive an Objective 9 source disposition before it can inherit
+        // a broad fallback classification.
+        let expected_registry = [
+            Strategy::LiveMomentum,
+            Strategy::LiveTradeFlow,
+            Strategy::LiveOrderBook,
+            Strategy::LiveVwapDislocation,
+            Strategy::LiveAbsorptionPressure,
+            Strategy::LiveRangeMeanReversion,
+            Strategy::Donchian55Btc200,
+            Strategy::Donchian20Sma200,
+            Strategy::Donchian20Btc200,
+            Strategy::Donchian10Btc200,
+            Strategy::Donchian20Btc200Hold3,
+            Strategy::RiskAdjustedTrendPortfolio,
+            Strategy::TrendSleevesBtc200,
+            Strategy::Trend50200,
+            Strategy::RelativeStrength90Sma200,
+            Strategy::RiskAdjustedMonthlyMomentum,
+            Strategy::Rsi2OversoldRebound,
+            Strategy::DatedCarry,
+        ];
+        let registered = Strategy::all().collect::<Vec<_>>();
+        assert_eq!(registered, expected_registry);
+        assert_eq!(
+            registered
+                .iter()
+                .enumerate()
+                .filter(|(index, strategy)| {
+                    !registered[..*index]
+                        .iter()
+                        .any(|previous| previous == *strategy)
+                })
+                .count(),
+            registered.len(),
+            "registry entries must be unique"
+        );
+
+        let source_absent = StrategyMarketSignal {
+            symbol: "BTC-USDT".into(),
+            direction: "bullish".into(),
+            strength: 1.0,
+            timestamp: 150,
+            ..Default::default()
+        };
+        for strategy in registered {
+            let disposition = objective9_source_disposition(strategy);
+            let evidence = strategy_structure_evidence(strategy, &source_absent);
+            assert!(evidence.observations.is_empty(), "{}", strategy.as_str());
+            assert!(
+                evidence
+                    .gap
+                    .as_deref()
+                    .is_some_and(|reason| !reason.trim().is_empty()),
+                "{} must expose a source gap when no source occurrence is present",
+                strategy.as_str()
+            );
+
+            match disposition {
+                Disposition::ExistingConsumer {
+                    catalogue_ids,
+                    directions,
+                    horizon,
+                } => {
+                    assert_eq!(evidence.status, StructureEvidenceStatus::Unavailable);
+                    assert!(!horizon.is_empty());
+                    assert_eq!(directions, ["bullish", "bearish"]);
+                    for catalogue_id in catalogue_ids {
+                        assert!(
+                            evidence
+                                .relevant_catalogue_ids
+                                .iter()
+                                .any(|id| id == catalogue_id),
+                            "{} must retain its declared supported source {catalogue_id}",
+                            strategy.as_str()
+                        );
+                    }
+                }
+                Disposition::AcquisitionGap {
+                    reason,
+                    direction_scope,
+                    horizon,
+                } => {
+                    assert_eq!(evidence.status, StructureEvidenceStatus::Unsupported);
+                    assert!(!reason.trim().is_empty());
+                    assert!(!direction_scope.trim().is_empty());
+                    assert!(!horizon.trim().is_empty());
+                }
+                Disposition::NotApplicable { reason, horizon } => {
+                    assert_eq!(evidence.status, StructureEvidenceStatus::Unsupported);
+                    assert!(!reason.trim().is_empty());
+                    assert!(!horizon.trim().is_empty());
+                }
+            }
+
+            let parameters = strategy
+                .parameter_specs()
+                .into_iter()
+                .map(|spec| (spec.key.as_str().to_owned(), spec.default))
+                .collect::<BTreeMap<_, _>>();
+            let input = StrategySignal::entry(&source_absent, &parameters);
+            let decision = strategy.evaluate(&input).unwrap();
+            assert_ne!(
+                decision,
+                StrategyDecision::Enter,
+                "source-absent disposition cannot create an entry for {}",
+                strategy.as_str()
+            );
+        }
+    }
+
+    #[test]
+    fn objective9_existing_consumers_cover_mirrored_source_directions_and_source_horizons() {
+        for strategy in [Strategy::LiveMomentum, Strategy::LiveTradeFlow] {
+            for direction in ["bullish", "bearish"] {
+                let mut signal = source_continuation(200, true);
+                signal.direction = direction.into();
+                signal.continuations[0].direction = Some(direction.into());
+                let evidence = strategy_structure_evidence(strategy, &signal);
+                assert_eq!(evidence.status, StructureEvidenceStatus::Available);
+                assert!(
+                    evidence.observations.iter().any(|observation| {
+                        observation.catalogue_id == "CONT-BP"
+                            && observation.direction == direction
+                            && observation.timeframe_ms > 0
+                            && observation.observed_at_ms <= observation.confirmed_at_ms
+                            && observation.confirmed_at_ms < observation.expiry_at_ms
+                    }),
+                    "{} {direction}",
+                    strategy.as_str()
+                );
+            }
+        }
+
+        for strategy in [
+            Strategy::LiveOrderBook,
+            Strategy::LiveAbsorptionPressure,
+            Strategy::LiveRangeMeanReversion,
+        ] {
+            for direction in ["bullish", "bearish"] {
+                let mut signal = source_reversal();
+                signal.direction = direction.into();
+                signal.candle_reversals[0].direction = Some(direction.into());
+                if direction == "bullish" {
+                    // Mirror the source occurrence too: a bullish REV-SFP
+                    // sweeps below support and targets above the level.
+                    signal.candle_reversals[0].sweep_extreme = Some(99.0);
+                    signal.candle_reversals[0].target_level = Some(102.0);
+                }
+                let evidence = strategy_structure_evidence(strategy, &signal);
+                assert_eq!(
+                    evidence.status,
+                    StructureEvidenceStatus::Available,
+                    "{} {direction}: {evidence:?}",
+                    strategy.as_str()
+                );
+                assert!(
+                    evidence.observations.iter().any(|observation| {
+                        observation.catalogue_id == "REV-SFP"
+                            && observation.direction == direction
+                            && observation.timeframe_ms > 0
+                            && observation.observed_at_ms <= observation.confirmed_at_ms
+                            && observation.confirmed_at_ms < observation.expiry_at_ms
+                    }),
+                    "{} {direction}",
+                    strategy.as_str()
+                );
+            }
+        }
     }
 
     #[test]
