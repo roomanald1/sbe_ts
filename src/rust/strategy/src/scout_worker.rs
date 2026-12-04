@@ -642,13 +642,44 @@ fn learning_candidate_batches(
                 || source_structure_attributions(signal)
                     .iter()
                     .any(|attribution| structure_attribution_can_create_scope(signal, attribution))
+                || source_structure_observations(signal).iter().any(
+                    |(observation, _, direction)| {
+                        structure_observation_can_create_scope(signal, observation, direction)
+                    },
+                )
         })
         .collect::<Vec<_>>();
     let mut valid = Vec::new();
     for (signal, event_id) in eligible {
         let attributions = source_structure_attributions(signal);
         if attributions.is_empty() {
-            valid.push((signal.clone(), event_id.clone()));
+            let observations = source_structure_observations(signal);
+            if observations.is_empty() {
+                valid.push((signal.clone(), event_id.clone()));
+            } else {
+                // A source-issued occurrence can be useful acquisition evidence
+                // even when strict attribution rejects it (for example a stale,
+                // incomplete, or unsupported producer contract). Preserve the
+                // exact source projection and explicit disposition; never mint
+                // an opportunity ID or convert it into a certified attribution.
+                for (observation, disposition, direction) in observations {
+                    if !structure_observation_can_create_scope(signal, &observation, &direction) {
+                        continue;
+                    }
+                    let mut scoped_signal = signal.clone();
+                    scoped_signal["direction"] = serde_json::json!(direction);
+                    // This candidate represents the failed observation only;
+                    // do not let any separate valid attribution on its source
+                    // signal change the disposition or policy identity.
+                    if let Some(object) = scoped_signal.as_object_mut() {
+                        object.remove("structure_attribution");
+                    }
+                    scoped_signal["structure_evidence_disposition"] =
+                        serde_json::json!(disposition);
+                    scoped_signal["structure_observation"] = observation;
+                    valid.push((scoped_signal, event_id.clone()));
+                }
+            }
             continue;
         }
         // Route one bounded Evaluate signal per exact source-issued detector
@@ -665,6 +696,21 @@ fn learning_candidate_batches(
             }
             scoped_signal["structure_attribution"] =
                 serde_json::to_value(attribution).unwrap_or(serde_json::Value::Null);
+            valid.push((scoped_signal, event_id.clone()));
+        }
+        // Do not silently discard additional source-issued observations merely
+        // because a different projection on this signal formed a valid match.
+        for (observation, disposition, direction) in source_structure_observations(signal) {
+            if !structure_observation_can_create_scope(signal, &observation, &direction) {
+                continue;
+            }
+            let mut scoped_signal = signal.clone();
+            scoped_signal["direction"] = serde_json::json!(direction);
+            if let Some(object) = scoped_signal.as_object_mut() {
+                object.remove("structure_attribution");
+            }
+            scoped_signal["structure_evidence_disposition"] = serde_json::json!(disposition);
+            scoped_signal["structure_observation"] = observation;
             valid.push((scoped_signal, event_id.clone()));
         }
     }
@@ -701,13 +747,243 @@ fn source_structure_attributions(
     signal
         .candle_reversals
         .iter()
+        .filter(|projection| {
+            projection
+                .expiry_at_ms
+                .is_none_or(|expiry| expiry > signal.timestamp)
+                && converging_pattern_projection_is_current(
+                    projection.detector_version.as_deref(),
+                    projection.pattern_geometry.as_ref(),
+                    signal.timestamp,
+                )
+        })
         .filter_map(|projection| {
             projection.source_attribution(signal.market_regime.as_deref(), horizon_seconds)
         })
-        .chain(signal.continuations.iter().filter_map(|projection| {
-            projection.source_attribution(signal.market_regime.as_deref(), horizon_seconds)
-        }))
+        .chain(
+            signal
+                .continuations
+                .iter()
+                .filter(|projection| {
+                    projection
+                        .expiry_at_ms
+                        .is_none_or(|expiry| expiry > signal.timestamp)
+                        && converging_pattern_projection_is_current(
+                            projection.detector_version.as_deref(),
+                            None,
+                            signal.timestamp,
+                        )
+                })
+                .filter_map(|projection| {
+                    projection.source_attribution(signal.market_regime.as_deref(), horizon_seconds)
+                }),
+        )
         .collect()
+}
+
+fn converging_pattern_projection_is_current(
+    detector_version: Option<&str>,
+    pattern_geometry: Option<&crate::StructurePatternGeometry>,
+    signal_timestamp_ms: u64,
+) -> bool {
+    let is_converging_pattern = matches!(
+        detector_version,
+        Some(
+            "CLASS-ASCENDING-TRIANGLE:v1"
+                | "CLASS-DESCENDING-TRIANGLE:v1"
+                | "CLASS-SYMMETRIC-TRIANGLE:v1"
+                | "CLASS-RISING-WEDGE:v1"
+                | "CLASS-FALLING-WEDGE:v1"
+        )
+    );
+    !is_converging_pattern
+        || pattern_geometry.is_some_and(|geometry| {
+            geometry
+                .observed_at_ms
+                .is_some_and(|at| at <= signal_timestamp_ms)
+                && geometry
+                    .confirmed_at_ms
+                    .is_some_and(|at| at <= signal_timestamp_ms)
+                && geometry.invalidated_at_ms.is_none()
+                && geometry
+                    .expired_at_ms
+                    .is_none_or(|at| at > signal_timestamp_ms)
+        })
+}
+
+/// Build bounded acquisition observations only from source projections that
+/// carry an exact registered catalogue ID and detector version. These records
+/// intentionally remain separate from `StructureAttribution`: an invalid or
+/// unavailable occurrence must not enter paired evidence as a valid arm.
+fn source_structure_observations(
+    signal: &serde_json::Value,
+) -> Vec<(serde_json::Value, &'static str, String)> {
+    let Ok(signal) = serde_json::from_value::<crate::StrategyMarketSignal>(signal.clone()) else {
+        return Vec::new();
+    };
+    let timestamp = signal.timestamp;
+    let mut observations = Vec::new();
+    let valid_occurrences = signal
+        .candle_reversals
+        .iter()
+        .filter(|projection| {
+            projection
+                .expiry_at_ms
+                .is_none_or(|expiry| expiry > timestamp)
+                && converging_pattern_projection_is_current(
+                    projection.detector_version.as_deref(),
+                    projection.pattern_geometry.as_ref(),
+                    timestamp,
+                )
+        })
+        .filter_map(|projection| {
+            projection.source_attribution(signal.market_regime.as_deref(), None)
+        })
+        .chain(
+            signal
+                .continuations
+                .iter()
+                .filter(|projection| {
+                    projection
+                        .expiry_at_ms
+                        .is_none_or(|expiry| expiry > timestamp)
+                        && converging_pattern_projection_is_current(
+                            projection.detector_version.as_deref(),
+                            None,
+                            timestamp,
+                        )
+                })
+                .filter_map(|projection| {
+                    projection.source_attribution(signal.market_regime.as_deref(), None)
+                }),
+        )
+        .map(|attribution| {
+            (
+                attribution.detector_version,
+                attribution.opportunity_cluster_id,
+                attribution
+                    .parameters_sha256
+                    .strip_prefix("sha256:")
+                    .unwrap_or(&attribution.parameters_sha256)
+                    .to_owned(),
+            )
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    let mut append_projection = |projection: serde_json::Value, direction: Option<&str>| {
+        if projection["result"].as_str() != Some("match") {
+            return;
+        }
+        let Some(catalogue_id) = projection["catalogue_id"].as_str() else {
+            return;
+        };
+        let Some(detector_version) = projection["detector_version"].as_str() else {
+            return;
+        };
+        if crate::structure_catalogue::structure_catalogue_entry(catalogue_id).is_none() {
+            return;
+        }
+        let occurrence_key = (
+            detector_version.to_owned(),
+            projection["opportunity_cluster_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            projection["parameters_sha256"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+        );
+        if valid_occurrences.contains(&occurrence_key) {
+            return;
+        }
+        let disposition =
+            if crate::structure_catalogue::structure_catalogue_id_for_detector(detector_version)
+                .is_some_and(|mapped| mapped != catalogue_id)
+            {
+                "mismatched"
+            } else if crate::structure_catalogue::structure_catalogue_capability(catalogue_id)
+                == Some(crate::structure_catalogue::StructureCatalogueCapability::Unsupported)
+            {
+                "unsupported"
+            } else if projection["expiry_at_ms"]
+                .as_u64()
+                .is_some_and(|expiry| expiry <= timestamp)
+                || projection["pattern_geometry"]["expired_at_ms"]
+                    .as_u64()
+                    .is_some_and(|expired| expired <= timestamp)
+                || projection["pattern_geometry"]["invalidated_at_ms"]
+                    .as_u64()
+                    .is_some()
+            {
+                "stale"
+            } else if projection["opportunity_identity_version"].as_u64() != Some(1)
+                || projection["opportunity_cluster_id"].as_str().is_none()
+                || projection["availability"].as_str() != Some("available")
+                || projection["market_stream_status"].as_str() != Some("continuous")
+            {
+                "incomplete"
+            } else {
+                // Complete supported matches are handled by the strict attribution
+                // path above and must not be duplicated as failed observations.
+                if !matches!(
+                    detector_version,
+                    "CLASS-ASCENDING-TRIANGLE:v1"
+                        | "CLASS-DESCENDING-TRIANGLE:v1"
+                        | "CLASS-SYMMETRIC-TRIANGLE:v1"
+                        | "CLASS-RISING-WEDGE:v1"
+                        | "CLASS-FALLING-WEDGE:v1"
+                ) {
+                    return;
+                }
+                "incomplete"
+            };
+        let observation = serde_json::json!({
+            "schema_version": "structure_observation:v1",
+            "catalogue_id": catalogue_id,
+            "detector_id": projection["detector_id"],
+            "detector_version": detector_version,
+            "variant_id": projection["variant_id"],
+            "parameters_sha256": projection["parameters_sha256"],
+            "opportunity_cluster_id": projection["opportunity_cluster_id"],
+            "observed_at_ms": projection["observed_at_ms"],
+            "occurred_at_ms": projection["occurred_at_ms"],
+            "detected_at_ms": projection["detected_at_ms"],
+            "confirmed_at_ms": projection["confirmed_at_ms"],
+            "expiry_at_ms": projection["expiry_at_ms"],
+            "source_projection": projection,
+        });
+        observations.push((
+            observation,
+            disposition,
+            direction.unwrap_or_default().to_owned(),
+        ));
+    };
+    for projection in &signal.candle_reversals {
+        let Ok(value) = serde_json::to_value(projection) else {
+            continue;
+        };
+        append_projection(value, projection.direction.as_deref());
+    }
+    for projection in &signal.continuations {
+        let Ok(value) = serde_json::to_value(projection) else {
+            continue;
+        };
+        append_projection(value, projection.direction.as_deref());
+    }
+    observations
+}
+
+fn structure_observation_can_create_scope(
+    signal: &serde_json::Value,
+    observation: &serde_json::Value,
+    direction: &str,
+) -> bool {
+    signal["strategy_candidate"].as_bool() != Some(true)
+        && signal["symbol"]
+            .as_str()
+            .is_some_and(crate::is_autotrader_symbol_allowed)
+        && observation["catalogue_id"].as_str().is_some()
+        && matches!(direction, "bullish" | "bearish")
 }
 
 fn structure_attribution_can_create_scope(
@@ -2122,6 +2398,346 @@ mod tests {
         })
     }
 
+    fn triangle_source_opportunity_fixture(detector: &str, direction: &str) -> serde_json::Value {
+        let (catalogue, shape, default_pivots) = match detector {
+            "CLASS-ASCENDING-TRIANGLE:v1" => (
+                "CLASS-ASCENDING-TRIANGLE",
+                1.0,
+                vec![(100, 110.0), (200, 90.0), (300, 112.0), (400, 95.0)],
+            ),
+            "CLASS-DESCENDING-TRIANGLE:v1" => (
+                "CLASS-DESCENDING-TRIANGLE",
+                2.0,
+                vec![(100, 120.0), (200, 90.0), (300, 115.0), (400, 95.0)],
+            ),
+            "CLASS-SYMMETRIC-TRIANGLE:v1" => (
+                "CLASS-SYMMETRIC-TRIANGLE",
+                3.0,
+                vec![(100, 120.0), (200, 90.0), (300, 110.0), (400, 100.0)],
+            ),
+            "CLASS-RISING-WEDGE:v1" => (
+                "CLASS-RISING-WEDGE",
+                1.0,
+                vec![(100, 110.0), (200, 95.0), (300, 112.0), (400, 99.0)],
+            ),
+            "CLASS-FALLING-WEDGE:v1" => (
+                "CLASS-FALLING-WEDGE",
+                2.0,
+                vec![(100, 110.0), (200, 95.0), (300, 105.5), (400, 93.0)],
+            ),
+            _ => panic!("unexpected converging detector {detector}"),
+        };
+        let pivots = if detector == "CLASS-SYMMETRIC-TRIANGLE:v1" && direction == "bearish" {
+            vec![(100, 90.0), (200, 120.0), (300, 100.0), (400, 110.0)]
+        } else {
+            default_pivots
+        };
+        let parameters = if detector.contains("-WEDGE:") {
+            BTreeMap::from([
+                ("confirmed_pivots".to_owned(), 4.0),
+                ("wedge_shape".to_owned(), shape),
+                ("minimum_converging_boundary_slope_atr".to_owned(), 0.25),
+                ("minimum_initial_width_atr".to_owned(), 0.5),
+                ("maximum_initial_width_atr".to_owned(), 8.0),
+                ("minimum_width_reduction_fraction".to_owned(), 0.10),
+                ("expiry_bars_after_line_confirmation".to_owned(), 10.0),
+                ("expiry_bars_after_breakout".to_owned(), 10.0),
+                ("pivot_left".to_owned(), 2.0),
+                ("pivot_right".to_owned(), 2.0),
+            ])
+        } else {
+            BTreeMap::from([
+                ("confirmed_shared_high_low_trendlines".to_owned(), 1.0),
+                ("confirmed_pivots".to_owned(), 4.0),
+                ("triangle_shape".to_owned(), shape),
+                ("maximum_flat_boundary_slope_atr".to_owned(), 0.25),
+                ("minimum_converging_boundary_slope_atr".to_owned(), 0.25),
+                ("minimum_initial_width_atr".to_owned(), 0.5),
+                ("maximum_initial_width_atr".to_owned(), 8.0),
+                ("minimum_width_reduction_fraction".to_owned(), 0.10),
+                ("strict_closed_bar_breakout".to_owned(), 1.0),
+                ("expiry_bars_after_line_confirmation".to_owned(), 10.0),
+                ("expiry_bars_after_breakout".to_owned(), 10.0),
+                ("pivot_left".to_owned(), 2.0),
+                ("pivot_right".to_owned(), 2.0),
+            ])
+        };
+        let parameters_sha256 = crate::StructureAttribution::parameters_sha256_for(&parameters)
+            .strip_prefix("sha256:")
+            .unwrap()
+            .to_owned();
+        let bullish = direction == "bullish";
+        let base = 1_800_000_000_000_u64;
+        let absolute_pivots = pivots
+            .iter()
+            .map(|(at, price)| (base + at, *price))
+            .collect::<Vec<_>>();
+        let detected = [base + 110, base + 210, base + 310, base + 410];
+        let confirmed = [base + 150, base + 250, base + 350, base + 450];
+        let breakout = base + 460;
+        let observed = base + 500;
+        let high_first = pivots[0].1 > pivots[1].1;
+        let invalidation_anchor = match (bullish, high_first) {
+            (true, true) | (false, false) => 3,
+            (true, false) | (false, true) => 2,
+        };
+        let invalidation = if bullish { 91.0 } else { 114.0 };
+        let target = if bullish { 130.0 } else { 80.0 };
+        json!({
+            "symbol":"BTC-USDT",
+            "strategy":"live-momentum",
+            "direction":"neutral",
+            "timestamp":observed,
+            "market_regime":"trend",
+            "source_insight_event_id":"insights-event:triangle-exact",
+            "candle_reversals":[{
+                "detector_id":detector,
+                "result":"match",
+                "direction":direction,
+                "timeframe_ms":60_000,
+                "availability":"available",
+                "market_stream_status":"continuous",
+                "observed_at_ms":observed,
+                "occurred_at_ms":base + 100,
+                "detected_at_ms":base + 410,
+                "confirmed_at_ms":breakout,
+                "expiry_at_ms":base + 1000,
+                "opportunity_cluster_id":"op1-0123456789abcdef0123456789abcdef",
+                "catalogue_id":catalogue,
+                "opportunity_identity_version":1,
+                "detector_version":detector,
+                "variant_id":"default",
+                "parameters_sha256":parameters_sha256,
+                "parameters":parameters,
+                "pattern_geometry":{
+                    "detector_id":detector,
+                    "observed_at_ms":observed,
+                    "pivots":absolute_pivots,
+                    "pivot_detection_at_ms":detected,
+                    "pivot_confirmation_at_ms":confirmed,
+                    "invalidation_anchor_index":invalidation_anchor,
+                    "invalidation_level":invalidation,
+                    "target_level":target,
+                    "occurred_at_ms":base + 100,
+                    "detected_at_ms":base + 410,
+                    "confirmed_at_ms":breakout,
+                    "expiry_at_ms":base + 1000
+                }
+            }]
+        })
+    }
+
+    #[test]
+    fn classical_triangle_projection_preserves_exact_source_into_learning_candidate_plan() {
+        for detector in [
+            "CLASS-ASCENDING-TRIANGLE:v1",
+            "CLASS-DESCENDING-TRIANGLE:v1",
+            "CLASS-SYMMETRIC-TRIANGLE:v1",
+        ] {
+            for direction in ["bullish", "bearish"] {
+                let signal = triangle_source_opportunity_fixture(detector, direction);
+                let attributions = source_structure_attributions(&signal);
+                assert_eq!(attributions.len(), 1, "{detector} {direction}");
+                assert_eq!(attributions[0].detector_version, detector);
+                assert_eq!(
+                    attributions[0]
+                        .context
+                        .as_ref()
+                        .unwrap()
+                        .direction
+                        .as_deref(),
+                    Some(direction)
+                );
+                assert_eq!(
+                    attributions[0].opportunity_cluster_id,
+                    "op1-0123456789abcdef0123456789abcdef"
+                );
+                let event_id = "insights-event:triangle-exact";
+                let batches = learning_candidate_batches(&[signal], &[event_id.to_owned()]);
+                assert_eq!(batches.len(), 1, "{detector} {direction}");
+                assert_eq!(batches[0].signals[0]["source_insight_event_id"], event_id);
+                assert_eq!(
+                    batches[0].signals[0]["structure_attribution"]["detector_version"],
+                    detector
+                );
+                assert_eq!(
+                    batches[0].signals[0]["structure_attribution"]["context"]["target_level"],
+                    if direction == "bullish" { 130.0 } else { 80.0 }
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn classical_wedge_projection_is_typed_causal_and_preserved_for_learning() {
+        for (detector, direction) in [
+            ("CLASS-RISING-WEDGE:v1", "bullish"),
+            ("CLASS-RISING-WEDGE:v1", "bearish"),
+            ("CLASS-FALLING-WEDGE:v1", "bullish"),
+            ("CLASS-FALLING-WEDGE:v1", "bearish"),
+        ] {
+            let signal = triangle_source_opportunity_fixture(detector, direction);
+            let attributions = source_structure_attributions(&signal);
+            assert_eq!(attributions.len(), 1, "{detector} {direction}");
+            assert_eq!(
+                attributions[0].catalogue_id,
+                detector.trim_end_matches(":v1")
+            );
+            assert_eq!(attributions[0].detector_version, detector);
+            assert_eq!(
+                attributions[0]
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .direction
+                    .as_deref(),
+                Some(direction)
+            );
+            assert!(attributions[0].has_verified_parameters());
+            assert_eq!(
+                attributions[0].parameters_sha256,
+                if detector == "CLASS-RISING-WEDGE:v1" {
+                    "sha256:d6a7379ceaf3ca2efcec8086009f62a792509df46059e6f8b5785dafd6e953c1"
+                } else {
+                    "sha256:dc5434cc17eaed6dc8dcb2b03e3dbc3adba9e9eecf46b4d3fe54b35c1e794ceb"
+                }
+            );
+            let batches = learning_candidate_batches(
+                std::slice::from_ref(&signal),
+                &["insights-event:triangle-exact".to_owned()],
+            );
+            assert_eq!(batches.len(), 1, "{detector} {direction}");
+            assert_eq!(
+                batches[0].signals[0]["structure_attribution"]["detector_version"],
+                detector
+            );
+            assert_eq!(
+                batches[0].signals[0]["source_insight_event_id"],
+                "insights-event:triangle-exact"
+            );
+        }
+    }
+
+    #[test]
+    fn wedge_projection_rejects_prebreakout_future_terminal_and_mismatched_contracts() {
+        let mut prebreakout =
+            triangle_source_opportunity_fixture("CLASS-RISING-WEDGE:v1", "bullish");
+        prebreakout["candle_reversals"][0]["direction"] = serde_json::Value::Null;
+        prebreakout["candle_reversals"][0]["confirmed_at_ms"] = serde_json::Value::Null;
+        prebreakout["candle_reversals"][0]["pattern_geometry"]["confirmed_at_ms"] =
+            serde_json::Value::Null;
+        assert!(source_structure_attributions(&prebreakout).is_empty());
+
+        let mut future = triangle_source_opportunity_fixture("CLASS-FALLING-WEDGE:v1", "bearish");
+        future["timestamp"] = json!(1_800_000_000_400_u64);
+        assert!(source_structure_attributions(&future).is_empty());
+
+        let mut invalidated =
+            triangle_source_opportunity_fixture("CLASS-RISING-WEDGE:v1", "bearish");
+        invalidated["candle_reversals"][0]["pattern_geometry"]["invalidated_at_ms"] =
+            json!(1_800_000_000_480_u64);
+        assert!(source_structure_attributions(&invalidated).is_empty());
+
+        let mut expired = triangle_source_opportunity_fixture("CLASS-FALLING-WEDGE:v1", "bearish");
+        expired["candle_reversals"][0]["pattern_geometry"]["expired_at_ms"] =
+            json!(1_800_000_000_480_u64);
+        assert!(source_structure_attributions(&expired).is_empty());
+
+        let mut wrong_orientation =
+            triangle_source_opportunity_fixture("CLASS-RISING-WEDGE:v1", "bullish");
+        wrong_orientation["candle_reversals"][0]["pattern_geometry"]["pivots"] = json!([
+            [1_800_000_000_100_u64, 110.0],
+            [1_800_000_000_200_u64, 95.0],
+            [1_800_000_000_300_u64, 105.5],
+            [1_800_000_000_400_u64, 93.0]
+        ]);
+        assert!(source_structure_attributions(&wrong_orientation).is_empty());
+
+        let mut wrong_id = triangle_source_opportunity_fixture("CLASS-FALLING-WEDGE:v1", "bullish");
+        wrong_id["candle_reversals"][0]["catalogue_id"] = json!("CLASS-RISING-WEDGE");
+        assert!(source_structure_attributions(&wrong_id).is_empty());
+
+        let mut wrong_geometry_id =
+            triangle_source_opportunity_fixture("CLASS-FALLING-WEDGE:v1", "bullish");
+        wrong_geometry_id["candle_reversals"][0]["pattern_geometry"]["detector_id"] =
+            json!("CLASS-RISING-WEDGE:v1");
+        assert!(source_structure_attributions(&wrong_geometry_id).is_empty());
+
+        let mut wrong_parameters =
+            triangle_source_opportunity_fixture("CLASS-RISING-WEDGE:v1", "bullish");
+        wrong_parameters["candle_reversals"][0]["parameters"]["wedge_shape"] = json!(2.0);
+        let parameters: BTreeMap<String, f64> =
+            serde_json::from_value(wrong_parameters["candle_reversals"][0]["parameters"].clone())
+                .unwrap();
+        wrong_parameters["candle_reversals"][0]["parameters_sha256"] = json!(
+            crate::StructureAttribution::parameters_sha256_for(&parameters)
+                .strip_prefix("sha256:")
+                .unwrap()
+        );
+        assert!(source_structure_attributions(&wrong_parameters).is_empty());
+    }
+
+    #[test]
+    fn triangle_consumer_rejects_prebreakout_lookahead_and_terminal_geometry() {
+        let mut prebreakout =
+            triangle_source_opportunity_fixture("CLASS-ASCENDING-TRIANGLE:v1", "bullish");
+        prebreakout["candle_reversals"][0]["direction"] = serde_json::Value::Null;
+        prebreakout["candle_reversals"][0]["confirmed_at_ms"] = serde_json::Value::Null;
+        prebreakout["candle_reversals"][0]["pattern_geometry"]["confirmed_at_ms"] =
+            serde_json::Value::Null;
+        prebreakout["candle_reversals"][0]["pattern_geometry"]["target_level"] =
+            serde_json::Value::Null;
+        prebreakout["candle_reversals"][0]["pattern_geometry"]["invalidation_level"] =
+            serde_json::Value::Null;
+        assert!(source_structure_attributions(&prebreakout).is_empty());
+
+        let mut future =
+            triangle_source_opportunity_fixture("CLASS-SYMMETRIC-TRIANGLE:v1", "bullish");
+        future["timestamp"] = json!(1_800_000_000_400_u64);
+        assert!(source_structure_attributions(&future).is_empty());
+
+        let mut invalidated =
+            triangle_source_opportunity_fixture("CLASS-DESCENDING-TRIANGLE:v1", "bearish");
+        invalidated["candle_reversals"][0]["pattern_geometry"]["invalidated_at_ms"] =
+            json!(1_800_000_000_480_u64);
+        assert!(source_structure_attributions(&invalidated).is_empty());
+        let batches = learning_candidate_batches(
+            &[invalidated],
+            &["insights-event:triangle-exact".to_owned()],
+        );
+        assert_eq!(batches.len(), 1);
+        assert_eq!(
+            batches[0].signals[0]["structure_evidence_disposition"],
+            "stale"
+        );
+        assert!(batches[0].signals[0].get("structure_attribution").is_none());
+
+        let mut expired =
+            triangle_source_opportunity_fixture("CLASS-ASCENDING-TRIANGLE:v1", "bullish");
+        expired["candle_reversals"][0]["pattern_geometry"]["expired_at_ms"] =
+            json!(1_800_000_000_480_u64);
+        assert!(source_structure_attributions(&expired).is_empty());
+        let expired_batches =
+            learning_candidate_batches(&[expired], &["insights-event:triangle-exact".to_owned()]);
+        assert_eq!(expired_batches.len(), 1);
+        assert_eq!(
+            expired_batches[0].signals[0]["structure_evidence_disposition"],
+            "stale"
+        );
+
+        let mut malformed =
+            triangle_source_opportunity_fixture("CLASS-SYMMETRIC-TRIANGLE:v1", "bullish");
+        malformed["candle_reversals"][0]["parameters"]["triangle_shape"] = json!(1.0);
+        let parameters: BTreeMap<String, f64> =
+            serde_json::from_value(malformed["candle_reversals"][0]["parameters"].clone()).unwrap();
+        malformed["candle_reversals"][0]["parameters_sha256"] = json!(
+            crate::StructureAttribution::parameters_sha256_for(&parameters)
+                .strip_prefix("sha256:")
+                .unwrap()
+        );
+        assert!(source_structure_attributions(&malformed).is_empty());
+    }
+
     fn rev_sfp_source_opportunity_fixture() -> serde_json::Value {
         let parameters = BTreeMap::from([
             ("minimum_penetration_atr".to_owned(), 0.10),
@@ -2369,6 +2985,91 @@ mod tests {
         signal["candle_reversals"][0]["detector_id"] = json!("REV-2BAR:v1");
         signal["candle_reversals"][0]["availability"] = json!("restarted");
         assert!(source_structure_attributions(&signal).is_empty());
+    }
+
+    #[test]
+    fn incomplete_and_expired_source_occurrences_enter_durable_queue_as_dispositions() {
+        let mut incomplete = source_opportunity_fixture();
+        incomplete["direction"] = json!("neutral");
+        incomplete["timestamp"] = json!(1_800_000_000_100_u64);
+        incomplete["source_insight_event_id"] = json!("insights-event:structure-restarted");
+        incomplete["candle_reversals"][0]["availability"] = json!("restarted");
+        incomplete["candle_reversals"][0]["expiry_at_ms"] = json!(1_800_000_000_500_u64);
+        let event_id = "insights-event:structure-restarted";
+        let batches = learning_candidate_batches(&[incomplete], &[event_id.to_owned()]);
+        assert_eq!(batches.len(), 1);
+        assert_eq!(batches[0].mode, ScoutWorkMode::Evaluate);
+        let queued = &batches[0].signals[0];
+        assert_eq!(queued["source_insight_event_id"], event_id);
+        assert_eq!(queued["direction"], "bearish");
+        assert_eq!(queued["structure_evidence_disposition"], "incomplete");
+        assert!(queued.get("structure_attribution").is_none());
+        assert_eq!(
+            queued["structure_observation"]["schema_version"],
+            "structure_observation:v1"
+        );
+        assert_eq!(queued["structure_observation"]["catalogue_id"], "REV-2BAR");
+        assert_eq!(
+            queued["structure_observation"]["opportunity_cluster_id"],
+            "op1-00000000000000000000000000000001"
+        );
+
+        let mut expired = source_opportunity_fixture();
+        expired["direction"] = json!("neutral");
+        expired["timestamp"] = json!(1_800_000_000_100_u64);
+        expired["source_insight_event_id"] = json!("insights-event:structure-expired");
+        expired["candle_reversals"][0]["expiry_at_ms"] = json!(1_800_000_000_000_u64);
+        let expired_event_id = "insights-event:structure-expired";
+        let expired_batches =
+            learning_candidate_batches(&[expired], &[expired_event_id.to_owned()]);
+        assert_eq!(expired_batches.len(), 1);
+        let expired_queued = &expired_batches[0].signals[0];
+        assert_eq!(expired_queued["structure_evidence_disposition"], "stale");
+        assert_eq!(
+            expired_queued["structure_observation"]["catalogue_id"],
+            "REV-2BAR"
+        );
+        assert!(expired_queued.get("structure_attribution").is_none());
+    }
+
+    #[test]
+    fn failed_source_observation_does_not_inherit_a_separate_valid_attribution() {
+        let mut mixed = source_opportunity_fixture();
+        mixed["timestamp"] = json!(1_800_000_000_100_u64);
+        mixed["source_insight_event_id"] = json!("insights-event:mixed-structure-source");
+        let valid = mixed["candle_reversals"][0].clone();
+        let mut incomplete = valid.clone();
+        incomplete["availability"] = json!("restarted");
+        incomplete["opportunity_cluster_id"] = json!("op1-00000000000000000000000000000002");
+        mixed["candle_reversals"] = json!([valid, incomplete]);
+
+        let batches = learning_candidate_batches(
+            &[mixed],
+            &["insights-event:mixed-structure-source".to_owned()],
+        );
+        let signals = batches
+            .iter()
+            .flat_map(|batch| batch.signals.iter())
+            .collect::<Vec<_>>();
+        assert_eq!(signals.len(), 2);
+        assert!(signals.iter().any(|signal| {
+            signal["structure_attribution"]["opportunity_cluster_id"]
+                == "op1-00000000000000000000000000000001"
+                && signal.get("structure_observation").is_none()
+        }));
+        let failed_observation = signals
+            .iter()
+            .find(|signal| signal.get("structure_observation").is_some())
+            .expect("the source-issued incomplete occurrence remains separately queued");
+        assert_eq!(
+            failed_observation["structure_evidence_disposition"],
+            "incomplete"
+        );
+        assert_eq!(
+            failed_observation["structure_observation"]["opportunity_cluster_id"],
+            "op1-00000000000000000000000000000002"
+        );
+        assert!(failed_observation.get("structure_attribution").is_none());
     }
 
     #[test]

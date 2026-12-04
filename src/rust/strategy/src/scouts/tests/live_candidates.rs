@@ -34,6 +34,7 @@ mod tests {
             countertrend_close_at_ms: None,
             scout_arm_evidence: None,
             structure_geometry: None,
+            structure_pattern_geometry: None,
         };
         let action = strategies::StructurePolicyAction {
             schema_version: 1,
@@ -119,6 +120,7 @@ mod tests {
                 countertrend_close_at_ms: None,
                 scout_arm_evidence: None,
                 structure_geometry: None,
+                structure_pattern_geometry: None,
             }),
         }
     }
@@ -211,13 +213,45 @@ mod tests {
                 "opportunity_cluster_id":"cluster-1",
                 "arm_role":"context"
             },
+            "structure_observation":{
+                "schema_version":"structure_observation:v1",
+                "catalogue_id":"REV-2BAR",
+                "detector_id":"REV-2BAR:v1",
+                "detector_version":"REV-2BAR:v1",
+                "variant_id":"default",
+                "parameters_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "opportunity_cluster_id":null,
+                "observed_at_ms":100,
+                "occurred_at_ms":80,
+                "detected_at_ms":90,
+                "confirmed_at_ms":95,
+                "expiry_at_ms":200,
+                "source_projection":{
+                    "catalogue_id":"REV-2BAR",
+                    "detector_id":"REV-2BAR:v1",
+                    "detector_version":"REV-2BAR:v1",
+                    "variant_id":"default",
+                    "parameters_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "opportunity_cluster_id":null,
+                    "observed_at_ms":100,
+                    "occurred_at_ms":80,
+                    "detected_at_ms":90,
+                    "confirmed_at_ms":95,
+                    "expiry_at_ms":200,
+                    "opportunity_identity_version":0,
+                    "availability":"available",
+                    "market_stream_status":"continuous",
+                    "result":"match"
+                }
+            },
+            "structure_observation_disposition":"incomplete",
             "components":{
                 "momentum_by_window":[{"window_seconds":10,"value":0.01}],
                 "trend_volatility_units_by_window":[{"window_seconds":300,"value":0.5}]
             }
         });
         let Json(candidates) = generate_live_candidates(Json(LiveScoutCandidatesRequest {
-            signals: vec![source],
+            signals: vec![source.clone()],
             profiles: vec![LiveScoutProfile {
                 symbol: "BTC-USDT".into(),
                 strategy: "live-momentum".into(),
@@ -239,6 +273,14 @@ mod tests {
         );
         assert_eq!(
             candidates[0]["structure_evidence_disposition"],
+            "incomplete"
+        );
+        assert_eq!(
+            candidates[0]["structure_observation"],
+            source["structure_observation"]
+        );
+        assert_eq!(
+            candidates[0]["structure_observation_disposition"],
             "incomplete"
         );
     }

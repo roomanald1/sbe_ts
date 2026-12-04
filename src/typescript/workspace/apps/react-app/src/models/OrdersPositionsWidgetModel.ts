@@ -217,17 +217,23 @@ export type ClosedPositionRecord = AutoTraderOutcome & {
 };
 
 export type PositionStructureOverlay = {
-  status: 'known' | 'unknown';
-  lifecycle: 'unknown';
+  status: 'known' | 'unknown' | 'stale';
+  lifecycle: 'confirmed' | 'invalidated' | 'expired' | 'unknown';
   hindsight: 'not_provided';
   basis: 'decision_time';
   policyReferenceStatus: 'known' | 'unknown';
+  geometryStatus: 'complete' | 'partial' | 'unavailable';
+  direction?: string;
+  timeframe?: string;
   attribution?: StructureAttribution;
   policyReference?: StructurePolicyReference;
   points: Array<{ timestamp: number; price: number; role: string }>;
+  decisionAtMs?: number;
   occurrenceTimeMs?: number;
   detectedAtMs?: number;
   confirmedAtMs?: number;
+  invalidatedAtMs?: number;
+  expiredAtMs?: number;
   expiryAtMs?: number;
 };
 
@@ -253,34 +259,193 @@ export function projectPositionStructureOverlay(
       attribution.armRole,
   );
   const time = context?.occurred_at_ms;
-  const points =
-    context && typeof time === 'number' && Number.isFinite(time)
-      ? [
-          ...(typeof context.level === 'number' &&
-          Number.isFinite(context.level)
-            ? [{ timestamp: time, price: context.level, role: 'level' }]
-            : []),
-          ...(typeof context.sweep_extreme === 'number' &&
-          Number.isFinite(context.sweep_extreme)
-            ? [
-                {
-                  timestamp: time,
-                  price: context.sweep_extreme,
-                  role: 'sweep-extreme',
-                },
-              ]
-            : []),
-          ...(typeof context.target_level === 'number' &&
-          Number.isFinite(context.target_level)
-            ? [{ timestamp: time, price: context.target_level, role: 'target' }]
-            : []),
-        ]
-      : [];
+  const decisionAtMs = position.decisionAt;
+  if (!Number.isFinite(decisionAtMs) || decisionAtMs! <= 0) {
+    return {
+      status: 'unknown',
+      lifecycle: 'unknown',
+      hindsight: 'not_provided',
+      basis: 'decision_time',
+      geometryStatus: 'unavailable',
+      ...(context?.direction ? { direction: context.direction } : {}),
+      ...(context?.timeframe ? { timeframe: context.timeframe } : {}),
+      policyReferenceStatus: position.structurePolicyReference
+        ? 'known'
+        : 'unknown',
+      ...(attribution ? { attribution } : {}),
+      ...(position.structurePolicyReference
+        ? { policyReference: position.structurePolicyReference }
+        : {}),
+      points: [],
+      ...(typeof time === 'number' && Number.isFinite(time)
+        ? { occurrenceTimeMs: time }
+        : {}),
+      ...(typeof context?.detected_at_ms === 'number'
+        ? { detectedAtMs: context.detected_at_ms }
+        : {}),
+      ...(typeof context?.confirmed_at_ms === 'number'
+        ? { confirmedAtMs: context.confirmed_at_ms }
+        : {}),
+    };
+  }
+  const patternGeometry = context?.structure_pattern_geometry;
+  const reversalGeometry = context?.structure_geometry;
+  const rawPivots = patternGeometry?.pivots ?? reversalGeometry?.pivots;
+  const formationConfirmedAt =
+    patternGeometry?.confirmed_at_ms ?? context?.confirmed_at_ms;
+  const formationConfirmedByDecision =
+    Number.isFinite(formationConfirmedAt) &&
+    formationConfirmedAt! <= decisionAtMs;
+  const confirmations = patternGeometry?.pivot_confirmation_at_ms;
+  const detections = patternGeometry?.pivot_detection_at_ms;
+  const points: PositionStructureOverlay['points'] = [];
+  let geometryStatus: PositionStructureOverlay['geometryStatus'] =
+    'unavailable';
+  if (
+    Array.isArray(rawPivots) &&
+    rawPivots.length > 0 &&
+    formationConfirmedByDecision
+  ) {
+    const validPatternTimes =
+      !patternGeometry ||
+      (Array.isArray(confirmations) &&
+        Array.isArray(detections) &&
+        confirmations.length === rawPivots.length &&
+        detections.length === rawPivots.length);
+    const sourceConfirmedAt = context?.confirmed_at_ms;
+    const allowed = rawPivots.flatMap((pivot, index) => {
+      if (
+        !Array.isArray(pivot) ||
+        pivot.length !== 2 ||
+        !Number.isFinite(pivot[0]) ||
+        !Number.isFinite(pivot[1]) ||
+        pivot[0] <= 0 ||
+        pivot[1] <= 0
+      ) {
+        return [];
+      }
+      const detectedAt = detections?.[index] ?? sourceConfirmedAt;
+      const confirmedAt = confirmations?.[index] ?? sourceConfirmedAt;
+      // A pivot whose detection/confirmation was not observable by entry is
+      // never drawn on the decision-time chart.
+      if (
+        !Number.isFinite(detectedAt) ||
+        !Number.isFinite(confirmedAt) ||
+        detectedAt! > decisionAtMs ||
+        confirmedAt! > decisionAtMs ||
+        detectedAt! < pivot[0] ||
+        confirmedAt! < detectedAt!
+      ) {
+        return [];
+      }
+      const isInvalidationAnchor =
+        patternGeometry?.invalidation_anchor_index === index;
+      points.push({
+        timestamp: pivot[0],
+        price: pivot[1],
+        role: isInvalidationAnchor
+          ? 'invalidation anchor'
+          : `pivot ${index + 1}`,
+      });
+      return [index];
+    });
+    geometryStatus =
+      allowed.length === rawPivots.length && validPatternTimes
+        ? 'complete'
+        : allowed.length > 0
+          ? 'partial'
+          : 'unavailable';
+    const confirmationTime =
+      patternGeometry?.confirmed_at_ms ?? context?.confirmed_at_ms;
+    if (
+      Number.isFinite(confirmationTime) &&
+      confirmationTime! <= decisionAtMs
+    ) {
+      const invalidation =
+        patternGeometry?.invalidation_level ??
+        reversalGeometry?.invalidation_level;
+      const invalidationAnchor = patternGeometry?.invalidation_anchor_index;
+      const invalidationTimestamp =
+        Number.isInteger(invalidationAnchor) &&
+        invalidationAnchor! >= 0 &&
+        invalidationAnchor! < rawPivots.length
+          ? rawPivots[invalidationAnchor!]?.[0]
+          : confirmationTime;
+      if (
+        typeof invalidation === 'number' &&
+        Number.isFinite(invalidation) &&
+        invalidation > 0 &&
+        Number.isFinite(invalidationTimestamp) &&
+        invalidationTimestamp! <= decisionAtMs
+      ) {
+        points.push({
+          timestamp: invalidationTimestamp!,
+          price: invalidation,
+          role: 'invalidation level',
+        });
+      }
+      const target = patternGeometry?.target_level ?? context?.target_level;
+      if (typeof target === 'number' && Number.isFinite(target) && target > 0) {
+        points.push({
+          timestamp: confirmationTime!,
+          price: target,
+          role: 'target',
+        });
+      }
+    }
+  }
+  const scalarConfirmationIsDecisionTime = formationConfirmedByDecision;
+  if (
+    !points.length &&
+    context &&
+    typeof time === 'number' &&
+    Number.isFinite(time) &&
+    scalarConfirmationIsDecisionTime
+  ) {
+    for (const [price, role] of [
+      [context.level, 'level'],
+      [context.sweep_extreme, 'sweep extreme'],
+      [context.target_level, 'target'],
+    ] as const) {
+      if (typeof price === 'number' && Number.isFinite(price) && price > 0) {
+        points.push({ timestamp: time, price, role });
+      }
+    }
+    if (points.length) geometryStatus = 'complete';
+  }
+  const expiryAtMs =
+    patternGeometry?.expiry_at_ms ?? context?.expiry_at_ms ?? undefined;
+  const invalidatedAtMs =
+    patternGeometry?.invalidated_at_ms ??
+    context?.invalidated_at_ms ??
+    undefined;
+  const expiredAtMs =
+    patternGeometry?.expired_at_ms ?? context?.expired_at_ms ?? undefined;
+  const staleAtDecision =
+    (Number.isFinite(expiryAtMs) && expiryAtMs! <= decisionAtMs) ||
+    (Number.isFinite(invalidatedAtMs) && invalidatedAtMs! <= decisionAtMs) ||
+    (Number.isFinite(expiredAtMs) && expiredAtMs! <= decisionAtMs);
+  if (staleAtDecision) points.length = 0;
   return {
-    status: completeIdentity ? 'known' : 'unknown',
-    lifecycle: 'unknown',
+    status: staleAtDecision
+      ? 'stale'
+      : completeIdentity && !Number.isFinite(formationConfirmedAt)
+        ? 'unknown'
+        : completeIdentity && formationConfirmedByDecision
+          ? 'known'
+          : 'unknown',
+    lifecycle: Number.isFinite(invalidatedAtMs)
+      ? 'invalidated'
+      : Number.isFinite(expiredAtMs)
+        ? 'expired'
+        : Number.isFinite(context?.confirmed_at_ms)
+          ? 'confirmed'
+          : 'unknown',
     hindsight: 'not_provided',
     basis: 'decision_time',
+    geometryStatus: staleAtDecision ? 'unavailable' : geometryStatus,
+    ...(context?.direction ? { direction: context.direction } : {}),
+    ...(context?.timeframe ? { timeframe: context.timeframe } : {}),
     policyReferenceStatus: position.structurePolicyReference
       ? 'known'
       : 'unknown',
@@ -289,6 +454,7 @@ export function projectPositionStructureOverlay(
       ? { policyReference: position.structurePolicyReference }
       : {}),
     points,
+    decisionAtMs,
     ...(typeof time === 'number' && Number.isFinite(time)
       ? { occurrenceTimeMs: time }
       : {}),
@@ -298,9 +464,9 @@ export function projectPositionStructureOverlay(
     ...(typeof context?.confirmed_at_ms === 'number'
       ? { confirmedAtMs: context.confirmed_at_ms }
       : {}),
-    ...(typeof context?.expiry_at_ms === 'number'
-      ? { expiryAtMs: context.expiry_at_ms }
-      : {}),
+    ...(typeof expiryAtMs === 'number' ? { expiryAtMs } : {}),
+    ...(typeof invalidatedAtMs === 'number' ? { invalidatedAtMs } : {}),
+    ...(typeof expiredAtMs === 'number' ? { expiredAtMs } : {}),
   };
 }
 

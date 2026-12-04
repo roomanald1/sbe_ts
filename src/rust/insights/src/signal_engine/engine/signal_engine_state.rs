@@ -122,6 +122,143 @@ fn occurrence_parameters(detector: &str) -> BTreeMap<String, f64> {
                 add("pivot_left", 2.0);
                 add("pivot_right", 2.0);
             }
+            "REV-3DRIVE:v1" => {
+                add("confirmed_pivots", 5.0);
+                add("strictly_progressive_drive_extremes", 1.0);
+                add("strictly_progressive_reaction_pivots", 1.0);
+                add("confirmation_close_beyond_final_reaction", 1.0);
+                add("expiry_bars_after_final_pivot_confirmation", 20.0);
+                add("pivot_left", 2.0);
+                add("pivot_right", 2.0);
+            }
+            "REV-QM:v1" => {
+                add("confirmed_pivots", 5.0);
+                add("trend_extreme_then_break_of_reaction", 1.0);
+                add("retracement_rejects_before_prior_extreme", 1.0);
+                add("confirmation_close_strictly_beyond_break_pivot", 1.0);
+                add("invalidation_beyond_retest_pivot", 1.0);
+                add("expiry_bars_after_retest_confirmation", 20.0);
+                add("pivot_left", 2.0);
+                add("pivot_right", 2.0);
+            }
+            "CLASS-CUP:v1" => {
+                add("confirmed_pivots", 9.0);
+                add("left_right_rim_tolerance_depth", 0.15);
+                add("minimum_cup_depth_fraction", 0.05);
+                add("maximum_cup_depth_fraction", 0.35);
+                add("minimum_cup_duration_bars", 6.0);
+                add("maximum_cup_duration_bars", 200.0);
+                add("maximum_inner_pivot_asymmetry_depth", 0.75);
+                add("maximum_handle_retrace_depth", 0.50);
+                add("minimum_prior_advance_depth", 0.50);
+                add("maximum_cup_midpoint_offset_fraction", 0.30);
+                add("expiry_bars_after_handle_confirmation", 30.0);
+                add("confirmation_close_strictly_above_rim", 1.0);
+                add("invalidation_low_strictly_below_handle", 1.0);
+                add("target_rim_height_projection", 1.0);
+                add("pivot_left", 2.0);
+                add("pivot_right", 2.0);
+            }
+            "CLASS-DOUBLE:v1" => {
+                add("confirmed_pivots", 4.0);
+                add("maximum_equal_extreme_difference_atr", 0.25);
+                add("minimum_reaction_depth_atr", 0.75);
+                add("minimum_prior_extension_atr", 0.75);
+                add("minimum_pivot_separation_bars", 2.0);
+                add("maximum_formation_bars", 100.0);
+                add("confirmation_close_strictly_beyond_reaction", 1.0);
+                add("invalidation_strictly_beyond_outer_extreme", 1.0);
+                add("expiry_bars_after_second_extreme_confirmation", 20.0);
+                add("pivot_left", 2.0);
+                add("pivot_right", 2.0);
+            }
+            "CLASS-HS:v1" => {
+                add("confirmed_pivots", 5.0);
+                add("maximum_shoulder_difference_atr", 0.50);
+                add("minimum_head_prominence_atr", 0.50);
+                add("maximum_neckline_difference_atr", 0.75);
+                add("confirmation_close_strictly_beyond_projected_neckline", 1.0);
+                add("invalidation_strictly_beyond_head", 1.0);
+                add("expiry_bars_after_right_shoulder_confirmation", 20.0);
+                add("pivot_left", 2.0);
+                add("pivot_right", 2.0);
+            }
+            "CLASS-TRIPLE:v1" => {
+                add("confirmed_pivots", 6.0);
+                add("maximum_extreme_difference_atr", 0.25);
+                add("minimum_reaction_depth_atr", 0.75);
+                add("minimum_prior_extension_atr", 0.75);
+                add("minimum_reaction_separation_bars", 2.0);
+                add("maximum_formation_bars", 100.0);
+                add("confirmation_close_strictly_beyond_projected_neckline", 1.0);
+                add("invalidation_strictly_beyond_outer_extreme", 1.0);
+                add("expiry_bars_after_third_extreme_confirmation", 20.0);
+                add("pivot_left", 2.0);
+                add("pivot_right", 2.0);
+            }
+            "CLASS-CHANNEL:v1" => {
+                add("shared_confirmed_channel_lines", 1.0);
+                add("maximum_parallel_slope_difference_atr", 0.25);
+                add("minimum_channel_width_atr", 0.5);
+                add("maximum_channel_width_atr", 8.0);
+                add("invalidation_close_strictly_outside_channel", 1.0);
+                add("expiry_bars_after_channel_confirmation", 20.0);
+            }
+            "CLASS-RECTANGLE:v1" => {
+                add("shared_confirmed_channel_lines", 1.0);
+                add("confirmed_alternating_boundary_interactions", 4.0);
+                add("minimum_formation_bars", 10.0);
+                add("maximum_formation_bars", 100.0);
+                add("maximum_boundary_drift_atr", 0.25);
+                add("minimum_width_atr", 0.5);
+                add("maximum_width_atr", 8.0);
+                add("strict_closed_bar_breakout", 1.0);
+                add("invalidation_close_reclaims_rectangle", 1.0);
+                add("expiry_bars_after_line_confirmation", 20.0);
+            }
+            "CLASS-ASCENDING-TRIANGLE:v1"
+            | "CLASS-DESCENDING-TRIANGLE:v1"
+            | "CLASS-SYMMETRIC-TRIANGLE:v1" => {
+                add("confirmed_shared_high_low_trendlines", 1.0);
+                add("confirmed_pivots", 4.0);
+                add(
+                    "triangle_shape",
+                    match detector {
+                        "CLASS-ASCENDING-TRIANGLE:v1" => 1.0,
+                        "CLASS-DESCENDING-TRIANGLE:v1" => 2.0,
+                        _ => 3.0,
+                    },
+                );
+                add("maximum_flat_boundary_slope_atr", 0.25);
+                add("minimum_converging_boundary_slope_atr", 0.25);
+                add("minimum_initial_width_atr", 0.5);
+                add("maximum_initial_width_atr", 8.0);
+                add("minimum_width_reduction_fraction", 0.10);
+                add("strict_closed_bar_breakout", 1.0);
+                add("expiry_bars_after_line_confirmation", 10.0);
+                add("expiry_bars_after_breakout", 10.0);
+                add("pivot_left", 2.0);
+                add("pivot_right", 2.0);
+            }
+            "CLASS-RISING-WEDGE:v1" | "CLASS-FALLING-WEDGE:v1" => {
+                add("confirmed_pivots", 4.0);
+                add(
+                    "wedge_shape",
+                    if detector == "CLASS-RISING-WEDGE:v1" {
+                        1.0
+                    } else {
+                        2.0
+                    },
+                );
+                add("minimum_converging_boundary_slope_atr", 0.25);
+                add("minimum_initial_width_atr", 0.5);
+                add("maximum_initial_width_atr", 8.0);
+                add("minimum_width_reduction_fraction", 0.10);
+                add("expiry_bars_after_line_confirmation", 10.0);
+                add("expiry_bars_after_breakout", 10.0);
+                add("pivot_left", 2.0);
+                add("pivot_right", 2.0);
+            }
             "REV-2BAR:v1" | "REV-OUTSIDE:v1" => add("bars_required", 2.0),
             "REV-3BAR:v1" => {
                 add("bars_required", 3.0);
@@ -188,6 +325,19 @@ fn catalogue_id_for_detector(detector: &str) -> Option<&'static str> {
         "REV-OUTSIDE:v1" => Some("REV-OUTSIDE"),
         "REV-TWEEZER:v1" => Some("REV-TWEEZER"),
         "REV-123:v1" => Some("REV-123"),
+        "REV-3DRIVE:v1" => Some("REV-3DRIVE"),
+        "REV-QM:v1" => Some("REV-QM"),
+        "CLASS-CUP:v1" => Some("CLASS-CUP"),
+        "CLASS-DOUBLE:v1" => Some("CLASS-DOUBLE"),
+        "CLASS-HS:v1" => Some("CLASS-HS"),
+        "CLASS-TRIPLE:v1" => Some("CLASS-TRIPLE"),
+        "CLASS-CHANNEL:v1" => Some("CLASS-CHANNEL"),
+        "CLASS-RECTANGLE:v1" => Some("CLASS-RECTANGLE"),
+        "CLASS-ASCENDING-TRIANGLE:v1" => Some("CLASS-ASCENDING-TRIANGLE"),
+        "CLASS-DESCENDING-TRIANGLE:v1" => Some("CLASS-DESCENDING-TRIANGLE"),
+        "CLASS-SYMMETRIC-TRIANGLE:v1" => Some("CLASS-SYMMETRIC-TRIANGLE"),
+        "CLASS-RISING-WEDGE:v1" => Some("CLASS-RISING-WEDGE"),
+        "CLASS-FALLING-WEDGE:v1" => Some("CLASS-FALLING-WEDGE"),
         "REV-SFP:v1" => Some("REV-SFP"),
         "CONT-IB:v1" => Some("CONT-IB"),
         "CONT-BP:v1" => Some("CONT-BP"),
@@ -667,19 +817,25 @@ impl SignalEngine {
             // gap detection remains correct. Track the later knowledge time
             // separately for causal projection.
             let close_time_ms = bar.start_ms.saturating_add(INTERVAL_MS - 1);
-            self.structure_model
-                .update(crate::market_structure::Candle {
-                    open_time_ms: bar.start_ms,
-                    close_time_ms,
-                    open: bar.open,
-                    high: bar.high,
-                    low: bar.low,
-                    close: bar.close,
-                    volume: if bar.volume_complete { bar.volume } else { 0.0 },
-                    signed_flow: (bar.volume_complete && bar.volume > 0.0)
-                        .then_some(bar.signed_volume / bar.volume),
-                    closed: true,
-                });
+            let candle = crate::market_structure::Candle {
+                open_time_ms: bar.start_ms,
+                close_time_ms,
+                open: bar.open,
+                high: bar.high,
+                low: bar.low,
+                close: bar.close,
+                volume: if bar.volume_complete { bar.volume } else { 0.0 },
+                signed_flow: (bar.volume_complete && bar.volume > 0.0)
+                    .then_some(bar.signed_volume / bar.volume),
+                closed: true,
+            };
+            let availability = self.structure_model.update(candle);
+            self.structure_checkpoint_candle = (!matches!(
+                availability,
+                crate::market_structure::Availability::InvalidInput
+                    | crate::market_structure::Availability::OutOfOrder
+            ))
+            .then_some(candle);
             // This cursor is Insights-owned event order, not an exchange/feed
             // cursor. Source time is the completed candle's inclusive close.
             self.advance_structure_bar_event(close_time_ms, bar.close);
@@ -779,9 +935,12 @@ impl SignalEngine {
                     occurred_at_ms: None,
                     detected_at_ms: None,
                     confirmed_at_ms: None,
+                    invalidated_at_ms: None,
+                    expired_at_ms: None,
                     expiry_at_ms: None,
                     confirmation_bars: None,
                     geometry: None,
+                    pattern_geometry: None,
                     opportunity_cluster_id: None,
                     catalogue_id: None,
                     opportunity_identity_version: None,
@@ -844,9 +1003,107 @@ impl SignalEngine {
                 occurred_at_ms: expose_geometry.then_some(a.occurred_at_ms).flatten(),
                 detected_at_ms: expose_geometry.then_some(a.detected_at_ms).flatten(),
                 confirmed_at_ms: expose_geometry.then_some(a.confirmed_at_ms).flatten(),
+                invalidated_at_ms: None,
+                expired_at_ms: None,
                 expiry_at_ms: expose_geometry.then_some(a.expiry_at_ms).flatten(),
                 confirmation_bars: expose_geometry.then_some(a.confirmation_bars).flatten(),
                 geometry: None,
+                pattern_geometry: None,
+                opportunity_cluster_id: None,
+                catalogue_id: None,
+                opportunity_identity_version: None,
+                detector_version: None,
+                variant_id: None,
+                parameters_sha256: None,
+                parameters: None,
+                terminal_disposition: None,
+            }
+        }));
+        reversals.extend(snapshot.classical_reversals.into_iter().map(|assessment| {
+            let (result, direction, own_availability) = if force_unavailable {
+                (
+                    "unavailable",
+                    None,
+                    self.structure_input_availability
+                        .unwrap_or(crate::market_structure::Availability::WarmingUp),
+                )
+            } else {
+                match assessment.result {
+                    ReversalResult::Unavailable(status) => ("unavailable", None, status),
+                    ReversalResult::NoMatch => ("no_match", None, availability),
+                    ReversalResult::Match => (
+                        "match",
+                        assessment.direction.map(|direction| match direction {
+                            crate::market_structure::ReversalDirection::Bullish => {
+                                "bullish".to_owned()
+                            }
+                            crate::market_structure::ReversalDirection::Bearish => {
+                                "bearish".to_owned()
+                            }
+                        }),
+                        availability,
+                    ),
+                }
+            };
+            let expose_geometry = !force_unavailable && !assessment.pivots.is_empty();
+            StructureReversalProjection {
+                detector_id: assessment.detector_id.to_owned(),
+                result: result.to_owned(),
+                direction,
+                timeframe_ms: 60_000,
+                availability: structure_availability_label(own_availability).to_owned(),
+                market_stream_status: market_stream_status.clone(),
+                volume_status: volume_status.clone(),
+                gap_count: snapshot.status.gap_count,
+                rejected_out_of_order: snapshot.status.rejected_out_of_order,
+                restart_generation: snapshot
+                    .status
+                    .restart_generation
+                    .saturating_add(self.structure_reset_generation),
+                observed_at_ms: assessment.observed_at_ms,
+                level: None,
+                sweep_extreme: None,
+                // Pattern target/invalidation geometry belongs to the additive
+                // typed pattern contract; do not overload legacy level fields.
+                target_level: None,
+                atr_at_sweep: None,
+                penetration_atr: None,
+                occurred_at_ms: expose_geometry
+                    .then_some(assessment.occurred_at_ms)
+                    .flatten(),
+                detected_at_ms: expose_geometry
+                    .then_some(assessment.detected_at_ms)
+                    .flatten(),
+                confirmed_at_ms: expose_geometry
+                    .then_some(assessment.confirmed_at_ms)
+                    .flatten(),
+                invalidated_at_ms: expose_geometry
+                    .then_some(assessment.invalidated_at_ms)
+                    .flatten(),
+                expired_at_ms: expose_geometry
+                    .then_some(assessment.expired_at_ms)
+                    .flatten(),
+                expiry_at_ms: expose_geometry.then_some(assessment.expiry_at_ms).flatten(),
+                confirmation_bars: None,
+                geometry: None,
+                pattern_geometry: expose_geometry.then(|| {
+                    crate::signals::StructurePatternGeometry {
+                        detector_id: assessment.detector_id.to_owned(),
+                        observed_at_ms: assessment.observed_at_ms,
+                        pivots: Some(assessment.pivots.clone()),
+                        pivot_detection_at_ms: Some(assessment.pivot_detection_at_ms.clone()),
+                        pivot_confirmation_at_ms: Some(assessment.pivot_confirmation_at_ms.clone()),
+                        invalidation_anchor_index: assessment.invalidation_anchor_index,
+                        invalidation_level: assessment.invalidation_level,
+                        target_level: assessment.target_level,
+                        occurred_at_ms: assessment.occurred_at_ms,
+                        detected_at_ms: assessment.detected_at_ms,
+                        confirmed_at_ms: assessment.confirmed_at_ms,
+                        invalidated_at_ms: assessment.invalidated_at_ms,
+                        expired_at_ms: assessment.expired_at_ms,
+                        expiry_at_ms: assessment.expiry_at_ms,
+                    }
+                }),
                 opportunity_cluster_id: None,
                 catalogue_id: None,
                 opportunity_identity_version: None,
@@ -920,6 +1177,8 @@ impl SignalEngine {
                     countertrend_close_at_ms: expose_geometry
                         .then_some(a.countertrend_close_at_ms)
                         .flatten(),
+                    lifecycle_state: None,
+                    cup_geometry: None,
                     opportunity_cluster_id: None,
                     catalogue_id: None,
                     opportunity_identity_version: None,
@@ -930,6 +1189,104 @@ impl SignalEngine {
                 }
             })
             .collect();
+        let cup = &snapshot.class_cup;
+        let (cup_result, cup_lifecycle, cup_availability, cup_direction) = if force_unavailable {
+            (
+                "unavailable",
+                "unavailable",
+                self.structure_input_availability
+                    .unwrap_or(crate::market_structure::Availability::WarmingUp),
+                None,
+            )
+        } else {
+            match cup.lifecycle {
+                crate::market_structure::ClassCupLifecycle::Unavailable(status) => {
+                    ("unavailable", "unavailable", status, None)
+                }
+                crate::market_structure::ClassCupLifecycle::NoMatch => {
+                    ("no_match", "no_match", availability, None)
+                }
+                crate::market_structure::ClassCupLifecycle::Developing => {
+                    ("no_match", "developing", availability, None)
+                }
+                crate::market_structure::ClassCupLifecycle::Confirmed => (
+                    "match",
+                    "confirmed",
+                    availability,
+                    Some("bullish".to_owned()),
+                ),
+                crate::market_structure::ClassCupLifecycle::Invalidated => {
+                    ("no_match", "invalidated", availability, None)
+                }
+                crate::market_structure::ClassCupLifecycle::Expired => {
+                    ("no_match", "expired", availability, None)
+                }
+            }
+        };
+        let cup_geometry_available = !force_unavailable && cup.pivots[0].is_some();
+        continuations.push(StructureContinuationProjection {
+            detector_id: cup.detector_id.to_owned(),
+            result: cup_result.to_owned(),
+            direction: cup_direction,
+            timeframe_ms: 60_000,
+            availability: structure_availability_label(cup_availability).to_owned(),
+            market_stream_status: market_stream_status.clone(),
+            volume_status: volume_status.clone(),
+            gap_count: snapshot.status.gap_count,
+            rejected_out_of_order: snapshot.status.rejected_out_of_order,
+            restart_generation: snapshot
+                .status
+                .restart_generation
+                .saturating_add(self.structure_reset_generation),
+            observed_at_ms: cup.observed_at_ms,
+            boundary_level: cup_geometry_available.then_some(cup.rim_level).flatten(),
+            breakout_at_ms: cup_geometry_available
+                .then_some(cup.confirmed_at_ms)
+                .flatten(),
+            retest_at_ms: None,
+            atr_at_breakout: None,
+            retest_tolerance_atr: None,
+            expiry_at_ms: cup_geometry_available.then_some(cup.expiry_at_ms).flatten(),
+            attempt_number: None,
+            trend_swing_occurrence_at_ms: None,
+            trend_swing_confirmation_at_ms: None,
+            countertrend_close_at_ms: None,
+            lifecycle_state: Some(cup_lifecycle.to_owned()),
+            cup_geometry: cup_geometry_available.then(|| StructureCupGeometry {
+                pivots: Some(cup.pivots.iter().flatten().copied().collect()),
+                pivot_detection_at_ms: Some(
+                    cup.pivot_detection_at_ms
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .collect(),
+                ),
+                pivot_confirmation_at_ms: Some(
+                    cup.pivot_confirmation_at_ms
+                        .iter()
+                        .flatten()
+                        .copied()
+                        .collect(),
+                ),
+                rim_level: cup.rim_level,
+                base_level: cup.base_level,
+                invalidation_level: cup.invalidation_level,
+                target_level: cup.target_level,
+                occurred_at_ms: cup.occurred_at_ms,
+                detected_at_ms: cup.detected_at_ms,
+                confirmed_at_ms: cup.confirmed_at_ms,
+                invalidated_at_ms: cup.invalidated_at_ms,
+                expired_at_ms: cup.expired_at_ms,
+                expiry_at_ms: cup.expiry_at_ms,
+            }),
+            opportunity_cluster_id: None,
+            catalogue_id: None,
+            opportunity_identity_version: None,
+            detector_version: None,
+            variant_id: None,
+            parameters_sha256: None,
+            parameters: None,
+        });
         let a = &snapshot.reversal_123;
         let (result, direction, own_availability) = if force_unavailable {
             (
@@ -978,6 +1335,8 @@ impl SignalEngine {
             occurred_at_ms: (!force_unavailable).then_some(a.occurred_at_ms).flatten(),
             detected_at_ms: (!force_unavailable).then_some(a.detected_at_ms).flatten(),
             confirmed_at_ms: (!force_unavailable).then_some(a.confirmed_at_ms).flatten(),
+            invalidated_at_ms: None,
+            expired_at_ms: None,
             expiry_at_ms: (!force_unavailable).then_some(a.expiry_at_ms).flatten(),
             confirmation_bars: None,
             geometry: (!force_unavailable).then(|| StructureReversalGeometry {
@@ -985,7 +1344,150 @@ impl SignalEngine {
                 point2: a.point2,
                 point3: a.point3,
                 invalidation_level: a.invalidation_level,
+                pivots: None,
             }),
+            pattern_geometry: None,
+            opportunity_cluster_id: None,
+            catalogue_id: None,
+            opportunity_identity_version: None,
+            detector_version: None,
+            variant_id: None,
+            parameters_sha256: None,
+            parameters: None,
+            terminal_disposition: None,
+        });
+        let drive = &snapshot.reversal_3drive;
+        let (result, direction, own_availability) = if force_unavailable {
+            (
+                "unavailable",
+                None,
+                self.structure_input_availability
+                    .unwrap_or(crate::market_structure::Availability::WarmingUp),
+            )
+        } else {
+            match drive.result {
+                ReversalResult::Unavailable(status) => ("unavailable", None, status),
+                ReversalResult::NoMatch => ("no_match", None, availability),
+                ReversalResult::Match => (
+                    "match",
+                    drive.direction.map(|d| match d {
+                        crate::market_structure::ReversalDirection::Bullish => "bullish".to_owned(),
+                        crate::market_structure::ReversalDirection::Bearish => "bearish".to_owned(),
+                    }),
+                    availability,
+                ),
+            }
+        };
+        reversals.push(StructureReversalProjection {
+            detector_id: drive.detector_id.to_owned(),
+            result: result.to_owned(),
+            direction,
+            timeframe_ms: 60_000,
+            availability: structure_availability_label(own_availability).to_owned(),
+            market_stream_status: market_stream_status.clone(),
+            volume_status: volume_status.clone(),
+            gap_count: snapshot.status.gap_count,
+            rejected_out_of_order: snapshot.status.rejected_out_of_order,
+            restart_generation: snapshot
+                .status
+                .restart_generation
+                .saturating_add(self.structure_reset_generation),
+            observed_at_ms: drive.observed_at_ms,
+            level: (!force_unavailable)
+                .then_some(drive.point2)
+                .flatten()
+                .map(|p| p.1),
+            sweep_extreme: None,
+            target_level: (!force_unavailable).then_some(drive.target_level).flatten(),
+            atr_at_sweep: None,
+            penetration_atr: None,
+            occurred_at_ms: (!force_unavailable)
+                .then_some(drive.occurred_at_ms)
+                .flatten(),
+            detected_at_ms: (!force_unavailable)
+                .then_some(drive.detected_at_ms)
+                .flatten(),
+            confirmed_at_ms: (!force_unavailable)
+                .then_some(drive.confirmed_at_ms)
+                .flatten(),
+            invalidated_at_ms: None,
+            expired_at_ms: None,
+            expiry_at_ms: (!force_unavailable).then_some(drive.expiry_at_ms).flatten(),
+            confirmation_bars: None,
+            geometry: (!force_unavailable).then(|| StructureReversalGeometry {
+                point1: drive.point1,
+                point2: drive.point2,
+                point3: drive.point3,
+                invalidation_level: drive.invalidation_level,
+                pivots: Some(drive.pivots.iter().flatten().copied().collect()),
+            }),
+            pattern_geometry: None,
+            opportunity_cluster_id: None,
+            catalogue_id: None,
+            opportunity_identity_version: None,
+            detector_version: None,
+            variant_id: None,
+            parameters_sha256: None,
+            parameters: None,
+            terminal_disposition: None,
+        });
+        let qm = &snapshot.reversal_qm;
+        let (result, direction, own_availability) = if force_unavailable {
+            (
+                "unavailable",
+                None,
+                self.structure_input_availability
+                    .unwrap_or(crate::market_structure::Availability::WarmingUp),
+            )
+        } else {
+            match qm.result {
+                ReversalResult::Unavailable(status) => ("unavailable", None, status),
+                ReversalResult::NoMatch => ("no_match", None, availability),
+                ReversalResult::Match => (
+                    "match",
+                    qm.direction.map(|d| match d {
+                        crate::market_structure::ReversalDirection::Bullish => "bullish".to_owned(),
+                        crate::market_structure::ReversalDirection::Bearish => "bearish".to_owned(),
+                    }),
+                    availability,
+                ),
+            }
+        };
+        reversals.push(StructureReversalProjection {
+            detector_id: qm.detector_id.to_owned(),
+            result: result.to_owned(),
+            direction,
+            timeframe_ms: 60_000,
+            availability: structure_availability_label(own_availability).to_owned(),
+            market_stream_status: market_stream_status.clone(),
+            volume_status: volume_status.clone(),
+            gap_count: snapshot.status.gap_count,
+            rejected_out_of_order: snapshot.status.rejected_out_of_order,
+            restart_generation: snapshot
+                .status
+                .restart_generation
+                .saturating_add(self.structure_reset_generation),
+            observed_at_ms: qm.observed_at_ms,
+            level: (!force_unavailable).then_some(qm.target_level).flatten(),
+            sweep_extreme: None,
+            target_level: (!force_unavailable).then_some(qm.target_level).flatten(),
+            atr_at_sweep: None,
+            penetration_atr: None,
+            occurred_at_ms: (!force_unavailable).then_some(qm.occurred_at_ms).flatten(),
+            detected_at_ms: (!force_unavailable).then_some(qm.detected_at_ms).flatten(),
+            confirmed_at_ms: (!force_unavailable).then_some(qm.confirmed_at_ms).flatten(),
+            invalidated_at_ms: None,
+            expired_at_ms: None,
+            expiry_at_ms: (!force_unavailable).then_some(qm.expiry_at_ms).flatten(),
+            confirmation_bars: None,
+            geometry: (!force_unavailable).then(|| StructureReversalGeometry {
+                point1: qm.point1,
+                point2: qm.point2,
+                point3: qm.point3,
+                invalidation_level: qm.invalidation_level,
+                pivots: Some(qm.pivots.iter().flatten().copied().collect()),
+            }),
+            pattern_geometry: None,
             opportunity_cluster_id: None,
             catalogue_id: None,
             opportunity_identity_version: None,
@@ -1673,6 +2175,8 @@ fn structure_market_stream_label(
 
 #[cfg(test)]
 mod live_bar_tests {
+    use std::collections::BTreeMap;
+
     use super::{
         ResearchSetupDetails, SignalEngine, StructureContinuationProjection,
         StructureIdentityCheckpoint, StructureReversalProjection,
@@ -1710,6 +2214,8 @@ mod live_bar_tests {
             trend_swing_occurrence_at_ms: None,
             trend_swing_confirmation_at_ms: None,
             countertrend_close_at_ms: None,
+            lifecycle_state: None,
+            cup_geometry: None,
             opportunity_cluster_id: None,
             catalogue_id: None,
             opportunity_identity_version: None,
@@ -1758,6 +2264,181 @@ mod live_bar_tests {
     }
 
     #[test]
+    fn class_cup_uses_exact_catalogue_variant_and_bounded_identity_parameters() {
+        let identity = mint_structure_occurrence_identity("CLASS-CUP:v1")
+            .expect("CLASS-CUP has a registered source detector identity");
+        assert_eq!(identity.catalogue_id, "CLASS-CUP");
+        assert_eq!(identity.detector_version, "CLASS-CUP:v1");
+        assert_eq!(identity.variant_id, "default");
+        assert_eq!(identity.parameters.len(), 16);
+        assert_eq!(identity.parameters.get("confirmed_pivots"), Some(&9.0));
+        assert_eq!(
+            identity
+                .parameters
+                .get("expiry_bars_after_handle_confirmation"),
+            Some(&30.0)
+        );
+        assert_eq!(identity.parameters_sha256.len(), 64);
+    }
+
+    #[test]
+    fn classical_reversals_use_exact_catalogue_variants_and_bounded_parameters() {
+        let double = mint_structure_occurrence_identity("CLASS-DOUBLE:v1")
+            .expect("CLASS-DOUBLE has a registered source detector identity");
+        assert_eq!(double.catalogue_id, "CLASS-DOUBLE");
+        assert_eq!(double.detector_version, "CLASS-DOUBLE:v1");
+        assert_eq!(double.variant_id, "default");
+        assert_eq!(double.parameters.len(), 11);
+        assert_eq!(double.parameters.get("confirmed_pivots"), Some(&4.0));
+        assert_eq!(
+            double
+                .parameters
+                .get("maximum_equal_extreme_difference_atr"),
+            Some(&0.25)
+        );
+        assert_eq!(double.parameters_sha256.len(), 64);
+
+        let head_shoulders = mint_structure_occurrence_identity("CLASS-HS:v1")
+            .expect("CLASS-HS has a registered source detector identity");
+        assert_eq!(head_shoulders.catalogue_id, "CLASS-HS");
+        assert_eq!(head_shoulders.detector_version, "CLASS-HS:v1");
+        assert_eq!(head_shoulders.variant_id, "default");
+        assert_eq!(head_shoulders.parameters.len(), 9);
+        let triple = mint_structure_occurrence_identity("CLASS-TRIPLE:v1")
+            .expect("CLASS-TRIPLE has a registered source detector identity");
+        assert_eq!(triple.catalogue_id, "CLASS-TRIPLE");
+        assert_eq!(triple.detector_version, "CLASS-TRIPLE:v1");
+        assert_eq!(triple.variant_id, "default");
+        assert_eq!(triple.parameters.len(), 11);
+        assert_eq!(triple.parameters.get("confirmed_pivots"), Some(&6.0));
+        assert_eq!(
+            triple.parameters.get("maximum_extreme_difference_atr"),
+            Some(&0.25)
+        );
+        assert_eq!(triple.parameters_sha256.len(), 64);
+        let channel = mint_structure_occurrence_identity("CLASS-CHANNEL:v1")
+            .expect("CLASS-CHANNEL has a registered source detector identity");
+        assert_eq!(channel.catalogue_id, "CLASS-CHANNEL");
+        assert_eq!(channel.detector_version, "CLASS-CHANNEL:v1");
+        assert_eq!(channel.variant_id, "default");
+        assert_eq!(channel.parameters.len(), 6);
+        assert_eq!(
+            channel
+                .parameters
+                .get("maximum_parallel_slope_difference_atr"),
+            Some(&0.25)
+        );
+        let rectangle = mint_structure_occurrence_identity("CLASS-RECTANGLE:v1")
+            .expect("CLASS-RECTANGLE has a registered source detector identity");
+        assert_eq!(rectangle.catalogue_id, "CLASS-RECTANGLE");
+        assert_eq!(rectangle.detector_version, "CLASS-RECTANGLE:v1");
+        assert_eq!(rectangle.variant_id, "default");
+        assert_eq!(rectangle.parameters.len(), 10);
+        assert_eq!(
+            rectangle.parameters.get("minimum_formation_bars"),
+            Some(&10.0)
+        );
+        assert_eq!(
+            rectangle.parameters.get("maximum_boundary_drift_atr"),
+            Some(&0.25)
+        );
+        assert_eq!(
+            rectangle.parameters.get("strict_closed_bar_breakout"),
+            Some(&1.0)
+        );
+        assert_eq!(rectangle.parameters_sha256.len(), 64);
+        for (detector, catalogue_id, shape) in [
+            (
+                "CLASS-ASCENDING-TRIANGLE:v1",
+                "CLASS-ASCENDING-TRIANGLE",
+                1.0,
+            ),
+            (
+                "CLASS-DESCENDING-TRIANGLE:v1",
+                "CLASS-DESCENDING-TRIANGLE",
+                2.0,
+            ),
+            (
+                "CLASS-SYMMETRIC-TRIANGLE:v1",
+                "CLASS-SYMMETRIC-TRIANGLE",
+                3.0,
+            ),
+        ] {
+            let triangle = mint_structure_occurrence_identity(detector)
+                .expect("triangle variants have a registered source detector identity");
+            assert_eq!(triangle.catalogue_id, catalogue_id);
+            assert_eq!(triangle.detector_version, detector);
+            assert_eq!(triangle.variant_id, "default");
+            assert_eq!(triangle.parameters.len(), 13);
+            assert_eq!(triangle.parameters.get("triangle_shape"), Some(&shape));
+            assert_eq!(
+                triangle
+                    .parameters
+                    .get("expiry_bars_after_line_confirmation"),
+                Some(&10.0)
+            );
+            assert_eq!(triangle.parameters_sha256.len(), 64);
+        }
+        for (detector, catalogue_id, shape) in [
+            ("CLASS-RISING-WEDGE:v1", "CLASS-RISING-WEDGE", 1.0),
+            ("CLASS-FALLING-WEDGE:v1", "CLASS-FALLING-WEDGE", 2.0),
+        ] {
+            let wedge = mint_structure_occurrence_identity(detector)
+                .expect("wedge variants have registered source detector identities");
+            assert_eq!(wedge.catalogue_id, catalogue_id);
+            assert_eq!(wedge.detector_version, detector);
+            assert_eq!(wedge.variant_id, "default");
+            assert_eq!(wedge.parameters.len(), 10);
+            assert_eq!(wedge.parameters.get("wedge_shape"), Some(&shape));
+            assert!(!wedge.parameters.contains_key("triangle_shape"));
+            let expected = BTreeMap::from([
+                ("confirmed_pivots".to_owned(), 4.0),
+                ("wedge_shape".to_owned(), shape),
+                ("minimum_converging_boundary_slope_atr".to_owned(), 0.25),
+                ("minimum_initial_width_atr".to_owned(), 0.5),
+                ("maximum_initial_width_atr".to_owned(), 8.0),
+                ("minimum_width_reduction_fraction".to_owned(), 0.10),
+                ("expiry_bars_after_line_confirmation".to_owned(), 10.0),
+                ("expiry_bars_after_breakout".to_owned(), 10.0),
+                ("pivot_left".to_owned(), 2.0),
+                ("pivot_right".to_owned(), 2.0),
+            ]);
+            assert_eq!(wedge.parameters, expected);
+            assert_eq!(
+                wedge.parameters_sha256,
+                if shape == 1.0 {
+                    "d6a7379ceaf3ca2efcec8086009f62a792509df46059e6f8b5785dafd6e953c1"
+                } else {
+                    "dc5434cc17eaed6dc8dcb2b03e3dbc3adba9e9eecf46b4d3fe54b35c1e794ceb"
+                }
+            );
+        }
+        assert_eq!(
+            head_shoulders.parameters.get("confirmed_pivots"),
+            Some(&5.0)
+        );
+        assert_eq!(head_shoulders.parameters_sha256.len(), 64);
+    }
+
+    #[test]
+    fn rev_qm_uses_exact_catalogue_variant_and_bounded_identity_parameters() {
+        let identity = mint_structure_occurrence_identity("REV-QM:v1")
+            .expect("REV-QM has a registered source detector identity");
+        assert_eq!(identity.catalogue_id, "REV-QM");
+        assert_eq!(identity.detector_version, "REV-QM:v1");
+        assert_eq!(identity.variant_id, "default");
+        assert_eq!(identity.parameters.len(), 8);
+        assert_eq!(identity.parameters.get("confirmed_pivots"), Some(&5.0));
+        assert_eq!(
+            identity
+                .parameters
+                .get("confirmation_close_strictly_beyond_break_pivot"),
+            Some(&1.0)
+        );
+        assert_eq!(identity.parameters_sha256.len(), 64);
+    }
+
+    #[test]
     fn rev123_match_projects_exact_source_identity_and_shared_point_geometry() {
         let mut engine = SignalEngine::default();
         engine.structure_identity_checkpoint_ready = true;
@@ -1782,6 +2463,7 @@ mod live_bar_tests {
                 point2: Some((240_000, 105.0)),
                 point3: Some((360_000, 96.0)),
                 invalidation_level: Some(90.0),
+                pivots: None,
             }),
             ..Default::default()
         }];
@@ -2111,7 +2793,41 @@ mod live_bar_tests {
                 .all(|assessment| assessment.observed_at_ms == Some(59_999))
         );
         let signal = engine.snapshot("BTC-USDT", 60_000).unwrap();
-        assert_eq!(signal.candle_reversals.len(), 8);
+        assert_eq!(signal.candle_reversals.len(), 20);
+        let detector_ids = signal
+            .candle_reversals
+            .iter()
+            .map(|assessment| assessment.detector_id.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(detector_ids.len(), 20, "detector projections remain unique");
+        let classical_ids = detector_ids
+            .iter()
+            .copied()
+            .filter(|detector| detector.starts_with("CLASS-"))
+            .collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(
+            classical_ids,
+            [
+                "CLASS-DOUBLE:v1",
+                "CLASS-HS:v1",
+                "CLASS-TRIPLE:v1",
+                "CLASS-CHANNEL:v1",
+                "CLASS-RECTANGLE:v1",
+                "CLASS-ASCENDING-TRIANGLE:v1",
+                "CLASS-DESCENDING-TRIANGLE:v1",
+                "CLASS-SYMMETRIC-TRIANGLE:v1",
+                "CLASS-RISING-WEDGE:v1",
+                "CLASS-FALLING-WEDGE:v1",
+            ]
+            .into_iter()
+            .collect()
+        );
+        assert!(
+            signal
+                .continuations
+                .iter()
+                .any(|assessment| assessment.detector_id == "CLASS-CUP:v1")
+        );
         assert_eq!(signal.candle_reversals[0].timeframe_ms, 60_000);
         assert_eq!(
             signal.candle_reversals[0].observed_at_ms,
@@ -2122,6 +2838,48 @@ mod live_bar_tests {
             signal.candle_reversals[0].market_stream_status,
             "developing_only"
         );
+        let drive = signal
+            .candle_reversals
+            .iter()
+            .find(|assessment| assessment.detector_id == "REV-3DRIVE:v1")
+            .unwrap();
+        assert_eq!(drive.result, "unavailable");
+        assert_eq!(drive.availability, "warming_up");
+        let qm = signal
+            .candle_reversals
+            .iter()
+            .find(|assessment| assessment.detector_id == "REV-QM:v1")
+            .unwrap();
+        assert_eq!(qm.result, "unavailable");
+        assert_eq!(qm.availability, "warming_up");
+        for detector in [
+            "CLASS-DOUBLE:v1",
+            "CLASS-HS:v1",
+            "CLASS-TRIPLE:v1",
+            "CLASS-CHANNEL:v1",
+        ] {
+            let assessment = signal
+                .candle_reversals
+                .iter()
+                .find(|assessment| assessment.detector_id == detector)
+                .unwrap();
+            assert_eq!(assessment.result, "unavailable");
+            assert_eq!(assessment.availability, "warming_up");
+            assert!(assessment.geometry.is_none());
+            assert!(assessment.pattern_geometry.is_none());
+        }
+        for detector in ["CLASS-RISING-WEDGE:v1", "CLASS-FALLING-WEDGE:v1"] {
+            let assessment = signal
+                .candle_reversals
+                .iter()
+                .find(|assessment| assessment.detector_id == detector)
+                .expect("both wedge detectors are emitted for each completed source candle");
+            assert_eq!(assessment.result, "unavailable");
+            assert_eq!(assessment.availability, "warming_up");
+            assert_eq!(assessment.observed_at_ms, Some(59_999));
+            assert!(assessment.geometry.is_none());
+            assert!(assessment.pattern_geometry.is_none());
+        }
         let sfp = signal
             .candle_reversals
             .iter()
@@ -2159,6 +2917,332 @@ mod live_bar_tests {
         assert_eq!(sfp.availability, "out_of_order");
         assert!(sfp.level.is_none());
         assert!(sfp.penetration_atr.is_none());
+    }
+
+    #[test]
+    fn structure_projection_emits_causal_classical_triangle_source_identity() {
+        use crate::market_structure::{Availability, Candle, Config, MarketStructureModel};
+
+        const DETECTOR: &str = "CLASS-ASCENDING-TRIANGLE:v1";
+        let mut engine = SignalEngine::default();
+        engine.restore_structure_identity_checkpoint("BTC-USDT", None);
+        engine
+            .structure_occurrence_armed
+            .insert(DETECTOR.to_owned());
+        engine.structure_model = MarketStructureModel::new(Config {
+            pivot_left: 1,
+            pivot_right: 1,
+            stale_after_ms: 2_000_000,
+            ..Config::default()
+        });
+        let high_low = [
+            (104.0, 102.0),
+            (110.0, 102.0),
+            (104.0, 102.0),
+            (104.0, 95.0),
+            (104.0, 102.0),
+            (110.0, 102.0),
+            (104.0, 102.0),
+            (104.0, 98.0),
+            (104.0, 102.0),
+        ];
+        for (minute, (high, low)) in high_low.into_iter().enumerate() {
+            let open_time_ms = minute as u64 * 60_000;
+            let close_time_ms = open_time_ms + 59_999;
+            engine.structure_model.update(Candle {
+                open_time_ms,
+                close_time_ms,
+                open: 103.0,
+                high,
+                low,
+                close: 103.0,
+                volume: 1.0,
+                signed_flow: None,
+                closed: true,
+            });
+            engine.structure_last_completed_at = Some(close_time_ms);
+        }
+
+        let (reversals, _) = engine.structure_projection(539_999);
+        let triangle = reversals
+            .iter()
+            .find(|assessment| assessment.detector_id == DETECTOR)
+            .expect("the production projection includes the triangle detector");
+        assert_eq!(triangle.result, "match");
+        assert_eq!(
+            triangle.direction, None,
+            "direction is withheld pre-breakout"
+        );
+        assert_eq!(
+            triangle.catalogue_id.as_deref(),
+            Some("CLASS-ASCENDING-TRIANGLE")
+        );
+        assert_eq!(triangle.detector_version.as_deref(), Some(DETECTOR));
+        assert_eq!(triangle.variant_id.as_deref(), Some("default"));
+        assert_eq!(triangle.opportunity_identity_version, Some(1));
+        assert!(triangle.opportunity_cluster_id.is_some());
+        assert!(
+            triangle
+                .parameters_sha256
+                .as_ref()
+                .is_some_and(|hash| hash.len() == 64)
+        );
+        assert_eq!(triangle.occurred_at_ms, Some(119_999));
+        assert_eq!(triangle.detected_at_ms, Some(539_999));
+        assert_eq!(triangle.confirmed_at_ms, None);
+        let geometry = triangle
+            .pattern_geometry
+            .as_ref()
+            .expect("matched triangle source geometry remains typed");
+        assert_eq!(geometry.pivots.as_ref().unwrap().len(), 4);
+        assert_eq!(geometry.pivot_detection_at_ms.as_ref().unwrap().len(), 4);
+        assert_eq!(geometry.pivot_confirmation_at_ms.as_ref().unwrap().len(), 4);
+        assert_eq!(geometry.occurred_at_ms, Some(119_999));
+        assert_eq!(geometry.detected_at_ms, Some(539_999));
+        assert_eq!(geometry.confirmed_at_ms, None);
+
+        let first_cluster = triangle.opportunity_cluster_id.clone();
+        let (repeated, _) = engine.structure_projection(539_999);
+        assert_eq!(
+            repeated
+                .iter()
+                .find(|assessment| assessment.detector_id == DETECTOR)
+                .unwrap()
+                .opportunity_cluster_id,
+            first_cluster,
+            "one source occurrence retains its identity across repeated projections"
+        );
+
+        engine.structure_input_availability = Some(Availability::Stale);
+        let (stale, _) = engine.structure_projection(539_999);
+        let stale_triangle = stale
+            .iter()
+            .find(|assessment| assessment.detector_id == DETECTOR)
+            .unwrap();
+        assert_eq!(stale_triangle.result, "unavailable");
+        assert_eq!(stale_triangle.availability, "stale");
+        assert!(stale_triangle.pattern_geometry.is_none());
+        assert!(stale_triangle.opportunity_cluster_id.is_none());
+    }
+
+    #[test]
+    fn structure_projection_emits_causal_rectangle_geometry_and_stable_identity() {
+        use crate::market_structure::{Candle, Config, MarketStructureModel};
+
+        const DETECTOR: &str = "CLASS-RECTANGLE:v1";
+        let mut engine = SignalEngine::default();
+        engine.restore_structure_identity_checkpoint("BTC-USDT", None);
+        engine
+            .structure_occurrence_armed
+            .insert(DETECTOR.to_owned());
+        engine.structure_model = MarketStructureModel::new(Config {
+            pivot_left: 1,
+            pivot_right: 1,
+            stale_after_ms: 2_000_000,
+            ..Config::default()
+        });
+        for minute in 0..18_u64 {
+            let (high, low, close) = match minute {
+                2 | 12 => (110.0, 104.0, 105.0),
+                6 | 16 => (106.0, 100.0, 105.0),
+                _ => (106.0, 104.0, 105.0),
+            };
+            let open_time_ms = minute * 60_000;
+            let close_time_ms = open_time_ms + 59_999;
+            engine.structure_model.update(Candle {
+                open_time_ms,
+                close_time_ms,
+                open: 105.0,
+                high,
+                low,
+                close,
+                volume: 1.0,
+                signed_flow: None,
+                closed: true,
+            });
+            engine.structure_last_completed_at = Some(close_time_ms);
+        }
+
+        let (as_of_forming, _) = engine.structure_projection(1_079_999);
+        let forming = as_of_forming
+            .iter()
+            .find(|assessment| assessment.detector_id == DETECTOR)
+            .expect("production projection includes the rectangle detector");
+        assert_eq!(forming.result, "match");
+        assert_eq!(forming.direction, None);
+        assert_eq!(forming.catalogue_id.as_deref(), Some("CLASS-RECTANGLE"));
+        assert_eq!(forming.detector_version.as_deref(), Some(DETECTOR));
+        assert_eq!(forming.variant_id.as_deref(), Some("default"));
+        assert_eq!(forming.opportunity_identity_version, Some(1));
+        assert_eq!(forming.occurred_at_ms, Some(179_999));
+        assert_eq!(forming.confirmed_at_ms, None);
+        let source_id = forming.opportunity_cluster_id.clone().unwrap();
+        let (repeated_forming, _) = engine.structure_projection(1_079_999);
+        assert_eq!(
+            repeated_forming
+                .iter()
+                .find(|assessment| assessment.detector_id == DETECTOR)
+                .unwrap()
+                .opportunity_cluster_id,
+            Some(source_id.clone()),
+            "repeated projection of the same source occurrence retains its identity"
+        );
+        let geometry = forming
+            .pattern_geometry
+            .as_ref()
+            .expect("rectangle source pivots are projected through the typed contract");
+        assert_eq!(
+            geometry.pivots.as_deref(),
+            Some(
+                &[
+                    (179_999, 110.0),
+                    (419_999, 100.0),
+                    (779_999, 110.0),
+                    (1_019_999, 100.0),
+                ][..]
+            )
+        );
+        assert_eq!(
+            geometry.pivot_detection_at_ms.as_deref(),
+            Some(&[239_999, 479_999, 839_999, 1_079_999][..])
+        );
+        assert_eq!(
+            geometry.pivot_confirmation_at_ms.as_deref(),
+            Some(&[239_999, 479_999, 839_999, 1_079_999][..])
+        );
+        assert_eq!(geometry.expiry_at_ms, Some(2_279_999));
+
+        let open_time_ms = 18 * 60_000;
+        let close_time_ms = open_time_ms + 59_999;
+        engine.structure_model.update(Candle {
+            open_time_ms,
+            close_time_ms,
+            open: 110.0,
+            high: 112.0,
+            low: 109.0,
+            close: 111.0,
+            volume: 1.0,
+            signed_flow: None,
+            closed: true,
+        });
+        engine.structure_last_completed_at = Some(close_time_ms);
+        let (current, _) = engine.structure_projection(close_time_ms);
+        let breakout = current
+            .iter()
+            .find(|assessment| assessment.detector_id == DETECTOR)
+            .unwrap();
+        assert_eq!(
+            breakout.direction.as_deref(),
+            Some("bullish"),
+            "unexpected projected rectangle breakout: {breakout:?}"
+        );
+        assert_eq!(
+            breakout.opportunity_cluster_id.as_deref(),
+            Some(source_id.as_str())
+        );
+        let projected_geometry = breakout.pattern_geometry.as_ref().unwrap();
+        assert_eq!(projected_geometry.target_level, Some(120.0));
+        assert_eq!(projected_geometry.invalidation_level, Some(100.0));
+        assert_eq!(projected_geometry.confirmed_at_ms, Some(1_139_999));
+
+        let (historical, _) = engine.structure_projection(1_079_999);
+        let replay = historical
+            .iter()
+            .find(|assessment| assessment.detector_id == DETECTOR)
+            .unwrap();
+        assert_eq!(replay.result, "unavailable");
+        assert_eq!(replay.direction, None);
+        assert!(replay.pattern_geometry.is_none());
+        assert!(replay.opportunity_cluster_id.is_none());
+    }
+
+    #[test]
+    fn structure_projection_emits_confirmed_triple_source_geometry_and_identity() {
+        use crate::market_structure::{Candle, Config, MarketStructureModel};
+
+        const DETECTOR: &str = "CLASS-TRIPLE:v1";
+        let mut engine = SignalEngine::default();
+        engine.restore_structure_identity_checkpoint("BTC-USDT", None);
+        engine
+            .structure_occurrence_armed
+            .insert(DETECTOR.to_owned());
+        engine.structure_model = MarketStructureModel::new(Config {
+            pivot_left: 1,
+            pivot_right: 1,
+            stale_after_ms: 2_000_000,
+            ..Config::default()
+        });
+        for minute in 0..25_u64 {
+            let (high, low, close) = match minute {
+                2 => (90.0, 80.0, 85.0),
+                6 => (110.0, 100.0, 105.0),
+                10 => (100.0, 90.0, 95.0),
+                14 => (111.0, 101.0, 106.0),
+                18 => (101.0, 91.0, 96.0),
+                22 => (110.5, 100.5, 105.0),
+                24 => (94.0, 88.0, 89.0),
+                _ => (105.0, 95.0, 100.0),
+            };
+            let open_time_ms = minute * 60_000;
+            let close_time_ms = open_time_ms + 59_999;
+            engine.structure_model.update(Candle {
+                open_time_ms,
+                close_time_ms,
+                open: close,
+                high,
+                low,
+                close,
+                volume: 1.0,
+                signed_flow: None,
+                closed: true,
+            });
+            engine.structure_last_completed_at = Some(close_time_ms);
+        }
+
+        let (current, _) = engine.structure_projection(1_499_999);
+        let source = current
+            .iter()
+            .find(|assessment| assessment.detector_id == DETECTOR)
+            .expect("shared model projects CLASS-TRIPLE");
+        assert_eq!(source.result, "match");
+        assert_eq!(source.direction.as_deref(), Some("bearish"));
+        assert_eq!(source.catalogue_id.as_deref(), Some("CLASS-TRIPLE"));
+        assert_eq!(source.detector_version.as_deref(), Some(DETECTOR));
+        assert_eq!(source.variant_id.as_deref(), Some("default"));
+        assert_eq!(source.opportunity_identity_version, Some(1));
+        assert_eq!(source.confirmed_at_ms, Some(1_499_999));
+        let geometry = source.pattern_geometry.as_ref().unwrap();
+        assert_eq!(geometry.pivots.as_ref().map(Vec::len), Some(6));
+        assert_eq!(
+            geometry.pivot_detection_at_ms.as_ref().map(Vec::len),
+            Some(6)
+        );
+        assert_eq!(
+            geometry.pivot_confirmation_at_ms.as_ref().map(Vec::len),
+            Some(6)
+        );
+        assert_eq!(geometry.invalidation_level, Some(111.0));
+        assert!(geometry.target_level.is_some_and(|target| target < 90.0));
+        assert_eq!(geometry.occurred_at_ms, Some(179_999));
+        assert_eq!(
+            source
+                .parameters
+                .as_ref()
+                .and_then(|parameters| parameters.get("confirmed_pivots")),
+            Some(&6.0)
+        );
+        assert_eq!(source.parameters_sha256.as_ref().map(String::len), Some(64));
+
+        let (historical, _) = engine.structure_projection(1_439_999);
+        let as_of = historical
+            .iter()
+            .find(|assessment| assessment.detector_id == DETECTOR)
+            .unwrap();
+        assert_ne!(
+            as_of.result, "match",
+            "future breakout bar must not repaint prior projection"
+        );
+        assert!(as_of.opportunity_cluster_id.is_none());
     }
 
     #[test]
@@ -2405,13 +3489,63 @@ mod live_bar_tests {
         let (after_recovery, _) = engine.structure_projection(20 * 60_000);
         // The source stream has recovered; REV-123 can still be individually
         // warming up because these flat candles have not supplied three pivots.
+        let unexpected_unavailable = after_recovery
+            .iter()
+            .filter_map(|assessment| {
+                if assessment.result != "unavailable" {
+                    return None;
+                }
+                let expected_warming_detector = matches!(
+                    assessment.detector_id.as_str(),
+                    "REV-123:v1"
+                        | "REV-3DRIVE:v1"
+                        | "REV-QM:v1"
+                        | "CLASS-ASCENDING-TRIANGLE:v1"
+                        | "CLASS-DESCENDING-TRIANGLE:v1"
+                        | "CLASS-SYMMETRIC-TRIANGLE:v1"
+                        | "CLASS-DOUBLE:v1"
+                        | "CLASS-HS:v1"
+                        | "CLASS-TRIPLE:v1"
+                        | "CLASS-CHANNEL:v1"
+                        | "CLASS-RECTANGLE:v1"
+                        | "CLASS-RISING-WEDGE:v1"
+                        | "CLASS-FALLING-WEDGE:v1"
+                );
+                (!expected_warming_detector || assessment.availability != "warming_up").then_some((
+                    assessment.detector_id.as_str(),
+                    assessment.result.as_str(),
+                    assessment.availability.as_str(),
+                ))
+            })
+            .collect::<Vec<_>>();
         assert!(
-            after_recovery
-                .iter()
-                .all(|assessment| assessment.result != "unavailable"
-                    || (assessment.detector_id == "REV-123:v1"
-                        && assessment.availability == "warming_up"))
+            unexpected_unavailable.is_empty(),
+            "unexpected unavailable structure assessments after recovery: {unexpected_unavailable:?}"
         );
+        for detector in [
+            "CLASS-ASCENDING-TRIANGLE:v1",
+            "CLASS-DESCENDING-TRIANGLE:v1",
+            "CLASS-SYMMETRIC-TRIANGLE:v1",
+        ] {
+            let assessment = after_recovery
+                .iter()
+                .find(|assessment| assessment.detector_id == detector)
+                .expect("all three triangle detectors remain represented during recovery");
+            assert_eq!(assessment.result, "unavailable");
+            assert_eq!(assessment.availability, "warming_up");
+            assert!(assessment.geometry.is_none());
+            assert!(assessment.pattern_geometry.is_none());
+        }
+        for detector in ["CLASS-RISING-WEDGE:v1", "CLASS-FALLING-WEDGE:v1"] {
+            let assessment = after_recovery
+                .iter()
+                .find(|assessment| assessment.detector_id == detector)
+                .expect("both wedge detectors remain represented during recovery");
+            assert_eq!(assessment.result, "unavailable");
+            assert_eq!(assessment.availability, "warming_up");
+            assert!(assessment.geometry.is_none());
+            assert!(assessment.pattern_geometry.is_none());
+        }
         assert_eq!(after_recovery[0].restart_generation, 2);
     }
 

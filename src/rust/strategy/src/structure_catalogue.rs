@@ -37,12 +37,25 @@ const SUPPORTED_STRUCTURE_CATALOGUE_IDS: &[&str] = &[
     "REV-TWEEZER",
     "REV-SFP",
     "REV-123",
+    "REV-3DRIVE",
+    "REV-QM",
     "CONT-IB",
     "CONT-BP",
     "CONT-H1H2-L1L2",
     "CONT-NR4",
     "NR7",
     "CONT-SQUEEZE",
+    "CLASS-CUP",
+    "CLASS-DOUBLE",
+    "CLASS-HS",
+    "CLASS-TRIPLE",
+    "CLASS-CHANNEL",
+    "CLASS-RECTANGLE",
+    "CLASS-ASCENDING-TRIANGLE",
+    "CLASS-DESCENDING-TRIANGLE",
+    "CLASS-SYMMETRIC-TRIANGLE",
+    "CLASS-RISING-WEDGE",
+    "CLASS-FALLING-WEDGE",
 ];
 
 pub const STRUCTURE_CATALOGUE: &[StructureCatalogueEntry] = &[
@@ -211,6 +224,46 @@ pub const STRUCTURE_CATALOGUE: &[StructureCatalogueEntry] = &[
         family: StructureCatalogueFamily::Classical,
     },
     StructureCatalogueEntry {
+        id: "CLASS-DOUBLE",
+        family: StructureCatalogueFamily::Classical,
+    },
+    StructureCatalogueEntry {
+        id: "CLASS-HS",
+        family: StructureCatalogueFamily::Classical,
+    },
+    StructureCatalogueEntry {
+        id: "CLASS-TRIPLE",
+        family: StructureCatalogueFamily::Classical,
+    },
+    StructureCatalogueEntry {
+        id: "CLASS-CHANNEL",
+        family: StructureCatalogueFamily::Classical,
+    },
+    StructureCatalogueEntry {
+        id: "CLASS-RECTANGLE",
+        family: StructureCatalogueFamily::Classical,
+    },
+    StructureCatalogueEntry {
+        id: "CLASS-ASCENDING-TRIANGLE",
+        family: StructureCatalogueFamily::Classical,
+    },
+    StructureCatalogueEntry {
+        id: "CLASS-DESCENDING-TRIANGLE",
+        family: StructureCatalogueFamily::Classical,
+    },
+    StructureCatalogueEntry {
+        id: "CLASS-SYMMETRIC-TRIANGLE",
+        family: StructureCatalogueFamily::Classical,
+    },
+    StructureCatalogueEntry {
+        id: "CLASS-RISING-WEDGE",
+        family: StructureCatalogueFamily::Classical,
+    },
+    StructureCatalogueEntry {
+        id: "CLASS-FALLING-WEDGE",
+        family: StructureCatalogueFamily::Classical,
+    },
+    StructureCatalogueEntry {
         id: "STRUCT-BREAKER",
         family: StructureCatalogueFamily::Structural,
     },
@@ -282,12 +335,25 @@ pub fn structure_catalogue_id_for_detector(detector_version: &str) -> Option<&'s
         "REV-TWEEZER:v1" => "REV-TWEEZER",
         "REV-SFP:v1" => "REV-SFP",
         "REV-123:v1" => "REV-123",
+        "REV-3DRIVE:v1" => "REV-3DRIVE",
+        "REV-QM:v1" => "REV-QM",
         "CONT-IB:v1" => "CONT-IB",
         "CONT-BP:v1" => "CONT-BP",
         "CONT-H1H2-L1L2:v1" => "CONT-H1H2-L1L2",
         "CONT-NR4:v1" => "CONT-NR4",
         "NR7:v1" => "NR7",
         "CONT-SQUEEZE:v1" => "CONT-SQUEEZE",
+        "CLASS-CUP:v1" => "CLASS-CUP",
+        "CLASS-DOUBLE:v1" => "CLASS-DOUBLE",
+        "CLASS-HS:v1" => "CLASS-HS",
+        "CLASS-TRIPLE:v1" => "CLASS-TRIPLE",
+        "CLASS-CHANNEL:v1" => "CLASS-CHANNEL",
+        "CLASS-RECTANGLE:v1" => "CLASS-RECTANGLE",
+        "CLASS-ASCENDING-TRIANGLE:v1" => "CLASS-ASCENDING-TRIANGLE",
+        "CLASS-DESCENDING-TRIANGLE:v1" => "CLASS-DESCENDING-TRIANGLE",
+        "CLASS-SYMMETRIC-TRIANGLE:v1" => "CLASS-SYMMETRIC-TRIANGLE",
+        "CLASS-RISING-WEDGE:v1" => "CLASS-RISING-WEDGE",
+        "CLASS-FALLING-WEDGE:v1" => "CLASS-FALLING-WEDGE",
         _ => return None,
     })
 }
@@ -298,6 +364,19 @@ pub fn structure_catalogue_id_for_detector(detector_version: &str) -> Option<&'s
 pub fn structure_catalogue_variant_for_detector(detector_version: &str) -> Option<&'static str> {
     match detector_version {
         "REV-123:v1" => Some("default"),
+        "REV-3DRIVE:v1" => Some("default"),
+        "REV-QM:v1" => Some("default"),
+        "CLASS-CUP:v1" => Some("default"),
+        "CLASS-DOUBLE:v1" => Some("default"),
+        "CLASS-HS:v1" => Some("default"),
+        "CLASS-TRIPLE:v1" => Some("default"),
+        "CLASS-CHANNEL:v1" => Some("default"),
+        "CLASS-RECTANGLE:v1" => Some("default"),
+        "CLASS-ASCENDING-TRIANGLE:v1"
+        | "CLASS-DESCENDING-TRIANGLE:v1"
+        | "CLASS-SYMMETRIC-TRIANGLE:v1"
+        | "CLASS-RISING-WEDGE:v1"
+        | "CLASS-FALLING-WEDGE:v1" => Some("default"),
         _ => None,
     }
 }
@@ -313,7 +392,7 @@ mod tests {
             .iter()
             .map(|entry| entry.id)
             .collect::<BTreeSet<_>>();
-        assert_eq!(STRUCTURE_CATALOGUE.len(), 52);
+        assert_eq!(STRUCTURE_CATALOGUE.len(), 62);
         assert_eq!(unique.len(), STRUCTURE_CATALOGUE.len());
         assert_eq!(
             structure_catalogue_entry("REV-SFP").map(|entry| entry.family),
@@ -343,10 +422,125 @@ mod tests {
             structure_catalogue_capability("CONT-H1H2-L1L2"),
             Some(StructureCatalogueCapability::Supported)
         );
+        for (detector, catalogue) in [
+            ("CLASS-ASCENDING-TRIANGLE:v1", "CLASS-ASCENDING-TRIANGLE"),
+            ("CLASS-DESCENDING-TRIANGLE:v1", "CLASS-DESCENDING-TRIANGLE"),
+            ("CLASS-SYMMETRIC-TRIANGLE:v1", "CLASS-SYMMETRIC-TRIANGLE"),
+            ("CLASS-RISING-WEDGE:v1", "CLASS-RISING-WEDGE"),
+            ("CLASS-FALLING-WEDGE:v1", "CLASS-FALLING-WEDGE"),
+        ] {
+            assert_eq!(
+                structure_catalogue_id_for_detector(detector),
+                Some(catalogue)
+            );
+            assert_eq!(
+                structure_catalogue_variant_for_detector(detector),
+                Some("default")
+            );
+            assert_eq!(
+                structure_catalogue_capability(catalogue),
+                Some(StructureCatalogueCapability::Supported)
+            );
+        }
         assert_eq!(
             structure_catalogue_capability("REV-3DRIVE"),
-            Some(StructureCatalogueCapability::Unsupported)
+            Some(StructureCatalogueCapability::Supported)
         );
+        assert_eq!(
+            structure_catalogue_capability("REV-QM"),
+            Some(StructureCatalogueCapability::Supported)
+        );
+        assert_eq!(
+            structure_catalogue_id_for_detector("REV-QM:v1"),
+            Some("REV-QM")
+        );
+        assert_eq!(
+            structure_catalogue_variant_for_detector("REV-QM:v1"),
+            Some("default")
+        );
+        assert_eq!(structure_catalogue_id_for_detector("REV-QM:v2"), None);
+        assert_eq!(
+            structure_catalogue_capability("CLASS-CUP"),
+            Some(StructureCatalogueCapability::Supported)
+        );
+        assert_eq!(
+            structure_catalogue_id_for_detector("CLASS-CUP:v1"),
+            Some("CLASS-CUP")
+        );
+        assert_eq!(
+            structure_catalogue_variant_for_detector("CLASS-CUP:v1"),
+            Some("default")
+        );
+        assert_eq!(
+            structure_catalogue_id_for_detector("CLASS-DOUBLE:v1"),
+            Some("CLASS-DOUBLE")
+        );
+        assert_eq!(
+            structure_catalogue_variant_for_detector("CLASS-DOUBLE:v1"),
+            Some("default")
+        );
+        assert_eq!(
+            structure_catalogue_id_for_detector("CLASS-HS:v1"),
+            Some("CLASS-HS")
+        );
+        assert_eq!(
+            structure_catalogue_variant_for_detector("CLASS-HS:v1"),
+            Some("default")
+        );
+        assert_eq!(
+            structure_catalogue_id_for_detector("CLASS-TRIPLE:v1"),
+            Some("CLASS-TRIPLE")
+        );
+        assert_eq!(
+            structure_catalogue_variant_for_detector("CLASS-TRIPLE:v1"),
+            Some("default")
+        );
+        assert_eq!(
+            structure_catalogue_capability("CLASS-TRIPLE"),
+            Some(StructureCatalogueCapability::Supported)
+        );
+        assert_eq!(
+            structure_catalogue_capability("CLASS-DOUBLE"),
+            Some(StructureCatalogueCapability::Supported)
+        );
+        assert_eq!(
+            structure_catalogue_capability("CLASS-HS"),
+            Some(StructureCatalogueCapability::Supported)
+        );
+        assert_eq!(
+            structure_catalogue_id_for_detector("CLASS-CHANNEL:v1"),
+            Some("CLASS-CHANNEL")
+        );
+        assert_eq!(
+            structure_catalogue_variant_for_detector("CLASS-CHANNEL:v1"),
+            Some("default")
+        );
+        assert_eq!(
+            structure_catalogue_capability("CLASS-CHANNEL"),
+            Some(StructureCatalogueCapability::Supported)
+        );
+        assert_eq!(
+            structure_catalogue_id_for_detector("CLASS-RECTANGLE:v1"),
+            Some("CLASS-RECTANGLE")
+        );
+        assert_eq!(
+            structure_catalogue_variant_for_detector("CLASS-RECTANGLE:v1"),
+            Some("default")
+        );
+        assert_eq!(
+            structure_catalogue_capability("CLASS-RECTANGLE"),
+            Some(StructureCatalogueCapability::Supported)
+        );
+        assert_eq!(structure_catalogue_id_for_detector("CLASS-CUP:v2"), None);
+        assert_eq!(
+            structure_catalogue_id_for_detector("REV-3DRIVE:v1"),
+            Some("REV-3DRIVE")
+        );
+        assert_eq!(
+            structure_catalogue_variant_for_detector("REV-3DRIVE:v1"),
+            Some("default")
+        );
+        assert_eq!(structure_catalogue_id_for_detector("REV-3DRIVE:v2"), None);
         assert!(
             STRUCTURE_CATALOGUE
                 .iter()

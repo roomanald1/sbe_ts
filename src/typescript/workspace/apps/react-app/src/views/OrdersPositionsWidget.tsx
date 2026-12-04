@@ -58,6 +58,13 @@ const viewTabs: Array<{ id: Tab; label: string }> = [
 ];
 
 const unavailable = '—';
+
+function provenanceTimestamp(timestamp?: number): string {
+  if (typeof timestamp !== 'number' || !Number.isFinite(timestamp))
+    return 'unavailable';
+  const date = new Date(timestamp);
+  return Number.isNaN(date.valueOf()) ? 'unavailable' : date.toISOString();
+}
 type TradePricePathGraphResponse = {
   trade_id?: string;
   storage_trade_id?: string;
@@ -1661,6 +1668,9 @@ function ExcursionPathChart({
         ]
       : [],
   );
+  const structurePivotLine = structurePoints
+    .filter((point) => /^pivot \d+$/.test(point.role))
+    .sort((left, right) => left.timestamp - right.timestamp);
   const minTime = Math.min(
     observations[0].timestamp,
     ...structurePoints.map((point) => point.timestamp),
@@ -1796,6 +1806,19 @@ function ExcursionPathChart({
                 }}
               />
             ))}
+            {structurePivotLine.length > 1 && (
+              <Line
+                data={structurePivotLine}
+                type="linear"
+                dataKey="value"
+                stroke="var(--coral)"
+                strokeWidth={1.5}
+                strokeDasharray="4 3"
+                dot={{ r: 3, fill: 'var(--coral)' }}
+                activeDot={false}
+                isAnimationActive={false}
+              />
+            )}
             <Line
               type="linear"
               dataKey="value"
@@ -1855,13 +1878,41 @@ function ExcursionPathChart({
         {structureOverlay && (
           <>
             {' '}
-            Decision-time{' '}
-            {structureOverlay.attribution?.detectorId ?? 'structure'} geometry;
-            lifecycle {structureOverlay.lifecycle}, hindsight{' '}
-            {structureOverlay.hindsight}. Policy{' '}
+            Structure evidence {structureOverlay.status};{' '}
+            {structureOverlay.direction ?? 'direction unavailable'} /{' '}
+            {structureOverlay.timeframe ?? 'timeframe unavailable'}; geometry{' '}
+            {structureOverlay.geometryStatus} at decision time. This is setup
+            provenance, not a fill. Lifecycle {structureOverlay.lifecycle}
+            {structureOverlay.invalidatedAtMs
+              ? ` at ${provenanceTimestamp(structureOverlay.invalidatedAtMs)}`
+              : ''}
+            {structureOverlay.expiredAtMs
+              ? ` at ${provenanceTimestamp(structureOverlay.expiredAtMs)}`
+              : ''}
+            , hindsight {structureOverlay.hindsight}. Policy{' '}
             {structureOverlay.policyReference?.policyId ?? 'unknown'} v
             {structureOverlay.policyReference?.policyVersion ?? 'unknown'} (
-            {structureOverlay.policyReferenceStatus}).
+            {structureOverlay.policyReferenceStatus}). Catalogue{' '}
+            {structureOverlay.attribution?.catalogueId ?? 'unavailable'};
+            detector version{' '}
+            {structureOverlay.attribution?.detectorVersion ?? 'unavailable'};
+            variant {structureOverlay.attribution?.variantId ?? 'unavailable'};
+            opportunity{' '}
+            {structureOverlay.attribution?.opportunityClusterId ??
+              'unavailable'}
+            ; identity schema{' '}
+            {structureOverlay.attribution?.schemaVersion ?? 'unavailable'};
+            parameters SHA-256{' '}
+            {structureOverlay.attribution?.parametersSha256 ?? 'unavailable'}.{' '}
+            Occurred {provenanceTimestamp(structureOverlay.occurrenceTimeMs)};
+            detected {provenanceTimestamp(structureOverlay.detectedAtMs)};
+            confirmed {provenanceTimestamp(structureOverlay.confirmedAtMs)};
+            expiry {provenanceTimestamp(structureOverlay.expiryAtMs)}; decision{' '}
+            {provenanceTimestamp(structureOverlay.decisionAtMs)}.
+            {structureOverlay.status === 'stale' &&
+              ' Evidence was stale at entry; geometry is omitted.'}
+            {structureOverlay.status === 'known' &&
+              ` ${structurePivotLine.length} causal pivot points shown.`}
             {structureOverlay.status === 'unknown' &&
               ' Structure attribution is partial or unavailable.'}
           </>

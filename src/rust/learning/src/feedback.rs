@@ -468,6 +468,21 @@ fn enqueue_strategy_replay(state: &mut LearningState, event: &FeedbackEvent) {
         Some("daily and dated-carry strategies require exact daily/carry replay inputs".to_owned())
     } else if replay_context.is_none() {
         Some("trade feedback lacks entry/exit timestamps, prices, fees, or quantity".to_owned())
+    } else if replay_context
+        .as_ref()
+        .and_then(|context| context.lineage.as_ref())
+        .and_then(|lineage| lineage.structure_policy_reference.as_ref())
+        .is_some_and(|reference| {
+            entry_profile_id
+                .as_deref()
+                .zip(profile_version.as_ref().copied())
+                .is_none_or(|(profile_id, version)| !reference.matches_profile(profile_id, version))
+        })
+    {
+        Some(
+            "structure policy reference does not match the immutable entry profile lineage"
+                .to_owned(),
+        )
     } else if strategy == "live-trade-flow"
         && replay_context
             .as_ref()
@@ -495,6 +510,10 @@ fn enqueue_strategy_replay(state: &mut LearningState, event: &FeedbackEvent) {
             execution_mode: execution_mode.clone(),
             entry_policy: entry_policy.clone(),
             source: source.clone(),
+            structure_policy_reference: replay_context
+                .as_ref()
+                .and_then(|context| context.lineage.as_ref())
+                .and_then(|lineage| lineage.structure_policy_reference.clone()),
             symbol: symbol.clone(),
             strategy: strategy.clone(),
             profile_id: profile_id.clone(),
@@ -3048,6 +3067,8 @@ pub(crate) mod tests {
             specs: Vec::new(),
             structure_policy_reference: None,
             structure_evidence_disposition: None,
+            structure_observation: None,
+            structure_observation_disposition: None,
             net_return_percent: 0.2,
         };
         let outcome = learning_outcome(&event);
@@ -3341,6 +3362,8 @@ pub(crate) mod tests {
             specs: vec![],
             structure_policy_reference: None,
             structure_evidence_disposition: None,
+            structure_observation: None,
+            structure_observation_disposition: None,
             net_return_percent: 0.1,
         }
     }
@@ -4530,6 +4553,14 @@ pub(crate) mod tests {
 
     #[test]
     fn pending_replay_job_and_cursor_state_survive_sqlite_reload() {
+        let policy_reference = strategy::StructurePolicyReference {
+            policy_id: "policy-rev-sfp".into(),
+            policy_version: 3,
+            policy_hash: "sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+                .into(),
+            profile_id: "entry-profile".into(),
+            profile_version: 17,
+        };
         let event = FeedbackEvent::TradeOutcome {
             event_id: "trade:replay".into(),
             schema_version: Some(1),
@@ -4581,7 +4612,7 @@ pub(crate) mod tests {
                     fee_currency: Some("USDT".into()),
                     fees_complete: true,
                     evidence_gain_correlation: Some("gain:41".into()),
-                    structure_policy_reference: None,
+                    structure_policy_reference: Some(policy_reference.clone()),
                     executable_arm_evidence: None,
                     structure_attribution: None,
                     independent_reconciliation: None,
@@ -4590,6 +4621,31 @@ pub(crate) mod tests {
         };
         let mut state = LearningState::default();
         enqueue_strategy_replay(&mut state, &event);
+        assert_eq!(
+            state.strategy_replay_jobs["trade:replay"].structure_policy_reference,
+            Some(policy_reference.clone()),
+            "the typed policy lineage is copied to the durable replay job"
+        );
+        let mut mismatched_event = event.clone();
+        if let FeedbackEvent::TradeOutcome {
+            event_id,
+            entry_profile_id,
+            ..
+        } = &mut mismatched_event
+        {
+            *event_id = "trade:replay-mismatched-policy-profile".into();
+            *entry_profile_id = Some("different-entry-profile".into());
+        }
+        enqueue_strategy_replay(&mut state, &mismatched_event);
+        let mismatched_job = &state.strategy_replay_jobs["trade:replay-mismatched-policy-profile"];
+        assert_eq!(mismatched_job.status, StrategyReplayStatus::Unsupported);
+        assert!(
+            mismatched_job
+                .reason
+                .as_deref()
+                .unwrap()
+                .contains("does not match the immutable entry profile")
+        );
         let job = state.strategy_replay_jobs.get_mut("trade:replay").unwrap();
         job.history_cursor = Some("1500:42".into());
         job.counterfactual_position_open = true;
@@ -4604,6 +4660,11 @@ pub(crate) mod tests {
         let loaded_job = loaded.strategy_replay_jobs.get("trade:replay").unwrap();
         assert_eq!(loaded_job.schema_version, Some(1));
         assert_eq!(loaded_job.trade_id.as_deref(), Some("trade-1"));
+        assert_eq!(
+            loaded_job.structure_policy_reference,
+            Some(policy_reference),
+            "the exact selected policy reference survives Learning restart"
+        );
         assert_eq!(loaded_job.opportunity_id.as_deref(), Some("opportunity-1"));
         assert_eq!(loaded_job.episode_id.as_deref(), Some("episode-1"));
         assert_eq!(
@@ -4818,6 +4879,7 @@ pub(crate) mod tests {
             "execution_mode",
             "entry_policy",
             "source",
+            "structure_policy_reference",
         ] {
             legacy_json.as_object_mut().unwrap().remove(field);
         }
@@ -4832,6 +4894,7 @@ pub(crate) mod tests {
         assert_eq!(legacy.execution_mode, None);
         assert_eq!(legacy.entry_policy, None);
         assert_eq!(legacy.source, None);
+        assert_eq!(legacy.structure_policy_reference, None);
     }
 
     #[test]
@@ -4899,6 +4962,8 @@ pub(crate) mod tests {
             specs: vec![spec()],
             structure_policy_reference: None,
             structure_evidence_disposition: None,
+            structure_observation: None,
+            structure_observation_disposition: None,
             net_return_percent: 1.0,
         }
     }
@@ -5022,6 +5087,8 @@ pub(crate) mod tests {
                 specs: vec![spec.clone()],
                 structure_policy_reference: None,
                 structure_evidence_disposition: None,
+                structure_observation: None,
+                structure_observation_disposition: None,
                 net_return_percent: 0.25,
             };
             outcomes.push(learning_outcome(&event));
@@ -5086,6 +5153,8 @@ pub(crate) mod tests {
             }],
             structure_policy_reference: None,
             structure_evidence_disposition: None,
+            structure_observation: None,
+            structure_observation_disposition: None,
             net_return_percent: 0.25,
         })
         .unwrap();
@@ -5210,6 +5279,8 @@ pub(crate) mod tests {
             specs: Vec::new(),
             structure_policy_reference: None,
             structure_evidence_disposition: None,
+            structure_observation: None,
+            structure_observation_disposition: None,
             net_return_percent: 0.1,
         };
         let coverage_response = crate::accept_learning_feedback(
@@ -5255,6 +5326,8 @@ pub(crate) mod tests {
             specs: candidate_specs,
             structure_policy_reference: None,
             structure_evidence_disposition: None,
+            structure_observation: None,
+            structure_observation_disposition: None,
             net_return_percent: 0.25,
         };
         crate::accept_learning_feedback(axum::extract::State(service.clone()), axum::Json(scout))

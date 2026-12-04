@@ -139,10 +139,15 @@ pub struct StructureReversalProjection {
     pub occurred_at_ms: Option<u64>,
     pub detected_at_ms: Option<u64>,
     pub confirmed_at_ms: Option<u64>,
+    pub invalidated_at_ms: Option<u64>,
+    pub expired_at_ms: Option<u64>,
     pub expiry_at_ms: Option<u64>,
     pub confirmation_bars: Option<u8>,
     #[serde(default)]
     pub geometry: Option<StructureReversalGeometry>,
+    /// Additive pattern-specific geometry; legacy point-based consumers remain unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern_geometry: Option<StructurePatternGeometry>,
     #[serde(default)]
     pub opportunity_cluster_id: Option<String>,
     #[serde(default)]
@@ -168,6 +173,31 @@ pub struct StructureReversalGeometry {
     pub point2: Option<(u64, f64)>,
     pub point3: Option<(u64, f64)>,
     pub invalidation_level: Option<f64>,
+    /// Ordered occurrence-time/price pivots for multi-swing detectors. Absent
+    /// on legacy payloads and detectors that do not publish a pivot sequence.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivots: Option<Vec<(u64, f64)>>,
+}
+
+/// Ordered multi-swing pattern evidence without overloading the legacy
+/// five-pivot REV-3DRIVE attribution contract.
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StructurePatternGeometry {
+    pub detector_id: String,
+    pub observed_at_ms: Option<u64>,
+    pub pivots: Option<Vec<(u64, f64)>>,
+    pub pivot_detection_at_ms: Option<Vec<u64>>,
+    pub pivot_confirmation_at_ms: Option<Vec<u64>>,
+    pub invalidation_anchor_index: Option<usize>,
+    pub invalidation_level: Option<f64>,
+    pub target_level: Option<f64>,
+    pub occurred_at_ms: Option<u64>,
+    pub detected_at_ms: Option<u64>,
+    pub confirmed_at_ms: Option<u64>,
+    pub invalidated_at_ms: Option<u64>,
+    pub expired_at_ms: Option<u64>,
+    pub expiry_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
@@ -203,6 +233,10 @@ pub struct StructureContinuationProjection {
     pub trend_swing_confirmation_at_ms: Option<[u64; 4]>,
     #[serde(default)]
     pub countertrend_close_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cup_geometry: Option<StructureCupGeometry>,
     #[serde(default)]
     pub opportunity_cluster_id: Option<String>,
     #[serde(default)]
@@ -217,6 +251,30 @@ pub struct StructureContinuationProjection {
     pub parameters_sha256: Option<String>,
     #[serde(default)]
     pub parameters: Option<std::collections::BTreeMap<String, f64>>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StructureCupGeometry {
+    /// advance origin, left rim, left bowl, inner-left, base, inner-right,
+    /// right bowl, right rim, handle low, each as (occurrence time, price).
+    pub pivots: Option<Vec<(u64, f64)>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivot_detection_at_ms: Option<Vec<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivot_confirmation_at_ms: Option<Vec<u64>>,
+    pub rim_level: Option<f64>,
+    pub base_level: Option<f64>,
+    pub invalidation_level: Option<f64>,
+    pub target_level: Option<f64>,
+    pub occurred_at_ms: Option<u64>,
+    pub detected_at_ms: Option<u64>,
+    pub confirmed_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalidated_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expired_at_ms: Option<u64>,
+    pub expiry_at_ms: Option<u64>,
 }
 
 impl SignalSnapshot {

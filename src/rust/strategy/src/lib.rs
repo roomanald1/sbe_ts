@@ -39,10 +39,11 @@ pub use input::{
     StrategyInputLike, StrategyMarketSignal, StrategySignal, StrategySpecificSignal,
     StrategyWalkForwardCoverage, StrategyWalkForwardEstimator, StrategyWalkForwardEvidence,
     StrategyWalkForwardEvidenceScope, StrategyWalkForwardValidationLineage,
-    StrategyWalkForwardValidationStatus, StructureContinuationProjection,
-    StructureReversalGeometry, StructureReversalProjection, TerminalStructureDisposition,
-    TerminalStructureReason, WindowedSignalValue, classify_live_market_state, market_regime,
-    prepare_live_strategy_signal, regime_conditioned_parameter_value, strategy_parameter_value,
+    StrategyWalkForwardValidationStatus, StructureContinuationProjection, StructureCupGeometry,
+    StructurePatternGeometry, StructureReversalGeometry, StructureReversalProjection,
+    TerminalStructureDisposition, TerminalStructureReason, WindowedSignalValue,
+    classify_live_market_state, market_regime, prepare_live_strategy_signal,
+    regime_conditioned_parameter_value, strategy_parameter_value,
 };
 pub use live_evaluation::{
     DatedCarryScanUpdate, DatedCarrySettlementUpdate, LIVE_EVALUATION_CONTRACT_VERSION,
@@ -52,7 +53,9 @@ pub use live_evaluation::{
     LiveStrategyEventIdentity, LiveStrategyOpenPosition, LiveStrategyProfile,
     LiveStrategyProfileSet, LiveStrategySocketRequest, LiveStrategySocketResponse,
     LiveStrategyWorkerDiagnostic, STRATEGY_INSIGHT_UPDATE_VERSION, StrategyInsightUpdate,
+    StrategyStructureEvidence, StrategyStructureObservation, StructureEvidenceStatus,
     decode_learning_snapshot_payload, encode_learning_snapshot_payload,
+    strategy_structure_evidence,
 };
 #[cfg(feature = "test-support")]
 pub use live_worker::serve_live_worker_with_clock_for_test;

@@ -79,6 +79,14 @@ fn execution_decision_mark(
     })
 }
 
+fn scout_arm_decision_mark_blocker(
+    assignment: Option<&ScoutExecutionAssignment>,
+    decision_mark: Option<&strategy::ExecutionMarketMark>,
+) -> Option<&'static str> {
+    (assignment.is_some() && decision_mark.is_none())
+        .then_some("Scout-assigned entry requires a source-backed executable decision quote")
+}
+
 /// Build fill attribution only from the exact durable Scout assignment,
 /// canonical profile identity, and source-backed decision quote. If any input
 /// is absent, the fill remains unattributed and cannot enter action replay.
@@ -344,7 +352,7 @@ fn structure_lineage_for_decision(
         .filter(|projection| {
             matches!(
                 projection.catalogue_id.as_deref(),
-                Some("REV-SFP" | "REV-123")
+                Some("REV-SFP" | "REV-123" | "CLASS-RECTANGLE")
             )
         })
         .filter_map(|projection| {
@@ -927,6 +935,7 @@ fn scout_structural_policy(stop_buffer_atr: f64) -> strategy::StructurePolicyAct
         target_anchor: "confirmed_opposing_swing".into(),
         trailing_activation_percent: None,
         trailing_distance_percent: None,
+        pattern_boundary: None,
     }
 }
 
@@ -1380,7 +1389,7 @@ async fn submit_scout_execution_assignment(
         queue_wait_ms: None,
     };
     let now = now_ms / 1_000;
-    let snapshot = match load_signal_market_snapshot(&dashboard, now, &signal).await {
+    let snapshot = match load_signal_market_snapshot(&dashboard, now, &signal, true).await {
         Ok(snapshot) => snapshot,
         Err(result) => {
             let receipt = scout_assignment_no_order_receipt(
@@ -2324,6 +2333,14 @@ async fn submit_selected_signal(
         // The PM ledger keeps legacy/unassigned fills unattributed and rejects
         // incomplete lineage from action-scoped evidence.
         let decision_mark = execution_decision_mark(&signal.symbol, &market, bid, ask);
+        if let Some(reason) =
+            scout_arm_decision_mark_blocker(scout_assignment.as_ref(), decision_mark.as_ref())
+        {
+            // Do not reserve or submit an assigned arm that could later be
+            // mistaken for executable paired evidence without an exact,
+            // source-identified decision quote.
+            return Ok(skipped_for_signal(signal, reason));
+        }
         if let Some(lineage) = scout_action_arm_lineage(
             signal,
             &lifecycle_identity,
@@ -2844,6 +2861,7 @@ mod selected_signal_order_fee_tests {
             target_anchor: "confirmed_opposing_swing".into(),
             trailing_activation_percent: None,
             trailing_distance_percent: None,
+            pattern_boundary: None,
         };
         let action_sha256 = policy.sha256();
         let mut assignment = ScoutExecutionAssignment {
@@ -3224,6 +3242,7 @@ mod selected_signal_order_fee_tests {
             target_anchor: "confirmed_opposing_swing".into(),
             trailing_activation_percent: None,
             trailing_distance_percent: None,
+            pattern_boundary: None,
         };
         let action_sha256 = policy.sha256();
         assignment.request_id = "unsupported-retest-request".into();
@@ -3525,6 +3544,7 @@ mod selected_signal_order_fee_tests {
             target_anchor: "confirmed_opposing_swing".into(),
             trailing_activation_percent: None,
             trailing_distance_percent: None,
+            pattern_boundary: None,
         };
         let action_sha256 = policy.sha256();
         assignment.arm_role = "untested".into();
@@ -3791,6 +3811,174 @@ mod selected_signal_order_fee_tests {
         missing_identity["source_cursor"] = serde_json::Value::Null;
         assert!(execution_decision_mark("BTC-USDT", &missing_identity, 99.0, 101.0).is_none());
         assert!(execution_decision_mark("BTC-USDT", &market, 98.0, 101.0).is_none());
+    }
+
+    #[tokio::test]
+    async fn scout_market_refresh_replaces_fresh_unproven_cache_with_sourced_mark() {
+        let unproven_cache = serde_json::json!({
+            "updated_at_ms": 1_000,
+            "bids": [{"price": 99.0, "size": 2.0}],
+            "asks": [{"price": 101.0, "size": 3.0}]
+        });
+        let sourced_book = serde_json::json!({
+            "updated_at_ms": 1_000,
+            "bids": [{"price": 99.0, "size": 2.0}],
+            "asks": [{"price": 101.0, "size": 3.0}],
+            "source_epoch": "epoch-1",
+            "source_cursor": 7,
+            "source_record_id": "paper-book:v1:epoch-1:BTC-USDT:7"
+        });
+        let fetch_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let fetch_counter = std::sync::Arc::clone(&fetch_count);
+        let sourced_response = sourced_book.clone();
+        let (selected, fetched) = select_signal_market_book(
+            Some(unproven_cache.clone()),
+            1_000,
+            "BTC-USDT".into(),
+            true,
+            move |_| async move {
+                fetch_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(sourced_response)
+            },
+        )
+        .await;
+        assert!(
+            fetched,
+            "a fresh cache without identity must be refreshed for Scout"
+        );
+        assert_eq!(fetch_count.load(std::sync::atomic::Ordering::Relaxed), 1);
+        let selected = selected.expect("fresh source-identified book is accepted");
+        assert!(market_book_has_source_identity(&selected, "BTC-USDT"));
+        assert_eq!(
+            execution_decision_mark("BTC-USDT", &selected, 99.0, 101.0)
+                .expect("the refreshed book forms an exact executable mark")
+                .source_record_id,
+            "paper-book:v1:epoch-1:BTC-USDT:7"
+        );
+
+        let ordinary_fetch_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let ordinary_counter = std::sync::Arc::clone(&ordinary_fetch_count);
+        let (ordinary, ordinary_fetched) = select_signal_market_book(
+            Some(unproven_cache),
+            1_000,
+            "BTC-USDT".into(),
+            false,
+            move |_| async move {
+                ordinary_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                Some(sourced_book)
+            },
+        )
+        .await;
+        assert!(!ordinary_fetched);
+        assert_eq!(
+            ordinary_fetch_count.load(std::sync::atomic::Ordering::Relaxed),
+            0
+        );
+        assert!(!market_book_has_source_identity(
+            &ordinary.expect("ordinary entries retain the existing fresh-cache path"),
+            "BTC-USDT"
+        ));
+    }
+
+    #[tokio::test]
+    async fn scout_market_refresh_fails_closed_for_stale_or_unavailable_sources() {
+        let stale_cache = serde_json::json!({
+            "updated_at_ms": 1_000,
+            "bids": [{"price": 99.0, "size": 2.0}],
+            "asks": [{"price": 101.0, "size": 3.0}],
+            "source_epoch": "epoch-old",
+            "source_cursor": 7,
+            "source_record_id": "paper-book:v1:epoch-old:BTC-USDT:7"
+        });
+        let (stale, fetched) = select_signal_market_book(
+            Some(stale_cache),
+            7_000,
+            "BTC-USDT".into(),
+            true,
+            |_| async {
+                Some(serde_json::json!({
+                    "updated_at_ms": 1_000,
+                    "bids": [{"price": 99.0, "size": 2.0}],
+                    "asks": [{"price": 101.0, "size": 3.0}],
+                    "source_epoch": "epoch-old",
+                    "source_cursor": 7,
+                    "source_record_id": "paper-book:v1:epoch-old:BTC-USDT:7"
+                }))
+            },
+        )
+        .await;
+        assert!(fetched);
+        assert!(
+            stale.is_none(),
+            "stale cached and fetched books fail closed"
+        );
+
+        let fresh_unproven = serde_json::json!({
+            "updated_at_ms": 7_000,
+            "bids": [{"price": 99.0, "size": 2.0}],
+            "asks": [{"price": 101.0, "size": 3.0}]
+        });
+        let (unavailable, fetched) = select_signal_market_book(
+            Some(fresh_unproven),
+            7_000,
+            "BTC-USDT".into(),
+            true,
+            |_| async { None },
+        )
+        .await;
+        assert!(fetched);
+        assert!(
+            unavailable.is_none(),
+            "an unavailable sourced refresh fails closed"
+        );
+
+        let fresh_but_unproven_fetch = serde_json::json!({
+            "updated_at_ms": 7_000,
+            "bids": [{"price": 99.0, "size": 2.0}],
+            "asks": [{"price": 101.0, "size": 3.0}]
+        });
+        let (unproven, fetched) = select_signal_market_book(
+            Some(serde_json::json!({"updated_at_ms":7_000})),
+            7_000,
+            "BTC-USDT".into(),
+            true,
+            |_| async move { Some(fresh_but_unproven_fetch) },
+        )
+        .await;
+        assert!(fetched);
+        assert!(
+            unproven.is_none(),
+            "a refresh without exact identity fails closed"
+        );
+    }
+
+    #[test]
+    fn scout_assigned_entries_fail_closed_without_an_exact_decision_mark() {
+        let assignment = source_backed_scout_assignment();
+        let market = serde_json::json!({
+            "updated_at_ms": 1_000,
+            "bids": [{"price": 99.0, "size": 2.0}],
+            "asks": [{"price": 101.0, "size": 3.0}],
+            "source_epoch": "epoch-1",
+            "source_cursor": 7,
+            "source_record_id": "paper-book:v1:epoch-1:BTC-USDT:7"
+        });
+        let exact_mark = execution_decision_mark("BTC-USDT", &market, 99.0, 101.0);
+        assert!(exact_mark.is_some());
+        assert_eq!(
+            scout_arm_decision_mark_blocker(Some(&assignment), None),
+            Some("Scout-assigned entry requires a source-backed executable decision quote")
+        );
+        assert_eq!(
+            scout_arm_decision_mark_blocker(Some(&assignment), exact_mark.as_ref()),
+            None,
+            "an exact mark preserves the existing assigned-arm path"
+        );
+        assert_eq!(
+            scout_arm_decision_mark_blocker(None, None),
+            None,
+            "ordinary non-Scout entries are not constrained by the paired-arm evidence gate"
+        );
     }
 
     #[test]

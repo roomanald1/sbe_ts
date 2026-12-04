@@ -1,0 +1,470 @@
+const STRUCTURE_MODEL_CHECKPOINT_VERSION: u16 = 1;
+const STRUCTURE_MODEL_CHECKPOINT_EVERY_CLOSED_BARS: u64 = 64;
+const MAX_STRUCTURE_MODEL_CHECKPOINT_BYTES: usize = 256 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct StructureModelCheckpoint {
+    pub version: u16,
+    pub symbol: String,
+    pub closed_bar_epoch: u64,
+    pub closed_bar_cursor: u64,
+    pub close_time_ms: u64,
+    pub sha256: String,
+    pub model_bytes: Vec<u8>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+pub struct StructureClosedCandleCheckpoint {
+    pub symbol: String,
+    pub closed_bar_epoch: u64,
+    pub closed_bar_cursor: u64,
+    pub candle: crate::market_structure::Candle,
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct RestorableStructureCheckpoint {
+    pub identity: Option<StructureIdentityCheckpoint>,
+    pub model: Option<StructureModelCheckpoint>,
+    pub candles: Vec<StructureClosedCandleCheckpoint>,
+}
+
+fn structure_model_checkpoint_digest(
+    version: u16,
+    symbol: &str,
+    epoch: u64,
+    cursor: u64,
+    close_time_ms: u64,
+    model_bytes: &[u8],
+) -> String {
+    let mut digest = Sha256::new();
+    digest.update(version.to_be_bytes());
+    digest.update((symbol.len() as u64).to_be_bytes());
+    digest.update(symbol.as_bytes());
+    digest.update(epoch.to_be_bytes());
+    digest.update(cursor.to_be_bytes());
+    digest.update(close_time_ms.to_be_bytes());
+    digest.update((model_bytes.len() as u64).to_be_bytes());
+    digest.update(model_bytes);
+    format!("{:x}", digest.finalize())
+}
+
+impl StructureModelCheckpoint {
+    fn is_valid(&self) -> bool {
+        self.version == STRUCTURE_MODEL_CHECKPOINT_VERSION
+            && !self.symbol.trim().is_empty()
+            && self.symbol.len() <= 32
+            && self.symbol.is_ascii()
+            && self.closed_bar_epoch > 0
+            && self.closed_bar_cursor > 0
+            && self.closed_bar_epoch <= i64::MAX as u64
+            && self.closed_bar_cursor <= i64::MAX as u64
+            && self.close_time_ms <= i64::MAX as u64
+            && self.close_time_ms > 0
+            && !self.model_bytes.is_empty()
+            && self.model_bytes.len() <= MAX_STRUCTURE_MODEL_CHECKPOINT_BYTES
+            && self.sha256
+                == structure_model_checkpoint_digest(
+                    self.version,
+                    &self.symbol,
+                    self.closed_bar_epoch,
+                    self.closed_bar_cursor,
+                    self.close_time_ms,
+                    &self.model_bytes,
+                )
+    }
+
+    fn model(&self) -> Option<crate::market_structure::MarketStructureModel> {
+        if !self.is_valid() {
+            return None;
+        }
+        let decoder = MultiGzDecoder::new(self.model_bytes.as_slice());
+        let mut raw = Vec::new();
+        decoder
+            .take(32 * 1024 * 1024 + 1)
+            .read_to_end(&mut raw)
+            .ok()?;
+        (raw.len() <= 32 * 1024 * 1024)
+            .then(|| crate::market_structure::MarketStructureModel::from_checkpoint_bytes(&raw))
+            .flatten()
+    }
+}
+
+impl StructureClosedCandleCheckpoint {
+    fn is_valid(&self) -> bool {
+        !self.symbol.trim().is_empty()
+            && self.symbol.len() <= 32
+            && self.symbol.is_ascii()
+            && self.closed_bar_epoch > 0
+            && self.closed_bar_cursor > 0
+            && self.closed_bar_epoch <= i64::MAX as u64
+            && self.closed_bar_cursor <= i64::MAX as u64
+            && self.candle.closed
+            && self.candle.open > 0.0
+            && self.candle.high >= self.candle.open.max(self.candle.close)
+            && self.candle.low > 0.0
+            && self.candle.low <= self.candle.open.min(self.candle.close)
+            && self.candle.volume >= 0.0
+            && self.candle.close_time_ms > 0
+            && self
+                .candle
+                .close_time_ms
+                .saturating_sub(self.candle.open_time_ms)
+                == 59_999
+            && self.candle.open.is_finite()
+            && self.candle.high.is_finite()
+            && self.candle.low.is_finite()
+            && self.candle.close.is_finite()
+            && self.candle.volume.is_finite()
+            && self.candle.signed_flow.is_none_or(f64::is_finite)
+    }
+}
+
+impl SignalEngine {
+    pub fn take_structure_closed_candle_checkpoint(
+        &mut self,
+        symbol: &str,
+    ) -> Option<StructureClosedCandleCheckpoint> {
+        let candle = self.structure_checkpoint_candle.take()?;
+        let checkpoint = StructureClosedCandleCheckpoint {
+            symbol: symbol.to_owned(),
+            closed_bar_epoch: self.structure_closed_bar_epoch?,
+            closed_bar_cursor: self.structure_closed_bar_cursor?,
+            candle,
+        };
+        checkpoint.is_valid().then_some(checkpoint)
+    }
+
+    pub fn structure_model_checkpoint(&self, symbol: &str) -> Option<StructureModelCheckpoint> {
+        let cursor = self.structure_closed_bar_cursor?;
+        let epoch = self.structure_closed_bar_epoch?;
+        if cursor == 0 || cursor % STRUCTURE_MODEL_CHECKPOINT_EVERY_CLOSED_BARS != 0 {
+            return None;
+        }
+        let close_time_ms = self.structure_model.status().last_closed_at_ms?;
+        let raw_model = self.structure_model.checkpoint_bytes()?;
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&raw_model).ok()?;
+        let model_bytes = encoder.finish().ok()?;
+        let checkpoint = StructureModelCheckpoint {
+            version: STRUCTURE_MODEL_CHECKPOINT_VERSION,
+            symbol: symbol.to_owned(),
+            closed_bar_epoch: epoch,
+            closed_bar_cursor: cursor,
+            close_time_ms,
+            sha256: structure_model_checkpoint_digest(
+                STRUCTURE_MODEL_CHECKPOINT_VERSION,
+                symbol,
+                epoch,
+                cursor,
+                close_time_ms,
+                &model_bytes,
+            ),
+            model_bytes,
+        };
+        checkpoint.is_valid().then_some(checkpoint)
+    }
+
+    /// Restore exact model state, replaying at most 63 durable closed bars before restoring
+    /// detector identities. Any missing, stale, gapped, malformed or misaligned source state
+    /// deliberately starts a new unknown-identity generation.
+    pub fn restore_structure_checkpoint(
+        &mut self,
+        symbol: &str,
+        checkpoint: RestorableStructureCheckpoint,
+    ) -> bool {
+        let Some(identity) = checkpoint.identity.filter(|identity| {
+            identity.symbol == symbol && valid_structure_identity_checkpoint(identity)
+        }) else {
+            self.structure_model = crate::market_structure::MarketStructureModel::new(
+                crate::market_structure::Config::default(),
+            );
+            self.restore_structure_identity_checkpoint(symbol, None);
+            return checkpoint.candles.is_empty() && checkpoint.model.is_none();
+        };
+        let (target_epoch, target_cursor) =
+            match (identity.closed_bar_epoch, identity.closed_bar_cursor) {
+                (Some(epoch), Some(cursor)) if epoch > 0 && cursor > 0 => (epoch, cursor),
+                (None, None) => {
+                    self.structure_model = crate::market_structure::MarketStructureModel::new(
+                        crate::market_structure::Config::default(),
+                    );
+                    self.restore_structure_identity_checkpoint(symbol, None);
+                    return checkpoint.candles.is_empty() && checkpoint.model.is_none();
+                }
+                _ => {
+                    self.restore_structure_identity_checkpoint(symbol, None);
+                    return false;
+                }
+            };
+
+        let (mut model, mut epoch, mut cursor) = if let Some(saved) = checkpoint.model {
+            if saved.symbol != symbol
+                || saved.closed_bar_epoch > target_epoch
+                || saved.closed_bar_cursor > target_cursor
+                || saved.closed_bar_cursor == 0
+                || target_epoch.saturating_sub(saved.closed_bar_epoch)
+                    != target_cursor.saturating_sub(saved.closed_bar_cursor)
+            {
+                self.restore_structure_identity_checkpoint(symbol, None);
+                return false;
+            }
+            let Some(model) = saved
+                .model()
+                .filter(|model| model.status().last_closed_at_ms == Some(saved.close_time_ms))
+            else {
+                self.restore_structure_identity_checkpoint(symbol, None);
+                return false;
+            };
+            (model, saved.closed_bar_epoch, saved.closed_bar_cursor)
+        } else {
+            if target_cursor > STRUCTURE_MODEL_CHECKPOINT_EVERY_CLOSED_BARS - 1 {
+                self.restore_structure_identity_checkpoint(symbol, None);
+                return false;
+            }
+            (
+                crate::market_structure::MarketStructureModel::new(
+                    crate::market_structure::Config::default(),
+                ),
+                0,
+                0,
+            )
+        };
+
+        for candle in checkpoint.candles {
+            if !candle.is_valid()
+                || candle.symbol != symbol
+                || candle.closed_bar_epoch != epoch.saturating_add(1)
+                || candle.closed_bar_cursor != cursor.saturating_add(1)
+            {
+                self.restore_structure_identity_checkpoint(symbol, None);
+                return false;
+            }
+            let availability = model.update(candle.candle);
+            if matches!(
+                availability,
+                crate::market_structure::Availability::InvalidInput
+                    | crate::market_structure::Availability::OutOfOrder
+            ) {
+                self.restore_structure_identity_checkpoint(symbol, None);
+                return false;
+            }
+            epoch = candle.closed_bar_epoch;
+            cursor = candle.closed_bar_cursor;
+        }
+        if epoch != target_epoch
+            || cursor != target_cursor
+            || model.status().last_closed_at_ms.is_none()
+        {
+            self.restore_structure_identity_checkpoint(symbol, None);
+            return false;
+        }
+        self.structure_model = model;
+        self.restore_structure_identity_checkpoint(symbol, Some(identity));
+        true
+    }
+}
+
+#[cfg(test)]
+mod signal_checkpoint_tests {
+    use super::*;
+    use crate::market_structure::StructureSnapshot;
+
+    fn source_bar(index: u64) -> [(u64, f64); 4] {
+        let start = 1_000 + index * 60_000;
+        let wave = ((index as f64) * 0.31).sin();
+        let open = 100.0 + wave * 4.0;
+        let close = open + ((index as f64) * 0.53).sin() * 0.8;
+        let high = open.max(close) + 0.75 + (index % 3) as f64 * 0.1;
+        let low = open.min(close) - 0.9 - (index % 5) as f64 * 0.05;
+        [
+            (start + 1, open),
+            (start + 10_000, high),
+            (start + 30_000, low),
+            (start + 55_000, close),
+        ]
+    }
+
+    fn capture_closed_bar(
+        engine: &mut SignalEngine,
+        symbol: &str,
+        candle_tail: &mut Vec<StructureClosedCandleCheckpoint>,
+        model_checkpoint: &mut Option<StructureModelCheckpoint>,
+    ) {
+        if let Some(candle) = engine.take_structure_closed_candle_checkpoint(symbol) {
+            candle_tail.push(candle);
+            if let Some(checkpoint) = engine.structure_model_checkpoint(symbol) {
+                *model_checkpoint = Some(checkpoint);
+                candle_tail.clear();
+            }
+        }
+    }
+
+    fn send_bar(
+        engine: &mut SignalEngine,
+        symbol: &str,
+        index: u64,
+        candle_tail: &mut Vec<StructureClosedCandleCheckpoint>,
+        model_checkpoint: &mut Option<StructureModelCheckpoint>,
+    ) {
+        for (timestamp, price) in source_bar(index) {
+            engine.on_trade(
+                timestamp,
+                price,
+                1.0 + (index % 7) as f64,
+                price >= 100.0,
+                Some(&format!("checkpoint-test-{index}-{timestamp}")),
+            );
+            capture_closed_bar(engine, symbol, candle_tail, model_checkpoint);
+        }
+    }
+
+    #[test]
+    fn full_model_checkpoint_plus_bounded_tail_restores_exact_event_time_state() {
+        let symbol = "BTC-USDT";
+        let mut uninterrupted = SignalEngine::default();
+        uninterrupted.restore_structure_identity_checkpoint(symbol, None);
+        let mut candle_tail = Vec::new();
+        let mut model_checkpoint = None;
+        for index in 0..=130 {
+            send_bar(
+                &mut uninterrupted,
+                symbol,
+                index,
+                &mut candle_tail,
+                &mut model_checkpoint,
+            );
+        }
+
+        let identity = uninterrupted.structure_identity_checkpoint(symbol);
+        let model_checkpoint = model_checkpoint.expect("cursor 128 has full model snapshot");
+        assert_eq!(model_checkpoint.closed_bar_cursor, 128);
+        assert_eq!(model_checkpoint.closed_bar_epoch, 128);
+        assert_eq!(candle_tail.len(), 2);
+        assert_eq!(candle_tail[0].closed_bar_cursor, 129);
+        assert_eq!(candle_tail[1].closed_bar_cursor, 130);
+        assert_eq!(candle_tail[0].closed_bar_epoch, 129);
+        assert_eq!(candle_tail[1].closed_bar_epoch, 130);
+        assert_eq!(identity.closed_bar_cursor, Some(130));
+        assert_eq!(identity.closed_bar_epoch, Some(130));
+        assert!(valid_structure_identity_checkpoint(&identity));
+        assert!(model_checkpoint.is_valid());
+        assert_eq!(
+            identity.closed_bar_epoch.unwrap() - model_checkpoint.closed_bar_epoch,
+            identity.closed_bar_cursor.unwrap() - model_checkpoint.closed_bar_cursor,
+            "event epoch and cursor advance together across the candle tail"
+        );
+        let mut replay_probe = model_checkpoint
+            .model()
+            .expect("full model payload decodes");
+        assert_eq!(
+            replay_probe.status().last_closed_at_ms,
+            Some(model_checkpoint.close_time_ms),
+            "snapshot marker close time matches decoded model state"
+        );
+        let mut probe_epoch = model_checkpoint.closed_bar_epoch;
+        let mut probe_cursor = model_checkpoint.closed_bar_cursor;
+        for candle in &candle_tail {
+            assert!(candle.is_valid(), "tail candle is valid: {candle:?}");
+            assert_eq!(candle.symbol, symbol);
+            assert_eq!(candle.closed_bar_epoch, probe_epoch + 1);
+            assert_eq!(candle.closed_bar_cursor, probe_cursor + 1);
+            let availability = replay_probe.update(candle.candle);
+            assert!(!matches!(
+                availability,
+                crate::market_structure::Availability::InvalidInput
+                    | crate::market_structure::Availability::OutOfOrder
+            ));
+            probe_epoch = candle.closed_bar_epoch;
+            probe_cursor = candle.closed_bar_cursor;
+        }
+        assert_eq!(probe_epoch, identity.closed_bar_epoch.unwrap());
+        assert_eq!(probe_cursor, identity.closed_bar_cursor.unwrap());
+        let as_of = uninterrupted
+            .structure_model
+            .status()
+            .last_closed_at_ms
+            .unwrap();
+        let expected: StructureSnapshot = uninterrupted.structure_model.snapshot_at(as_of);
+
+        let mut restarted = SignalEngine::default();
+        assert!(restarted.restore_structure_checkpoint(
+            symbol,
+            RestorableStructureCheckpoint {
+                identity: Some(identity.clone()),
+                model: Some(model_checkpoint.clone()),
+                candles: candle_tail.clone(),
+            },
+        ));
+        assert_eq!(restarted.structure_model.snapshot_at(as_of), expected);
+        assert_eq!(
+            restarted.structure_identity_checkpoint(symbol),
+            identity,
+            "identity/cursor is restored only after the exact model state aligns"
+        );
+
+        let mut corrupt = model_checkpoint.clone();
+        corrupt.sha256 = "0".repeat(64);
+        let mut rejected = SignalEngine::default();
+        assert!(!rejected.restore_structure_checkpoint(
+            symbol,
+            RestorableStructureCheckpoint {
+                identity: Some(identity.clone()),
+                model: Some(corrupt),
+                candles: candle_tail.clone(),
+            },
+        ));
+        assert_eq!(
+            rejected
+                .structure_identity_checkpoint(symbol)
+                .closed_bar_cursor,
+            None,
+            "malformed model bytes must not retain source identities"
+        );
+
+        let mut wrong_symbol = SignalEngine::default();
+        assert!(!wrong_symbol.restore_structure_checkpoint(
+            "ETH-USDT",
+            RestorableStructureCheckpoint {
+                identity: Some(identity.clone()),
+                model: Some(model_checkpoint.clone()),
+                candles: candle_tail.clone(),
+            },
+        ));
+
+        let mut legacy = SignalEngine::default();
+        assert!(!legacy.restore_structure_checkpoint(
+            symbol,
+            RestorableStructureCheckpoint {
+                identity: Some(identity.clone()),
+                model: None,
+                candles: candle_tail.clone(),
+            },
+        ));
+        assert_eq!(
+            legacy
+                .structure_identity_checkpoint(symbol)
+                .closed_bar_cursor,
+            None,
+            "identity-only legacy checkpoints cannot claim model continuity"
+        );
+
+        let mut missing_tail = candle_tail;
+        missing_tail.remove(0);
+        let mut gapped = SignalEngine::default();
+        assert!(!gapped.restore_structure_checkpoint(
+            symbol,
+            RestorableStructureCheckpoint {
+                identity: Some(identity),
+                model: Some(model_checkpoint),
+                candles: missing_tail,
+            },
+        ));
+        assert_eq!(
+            gapped
+                .structure_identity_checkpoint(symbol)
+                .closed_bar_cursor,
+            None,
+            "a missing replay event must leave the identity cursor unknown"
+        );
+    }
+}

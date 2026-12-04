@@ -35,6 +35,8 @@ mod scout_outcome_tests {
             structure_attribution: None,
             structure_policy_reference: None,
             structure_evidence_disposition: None,
+            structure_observation: None,
+            structure_observation_disposition: None,
             executable_arm_evidence: None,
             strategy_parameters: BTreeMap::from([("minimum_momentum".into(), 0.5)]),
             exit_scenario: "strategy".into(),
@@ -129,11 +131,105 @@ mod scout_outcome_tests {
             profile_version: 4,
         });
         sample.structure_evidence_disposition = Some("incomplete".into());
+        sample.structure_observation = Some(serde_json::json!({
+            "schema_version":"structure_observation:v1",
+            "catalogue_id":"REV-2BAR",
+            "detector_id":"REV-2BAR:v1",
+            "detector_version":"REV-2BAR:v1",
+            "variant_id":"default",
+            "parameters_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "opportunity_cluster_id":null,
+            "observed_at_ms":100,
+            "occurred_at_ms":80,
+            "detected_at_ms":90,
+            "confirmed_at_ms":95,
+            "expiry_at_ms":200,
+            "source_projection":{
+                "catalogue_id":"REV-2BAR",
+                "detector_id":"REV-2BAR:v1",
+                "detector_version":"REV-2BAR:v1",
+                "variant_id":"default",
+                "parameters_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "opportunity_cluster_id":null,
+                "observed_at_ms":100,
+                "occurred_at_ms":80,
+                "detected_at_ms":90,
+                "confirmed_at_ms":95,
+                "expiry_at_ms":200,
+                "opportunity_identity_version":0,
+                "availability":"available",
+                "market_stream_status":"continuous",
+                "result":"match"
+            }
+        }));
+        sample.structure_observation_disposition = Some("incomplete".into());
         let encoded = serde_json::to_vec(&sample).unwrap();
         let restored: ScoutOutcomeRequest = serde_json::from_slice(&encoded).unwrap();
         assert_eq!(restored.structure_attribution, sample.structure_attribution);
-        assert_eq!(restored.structure_policy_reference, sample.structure_policy_reference);
-        assert_eq!(restored.structure_evidence_disposition.as_deref(), Some("incomplete"));
+        assert_eq!(
+            restored.structure_policy_reference,
+            sample.structure_policy_reference
+        );
+        assert_eq!(
+            restored.structure_evidence_disposition.as_deref(),
+            Some("incomplete")
+        );
+        assert_eq!(restored.structure_observation, sample.structure_observation);
+        assert_eq!(
+            restored.structure_observation_disposition.as_deref(),
+            Some("incomplete")
+        );
+
+        let FeedbackEvent::ScoutOutcome {
+            structure_attribution,
+            structure_evidence_disposition,
+            structure_observation,
+            structure_observation_disposition,
+            ..
+        } = outcome_event(&restored, &BTreeMap::new())
+        else {
+            panic!()
+        };
+        assert_eq!(structure_attribution, sample.structure_attribution);
+        assert_eq!(
+            structure_evidence_disposition.as_deref(),
+            Some("incomplete")
+        );
+        assert_eq!(structure_observation, sample.structure_observation);
+        assert_eq!(
+            structure_observation_disposition.as_deref(),
+            Some("incomplete")
+        );
+
+        let event = outcome_event(&restored, &BTreeMap::new());
+        let durable_receipt: FeedbackEvent =
+            serde_json::from_value(serde_json::to_value(&event).unwrap()).unwrap();
+        let FeedbackEvent::ScoutOutcome {
+            structure_observation,
+            structure_observation_disposition,
+            ..
+        } = durable_receipt
+        else {
+            panic!()
+        };
+        assert_eq!(structure_observation, sample.structure_observation);
+        assert_eq!(
+            structure_observation_disposition.as_deref(),
+            Some("incomplete")
+        );
+
+        let mut legacy_wire: serde_json::Value = serde_json::from_slice(&encoded).unwrap();
+        legacy_wire
+            .as_object_mut()
+            .unwrap()
+            .remove("structure_observation");
+        legacy_wire
+            .as_object_mut()
+            .unwrap()
+            .remove("structure_observation_disposition");
+        let legacy: ScoutOutcomeRequest = serde_json::from_value(legacy_wire).unwrap();
+        assert!(legacy.structure_observation.is_none());
+        assert!(legacy.structure_observation_disposition.is_none());
     }
 
     #[test]

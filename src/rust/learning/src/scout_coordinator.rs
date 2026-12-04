@@ -795,11 +795,14 @@ fn merge_profile_snapshots(
                 variant.clone(),
             );
         }
-        for policy in snapshot["structure_policies"].as_array().into_iter().flatten() {
+        for policy in snapshot["structure_policies"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
             if !is_incoming
-                && scoped_strategy.is_some_and(|strategy| {
-                    policy["strategy"].as_str() == Some(strategy)
-                })
+                && scoped_strategy
+                    .is_some_and(|strategy| policy["strategy"].as_str() == Some(strategy))
             {
                 continue;
             }
@@ -817,9 +820,8 @@ fn merge_profile_snapshots(
             .flatten()
         {
             if !is_incoming
-                && scoped_strategy.is_some_and(|strategy| {
-                    assessment["strategy"].as_str() == Some(strategy)
-                })
+                && scoped_strategy
+                    .is_some_and(|strategy| assessment["strategy"].as_str() == Some(strategy))
             {
                 continue;
             }
@@ -3002,18 +3004,19 @@ impl ScoutCoordinator {
             &strategies,
         );
         drop(state);
-        let decision_snapshot = crate::profiles::get_decision_snapshot(axum::extract::State(
-            self.state.clone(),
-        ))
-        .await
-        .0
-        .snapshot;
+        let decision_snapshot =
+            crate::profiles::get_decision_snapshot(axum::extract::State(self.state.clone()))
+                .await
+                .0
+                .snapshot;
         let structure_policies = decision_snapshot
             .structure_policies
             .into_iter()
             .filter(|policy| {
                 profile_symbols.contains(&policy.symbol)
-                    && strategies.iter().any(|strategy| strategy == &policy.strategy)
+                    && strategies
+                        .iter()
+                        .any(|strategy| strategy == &policy.strategy)
             })
             .collect::<Vec<_>>();
         let structure_policy_assessments = decision_snapshot
@@ -3477,7 +3480,10 @@ impl ScoutCoordinator {
         );
         replay["certificates"] = serde_json::json!(certificates);
         let exact_coverage_for_action = replay["exactProfileSourceCoverage"].clone();
-        crate::scout_replay::refresh_structure_action_certificates(replay, &exact_coverage_for_action);
+        crate::scout_replay::refresh_structure_action_certificates(
+            replay,
+            &exact_coverage_for_action,
+        );
         if replay["certificates"]
             .as_array()
             .is_some_and(|certificates| {
@@ -4279,15 +4285,15 @@ fn persisted_actual_trade_lineage(
                 let profile_version = lineage.profile_version.filter(|version| *version > 0)?;
                 (lineage.executable_arm_evidence.is_some() && outcome.realized_pnl_usd.is_some())
                     .then(|| PersistedActualTradeLineage {
-                    profile_id: registered.profile.profile_id.clone(),
-                    // The closed trade's immutable lineage is authoritative.
-                    // A reconstructed/legacy registered profile can have no
-                    // version even when the actual entry receipt does.
-                    profile_version,
-                    symbol: registered.profile.symbol.clone(),
-                    strategy: registered.profile.strategy.clone(),
-                    outcome: outcome.clone(),
-                })
+                        profile_id: registered.profile.profile_id.clone(),
+                        // The closed trade's immutable lineage is authoritative.
+                        // A reconstructed/legacy registered profile can have no
+                        // version even when the actual entry receipt does.
+                        profile_version,
+                        symbol: registered.profile.symbol.clone(),
+                        strategy: registered.profile.strategy.clone(),
+                        outcome: outcome.clone(),
+                    })
             })
         })
         .collect()
@@ -4304,8 +4310,21 @@ fn append_actual_scout_arm_pairs(
     observed_now_ms: u64,
 ) {
     let mut grouped = BTreeMap::<
-        (String, String, String, u64, String, String, String, String, String),
-        (Vec<&PersistedActualTradeLineage>, Vec<&PersistedActualTradeLineage>),
+        (
+            String,
+            String,
+            String,
+            u64,
+            String,
+            String,
+            String,
+            String,
+            String,
+        ),
+        (
+            Vec<&PersistedActualTradeLineage>,
+            Vec<&PersistedActualTradeLineage>,
+        ),
     >::new();
     for row in actual_trades {
         if row.outcome.observed_at_ms > observed_now_ms {
@@ -4347,15 +4366,19 @@ fn append_actual_scout_arm_pairs(
             || evidence.symbol != row.symbol
             || assignment["arm_id"] != evidence.arm_id
             || assignment["arm_role"] != evidence.arm_role
-            || assignment["attribution"]["opportunity_cluster_id"] != evidence.opportunity_cluster_id
+            || assignment["attribution"]["opportunity_cluster_id"]
+                != evidence.opportunity_cluster_id
             || (evidence.arm_role == "candidate"
                 && (assignment["action"]["kind"] != "structural"
                     || assignment["action"]["action_sha256"] != action_sha256))
             || (evidence.arm_role == "baseline" && assignment["action"]["kind"] != "baseline")
-            || lineage.independent_reconciliation.as_ref().is_none_or(|receipt| {
-                receipt.status
-                    != strategy::IndependentClosedTradeReconciliationStatus::Reconciled
-            })
+            || lineage
+                .independent_reconciliation
+                .as_ref()
+                .is_none_or(|receipt| {
+                    receipt.status
+                        != strategy::IndependentClosedTradeReconciliationStatus::Reconciled
+                })
         {
             continue;
         }
@@ -4384,19 +4407,31 @@ fn append_actual_scout_arm_pairs(
     let pairs = replay["pairedObservations"]
         .as_array_mut()
         .expect("actual trade pair replay array initialized");
-    for ((comparison_id, cluster_id, profile_id, profile_version, symbol, strategy_name, source_event_id, source_insight_event_id, action_sha256), (baseline, candidate)) in grouped {
+    for (
+        (
+            comparison_id,
+            cluster_id,
+            profile_id,
+            profile_version,
+            symbol,
+            strategy_name,
+            source_event_id,
+            source_insight_event_id,
+            action_sha256,
+        ),
+        (baseline, candidate),
+    ) in grouped
+    {
         if baseline.len() != 1 || candidate.len() != 1 {
             continue;
         }
         if pairs.iter().any(|pair| {
-            let replay_action_hash = pair["paired_action_sha256"]
-                .as_str()
-                .or_else(|| {
-                    pair["candidate"]["cost_breakdown"]["executable_arm_evidence"]
+            let replay_action_hash = pair["paired_action_sha256"].as_str().or_else(|| {
+                pair["candidate"]["cost_breakdown"]["executable_arm_evidence"]
                         ["actual_fill_disposition"]["evidence"]["scout_execution_assignment"]
                         ["paired_action_sha256"]
                         .as_str()
-                });
+            });
             pair["comparison_id"].as_str() == Some(comparison_id.as_str())
                 && pair["evidence_group_id"].as_str() == Some(cluster_id.as_str())
                 && pair["symbol"].as_str() == Some(symbol.as_str())
@@ -4404,7 +4439,9 @@ fn append_actual_scout_arm_pairs(
                 && pair["candidate"]["source_insight_event_id"].as_str()
                     == Some(source_insight_event_id.as_str())
                 && pair["sourceEventIds"].as_array().is_some_and(|events| {
-                    events.iter().any(|event| event.as_str() == Some(source_event_id.as_str()))
+                    events
+                        .iter()
+                        .any(|event| event.as_str() == Some(source_event_id.as_str()))
                 })
         }) {
             continue;
@@ -4634,8 +4671,7 @@ fn append_closed_trade_assignment_census(
     }
     let record_count = records.len();
     if identity_incomplete {
-        replay["structureActionAssignmentCensus"]["census_complete"] =
-            serde_json::json!(false);
+        replay["structureActionAssignmentCensus"]["census_complete"] = serde_json::json!(false);
         replay["structureActionAssignmentCensus"]["status"] = serde_json::json!("partial");
     }
     replay["structureActionAssignmentCensus"]["record_count"] = serde_json::json!(record_count);
@@ -4840,7 +4876,9 @@ fn join_actual_trade_lineage_to_scout_replay(
     observed_now_ms: u64,
 ) {
     append_actual_scout_arm_pairs(replay, actual_trades, observed_now_ms);
-    let Some(pairs) = replay["pairedObservations"].as_array_mut() else { return; };
+    let Some(pairs) = replay["pairedObservations"].as_array_mut() else {
+        return;
+    };
     for pair in pairs {
         let mut leg_joined = BTreeMap::<String, bool>::new();
         for leg_name in ["baseline", "candidate"] {
@@ -4898,7 +4936,10 @@ fn join_actual_trade_lineage_to_scout_replay(
                             lineage.source_event_id.as_deref() != Some(source_event_id)
                         })
                         || expected_insight_source_event_id.is_none_or(|insight_event_id| {
-                            evidence.actual_fill_disposition.evidence.as_ref()
+                            evidence
+                                .actual_fill_disposition
+                                .evidence
+                                .as_ref()
                                 .and_then(|slot| slot.get("scout_execution_assignment"))
                                 .and_then(|assignment| assignment.get("source_insight_event_id"))
                                 .and_then(serde_json::Value::as_str)
@@ -5674,6 +5715,15 @@ fn copy_structure_attribution(
     if let Some(disposition) = signal["structure_evidence_disposition"].as_str() {
         candidate["structure_evidence_disposition"] = serde_json::json!(disposition);
     }
+    if let Some(disposition) = signal["structure_evidence_disposition"].as_str() {
+        if crate::scout_replay::structure_observation_is_valid(
+            &signal["structure_observation"],
+            disposition,
+        ) {
+            candidate["structure_observation"] = signal["structure_observation"].clone();
+            candidate["structure_observation_disposition"] = serde_json::json!(disposition);
+        }
+    }
     if signal["structure_policy_reference"].is_object() {
         candidate["structure_policy_reference"] = signal["structure_policy_reference"].clone();
     }
@@ -6304,6 +6354,8 @@ mod tests {
             net_return_percent: 0.1,
             structure_policy_reference: None,
             structure_evidence_disposition: None,
+            structure_observation: None,
+            structure_observation_disposition: None,
         };
         let accepted = serde_json::json!({"accepted":true,"duplicate":false});
         assert!(ScoutCoordinator::should_schedule_source_replay(
@@ -6388,6 +6440,8 @@ mod tests {
             net_return_percent: 0.1,
             structure_policy_reference: None,
             structure_evidence_disposition: None,
+            structure_observation: None,
+            structure_observation_disposition: None,
         };
         let payload = serde_json::to_value(&event).unwrap();
         let result = coordinator
@@ -6625,6 +6679,8 @@ mod tests {
             net_return_percent: 0.1,
             structure_policy_reference: None,
             structure_evidence_disposition: None,
+            structure_observation: None,
+            structure_observation_disposition: None,
         };
         let feedback = coordinator
             .local_route(ScoutCoordinatorRouteCommand {
@@ -6773,6 +6829,77 @@ mod tests {
     }
 
     #[test]
+    fn learning_candidate_preserves_only_exact_structure_observation_lineage() {
+        let profile = active_profile();
+        let projection = serde_json::json!({
+            "catalogue_id":"REV-2BAR",
+            "detector_id":"REV-2BAR:v1",
+            "detector_version":"REV-2BAR:v1",
+            "variant_id":"default",
+            "parameters_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "opportunity_cluster_id":null,
+            "observed_at_ms":100,
+            "occurred_at_ms":80,
+            "detected_at_ms":90,
+            "confirmed_at_ms":95,
+            "expiry_at_ms":200,
+            "opportunity_identity_version":0,
+            "availability":"available",
+            "market_stream_status":"continuous",
+            "result":"match"
+        });
+        let observation = serde_json::json!({
+            "schema_version":"structure_observation:v1",
+            "catalogue_id":"REV-2BAR",
+            "detector_id":"REV-2BAR:v1",
+            "detector_version":"REV-2BAR:v1",
+            "variant_id":"default",
+            "parameters_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "opportunity_cluster_id":null,
+            "observed_at_ms":100,
+            "occurred_at_ms":80,
+            "detected_at_ms":90,
+            "confirmed_at_ms":95,
+            "expiry_at_ms":200,
+            "source_projection":projection
+        });
+        let signal = serde_json::json!({
+            "structure_observation":observation,
+            "structure_evidence_disposition":"incomplete"
+        });
+        let candidate = candidate_with_learning_lineage(
+            serde_json::json!({"direction":"bullish"}),
+            &profile,
+            &signal,
+        );
+        assert_eq!(
+            candidate["structure_observation"],
+            signal["structure_observation"]
+        );
+        assert_eq!(candidate["structure_evidence_disposition"], "incomplete");
+
+        let mut contradictory = signal;
+        contradictory["structure_observation"]["detector_version"] =
+            serde_json::json!("REV-3DRIVE:v1");
+        contradictory["structure_attribution"] = serde_json::json!({
+            "schema_version":"structure_attribution:v1",
+            "catalogue_id":"REV-SFP",
+            "detector_id":"REV-SFP:v1",
+            "detector_version":"REV-SFP:v1"
+        });
+        let rejected = candidate_with_learning_lineage(
+            serde_json::json!({"direction":"bullish"}),
+            &profile,
+            &contradictory,
+        );
+        assert!(rejected["structure_observation"].is_null());
+        // Rejection does not rewrite a separate source-issued disposition or
+        // overwrite any independently valid StructureAttribution.
+        assert_eq!(rejected["structure_evidence_disposition"], "incomplete");
+        assert_eq!(rejected["structure_attribution"]["catalogue_id"], "REV-SFP");
+    }
+
+    #[test]
     fn scout_worker_assignment_identity_changes_with_profile_version_and_horizon() {
         let id = |version, horizon| {
             scout_candidate_assignment_id(
@@ -6855,9 +6982,8 @@ mod tests {
             ("pivot_left".to_owned(), 2.0),
             ("pivot_right".to_owned(), 2.0),
         ]);
-        let sfp_parameters_sha256 = strategy::StructureAttribution::parameters_sha256_for(
-            &sfp_parameters,
-        );
+        let sfp_parameters_sha256 =
+            strategy::StructureAttribution::parameters_sha256_for(&sfp_parameters);
         let request = ScoutCandidateBatch {
             request_id: "stable-receipt-source".into(),
             mode: ScoutWorkMode::Evaluate,
@@ -6901,7 +7027,7 @@ mod tests {
                             "confirmed_at_ms":30,"expiry_at_ms":60,"confirmation_bars":1
                         }
                     }
-                })
+                }),
             ],
         };
         let local_canonical_hash = canonical_scout_candidate_batch_payload_hash(&request).unwrap();
@@ -7478,9 +7604,21 @@ mod tests {
         );
         assert!(scoped["walk_forward_evidence"][key].is_object());
         assert_eq!(scoped["structure_policies"].as_array().unwrap().len(), 1);
-        assert_eq!(scoped["structure_policies"][0]["policy_id"], "momentum-policy");
-        assert_eq!(scoped["structure_policy_assessments"].as_array().unwrap().len(), 1);
-        assert_eq!(scoped["structure_policy_assessments"][0]["evidence_run_id"], "momentum-run");
+        assert_eq!(
+            scoped["structure_policies"][0]["policy_id"],
+            "momentum-policy"
+        );
+        assert_eq!(
+            scoped["structure_policy_assessments"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            scoped["structure_policy_assessments"][0]["evidence_run_id"],
+            "momentum-run"
+        );
     }
 
     #[test]
@@ -7509,9 +7647,21 @@ mod tests {
         let merged = merge_profile_snapshots(Some(&previous), incoming);
         let policies = merged["structure_policies"].as_array().unwrap();
         assert_eq!(policies.len(), 2);
-        assert!(policies.iter().any(|policy| policy["policy_id"] == "new-momentum"));
-        assert!(policies.iter().any(|policy| policy["policy_id"] == "flow-policy"));
-        assert!(!policies.iter().any(|policy| policy["policy_id"] == "old-momentum"));
+        assert!(
+            policies
+                .iter()
+                .any(|policy| policy["policy_id"] == "new-momentum")
+        );
+        assert!(
+            policies
+                .iter()
+                .any(|policy| policy["policy_id"] == "flow-policy")
+        );
+        assert!(
+            !policies
+                .iter()
+                .any(|policy| policy["policy_id"] == "old-momentum")
+        );
         let assessments = merged["structure_policy_assessments"].as_array().unwrap();
         assert_eq!(assessments.len(), 1);
         assert_eq!(assessments[0]["evidence_run_id"], "flow-run");
@@ -7546,7 +7696,7 @@ mod tests {
                 "schemaVersion":1,
                 "cohorts":[{"profileId":"profile-1","profileVersion":3,"historyCoverage":"partial","costCoverage":"partial","searchFamilyCoverage":"unknown"}]
             },
-            "structureCatalogueCoverage":{"registry_count":52,"catalogue":[]},
+            "structureCatalogueCoverage":{"registry_count":55,"catalogue":[]},
             "structurePolicyAssessments":[{"profile_id":"profile-1","profile_version":3,"disposition":"incomplete"}],
             "structurePolicyAssessmentsTruncated":false
         });
@@ -7555,7 +7705,7 @@ mod tests {
         let run = &state.scout_replay_runs["scout-replay-v1-fnv1a64:test"];
         assert_eq!(run["configHash"], "fnv1a64:config");
         assert_eq!(run["datasetHash"], "fnv1a64:test");
-        assert_eq!(run["structureCatalogueCoverage"]["registry_count"], 52);
+        assert_eq!(run["structureCatalogueCoverage"]["registry_count"], 55);
         assert_eq!(
             run["structurePolicyAssessments"][0]["profile_id"],
             "profile-1"
@@ -8478,8 +8628,18 @@ mod tests {
         assert_eq!(profiles[0]["strategy"], "live-momentum");
         assert_eq!(profiles[0]["version"], 0);
         assert!(profiles[0]["parameters"].is_object());
-        assert!(snapshot["structure_policies"].as_array().unwrap().is_empty());
-        assert!(snapshot["structure_policy_assessments"].as_array().unwrap().is_empty());
+        assert!(
+            snapshot["structure_policies"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
+        assert!(
+            snapshot["structure_policy_assessments"]
+                .as_array()
+                .unwrap()
+                .is_empty()
+        );
         assert_eq!(snapshot["structure_policy_assessments_truncated"], false);
     }
 
@@ -9197,6 +9357,8 @@ mod tests {
                 net_return_percent: 0.1,
                 structure_policy_reference: None,
                 structure_evidence_disposition: None,
+                structure_observation: None,
+                structure_observation_disposition: None,
             };
             let accepted = crate::accept_learning_feedback(
                 axum::extract::State(coordinator.state.clone()),

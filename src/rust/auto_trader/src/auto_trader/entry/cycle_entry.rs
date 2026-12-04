@@ -498,7 +498,7 @@ async fn submit_cycle_signal(
         mid,
         market_cache_lookup_ms,
         market_http_fetch_ms,
-    } = match load_signal_market_snapshot(dashboard, now, signal).await {
+    } = match load_signal_market_snapshot(dashboard, now, signal, false).await {
         Ok(snapshot) => snapshot,
         Err(result) => return Ok(result),
     };
@@ -2903,6 +2903,7 @@ mod parallel_daily_cycle_tests {
             decision: strategy::LiveStrategyDecision::Reject,
             reason: None,
             walk_forward_evidence: None,
+            structure_evidence: None,
             signal,
             dated_carry_scan: None,
             dated_carry_candidate: None,

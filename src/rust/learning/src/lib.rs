@@ -927,6 +927,8 @@ mod evidence_request_tests {
             net_return_percent: 0.2,
             structure_policy_reference: None,
             structure_evidence_disposition: None,
+            structure_observation: None,
+            structure_observation_disposition: None,
         };
         let mut wrong_source = event.clone();
         if let FeedbackEvent::ScoutOutcome {
@@ -1765,6 +1767,11 @@ struct StrategyReplayJob {
     entry_policy: Option<String>,
     #[serde(default)]
     source: Option<String>,
+    /// Exact selected structure policy copied from immutable AutoTrader
+    /// trade-outcome lineage. This is separate from the parameter profile
+    /// recorded below and remains absent for legacy or baseline trades.
+    #[serde(default)]
+    structure_policy_reference: Option<strategy::StructurePolicyReference>,
     symbol: String,
     strategy: String,
     profile_id: String,
@@ -4354,6 +4361,8 @@ mod tests {
             net_return_percent: 0.1,
             structure_policy_reference: None,
             structure_evidence_disposition: None,
+            structure_observation: None,
+            structure_observation_disposition: None,
         };
         let accepted = json_request(
             app.clone(),
@@ -4398,6 +4407,8 @@ mod tests {
             net_return_percent: 0.1,
             structure_policy_reference: None,
             structure_evidence_disposition: None,
+            structure_observation: None,
+            structure_observation_disposition: None,
         };
         let rejected = json_request(
             app.clone(),
@@ -4657,6 +4668,8 @@ mod tests {
             net_return_percent: -0.25,
             structure_policy_reference: None,
             structure_evidence_disposition: None,
+            structure_observation: None,
+            structure_observation_disposition: None,
         };
 
         let first_app = router(path.clone()).unwrap();
@@ -4797,6 +4810,8 @@ mod tests {
             net_return_percent: -0.25,
             structure_policy_reference: None,
             structure_evidence_disposition: None,
+            structure_observation: None,
+            structure_observation_disposition: None,
         };
         let mut updated = baseline.clone();
         updated.accepted_events += 1;
@@ -5169,6 +5184,8 @@ mod tests {
                         net_return_percent: 0.02,
                         structure_policy_reference: None,
                         structure_evidence_disposition: None,
+                        structure_observation: None,
+                        structure_observation_disposition: None,
                     };
                     let response = json_request(
                         app.clone(),
@@ -5232,6 +5249,8 @@ mod tests {
                 net_return_percent: 0.02,
                 structure_policy_reference: None,
                 structure_evidence_disposition: None,
+                structure_observation: None,
+                structure_observation_disposition: None,
             };
             let response = json_request(
                 app.clone(),
@@ -5536,6 +5555,8 @@ mod tests {
             net_return_percent: 2.0,
             structure_policy_reference: None,
             structure_evidence_disposition: None,
+            structure_observation: None,
+            structure_observation_disposition: None,
         };
         let updated = update_profile(&profile, &[spec.clone()], &event).unwrap();
         assert_eq!(updated.parameters["threshold"], 0.9);
@@ -5614,6 +5635,8 @@ mod tests {
             net_return_percent: -1.0,
             structure_policy_reference: None,
             structure_evidence_disposition: None,
+            structure_observation: None,
+            structure_observation_disposition: None,
         };
 
         let updated = update_profile(&profile, &[spec], &event).unwrap();
@@ -5663,6 +5686,8 @@ mod tests {
             net_return_percent: 1.0,
             structure_policy_reference: None,
             structure_evidence_disposition: None,
+            structure_observation: None,
+            structure_observation_disposition: None,
         };
         let parts = event_parts(&scout);
         assert_eq!(

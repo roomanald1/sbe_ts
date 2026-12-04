@@ -63,6 +63,71 @@ pub fn observe_benchmark_order_ready(
     assert!(previous.is_none(), "duplicate benchmark decision observer");
 }
 
+/// A single durable group-commit observation. Stage values are batch-scoped;
+/// decision IDs identify membership only and do not imply per-row SQLite cost.
+#[cfg(feature = "benchmark-support")]
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct BenchmarkEntryIntentBatchTiming {
+    pub decision_ids: Vec<String>,
+    pub writer_lock_wait_ms: f64,
+    pub stage_timings_ms: BTreeMap<String, f64>,
+    pub committed: bool,
+}
+
+#[cfg(feature = "benchmark-support")]
+fn benchmark_entry_intent_batch_timings()
+-> &'static std::sync::Mutex<Vec<BenchmarkEntryIntentBatchTiming>> {
+    static TIMINGS: std::sync::OnceLock<std::sync::Mutex<Vec<BenchmarkEntryIntentBatchTiming>>> =
+        std::sync::OnceLock::new();
+    TIMINGS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+#[cfg(feature = "benchmark-support")]
+fn benchmark_entry_intent_batch_timing_enabled()
+-> &'static std::sync::atomic::AtomicBool {
+    static ENABLED: std::sync::OnceLock<std::sync::atomic::AtomicBool> =
+        std::sync::OnceLock::new();
+    ENABLED.get_or_init(|| std::sync::atomic::AtomicBool::new(false))
+}
+
+#[cfg(feature = "benchmark-support")]
+fn begin_benchmark_entry_intent_batch_timing_capture() {
+    let _ = take_benchmark_entry_intent_batch_timings();
+    benchmark_entry_intent_batch_timing_enabled().store(true, Ordering::Release);
+}
+
+#[cfg(feature = "benchmark-support")]
+pub(super) fn record_benchmark_entry_intent_batch_timing(timing: BenchmarkEntryIntentBatchTiming) {
+    if !benchmark_entry_intent_batch_timing_enabled().load(Ordering::Acquire) {
+        return;
+    }
+    benchmark_entry_intent_batch_timings()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .push(timing);
+}
+
+#[cfg(feature = "benchmark-support")]
+fn take_benchmark_entry_intent_batch_timings() -> Vec<BenchmarkEntryIntentBatchTiming> {
+    benchmark_entry_intent_batch_timing_enabled().store(false, Ordering::Release);
+    std::mem::take(
+        &mut *benchmark_entry_intent_batch_timings()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()),
+    )
+}
+
+#[cfg(feature = "benchmark-support")]
+#[derive(Clone, Debug, serde::Serialize)]
+pub struct BenchmarkEntryIntentDecisionCorrelation {
+    pub decision_id: String,
+    pub event_latency_ms: f64,
+    pub batch_decision_ids: Vec<String>,
+    pub writer_lock_wait_ms: f64,
+    pub batch_stage_timings_ms: BTreeMap<String, f64>,
+    pub stage_scope: &'static str,
+}
+
 #[cfg(feature = "benchmark-support")]
 pub(super) fn remove_benchmark_order_ready_observer(event_id: &str) {
     benchmark_order_ready_observers()
@@ -422,6 +487,7 @@ impl CorrelatedMarketOrderReadySession {
             decision,
             reason,
             walk_forward_evidence: None,
+            structure_evidence: None,
             signal: signal.clone(),
             dated_carry_scan: None,
             dated_carry_candidate: None,
@@ -798,6 +864,8 @@ pub struct ProductionPathBenchmarkMeasurements {
     pub queue_wait: Option<BenchmarkLatencyDistribution>,
     pub cycle_lock_wait: Option<BenchmarkLatencyDistribution>,
     pub auxiliary_timings: BTreeMap<String, BenchmarkLatencyDistribution>,
+    #[cfg(feature = "benchmark-support")]
+    pub entry_intent_decision_correlations: Vec<BenchmarkEntryIntentDecisionCorrelation>,
     pub dropped_telemetry_events: usize,
     pub concurrent_events: Option<usize>,
     pub distinct_symbols: Option<usize>,
@@ -915,6 +983,8 @@ where
         queue_wait: None,
         cycle_lock_wait: None,
         auxiliary_timings: BTreeMap::new(),
+        #[cfg(feature = "benchmark-support")]
+        entry_intent_decision_correlations: Vec::new(),
         dropped_telemetry_events: 0,
         concurrent_events: None,
         distinct_symbols: None,
@@ -986,6 +1056,10 @@ pub struct AutoTraderPerformanceEvidence {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub burst_throughput_events_per_second: Option<f64>,
     pub measurements: std::collections::BTreeMap<String, BenchmarkLatencyDistribution>,
+    /// Exact event-to-decision joins with group-commit stages. Stage values
+    /// are shared batch measurements, not per-decision write durations.
+    #[cfg(feature = "benchmark-support")]
+    pub entry_intent_decision_correlations: Vec<BenchmarkEntryIntentDecisionCorrelation>,
     /// Boundaries that this AutoTrader executable cannot measure. In
     /// particular, raw market ingress and its upstream feature evaluation
     /// belong to Insights, not this process.
@@ -1126,6 +1200,8 @@ fn production_path_measurements(
         cycle_lock_wait: (!cycle_lock_wait_samples_ms.is_empty())
             .then(|| BenchmarkLatencyDistribution::from_samples_ms(cycle_lock_wait_samples_ms)),
         auxiliary_timings: BTreeMap::new(),
+        #[cfg(feature = "benchmark-support")]
+        entry_intent_decision_correlations: Vec::new(),
         dropped_telemetry_events,
         concurrent_events,
         distinct_symbols,
@@ -1275,6 +1351,8 @@ where
     F: FnMut(usize) -> String,
 {
     use std::time::Instant;
+    #[cfg(feature = "benchmark-support")]
+    begin_benchmark_entry_intent_batch_timing_capture();
     assert!(
         event_count >= 128,
         "cross-symbol burst requires at least 128 events"
@@ -1345,7 +1423,7 @@ where
     let mut eligibility_diagnostics_observed_events = 0;
     let mut eligibility_diagnostics_missing_events = 0;
     let mut submitted_order_events = 0;
-    let mut pending_decision_ids = Vec::new();
+    let mut pending_decision_latencies = Vec::new();
     while let Some(result) = tasks.join_next().await {
         match result {
             Ok((latency_ms, queue_wait_ms, successful, eligible_candidates, decision_id)) => {
@@ -1361,7 +1439,7 @@ where
                 }
                 if let Some(decision_id) = decision_id {
                     submitted_order_events += 1;
-                    pending_decision_ids.push(decision_id);
+                    pending_decision_latencies.push((decision_id, latency_ms));
                 }
             }
             Err(_) => {
@@ -1374,10 +1452,10 @@ where
     }
     let measured_elapsed = workload_started.elapsed();
 
-    let mut submit_ready_samples_ms = Vec::with_capacity(pending_decision_ids.len());
-    let mut transport_samples_ms = Vec::with_capacity(pending_decision_ids.len());
+    let mut submit_ready_samples_ms = Vec::with_capacity(pending_decision_latencies.len());
+    let mut transport_samples_ms = Vec::with_capacity(pending_decision_latencies.len());
     for (local_ms, transport_ms) in
-        wait_for_shared_state_order_timings(&state, pending_decision_ids.len()).await
+        wait_for_shared_state_order_timings(&state, pending_decision_latencies.len()).await
     {
         submit_ready_samples_ms.push(local_ms);
         transport_samples_ms.push(transport_ms);
@@ -1413,6 +1491,48 @@ where
         max_concurrency,
         dispatch_interval.map(|interval| interval.as_millis() as u64),
     );
+    #[cfg(feature = "benchmark-support")]
+    {
+        let event_latency_by_decision = pending_decision_latencies
+            .into_iter()
+            .collect::<BTreeMap<_, _>>();
+        assert_eq!(
+            event_latency_by_decision.len(),
+            measurements.submitted_order_events,
+            "each submitted event must carry one unique production decision ID"
+        );
+        let batches = take_benchmark_entry_intent_batch_timings();
+        let mut correlations = Vec::with_capacity(event_latency_by_decision.len());
+        let mut observed_decisions = BTreeSet::new();
+        for batch in batches {
+            if !batch.committed {
+                continue;
+            }
+            for decision_id in &batch.decision_ids {
+                if let Some(event_latency_ms) = event_latency_by_decision.get(decision_id) {
+                    assert!(
+                        observed_decisions.insert(decision_id.clone()),
+                        "decision must appear in exactly one committed intent batch: {decision_id}"
+                    );
+                    correlations.push(BenchmarkEntryIntentDecisionCorrelation {
+                        decision_id: decision_id.clone(),
+                        event_latency_ms: *event_latency_ms,
+                        batch_decision_ids: batch.decision_ids.clone(),
+                        writer_lock_wait_ms: batch.writer_lock_wait_ms,
+                        batch_stage_timings_ms: batch.stage_timings_ms.clone(),
+                        stage_scope: "shared_group_commit_batch_not_per_decision",
+                    });
+                }
+            }
+        }
+        assert_eq!(
+            observed_decisions,
+            event_latency_by_decision.keys().cloned().collect(),
+            "every submitted event decision must join to its exact durable entry-intent batch"
+        );
+        correlations.sort_by(|left, right| left.decision_id.cmp(&right.decision_id));
+        measurements.entry_intent_decision_correlations = correlations;
+    }
     collect_shared_state_timings(&state, &mut measurements);
     measurements
 }
@@ -2137,6 +2257,10 @@ impl AutoTraderPerformanceEvidence {
                     count as f64 * 1_000.0 / measurements.elapsed_ms,
                 )),
             measurements: distributions,
+            #[cfg(feature = "benchmark-support")]
+            entry_intent_decision_correlations: measurements
+                .entry_intent_decision_correlations
+                .clone(),
             unsupported_boundaries: AUTOTRADER_UNSUPPORTED_PERFORMANCE_BOUNDARIES
                 .iter()
                 .map(|boundary| (*boundary).to_owned())
@@ -2488,6 +2612,32 @@ mod benchmark_measurement_tests {
                 }
             }
             if record.workload_id.contains("multithread-sustained") {
+                #[cfg(feature = "benchmark-support")]
+                {
+                    assert_eq!(
+                        record.entry_intent_decision_correlations.len(),
+                        record.submitted_order_events,
+                        "sustained ingress must correlate every submitted event with its committed batch"
+                    );
+                    for correlation in &record.entry_intent_decision_correlations {
+                        assert!(
+                            correlation
+                                .batch_decision_ids
+                                .contains(&correlation.decision_id)
+                        );
+                        assert_eq!(
+                            correlation.stage_scope,
+                            "shared_group_commit_batch_not_per_decision"
+                        );
+                        assert!(correlation.event_latency_ms.is_finite());
+                        assert!(correlation.writer_lock_wait_ms.is_finite());
+                        assert!(
+                            correlation
+                                .batch_stage_timings_ms
+                                .contains_key("entry_intent_durable_commit")
+                        );
+                    }
+                }
                 // Persistence sub-stages must retain their own sample counts;
                 // none may be synthesized from the order/event population.
                 for stage in [

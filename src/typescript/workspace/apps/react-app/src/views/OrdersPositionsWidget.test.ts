@@ -9,6 +9,7 @@ import type { OrdersPositionsState } from '../models/OrdersPositionsWidgetModel'
 import {
   projectOpenPositionBreakevenMove,
   projectOpenPositionPnlMarkers,
+  projectPositionStructureOverlay,
   projectScoutOutcomes,
 } from '../models/OrdersPositionsWidgetModel';
 
@@ -82,6 +83,7 @@ function position(
     symbol: 'BTC-USDT',
     side: 'buy',
     openedAt: 1_000,
+    decisionAt: 1_000,
     quantity: 1,
     signedQuantity: 1,
     entryPrice: 100,
@@ -110,7 +112,7 @@ function render(
 }
 
 describe('OrdersPositionsPanel compact operator redesign', () => {
-  it('labels persisted structure markers as decision-time with lifecycle and hindsight unknown', () => {
+  it('labels persisted structure markers with decision-time lifecycle and hindsight provenance', () => {
     const html = renderToStaticMarkup(
       createElement(ClosedExcursionPath, {
         path: {
@@ -124,20 +126,231 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
         },
         structureOverlay: {
           status: 'known',
-          lifecycle: 'unknown',
+          lifecycle: 'confirmed',
           hindsight: 'not_provided',
           basis: 'decision_time',
           policyReferenceStatus: 'known',
-          attribution: { detectorId: 'REV-SFP:v1' },
+          geometryStatus: 'complete',
+          direction: 'bearish',
+          timeframe: '1m',
+          attribution: {
+            schemaVersion: 'structure_attribution:v1',
+            catalogueId: 'REV-SFP',
+            detectorId: 'REV-SFP:v1',
+            detectorVersion: 'REV-SFP:v1',
+            variantId: 'sweep-reclaim',
+            parametersSha256: `sha256:${'a'.repeat(64)}`,
+            opportunityClusterId: 'cluster-9',
+          },
           policyReference: { policyId: 'policy-1', policyVersion: 3 },
-          points: [{ timestamp: 900, price: 95, role: 'sweep-extreme' }],
+          points: [
+            { timestamp: 900, price: 95, role: 'sweep extreme' },
+            { timestamp: 950, price: 90, role: 'target' },
+          ],
+          decisionAtMs: 1_000,
           occurrenceTimeMs: 900,
+          confirmedAtMs: 950,
+          expiryAtMs: 2_000,
         },
       }),
     );
-    assert.match(html, /Decision-time REV-SFP:v1 geometry/);
-    assert.match(html, /lifecycle unknown, hindsight not_provided/);
+    assert.match(
+      html,
+      /Structure evidence known; bearish \/ 1m; geometry complete at decision time/,
+    );
+    assert.match(html, /setup provenance, not a fill/);
+    assert.match(html, /Lifecycle confirmed, hindsight not_provided/);
     assert.match(html, /Policy policy-1 v3 \(known\)/);
+    assert.match(html, /Catalogue REV-SFP/);
+    assert.match(html, /detector version REV-SFP:v1/);
+    assert.match(html, /variant sweep-reclaim/);
+    assert.match(html, /opportunity cluster-9/);
+    assert.match(html, /parameters SHA-256 sha256:a{64}/);
+    assert.match(html, /Occurred 1970-01-01T00:00:00.900Z/);
+    assert.match(html, /detected unavailable/);
+    assert.match(html, /confirmed 1970-01-01T00:00:00.950Z/);
+    assert.match(html, /expiry 1970-01-01T00:00:02.000Z/);
+    assert.match(html, /decision 1970-01-01T00:00:01.000Z/);
+  });
+
+  it('renders missing structure provenance as unavailable without drawing geometry', () => {
+    const html = renderToStaticMarkup(
+      createElement(ClosedExcursionPath, {
+        path: {
+          entryPrice: 100,
+          entryTimestampMs: 1_000,
+          exitTimestampMs: 2_000,
+          exitPrice: 101,
+          direction: 1,
+          quotes: [
+            { timestamp: 1_000, bid: 100, ask: 100.1 },
+            { timestamp: 2_000, bid: 101, ask: 101.1 },
+          ],
+        },
+        structureOverlay: {
+          status: 'unknown',
+          lifecycle: 'unknown',
+          hindsight: 'not_provided',
+          basis: 'decision_time',
+          policyReferenceStatus: 'unknown',
+          geometryStatus: 'unavailable',
+          points: [],
+        },
+      }),
+    );
+    assert.match(
+      html,
+      /Structure evidence unknown; direction unavailable \/ timeframe unavailable; geometry unavailable at decision time/,
+    );
+    assert.match(html, /Structure attribution is partial or unavailable/);
+    assert.doesNotMatch(html, /causal pivot points shown/);
+    assert.doesNotMatch(html, /invalidation anchor|pivot \d+|sweep extreme/);
+  });
+
+  it('projects only pivots confirmed by entry and marks expired source geometry stale', () => {
+    const sourced = position({
+      openedAt: 1_000,
+      structureAttribution: {
+        schemaVersion: 'structure_attribution:v1',
+        catalogueId: 'CLASS-DOUBLE',
+        detectorId: 'CLASS-DOUBLE:v1',
+        detectorVersion: 'CLASS-DOUBLE:v1',
+        variantId: 'default',
+        parametersSha256: `sha256:${'a'.repeat(64)}`,
+        opportunityClusterId: 'op1-0123456789abcdef0123456789abcdef',
+        armRole: 'context',
+        context: {
+          timeframe: '60000ms',
+          direction: 'bearish',
+          occurred_at_ms: 100,
+          detected_at_ms: 700,
+          confirmed_at_ms: 950,
+          expiry_at_ms: 2_000,
+          target_level: 80,
+          structure_pattern_geometry: {
+            detector_id: 'CLASS-DOUBLE:v1',
+            observed_at_ms: 950,
+            pivots: [
+              [100, 90],
+              [200, 95],
+              [300, 88],
+              [400, 96],
+            ],
+            pivot_detection_at_ms: [500, 600, 700, 800],
+            pivot_confirmation_at_ms: [600, 650, 750, 850],
+            invalidation_anchor_index: 3,
+            invalidation_level: 96,
+            target_level: 80,
+            occurred_at_ms: 100,
+            detected_at_ms: 700,
+            confirmed_at_ms: 950,
+            expiry_at_ms: 2_000,
+          },
+        },
+      },
+    });
+    const overlay = projectPositionStructureOverlay(sourced);
+    assert.equal(overlay?.status, 'known');
+    assert.equal(overlay?.basis, 'decision_time');
+    assert.equal(overlay?.geometryStatus, 'complete');
+    assert.deepEqual(
+      overlay?.points.map(({ role }) => role),
+      [
+        'pivot 1',
+        'pivot 2',
+        'pivot 3',
+        'invalidation anchor',
+        'invalidation level',
+        'target',
+      ],
+    );
+    assert.equal(overlay?.points[3].timestamp, 400);
+    assert.equal(overlay?.confirmedAtMs, 950);
+    assert.equal(overlay?.direction, 'bearish');
+    assert.equal(overlay?.timeframe, '60000ms');
+    assert.equal(overlay?.hindsight, 'not_provided');
+
+    const laterFormation = projectPositionStructureOverlay({
+      ...sourced,
+      structureAttribution: {
+        ...sourced.structureAttribution!,
+        context: {
+          ...sourced.structureAttribution!.context!,
+          confirmed_at_ms: 1_100,
+          structure_pattern_geometry: {
+            ...sourced.structureAttribution!.context!
+              .structure_pattern_geometry!,
+            confirmed_at_ms: 1_100,
+          },
+        },
+      },
+    });
+    assert.equal(laterFormation?.status, 'unknown');
+    assert.equal(laterFormation?.geometryStatus, 'unavailable');
+    assert.deepEqual(laterFormation?.points, []);
+
+    const stale = projectPositionStructureOverlay({
+      ...sourced,
+      structureAttribution: {
+        ...sourced.structureAttribution!,
+        context: {
+          ...sourced.structureAttribution!.context!,
+          expiry_at_ms: 999,
+          structure_pattern_geometry: {
+            ...sourced.structureAttribution!.context!
+              .structure_pattern_geometry!,
+            expiry_at_ms: 999,
+          },
+        },
+      },
+    });
+    assert.equal(stale?.status, 'stale');
+    assert.equal(stale?.geometryStatus, 'unavailable');
+    assert.deepEqual(stale?.points, []);
+
+    const unknown = projectPositionStructureOverlay(position());
+    assert.equal(unknown?.status, 'unknown');
+    assert.equal(unknown?.geometryStatus, 'unavailable');
+    assert.deepEqual(unknown?.points, []);
+  });
+
+  it('hides confirmation after decision but before first fill and fails closed without decision time', () => {
+    const sourced = position({
+      decisionAt: 1_000,
+      openedAt: 1_200,
+      structureAttribution: {
+        schemaVersion: 'structure_attribution:v1',
+        catalogueId: 'REV-SFP',
+        detectorId: 'REV-SFP:v1',
+        detectorVersion: 'REV-SFP:v1',
+        variantId: 'sweep-reclaim',
+        parametersSha256: `sha256:${'a'.repeat(64)}`,
+        opportunityClusterId: 'cluster-9',
+        armRole: 'primary',
+        context: {
+          occurred_at_ms: 900,
+          confirmed_at_ms: 1_100,
+          direction: 'bullish',
+          timeframe: '1m',
+          structure_pattern_geometry: {
+            pivots: [[950, 90]],
+            pivot_detection_at_ms: [1_050],
+            pivot_confirmation_at_ms: [1_100],
+            confirmed_at_ms: 1_100,
+          },
+        },
+      },
+    });
+    const overlay = projectPositionStructureOverlay(sourced);
+    assert.equal(overlay?.status, 'unknown');
+    assert.equal(overlay?.geometryStatus, 'unavailable');
+    assert.deepEqual(overlay?.points, []);
+    const missingDecision = projectPositionStructureOverlay(
+      position({ ...sourced, decisionAt: undefined }),
+    );
+    assert.equal(missingDecision?.status, 'unknown');
+    assert.equal(missingDecision?.geometryStatus, 'unavailable');
+    assert.deepEqual(missingDecision?.points, []);
   });
 
   it('keeps the panel body as the only table scrollport so expanded details preserve sticky headers', () => {

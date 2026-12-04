@@ -2026,6 +2026,17 @@ fn scout_outcome_from_markout(
                 .as_str()
                 .map(str::to_owned)
         });
+    // Keep the source-issued catalogue observation opaque and distinct from
+    // the policy-attribution evidence disposition above. It is intentionally
+    // not inferred from attribution or other markout data.
+    let structure_observation = instance
+        .get("structure_observation")
+        .filter(|value| !value.is_null())
+        .cloned();
+    let structure_observation_disposition = instance
+        .get("structure_observation_disposition")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_owned);
     if !notional.is_finite() || notional <= 0.0 {
         return None;
     }
@@ -2052,6 +2063,8 @@ fn scout_outcome_from_markout(
         structure_attribution,
         structure_policy_reference,
         structure_evidence_disposition,
+        structure_observation,
+        structure_observation_disposition,
         executable_arm_evidence: markout.executable_arm_evidence.clone(),
         strategy_parameters: serde_json::from_value(instance["strategy_parameters"].clone())
             .unwrap_or_default(),
@@ -2443,6 +2456,8 @@ fn apply_scout_lifecycle_observation_with_changes(
                 structure_attribution: None,
                 structure_policy_reference: None,
                 structure_evidence_disposition: None,
+                structure_observation: None,
+                structure_observation_disposition: None,
                 executable_arm_evidence: None,
                 profile_id: strategies::profile_id(
                     &probe.profile_symbol,
@@ -2481,6 +2496,8 @@ fn apply_scout_lifecycle_observation_with_changes(
                 structure_attribution: None,
                 structure_policy_reference: None,
                 structure_evidence_disposition: None,
+                structure_observation: None,
+                structure_observation_disposition: None,
                 executable_arm_evidence: None,
                 strategy_parameters: tested_profile,
                 exit_scenario: "strategy".into(),
@@ -2901,6 +2918,7 @@ fn rev_sfp_execution_assignments(
             stop_anchor: "sweep_extreme_plus_atr_buffer".to_owned(),
             stop_buffer_atr,
             target_anchor: target_anchor.to_owned(),
+            pattern_boundary: None,
             trailing_activation_percent: trailing.map(|pair| pair.0),
             trailing_distance_percent: trailing.map(|pair| pair.1),
         };
@@ -4114,6 +4132,8 @@ impl ScoutSample {
             source_profile_version: None,
             horizon_seconds: None,
             structure_attribution: self.structure_attribution,
+            structure_observation: None,
+            structure_observation_disposition: None,
             structure_policy_reference: self.structure_policy_reference,
             structure_evidence_disposition,
             executable_arm_evidence: None,
@@ -4383,6 +4403,21 @@ async fn generate_live_candidates(
                             candidate["structure_evidence_disposition"] =
                                 serde_json::json!(disposition);
                         }
+                    }
+                    // These fields are source-issued Learning evidence. Copy
+                    // them verbatim; neither attribution nor policy evidence
+                    // is a substitute for an observation.
+                    if let Some(observation) = source
+                        .get("structure_observation")
+                        .filter(|value| !value.is_null())
+                    {
+                        candidate["structure_observation"] = observation.clone();
+                    }
+                    if let Some(disposition) = source
+                        .get("structure_observation_disposition")
+                        .filter(|value| !value.is_null())
+                    {
+                        candidate["structure_observation_disposition"] = disposition.clone();
                     }
                     if let Some(reference) = &structure_policy_reference {
                         candidate["structure_policy_reference"] =
@@ -4934,6 +4969,11 @@ fn compact_scout_instance(instance: &serde_json::Value) -> serde_json::Value {
     const FIELDS: &[&str] = &[
         "decision_id",
         "source_insight_event_id",
+        "structure_attribution",
+        "structure_policy_reference",
+        "structure_evidence_disposition",
+        "structure_observation",
+        "structure_observation_disposition",
         "source_learning_profile_id",
         "source_learning_profile_version",
         "symbol",
@@ -4965,6 +5005,7 @@ fn compact_scout_instance(instance: &serde_json::Value) -> serde_json::Value {
         "scout_comparison_parameter_key",
         "scout_comparison_parameter_value",
         "scout_comparison_parameter_profile_symbol",
+        "scout_execution_assignment_receipts",
         "strategy_parameters",
         "strategy_parameter_specs",
         "stop_loss_percent",
@@ -5471,6 +5512,8 @@ mod strategy_walk_forward_tests {
             structure_attribution: None,
             structure_policy_reference: None,
             structure_evidence_disposition: None,
+            structure_observation: None,
+            structure_observation_disposition: None,
             executable_arm_evidence: None,
             strategy_parameters: profile,
             exit_scenario: "strategy".into(),
@@ -5561,12 +5604,71 @@ mod strategy_walk_forward_tests {
             now,
             0.25,
         );
+        let source_observation = serde_json::json!({
+            "schema_version":"structure_observation:v1",
+            "catalogue_id":"REV-2BAR",
+            "detector_id":"REV-2BAR:v1",
+            "detector_version":"REV-2BAR:v1",
+            "variant_id":"default",
+            "parameters_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "opportunity_cluster_id":null,
+            "observed_at_ms":100,
+            "occurred_at_ms":80,
+            "detected_at_ms":90,
+            "confirmed_at_ms":95,
+            "expiry_at_ms":200,
+            "source_projection":{
+                "catalogue_id":"REV-2BAR",
+                "detector_id":"REV-2BAR:v1",
+                "detector_version":"REV-2BAR:v1",
+                "variant_id":"default",
+                "parameters_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "opportunity_cluster_id":null,
+                "observed_at_ms":100,
+                "occurred_at_ms":80,
+                "detected_at_ms":90,
+                "confirmed_at_ms":95,
+                "expiry_at_ms":200,
+                "opportunity_identity_version":0,
+                "availability":"available",
+                "market_stream_status":"continuous",
+                "result":"match"
+            }
+        });
+        let mut request = request;
+        request.structure_observation = Some(source_observation.clone());
+        request.structure_observation_disposition = Some("incomplete".into());
         receive_scout_outcome(State(first), Json(request.clone()))
             .await
             .unwrap();
 
         let restarted_state = load_scout_state(&path).unwrap();
         assert_eq!(restarted_state.outcomes.len(), 1);
+        let restored = restarted_state.outcomes.values().next().unwrap();
+        assert_eq!(
+            restored.structure_observation,
+            Some(source_observation.clone())
+        );
+        assert_eq!(
+            restored.structure_observation_disposition.as_deref(),
+            Some("incomplete")
+        );
+        let Some(ScoutOutboxItem::Learning(FeedbackEvent::ScoutOutcome {
+            structure_observation,
+            structure_observation_disposition,
+            ..
+        })) = restarted_state
+            .outbox
+            .iter()
+            .find(|item| matches!(item, ScoutOutboxItem::Learning(_)))
+        else {
+            panic!("strategy restart must retain the typed Learning outcome receipt");
+        };
+        assert_eq!(structure_observation, &Some(source_observation));
+        assert_eq!(
+            structure_observation_disposition.as_deref(),
+            Some("incomplete")
+        );
         assert!(restarted_state.seen.is_empty());
         assert!(
             scout_record_exists(&path, "seen", &scout_outcome_idempotency_key(&request)).unwrap()
@@ -6780,6 +6882,38 @@ mod scout_markout_instance_tests {
             "source_insight_event_id":"insights-event:lineage-1",
             "source_learning_profile_id":"active-profile-7",
             "source_learning_profile_version":7,
+            "structure_observation":{
+                "schema_version":"structure_observation:v1",
+                "catalogue_id":"REV-2BAR",
+                "detector_id":"REV-2BAR:v1",
+                "detector_version":"REV-2BAR:v1",
+                "variant_id":"default",
+                "parameters_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "opportunity_cluster_id":null,
+                "observed_at_ms":100,
+                "occurred_at_ms":80,
+                "detected_at_ms":90,
+                "confirmed_at_ms":95,
+                "expiry_at_ms":200,
+                "source_projection":{
+                    "catalogue_id":"REV-2BAR",
+                    "detector_id":"REV-2BAR:v1",
+                    "detector_version":"REV-2BAR:v1",
+                    "variant_id":"default",
+                    "parameters_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                    "opportunity_cluster_id":null,
+                    "observed_at_ms":100,
+                    "occurred_at_ms":80,
+                    "detected_at_ms":90,
+                    "confirmed_at_ms":95,
+                    "expiry_at_ms":200,
+                    "opportunity_identity_version":0,
+                    "availability":"available",
+                    "market_stream_status":"continuous",
+                    "result":"match"
+                }
+            },
+            "structure_observation_disposition":"incomplete",
             "strategy_parameters":{
                 "minimum_momentum_trend":0.006,
                 "minimum_momentum_range":0.005,
@@ -6837,6 +6971,14 @@ mod scout_markout_instance_tests {
         assert_eq!(
             outcome.source_insight_event_id.as_deref(),
             Some("insights-event:lineage-1")
+        );
+        assert_eq!(
+            outcome.structure_observation.as_ref().unwrap()["source_projection"]["detector_id"],
+            "REV-2BAR:v1"
+        );
+        assert_eq!(
+            outcome.structure_observation_disposition.as_deref(),
+            Some("incomplete")
         );
         assert_eq!(
             outcome.source_profile_id.as_deref(),
@@ -7243,6 +7385,7 @@ mod scout_markout_instance_tests {
                 countertrend_close_at_ms: None,
                 scout_arm_evidence: None,
                 structure_geometry: None,
+                structure_pattern_geometry: None,
             }),
         };
         let instance = serde_json::json!({

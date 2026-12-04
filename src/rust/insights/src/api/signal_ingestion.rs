@@ -536,6 +536,8 @@ fn strategy_signal_from_snapshot(
                 occurred_at_ms: value.occurred_at_ms,
                 detected_at_ms: value.detected_at_ms,
                 confirmed_at_ms: value.confirmed_at_ms,
+                invalidated_at_ms: value.invalidated_at_ms,
+                expired_at_ms: value.expired_at_ms,
                 expiry_at_ms: value.expiry_at_ms,
                 confirmation_bars: value.confirmation_bars,
                 geometry: value.geometry.as_ref().map(|geometry| {
@@ -544,6 +546,25 @@ fn strategy_signal_from_snapshot(
                         point2: geometry.point2,
                         point3: geometry.point3,
                         invalidation_level: geometry.invalidation_level,
+                        pivots: geometry.pivots.clone(),
+                    }
+                }),
+                pattern_geometry: value.pattern_geometry.as_ref().map(|geometry| {
+                    strategy::StructurePatternGeometry {
+                        detector_id: geometry.detector_id.clone(),
+                        observed_at_ms: geometry.observed_at_ms,
+                        pivots: geometry.pivots.clone(),
+                        pivot_detection_at_ms: geometry.pivot_detection_at_ms.clone(),
+                        pivot_confirmation_at_ms: geometry.pivot_confirmation_at_ms.clone(),
+                        invalidation_anchor_index: geometry.invalidation_anchor_index,
+                        invalidation_level: geometry.invalidation_level,
+                        target_level: geometry.target_level,
+                        occurred_at_ms: geometry.occurred_at_ms,
+                        detected_at_ms: geometry.detected_at_ms,
+                        confirmed_at_ms: geometry.confirmed_at_ms,
+                        invalidated_at_ms: geometry.invalidated_at_ms,
+                        expired_at_ms: geometry.expired_at_ms,
+                        expiry_at_ms: geometry.expiry_at_ms,
                     }
                 }),
                 opportunity_cluster_id: value.opportunity_cluster_id.clone(),
@@ -594,6 +615,24 @@ fn strategy_signal_from_snapshot(
                 trend_swing_occurrence_at_ms: value.trend_swing_occurrence_at_ms,
                 trend_swing_confirmation_at_ms: value.trend_swing_confirmation_at_ms,
                 countertrend_close_at_ms: value.countertrend_close_at_ms,
+                lifecycle_state: value.lifecycle_state.clone(),
+                cup_geometry: value.cup_geometry.as_ref().map(|geometry| {
+                    strategy::StructureCupGeometry {
+                        pivots: geometry.pivots.clone(),
+                        pivot_detection_at_ms: geometry.pivot_detection_at_ms.clone(),
+                        pivot_confirmation_at_ms: geometry.pivot_confirmation_at_ms.clone(),
+                        rim_level: geometry.rim_level,
+                        base_level: geometry.base_level,
+                        invalidation_level: geometry.invalidation_level,
+                        target_level: geometry.target_level,
+                        occurred_at_ms: geometry.occurred_at_ms,
+                        detected_at_ms: geometry.detected_at_ms,
+                        confirmed_at_ms: geometry.confirmed_at_ms,
+                        invalidated_at_ms: geometry.invalidated_at_ms,
+                        expired_at_ms: geometry.expired_at_ms,
+                        expiry_at_ms: geometry.expiry_at_ms,
+                    }
+                }),
                 opportunity_cluster_id: value.opportunity_cluster_id.clone(),
                 catalogue_id: value.catalogue_id.clone(),
                 opportunity_identity_version: value.opportunity_identity_version,
@@ -669,7 +708,13 @@ async fn ingest_signal_event(
         .unwrap_or(0.0);
     let mut scout_markouts = Vec::<(String, SignalEvaluation, bool, Option<String>)>::new();
     let mut path_samples = Vec::new();
-    let (mut snapshot, mut records, identity_checkpoint) = {
+    let (
+        mut snapshot,
+        mut records,
+        identity_checkpoint,
+        closed_candle_checkpoint,
+        model_checkpoint,
+    ) = {
         let event_timestamp = match &request.event {
             SignalFeedEvent::Price { timestamp, .. }
             | SignalFeedEvent::Trade { timestamp, .. }
@@ -688,28 +733,26 @@ async fn ingest_signal_event(
             .contains_key(&request.symbol)
         {
             let restored = if let Some(store) = runtime.signal_store.as_ref() {
-                match store
-                    .load_structure_identity_checkpoint(&request.symbol)
-                    .await
-                {
+                match store.load_structure_checkpoint(&request.symbol).await {
                     Ok(checkpoint) => checkpoint,
                     Err(error) => {
                         crate::service_log!(
                             "ERROR",
-                            "Could not restore structure occurrence identities: symbol={} error={}",
+                            "Could not restore structure model checkpoint: symbol={} error={}",
                             request.symbol,
                             error
                         );
-                        None
+                        RestorableStructureCheckpoint::default()
                     }
                 }
             } else {
-                None
+                RestorableStructureCheckpoint::default()
             };
-            engine.restore_structure_identity_checkpoint(request.symbol.clone(), restored.clone());
+            let acknowledged_identity = restored.identity.clone();
+            engine.restore_structure_checkpoint(&request.symbol, restored);
             runtime
                 .structure_identity_checkpoint_acks
-                .insert(request.symbol.clone(), restored);
+                .insert(request.symbol.clone(), acknowledged_identity);
             runtime
                 .structure_identity_checkpoint_loaded
                 .insert(request.symbol.clone(), ());
@@ -1022,18 +1065,62 @@ async fn ingest_signal_event(
             }
         };
         let identity_checkpoint = engine.structure_identity_checkpoint(&request.symbol);
-        (snapshot, records, identity_checkpoint)
+        let closed_candle_checkpoint =
+            engine.take_structure_closed_candle_checkpoint(&request.symbol);
+        let model_checkpoint = closed_candle_checkpoint
+            .as_ref()
+            .and_then(|_| engine.structure_model_checkpoint(&request.symbol));
+        (
+            snapshot,
+            records,
+            identity_checkpoint,
+            closed_candle_checkpoint,
+            model_checkpoint,
+        )
     };
     if let Some(store) = runtime.signal_store.as_ref() {
-        let checkpoint_already_acked = runtime
+        let acknowledged_checkpoint = runtime
             .structure_identity_checkpoint_acks
             .get(&request.symbol)
-            .is_some_and(|acknowledged| {
-                acknowledged.value().as_ref() == Some(&identity_checkpoint)
+            .map(|acknowledged| acknowledged.value().clone());
+        let checkpoint_already_acked = matches!(
+            acknowledged_checkpoint.as_ref(),
+            Some(Some(acknowledged)) if acknowledged == &identity_checkpoint
+        );
+        let cursor_advanced_without_candle = closed_candle_checkpoint.is_none()
+            && identity_checkpoint.closed_bar_cursor.is_some_and(|cursor| {
+                acknowledged_checkpoint
+                    .as_ref()
+                    .and_then(|checkpoint| checkpoint.as_ref())
+                    .and_then(|checkpoint| checkpoint.closed_bar_cursor)
+                    .is_none_or(|acknowledged_cursor| cursor > acknowledged_cursor)
             });
-        if !checkpoint_already_acked {
+        if cursor_advanced_without_candle {
+            if let Some(snapshot) = snapshot.as_mut() {
+                snapshot.withhold_structure_identity();
+            }
+            for record in &mut records {
+                if let StoredSignalRecord::Snapshot(persisted) = record {
+                    persisted.withhold_structure_identity();
+                }
+            }
+            if signal_diagnostic_due(&runtime, &request.symbol, now_ms()) {
+                crate::service_log!(
+                    "ERROR",
+                    "Structure identity checkpoint cursor advanced without an acknowledged candle: symbol={} cursor={:?}",
+                    request.symbol,
+                    identity_checkpoint.closed_bar_cursor
+                );
+            }
+        } else if (!checkpoint_already_acked && identity_checkpoint.closed_bar_cursor.is_some())
+            || closed_candle_checkpoint.is_some()
+        {
             match store
-                .persist_structure_identity_checkpoint(&identity_checkpoint)
+                .persist_structure_checkpoint(
+                    &identity_checkpoint,
+                    closed_candle_checkpoint.as_ref(),
+                    model_checkpoint.as_ref(),
+                )
                 .await
             {
                 Ok(()) => {
@@ -1378,6 +1465,68 @@ mod signal_ingestion_tests {
                 .strip_prefix("sha256:")
                 .unwrap()
                 .to_owned();
+        let class_cup_parameters = std::collections::BTreeMap::from([
+            ("confirmed_pivots".into(), 9.0),
+            ("left_right_rim_tolerance_depth".into(), 0.15),
+            ("minimum_cup_depth_fraction".into(), 0.05),
+            ("maximum_cup_depth_fraction".into(), 0.35),
+            ("minimum_cup_duration_bars".into(), 6.0),
+            ("maximum_cup_duration_bars".into(), 200.0),
+            ("maximum_inner_pivot_asymmetry_depth".into(), 0.75),
+            ("maximum_handle_retrace_depth".into(), 0.50),
+            ("minimum_prior_advance_depth".into(), 0.50),
+            ("maximum_cup_midpoint_offset_fraction".into(), 0.30),
+            ("expiry_bars_after_handle_confirmation".into(), 30.0),
+            ("confirmation_close_strictly_above_rim".into(), 1.0),
+            ("invalidation_low_strictly_below_handle".into(), 1.0),
+            ("target_rim_height_projection".into(), 1.0),
+            ("pivot_left".into(), 2.0),
+            ("pivot_right".into(), 2.0),
+        ]);
+        let class_cup_parameters_sha256 =
+            strategy::StructureAttribution::parameters_sha256_for(&class_cup_parameters)
+                .strip_prefix("sha256:")
+                .unwrap()
+                .to_owned();
+        let class_double_parameters = std::collections::BTreeMap::from([
+            ("confirmed_pivots".into(), 4.0),
+            ("maximum_equal_extreme_difference_atr".into(), 0.25),
+            ("minimum_reaction_depth_atr".into(), 0.75),
+            ("minimum_prior_extension_atr".into(), 0.75),
+            ("minimum_pivot_separation_bars".into(), 2.0),
+            ("maximum_formation_bars".into(), 100.0),
+            ("confirmation_close_strictly_beyond_reaction".into(), 1.0),
+            ("invalidation_strictly_beyond_outer_extreme".into(), 1.0),
+            ("expiry_bars_after_second_extreme_confirmation".into(), 20.0),
+            ("pivot_left".into(), 2.0),
+            ("pivot_right".into(), 2.0),
+        ]);
+        let class_double_parameters_sha256 =
+            strategy::StructureAttribution::parameters_sha256_for(&class_double_parameters)
+                .strip_prefix("sha256:")
+                .unwrap()
+                .to_owned();
+        let class_triple_parameters = std::collections::BTreeMap::from([
+            ("confirmed_pivots".into(), 6.0),
+            ("maximum_extreme_difference_atr".into(), 0.25),
+            ("minimum_reaction_depth_atr".into(), 0.75),
+            ("minimum_prior_extension_atr".into(), 0.75),
+            ("minimum_reaction_separation_bars".into(), 2.0),
+            ("maximum_formation_bars".into(), 100.0),
+            (
+                "confirmation_close_strictly_beyond_projected_neckline".into(),
+                1.0,
+            ),
+            ("invalidation_strictly_beyond_outer_extreme".into(), 1.0),
+            ("expiry_bars_after_third_extreme_confirmation".into(), 20.0),
+            ("pivot_left".into(), 2.0),
+            ("pivot_right".into(), 2.0),
+        ]);
+        let class_triple_parameters_sha256 =
+            strategy::StructureAttribution::parameters_sha256_for(&class_triple_parameters)
+                .strip_prefix("sha256:")
+                .unwrap()
+                .to_owned();
         let snapshot = SignalSnapshot {
             symbol: "BTC-USDT".into(),
             timestamp: 1_800_000_000_000,
@@ -1394,53 +1543,167 @@ mod signal_ingestion_tests {
             range_location: None,
             evidence_coverage: None,
             estimated_accuracy: None,
-            candle_reversals: vec![insights::signals::StructureReversalProjection {
-                detector_id: "REV-SFP:v1".into(),
-                result: "terminal_invalidated".into(),
-                direction: Some("bullish".into()),
-                timeframe_ms: 60_000,
-                availability: "available".into(),
-                market_stream_status: "continuous".into(),
-                volume_status: "complete".into(),
-                gap_count: 2,
-                rejected_out_of_order: 1,
-                restart_generation: 3,
-                observed_at_ms: Some(1_800_000_000_123),
-                level: Some(100.0),
-                sweep_extreme: Some(101.0),
-                target_level: Some(105.0),
-                atr_at_sweep: Some(2.0),
-                penetration_atr: Some(0.2),
-                occurred_at_ms: Some(1_800_000_000_000),
-                detected_at_ms: Some(1_800_000_000_020),
-                confirmed_at_ms: Some(1_800_000_000_100),
-                expiry_at_ms: Some(1_800_000_000_700),
-                confirmation_bars: Some(2),
-                geometry: None,
-                opportunity_cluster_id: Some("op1-test-fixture-01".into()),
-                catalogue_id: Some("REV-SFP".into()),
-                opportunity_identity_version: Some(1),
-                detector_version: Some("REV-SFP:v1".into()),
-                variant_id: Some("REV-SFP".into()),
-                parameters_sha256: Some(
-                    "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-                ),
-                parameters: Some(std::collections::BTreeMap::from([(
-                    "lookback_bars".into(),
-                    20.0,
-                )])),
-                terminal_disposition: Some(
-                    serde_json::from_value(serde_json::json!({
-                        "detectorId": "REV-SFP:v1",
-                        "reason": "invalidated",
-                        "opportunityClusterId": "op1-test-fixture-01",
-                        "sourceTimeMs": 1_800_000_000_456u64,
-                        "eventEpoch": 17,
-                        "cursor": 932,
-                    }))
-                    .unwrap(),
-                ),
-            }],
+            candle_reversals: vec![
+                insights::signals::StructureReversalProjection {
+                    detector_id: "REV-SFP:v1".into(),
+                    result: "terminal_invalidated".into(),
+                    direction: Some("bullish".into()),
+                    timeframe_ms: 60_000,
+                    availability: "available".into(),
+                    market_stream_status: "continuous".into(),
+                    volume_status: "complete".into(),
+                    gap_count: 2,
+                    rejected_out_of_order: 1,
+                    restart_generation: 3,
+                    observed_at_ms: Some(1_800_000_000_123),
+                    level: Some(100.0),
+                    sweep_extreme: Some(101.0),
+                    target_level: Some(105.0),
+                    atr_at_sweep: Some(2.0),
+                    penetration_atr: Some(0.2),
+                    occurred_at_ms: Some(1_800_000_000_000),
+                    detected_at_ms: Some(1_800_000_000_020),
+                    confirmed_at_ms: Some(1_800_000_000_100),
+                    invalidated_at_ms: None,
+                    expired_at_ms: None,
+                    expiry_at_ms: Some(1_800_000_000_700),
+                    confirmation_bars: Some(2),
+                    geometry: None,
+                    pattern_geometry: None,
+                    opportunity_cluster_id: Some("op1-test-fixture-01".into()),
+                    catalogue_id: Some("REV-SFP".into()),
+                    opportunity_identity_version: Some(1),
+                    detector_version: Some("REV-SFP:v1".into()),
+                    variant_id: Some("REV-SFP".into()),
+                    parameters_sha256: Some(
+                        "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+                    ),
+                    parameters: Some(std::collections::BTreeMap::from([(
+                        "lookback_bars".into(),
+                        20.0,
+                    )])),
+                    terminal_disposition: Some(
+                        serde_json::from_value(serde_json::json!({
+                            "detectorId": "REV-SFP:v1",
+                            "reason": "invalidated",
+                            "opportunityClusterId": "op1-test-fixture-01",
+                            "sourceTimeMs": 1_800_000_000_456u64,
+                            "eventEpoch": 17,
+                            "cursor": 932,
+                        }))
+                        .unwrap(),
+                    ),
+                },
+                insights::signals::StructureReversalProjection {
+                    detector_id: "CLASS-DOUBLE:v1".into(),
+                    result: "match".into(),
+                    direction: Some("bearish".into()),
+                    timeframe_ms: 60_000,
+                    availability: "available".into(),
+                    market_stream_status: "continuous".into(),
+                    volume_status: "complete".into(),
+                    observed_at_ms: Some(1_800_000_359_000),
+                    occurred_at_ms: Some(1_800_000_180_000),
+                    detected_at_ms: Some(1_800_000_240_000),
+                    confirmed_at_ms: Some(1_800_000_359_000),
+                    expiry_at_ms: Some(1_800_001_440_240),
+                    pattern_geometry: Some(insights::signals::StructurePatternGeometry {
+                        detector_id: "CLASS-DOUBLE:v1".into(),
+                        observed_at_ms: Some(1_800_000_359_000),
+                        pivots: Some(vec![
+                            (1_800_000_000_000, 85.0),
+                            (1_800_000_060_000, 100.0),
+                            (1_800_000_120_000, 94.0),
+                            (1_800_000_180_000, 100.1),
+                        ]),
+                        pivot_detection_at_ms: Some(vec![
+                            1_800_000_060_000,
+                            1_800_000_120_000,
+                            1_800_000_180_000,
+                            1_800_000_240_000,
+                        ]),
+                        pivot_confirmation_at_ms: Some(vec![
+                            1_800_000_060_000,
+                            1_800_000_120_000,
+                            1_800_000_180_000,
+                            1_800_000_240_000,
+                        ]),
+                        invalidation_anchor_index: Some(3),
+                        invalidation_level: Some(100.1),
+                        target_level: Some(87.95),
+                        occurred_at_ms: Some(1_800_000_180_000),
+                        detected_at_ms: Some(1_800_000_240_000),
+                        confirmed_at_ms: Some(1_800_000_359_000),
+                        expiry_at_ms: Some(1_800_001_440_240),
+                        ..Default::default()
+                    }),
+                    opportunity_cluster_id: Some("op1-0123456789abcdef0123456789abcdef".into()),
+                    catalogue_id: Some("CLASS-DOUBLE".into()),
+                    opportunity_identity_version: Some(1),
+                    detector_version: Some("CLASS-DOUBLE:v1".into()),
+                    variant_id: Some("default".into()),
+                    parameters_sha256: Some(class_double_parameters_sha256),
+                    parameters: Some(class_double_parameters),
+                    ..Default::default()
+                },
+                insights::signals::StructureReversalProjection {
+                    detector_id: "CLASS-TRIPLE:v1".into(),
+                    result: "match".into(),
+                    direction: Some("bearish".into()),
+                    timeframe_ms: 60_000,
+                    availability: "available".into(),
+                    market_stream_status: "continuous".into(),
+                    observed_at_ms: Some(1_800_000_420_000),
+                    occurred_at_ms: Some(1_800_000_000_000),
+                    detected_at_ms: Some(1_800_000_360_000),
+                    confirmed_at_ms: Some(1_800_000_420_000),
+                    expiry_at_ms: Some(1_800_001_620_000),
+                    pattern_geometry: Some(insights::signals::StructurePatternGeometry {
+                        detector_id: "CLASS-TRIPLE:v1".into(),
+                        observed_at_ms: Some(1_800_000_420_000),
+                        pivots: Some(vec![
+                            (1_800_000_000_000, 80.0),
+                            (1_800_000_060_000, 100.0),
+                            (1_800_000_120_000, 90.0),
+                            (1_800_000_180_000, 101.0),
+                            (1_800_000_240_000, 91.0),
+                            (1_800_000_300_000, 100.5),
+                        ]),
+                        pivot_detection_at_ms: Some(vec![
+                            1_800_000_060_000,
+                            1_800_000_120_000,
+                            1_800_000_180_000,
+                            1_800_000_240_000,
+                            1_800_000_300_000,
+                            1_800_000_360_000,
+                        ]),
+                        pivot_confirmation_at_ms: Some(vec![
+                            1_800_000_060_000,
+                            1_800_000_120_000,
+                            1_800_000_180_000,
+                            1_800_000_240_000,
+                            1_800_000_300_000,
+                            1_800_000_360_000,
+                        ]),
+                        invalidation_anchor_index: Some(3),
+                        invalidation_level: Some(101.0),
+                        target_level: Some(82.5),
+                        occurred_at_ms: Some(1_800_000_000_000),
+                        detected_at_ms: Some(1_800_000_360_000),
+                        confirmed_at_ms: Some(1_800_000_420_000),
+                        expiry_at_ms: Some(1_800_001_620_000),
+                        ..Default::default()
+                    }),
+                    opportunity_cluster_id: Some("op1-1123456789abcdef0123456789abcdef".into()),
+                    catalogue_id: Some("CLASS-TRIPLE".into()),
+                    opportunity_identity_version: Some(1),
+                    detector_version: Some("CLASS-TRIPLE:v1".into()),
+                    variant_id: Some("default".into()),
+                    parameters_sha256: Some(class_triple_parameters_sha256),
+                    parameters: Some(class_triple_parameters),
+                    ..Default::default()
+                },
+            ],
             continuations: vec![
                 insights::signals::StructureContinuationProjection {
                     detector_id: "trend_pullback_v1".into(),
@@ -1464,6 +1727,8 @@ mod signal_ingestion_tests {
                     trend_swing_occurrence_at_ms: None,
                     trend_swing_confirmation_at_ms: None,
                     countertrend_close_at_ms: None,
+                    lifecycle_state: None,
+                    cup_geometry: None,
                     opportunity_cluster_id: None,
                     catalogue_id: None,
                     opportunity_identity_version: None,
@@ -1494,6 +1759,8 @@ mod signal_ingestion_tests {
                     trend_swing_occurrence_at_ms: None,
                     trend_swing_confirmation_at_ms: None,
                     countertrend_close_at_ms: None,
+                    lifecycle_state: None,
+                    cup_geometry: None,
                     opportunity_cluster_id: Some("op1-0123456789abcdef0123456789abcdef".into()),
                     catalogue_id: Some("CONT-BP".into()),
                     opportunity_identity_version: Some(1),
@@ -1524,6 +1791,8 @@ mod signal_ingestion_tests {
                     trend_swing_occurrence_at_ms: Some([1_000, 2_000, 3_000, 4_000]),
                     trend_swing_confirmation_at_ms: Some([2_000, 3_000, 4_000, 5_000]),
                     countertrend_close_at_ms: Some(1_800_000_000_120),
+                    lifecycle_state: None,
+                    cup_geometry: None,
                     opportunity_cluster_id: Some("op1-0123456789abcdef0123456789abcdef".into()),
                     catalogue_id: Some("CONT-H1H2-L1L2".into()),
                     opportunity_identity_version: Some(1),
@@ -1532,18 +1801,136 @@ mod signal_ingestion_tests {
                     parameters_sha256: Some(h1h2_parameters_sha256),
                     parameters: Some(h1h2_parameters),
                 },
+                insights::signals::StructureContinuationProjection {
+                    detector_id: "CLASS-CUP:v1".into(),
+                    result: "match".into(),
+                    direction: Some("bullish".into()),
+                    timeframe_ms: 60_000,
+                    availability: "available".into(),
+                    market_stream_status: "continuous".into(),
+                    volume_status: "complete".into(),
+                    gap_count: 0,
+                    rejected_out_of_order: 0,
+                    restart_generation: 1,
+                    observed_at_ms: Some(1_800_000_659_999),
+                    boundary_level: Some(100.0),
+                    breakout_at_ms: Some(1_800_000_659_999),
+                    retest_at_ms: None,
+                    atr_at_breakout: None,
+                    retest_tolerance_atr: None,
+                    expiry_at_ms: Some(1_800_002_340_000),
+                    attempt_number: None,
+                    trend_swing_occurrence_at_ms: None,
+                    trend_swing_confirmation_at_ms: None,
+                    countertrend_close_at_ms: None,
+                    lifecycle_state: Some("confirmed".into()),
+                    cup_geometry: Some(insights::signals::StructureCupGeometry {
+                        pivots: Some(vec![
+                            (1_800_000_000_000, 80.0),
+                            (1_800_000_060_000, 100.0),
+                            (1_800_000_120_000, 85.0),
+                            (1_800_000_180_000, 90.0),
+                            (1_800_000_240_000, 80.0),
+                            (1_800_000_300_000, 92.0),
+                            (1_800_000_360_000, 86.0),
+                            (1_800_000_420_000, 100.0),
+                            (1_800_000_480_000, 92.0),
+                        ]),
+                        pivot_detection_at_ms: Some(vec![
+                            1_800_000_060_000,
+                            1_800_000_120_000,
+                            1_800_000_180_000,
+                            1_800_000_240_000,
+                            1_800_000_300_000,
+                            1_800_000_360_000,
+                            1_800_000_420_000,
+                            1_800_000_480_000,
+                            1_800_000_540_000,
+                        ]),
+                        pivot_confirmation_at_ms: Some(vec![
+                            1_800_000_060_000,
+                            1_800_000_120_000,
+                            1_800_000_180_000,
+                            1_800_000_240_000,
+                            1_800_000_300_000,
+                            1_800_000_360_000,
+                            1_800_000_420_000,
+                            1_800_000_480_000,
+                            1_800_000_540_000,
+                        ]),
+                        rim_level: Some(100.0),
+                        base_level: Some(80.0),
+                        invalidation_level: Some(92.0),
+                        target_level: Some(120.0),
+                        occurred_at_ms: Some(1_800_000_480_000),
+                        detected_at_ms: Some(1_800_000_540_000),
+                        confirmed_at_ms: Some(1_800_000_659_999),
+                        invalidated_at_ms: None,
+                        expired_at_ms: None,
+                        expiry_at_ms: Some(1_800_002_340_000),
+                    }),
+                    opportunity_cluster_id: Some("op1-0123456789abcdef0123456789abcdef".into()),
+                    catalogue_id: Some("CLASS-CUP".into()),
+                    opportunity_identity_version: Some(1),
+                    detector_version: Some("CLASS-CUP:v1".into()),
+                    variant_id: Some("default".into()),
+                    parameters_sha256: Some(class_cup_parameters_sha256),
+                    parameters: Some(class_cup_parameters),
+                },
             ],
         };
         let identity = strategy::LiveStrategyEventIdentity::from_source_event_id("structure-test");
 
         let signal = strategy_signal_from_snapshot(&snapshot, &identity);
 
-        assert_eq!(signal.candle_reversals.len(), 1);
+        assert_eq!(signal.candle_reversals.len(), 3);
         assert_eq!(signal.candle_reversals[0].detector_id, "REV-SFP:v1");
         assert_eq!(
             signal.candle_reversals[0].direction.as_deref(),
             Some("bullish")
         );
+        let class_double = signal
+            .candle_reversals
+            .iter()
+            .find(|projection| projection.detector_id == "CLASS-DOUBLE:v1")
+            .expect("classical detector projection is retained");
+        assert_eq!(class_double.catalogue_id.as_deref(), Some("CLASS-DOUBLE"));
+        assert_eq!(
+            class_double
+                .pattern_geometry
+                .as_ref()
+                .and_then(|geometry| geometry.pivot_detection_at_ms.as_ref())
+                .map(Vec::len),
+            Some(4)
+        );
+        assert!(class_double.source_attribution(None, None).is_some());
+        let class_triple = signal
+            .candle_reversals
+            .iter()
+            .find(|projection| projection.detector_id == "CLASS-TRIPLE:v1")
+            .expect("triple detector projection is retained");
+        assert_eq!(class_triple.catalogue_id.as_deref(), Some("CLASS-TRIPLE"));
+        assert_eq!(
+            class_triple
+                .parameters
+                .as_ref()
+                .map(|parameters| parameters.len()),
+            Some(11)
+        );
+        let triple_geometry = class_triple.pattern_geometry.as_ref().unwrap();
+        assert_eq!(triple_geometry.pivots.as_ref().map(Vec::len), Some(6));
+        assert_eq!(triple_geometry.invalidation_anchor_index, Some(3));
+        assert_eq!(triple_geometry.invalidation_level, Some(101.0));
+        assert_eq!(triple_geometry.target_level, Some(82.5));
+        let triple_attribution = class_triple
+            .source_attribution(None, None)
+            .expect("triple source identity and geometry survive Strategy conversion");
+        assert_eq!(triple_attribution.catalogue_id, "CLASS-TRIPLE");
+        assert_eq!(triple_attribution.detector_id, "CLASS-TRIPLE:v1");
+        assert_eq!(triple_attribution.detector_version, "CLASS-TRIPLE:v1");
+        assert_eq!(triple_attribution.variant_id, "default");
+        assert!(triple_attribution.has_verified_parameters());
+        assert!(triple_attribution.is_valid());
         assert_eq!(signal.candle_reversals[0].timeframe_ms, 60_000);
         assert_eq!(signal.candle_reversals[0].availability, "available");
         assert_eq!(
@@ -1553,6 +1940,32 @@ mod signal_ingestion_tests {
         assert_eq!(signal.candle_reversals[0].gap_count, 2);
         assert_eq!(signal.candle_reversals[0].rejected_out_of_order, 1);
         assert_eq!(signal.candle_reversals[0].restart_generation, 3);
+        assert_eq!(class_double.detector_id, "CLASS-DOUBLE:v1");
+        assert_eq!(class_double.catalogue_id.as_deref(), Some("CLASS-DOUBLE"));
+        let geometry = class_double.pattern_geometry.as_ref().unwrap();
+        assert_eq!(geometry.detector_id, "CLASS-DOUBLE:v1");
+        assert_eq!(geometry.observed_at_ms, Some(1_800_000_359_000));
+        assert_eq!(geometry.invalidation_anchor_index, Some(3));
+        assert_eq!(geometry.invalidation_level, Some(100.1));
+        assert_eq!(geometry.pivots.as_ref().unwrap().len(), 4);
+        assert_eq!(
+            geometry.pivot_detection_at_ms.as_ref().unwrap(),
+            &[
+                1_800_000_060_000,
+                1_800_000_120_000,
+                1_800_000_180_000,
+                1_800_000_240_000
+            ]
+        );
+        assert_eq!(
+            geometry.pivot_confirmation_at_ms.as_ref().unwrap(),
+            &[
+                1_800_000_060_000,
+                1_800_000_120_000,
+                1_800_000_180_000,
+                1_800_000_240_000
+            ]
+        );
         assert_eq!(
             signal.candle_reversals[0].observed_at_ms,
             Some(1_800_000_000_123)
@@ -1626,7 +2039,7 @@ mod signal_ingestion_tests {
             signal.candle_reversals[0].parameters.as_ref().unwrap()["lookback_bars"],
             20.0
         );
-        assert_eq!(signal.continuations.len(), 3);
+        assert_eq!(signal.continuations.len(), 4);
         assert_eq!(signal.continuations[0].detector_id, "trend_pullback_v1");
         assert_eq!(
             signal.continuations[0].direction.as_deref(),
@@ -1676,6 +2089,40 @@ mod signal_ingestion_tests {
         assert_eq!(
             h1h2_context.countertrend_close_at_ms,
             Some(1_800_000_000_120)
+        );
+        let class_cup = &signal.continuations[3];
+        assert_eq!(class_cup.detector_id, "CLASS-CUP:v1");
+        assert_eq!(class_cup.lifecycle_state.as_deref(), Some("confirmed"));
+        assert_eq!(
+            class_cup
+                .cup_geometry
+                .as_ref()
+                .unwrap()
+                .pivots
+                .as_ref()
+                .unwrap()
+                .len(),
+            9
+        );
+        assert_eq!(
+            class_cup.cup_geometry.as_ref().unwrap().invalidation_level,
+            Some(92.0)
+        );
+        assert_eq!(
+            class_cup
+                .cup_geometry
+                .as_ref()
+                .unwrap()
+                .pivot_confirmation_at_ms
+                .as_ref()
+                .unwrap()
+                .len(),
+            9
+        );
+        assert!(
+            class_cup
+                .source_attribution(Some("trend"), Some(60))
+                .is_some()
         );
         let serialized = serde_json::to_value(&signal).unwrap();
         assert!(serialized.get("structure_attribution").is_none());

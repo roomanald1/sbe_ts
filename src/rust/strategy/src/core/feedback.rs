@@ -114,6 +114,10 @@ pub struct StructureAttributionContext {
     /// and is intentionally excluded from `policy_scope`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structure_geometry: Option<crate::StructureReversalGeometry>,
+    /// Exact causal geometry for classical multi-pivot source patterns.
+    /// Validated independently from the legacy REV-3DRIVE point contract.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure_pattern_geometry: Option<crate::StructurePatternGeometry>,
     /// Causal ATR price unit used to compute the sweep penetration.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub atr_at_sweep: Option<f64>,
@@ -805,15 +809,349 @@ impl StructureAttributionContext {
                 ) else {
                     return false;
                 };
+                let pivots_valid = geometry.pivots.as_ref().is_none_or(|pivots| {
+                    pivots.len() == 5
+                        && pivots
+                            .windows(2)
+                            .all(|pair| pair[0].0 > 0 && pair[0].0 < pair[1].0)
+                        && geometry.point1 == Some(pivots[0])
+                        && geometry.point2 == Some(pivots[2])
+                        && geometry.point3 == Some(pivots[4])
+                        && pivots.last().is_some_and(|(_, price)| {
+                            (invalidation - price).abs()
+                                <= f64::EPSILON * invalidation.abs().max(price.abs()).max(1.0) * 8.0
+                        })
+                        && pivots
+                            .iter()
+                            .all(|(_, price)| price.is_finite() && *price > 0.0)
+                });
                 t1 > 0
                     && t1 < t2
                     && t2 < t3
                     && [p1, p2, p3, invalidation]
                         .into_iter()
                         .all(|value| value.is_finite() && value > 0.0)
-                    && (invalidation - p1).abs()
-                        <= f64::EPSILON * invalidation.abs().max(p1.abs()).max(1.0) * 8.0
+                    && (geometry.pivots.is_some()
+                        || (invalidation - p1).abs()
+                            <= f64::EPSILON * invalidation.abs().max(p1.abs()).max(1.0) * 8.0)
+                    && pivots_valid
             })
+            && self
+                .structure_pattern_geometry
+                .as_ref()
+                .is_none_or(|geometry| {
+                    let Some((pivots, detected, confirmed, observed, anchor, invalidation)) =
+                        geometry
+                            .pivots
+                            .as_ref()
+                            .zip(geometry.pivot_detection_at_ms.as_ref())
+                            .zip(geometry.pivot_confirmation_at_ms.as_ref())
+                            .and_then(|((pivots, detected), confirmed)| {
+                                Some((
+                                    pivots,
+                                    detected,
+                                    confirmed,
+                                    geometry.observed_at_ms?,
+                                    geometry.invalidation_anchor_index?,
+                                    geometry.invalidation_level?,
+                                ))
+                            })
+                    else {
+                        return false;
+                    };
+                    let expected_count = match geometry.detector_id.as_str() {
+                        "CLASS-DOUBLE:v1" => 4,
+                        "CLASS-HS:v1" => 5,
+                        "CLASS-TRIPLE:v1" => 6,
+                        "CLASS-CHANNEL:v1" => 4,
+                        "CLASS-RECTANGLE:v1" => 4,
+                        "CLASS-ASCENDING-TRIANGLE:v1"
+                        | "CLASS-DESCENDING-TRIANGLE:v1"
+                        | "CLASS-SYMMETRIC-TRIANGLE:v1"
+                        | "CLASS-RISING-WEDGE:v1"
+                        | "CLASS-FALLING-WEDGE:v1" => 4,
+                        _ => return false,
+                    };
+                    if pivots.len() != expected_count
+                        || detected.len() != expected_count
+                        || confirmed.len() != expected_count
+                    {
+                        return false;
+                    }
+                    let lifecycle = geometry
+                        .occurred_at_ms
+                        .zip(geometry.detected_at_ms)
+                        .zip(geometry.confirmed_at_ms)
+                        .zip(geometry.expiry_at_ms)
+                        .is_some_and(|(((occurred, detected_at), confirmed_at), expiry)| {
+                            occurred > 0
+                                && occurred <= detected_at
+                                && detected_at <= confirmed_at
+                                && confirmed_at <= observed
+                                && expiry >= confirmed_at
+                                && geometry
+                                    .invalidated_at_ms
+                                    .is_none_or(|at| confirmed_at <= at && at <= observed)
+                                && geometry
+                                    .expired_at_ms
+                                    .is_none_or(|at| expiry < at && at <= observed)
+                                && !(geometry.invalidated_at_ms.is_some()
+                                    && geometry.expired_at_ms.is_some())
+                        });
+                    let anchor_valid = if geometry.detector_id.contains("-TRIANGLE:v1")
+                        || matches!(
+                            geometry.detector_id.as_str(),
+                            "CLASS-RISING-WEDGE:v1" | "CLASS-FALLING-WEDGE:v1"
+                        ) {
+                        matches!(anchor, 2 | 3)
+                    } else if geometry.detector_id == "CLASS-CHANNEL:v1" {
+                        anchor < expected_count
+                    } else if geometry.detector_id == "CLASS-RECTANGLE:v1" {
+                        matches!(anchor, 2 | 3)
+                    } else if geometry.detector_id == "CLASS-TRIPLE:v1" {
+                        matches!(anchor, 1 | 3 | 5)
+                    } else if expected_count == 4 {
+                        matches!(anchor, 1 | 3)
+                    } else {
+                        anchor == 2
+                    };
+                    let same_price = |left: f64, right: f64| {
+                        (left - right).abs()
+                            <= f64::EPSILON * left.abs().max(right.abs()).max(1.0) * 8.0
+                    };
+                    let triangle = geometry.detector_id.contains("-TRIANGLE:v1");
+                    let wedge = matches!(
+                        geometry.detector_id.as_str(),
+                        "CLASS-RISING-WEDGE:v1" | "CLASS-FALLING-WEDGE:v1"
+                    );
+                    let converging_provenance_valid = if triangle || wedge {
+                        let highs = if pivots[0].1 > pivots[1].1 {
+                            [pivots[0], pivots[2]]
+                        } else {
+                            [pivots[1], pivots[3]]
+                        };
+                        let lows = if pivots[0].1 < pivots[1].1 {
+                            [pivots[0], pivots[2]]
+                        } else {
+                            [pivots[1], pivots[3]]
+                        };
+                        let (Some(occurred), Some(detected_at), Some(confirmed_at)) = (
+                            geometry.occurred_at_ms,
+                            geometry.detected_at_ms,
+                            geometry.confirmed_at_ms,
+                        ) else {
+                            return false;
+                        };
+                        let latest_pivot_confirmation = confirmed.iter().copied().max();
+                        let latest_pivot_detection = detected.iter().copied().max();
+                        let upper_boundary_remains_above_lower = highs
+                            .iter()
+                            .all(|high| lows.iter().all(|low| high.1 > low.1));
+                        let shape_valid = match geometry.detector_id.as_str() {
+                            "CLASS-ASCENDING-TRIANGLE:v1" => lows[1].1 > lows[0].1,
+                            "CLASS-DESCENDING-TRIANGLE:v1" => highs[1].1 < highs[0].1,
+                            "CLASS-SYMMETRIC-TRIANGLE:v1" => {
+                                highs[1].1 < highs[0].1 && lows[1].1 > lows[0].1
+                            }
+                            "CLASS-RISING-WEDGE:v1" | "CLASS-FALLING-WEDGE:v1" => {
+                                let high_slope =
+                                    (highs[1].1 - highs[0].1) / (highs[1].0 - highs[0].0) as f64;
+                                let low_slope =
+                                    (lows[1].1 - lows[0].1) / (lows[1].0 - lows[0].0) as f64;
+                                let slopes_converge = high_slope < low_slope;
+                                let direction_valid =
+                                    if geometry.detector_id == "CLASS-RISING-WEDGE:v1" {
+                                        high_slope > 0.0 && low_slope > 0.0
+                                    } else {
+                                        high_slope < 0.0 && low_slope < 0.0
+                                    };
+                                direction_valid && slopes_converge
+                            }
+                            _ => false,
+                        };
+                        occurred == pivots[0].0
+                            && Some(detected_at) == latest_pivot_detection
+                            && latest_pivot_confirmation.is_some_and(|latest| {
+                                confirmed_at > latest && confirmed_at <= observed
+                            })
+                            && upper_boundary_remains_above_lower
+                            && shape_valid
+                    } else {
+                        true
+                    };
+                    let pattern_valid =
+                        match (geometry.detector_id.as_str(), self.direction.as_deref()) {
+                            ("CLASS-DOUBLE:v1", Some("bearish")) => {
+                                pivots[0].1 < pivots[1].1
+                                    && pivots[2].1 < pivots[1].1
+                                    && pivots[2].1 < pivots[3].1
+                                    && same_price(invalidation, pivots[1].1.max(pivots[3].1))
+                                    && geometry
+                                        .target_level
+                                        .is_none_or(|target| target < pivots[2].1)
+                            }
+                            ("CLASS-DOUBLE:v1", Some("bullish")) => {
+                                pivots[0].1 > pivots[1].1
+                                    && pivots[2].1 > pivots[1].1
+                                    && pivots[2].1 > pivots[3].1
+                                    && same_price(invalidation, pivots[1].1.min(pivots[3].1))
+                                    && geometry
+                                        .target_level
+                                        .is_none_or(|target| target > pivots[2].1)
+                            }
+                            ("CLASS-HS:v1", Some("bearish")) => {
+                                pivots[0].1 < pivots[2].1
+                                    && pivots[4].1 < pivots[2].1
+                                    && same_price(invalidation, pivots[2].1)
+                                    && geometry
+                                        .target_level
+                                        .is_none_or(|target| target < pivots[3].1)
+                            }
+                            ("CLASS-HS:v1", Some("bullish")) => {
+                                pivots[0].1 > pivots[2].1
+                                    && pivots[4].1 > pivots[2].1
+                                    && same_price(invalidation, pivots[2].1)
+                                    && geometry
+                                        .target_level
+                                        .is_none_or(|target| target > pivots[3].1)
+                            }
+                            ("CLASS-TRIPLE:v1", Some("bearish")) => {
+                                class_triple_pattern_geometry_is_valid(geometry, "bearish")
+                            }
+                            ("CLASS-TRIPLE:v1", Some("bullish")) => {
+                                class_triple_pattern_geometry_is_valid(geometry, "bullish")
+                            }
+                            ("CLASS-CHANNEL:v1", Some("bullish")) => {
+                                let high_first =
+                                    pivots[0].1 > pivots[1].1 && pivots[2].1 > pivots[3].1;
+                                let low_first =
+                                    pivots[0].1 < pivots[1].1 && pivots[2].1 < pivots[3].1;
+                                (high_first
+                                    && pivots[2].1 > pivots[0].1
+                                    && pivots[3].1 > pivots[1].1
+                                    && anchor == 3
+                                    && same_price(invalidation, pivots[3].1))
+                                    || (low_first
+                                        && pivots[2].1 > pivots[0].1
+                                        && pivots[3].1 > pivots[1].1
+                                        && anchor == 2
+                                        && same_price(invalidation, pivots[2].1))
+                            }
+                            ("CLASS-CHANNEL:v1", Some("bearish")) => {
+                                let high_first =
+                                    pivots[0].1 > pivots[1].1 && pivots[2].1 > pivots[3].1;
+                                let low_first =
+                                    pivots[0].1 < pivots[1].1 && pivots[2].1 < pivots[3].1;
+                                (high_first
+                                    && pivots[2].1 < pivots[0].1
+                                    && pivots[3].1 < pivots[1].1
+                                    && anchor == 2
+                                    && same_price(invalidation, pivots[2].1))
+                                    || (low_first
+                                        && pivots[2].1 < pivots[0].1
+                                        && pivots[3].1 < pivots[1].1
+                                        && anchor == 3
+                                        && same_price(invalidation, pivots[3].1))
+                            }
+                            ("CLASS-RECTANGLE:v1", Some("bullish" | "bearish")) => {
+                                class_rectangle_pattern_geometry_is_valid(
+                                    geometry,
+                                    self.direction.as_deref().unwrap_or_default(),
+                                )
+                            }
+                            ("CLASS-ASCENDING-TRIANGLE:v1", Some("bullish")) => {
+                                let lower_to = if pivots[1].1 < pivots[0].1 { 3 } else { 2 };
+                                anchor == lower_to
+                                    && geometry.target_level.is_some_and(|target| {
+                                        target.is_finite() && target > invalidation
+                                    })
+                            }
+                            ("CLASS-ASCENDING-TRIANGLE:v1", Some("bearish")) => {
+                                let upper_to = if pivots[1].1 > pivots[0].1 { 3 } else { 2 };
+                                anchor == upper_to
+                                    && geometry.target_level.is_some_and(|target| {
+                                        target.is_finite() && target < invalidation
+                                    })
+                            }
+                            ("CLASS-DESCENDING-TRIANGLE:v1", Some("bullish")) => {
+                                let lower_to = if pivots[1].1 < pivots[0].1 { 3 } else { 2 };
+                                anchor == lower_to
+                                    && geometry.target_level.is_some_and(|target| {
+                                        target.is_finite() && target > invalidation
+                                    })
+                            }
+                            ("CLASS-DESCENDING-TRIANGLE:v1", Some("bearish")) => {
+                                let upper_to = if pivots[1].1 > pivots[0].1 { 3 } else { 2 };
+                                anchor == upper_to
+                                    && geometry.target_level.is_some_and(|target| {
+                                        target.is_finite() && target < invalidation
+                                    })
+                            }
+                            ("CLASS-SYMMETRIC-TRIANGLE:v1", Some("bullish")) => {
+                                let lower_to = if pivots[1].1 < pivots[0].1 { 3 } else { 2 };
+                                anchor == lower_to
+                                    && geometry.target_level.is_some_and(|target| {
+                                        target.is_finite() && target > invalidation
+                                    })
+                            }
+                            ("CLASS-SYMMETRIC-TRIANGLE:v1", Some("bearish")) => {
+                                let upper_to = if pivots[1].1 > pivots[0].1 { 3 } else { 2 };
+                                anchor == upper_to
+                                    && geometry.target_level.is_some_and(|target| {
+                                        target.is_finite() && target < invalidation
+                                    })
+                            }
+                            ("CLASS-RISING-WEDGE:v1", Some("bullish"))
+                            | ("CLASS-FALLING-WEDGE:v1", Some("bullish")) => {
+                                let lower_to = if pivots[1].1 < pivots[0].1 { 3 } else { 2 };
+                                anchor == lower_to
+                                    && geometry.target_level.is_some_and(|target| {
+                                        target.is_finite() && target > invalidation
+                                    })
+                            }
+                            ("CLASS-RISING-WEDGE:v1", Some("bearish"))
+                            | ("CLASS-FALLING-WEDGE:v1", Some("bearish")) => {
+                                let upper_to = if pivots[1].1 > pivots[0].1 { 3 } else { 2 };
+                                anchor == upper_to
+                                    && geometry.target_level.is_some_and(|target| {
+                                        target.is_finite() && target < invalidation
+                                    })
+                            }
+                            _ => false,
+                        };
+                    observed > 0
+                        && pivots.len() == expected_count
+                        && detected.len() == expected_count
+                        && confirmed.len() == expected_count
+                        && pivots
+                            .windows(2)
+                            .all(|pair| pair[0].0 > 0 && pair[0].0 < pair[1].0)
+                        && pivots
+                            .iter()
+                            .all(|(at, price)| *at <= observed && price.is_finite() && *price > 0.0)
+                        && detected
+                            .iter()
+                            .zip(pivots)
+                            .all(|(at, (pivot_at, _))| *at >= *pivot_at && *at <= observed)
+                        && confirmed
+                            .iter()
+                            .zip(detected)
+                            .all(|(confirmed_at, detected_at)| {
+                                *confirmed_at >= *detected_at && *confirmed_at <= observed
+                            })
+                        && anchor_valid
+                        && converging_provenance_valid
+                        && pattern_valid
+                        && (!wedge
+                            || (geometry.invalidated_at_ms.is_none()
+                                && geometry.expired_at_ms.is_none()))
+                        && invalidation.is_finite()
+                        && invalidation > 0.0
+                        && geometry
+                            .target_level
+                            .is_none_or(|target| target.is_finite() && target > 0.0)
+                        && lifecycle
+                })
             && self.target_level.is_none_or(|target| {
                 self.level
                     .zip(self.direction.as_deref())
@@ -886,6 +1224,277 @@ impl StructureAttributionContext {
     }
 }
 
+/// Validates the complete six-pivot causal geometry emitted by CLASS-TRIPLE.
+/// The first pivot establishes the prior move; the remaining five alternate
+/// three extrema and two reactions. ATR-bounded equality is authenticated by
+/// the exact source detector/parameter identity and cannot be recomputed from
+/// the projected geometry alone.
+fn class_triple_pattern_geometry_is_valid(
+    geometry: &crate::StructurePatternGeometry,
+    direction: &str,
+) -> bool {
+    if geometry.detector_id != "CLASS-TRIPLE:v1"
+        || !matches!(direction, "bullish" | "bearish")
+        || geometry.invalidated_at_ms.is_some()
+        || geometry.expired_at_ms.is_some()
+    {
+        return false;
+    }
+    let (
+        Some(pivots),
+        Some(detected),
+        Some(confirmed),
+        Some(observed),
+        Some(anchor),
+        Some(invalidation),
+        Some(target),
+        Some(occurred),
+        Some(detected_at),
+        Some(confirmed_at),
+        Some(expiry),
+    ) = (
+        geometry.pivots.as_ref(),
+        geometry.pivot_detection_at_ms.as_ref(),
+        geometry.pivot_confirmation_at_ms.as_ref(),
+        geometry.observed_at_ms,
+        geometry.invalidation_anchor_index,
+        geometry.invalidation_level,
+        geometry.target_level,
+        geometry.occurred_at_ms,
+        geometry.detected_at_ms,
+        geometry.confirmed_at_ms,
+        geometry.expiry_at_ms,
+    )
+    else {
+        return false;
+    };
+    if pivots.len() != 6 || detected.len() != 6 || confirmed.len() != 6 {
+        return false;
+    }
+    let (prior, first, reaction_one, second, reaction_two, third) = (
+        pivots[0], pivots[1], pivots[2], pivots[3], pivots[4], pivots[5],
+    );
+    let highs = [first.1, second.1, third.1];
+    let same_price = |left: f64, right: f64| {
+        (left - right).abs() <= f64::EPSILON * left.abs().max(right.abs()).max(1.0) * 8.0
+    };
+    let causal = pivots
+        .iter()
+        .all(|(at, price)| *at > 0 && *at <= observed && price.is_finite() && *price > 0.0)
+        && pivots.windows(2).all(|pair| pair[0].0 < pair[1].0)
+        && detected
+            .iter()
+            .zip(pivots)
+            .all(|(at, (pivot_at, _))| *at >= *pivot_at && *at <= observed)
+        && confirmed
+            .iter()
+            .zip(detected)
+            .all(|(at, detected_at)| *at >= *detected_at && *at <= observed)
+        && occurred == prior.0
+        && detected_at == *detected.iter().max().unwrap_or(&0)
+        && confirmed_at > *confirmed.iter().max().unwrap_or(&0)
+        && confirmed_at <= observed
+        && expiry >= confirmed_at;
+    if !causal {
+        return false;
+    }
+    match direction {
+        "bearish" => {
+            let edge = highs.into_iter().fold(f64::NEG_INFINITY, f64::max);
+            let neckline_span = reaction_two.0.saturating_sub(reaction_one.0);
+            let neckline = reaction_one.1
+                + (reaction_two.1 - reaction_one.1)
+                    * confirmed_at.saturating_sub(reaction_one.0) as f64
+                    / neckline_span.max(1) as f64;
+            let height =
+                (first.1 + second.1 + third.1) / 3.0 - (reaction_one.1 + reaction_two.1) / 2.0;
+            let expected_target = neckline - height;
+            prior.1 < first.1
+                && reaction_one.1 < first.1.max(second.1)
+                && reaction_two.1 < second.1.max(third.1)
+                && second.1 > reaction_one.1
+                && second.1 > reaction_two.1
+                && anchor
+                    == [1, 3, 5][highs
+                        .iter()
+                        .position(|price| same_price(*price, edge))
+                        .unwrap_or(0)]
+                && same_price(invalidation, edge)
+                && height > 0.0
+                && expected_target.is_finite()
+                && expected_target > 0.0
+                && same_price(target, expected_target)
+        }
+        "bullish" => {
+            let lows = [first.1, second.1, third.1];
+            let edge = lows.into_iter().fold(f64::INFINITY, f64::min);
+            let neckline_span = reaction_two.0.saturating_sub(reaction_one.0);
+            let neckline = reaction_one.1
+                + (reaction_two.1 - reaction_one.1)
+                    * confirmed_at.saturating_sub(reaction_one.0) as f64
+                    / neckline_span.max(1) as f64;
+            let height =
+                (reaction_one.1 + reaction_two.1) / 2.0 - (first.1 + second.1 + third.1) / 3.0;
+            let expected_target = neckline + height;
+            prior.1 > first.1
+                && reaction_one.1 > first.1.min(second.1)
+                && reaction_two.1 > second.1.min(third.1)
+                && second.1 < reaction_one.1
+                && second.1 < reaction_two.1
+                && anchor
+                    == [1, 3, 5][lows
+                        .iter()
+                        .position(|price| same_price(*price, edge))
+                        .unwrap_or(0)]
+                && same_price(invalidation, edge)
+                && height > 0.0
+                && expected_target.is_finite()
+                && expected_target > 0.0
+                && same_price(target, expected_target)
+        }
+        _ => false,
+    }
+}
+
+/// Validates the complete causal geometry currently emitted by the
+/// CLASS-RECTANGLE source detector. The source supplies four chronological
+/// alternating swings and uses the opposite confirmed boundary as
+/// invalidation; the measured-width target is projected from the same two
+/// source lines at the breakout close.
+fn class_rectangle_pattern_geometry_is_valid(
+    geometry: &crate::StructurePatternGeometry,
+    direction: &str,
+) -> bool {
+    if geometry.detector_id != "CLASS-RECTANGLE:v1"
+        || !matches!(direction, "bullish" | "bearish")
+        || geometry.invalidated_at_ms.is_some()
+        || geometry.expired_at_ms.is_some()
+    {
+        return false;
+    }
+    let (
+        Some(pivots),
+        Some(detected),
+        Some(confirmed),
+        Some(observed),
+        Some(anchor),
+        Some(invalidation),
+        Some(target),
+        Some(occurred),
+        Some(detected_at),
+        Some(confirmed_at),
+        Some(expiry),
+    ) = (
+        geometry.pivots.as_ref(),
+        geometry.pivot_detection_at_ms.as_ref(),
+        geometry.pivot_confirmation_at_ms.as_ref(),
+        geometry.observed_at_ms,
+        geometry.invalidation_anchor_index,
+        geometry.invalidation_level,
+        geometry.target_level,
+        geometry.occurred_at_ms,
+        geometry.detected_at_ms,
+        geometry.confirmed_at_ms,
+        geometry.expiry_at_ms,
+    )
+    else {
+        return false;
+    };
+    if pivots.len() != 4 || detected.len() != 4 || confirmed.len() != 4 {
+        return false;
+    }
+    let same_price = |left: f64, right: f64| {
+        (left - right).abs() <= f64::EPSILON * left.abs().max(right.abs()).max(1.0) * 8.0
+    };
+    let prices_valid = pivots
+        .iter()
+        .all(|(_, price)| price.is_finite() && *price > 0.0);
+    let times_valid = pivots
+        .windows(2)
+        .all(|pair| pair[0].0 > 0 && pair[0].0 < pair[1].0)
+        && pivots.iter().all(|(at, _)| *at <= observed)
+        && detected
+            .iter()
+            .zip(pivots)
+            .all(|(detected_at, (pivot_at, _))| {
+                *detected_at >= *pivot_at && *detected_at <= observed
+            })
+        && confirmed
+            .iter()
+            .zip(detected)
+            .all(|(confirmed_at, detected_at)| {
+                *confirmed_at >= *detected_at && *confirmed_at <= observed
+            });
+    let first_orientation = pivots[0].1 > pivots[1].1
+        && pivots[0].1 > pivots[3].1
+        && pivots[2].1 > pivots[1].1
+        && pivots[2].1 > pivots[3].1;
+    let mirrored_orientation = pivots[1].1 > pivots[0].1
+        && pivots[1].1 > pivots[2].1
+        && pivots[3].1 > pivots[0].1
+        && pivots[3].1 > pivots[2].1;
+    if !prices_valid
+        || !times_valid
+        || first_orientation == mirrored_orientation
+        || occurred != pivots[0].0
+        || detected_at != *detected.iter().max().unwrap_or(&0)
+        || confirmed_at <= *confirmed.iter().max().unwrap_or(&u64::MAX)
+        || confirmed_at > observed
+        || expiry < confirmed_at
+        || observed > expiry
+        || !invalidation.is_finite()
+        || invalidation <= 0.0
+        || !target.is_finite()
+        || target <= 0.0
+    {
+        return false;
+    }
+
+    let (high_indices, low_indices) = if first_orientation {
+        ([0, 2], [1, 3])
+    } else {
+        ([1, 3], [0, 2])
+    };
+    let upper = [pivots[high_indices[0]], pivots[high_indices[1]]];
+    let lower = [pivots[low_indices[0]], pivots[low_indices[1]]];
+    let (expected_anchor, expected_invalidation) = if direction == "bullish" {
+        let index = low_indices[1];
+        (index, pivots[index].1)
+    } else {
+        let index = high_indices[1];
+        (index, pivots[index].1)
+    };
+    if anchor != expected_anchor || !same_price(invalidation, expected_invalidation) {
+        return false;
+    }
+
+    let line_value_at = |line: [(u64, f64); 2]| -> Option<f64> {
+        let duration = line[1].0.checked_sub(line[0].0)?;
+        if duration == 0 || confirmed_at < line[0].0 {
+            return None;
+        }
+        let value = line[0].1
+            + (line[1].1 - line[0].1) / duration as f64
+                * confirmed_at.saturating_sub(line[0].0) as f64;
+        (value.is_finite() && value > 0.0).then_some(value)
+    };
+    let (Some(upper_at_breakout), Some(lower_at_breakout)) =
+        (line_value_at(upper), line_value_at(lower))
+    else {
+        return false;
+    };
+    let width = upper_at_breakout - lower_at_breakout;
+    if !width.is_finite() || width <= 0.0 {
+        return false;
+    }
+    let expected_target = if direction == "bullish" {
+        upper_at_breakout + width
+    } else {
+        lower_at_breakout - width
+    };
+    expected_target.is_finite() && expected_target > 0.0 && same_price(target, expected_target)
+}
+
 /// Pattern/detector identity for policy aggregates spanning many opportunities.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct StructurePolicyIdentity {
@@ -952,6 +1561,94 @@ impl StructureAttribution {
         format!("sha256:{:x}", Sha256::digest(bytes))
     }
 
+    fn canonical_triangle_contract(&self) -> bool {
+        let (catalogue_id, shape) = match self.detector_id.as_str() {
+            "CLASS-ASCENDING-TRIANGLE:v1" => ("CLASS-ASCENDING-TRIANGLE", 1.0),
+            "CLASS-DESCENDING-TRIANGLE:v1" => ("CLASS-DESCENDING-TRIANGLE", 2.0),
+            "CLASS-SYMMETRIC-TRIANGLE:v1" => ("CLASS-SYMMETRIC-TRIANGLE", 3.0),
+            _ => return true,
+        };
+        let expected = BTreeMap::from([
+            ("confirmed_shared_high_low_trendlines", 1.0),
+            ("confirmed_pivots", 4.0),
+            ("triangle_shape", shape),
+            ("maximum_flat_boundary_slope_atr", 0.25),
+            ("minimum_converging_boundary_slope_atr", 0.25),
+            ("minimum_initial_width_atr", 0.5),
+            ("maximum_initial_width_atr", 8.0),
+            ("minimum_width_reduction_fraction", 0.10),
+            ("strict_closed_bar_breakout", 1.0),
+            ("expiry_bars_after_line_confirmation", 10.0),
+            ("expiry_bars_after_breakout", 10.0),
+            ("pivot_left", 2.0),
+            ("pivot_right", 2.0),
+        ]);
+        self.catalogue_id == catalogue_id
+            && self.variant_id == "default"
+            && self.parameters.as_ref().is_some_and(|parameters| {
+                parameters.len() == expected.len()
+                    && expected.iter().all(|(key, value)| {
+                        parameters.get(*key).is_some_and(|actual| actual == value)
+                    })
+            })
+    }
+
+    fn canonical_wedge_contract(&self) -> bool {
+        let (catalogue_id, shape) = match self.detector_id.as_str() {
+            "CLASS-RISING-WEDGE:v1" => ("CLASS-RISING-WEDGE", 1.0),
+            "CLASS-FALLING-WEDGE:v1" => ("CLASS-FALLING-WEDGE", 2.0),
+            _ => return true,
+        };
+        let expected = BTreeMap::from([
+            ("confirmed_pivots", 4.0),
+            ("wedge_shape", shape),
+            ("minimum_converging_boundary_slope_atr", 0.25),
+            ("minimum_initial_width_atr", 0.5),
+            ("maximum_initial_width_atr", 8.0),
+            ("minimum_width_reduction_fraction", 0.10),
+            ("expiry_bars_after_line_confirmation", 10.0),
+            ("expiry_bars_after_breakout", 10.0),
+            ("pivot_left", 2.0),
+            ("pivot_right", 2.0),
+        ]);
+        self.catalogue_id == catalogue_id
+            && self.variant_id == "default"
+            && self.parameters.as_ref().is_some_and(|parameters| {
+                parameters.len() == expected.len()
+                    && expected.iter().all(|(key, value)| {
+                        parameters.get(*key).is_some_and(|actual| actual == value)
+                    })
+            })
+    }
+
+    fn canonical_triple_contract(&self) -> bool {
+        if self.detector_id != "CLASS-TRIPLE:v1" {
+            return true;
+        }
+        let expected = BTreeMap::from([
+            ("confirmed_pivots", 6.0),
+            ("maximum_extreme_difference_atr", 0.25),
+            ("minimum_reaction_depth_atr", 0.75),
+            ("minimum_prior_extension_atr", 0.75),
+            ("minimum_reaction_separation_bars", 2.0),
+            ("maximum_formation_bars", 100.0),
+            ("confirmation_close_strictly_beyond_projected_neckline", 1.0),
+            ("invalidation_strictly_beyond_outer_extreme", 1.0),
+            ("expiry_bars_after_third_extreme_confirmation", 20.0),
+            ("pivot_left", 2.0),
+            ("pivot_right", 2.0),
+        ]);
+        self.catalogue_id == "CLASS-TRIPLE"
+            && self.detector_version == "CLASS-TRIPLE:v1"
+            && self.variant_id == "default"
+            && self.parameters.as_ref().is_some_and(|parameters| {
+                parameters.len() == expected.len()
+                    && expected.iter().all(|(key, value)| {
+                        parameters.get(*key).is_some_and(|actual| actual == value)
+                    })
+            })
+    }
+
     pub fn is_valid(&self) -> bool {
         let nonempty = |value: &str| !value.trim().is_empty() && value.len() <= 256;
         self.schema_version == Self::SCHEMA_VERSION
@@ -984,6 +1681,15 @@ impl StructureAttribution {
                 .context
                 .as_ref()
                 .is_none_or(StructureAttributionContext::is_valid)
+            && self.context.as_ref().is_none_or(|context| {
+                context
+                    .structure_pattern_geometry
+                    .as_ref()
+                    .is_none_or(|geometry| geometry.detector_id == self.detector_id)
+            })
+            && self.canonical_triangle_contract()
+            && self.canonical_wedge_contract()
+            && self.canonical_triple_contract()
     }
 
     pub fn has_verified_parameters(&self) -> bool {
@@ -1159,6 +1865,31 @@ mod structure_attribution_tests {
         assert!(legacy.structure_policy_reference.is_none());
     }
 
+    fn rectangle_policy_identity() -> StructurePolicyIdentity {
+        let parameters = BTreeMap::from([
+            ("shared_confirmed_channel_lines".into(), 1.0),
+            ("confirmed_alternating_boundary_interactions".into(), 4.0),
+            ("minimum_formation_bars".into(), 10.0),
+            ("maximum_formation_bars".into(), 100.0),
+            ("maximum_boundary_drift_atr".into(), 0.25),
+            ("minimum_width_atr".into(), 0.5),
+            ("maximum_width_atr".into(), 8.0),
+            ("strict_closed_bar_breakout".into(), 1.0),
+            ("invalidation_close_reclaims_rectangle".into(), 1.0),
+            ("expiry_bars_after_line_confirmation".into(), 20.0),
+        ]);
+        StructurePolicyIdentity {
+            schema_version: StructurePolicyIdentity::SCHEMA_VERSION.into(),
+            catalogue_id: "CLASS-RECTANGLE".into(),
+            detector_id: "CLASS-RECTANGLE:v1".into(),
+            detector_version: "CLASS-RECTANGLE:v1".into(),
+            variant_id: "default".into(),
+            parameters_sha256: StructureAttribution::parameters_sha256_for(&parameters),
+            parameters: Some(parameters),
+            context: None,
+        }
+    }
+
     #[test]
     fn structure_policy_action_rejects_unsupported_or_unbounded_choices() {
         let action = StructurePolicyAction {
@@ -1168,6 +1899,7 @@ mod structure_attribution_tests {
             stop_anchor: "sweep_extreme_plus_atr_buffer".into(),
             stop_buffer_atr: 0.05,
             target_anchor: "confirmed_opposing_swing".into(),
+            pattern_boundary: None,
             trailing_activation_percent: None,
             trailing_distance_percent: None,
         };
@@ -1183,6 +1915,147 @@ mod structure_attribution_tests {
         let mut missing_trailing_pair = action;
         missing_trailing_pair.trailing_distance_percent = Some(0.1);
         assert!(!missing_trailing_pair.is_valid());
+    }
+
+    #[test]
+    fn pattern_boundary_selector_is_exact_identity_bound_and_legacy_compatible() {
+        let mut action = StructurePolicyAction {
+            schema_version: 1,
+            entry_timing: "confirmation_close".into(),
+            entry_buffer_atr: None,
+            stop_anchor: "pattern_invalidation".into(),
+            stop_buffer_atr: 0.0,
+            target_anchor: "pattern_target".into(),
+            pattern_boundary: Some(StructurePatternBoundarySelector {
+                pattern_id: "CLASS-RECTANGLE".into(),
+                stop_anchor: "pattern_invalidation".into(),
+                target_anchor: "pattern_target".into(),
+            }),
+            trailing_activation_percent: None,
+            trailing_distance_percent: None,
+        };
+        assert!(action.is_valid());
+        let identity = rectangle_policy_identity();
+        assert!(identity.is_valid());
+        assert!(identity.has_verified_parameters());
+        assert_eq!(
+            identity.parameters_sha256,
+            "sha256:d5feafecb74cf44fdac1a9be8868e3938e9893280d278162a3212adb09717898"
+        );
+        assert!(action.matches_identity(&identity));
+
+        let mut wrong_detector_version = identity.clone();
+        wrong_detector_version.detector_version = "v1".into();
+        assert!(!action.matches_identity(&wrong_detector_version));
+        let mut mismatched = identity.clone();
+        mismatched.variant_id = "other".into();
+        assert!(!action.matches_identity(&mismatched));
+
+        let mut altered_parameters = identity.clone();
+        altered_parameters
+            .parameters
+            .as_mut()
+            .unwrap()
+            .insert("minimum_formation_bars".into(), 11.0);
+        altered_parameters.parameters_sha256 = StructureAttribution::parameters_sha256_for(
+            altered_parameters.parameters.as_ref().unwrap(),
+        );
+        assert!(!action.matches_identity(&altered_parameters));
+
+        let mut mismatched_hash = identity.clone();
+        mismatched_hash.parameters_sha256 = format!("sha256:{}", "a".repeat(64));
+        assert!(!action.matches_identity(&mismatched_hash));
+
+        let legacy = StructurePolicyAction {
+            schema_version: 1,
+            entry_timing: "confirmation_close".into(),
+            entry_buffer_atr: None,
+            stop_anchor: "sweep_extreme_plus_atr_buffer".into(),
+            stop_buffer_atr: 0.05,
+            target_anchor: "confirmed_opposing_swing".into(),
+            pattern_boundary: None,
+            trailing_activation_percent: None,
+            trailing_distance_percent: None,
+        };
+        let mut legacy_json = serde_json::to_value(&legacy).unwrap();
+        legacy_json
+            .as_object_mut()
+            .unwrap()
+            .remove("pattern_boundary");
+        let restored: StructurePolicyAction = serde_json::from_value(legacy_json).unwrap();
+        assert!(restored.pattern_boundary.is_none());
+        assert!(restored.is_valid());
+        assert!(!restored.matches_identity(&identity));
+
+        action.pattern_boundary.as_mut().unwrap().target_anchor = "arbitrary_level".into();
+        assert!(!action.is_valid());
+
+        let mut hybrid = action.clone();
+        hybrid.pattern_boundary = Some(StructurePatternBoundarySelector {
+            pattern_id: "CLASS-RECTANGLE".into(),
+            stop_anchor: "pattern_invalidation".into(),
+            target_anchor: "pattern_target".into(),
+        });
+        hybrid.stop_anchor = "sweep_extreme".into();
+        assert!(!hybrid.is_valid());
+
+        let mut unselected_pattern_anchor = action;
+        unselected_pattern_anchor.pattern_boundary = None;
+        assert!(!unselected_pattern_anchor.is_valid());
+    }
+
+    #[test]
+    fn legacy_structure_policy_action_anchors_match_only_rev_sfp_and_rev123_identity() {
+        let mut action = StructurePolicyAction {
+            schema_version: 1,
+            entry_timing: "confirmation_close".into(),
+            entry_buffer_atr: None,
+            stop_anchor: "sweep_extreme_plus_atr_buffer".into(),
+            stop_buffer_atr: 0.05,
+            target_anchor: "confirmed_opposing_swing".into(),
+            pattern_boundary: None,
+            trailing_activation_percent: None,
+            trailing_distance_percent: None,
+        };
+        assert!(action.is_valid());
+
+        let mut identity = rectangle_policy_identity();
+        identity.catalogue_id = "REV-SFP".into();
+        identity.detector_id = "REV-SFP:v1".into();
+        identity.detector_version = "REV-SFP:v1".into();
+        identity.parameters = Some(BTreeMap::from([("penetration_atr".into(), 0.1)]));
+        identity.parameters_sha256 =
+            StructureAttribution::parameters_sha256_for(identity.parameters.as_ref().unwrap());
+        assert!(action.matches_identity(&identity));
+
+        identity.catalogue_id = "REV-123".into();
+        identity.detector_id = "REV-123:v1".into();
+        identity.detector_version = "REV-123:v1".into();
+        identity.parameters = Some(BTreeMap::from([("point1".into(), 1.0)]));
+        identity.parameters_sha256 =
+            StructureAttribution::parameters_sha256_for(identity.parameters.as_ref().unwrap());
+        assert!(!action.matches_identity(&identity));
+
+        action.stop_anchor = "point1_invalidation".into();
+        action.stop_buffer_atr = 0.0;
+        assert!(action.is_valid());
+        assert!(action.matches_identity(&identity));
+
+        identity.catalogue_id = "REV-SFP".into();
+        identity.detector_id = "REV-SFP:v1".into();
+        identity.detector_version = "REV-SFP:v1".into();
+        assert!(!action.matches_identity(&identity));
+
+        identity = rectangle_policy_identity();
+        action.stop_anchor = "sweep_extreme_plus_atr_buffer".into();
+        action.stop_buffer_atr = 0.05;
+        assert!(action.is_valid());
+        assert!(!action.matches_identity(&identity));
+
+        action.stop_anchor = "point1_invalidation".into();
+        action.stop_buffer_atr = 0.0;
+        assert!(action.is_valid());
+        assert!(!action.matches_identity(&identity));
     }
 
     #[test]
@@ -1213,6 +2086,7 @@ mod structure_attribution_tests {
             sweep_extreme: Some(101.0),
             target_level: Some(95.0),
             structure_geometry: None,
+            structure_pattern_geometry: None,
             atr_at_sweep: Some(2.0),
             atr_at_structure: None,
             penetration_atr: Some(0.2),
@@ -1272,6 +2146,100 @@ mod structure_attribution_tests {
     }
 
     #[test]
+    fn wedge_attribution_requires_exact_non_triangle_source_contract() {
+        let triangle_parameters = BTreeMap::from([
+            ("confirmed_shared_high_low_trendlines".into(), 1.0),
+            ("confirmed_pivots".into(), 4.0),
+            ("triangle_shape".into(), 1.0),
+            ("maximum_flat_boundary_slope_atr".into(), 0.25),
+            ("minimum_converging_boundary_slope_atr".into(), 0.25),
+            ("minimum_initial_width_atr".into(), 0.5),
+            ("maximum_initial_width_atr".into(), 8.0),
+            ("minimum_width_reduction_fraction".into(), 0.10),
+            ("strict_closed_bar_breakout".into(), 1.0),
+            ("expiry_bars_after_line_confirmation".into(), 10.0),
+            ("expiry_bars_after_breakout".into(), 10.0),
+            ("pivot_left".into(), 2.0),
+            ("pivot_right".into(), 2.0),
+        ]);
+        let mut triangle = attribution();
+        triangle.catalogue_id = "CLASS-ASCENDING-TRIANGLE".into();
+        triangle.detector_id = "CLASS-ASCENDING-TRIANGLE:v1".into();
+        triangle.detector_version = "CLASS-ASCENDING-TRIANGLE:v1".into();
+        triangle.variant_id = "default".into();
+        triangle.parameters_sha256 =
+            StructureAttribution::parameters_sha256_for(&triangle_parameters);
+        triangle.parameters = Some(triangle_parameters);
+        assert!(
+            triangle.is_valid(),
+            "existing triangle schema remains accepted"
+        );
+        assert_eq!(
+            triangle.parameters_sha256,
+            "sha256:9a507a3166f9e1d287b2fcdb817f6de95a146c0a778db23540b40d025d193f3b"
+        );
+
+        for (detector, catalogue, shape) in [
+            ("CLASS-RISING-WEDGE:v1", "CLASS-RISING-WEDGE", 1.0),
+            ("CLASS-FALLING-WEDGE:v1", "CLASS-FALLING-WEDGE", 2.0),
+        ] {
+            let parameters = BTreeMap::from([
+                ("confirmed_pivots".into(), 4.0),
+                ("wedge_shape".into(), shape),
+                ("minimum_converging_boundary_slope_atr".into(), 0.25),
+                ("minimum_initial_width_atr".into(), 0.5),
+                ("maximum_initial_width_atr".into(), 8.0),
+                ("minimum_width_reduction_fraction".into(), 0.10),
+                ("expiry_bars_after_line_confirmation".into(), 10.0),
+                ("expiry_bars_after_breakout".into(), 10.0),
+                ("pivot_left".into(), 2.0),
+                ("pivot_right".into(), 2.0),
+            ]);
+            let mut source = attribution();
+            source.catalogue_id = catalogue.into();
+            source.detector_id = detector.into();
+            source.detector_version = detector.into();
+            source.variant_id = "default".into();
+            source.parameters_sha256 = StructureAttribution::parameters_sha256_for(&parameters);
+            source.parameters = Some(parameters.clone());
+            assert!(source.is_valid(), "{detector}");
+            assert_eq!(
+                source.parameters_sha256,
+                if shape == 1.0 {
+                    "sha256:d6a7379ceaf3ca2efcec8086009f62a792509df46059e6f8b5785dafd6e953c1"
+                } else {
+                    "sha256:dc5434cc17eaed6dc8dcb2b03e3dbc3adba9e9eecf46b4d3fe54b35c1e794ceb"
+                }
+            );
+
+            let mut wrong_shape = source.clone();
+            wrong_shape
+                .parameters
+                .as_mut()
+                .unwrap()
+                .insert("wedge_shape".into(), if shape == 1.0 { 2.0 } else { 1.0 });
+            wrong_shape.parameters_sha256 = StructureAttribution::parameters_sha256_for(
+                wrong_shape.parameters.as_ref().unwrap(),
+            );
+            assert!(!wrong_shape.is_valid(), "{detector} shape mismatch");
+
+            let mut triangle_schema = source;
+            triangle_schema
+                .parameters
+                .as_mut()
+                .unwrap()
+                .insert("triangle_shape".into(), shape);
+            triangle_schema.parameters_sha256 = StructureAttribution::parameters_sha256_for(
+                triangle_schema.parameters.as_ref().unwrap(),
+            );
+            assert!(
+                !triangle_schema.is_valid(),
+                "{detector} triangle schema rejected"
+            );
+        }
+    }
+
+    #[test]
     fn typed_reversal_geometry_requires_complete_chronological_point_identity() {
         let mut context = StructureAttributionContext {
             structure_geometry: Some(crate::StructureReversalGeometry {
@@ -1279,6 +2247,7 @@ mod structure_attribution_tests {
                 point2: Some((2_000, 110.0)),
                 point3: Some((3_000, 100.0)),
                 invalidation_level: Some(90.0),
+                pivots: None,
             }),
             ..Default::default()
         };
@@ -1292,6 +2261,404 @@ mod structure_attribution_tests {
             .as_mut()
             .unwrap()
             .invalidation_level = Some(91.0);
+        assert!(!context.is_valid());
+    }
+
+    #[test]
+    fn rectangle_pattern_geometry_accepts_exact_causal_mirrored_boundaries() {
+        let geometry_for = |direction: &str, mirrored: bool| {
+            let pivots = if mirrored {
+                vec![(100, 100.0), (200, 110.0), (300, 99.0), (400, 111.0)]
+            } else {
+                vec![(100, 110.0), (200, 100.0), (300, 111.0), (400, 99.0)]
+            };
+            let (highs, lows) = if mirrored {
+                ([1, 3], [0, 2])
+            } else {
+                ([0, 2], [1, 3])
+            };
+            let upper = [pivots[highs[0]], pivots[highs[1]]];
+            let lower = [pivots[lows[0]], pivots[lows[1]]];
+            let value_at_500 = |line: [(u64, f64); 2]| {
+                line[0].1
+                    + (line[1].1 - line[0].1) / (line[1].0 - line[0].0) as f64
+                        * (500 - line[0].0) as f64
+            };
+            let upper_at_breakout = value_at_500(upper);
+            let lower_at_breakout = value_at_500(lower);
+            let width = upper_at_breakout - lower_at_breakout;
+            let anchor = if direction == "bullish" {
+                lows[1]
+            } else {
+                highs[1]
+            };
+            crate::StructurePatternGeometry {
+                detector_id: "CLASS-RECTANGLE:v1".into(),
+                observed_at_ms: Some(500),
+                pivots: Some(pivots.clone()),
+                pivot_detection_at_ms: Some(vec![110, 210, 310, 410]),
+                pivot_confirmation_at_ms: Some(vec![120, 220, 320, 420]),
+                invalidation_anchor_index: Some(anchor),
+                invalidation_level: Some(pivots[anchor].1),
+                target_level: Some(if direction == "bullish" {
+                    upper_at_breakout + width
+                } else {
+                    lower_at_breakout - width
+                }),
+                occurred_at_ms: Some(pivots[0].0),
+                detected_at_ms: Some(410),
+                confirmed_at_ms: Some(500),
+                expiry_at_ms: Some(2_500),
+                ..Default::default()
+            }
+        };
+
+        for (direction, mirrored) in [
+            ("bullish", false),
+            ("bearish", false),
+            ("bullish", true),
+            ("bearish", true),
+        ] {
+            let geometry = geometry_for(direction, mirrored);
+            let context = StructureAttributionContext {
+                direction: Some(direction.into()),
+                level: geometry.invalidation_level,
+                target_level: geometry.target_level,
+                structure_pattern_geometry: Some(geometry),
+                ..Default::default()
+            };
+            assert!(context.is_valid(), "{direction}, mirrored={mirrored}");
+
+            let mut source = attribution();
+            source.catalogue_id = "CLASS-RECTANGLE".into();
+            source.detector_id = "CLASS-RECTANGLE:v1".into();
+            source.detector_version = "CLASS-RECTANGLE:v1".into();
+            source.variant_id = "default".into();
+            source.parameters = rectangle_policy_identity().parameters;
+            source.parameters_sha256 =
+                StructureAttribution::parameters_sha256_for(source.parameters.as_ref().unwrap());
+            source.context = Some(context);
+            assert!(
+                source.is_valid(),
+                "attribution: {direction}, mirrored={mirrored}"
+            );
+        }
+    }
+
+    #[test]
+    fn rectangle_pattern_geometry_rejects_terminal_stale_future_and_mismatched_source() {
+        let valid = {
+            let mut geometry = crate::StructurePatternGeometry {
+                detector_id: "CLASS-RECTANGLE:v1".into(),
+                observed_at_ms: Some(500),
+                pivots: Some(vec![(100, 110.0), (200, 100.0), (300, 111.0), (400, 99.0)]),
+                pivot_detection_at_ms: Some(vec![110, 210, 310, 410]),
+                pivot_confirmation_at_ms: Some(vec![120, 220, 320, 420]),
+                invalidation_anchor_index: Some(3),
+                invalidation_level: Some(99.0),
+                target_level: Some(125.5),
+                occurred_at_ms: Some(100),
+                detected_at_ms: Some(410),
+                confirmed_at_ms: Some(500),
+                expiry_at_ms: Some(2_500),
+                ..Default::default()
+            };
+            geometry.observed_at_ms = Some(500);
+            geometry
+        };
+        let context_for = |geometry: crate::StructurePatternGeometry| StructureAttributionContext {
+            direction: Some("bullish".into()),
+            level: geometry.invalidation_level,
+            target_level: geometry.target_level,
+            structure_pattern_geometry: Some(geometry),
+            ..Default::default()
+        };
+        assert!(context_for(valid.clone()).is_valid());
+
+        let mut invalidated = valid.clone();
+        invalidated.invalidated_at_ms = Some(480);
+        assert!(
+            !context_for(invalidated).is_valid(),
+            "terminal invalidation"
+        );
+
+        let mut expired = valid.clone();
+        expired.observed_at_ms = Some(2_501);
+        expired.expired_at_ms = Some(2_501);
+        assert!(!context_for(expired).is_valid(), "expired source");
+
+        let mut stale = valid.clone();
+        stale.observed_at_ms = Some(2_501);
+        assert!(!context_for(stale).is_valid(), "observation after expiry");
+
+        let mut future = valid.clone();
+        future.confirmed_at_ms = Some(501);
+        assert!(
+            !context_for(future).is_valid(),
+            "future breakout confirmation"
+        );
+
+        let mut future_pivot = valid.clone();
+        future_pivot.pivot_confirmation_at_ms.as_mut().unwrap()[3] = 501;
+        assert!(
+            !context_for(future_pivot).is_valid(),
+            "future pivot confirmation"
+        );
+
+        let mut wrong_detector = valid.clone();
+        wrong_detector.detector_id = "CLASS-UNSUPPORTED:v1".into();
+        assert!(
+            !context_for(wrong_detector).is_valid(),
+            "mismatched detector"
+        );
+
+        let mut wrong_anchor = valid.clone();
+        wrong_anchor.invalidation_anchor_index = Some(2);
+        assert!(!context_for(wrong_anchor).is_valid(), "wrong boundary side");
+
+        let mut wrong_invalidation = valid.clone();
+        wrong_invalidation.invalidation_level = Some(98.0);
+        assert!(
+            !context_for(wrong_invalidation).is_valid(),
+            "wrong anchor price"
+        );
+
+        let mut wrong_target = valid.clone();
+        wrong_target.target_level = Some(125.0);
+        assert!(
+            !context_for(wrong_target).is_valid(),
+            "target not source projection"
+        );
+
+        let mut wrong_direction = context_for(valid.clone());
+        wrong_direction.direction = Some("bearish".into());
+        assert!(!wrong_direction.is_valid(), "mismatched breakout direction");
+
+        let mut malformed_pivots = valid.clone();
+        malformed_pivots.pivots.as_mut().unwrap()[2].0 = 250;
+        assert!(
+            !context_for(malformed_pivots).is_valid(),
+            "unordered pivots"
+        );
+    }
+
+    #[test]
+    fn classical_pattern_geometry_requires_exact_aligned_causal_pivots() {
+        let valid = crate::StructurePatternGeometry {
+            detector_id: "CLASS-DOUBLE:v1".into(),
+            observed_at_ms: Some(500),
+            pivots: Some(vec![(100, 90.0), (200, 110.0), (300, 95.0), (400, 109.0)]),
+            pivot_detection_at_ms: Some(vec![110, 210, 310, 410]),
+            pivot_confirmation_at_ms: Some(vec![150, 250, 350, 450]),
+            invalidation_anchor_index: Some(1),
+            invalidation_level: Some(110.0),
+            target_level: Some(80.0),
+            occurred_at_ms: Some(300),
+            detected_at_ms: Some(410),
+            confirmed_at_ms: Some(460),
+            expiry_at_ms: Some(1_000),
+            ..Default::default()
+        };
+        let mut context = StructureAttributionContext {
+            direction: Some("bearish".into()),
+            structure_pattern_geometry: Some(valid.clone()),
+            ..Default::default()
+        };
+        assert!(context.is_valid());
+        assert_eq!(context.policy_scope().structure_pattern_geometry, None);
+
+        for (detector, direction, pivots, anchor, invalidation, target) in [
+            (
+                "CLASS-RISING-WEDGE:v1",
+                "bullish",
+                vec![(100, 110.0), (200, 95.0), (300, 112.0), (400, 99.0)],
+                3,
+                99.0,
+                130.0,
+            ),
+            (
+                "CLASS-RISING-WEDGE:v1",
+                "bearish",
+                vec![(100, 110.0), (200, 95.0), (300, 112.0), (400, 99.0)],
+                2,
+                112.0,
+                80.0,
+            ),
+            (
+                "CLASS-FALLING-WEDGE:v1",
+                "bullish",
+                vec![(100, 110.0), (200, 95.0), (300, 105.5), (400, 93.0)],
+                3,
+                93.0,
+                130.0,
+            ),
+            (
+                "CLASS-FALLING-WEDGE:v1",
+                "bearish",
+                vec![(100, 110.0), (200, 95.0), (300, 105.5), (400, 93.0)],
+                2,
+                105.5,
+                80.0,
+            ),
+        ] {
+            let geometry = crate::StructurePatternGeometry {
+                detector_id: detector.into(),
+                observed_at_ms: Some(1_500),
+                pivots: Some(pivots.clone()),
+                pivot_detection_at_ms: Some(vec![110, 210, 310, 410]),
+                pivot_confirmation_at_ms: Some(vec![150, 250, 350, 450]),
+                invalidation_anchor_index: Some(anchor),
+                invalidation_level: Some(invalidation),
+                target_level: Some(target),
+                occurred_at_ms: Some(100),
+                detected_at_ms: Some(410),
+                confirmed_at_ms: Some(460),
+                expiry_at_ms: Some(1_500),
+                ..Default::default()
+            };
+            context.direction = Some(direction.into());
+            context.structure_pattern_geometry = Some(geometry.clone());
+            assert!(context.is_valid(), "{detector} {direction}");
+
+            let mut pre_breakout = geometry.clone();
+            pre_breakout.confirmed_at_ms = Some(450);
+            context.structure_pattern_geometry = Some(pre_breakout);
+            assert!(
+                !context.is_valid(),
+                "breakout must follow pivot confirmation"
+            );
+
+            let mut future = geometry.clone();
+            future.observed_at_ms = Some(459);
+            context.structure_pattern_geometry = Some(future);
+            assert!(!context.is_valid(), "future breakout must fail closed");
+
+            let mut invalidated = geometry.clone();
+            invalidated.invalidated_at_ms = Some(470);
+            context.structure_pattern_geometry = Some(invalidated);
+            assert!(!context.is_valid(), "invalidated wedge must fail closed");
+
+            let mut wrong_orientation = geometry;
+            let wrong = if detector == "CLASS-RISING-WEDGE:v1" {
+                vec![(100, 110.0), (200, 95.0), (300, 105.5), (400, 93.0)]
+            } else {
+                vec![(100, 110.0), (200, 95.0), (300, 112.0), (400, 99.0)]
+            };
+            wrong_orientation.pivots = Some(wrong);
+            context.structure_pattern_geometry = Some(wrong_orientation);
+            assert!(
+                !context.is_valid(),
+                "opposite wedge slope orientation rejected"
+            );
+        }
+
+        let mut mirrored = valid.clone();
+        mirrored.pivots = Some(vec![(100, 110.0), (200, 90.0), (300, 105.0), (400, 91.0)]);
+        mirrored.invalidation_level = Some(90.0);
+        mirrored.target_level = Some(120.0);
+        mirrored.invalidation_anchor_index = Some(1);
+        context.direction = Some("bullish".into());
+        context.structure_pattern_geometry = Some(mirrored);
+        assert!(context.is_valid());
+
+        let mut mismatched_invalidation = valid.clone();
+        mismatched_invalidation.invalidation_level = Some(109.5);
+        context.direction = Some("bearish".into());
+        context.structure_pattern_geometry = Some(mismatched_invalidation);
+        assert!(!context.is_valid());
+
+        let mut malformed = valid.clone();
+        malformed.pivot_detection_at_ms.as_mut().unwrap().pop();
+        context.structure_pattern_geometry = Some(malformed);
+        assert!(!context.is_valid());
+
+        let mut future_confirmation = valid.clone();
+        future_confirmation
+            .pivot_confirmation_at_ms
+            .as_mut()
+            .unwrap()[2] = 501;
+        context.structure_pattern_geometry = Some(future_confirmation);
+        assert!(!context.is_valid());
+
+        let mut bad_anchor = valid.clone();
+        bad_anchor.invalidation_anchor_index = Some(4);
+        context.structure_pattern_geometry = Some(bad_anchor);
+        assert!(!context.is_valid());
+
+        let mut hs = valid;
+        hs.detector_id = "CLASS-HS:v1".into();
+        hs.pivots = Some(vec![
+            (100, 100.0),
+            (200, 90.0),
+            (300, 115.0),
+            (400, 91.0),
+            (500, 101.0),
+        ]);
+        hs.pivot_detection_at_ms = Some(vec![110, 210, 310, 410, 510]);
+        hs.pivot_confirmation_at_ms = Some(vec![150, 250, 350, 450, 550]);
+        hs.observed_at_ms = Some(600);
+        hs.invalidation_anchor_index = Some(2);
+        hs.invalidation_level = Some(115.0);
+        hs.detected_at_ms = Some(510);
+        hs.confirmed_at_ms = Some(560);
+        hs.expiry_at_ms = Some(1_000);
+        context.direction = Some("bearish".into());
+        context.structure_pattern_geometry = Some(hs);
+        assert!(context.is_valid());
+
+        let mut inverse_hs = crate::StructurePatternGeometry {
+            detector_id: "CLASS-HS:v1".into(),
+            observed_at_ms: Some(600),
+            pivots: Some(vec![
+                (100, 100.0),
+                (200, 110.0),
+                (300, 95.0),
+                (400, 109.0),
+                (500, 99.0),
+            ]),
+            pivot_detection_at_ms: Some(vec![110, 210, 310, 410, 510]),
+            pivot_confirmation_at_ms: Some(vec![150, 250, 350, 450, 550]),
+            invalidation_anchor_index: Some(2),
+            invalidation_level: Some(95.0),
+            target_level: Some(120.0),
+            occurred_at_ms: Some(100),
+            detected_at_ms: Some(510),
+            confirmed_at_ms: Some(560),
+            expiry_at_ms: Some(1_000),
+            ..Default::default()
+        };
+        context.direction = Some("bullish".into());
+        context.structure_pattern_geometry = Some(inverse_hs.clone());
+        assert!(context.is_valid());
+        inverse_hs.invalidation_level = Some(96.0);
+        context.structure_pattern_geometry = Some(inverse_hs);
+        assert!(!context.is_valid());
+
+        let mut rising_channel = crate::StructurePatternGeometry {
+            detector_id: "CLASS-CHANNEL:v1".into(),
+            observed_at_ms: Some(600),
+            pivots: Some(vec![(100, 110.0), (200, 100.0), (300, 112.0), (400, 102.0)]),
+            pivot_detection_at_ms: Some(vec![110, 210, 310, 410]),
+            pivot_confirmation_at_ms: Some(vec![150, 250, 350, 450]),
+            invalidation_anchor_index: Some(3),
+            invalidation_level: Some(102.0),
+            occurred_at_ms: Some(100),
+            detected_at_ms: Some(450),
+            confirmed_at_ms: Some(550),
+            expiry_at_ms: Some(1_000),
+            ..Default::default()
+        };
+        context.direction = Some("bullish".into());
+        context.structure_pattern_geometry = Some(rising_channel.clone());
+        assert!(context.is_valid());
+        rising_channel.pivots = Some(vec![(100, 112.0), (200, 102.0), (300, 110.0), (400, 100.0)]);
+        rising_channel.invalidation_anchor_index = Some(2);
+        rising_channel.invalidation_level = Some(110.0);
+        context.direction = Some("bearish".into());
+        context.structure_pattern_geometry = Some(rising_channel.clone());
+        assert!(context.is_valid());
+        rising_channel.invalidation_level = Some(109.0);
+        context.structure_pattern_geometry = Some(rising_channel);
         assert!(!context.is_valid());
     }
 
@@ -1449,6 +2816,10 @@ impl LearnedStructurePolicy {
             && self
                 .action
                 .as_ref()
+                .is_some_and(|action| action.matches_identity(&self.identity))
+            && self
+                .action
+                .as_ref()
                 .zip(self.action_sha256.as_deref())
                 .is_some_and(|(action, digest)| action.sha256() == digest)
     }
@@ -1465,14 +2836,56 @@ pub struct StructurePolicyAction {
     pub stop_anchor: String,
     pub stop_buffer_atr: f64,
     pub target_anchor: String,
+    /// Optional exact source-pattern boundary selectors. Omitted by legacy
+    /// REV-SFP actions; consumers must still validate opportunity-level source
+    /// geometry and lineage before execution.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern_boundary: Option<StructurePatternBoundarySelector>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trailing_activation_percent: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub trailing_distance_percent: Option<f64>,
 }
 
+/// Typed selectors for authoritative pattern-provided boundaries. This
+/// intentionally supports only the currently contracted CLASS-RECTANGLE
+/// geometry; unknown patterns remain non-executable.
+#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
+pub struct StructurePatternBoundarySelector {
+    pub pattern_id: String,
+    pub stop_anchor: String,
+    pub target_anchor: String,
+}
+
+impl StructurePatternBoundarySelector {
+    pub fn is_valid(&self) -> bool {
+        self.pattern_id == "CLASS-RECTANGLE"
+            && self.stop_anchor == "pattern_invalidation"
+            && self.target_anchor == "pattern_target"
+    }
+}
+
 impl StructurePolicyAction {
     pub fn is_valid(&self) -> bool {
+        let anchors_are_valid = match self.pattern_boundary.as_ref() {
+            Some(selector) => {
+                selector.is_valid()
+                    && self.stop_anchor == "pattern_invalidation"
+                    && self.stop_buffer_atr == 0.0
+                    && self.target_anchor == "pattern_target"
+            }
+            None => {
+                matches!(
+                    self.stop_anchor.as_str(),
+                    "sweep_extreme" | "sweep_extreme_plus_atr_buffer" | "point1_invalidation"
+                ) && self.target_anchor == "confirmed_opposing_swing"
+                    && if self.stop_anchor == "point1_invalidation" {
+                        self.stop_buffer_atr == 0.0
+                    } else {
+                        (0.05..=1.0).contains(&self.stop_buffer_atr)
+                    }
+            }
+        };
         self.schema_version == 1
             && matches!(
                 self.entry_timing.as_str(),
@@ -1481,17 +2894,8 @@ impl StructurePolicyAction {
             && self
                 .entry_buffer_atr
                 .is_none_or(|value| value.is_finite() && (0.0..=1.0).contains(&value))
-            && matches!(
-                self.stop_anchor.as_str(),
-                "sweep_extreme" | "sweep_extreme_plus_atr_buffer" | "point1_invalidation"
-            )
             && self.stop_buffer_atr.is_finite()
-            && if self.stop_anchor == "point1_invalidation" {
-                self.stop_buffer_atr == 0.0
-            } else {
-                (0.05..=1.0).contains(&self.stop_buffer_atr)
-            }
-            && self.target_anchor == "confirmed_opposing_swing"
+            && anchors_are_valid
             && self.trailing_activation_percent.is_some()
                 == self.trailing_distance_percent.is_some()
             && self
@@ -1500,6 +2904,63 @@ impl StructurePolicyAction {
             && self
                 .trailing_distance_percent
                 .is_none_or(|value| value.is_finite() && value > 0.0)
+    }
+
+    pub fn matches_identity(&self, identity: &StructurePolicyIdentity) -> bool {
+        if !identity.is_valid() || !identity.has_verified_parameters() {
+            return false;
+        }
+        match self.pattern_boundary.as_ref() {
+            None => {
+                identity.variant_id == "default"
+                    && match identity.catalogue_id.as_str() {
+                        "REV-SFP" => {
+                            identity.detector_id == "REV-SFP:v1"
+                                && identity.detector_version == "REV-SFP:v1"
+                                && matches!(
+                                    self.stop_anchor.as_str(),
+                                    "sweep_extreme" | "sweep_extreme_plus_atr_buffer"
+                                )
+                        }
+                        "REV-123" => {
+                            identity.detector_id == "REV-123:v1"
+                                && identity.detector_version == "REV-123:v1"
+                                && self.stop_anchor == "point1_invalidation"
+                                && self.stop_buffer_atr == 0.0
+                        }
+                        _ => false,
+                    }
+            }
+            Some(selector) => {
+                selector.is_valid()
+                    && identity.catalogue_id == "CLASS-RECTANGLE"
+                    && identity.detector_id == "CLASS-RECTANGLE:v1"
+                    && identity.detector_version == "CLASS-RECTANGLE:v1"
+                    && identity.variant_id == "default"
+                    && Self::canonical_rectangle_parameters(identity)
+            }
+        }
+    }
+
+    fn canonical_rectangle_parameters(identity: &StructurePolicyIdentity) -> bool {
+        let expected = BTreeMap::from([
+            ("shared_confirmed_channel_lines", 1.0),
+            ("confirmed_alternating_boundary_interactions", 4.0),
+            ("minimum_formation_bars", 10.0),
+            ("maximum_formation_bars", 100.0),
+            ("maximum_boundary_drift_atr", 0.25),
+            ("minimum_width_atr", 0.5),
+            ("maximum_width_atr", 8.0),
+            ("strict_closed_bar_breakout", 1.0),
+            ("invalidation_close_reclaims_rectangle", 1.0),
+            ("expiry_bars_after_line_confirmation", 20.0),
+        ]);
+        identity.parameters.as_ref().is_some_and(|parameters| {
+            parameters.len() == expected.len()
+                && expected
+                    .iter()
+                    .all(|(key, value)| parameters.get(*key).is_some_and(|actual| actual == value))
+        })
     }
 
     pub fn sha256(&self) -> String {
@@ -1798,6 +3259,12 @@ pub enum FeedbackEvent {
         structure_policy_reference: Option<StructurePolicyReference>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         structure_evidence_disposition: Option<String>,
+        /// Source-issued catalogue observation, separate from valid
+        /// attribution and its evidence disposition.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        structure_observation: Option<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        structure_observation_disposition: Option<String>,
         /// Source-backed per-arm execution or explicit no-order evidence.
         /// This field is descriptive unless every strict promotion gate passes.
         #[serde(default, skip_serializing_if = "Option::is_none")]

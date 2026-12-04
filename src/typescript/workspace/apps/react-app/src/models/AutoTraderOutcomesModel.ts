@@ -59,8 +59,33 @@ type RawStructureAttribution = {
     occurred_at_ms?: number | null;
     detected_at_ms?: number | null;
     confirmed_at_ms?: number | null;
+    invalidated_at_ms?: number | null;
+    expired_at_ms?: number | null;
     expiry_at_ms?: number | null;
     confirmation_bars?: number | null;
+    structure_geometry?: {
+      point1?: [number, number] | null;
+      point2?: [number, number] | null;
+      point3?: [number, number] | null;
+      invalidation_level?: number | null;
+      pivots?: Array<[number, number]> | null;
+    } | null;
+    structure_pattern_geometry?: {
+      detector_id?: string;
+      observed_at_ms?: number | null;
+      pivots?: Array<[number, number]> | null;
+      pivot_detection_at_ms?: number[] | null;
+      pivot_confirmation_at_ms?: number[] | null;
+      invalidation_anchor_index?: number | null;
+      invalidation_level?: number | null;
+      target_level?: number | null;
+      occurred_at_ms?: number | null;
+      detected_at_ms?: number | null;
+      confirmed_at_ms?: number | null;
+      invalidated_at_ms?: number | null;
+      expired_at_ms?: number | null;
+      expiry_at_ms?: number | null;
+    } | null;
   } | null;
 };
 type RawStructurePolicyReference = {
@@ -522,6 +547,8 @@ export type AutoTraderOutcome = {
   symbol: string;
   side: string;
   openedAt: number;
+  /** Exact decision-stage signal timestamp; never inferred from first fill. */
+  decisionAt?: number;
   closedAt?: number;
   quantity: number;
   remainingQuantity?: number;
@@ -2699,6 +2726,17 @@ export class AutoTraderOutcomesModel {
           this.gateAuditCache.records,
         );
       const trades = new Map<string, TradeAudit>();
+      const decisionTimes = new Map<string, number>();
+      for (const record of this.gateAuditCache.records) {
+        if (
+          record.stage === 'decision' &&
+          record.decision_id &&
+          typeof record.signal_timestamp === 'number' &&
+          Number.isFinite(record.signal_timestamp) &&
+          record.signal_timestamp > 0
+        )
+          decisionTimes.set(record.decision_id, record.signal_timestamp);
+      }
       for (const record of this.auditRows) {
         if (!record.decision_id) continue;
         const trade = trades.get(record.decision_id) ?? { exits: [] };
@@ -2855,6 +2893,7 @@ export class AutoTraderOutcomesModel {
               rowId: (fullyClosed ? 'closed:' : 'partial:') + decisionId,
               status: fullyClosed ? 'Closed' : 'Partially closed',
               decisionId,
+              decisionAt: decisionTimes.get(decisionId),
               symbol,
               side: entry.side ?? '—',
               openedAt: entry.timestamp ?? 0,
@@ -3308,6 +3347,7 @@ export class AutoTraderOutcomesModel {
           rowId,
           status: 'Open',
           decisionId,
+          decisionAt: decisionTimes.get(decisionId),
           symbol,
           side,
           openedAt:

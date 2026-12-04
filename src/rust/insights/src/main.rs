@@ -14,9 +14,9 @@ use futures_util::StreamExt;
 use insights::{
     daily_summary, latency,
     signals::{
-        ExternalMarketFeatures, NewsAttribution, NewsHeadlineAttribution, ScoutPathSample,
-        SignalEngine, SignalEvaluation, SignalSnapshot, SignalStore, StoredSignalRecord,
-        StructureIdentityCheckpoint,
+        ExternalMarketFeatures, NewsAttribution, NewsHeadlineAttribution,
+        RestorableStructureCheckpoint, ScoutPathSample, SignalEngine, SignalEvaluation,
+        SignalSnapshot, SignalStore, StoredSignalRecord, StructureIdentityCheckpoint,
     },
 };
 use rsocket_rust::prelude::*;

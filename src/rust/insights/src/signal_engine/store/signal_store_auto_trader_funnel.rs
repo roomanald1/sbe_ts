@@ -3701,6 +3701,34 @@ mod auto_trader_funnel_tests {
         }
         transaction.commit().unwrap();
 
+        let seeded_summary = connection
+            .query_row(
+                "SELECT SUM(record_count) FROM auto_trader_funnel_minute_summary
+                 WHERE minute_start_ms >= ?1 AND minute_start_ms < ?2",
+                params![complete_from_ms, window_end_ms],
+                |row| row.get::<_, Option<i64>>(0),
+            )
+            .unwrap()
+            .unwrap_or_default();
+        assert_eq!(
+            seeded_summary,
+            (AUTOTRADER_FUNNEL_OPPORTUNITY_ROW_LIMIT + 1) as i64,
+            "the deterministic fixture must seed all weekly source rows"
+        );
+        let seeded_minutes = connection
+            .query_row(
+                "SELECT COUNT(*) FROM auto_trader_funnel_minute_summary
+                 WHERE minute_start_ms >= ?1 AND minute_start_ms < ?2",
+                params![complete_from_ms, window_end_ms],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        assert_eq!(
+            seeded_minutes,
+            per_minute_count.len() as i64,
+            "the deterministic fixture must cover every weekly minute"
+        );
+
         let started = std::time::Instant::now();
         let snapshot = load_auto_trader_funnel_snapshot_sync_at(&path, window_end_ms).unwrap();
         let elapsed = started.elapsed();

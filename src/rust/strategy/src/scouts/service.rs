@@ -270,6 +270,9 @@ pub async fn serve_scout_service_routes_for_test(
                             Some(
                                 "/scout-outcome"
                                     | "/scout-plan"
+                                    | "/live-candidates"
+                                    | "/live-inputs"
+                                    | "/internal/learning-snapshot"
                                     | "/replay/outcomes"
                                     | "/replay/searches"
                                     | "/replay/instances"
@@ -1362,6 +1365,27 @@ fn live_scout_market_state_key(signal: &serde_json::Value) -> String {
         .map_or_else(|| "unknown".to_owned(), |regime| format!("legacy:{regime}"))
 }
 
+/// Keep live parameter-probe batches scoped to the exact source opportunity.
+/// Several detectors can report on one Insights event; grouping only by
+/// profile/direction/time would otherwise overwrite their baseline arms.
+fn live_scout_source_opportunity_key(signal: &serde_json::Value) -> String {
+    let Some(attribution) = signal
+        .get("structure_attribution")
+        .filter(|attribution| attribution.is_object())
+    else {
+        return String::new();
+    };
+    let source_event_id = signal
+        .get("source_insight_event_id")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or_default();
+    format!(
+        "{}|{}",
+        source_event_id,
+        serde_json::to_string(attribution).unwrap_or_default()
+    )
+}
+
 fn attach_live_scout_market_regime(signal: &mut serde_json::Value) {
     if let Some(regime) = live_scout_evidence_regime(signal) {
         signal["market_regime"] = serde_json::json!(regime);
@@ -1383,7 +1407,10 @@ fn live_scout_learning_context(
 
 #[cfg(test)]
 mod live_scout_regime_attach_tests {
-    use super::{attach_live_scout_market_regime, live_scout_evidence_regime};
+    use super::{
+        attach_live_scout_market_regime, live_scout_evidence_regime,
+        live_scout_source_opportunity_key,
+    };
     use serde_json::json;
 
     #[test]
@@ -1440,6 +1467,52 @@ mod live_scout_regime_attach_tests {
         assert_eq!(live_scout_evidence_regime(&without_evidence), None);
         attach_live_scout_market_regime(&mut without_evidence);
         assert!(without_evidence.get("market_regime").is_none());
+    }
+
+    #[test]
+    fn live_probe_identity_separates_source_opportunities_without_splitting_arms() {
+        let baseline = json!({
+            "source_insight_event_id":"insights-event:test-1",
+            "structure_attribution":{
+                "catalogue_id":"CLASS-DOUBLE",
+                "detector_id":"CLASS-DOUBLE:v1",
+                "detector_version":"CLASS-DOUBLE:v1",
+                "variant_id":"default",
+                "parameters_sha256":"sha256:test",
+                "opportunity_cluster_id":"cluster-a"
+            }
+        });
+        let variant = baseline.clone();
+        let mut other_event = baseline.clone();
+        other_event["source_insight_event_id"] = json!("insights-event:test-2");
+        let other_opportunity = json!({
+            "source_insight_event_id":"insights-event:test-1",
+            "structure_attribution":{
+                "catalogue_id":"CLASS-HS",
+                "detector_id":"CLASS-HS:v1",
+                "detector_version":"CLASS-HS:v1",
+                "variant_id":"default",
+                "parameters_sha256":"sha256:test",
+                "opportunity_cluster_id":"cluster-b"
+            }
+        });
+
+        assert_eq!(
+            live_scout_source_opportunity_key(&baseline),
+            live_scout_source_opportunity_key(&variant),
+            "baseline and parameter arms from one exact opportunity must coalesce"
+        );
+        assert_ne!(
+            live_scout_source_opportunity_key(&baseline),
+            live_scout_source_opportunity_key(&other_opportunity),
+            "different catalogue/cluster identities from one event must not overwrite"
+        );
+        assert_ne!(
+            live_scout_source_opportunity_key(&baseline),
+            live_scout_source_opportunity_key(&other_event),
+            "different Insights event identities must not share a live probe batch"
+        );
+        assert!(live_scout_source_opportunity_key(&json!({"symbol":"BTC-USDT"})).is_empty());
     }
 }
 
@@ -3083,7 +3156,7 @@ async fn receive_live_scout_inputs(
             .or_else(|| signal.get("timestamp").and_then(serde_json::Value::as_u64))
             .unwrap_or(now_ms);
         let market_state_key = live_scout_market_state_key(&signal);
-        let batch_key = format!(
+        let mut batch_key = format!(
             "{}|{}|{}|{}|{}|{}",
             strategy,
             symbol,
@@ -3092,6 +3165,11 @@ async fn receive_live_scout_inputs(
             signal_timestamp_ms,
             serde_json::to_string(&baseline.parameters).unwrap_or_default()
         );
+        let source_opportunity_key = live_scout_source_opportunity_key(&signal);
+        if !source_opportunity_key.is_empty() {
+            batch_key.push_str("|source-opportunity:");
+            batch_key.push_str(&source_opportunity_key);
+        }
         if variant.is_none()
             && ranked_parameter_variants_for_case(
                 &snapshot,
@@ -4312,6 +4390,8 @@ fn outcome_event(outcome: &ScoutOutcomeRequest, tested: &BTreeMap<String, f64>) 
         structure_attribution: outcome.structure_attribution.clone(),
         structure_policy_reference: outcome.structure_policy_reference.clone(),
         structure_evidence_disposition: outcome.structure_evidence_disposition.clone(),
+        structure_observation: outcome.structure_observation.clone(),
+        structure_observation_disposition: outcome.structure_observation_disposition.clone(),
         executable_arm_evidence: outcome.executable_arm_evidence.clone(),
         profile_id: strategies::profile_id(profile_symbol, &outcome.strategy, &parameters),
         parameters,
@@ -4403,6 +4483,7 @@ fn paired_event(
             .signal_timestamp_ms
             .abs_diff(variant.signal_timestamp_ms)
             > 10_000
+        || !same_source_structure_observation(baseline, variant)
     {
         return None;
     }
@@ -4467,6 +4548,14 @@ fn paired_event(
         structure_attribution: variant.structure_attribution.clone(),
         structure_policy_reference: variant.structure_policy_reference.clone(),
         structure_evidence_disposition: variant.structure_evidence_disposition.clone(),
+        structure_observation: baseline
+            .structure_observation
+            .clone()
+            .or_else(|| variant.structure_observation.clone()),
+        structure_observation_disposition: baseline
+            .structure_observation_disposition
+            .clone()
+            .or_else(|| variant.structure_observation_disposition.clone()),
         executable_arm_evidence: variant.executable_arm_evidence.clone(),
         profile_id: strategies::profile_id(profile_symbol, &variant.strategy, &parameters),
         parameters,
@@ -4478,6 +4567,19 @@ fn paired_event(
         specs,
         net_return_percent: variant.net_return_percent - baseline.net_return_percent,
     })
+}
+
+fn same_source_structure_observation(
+    baseline: &ScoutOutcomeRequest,
+    variant: &ScoutOutcomeRequest,
+) -> bool {
+    (baseline.structure_observation.is_none()
+        || variant.structure_observation.is_none()
+        || baseline.structure_observation == variant.structure_observation)
+        && (baseline.structure_observation_disposition.is_none()
+            || variant.structure_observation_disposition.is_none()
+            || baseline.structure_observation_disposition
+                == variant.structure_observation_disposition)
 }
 
 fn same_structure_attribution(
@@ -4531,6 +4633,59 @@ mod structure_attribution_pair_tests {
         }
     }
 
+    fn rectangle_attribution(
+        arm_role: &str,
+        opportunity_cluster_id: &str,
+    ) -> strategies::StructureAttribution {
+        let parameters = BTreeMap::from([
+            ("shared_confirmed_channel_lines".into(), 1.0),
+            ("confirmed_alternating_boundary_interactions".into(), 4.0),
+            ("minimum_formation_bars".into(), 10.0),
+            ("maximum_formation_bars".into(), 100.0),
+            ("maximum_boundary_drift_atr".into(), 0.25),
+            ("minimum_width_atr".into(), 0.5),
+            ("maximum_width_atr".into(), 8.0),
+            ("strict_closed_bar_breakout".into(), 1.0),
+            ("invalidation_close_reclaims_rectangle".into(), 1.0),
+            ("expiry_bars_after_line_confirmation".into(), 20.0),
+        ]);
+        let geometry = strategies::StructurePatternGeometry {
+            detector_id: "CLASS-RECTANGLE:v1".into(),
+            observed_at_ms: Some(500),
+            pivots: Some(vec![(100, 110.0), (200, 100.0), (300, 111.0), (400, 99.0)]),
+            pivot_detection_at_ms: Some(vec![110, 210, 310, 410]),
+            pivot_confirmation_at_ms: Some(vec![120, 220, 320, 420]),
+            invalidation_anchor_index: Some(2),
+            invalidation_level: Some(111.0),
+            target_level: Some(85.5),
+            occurred_at_ms: Some(100),
+            detected_at_ms: Some(410),
+            confirmed_at_ms: Some(500),
+            expiry_at_ms: Some(2_500),
+            ..Default::default()
+        };
+        let context = strategies::StructureAttributionContext {
+            timeframe: Some("60000ms".into()),
+            direction: Some("bearish".into()),
+            level: geometry.invalidation_level,
+            target_level: geometry.target_level,
+            structure_pattern_geometry: Some(geometry),
+            ..Default::default()
+        };
+        strategies::StructureAttribution {
+            schema_version: strategies::StructureAttribution::SCHEMA_VERSION.into(),
+            catalogue_id: "CLASS-RECTANGLE".into(),
+            detector_id: "CLASS-RECTANGLE:v1".into(),
+            detector_version: "CLASS-RECTANGLE:v1".into(),
+            variant_id: "default".into(),
+            parameters_sha256: strategies::StructureAttribution::parameters_sha256_for(&parameters),
+            parameters: Some(parameters),
+            opportunity_cluster_id: opportunity_cluster_id.into(),
+            arm_role: arm_role.into(),
+            context: Some(context),
+        }
+    }
+
     fn paired_outcome(
         role: &str,
         attribution: strategies::StructureAttribution,
@@ -4555,6 +4710,8 @@ mod structure_attribution_pair_tests {
             structure_attribution: Some(attribution),
             structure_policy_reference: None,
             structure_evidence_disposition: Some("untested".into()),
+            structure_observation: None,
+            structure_observation_disposition: None,
             executable_arm_evidence: None,
             horizon_seconds: Some(60),
             strategy_parameters: BTreeMap::from([("minimum_momentum".into(), 0.5)]),
@@ -4680,6 +4837,105 @@ mod structure_attribution_pair_tests {
         mismatched = candidate;
         mismatched.source_insight_event_id = Some("insights-event:other".into());
         assert!(paired_event("structure-comparison", &baseline, &mismatched).is_none());
+    }
+
+    #[test]
+    fn rectangle_pair_requires_exact_verified_source_identity_and_arm_roles() {
+        let baseline = rectangle_attribution("baseline", "op1-00000000000000000000000000000005");
+        let candidate = rectangle_attribution("context", "op1-00000000000000000000000000000005");
+        assert!(baseline.is_valid());
+        assert!(candidate.is_valid());
+        assert!(same_structure_attribution(
+            Some(&baseline),
+            Some(&candidate)
+        ));
+
+        let mut mismatched = candidate.clone();
+        mismatched.opportunity_cluster_id = "op1-00000000000000000000000000000006".into();
+        assert!(!same_structure_attribution(
+            Some(&baseline),
+            Some(&mismatched)
+        ));
+        mismatched = candidate.clone();
+        mismatched.parameters_sha256 = format!("sha256:{}", "b".repeat(64));
+        assert!(!same_structure_attribution(
+            Some(&baseline),
+            Some(&mismatched)
+        ));
+        mismatched = candidate.clone();
+        mismatched.detector_version = "CLASS-RECTANGLE:v2".into();
+        assert!(!same_structure_attribution(
+            Some(&baseline),
+            Some(&mismatched)
+        ));
+        mismatched = candidate;
+        mismatched.arm_role = "baseline".into();
+        assert!(!same_structure_attribution(
+            Some(&baseline),
+            Some(&mismatched)
+        ));
+    }
+
+    #[test]
+    fn paired_outcome_preserves_source_observation_without_merging_conflicts() {
+        let mut baseline = paired_outcome("baseline", attribution("baseline", "cluster-a"));
+        let mut variant = paired_outcome("variant", attribution("context", "cluster-a"));
+        let source_observation = serde_json::json!({
+            "schema_version":"structure_observation:v1",
+            "catalogue_id":"REV-2BAR",
+            "detector_id":"REV-2BAR:v1",
+            "detector_version":"REV-2BAR:v1",
+            "variant_id":"default",
+            "parameters_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "opportunity_cluster_id":null,
+            "observed_at_ms":100,
+            "occurred_at_ms":80,
+            "detected_at_ms":90,
+            "confirmed_at_ms":95,
+            "expiry_at_ms":200,
+            "source_projection":{
+                "catalogue_id":"REV-2BAR",
+                "detector_id":"REV-2BAR:v1",
+                "detector_version":"REV-2BAR:v1",
+                "variant_id":"default",
+                "parameters_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "opportunity_cluster_id":null,
+                "observed_at_ms":100,
+                "occurred_at_ms":80,
+                "detected_at_ms":90,
+                "confirmed_at_ms":95,
+                "expiry_at_ms":200,
+                "opportunity_identity_version":0,
+                "availability":"available",
+                "market_stream_status":"continuous",
+                "result":"match"
+            }
+        });
+        baseline.structure_observation = Some(source_observation.clone());
+        baseline.structure_observation_disposition = Some("incomplete".into());
+        let event = paired_event("structure-comparison", &baseline, &variant).unwrap();
+        let FeedbackEvent::ScoutOutcome {
+            structure_observation,
+            structure_observation_disposition,
+            ..
+        } = event
+        else {
+            panic!()
+        };
+        assert_eq!(structure_observation, Some(source_observation.clone()));
+        assert_eq!(
+            structure_observation_disposition.as_deref(),
+            Some("incomplete")
+        );
+
+        // A valid second arm can provide the identical source evidence, but
+        // two incompatible source observations must never be coalesced.
+        variant.structure_observation = Some(source_observation);
+        variant.structure_observation_disposition = Some("incomplete".into());
+        assert!(paired_event("structure-comparison", &baseline, &variant).is_some());
+        variant.structure_observation.as_mut().unwrap()["source_projection"]["detector_id"] =
+            serde_json::json!("REV-3BAR:v1");
+        assert!(paired_event("structure-comparison", &baseline, &variant).is_none());
     }
 }
 
@@ -6711,10 +6967,16 @@ mod rev_sfp_assignment_delivery_tests {
             )
             .await
             .expect("production Scout route responds");
-        assert_eq!(response.status(), StatusCode::OK);
+        let status = response.status();
         let body = to_bytes(response.into_body(), 2_000_000)
             .await
             .expect("read Scout plan response body");
+        assert_eq!(
+            status,
+            StatusCode::OK,
+            "production Scout plan failed: {}",
+            String::from_utf8_lossy(&body)
+        );
         serde_json::from_slice(&body).expect("deserialize Scout plan response")
     }
 

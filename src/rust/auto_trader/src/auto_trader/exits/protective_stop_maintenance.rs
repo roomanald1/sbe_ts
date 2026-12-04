@@ -66,25 +66,22 @@ fn protective_trigger_adjustment_request_id(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct ProfileProtectionTarget {
-    net_return_percent: f64,
-    reason: &'static str,
+pub(super) struct ProfileProtectionTarget {
+    pub(super) net_return_percent: f64,
+    pub(super) reason: &'static str,
 }
 
 #[derive(Clone, Debug)]
-struct ProfileTriggerOverride {
-    trigger_price: f64,
-    target_net_return_percent: f64,
-    reason: &'static str,
-    policy_source: String,
-    profile_id: String,
-    profile_version: u64,
+pub(super) struct ProfileTriggerOverride {
+    pub(super) trigger_price: f64,
+    pub(super) target_net_return_percent: f64,
+    pub(super) reason: &'static str,
+    pub(super) policy_source: String,
+    pub(super) profile_id: String,
+    pub(super) profile_version: u64,
 }
 
-fn absolute_stop_anchor_within_initial_risk(
-    position: &TraderPosition,
-    trigger_price: f64,
-) -> bool {
+fn absolute_stop_anchor_within_initial_risk(position: &TraderPosition, trigger_price: f64) -> bool {
     let Some(authorized_risk) = position
         .initial_risk_reference
         .as_ref()
@@ -183,17 +180,27 @@ fn profile_trigger_override(
     position: &TraderPosition,
     target: ProfileProtectionTarget,
 ) -> Option<ProfileTriggerOverride> {
+    profile_trigger_override_at(position, target, current_time_ms())
+}
+
+pub(super) fn profile_trigger_override_at(
+    position: &TraderPosition,
+    target: ProfileProtectionTarget,
+    now_ms: u64,
+) -> Option<ProfileTriggerOverride> {
     let provenance = position.exit_parameter_provenance.as_ref()?;
     let profile_id = provenance["profile_id"].as_str()?.to_owned();
     let profile_version = provenance["profile_version"].as_u64()?;
     let applied_structure_catalogue = provenance["structure_policy_application"]["catalogue_id"]
         .as_str()
-        .filter(|catalogue| matches!(*catalogue, "REV-SFP" | "REV-123"));
-    let expected_structure_stop_source = applied_structure_catalogue.map(|catalogue| match catalogue {
-        "REV-SFP" => "validated_rev_sfp_structure_policy",
-        "REV-123" => "validated_rev_123_structure_policy",
-        _ => unreachable!(),
-    });
+        .filter(|catalogue| matches!(*catalogue, "REV-SFP" | "REV-123" | "CLASS-RECTANGLE"));
+    let expected_structure_stop_source =
+        applied_structure_catalogue.map(|catalogue| match catalogue {
+            "REV-SFP" => "validated_rev_sfp_structure_policy",
+            "REV-123" => "validated_rev_123_structure_policy",
+            "CLASS-RECTANGLE" => "validated_class_rectangle_structure_policy",
+            _ => unreachable!(),
+        });
     if target.reason == "initial-stop-floor"
         && expected_structure_stop_source
             .is_some_and(|source| provenance["stop_loss"]["source"].as_str() == Some(source))
@@ -210,7 +217,7 @@ fn profile_trigger_override(
         {
             return None;
         }
-        let trigger_price = validated_rev_sfp_policy_anchor(position, "stop_loss")?;
+        let trigger_price = validated_structure_policy_anchor(position, "stop_loss", now_ms)?;
         if !absolute_stop_anchor_within_initial_risk(position, trigger_price) {
             return None;
         }
@@ -225,17 +232,17 @@ fn profile_trigger_override(
             reason: target.reason,
             policy_source: format!(
                 "validated_{}_structure_policy_absolute_stop_anchor",
-                applied_structure_catalogue?.to_ascii_lowercase().replace('-', "_")
+                applied_structure_catalogue?
+                    .to_ascii_lowercase()
+                    .replace('-', "_")
             ),
             profile_id,
             profile_version,
         });
     }
     if target.reason == "initial-stop-floor"
-        && provenance["stop_loss"]["source"].as_str()
-            == Some("exploratory_scout_structural_arm")
-        && provenance["scout_exploratory_arm_application"]["status"]
-            == "applied_exploratory"
+        && provenance["stop_loss"]["source"].as_str() == Some("exploratory_scout_structural_arm")
+        && provenance["scout_exploratory_arm_application"]["status"] == "applied_exploratory"
     {
         let lifecycle = position.lifecycle_identity.as_ref()?;
         let assignment_value = position
@@ -250,8 +257,7 @@ fn profile_trigger_override(
                     .and_then(|decision| decision.get("scout_execution_assignment"))
                     .cloned()
             })?;
-        let assignment: ScoutExecutionAssignment =
-            serde_json::from_value(assignment_value).ok()?;
+        let assignment: ScoutExecutionAssignment = serde_json::from_value(assignment_value).ok()?;
         let ScoutExecutionArmAction::Structural {
             policy,
             stop_price,
@@ -272,11 +278,9 @@ fn profile_trigger_override(
             || !policy.is_valid()
             || action_sha256 != &policy.sha256()
             || (source_stop - *stop_price).abs() > 1e-9
-            || provenance["scout_exploratory_arm_application"]["source_insight_event_id"]
-                .as_str()
+            || provenance["scout_exploratory_arm_application"]["source_insight_event_id"].as_str()
                 != Some(assignment.source_insight_event_id.as_str())
-            || provenance["scout_exploratory_arm_application"]["opportunity_cluster_id"]
-                .as_str()
+            || provenance["scout_exploratory_arm_application"]["opportunity_cluster_id"].as_str()
                 != Some(assignment.opportunity_cluster_id.as_str())
             || provenance["scout_exploratory_arm_application"]["comparison_id"].as_str()
                 != Some(assignment.comparison_id.as_str())
@@ -420,12 +424,10 @@ async fn reconcile_protection_adjustments_from_barrier(
                 && row["lifecycle_trade_id"].as_str() == Some(position_lifecycle.trade_id.as_str())
                 && row["profile_id"].as_str() == position_lifecycle.profile_id.as_deref()
                 && row["profile_version"].as_u64() == position_lifecycle.profile_version
-                && row["request_id"]
-                    .as_str()
-                    .is_some_and(|id| {
-                        id.starts_with("autotrader-protection-v1:")
-                            || id.starts_with("autotrader-protection-v2:")
-                    })
+                && row["request_id"].as_str().is_some_and(|id| {
+                    id.starts_with("autotrader-protection-v1:")
+                        || id.starts_with("autotrader-protection-v2:")
+                })
                 && row["reason"].as_str().is_some_and(|reason| {
                     matches!(reason, "trailing-stop" | "breakeven-protection")
                 })
@@ -770,6 +772,7 @@ async fn ensure_protective_stops(state: &AutoTraderState) -> Result<(), (StatusC
             );
         }
     }
+    let now_ms = state.now_ms();
     for (symbol, strategy, position) in lots {
         if blocked_symbols.contains(&symbol) {
             continue;
@@ -840,12 +843,14 @@ async fn ensure_protective_stops(state: &AutoTraderState) -> Result<(), (StatusC
         }
         let protection_target = profile_protective_barrier_target_return_percent(&position);
         let source_structural_stop = matches!(
-            position.exit_parameter_provenance.as_ref().and_then(|provenance| {
-                provenance["stop_loss"]["source"].as_str()
-            }),
+            position
+                .exit_parameter_provenance
+                .as_ref()
+                .and_then(|provenance| { provenance["stop_loss"]["source"].as_str() }),
             Some(
                 "validated_rev_sfp_structure_policy"
                     | "validated_rev_123_structure_policy"
+                    | "validated_class_rectangle_structure_policy"
                     | "exploratory_scout_structural_arm"
             )
         );
@@ -857,12 +862,12 @@ async fn ensure_protective_stops(state: &AutoTraderState) -> Result<(), (StatusC
                 reason: "initial-stop-floor",
             });
         let trigger_override = protection_target
-            .and_then(|target| profile_trigger_override(&position, target))
+            .and_then(|target| profile_trigger_override_at(&position, target, now_ms))
             .or_else(|| {
                 (source_structural_stop && protection_target.is_none())
                     .then_some(initial_stop_floor)
                     .flatten()
-                    .and_then(|target| profile_trigger_override(&position, target))
+                    .and_then(|target| profile_trigger_override_at(&position, target, now_ms))
             });
         if let Some(target) = protection_target {
             for barrier in &active {
@@ -1083,6 +1088,7 @@ mod profile_protective_barrier_adjustment_tests {
                 point2: Some((2, 100.0)),
                 point3: Some((3, 101.0)),
                 invalidation_level: Some(99.0),
+                pivots: None,
             }),
             ..strategy::StructureAttributionContext::default()
         };
@@ -1129,6 +1135,8 @@ mod profile_protective_barrier_adjustment_tests {
             "structure_policy_application": {
                 "status":"applied",
                 "catalogue_id":"REV-123",
+                "stop_anchor":"point1_invalidation",
+                "stop_buffer_atr":0.0,
                 "policy_reference":reference,
                 "detector_id":"REV-123:v1",
                 "detector_version":"REV-123:v1",
@@ -1152,7 +1160,10 @@ mod profile_protective_barrier_adjustment_tests {
             override_target.policy_source,
             "validated_rev_123_structure_policy_absolute_stop_anchor"
         );
-        assert!(absolute_stop_anchor_within_initial_risk(&position, override_target.trigger_price));
+        assert!(absolute_stop_anchor_within_initial_risk(
+            &position,
+            override_target.trigger_price
+        ));
         assert!(!absolute_stop_anchor_within_initial_risk(&position, 98.9));
     }
 

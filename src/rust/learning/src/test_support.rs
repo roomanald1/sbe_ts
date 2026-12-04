@@ -137,6 +137,7 @@ pub fn test_only_structure_policy_qualification_envelope(
         countertrend_close_at_ms: None,
         scout_arm_evidence: None,
         structure_geometry: None,
+        structure_pattern_geometry: None,
     };
     let action = strategy::StructurePolicyAction {
         schema_version: 1,
@@ -145,6 +146,7 @@ pub fn test_only_structure_policy_qualification_envelope(
         stop_anchor: "sweep_extreme_plus_atr_buffer".into(),
         stop_buffer_atr: 0.1,
         target_anchor: "confirmed_opposing_swing".into(),
+        pattern_boundary: None,
         trailing_activation_percent: None,
         trailing_distance_percent: None,
     };

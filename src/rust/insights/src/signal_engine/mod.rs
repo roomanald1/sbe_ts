@@ -35,6 +35,7 @@ const MAX_STRUCTURE_IDENTITY_CHECKPOINT_SYMBOLS: i64 = 512;
 
 include!("engine/signal_contracts.rs");
 include!("engine/signal_engine_types.rs");
+include!("engine/signal_checkpoint.rs");
 
 impl Default for SignalEngine {
     fn default() -> Self {
@@ -72,6 +73,7 @@ impl Default for SignalEngine {
             structure_occurrence_identities: BTreeMap::new(),
             structure_occurrence_armed: BTreeSet::new(),
             structure_current_bar: None,
+            structure_checkpoint_candle: None,
             structure_last_trade_at: None,
             structure_last_completed_at: None,
             structure_last_closed_close: None,
@@ -196,6 +198,7 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
             let mut failed_scout_paths = Vec::new();
             let mut completed_scout_paths = Vec::new();
             let mut structure_identity_checkpoints = Vec::new();
+            let mut structure_checkpoints = Vec::new();
             for request in &batch {
                 match &request.operation {
                     WriteOperation::Records(records) => {
@@ -218,6 +221,42 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                             checkpoint.symbol.clone(),
                             checkpoint.version,
                             payload,
+                        ));
+                    }
+                    WriteOperation::StructureCheckpoint {
+                        identity,
+                        candle,
+                        model,
+                    } => {
+                        if !valid_structure_identity_checkpoint(identity) {
+                            anyhow::bail!("invalid structure identity checkpoint");
+                        }
+                        if candle.as_ref().is_some_and(|candle| {
+                            !candle.is_valid()
+                                || candle.symbol != identity.symbol
+                                || Some(candle.closed_bar_epoch) != identity.closed_bar_epoch
+                                || Some(candle.closed_bar_cursor) != identity.closed_bar_cursor
+                        }) {
+                            anyhow::bail!("misaligned structure closed-candle checkpoint");
+                        }
+                        if model.as_ref().is_some_and(|model| !model.is_valid()) {
+                            anyhow::bail!("invalid or oversized structure model checkpoint");
+                        }
+                        if candle.is_some()
+                            && identity.closed_bar_cursor.is_some_and(|cursor| {
+                                cursor >= STRUCTURE_MODEL_CHECKPOINT_EVERY_CLOSED_BARS
+                                    && cursor % STRUCTURE_MODEL_CHECKPOINT_EVERY_CLOSED_BARS == 0
+                            })
+                            && model.is_none()
+                        {
+                            anyhow::bail!("bounded structure model checkpoint unavailable at boundary");
+                        }
+                        structure_checkpoints.push((
+                            identity.symbol.clone(),
+                            identity.version,
+                            serde_json::to_vec(identity)?,
+                            candle.clone(),
+                            model.clone(),
                         ));
                     }
                     WriteOperation::Audit { decision_id, stage, timestamp, symbol, payload } => {
@@ -276,6 +315,134 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                 transaction.execute(
                     "DELETE FROM structure_identity_checkpoint WHERE symbol NOT IN (SELECT symbol FROM structure_identity_checkpoint ORDER BY updated_at_ms DESC LIMIT ?1)",
                     [MAX_STRUCTURE_IDENTITY_CHECKPOINT_SYMBOLS],
+                )?;
+            }
+            if !structure_checkpoints.is_empty() {
+                for (symbol, version, identity_payload, candle, model) in structure_checkpoints {
+                    let updated_at_ms = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis()
+                        .min(i64::MAX as u128) as i64;
+                    if candle.as_ref().is_some_and(|candle| candle.closed_bar_cursor == 1) {
+                        transaction.execute(
+                            "DELETE FROM structure_model_checkpoint WHERE symbol=?1",
+                            [&symbol],
+                        )?;
+                        transaction.execute(
+                            "DELETE FROM structure_closed_candle_tail WHERE symbol=?1",
+                            [&symbol],
+                        )?;
+                    }
+                    if let Some(candle) = candle.as_ref().filter(|candle| {
+                        candle.closed_bar_epoch > 1 || candle.closed_bar_cursor > 1
+                    }) {
+                        let prior_tail: Option<(i64, i64)> = transaction
+                            .query_row(
+                                "SELECT closed_bar_epoch, closed_bar_cursor
+                                 FROM structure_closed_candle_tail WHERE symbol=?1
+                                 ORDER BY closed_bar_cursor DESC LIMIT 1",
+                                [&symbol],
+                                |row| Ok((row.get(0)?, row.get(1)?)),
+                            )
+                            .optional()?;
+                        let prior_model: Option<(i64, i64)> = transaction
+                            .query_row(
+                                "SELECT closed_bar_epoch, closed_bar_cursor
+                                 FROM structure_model_checkpoint WHERE symbol=?1",
+                                [&symbol],
+                                |row| Ok((row.get(0)?, row.get(1)?)),
+                            )
+                            .optional()?;
+                        let prior = prior_tail.or(prior_model);
+                        let expected_prior = match (
+                            candle.closed_bar_epoch.checked_sub(1),
+                            candle.closed_bar_cursor.checked_sub(1),
+                        ) {
+                            (Some(epoch), Some(cursor)) if epoch > 0 && cursor > 0 => {
+                                Some((i64::try_from(epoch)?, i64::try_from(cursor)?))
+                            }
+                            _ => anyhow::bail!("structure candle epoch/cursor predecessor underflow"),
+                        };
+                        if prior != expected_prior {
+                            anyhow::bail!("structure candle tail is not contiguous with its checkpoint");
+                        }
+                    }
+                    if let Some(candle) = candle {
+                        transaction.execute(
+                            "INSERT INTO structure_closed_candle_tail(
+                               symbol, closed_bar_epoch, closed_bar_cursor, candle_bytes
+                             ) VALUES (?1, ?2, ?3, ?4)
+                             ON CONFLICT(symbol, closed_bar_epoch, closed_bar_cursor)
+                             DO UPDATE SET candle_bytes=excluded.candle_bytes",
+                            params![
+                                symbol,
+                                candle.closed_bar_epoch as i64,
+                                candle.closed_bar_cursor as i64,
+                                bincode::serialize(&candle.candle)?
+                            ],
+                        )?;
+                    }
+                    if let Some(model) = model {
+                        transaction.execute(
+                            "INSERT INTO structure_model_checkpoint(
+                               symbol, version, closed_bar_epoch, closed_bar_cursor,
+                               close_time_ms, sha256, model_bytes, updated_at_ms
+                             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                             ON CONFLICT(symbol) DO UPDATE SET
+                               version=excluded.version,
+                               closed_bar_epoch=excluded.closed_bar_epoch,
+                               closed_bar_cursor=excluded.closed_bar_cursor,
+                               close_time_ms=excluded.close_time_ms,
+                               sha256=excluded.sha256,
+                               model_bytes=excluded.model_bytes,
+                               updated_at_ms=excluded.updated_at_ms",
+                            params![
+                                symbol,
+                                model.version as i64,
+                                model.closed_bar_epoch as i64,
+                                model.closed_bar_cursor as i64,
+                                model.close_time_ms as i64,
+                                model.sha256,
+                                model.model_bytes,
+                                updated_at_ms
+                            ],
+                        )?;
+                        transaction.execute(
+                            "DELETE FROM structure_closed_candle_tail
+                             WHERE symbol=?1 AND
+                               (closed_bar_epoch != ?2 OR closed_bar_cursor <= ?3)",
+                            params![
+                                symbol,
+                                model.closed_bar_epoch as i64,
+                                model.closed_bar_cursor as i64
+                            ],
+                        )?;
+                    }
+                    transaction.execute(
+                        "INSERT INTO structure_identity_checkpoint(
+                           symbol, version, payload, updated_at_ms
+                         ) VALUES (?1, ?2, ?3, ?4)
+                         ON CONFLICT(symbol) DO UPDATE SET version=excluded.version,
+                           payload=excluded.payload, updated_at_ms=excluded.updated_at_ms",
+                        params![symbol, version as i64, identity_payload, updated_at_ms],
+                    )?;
+                }
+                transaction.execute(
+                    "DELETE FROM structure_identity_checkpoint
+                     WHERE symbol NOT IN (SELECT symbol FROM structure_identity_checkpoint
+                       ORDER BY updated_at_ms DESC LIMIT ?1)",
+                    [MAX_STRUCTURE_IDENTITY_CHECKPOINT_SYMBOLS],
+                )?;
+                transaction.execute(
+                    "DELETE FROM structure_model_checkpoint
+                     WHERE symbol NOT IN (SELECT symbol FROM structure_identity_checkpoint)",
+                    [],
+                )?;
+                transaction.execute(
+                    "DELETE FROM structure_closed_candle_tail
+                     WHERE symbol NOT IN (SELECT symbol FROM structure_identity_checkpoint)",
+                    [],
                 )?;
             }
             if !audit_rows.is_empty() {

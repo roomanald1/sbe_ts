@@ -224,6 +224,12 @@ pub struct ScoutOutcomeRequest {
     pub structure_policy_reference: Option<strategies::StructurePolicyReference>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structure_evidence_disposition: Option<String>,
+    /// Exact source-issued failed/incomplete occurrence, kept separate from
+    /// policy attribution so it cannot qualify a policy by itself.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure_observation: Option<serde_json::Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure_observation_disposition: Option<String>,
     /// Catalogue-agnostic executable arm evidence sourced from the Scout or
     /// actual AutoTrader execution. Decision-only/abstention evidence must
     /// remain explicitly non-certifying.

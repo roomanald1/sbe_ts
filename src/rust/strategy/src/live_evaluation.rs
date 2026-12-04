@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     io::{Read, Write},
 };
 
@@ -276,12 +276,46 @@ pub struct LiveStrategyDecisionReport {
     pub reason: Option<String>,
     pub walk_forward_evidence: Option<crate::StrategyWalkForwardEvidence>,
     pub signal: crate::StrategyMarketSignal,
+    /// Additive source-backed diagnostics; never an executable decision input.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub structure_evidence: Option<StrategyStructureEvidence>,
     #[serde(default)]
     pub dated_carry_scan: Option<DatedCarryScanUpdate>,
     #[serde(default)]
     pub dated_carry_candidate: Option<crate::DatedCarryCandidate>,
     #[serde(default)]
     pub dated_carry_settlement: Option<DatedCarrySettlementUpdate>,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StructureEvidenceStatus {
+    Available,
+    Unavailable,
+    Unsupported,
+}
+
+/// Verified source occurrence exposed for diagnostics only. These observations
+/// never change StrategyDecision or become executable order instructions.
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StrategyStructureObservation {
+    pub catalogue_id: String,
+    pub detector_id: String,
+    pub opportunity_cluster_id: String,
+    pub direction: String,
+    pub timeframe_ms: u64,
+    pub observed_at_ms: u64,
+    pub confirmed_at_ms: u64,
+    pub expiry_at_ms: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq, Serialize)]
+pub struct StrategyStructureEvidence {
+    pub schema_version: u16,
+    pub status: StructureEvidenceStatus,
+    pub relevant_catalogue_ids: Vec<String>,
+    pub observations: Vec<StrategyStructureObservation>,
+    pub gap: Option<String>,
 }
 
 /// A per-symbol worker skip or preparation failure that explains why no
@@ -437,6 +471,814 @@ pub struct LiveEvaluationResponse {
     pub error: Option<LiveEvaluationError>,
 }
 
+/// Map only source-supported detector occurrences relevant to an existing
+/// strategy. Missing coverage and unsupported mappings remain explicit.
+pub fn strategy_structure_evidence(
+    strategy: Strategy,
+    signal: &StrategyMarketSignal,
+) -> StrategyStructureEvidence {
+    use crate::structure_catalogue::{
+        STRUCTURE_CATALOGUE, StructureCatalogueCapability, StructureCatalogueFamily as Family,
+        structure_catalogue_capability,
+    };
+
+    let (mapping, family) = match strategy {
+        Strategy::LiveMomentum => ("momentum_continuation", Family::Continuation),
+        Strategy::LiveTradeFlow => ("trade_flow_breakout", Family::Continuation),
+        Strategy::LiveOrderBook => ("order_book_sweep", Family::Reversal),
+        Strategy::LiveAbsorptionPressure => {
+            return unsupported_structure_evidence(
+                "No dedicated absorption-pressure structure detector is registered.",
+            );
+        }
+        Strategy::LiveRangeMeanReversion => ("range_reversal", Family::Reversal),
+        Strategy::LiveVwapDislocation => {
+            return unsupported_structure_evidence(
+                "No supported VWAP reclaim/rejection source detector is registered.",
+            );
+        }
+        Strategy::DatedCarry => {
+            return unsupported_structure_evidence(
+                "Dated carry has no applicable price-structure projection contract.",
+            );
+        }
+        _ => {
+            return unsupported_structure_evidence(
+                "Daily strategy higher-timeframe structure projections are not established.",
+            );
+        }
+    };
+    let relevant = |catalogue_id: &str| match mapping {
+        "momentum_continuation" => {
+            structure_catalogue_capability(catalogue_id)
+                == Some(StructureCatalogueCapability::Supported)
+                && (catalogue_id.starts_with("CONT-")
+                    || matches!(
+                        catalogue_id,
+                        "CLASS-CHANNEL"
+                            | "CLASS-ASCENDING-TRIANGLE"
+                            | "CLASS-DESCENDING-TRIANGLE"
+                            | "CLASS-SYMMETRIC-TRIANGLE"
+                            | "CLASS-RISING-WEDGE"
+                            | "CLASS-FALLING-WEDGE"
+                    ))
+        }
+        "trade_flow_breakout" => matches!(catalogue_id, "CONT-BP" | "CONT-H1H2-L1L2"),
+        "order_book_sweep" => catalogue_id == "REV-SFP",
+        "range_reversal" => matches!(
+            catalogue_id,
+            "REV-SFP" | "CLASS-CUP" | "CLASS-DOUBLE" | "CLASS-HS"
+        ),
+        _ => false,
+    };
+    let relevant_catalogue_ids = STRUCTURE_CATALOGUE
+        .iter()
+        .filter(|entry| {
+            (entry.family == family
+                || (mapping == "momentum_continuation"
+                    && matches!(
+                        entry.id,
+                        "CLASS-CHANNEL"
+                            | "CLASS-ASCENDING-TRIANGLE"
+                            | "CLASS-DESCENDING-TRIANGLE"
+                            | "CLASS-SYMMETRIC-TRIANGLE"
+                            | "CLASS-RISING-WEDGE"
+                            | "CLASS-FALLING-WEDGE"
+                    ))
+                || (mapping == "range_reversal"
+                    && matches!(entry.id, "CLASS-CUP" | "CLASS-DOUBLE" | "CLASS-HS")))
+                && relevant(entry.id)
+                && structure_catalogue_capability(entry.id)
+                    == Some(StructureCatalogueCapability::Supported)
+        })
+        .map(|entry| entry.id.to_owned())
+        .collect::<Vec<_>>();
+    let relevant_set = relevant_catalogue_ids
+        .iter()
+        .map(String::as_str)
+        .collect::<BTreeSet<_>>();
+    let mut observations = Vec::new();
+    let mut saw_relevant_projection = false;
+    for projection in &signal.candle_reversals {
+        let Some(catalogue_id) = projection.catalogue_id.as_deref() else {
+            continue;
+        };
+        if !relevant_set.contains(catalogue_id) {
+            continue;
+        }
+        saw_relevant_projection = true;
+        let (Some(observed_at_ms), Some(confirmed_at_ms), Some(expiry_at_ms)) = (
+            projection.observed_at_ms,
+            projection.confirmed_at_ms,
+            projection.expiry_at_ms,
+        ) else {
+            continue;
+        };
+        if observed_at_ms > signal.timestamp
+            || confirmed_at_ms > signal.timestamp
+            || expiry_at_ms <= signal.timestamp
+            || projection
+                .invalidated_at_ms
+                .is_some_and(|invalidated| invalidated <= signal.timestamp)
+            || projection
+                .expired_at_ms
+                .is_some_and(|expired| expired <= signal.timestamp)
+            || projection
+                .terminal_disposition
+                .as_ref()
+                .is_some_and(|terminal| terminal.source_time_ms <= signal.timestamp)
+        {
+            continue;
+        }
+        let Some(attribution) =
+            projection.source_attribution(signal.market_regime.as_deref(), None)
+        else {
+            continue;
+        };
+        observations.push(StrategyStructureObservation {
+            catalogue_id: attribution.catalogue_id,
+            detector_id: attribution.detector_id,
+            opportunity_cluster_id: attribution.opportunity_cluster_id,
+            direction: projection.direction.clone().unwrap_or_default(),
+            timeframe_ms: projection.timeframe_ms,
+            observed_at_ms,
+            confirmed_at_ms,
+            expiry_at_ms,
+        });
+    }
+    for projection in &signal.continuations {
+        let Some(catalogue_id) = projection.catalogue_id.as_deref() else {
+            continue;
+        };
+        if !relevant_set.contains(catalogue_id) {
+            continue;
+        }
+        saw_relevant_projection = true;
+        let confirmed_at_ms = if projection.lifecycle_state.is_some() {
+            projection
+                .lifecycle_state
+                .as_deref()
+                .filter(|state| *state == "confirmed")
+                .and_then(|_| projection.cup_geometry.as_ref()?.confirmed_at_ms)
+        } else {
+            projection
+                .retest_at_ms
+                .or(projection.countertrend_close_at_ms)
+                .or_else(|| {
+                    projection
+                        .trend_swing_confirmation_at_ms
+                        .map(|times| times.into_iter().max().unwrap_or_default())
+                        .filter(|time| *time > 0)
+                })
+        };
+        let (Some(observed_at_ms), Some(confirmed_at_ms), Some(expiry_at_ms)) = (
+            projection.observed_at_ms,
+            confirmed_at_ms,
+            projection.expiry_at_ms,
+        ) else {
+            continue;
+        };
+        if projection.result != "match"
+            || projection
+                .lifecycle_state
+                .as_deref()
+                .is_some_and(|state| state != "confirmed")
+            || projection
+                .cup_geometry
+                .as_ref()
+                .and_then(|geometry| geometry.invalidated_at_ms)
+                .is_some_and(|invalidated| invalidated <= signal.timestamp)
+            || projection
+                .cup_geometry
+                .as_ref()
+                .and_then(|geometry| geometry.expired_at_ms)
+                .is_some_and(|expired| expired <= signal.timestamp)
+        {
+            continue;
+        }
+        if observed_at_ms > signal.timestamp
+            || confirmed_at_ms > signal.timestamp
+            || expiry_at_ms <= signal.timestamp
+        {
+            continue;
+        }
+        let Some(attribution) =
+            projection.source_attribution(signal.market_regime.as_deref(), None)
+        else {
+            continue;
+        };
+        observations.push(StrategyStructureObservation {
+            catalogue_id: attribution.catalogue_id,
+            detector_id: attribution.detector_id,
+            opportunity_cluster_id: attribution.opportunity_cluster_id,
+            direction: projection.direction.clone().unwrap_or_default(),
+            timeframe_ms: projection.timeframe_ms,
+            observed_at_ms,
+            confirmed_at_ms,
+            expiry_at_ms,
+        });
+    }
+    observations.sort_by(|left, right| {
+        (
+            &left.catalogue_id,
+            &left.detector_id,
+            &left.opportunity_cluster_id,
+        )
+            .cmp(&(
+                &right.catalogue_id,
+                &right.detector_id,
+                &right.opportunity_cluster_id,
+            ))
+    });
+    observations.dedup_by(|left, right| {
+        left.catalogue_id == right.catalogue_id
+            && left.detector_id == right.detector_id
+            && left.opportunity_cluster_id == right.opportunity_cluster_id
+    });
+    let status = if observations.is_empty() {
+        StructureEvidenceStatus::Unavailable
+    } else {
+        StructureEvidenceStatus::Available
+    };
+    let gap = observations.is_empty().then(|| {
+        if saw_relevant_projection {
+            "Relevant projection is unavailable, stale, expired or lacks exact supported source identity.".to_owned()
+        } else {
+            "No applicable source-issued structure observation is present; acquisition/projection coverage remains open.".to_owned()
+        }
+    });
+    StrategyStructureEvidence {
+        schema_version: 1,
+        status,
+        relevant_catalogue_ids,
+        observations,
+        gap,
+    }
+}
+
+fn unsupported_structure_evidence(reason: &str) -> StrategyStructureEvidence {
+    StrategyStructureEvidence {
+        schema_version: 1,
+        status: StructureEvidenceStatus::Unsupported,
+        relevant_catalogue_ids: Vec::new(),
+        observations: Vec::new(),
+        gap: Some(reason.to_owned()),
+    }
+}
+
+#[cfg(test)]
+mod strategy_structure_evidence_tests {
+    use super::*;
+    use crate::{SignalDirection, StrategyDecision, StrategySignal};
+
+    fn source_continuation(expiry_at_ms: u64, include_identity: bool) -> StrategyMarketSignal {
+        let detector_parameters = BTreeMap::from([
+            ("lookback_bars".to_owned(), 20.0),
+            ("minimum_breakout_clearance_atr".to_owned(), 0.05),
+            ("maximum_retest_tolerance_atr".to_owned(), 0.25),
+            ("maximum_retest_bars".to_owned(), 10.0),
+        ]);
+        let mut signal = StrategyMarketSignal {
+            symbol: "BTC-USDT".into(),
+            direction: "bullish".into(),
+            strength: 0.8,
+            timestamp: 150,
+            components: crate::SignalComponents {
+                momentum_10s_percent: Some(0.1),
+                ..Default::default()
+            },
+            ..Default::default()
+        };
+        let mut projection = crate::StructureContinuationProjection {
+            detector_id: "CONT-BP:v1".into(),
+            result: "match".into(),
+            direction: Some("bullish".into()),
+            timeframe_ms: 60_000,
+            availability: "available".into(),
+            market_stream_status: "continuous".into(),
+            observed_at_ms: Some(100),
+            boundary_level: Some(100.0),
+            breakout_at_ms: Some(90),
+            retest_at_ms: Some(100),
+            atr_at_breakout: Some(2.0),
+            retest_tolerance_atr: Some(0.25),
+            expiry_at_ms: Some(expiry_at_ms),
+            ..Default::default()
+        };
+        if include_identity {
+            projection.opportunity_cluster_id = Some("op1-0123456789abcdef0123456789abcdef".into());
+            projection.catalogue_id = Some("CONT-BP".into());
+            projection.opportunity_identity_version = Some(1);
+            projection.detector_version = Some("CONT-BP:v1".into());
+            projection.variant_id = Some("breakout-retest".into());
+            projection.parameters_sha256 = Some(
+                crate::StructureAttribution::parameters_sha256_for(&detector_parameters)
+                    .strip_prefix("sha256:")
+                    .expect("source hash is SHA-256")
+                    .to_owned(),
+            );
+            projection.parameters = Some(detector_parameters);
+        }
+        signal.continuations.push(projection);
+        signal
+    }
+
+    #[test]
+    fn validated_source_evidence_is_additive_and_does_not_change_strategy_decision() {
+        let with_source = source_continuation(200, true);
+        let mut feature_off = with_source.clone();
+        feature_off.continuations.clear();
+        let parameters = BTreeMap::from([
+            ("minimum_momentum".into(), 0.0),
+            ("minimum_signal_strength".into(), 0.0),
+        ]);
+        let with_input = StrategySignal::entry(&with_source, &parameters);
+        let off_input = StrategySignal::entry(&feature_off, &parameters);
+        assert_eq!(with_input.direction, Some(SignalDirection::Long));
+        assert_eq!(
+            Strategy::LiveMomentum.evaluate(&with_input).unwrap(),
+            StrategyDecision::Enter
+        );
+        assert_eq!(
+            Strategy::LiveMomentum.evaluate(&with_input).unwrap(),
+            Strategy::LiveMomentum.evaluate(&off_input).unwrap(),
+            "diagnostics must not affect entry decision fields"
+        );
+
+        let evidence = strategy_structure_evidence(Strategy::LiveMomentum, &with_source);
+        assert_eq!(evidence.schema_version, 1);
+        assert_eq!(evidence.status, StructureEvidenceStatus::Available);
+        assert!(
+            evidence
+                .relevant_catalogue_ids
+                .contains(&"CONT-BP".to_owned())
+        );
+        assert_eq!(evidence.observations.len(), 1);
+        assert_eq!(
+            evidence.observations[0].opportunity_cluster_id,
+            "op1-0123456789abcdef0123456789abcdef"
+        );
+        let report = LiveStrategyDecisionReport {
+            contract_version: LIVE_EVALUATION_CONTRACT_VERSION,
+            event_id: "event-1".into(),
+            event_identity_version: LIVE_STRATEGY_EVENT_ID_VERSION,
+            episode_id: "episode-1".into(),
+            strategy: Strategy::LiveMomentum,
+            symbol: with_source.symbol.clone(),
+            profile_id: "profile-1".into(),
+            profile_version: 1,
+            parameter_hash: "profile-1".into(),
+            event_time_ms: with_source.timestamp,
+            decision: LiveStrategyDecision::Enter,
+            reason: None,
+            walk_forward_evidence: None,
+            signal: with_source.clone(),
+            structure_evidence: Some(evidence.clone()),
+            dated_carry_scan: None,
+            dated_carry_candidate: None,
+            dated_carry_settlement: None,
+        };
+        let report_wire = serde_json::to_value(&report).unwrap();
+        assert_eq!(report_wire["structure_evidence"]["status"], "available");
+        let restored: LiveStrategyDecisionReport = serde_json::from_value(report_wire).unwrap();
+        assert_eq!(restored.structure_evidence, Some(evidence));
+
+        let feature_off_evidence =
+            strategy_structure_evidence(Strategy::LiveMomentum, &feature_off);
+        assert_eq!(
+            feature_off_evidence.status,
+            StructureEvidenceStatus::Unavailable
+        );
+        assert!(feature_off_evidence.observations.is_empty());
+        assert!(feature_off_evidence.gap.is_some());
+    }
+
+    #[test]
+    fn causal_structure_evidence_preserves_mirrored_negative_and_boundary_baselines() {
+        let parameters = BTreeMap::from([
+            ("minimum_momentum".into(), 0.02),
+            ("minimum_signal_strength".into(), 0.0),
+        ]);
+        let bullish = source_continuation(200, true);
+        let mut bearish = source_continuation(200, true);
+        bearish.direction = "bearish".into();
+        bearish.components.momentum_10s_percent = Some(-0.1);
+        bearish.continuations[0].direction = Some("bearish".into());
+
+        let mut negative_momentum = source_continuation(200, true);
+        negative_momentum.components.momentum_10s_percent = Some(0.01);
+
+        let mut threshold_boundary = source_continuation(200, true);
+        threshold_boundary.components.momentum_10s_percent = Some(0.02);
+
+        let stale_boundary = source_continuation(150, true);
+        let mut watch = source_continuation(200, true);
+        watch.continuations[0].result = "watch".into();
+        watch.continuations[0].retest_at_ms = None;
+
+        for (signal, expected_evidence, expected_decision) in [
+            (
+                &bullish,
+                StructureEvidenceStatus::Available,
+                StrategyDecision::Enter,
+            ),
+            (
+                &bearish,
+                StructureEvidenceStatus::Available,
+                StrategyDecision::Enter,
+            ),
+            (
+                &negative_momentum,
+                StructureEvidenceStatus::Available,
+                StrategyDecision::Reject,
+            ),
+            (
+                &threshold_boundary,
+                StructureEvidenceStatus::Available,
+                StrategyDecision::Reject,
+            ),
+            (
+                &stale_boundary,
+                StructureEvidenceStatus::Unavailable,
+                StrategyDecision::Enter,
+            ),
+            (
+                &watch,
+                StructureEvidenceStatus::Unavailable,
+                StrategyDecision::Enter,
+            ),
+        ] {
+            let evidence = strategy_structure_evidence(Strategy::LiveMomentum, signal);
+            assert_eq!(evidence.status, expected_evidence);
+            let with_structure = StrategySignal::entry(signal, &parameters);
+            let mut feature_off_signal = signal.clone();
+            feature_off_signal.continuations.clear();
+            let feature_off = StrategySignal::entry(&feature_off_signal, &parameters);
+            let with_decision = Strategy::LiveMomentum.evaluate(&with_structure).unwrap();
+            let baseline_decision = Strategy::LiveMomentum.evaluate(&feature_off).unwrap();
+            assert_eq!(with_decision, expected_decision);
+            assert_eq!(with_decision, baseline_decision);
+        }
+    }
+
+    #[test]
+    fn stale_or_unattributed_evidence_and_unsupported_strategy_mappings_are_explicit() {
+        let expired = source_continuation(149, true);
+        let expiry_boundary = source_continuation(150, true);
+        let invalid_identity = source_continuation(200, false);
+        let mut watch = source_continuation(200, true);
+        watch.continuations[0].result = "watch".into();
+        watch.continuations[0].retest_at_ms = None;
+        let mut breakout_only = source_continuation(200, true);
+        breakout_only.continuations[0].retest_at_ms = None;
+        for signal in [
+            &expired,
+            &expiry_boundary,
+            &invalid_identity,
+            &watch,
+            &breakout_only,
+        ] {
+            let evidence = strategy_structure_evidence(Strategy::LiveTradeFlow, signal);
+            assert_eq!(evidence.status, StructureEvidenceStatus::Unavailable);
+            assert!(evidence.observations.is_empty());
+            assert!(evidence.gap.is_some());
+        }
+        let mut invalidated = source_reversal();
+        assert_eq!(
+            strategy_structure_evidence(Strategy::LiveOrderBook, &invalidated).status,
+            StructureEvidenceStatus::Available,
+            "the fixture must first pass exact source attribution"
+        );
+        invalidated.candle_reversals[0].invalidated_at_ms = Some(invalidated.timestamp);
+        let invalidated_evidence =
+            strategy_structure_evidence(Strategy::LiveOrderBook, &invalidated);
+        assert_eq!(
+            invalidated_evidence.status,
+            StructureEvidenceStatus::Unavailable
+        );
+        assert!(invalidated_evidence.observations.is_empty());
+        let vwap = strategy_structure_evidence(
+            Strategy::LiveVwapDislocation,
+            &source_continuation(200, true),
+        );
+        assert_eq!(vwap.status, StructureEvidenceStatus::Unsupported);
+        assert!(vwap.gap.unwrap().contains("No supported VWAP"));
+        for strategy in [
+            Strategy::LiveAbsorptionPressure,
+            Strategy::DatedCarry,
+            Strategy::Donchian55Btc200,
+        ] {
+            let evidence = strategy_structure_evidence(strategy, &source_continuation(200, true));
+            assert_eq!(evidence.status, StructureEvidenceStatus::Unsupported);
+            assert!(evidence.observations.is_empty());
+            assert!(evidence.gap.is_some_and(|gap| !gap.trim().is_empty()));
+        }
+    }
+
+    #[test]
+    fn every_declared_live_strategy_mapping_exposes_only_exact_supported_occurrences() {
+        let continuation = source_continuation(200, true);
+        for strategy in [Strategy::LiveMomentum, Strategy::LiveTradeFlow] {
+            let evidence = strategy_structure_evidence(strategy, &continuation);
+            assert_eq!(evidence.status, StructureEvidenceStatus::Available);
+            assert!(evidence.relevant_catalogue_ids.contains(&"CONT-BP".into()));
+            assert_eq!(evidence.observations.len(), 1);
+            assert_eq!(evidence.observations[0].catalogue_id, "CONT-BP");
+            assert_eq!(evidence.observations[0].confirmed_at_ms, 100);
+        }
+
+        let reversal = source_reversal();
+        let order_book = strategy_structure_evidence(Strategy::LiveOrderBook, &reversal);
+        assert_eq!(order_book.status, StructureEvidenceStatus::Available);
+        assert_eq!(order_book.observations.len(), 1);
+        assert_eq!(order_book.observations[0].catalogue_id, "REV-SFP");
+
+        let mut range = source_reversal();
+        let double = source_pattern(
+            "CLASS-DOUBLE:v1",
+            "bearish",
+            vec![(10, 95.0), (20, 100.0), (30, 94.0), (40, 100.0)],
+            3,
+            100.0,
+            Some(90.0),
+        );
+        let inverse_hs = source_pattern(
+            "CLASS-HS:v1",
+            "bullish",
+            vec![
+                (10, 105.0),
+                (20, 101.0),
+                (30, 95.0),
+                (40, 102.0),
+                (50, 106.0),
+            ],
+            2,
+            95.0,
+            Some(112.0),
+        );
+        range.candle_reversals.extend(double.candle_reversals);
+        range.candle_reversals.extend(inverse_hs.candle_reversals);
+        let range_evidence = strategy_structure_evidence(Strategy::LiveRangeMeanReversion, &range);
+        assert_eq!(range_evidence.status, StructureEvidenceStatus::Available);
+        for catalogue_id in ["REV-SFP", "CLASS-DOUBLE", "CLASS-HS"] {
+            assert!(
+                range_evidence
+                    .relevant_catalogue_ids
+                    .iter()
+                    .any(|id| id == catalogue_id)
+            );
+            assert!(
+                range_evidence
+                    .observations
+                    .iter()
+                    .any(|observation| observation.catalogue_id == catalogue_id)
+            );
+        }
+
+        for direction_fixture in [
+            source_pattern(
+                "CLASS-CHANNEL:v1",
+                "bullish",
+                vec![(10, 102.0), (20, 99.0), (30, 104.0), (40, 101.0)],
+                3,
+                101.0,
+                None,
+            ),
+            source_pattern(
+                "CLASS-CHANNEL:v1",
+                "bearish",
+                vec![(10, 105.0), (20, 102.0), (30, 103.0), (40, 100.0)],
+                2,
+                103.0,
+                None,
+            ),
+        ] {
+            let momentum = strategy_structure_evidence(Strategy::LiveMomentum, &direction_fixture);
+            assert_eq!(momentum.status, StructureEvidenceStatus::Available);
+            assert!(
+                momentum
+                    .relevant_catalogue_ids
+                    .contains(&"CLASS-CHANNEL".into())
+            );
+            assert_eq!(momentum.observations.len(), 1);
+            assert_eq!(momentum.observations[0].catalogue_id, "CLASS-CHANNEL");
+        }
+
+        for (detector, direction, pivots, anchor, invalidation, target) in [
+            (
+                "CLASS-RISING-WEDGE:v1",
+                "bullish",
+                vec![(10, 110.0), (20, 95.0), (30, 112.0), (40, 99.0)],
+                3,
+                99.0,
+                130.0,
+            ),
+            (
+                "CLASS-FALLING-WEDGE:v1",
+                "bearish",
+                vec![(10, 110.0), (20, 95.0), (30, 105.5), (40, 93.0)],
+                2,
+                105.5,
+                80.0,
+            ),
+        ] {
+            let signal = source_pattern(
+                detector,
+                direction,
+                pivots,
+                anchor,
+                invalidation,
+                Some(target),
+            );
+            let evidence = strategy_structure_evidence(Strategy::LiveMomentum, &signal);
+            assert_eq!(
+                evidence.status,
+                StructureEvidenceStatus::Available,
+                "{detector}"
+            );
+            let catalogue = detector.trim_end_matches(":v1");
+            assert!(
+                evidence
+                    .relevant_catalogue_ids
+                    .iter()
+                    .any(|id| id == catalogue)
+            );
+            assert_eq!(evidence.observations.len(), 1, "{detector}");
+            assert_eq!(evidence.observations[0].catalogue_id, catalogue);
+            assert_eq!(evidence.observations[0].detector_id, detector);
+            assert_eq!(evidence.observations[0].direction, direction);
+        }
+    }
+
+    fn source_reversal() -> StrategyMarketSignal {
+        let parameters = BTreeMap::from([
+            ("lookback_bars".to_owned(), 20.0),
+            ("penetration_atr_max".to_owned(), 0.25),
+        ]);
+        let parameters_sha256 = crate::StructureAttribution::parameters_sha256_for(&parameters)
+            .strip_prefix("sha256:")
+            .unwrap()
+            .to_owned();
+        let mut signal = StrategyMarketSignal {
+            symbol: "BTC-USDT".into(),
+            direction: "bearish".into(),
+            timestamp: 150,
+            market_regime: Some("trend".into()),
+            ..Default::default()
+        };
+        signal
+            .candle_reversals
+            .push(crate::StructureReversalProjection {
+                detector_id: "REV-SFP:v1".into(),
+                result: "match".into(),
+                direction: Some("bearish".into()),
+                timeframe_ms: 60_000,
+                availability: "available".into(),
+                market_stream_status: "continuous".into(),
+                observed_at_ms: Some(100),
+                level: Some(100.0),
+                sweep_extreme: Some(101.0),
+                target_level: Some(98.0),
+                atr_at_sweep: Some(2.0),
+                penetration_atr: Some(0.2),
+                occurred_at_ms: Some(90),
+                detected_at_ms: Some(95),
+                confirmed_at_ms: Some(100),
+                expiry_at_ms: Some(200),
+                confirmation_bars: Some(1),
+                opportunity_cluster_id: Some("op1-0123456789abcdef0123456789abcdef".into()),
+                catalogue_id: Some("REV-SFP".into()),
+                opportunity_identity_version: Some(1),
+                detector_version: Some("REV-SFP:v1".into()),
+                variant_id: Some("default".into()),
+                parameters_sha256: Some(parameters_sha256),
+                parameters: Some(parameters),
+                ..Default::default()
+            });
+        signal
+    }
+
+    fn source_pattern(
+        detector_id: &str,
+        direction: &str,
+        pivots: Vec<(u64, f64)>,
+        invalidation_anchor_index: usize,
+        invalidation_level: f64,
+        target_level: Option<f64>,
+    ) -> StrategyMarketSignal {
+        let parameters = if detector_id.ends_with("-WEDGE:v1") {
+            let rising = detector_id == "CLASS-RISING-WEDGE:v1";
+            BTreeMap::from([
+                ("confirmed_pivots".to_owned(), 4.0),
+                ("wedge_shape".to_owned(), if rising { 1.0 } else { 2.0 }),
+                ("minimum_converging_boundary_slope_atr".to_owned(), 0.25),
+                ("minimum_initial_width_atr".to_owned(), 0.5),
+                ("maximum_initial_width_atr".to_owned(), 8.0),
+                ("minimum_width_reduction_fraction".to_owned(), 0.10),
+                ("expiry_bars_after_line_confirmation".to_owned(), 10.0),
+                ("expiry_bars_after_breakout".to_owned(), 10.0),
+                ("pivot_left".to_owned(), 2.0),
+                ("pivot_right".to_owned(), 2.0),
+            ])
+        } else {
+            BTreeMap::from([
+                ("pivot_left".to_owned(), 2.0),
+                ("pivot_right".to_owned(), 2.0),
+            ])
+        };
+        let parameters_sha256 = crate::StructureAttribution::parameters_sha256_for(&parameters)
+            .strip_prefix("sha256:")
+            .unwrap()
+            .to_owned();
+        let pivot_times = pivots.iter().map(|(at, _)| *at).collect::<Vec<_>>();
+        let detection_times = pivot_times
+            .iter()
+            .map(|at| at.saturating_add(10))
+            .collect::<Vec<_>>();
+        let confirmation_times = detection_times.clone();
+        let latest_detection = *detection_times
+            .last()
+            .expect("classical pattern fixtures include pivots");
+        let mut signal = StrategyMarketSignal {
+            symbol: "BTC-USDT".into(),
+            direction: direction.into(),
+            timestamp: 150,
+            market_regime: Some("trend".into()),
+            ..Default::default()
+        };
+        signal
+            .candle_reversals
+            .push(crate::StructureReversalProjection {
+                detector_id: detector_id.into(),
+                result: "match".into(),
+                direction: Some(direction.into()),
+                timeframe_ms: 60_000,
+                availability: "available".into(),
+                market_stream_status: "continuous".into(),
+                observed_at_ms: Some(100),
+                occurred_at_ms: Some(10),
+                detected_at_ms: Some(latest_detection),
+                confirmed_at_ms: Some(70),
+                expiry_at_ms: Some(200),
+                pattern_geometry: Some(crate::StructurePatternGeometry {
+                    detector_id: detector_id.into(),
+                    observed_at_ms: Some(100),
+                    pivots: Some(pivots),
+                    pivot_detection_at_ms: Some(detection_times),
+                    pivot_confirmation_at_ms: Some(confirmation_times),
+                    invalidation_anchor_index: Some(invalidation_anchor_index),
+                    invalidation_level: Some(invalidation_level),
+                    target_level,
+                    occurred_at_ms: Some(10),
+                    detected_at_ms: Some(latest_detection),
+                    confirmed_at_ms: Some(70),
+                    expiry_at_ms: Some(200),
+                    ..Default::default()
+                }),
+                opportunity_cluster_id: Some("op1-0123456789abcdef0123456789abcdef".into()),
+                catalogue_id: crate::structure_catalogue::structure_catalogue_id_for_detector(
+                    detector_id,
+                )
+                .map(str::to_owned),
+                opportunity_identity_version: Some(1),
+                detector_version: Some(detector_id.into()),
+                variant_id: Some("default".into()),
+                parameters_sha256: Some(parameters_sha256),
+                parameters: Some(parameters),
+                ..Default::default()
+            });
+        signal
+    }
+
+    #[test]
+    fn legacy_live_strategy_report_decodes_without_structure_evidence() {
+        let legacy = serde_json::json!({
+            "contract_version": 1,
+            "event_id": "legacy",
+            "event_identity_version": 1,
+            "episode_id": "episode-legacy",
+            "strategy": "live-momentum",
+            "symbol": "BTC-USDT",
+            "profile_id": "profile",
+            "profile_version": 1,
+            "parameter_hash": "profile",
+            "event_time_ms": 100,
+            "decision": "reject",
+            "reason": null,
+            "walk_forward_evidence": null,
+            "signal": {"symbol":"BTC-USDT", "direction":"bullish", "timestamp":100}
+        });
+        let decoded: LiveStrategyDecisionReport = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.structure_evidence, None);
+        assert!(
+            serde_json::to_value(decoded)
+                .unwrap()
+                .get("structure_evidence")
+                .is_none()
+        );
+    }
+}
+
 #[cfg(test)]
 mod socket_contract_tests {
     use super::*;
@@ -511,6 +1353,7 @@ mod socket_contract_tests {
                 reason: Some("neutral signal".into()),
                 walk_forward_evidence: None,
                 signal: crate::StrategyMarketSignal::default(),
+                structure_evidence: None,
                 dated_carry_scan: None,
                 dated_carry_candidate: None,
                 dated_carry_settlement: None,

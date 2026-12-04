@@ -85,7 +85,10 @@ mod scout_audit_plan_tests {
         });
         let registration = scout_registration(&fresh).unwrap();
         assert_eq!(registration["scout_comparison_role"], "baseline");
-        assert_eq!(registration["scout_comparison_ids"], serde_json::json!(["pair-a", "pair-b"]));
+        assert_eq!(
+            registration["scout_comparison_ids"],
+            serde_json::json!(["pair-a", "pair-b"])
+        );
 
         let mut stale = fresh;
         stale["timestamp"] = serde_json::json!(now.saturating_sub(7 * 86_400_000 + 1));
@@ -105,6 +108,27 @@ mod scout_audit_plan_tests {
             "scout_entry_price": 100.0,
             "scout_notional_usd": 5.0,
             "scout_learning_context": "context",
+            "structure_attribution": {
+                "schema_version":"structure_attribution:v1",
+                "catalogue_id":"CLASS-DOUBLE",
+                "detector_id":"CLASS-DOUBLE:v1",
+                "detector_version":"CLASS-DOUBLE:v1",
+                "variant_id":"default",
+                "parameters_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "opportunity_cluster_id":"op1-00000000000000000000000000000003",
+                "arm_role":"baseline"
+            },
+            "structure_policy_reference": {
+                "policy_id":"test-policy",
+                "policy_version":1,
+                "profile_id":"active-profile-1",
+                "profile_version":1
+            },
+            "structure_evidence_disposition":"incomplete",
+            "scout_execution_assignment_receipts":[{
+                "assignment":{"requestId":"assignment-1"},
+                "receipt":{"execution_disposition":"no_order"}
+            }],
             "strategy_parameters": {"stop_loss_percent": 0.5},
             "strategy_parameter_specs": [],
             "strategy_decision": {
@@ -122,9 +146,29 @@ mod scout_audit_plan_tests {
             compact["source_insight_event_id"],
             "insights-event:source-1"
         );
+        assert_eq!(
+            compact["structure_attribution"]["opportunity_cluster_id"],
+            "op1-00000000000000000000000000000003"
+        );
+        assert_eq!(
+            compact["structure_policy_reference"]["policy_id"],
+            "test-policy"
+        );
+        assert_eq!(compact["structure_evidence_disposition"], "incomplete");
+        assert_eq!(
+            compact["scout_execution_assignment_receipts"][0]["receipt"]["execution_disposition"],
+            "no_order"
+        );
         assert_eq!(compact["strategy_decision"]["observed_close"], 100.0);
-        assert_eq!(compact["strategy_decision"]["strategy_order_size_multiplier"], 0.5);
-        assert!(compact["strategy_decision"].get("market_snapshot").is_none());
+        assert_eq!(
+            compact["strategy_decision"]["strategy_order_size_multiplier"],
+            0.5
+        );
+        assert!(
+            compact["strategy_decision"]
+                .get("market_snapshot")
+                .is_none()
+        );
         assert_eq!(
             compact["scout_markout_observations"][0]["horizon_seconds"],
             60
@@ -141,8 +185,10 @@ mod scout_audit_plan_tests {
         );
         let (_, _, changed_plans) = compact_persisted_scout_payloads(&mut state);
         assert_eq!(changed_plans, vec!["request-1"]);
-        assert!(state.scout_plan_results["request-1"].audits[0]
-            .get("feature_history")
-            .is_none());
+        assert!(
+            state.scout_plan_results["request-1"].audits[0]
+                .get("feature_history")
+                .is_none()
+        );
     }
 }

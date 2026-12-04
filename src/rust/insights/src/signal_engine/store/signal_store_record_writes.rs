@@ -118,6 +118,166 @@ impl SignalStore {
         })?
     }
 
+    /// Read the identity checkpoint, latest full model snapshot, and bounded candle tail from
+    /// one SQLite snapshot so model and source cursors cannot be mixed across writes.
+    pub async fn load_structure_checkpoint(
+        &self,
+        symbol: &str,
+    ) -> Result<RestorableStructureCheckpoint> {
+        let path = self.path.clone();
+        let symbol = symbol.to_owned();
+        if symbol.trim().is_empty() || symbol.len() > 32 || !symbol.is_ascii() {
+            return Ok(RestorableStructureCheckpoint::default());
+        }
+        tokio::task::spawn_blocking(move || -> Result<RestorableStructureCheckpoint> {
+            let mut connection = Connection::open(path)?;
+            connection.busy_timeout(Duration::from_secs(5))?;
+            let transaction = connection.unchecked_transaction()?;
+            let identity_row: Option<(i64, Vec<u8>)> = transaction
+                .query_row(
+                    "SELECT version, payload FROM structure_identity_checkpoint WHERE symbol=?1",
+                    [&symbol],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            let Some((identity_version, identity_payload)) = identity_row else {
+                return Ok(RestorableStructureCheckpoint::default());
+            };
+            let Ok(identity) =
+                serde_json::from_slice::<StructureIdentityCheckpoint>(&identity_payload)
+            else {
+                return Ok(RestorableStructureCheckpoint::default());
+            };
+            if identity_version != identity.version as i64
+                || identity.symbol != symbol
+                || !valid_structure_identity_checkpoint(&identity)
+            {
+                return Ok(RestorableStructureCheckpoint::default());
+            }
+            let model_row: Option<(i64, i64, i64, i64, String, Vec<u8>)> = transaction
+                .query_row(
+                    "SELECT version, closed_bar_epoch, closed_bar_cursor, close_time_ms,
+                            sha256,
+                            CASE WHEN length(model_bytes) <= 262144
+                              THEN model_bytes ELSE X'' END
+                     FROM structure_model_checkpoint WHERE symbol=?1",
+                    [&symbol],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let model = model_row.and_then(
+                |(version, epoch, cursor, close_time, sha256, model_bytes)| {
+                    let checkpoint = StructureModelCheckpoint {
+                        version: u16::try_from(version).ok()?,
+                        symbol: symbol.clone(),
+                        closed_bar_epoch: u64::try_from(epoch).ok()?,
+                        closed_bar_cursor: u64::try_from(cursor).ok()?,
+                        close_time_ms: u64::try_from(close_time).ok()?,
+                        sha256,
+                        model_bytes,
+                    };
+                    checkpoint.is_valid().then_some(checkpoint)
+                },
+            );
+            let mut statement = transaction.prepare(
+                "SELECT closed_bar_epoch, closed_bar_cursor,
+                        CASE WHEN length(candle_bytes) <= 256
+                          THEN candle_bytes ELSE X'' END
+                 FROM structure_closed_candle_tail WHERE symbol=?1
+                 ORDER BY closed_bar_epoch, closed_bar_cursor",
+            )?;
+            let rows = statement.query_map([&symbol], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, Vec<u8>>(2)?,
+                ))
+            })?;
+            let mut candles = Vec::new();
+            for row in rows {
+                let (epoch, cursor, payload) = row?;
+                if payload.is_empty() || payload.len() > 256 || candles.len() >= 63 {
+                    return Ok(RestorableStructureCheckpoint::default());
+                }
+                let Ok(candle) = bincode::deserialize::<crate::market_structure::Candle>(&payload)
+                else {
+                    return Ok(RestorableStructureCheckpoint::default());
+                };
+                let checkpoint = StructureClosedCandleCheckpoint {
+                    symbol: symbol.clone(),
+                    closed_bar_epoch: u64::try_from(epoch).unwrap_or_default(),
+                    closed_bar_cursor: u64::try_from(cursor).unwrap_or_default(),
+                    candle,
+                };
+                if !checkpoint.is_valid() {
+                    return Ok(RestorableStructureCheckpoint::default());
+                }
+                candles.push(checkpoint);
+            }
+            Ok(RestorableStructureCheckpoint {
+                identity: Some(identity),
+                model,
+                candles,
+            })
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("structure checkpoint read task failed: {error}"))?
+    }
+
+    /// Persist candle, optional periodic full model snapshot and source identity atomically.
+    /// This ACK is the publication boundary for identity continuity after a restart.
+    pub async fn persist_structure_checkpoint(
+        &self,
+        identity: &StructureIdentityCheckpoint,
+        candle: Option<&StructureClosedCandleCheckpoint>,
+        model: Option<&StructureModelCheckpoint>,
+    ) -> Result<()> {
+        if !valid_structure_identity_checkpoint(identity) {
+            anyhow::bail!("invalid structure identity checkpoint");
+        }
+        if candle.is_some_and(|candle| {
+            !candle.is_valid()
+                || candle.symbol != identity.symbol
+                || Some(candle.closed_bar_epoch) != identity.closed_bar_epoch
+                || Some(candle.closed_bar_cursor) != identity.closed_bar_cursor
+        }) {
+            anyhow::bail!("misaligned structure candle/identity checkpoint");
+        }
+        if model.is_some_and(|model| {
+            !model.is_valid()
+                || model.symbol != identity.symbol
+                || Some(model.closed_bar_epoch) != identity.closed_bar_epoch
+                || Some(model.closed_bar_cursor) != identity.closed_bar_cursor
+                || candle.is_none()
+        }) {
+            anyhow::bail!("misaligned structure model/identity checkpoint");
+        }
+        if candle.is_some()
+            && identity.closed_bar_cursor.is_some_and(|cursor| {
+                cursor >= STRUCTURE_MODEL_CHECKPOINT_EVERY_CLOSED_BARS
+                    && cursor % STRUCTURE_MODEL_CHECKPOINT_EVERY_CLOSED_BARS == 0
+            })
+            && model.is_none()
+        {
+            anyhow::bail!("bounded structure model checkpoint unavailable at boundary");
+        }
+        self.send_write(WriteOperation::StructureCheckpoint {
+            identity: identity.clone(),
+            candle: candle.cloned(),
+            model: model.cloned(),
+        })
+        .await
+    }
+
     /// Persist and await the existing single-writer transaction ACK before publishing IDs.
     pub async fn persist_structure_identity_checkpoint(
         &self,
@@ -845,6 +1005,113 @@ mod structure_identity_checkpoint_tests {
                 .persist_structure_identity_checkpoint(&checkpoint())
                 .await
                 .is_err()
+        );
+    }
+
+    #[tokio::test]
+    async fn full_model_checkpoint_and_contiguous_tail_restore_after_sqlite_restart() {
+        use crate::market_structure::{Candle, Config, MarketStructureModel};
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("insights-structure-model-{unique}.sqlite"));
+        let store = test_store(path.clone());
+        let mut model = MarketStructureModel::new(Config::default());
+        let mut latest_candle = None;
+        for cursor in 1..=65_u64 {
+            let phase = (cursor % 19) as f64;
+            let open = 100.0 + phase * 0.1;
+            let candle = Candle {
+                open_time_ms: (cursor - 1) * 60_000,
+                close_time_ms: cursor * 60_000 - 1,
+                open,
+                high: open + 1.0,
+                low: open - 1.0,
+                close: open + if cursor % 2 == 0 { 0.2 } else { -0.2 },
+                volume: 10.0 + phase,
+                signed_flow: Some(if cursor % 2 == 0 { 0.3 } else { -0.3 }),
+                closed: true,
+            };
+            model.update(candle);
+            latest_candle = Some(candle);
+            let identity = StructureIdentityCheckpoint {
+                version: 1,
+                symbol: "BTC-USDT".into(),
+                watermark: 0,
+                closed_bar_epoch: Some(cursor),
+                closed_bar_cursor: Some(cursor),
+                occurrences: Vec::new(),
+            };
+            let candle_checkpoint = StructureClosedCandleCheckpoint {
+                symbol: "BTC-USDT".into(),
+                closed_bar_epoch: cursor,
+                closed_bar_cursor: cursor,
+                candle,
+            };
+            let model_checkpoint = if cursor % STRUCTURE_MODEL_CHECKPOINT_EVERY_CLOSED_BARS == 0 {
+                let raw_model = model.checkpoint_bytes().unwrap();
+                let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+                encoder.write_all(&raw_model).unwrap();
+                let model_bytes = encoder.finish().unwrap();
+                let close_time_ms = candle.close_time_ms;
+                Some(StructureModelCheckpoint {
+                    version: STRUCTURE_MODEL_CHECKPOINT_VERSION,
+                    symbol: "BTC-USDT".into(),
+                    closed_bar_epoch: cursor,
+                    closed_bar_cursor: cursor,
+                    close_time_ms,
+                    sha256: structure_model_checkpoint_digest(
+                        STRUCTURE_MODEL_CHECKPOINT_VERSION,
+                        "BTC-USDT",
+                        cursor,
+                        cursor,
+                        close_time_ms,
+                        &model_bytes,
+                    ),
+                    model_bytes,
+                })
+            } else {
+                None
+            };
+            store
+                .persist_structure_checkpoint(
+                    &identity,
+                    Some(&candle_checkpoint),
+                    model_checkpoint.as_ref(),
+                )
+                .await
+                .unwrap();
+        }
+
+        // The store reads through a fresh SQLite connection; the SignalEngine is also new.
+        let restored = store.load_structure_checkpoint("BTC-USDT").await.unwrap();
+        assert_eq!(
+            restored.identity.as_ref().unwrap().closed_bar_cursor,
+            Some(65)
+        );
+        assert_eq!(
+            restored.identity.as_ref().unwrap().closed_bar_epoch,
+            Some(65)
+        );
+        assert_eq!(restored.model.as_ref().unwrap().closed_bar_cursor, 64);
+        assert_eq!(restored.model.as_ref().unwrap().closed_bar_epoch, 64);
+        assert_eq!(restored.candles.len(), 1);
+        assert_eq!(restored.candles[0].closed_bar_cursor, 65);
+        assert_eq!(restored.candles[0].closed_bar_epoch, 65);
+        assert_eq!(restored.candles[0].symbol, "BTC-USDT");
+        assert_eq!(
+            restored.model.as_ref().unwrap().close_time_ms,
+            64 * 60_000 - 1
+        );
+        assert_eq!(restored.candles[0].candle.close_time_ms, 65 * 60_000 - 1);
+        let mut restarted = SignalEngine::default();
+        assert!(restarted.restore_structure_checkpoint("BTC-USDT", restored));
+        let close_time_ms = latest_candle.unwrap().close_time_ms;
+        assert_eq!(
+            restarted.structure_model.snapshot_at(close_time_ms),
+            model.snapshot_at(close_time_ms)
         );
     }
 }

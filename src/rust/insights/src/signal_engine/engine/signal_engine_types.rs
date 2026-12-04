@@ -216,6 +216,7 @@ pub struct SignalEngine {
     structure_occurrence_identities: BTreeMap<String, StructureOccurrenceIdentity>,
     structure_occurrence_armed: BTreeSet<String>,
     structure_current_bar: Option<StructureTradeBar>,
+    structure_checkpoint_candle: Option<crate::market_structure::Candle>,
     structure_last_trade_at: Option<u64>,
     structure_last_completed_at: Option<u64>,
     structure_last_closed_close: Option<f64>,

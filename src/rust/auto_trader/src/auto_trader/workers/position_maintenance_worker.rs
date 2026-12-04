@@ -417,7 +417,7 @@ fn resting_order_invalidation_reason(
     {
         return None;
     }
-    if let Some(reason) = passive_retest_terminal_invalidation_reason(order, report) {
+    if let Some(reason) = passive_retest_terminal_invalidation_reason(order, report, now_ms) {
         return Some(reason);
     }
     if snapshot.episode_id.as_deref() != Some(report.episode_id.as_str()) {
@@ -452,6 +452,7 @@ fn resting_order_invalidation_reason(
 fn passive_retest_terminal_invalidation_reason(
     order: &TraderOrder,
     report: &strategy::LiveStrategyDecisionReport,
+    now_ms: u64,
 ) -> Option<String> {
     use strategy::TerminalStructureReason;
 
@@ -483,6 +484,8 @@ fn passive_retest_terminal_invalidation_reason(
                 || terminal.source_time_ms <= order.timestamp
                 || terminal.source_time_ms > report.event_time_ms
                 || terminal.source_time_ms > report.signal.timestamp
+                || now_ms.saturating_sub(terminal.source_time_ms)
+                    > RESTING_SIGNAL_REVALIDATION_MAX_AGE_MS
                 || terminal.event_epoch == 0
                 || terminal.cursor == 0
             {

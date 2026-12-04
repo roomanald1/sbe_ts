@@ -67,9 +67,14 @@ pub struct StructureReversalProjection {
     pub occurred_at_ms: Option<u64>,
     pub detected_at_ms: Option<u64>,
     pub confirmed_at_ms: Option<u64>,
+    pub invalidated_at_ms: Option<u64>,
+    pub expired_at_ms: Option<u64>,
     pub expiry_at_ms: Option<u64>,
     pub confirmation_bars: Option<u8>,
     pub geometry: Option<StructureReversalGeometry>,
+    /// Additive typed lifecycle geometry for classical multi-swing patterns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pattern_geometry: Option<StructurePatternGeometry>,
     /// These fields are set only by the source detector's durable occurrence
     /// lifecycle. Missing legacy identity remains unknown and is never derived.
     pub opportunity_cluster_id: Option<String>,
@@ -91,6 +96,30 @@ pub struct StructureReversalGeometry {
     pub point2: Option<(u64, f64)>,
     pub point3: Option<(u64, f64)>,
     pub invalidation_level: Option<f64>,
+    /// Exact ordered occurrence-time/price pivots from multi-swing source detectors.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivots: Option<Vec<(u64, f64)>>,
+}
+
+/// Exact ordered swing provenance for multi-pivot classical patterns. Kept
+/// separate from the legacy five-pivot reversal contract.
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct StructurePatternGeometry {
+    pub detector_id: String,
+    pub observed_at_ms: Option<u64>,
+    pub pivots: Option<Vec<(u64, f64)>>,
+    pub pivot_detection_at_ms: Option<Vec<u64>>,
+    pub pivot_confirmation_at_ms: Option<Vec<u64>>,
+    pub invalidation_anchor_index: Option<usize>,
+    pub invalidation_level: Option<f64>,
+    pub target_level: Option<f64>,
+    pub occurred_at_ms: Option<u64>,
+    pub detected_at_ms: Option<u64>,
+    pub confirmed_at_ms: Option<u64>,
+    pub invalidated_at_ms: Option<u64>,
+    pub expired_at_ms: Option<u64>,
+    pub expiry_at_ms: Option<u64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -146,6 +175,10 @@ pub struct StructureContinuationProjection {
     pub trend_swing_confirmation_at_ms: Option<[u64; 4]>,
     #[serde(default)]
     pub countertrend_close_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lifecycle_state: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cup_geometry: Option<StructureCupGeometry>,
     /// These fields are set only by the source detector's durable occurrence
     /// lifecycle. Missing legacy identity remains unknown and is never derived.
     pub opportunity_cluster_id: Option<String>,
@@ -155,6 +188,29 @@ pub struct StructureContinuationProjection {
     pub variant_id: Option<String>,
     pub parameters_sha256: Option<String>,
     pub parameters: Option<BTreeMap<String, f64>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct StructureCupGeometry {
+    /// Ordered occurrence-time/price observations from the shared swing model.
+    pub pivots: Option<Vec<(u64, f64)>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivot_detection_at_ms: Option<Vec<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pivot_confirmation_at_ms: Option<Vec<u64>>,
+    pub rim_level: Option<f64>,
+    pub base_level: Option<f64>,
+    pub invalidation_level: Option<f64>,
+    pub target_level: Option<f64>,
+    pub occurred_at_ms: Option<u64>,
+    pub detected_at_ms: Option<u64>,
+    pub confirmed_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub invalidated_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expired_at_ms: Option<u64>,
+    pub expiry_at_ms: Option<u64>,
 }
 
 impl StructureReversalProjection {
@@ -185,13 +241,26 @@ impl StructureReversalProjection {
                     .filter(|value| matches!(*value, "bullish" | "bearish"))
                     .map(str::to_owned),
                 structure_geometry: self.geometry.clone(),
+                structure_pattern_geometry: self.pattern_geometry.clone(),
                 market_regime: market_regime
                     .filter(|value| matches!(*value, "range" | "trend" | "volatile" | "mixed"))
                     .map(str::to_owned),
                 horizon_seconds,
-                level: self.level,
+                // Classical pattern projections carry their protective
+                // structural boundary in typed geometry rather than the
+                // legacy reversal `level` field. Reuse that boundary for
+                // the shared directional target validation.
+                level: self.level.or_else(|| {
+                    self.pattern_geometry
+                        .as_ref()
+                        .and_then(|geometry| geometry.invalidation_level)
+                }),
                 sweep_extreme: self.sweep_extreme,
-                target_level: self.target_level,
+                target_level: self.target_level.or_else(|| {
+                    self.pattern_geometry
+                        .as_ref()
+                        .and_then(|geometry| geometry.target_level)
+                }),
                 atr_at_sweep: self.atr_at_sweep,
                 atr_at_structure: None,
                 penetration_atr: self.penetration_atr,
@@ -291,7 +360,7 @@ fn source_structure_attribution(
     else {
         return None;
     };
-    if result != "match"
+    let rejected = result != "match"
         || availability != "available"
         || market_stream_status != "continuous"
         || identity_version != Some(1)
@@ -323,7 +392,8 @@ fn source_structure_attribution(
             .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
         || StructureAttribution::parameters_sha256_for(parameters).strip_prefix("sha256:")
             != Some(parameters_sha256)
-    {
+    ;
+    if rejected {
         return None;
     }
     if !context.is_valid() {
@@ -1510,6 +1580,8 @@ mod structure_projection_contract_tests {
             trend_swing_occurrence_at_ms: None,
             trend_swing_confirmation_at_ms: None,
             countertrend_close_at_ms: None,
+            lifecycle_state: None,
+            cup_geometry: None,
             opportunity_cluster_id: Some("op1-0123456789abcdef0123456789abcdef".into()),
             catalogue_id: Some("CONT-BP".into()),
             opportunity_identity_version: Some(1),
@@ -1556,6 +1628,7 @@ mod structure_projection_contract_tests {
             point2: Some((240_000, 105.0)),
             point3: Some((360_000, 96.0)),
             invalidation_level: Some(90.0),
+            pivots: None,
         };
         let projection = StructureReversalProjection {
             detector_id: "REV-123:v1".into(),
@@ -1596,6 +1669,88 @@ mod structure_projection_contract_tests {
         assert_eq!(geometry.point2, Some((240_000, 105.0)));
         assert_eq!(geometry.point3, Some((360_000, 96.0)));
         assert_eq!(geometry.invalidation_level, Some(90.0));
+    }
+
+    #[test]
+    fn rev3drive_five_pivots_survive_scout_input_and_source_attribution() {
+        let pivots = vec![
+            (10, 100.0),
+            (20, 110.0),
+            (30, 98.0),
+            (40, 108.0),
+            (50, 96.0),
+        ];
+        let parameters = BTreeMap::from([
+            ("confirmed_pivots".to_owned(), 5.0),
+            ("strictly_progressive_drive_extremes".to_owned(), 1.0),
+            ("strictly_progressive_reaction_pivots".to_owned(), 1.0),
+            ("confirmation_close_beyond_final_reaction".to_owned(), 1.0),
+            (
+                "expiry_bars_after_final_pivot_confirmation".to_owned(),
+                20.0,
+            ),
+            ("pivot_left".to_owned(), 2.0),
+            ("pivot_right".to_owned(), 2.0),
+        ]);
+        let geometry = StructureReversalGeometry {
+            point1: Some(pivots[0]),
+            point2: Some(pivots[2]),
+            point3: Some(pivots[4]),
+            invalidation_level: Some(96.0),
+            pivots: Some(pivots.clone()),
+        };
+        let projection = StructureReversalProjection {
+            detector_id: "REV-3DRIVE:v1".into(),
+            result: "match".into(),
+            direction: Some("bullish".into()),
+            timeframe_ms: 60_000,
+            availability: "available".into(),
+            market_stream_status: "continuous".into(),
+            level: Some(98.0),
+            target_level: Some(108.0),
+            occurred_at_ms: Some(50),
+            detected_at_ms: Some(60),
+            confirmed_at_ms: Some(60),
+            expiry_at_ms: Some(100),
+            geometry: Some(geometry),
+            opportunity_cluster_id: Some("op1-0123456789abcdef0123456789abcdef".into()),
+            catalogue_id: Some("REV-3DRIVE".into()),
+            opportunity_identity_version: Some(1),
+            detector_version: Some("REV-3DRIVE:v1".into()),
+            variant_id: Some("default".into()),
+            parameters_sha256: Some(
+                StructureAttribution::parameters_sha256_for(&parameters)
+                    .strip_prefix("sha256:")
+                    .unwrap()
+                    .to_owned(),
+            ),
+            parameters: Some(parameters),
+            ..Default::default()
+        };
+        let signal = StrategyMarketSignal {
+            candle_reversals: vec![projection],
+            ..Default::default()
+        };
+        let wire = serde_json::to_value(&signal).unwrap();
+        let scout_input = StrategyInput::from_candidate_json(wire, BTreeMap::new()).unwrap();
+        let scout_signal = scout_input.signal.unwrap();
+        let scout_projection = &scout_signal.candle_reversals[0];
+        assert_eq!(
+            scout_projection.geometry.as_ref().unwrap().pivots.as_ref(),
+            Some(&pivots)
+        );
+        let attribution = scout_projection
+            .source_attribution(None, None)
+            .expect("complete source-issued REV-3DRIVE attribution");
+        assert_eq!(
+            attribution
+                .context
+                .unwrap()
+                .structure_geometry
+                .unwrap()
+                .pivots,
+            Some(pivots)
+        );
     }
 }
 pub type Signal = StrategyMarketSignal;

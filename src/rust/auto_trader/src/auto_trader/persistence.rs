@@ -4640,6 +4640,11 @@ fn schedule_durable_entry_reservation_batch(state: &AutoTraderState) {
             .iter()
             .map(|item| item.reservation.clone())
             .collect::<Vec<_>>();
+        #[cfg(feature = "benchmark-support")]
+        let benchmark_decision_ids = reservations
+            .iter()
+            .map(|reservation| reservation.decision_id.clone())
+            .collect::<Vec<_>>();
         record_settings_persist_sample(
             &state.settings_persist_timings_ms,
             "entry_intent_batch_size",
@@ -4647,10 +4652,11 @@ fn schedule_durable_entry_reservation_batch(state: &AutoTraderState) {
         );
         let write_lock_started = Instant::now();
         let _write_guard = state.settings_persist_write_lock.clone().lock_owned().await;
+        let writer_lock_wait_ms = write_lock_started.elapsed().as_secs_f64() * 1_000.0;
         record_settings_persist_sample(
             &state.settings_persist_timings_ms,
             "entry_intent_writer_lock_wait",
-            write_lock_started.elapsed().as_secs_f64() * 1_000.0,
+            writer_lock_wait_ms,
         );
         let path = state.settings_path.clone();
         let write_started = Instant::now();
@@ -4659,13 +4665,17 @@ fn schedule_durable_entry_reservation_batch(state: &AutoTraderState) {
         })
         .await
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()));
+        #[cfg(feature = "benchmark-support")]
+        let mut benchmark_stage_timings_ms = BTreeMap::new();
         let result = match persistence {
             Ok(persistence) => {
-                for (stage, elapsed_ms) in persistence.stage_timings_ms {
+                for (stage, elapsed_ms) in &persistence.stage_timings_ms {
+                    #[cfg(feature = "benchmark-support")]
+                    benchmark_stage_timings_ms.insert((*stage).to_owned(), *elapsed_ms);
                     record_settings_persist_sample(
                         &state.settings_persist_timings_ms,
                         stage,
-                        elapsed_ms,
+                        *elapsed_ms,
                     );
                 }
                 persistence.result
@@ -4677,6 +4687,13 @@ fn schedule_durable_entry_reservation_batch(state: &AutoTraderState) {
             "entry_intent_write",
             write_started.elapsed().as_secs_f64() * 1_000.0,
         );
+        #[cfg(feature = "benchmark-support")]
+        record_benchmark_entry_intent_batch_timing(BenchmarkEntryIntentBatchTiming {
+            decision_ids: benchmark_decision_ids,
+            writer_lock_wait_ms,
+            stage_timings_ms: benchmark_stage_timings_ms,
+            committed: result.is_ok(),
+        });
         for item in pending {
             let _ = item.completion.send(result.clone());
         }

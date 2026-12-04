@@ -94,7 +94,9 @@ pub(super) fn retained_structure_action_assignment_census(
                 && assignment["profile_id"]
                     .as_str()
                     .is_some_and(|value| !value.trim().is_empty())
-                && assignment["profile_version"].as_u64().is_some_and(|version| version > 0)
+                && assignment["profile_version"]
+                    .as_u64()
+                    .is_some_and(|version| version > 0)
                 && assignment["paired_action_sha256"]
                     .as_str()
                     .is_some_and(|value| !value.trim().is_empty())
@@ -143,9 +145,7 @@ pub(super) fn retained_structure_action_assignment_census(
         }
     }
     let rows = records.into_values().collect::<Vec<_>>();
-    let identity_incomplete = rows
-        .iter()
-        .any(|row| row["identity_status"] != "exact");
+    let identity_incomplete = rows.iter().any(|row| row["identity_status"] != "exact");
     let census_complete = !rows.is_empty() && malformed == 0 && !truncated && !identity_incomplete;
     serde_json::json!({
         "schema_version":1,
@@ -1544,16 +1544,15 @@ mod tests {
             "exit_cost_evidence":{"status":"not_required","reason":"explicit_no_order_no_execution_cost"},
             "blockers":[]
         });
-        value["actual_fill_disposition"]["evidence"]["scout_execution_assignment"] =
-            serde_json::json!({
-                "schema_version":1,"request_id":"request-1","source_insight_event_id":"insights:event-1",
-                "opportunity_cluster_id":"cluster-1","family_id":"family-1","comparison_id":"comparison-1",
-                "paired_action_sha256":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                "arm_id":"arm-abstain","arm_role":"abstention","profile_id":"profile-1","profile_version":1,
-                "decision_time_ms":110,"expires_at_ms":200,"pair_notional_budget_usd":100.0,
-                "pair_stop_risk_budget_usd":1.0,"arm_notional_cap_usd":0.0,"arm_stop_risk_cap_usd":0.0,
-                "action":{"kind":"abstention","reason":"control"}
-            });
+        value["actual_fill_disposition"]["evidence"]["scout_execution_assignment"] = serde_json::json!({
+            "schema_version":1,"request_id":"request-1","source_insight_event_id":"insights:event-1",
+            "opportunity_cluster_id":"cluster-1","family_id":"family-1","comparison_id":"comparison-1",
+            "paired_action_sha256":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "arm_id":"arm-abstain","arm_role":"abstention","profile_id":"profile-1","profile_version":1,
+            "decision_time_ms":110,"expires_at_ms":200,"pair_notional_budget_usd":100.0,
+            "pair_stop_risk_budget_usd":1.0,"arm_notional_cap_usd":0.0,"arm_stop_risk_cap_usd":0.0,
+            "action":{"kind":"abstention","reason":"control"}
+        });
         serde_json::from_value(value).unwrap()
     }
 
@@ -1851,19 +1850,27 @@ mod tests {
             "all_in_cost_notional_bps":0.0,
             "executable_arm_evidence":evidence
         });
-        assert_eq!(post_outcome(&path, event.clone()).await, StatusCode::NO_CONTENT);
+        assert_eq!(
+            post_outcome(&path, event.clone()).await,
+            StatusCode::NO_CONTENT
+        );
         assert_eq!(post_outcome(&path, event).await, StatusCode::NO_CONTENT);
 
         let recovered = load_state(&path).unwrap();
         assert!(recovered.execution_learning.is_empty());
         assert_eq!(recovered.seen_execution_event_ids.len(), 1);
-        let retained = &recovered.execution_outcome_cohorts
-            [UNLINKED_EXECUTION_ARM_EVIDENCE_KEY]
+        let retained = &recovered.execution_outcome_cohorts[UNLINKED_EXECUTION_ARM_EVIDENCE_KEY]
             .executable_arm_evidence;
         assert_eq!(retained.len(), 1);
         assert_eq!(retained[0].arm_role.as_deref(), Some("abstention"));
-        assert_eq!(retained[0].actual_fill_disposition.as_deref(), Some("no_order"));
-        assert_eq!(retained[0].evidence_disposition, "abstention_unlinked_exact_execution_identity");
+        assert_eq!(
+            retained[0].actual_fill_disposition.as_deref(),
+            Some("no_order")
+        );
+        assert_eq!(
+            retained[0].evidence_disposition,
+            "abstention_unlinked_exact_execution_identity"
+        );
         assert!(!retained[0].certification_eligible);
         let assignment_census = retained_structure_action_assignment_census(&recovered);
         assert_eq!(assignment_census["status"], "complete");
@@ -1874,7 +1881,10 @@ mod tests {
             "insights:event-1"
         );
         assert_eq!(assignment_census["records"][0]["filled"], false);
-        assert_eq!(assignment_census["records"][0]["certification_eligible"], false);
+        assert_eq!(
+            assignment_census["records"][0]["certification_eligible"],
+            false
+        );
         remove_route_test_db(&path);
     }
 

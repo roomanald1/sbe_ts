@@ -68,6 +68,7 @@ function outcome(
 describe('OrdersPositionsWidgetModel', () => {
   it('projects decision-time structure geometry only for matching trade symbols', () => {
     const structure = outcome({
+      decisionAt: 1_500,
       structureAttribution: {
         schemaVersion: 'structure_attribution:v1',
         catalogueId: 'REV-SFP',
@@ -99,7 +100,7 @@ describe('OrdersPositionsWidgetModel', () => {
     });
     const projected = projectPositionStructureOverlay(structure, 'BTCUSDT');
     assert.equal(projected?.status, 'known');
-    assert.equal(projected?.lifecycle, 'unknown');
+    assert.equal(projected?.lifecycle, 'confirmed');
     assert.equal(projected?.hindsight, 'not_provided');
     assert.equal(projected?.basis, 'decision_time');
     assert.equal(projected?.policyReferenceStatus, 'known');
@@ -109,7 +110,7 @@ describe('OrdersPositionsWidgetModel', () => {
     assert.equal(projected?.expiryAtMs, 2_000);
     assert.deepEqual(projected?.points, [
       { timestamp: 900, price: 100, role: 'level' },
-      { timestamp: 900, price: 95, role: 'sweep-extreme' },
+      { timestamp: 900, price: 95, role: 'sweep extreme' },
       { timestamp: 900, price: 110, role: 'target' },
     ]);
     assert.equal(projected?.policyReference?.policyId, 'policy-1');

@@ -11,7 +11,10 @@ fn valid_structure_policy(policy: &strategy::LearnedStructurePolicy, now_ms: u64
     age_valid
         && strategy::is_autotrader_symbol_allowed(&policy.symbol)
         && Strategy::from_name(&policy.strategy).is_some_and(|kind| !kind.is_legacy_composite())
-        && matches!(policy.identity.catalogue_id.as_str(), "REV-SFP" | "REV-123")
+        && matches!(
+            policy.identity.catalogue_id.as_str(),
+            "REV-SFP" | "REV-123" | "CLASS-RECTANGLE"
+        )
         && policy_identity_action_supported(policy)
         && policy.is_publishable()
 }
@@ -35,6 +38,23 @@ fn policy_identity_action_supported(policy: &strategy::LearnedStructurePolicy) -
                 && action.stop_anchor == "point1_invalidation"
                 && action.stop_buffer_atr == 0.0
                 && action.target_anchor == "confirmed_opposing_swing"
+        }
+        "CLASS-RECTANGLE" => {
+            policy.identity.detector_id == "CLASS-RECTANGLE:v1"
+                && policy.identity.detector_version == "CLASS-RECTANGLE:v1"
+                && policy.identity.variant_id == "default"
+                && policy.identity.has_verified_parameters()
+                && action.entry_timing == "confirmation_close"
+                && action.entry_buffer_atr.is_none_or(|buffer| buffer == 0.0)
+                && action.stop_anchor == "pattern_invalidation"
+                && action.stop_buffer_atr == 0.0
+                && action.target_anchor == "pattern_target"
+                && action
+                    .pattern_boundary
+                    .as_ref()
+                    .is_some_and(|selector| selector.is_valid())
+                && action.trailing_activation_percent.is_none()
+                && action.trailing_distance_percent.is_none()
         }
         _ => false,
     }
@@ -216,7 +236,10 @@ pub(super) fn valid_test_only_structure_policy(
         && policy.test_only_token.as_deref() == Some(expected_token)
         && strategy::is_autotrader_symbol_allowed(&policy.symbol)
         && Strategy::from_name(&policy.strategy).is_some_and(|kind| !kind.is_legacy_composite())
-        && matches!(policy.identity.catalogue_id.as_str(), "REV-SFP" | "REV-123")
+        && matches!(
+            policy.identity.catalogue_id.as_str(),
+            "REV-SFP" | "REV-123" | "CLASS-RECTANGLE"
+        )
         && policy_identity_action_supported(policy)
         && policy.has_valid_contract()
 }

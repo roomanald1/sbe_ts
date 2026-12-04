@@ -3,6 +3,140 @@
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 
+const STRUCTURE_OBSERVATION_DISPOSITIONS: [&str; 4] =
+    ["incomplete", "stale", "mismatched", "unsupported"];
+
+/// Validate the Scout acquisition record without upgrading it to
+/// StructureAttribution. The nested projection is source-issued evidence;
+/// the bounded outer identity and chronology must be exact copies of it.
+pub(crate) fn structure_observation_is_valid(observation: &Value, disposition: &str) -> bool {
+    if observation["schema_version"] != "structure_observation:v1"
+        || !STRUCTURE_OBSERVATION_DISPOSITIONS.contains(&disposition)
+        || !observation["source_projection"].is_object()
+    {
+        return false;
+    }
+    let projection = &observation["source_projection"];
+    let Some(catalogue_id) = observation["catalogue_id"].as_str() else {
+        return false;
+    };
+    if strategy::structure_catalogue::structure_catalogue_entry(catalogue_id).is_none() {
+        return false;
+    };
+    for field in [
+        "catalogue_id",
+        "detector_id",
+        "detector_version",
+        "variant_id",
+        "parameters_sha256",
+        "opportunity_cluster_id",
+        "observed_at_ms",
+        "occurred_at_ms",
+        "detected_at_ms",
+        "confirmed_at_ms",
+        "expiry_at_ms",
+    ] {
+        if observation[field] != projection[field] {
+            return false;
+        }
+    }
+    let Some(detector_id) = observation["detector_id"].as_str() else {
+        return false;
+    };
+    let Some(detector_version) = observation["detector_version"].as_str() else {
+        return false;
+    };
+    if detector_id.is_empty()
+        || detector_version.is_empty()
+        || detector_id != detector_version
+        || projection["result"] != "match"
+    {
+        return false;
+    }
+
+    let mapped_catalogue =
+        strategy::structure_catalogue::structure_catalogue_id_for_detector(detector_version);
+    let capability = strategy::structure_catalogue::structure_catalogue_capability(catalogue_id);
+    let incomplete_source = projection["opportunity_identity_version"].as_u64() != Some(1)
+        || observation["opportunity_cluster_id"]
+            .as_str()
+            .is_none_or(|cluster| !valid_structure_opportunity_cluster_id(cluster))
+        || projection["availability"] != "available"
+        || projection["market_stream_status"] != "continuous";
+    let expected_disposition = if mapped_catalogue.is_some_and(|mapped| mapped != catalogue_id) {
+        "mismatched"
+    } else if capability
+        == Some(strategy::structure_catalogue::StructureCatalogueCapability::Unsupported)
+    {
+        "unsupported"
+    } else if disposition == "stale" && observation["expiry_at_ms"].as_u64().is_some() {
+        // The producer compares expiry against the enclosing signal timestamp,
+        // which is intentionally not re-derived from this DTO.
+        "stale"
+    } else if incomplete_source || mapped_catalogue.is_none() {
+        "incomplete"
+    } else {
+        // Complete supported occurrences belong on the validated attribution
+        // path and are not reclassified as acquisition-only observations.
+        return false;
+    };
+    if expected_disposition != disposition {
+        return false;
+    }
+
+    if let Some(variant) = observation["variant_id"].as_str() {
+        if variant.trim().is_empty()
+            || strategy::structure_catalogue::structure_catalogue_variant_for_detector(
+                detector_version,
+            )
+            .is_some_and(|canonical| canonical != variant)
+        {
+            return false;
+        }
+    } else if !incomplete_source {
+        return false;
+    }
+    if let Some(hash) = observation["parameters_sha256"].as_str() {
+        if hash.len() != 64
+            || !hash
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return false;
+        }
+    } else if !incomplete_source {
+        return false;
+    }
+
+    let cluster = observation["opportunity_cluster_id"].as_str();
+    if cluster.is_some_and(|cluster| !valid_structure_opportunity_cluster_id(cluster)) {
+        return false;
+    }
+    let occurred = observation["occurred_at_ms"].as_u64();
+    let observed = observation["observed_at_ms"].as_u64();
+    let detected = observation["detected_at_ms"].as_u64();
+    let confirmed = observation["confirmed_at_ms"].as_u64();
+    let expiry = observation["expiry_at_ms"].as_u64();
+    if occurred.zip(detected).is_some_and(|(a, b)| a > b)
+        || detected.zip(confirmed).is_some_and(|(a, b)| a > b)
+        || confirmed.zip(expiry).is_some_and(|(a, b)| a > b)
+        || confirmed
+            .zip(observed)
+            .is_some_and(|(confirmed, observed)| confirmed > observed)
+    {
+        return false;
+    }
+    true
+}
+
+fn valid_structure_opportunity_cluster_id(value: &str) -> bool {
+    value.len() == 36
+        && value.starts_with("op1-")
+        && value[4..]
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+}
+
 #[cfg(test)]
 pub(crate) fn build_paired_return_stream(outcomes: &Value, searches: &Value) -> Value {
     let unavailable_intervals = json!({
@@ -283,6 +417,8 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
         if let Some(disposition) = variant["structure_evidence_disposition"].as_str() {
             pair["candidate"]["structure_evidence_disposition"] = json!(disposition);
         }
+        copy_valid_structure_observation(&mut pair["baseline"], baseline);
+        copy_valid_structure_observation(&mut pair["candidate"], variant);
         if variant["structure_policy_reference"].is_object() {
             pair["candidate"]["structure_policy_reference"] =
                 variant["structure_policy_reference"].clone();
@@ -294,6 +430,35 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
                 .as_str()
                 .unwrap_or("untested")
         );
+        let candidate_observation = pair["candidate"]["structure_observation"].clone();
+        let candidate_observation_disposition =
+            pair["candidate"]["structure_observation_disposition"]
+                .as_str()
+                .map(str::to_owned);
+        let baseline_observation = pair["baseline"]["structure_observation"].clone();
+        let baseline_observation_disposition =
+            pair["baseline"]["structure_observation_disposition"]
+                .as_str()
+                .map(str::to_owned);
+        if candidate_observation_disposition
+            .as_deref()
+            .is_some_and(|disposition| {
+                structure_observation_is_valid(&candidate_observation, disposition)
+            })
+        {
+            pair["structure_observation"] = candidate_observation;
+            pair["structure_observation_disposition"] =
+                json!(candidate_observation_disposition.unwrap());
+        } else if baseline_observation_disposition
+            .as_deref()
+            .is_some_and(|disposition| {
+                structure_observation_is_valid(&baseline_observation, disposition)
+            })
+        {
+            pair["structure_observation"] = baseline_observation;
+            pair["structure_observation_disposition"] =
+                json!(baseline_observation_disposition.unwrap());
+        }
         pair["sourceEventIds"] = json!([baseline["source_event_id"], variant["source_event_id"]]);
         pair["baselineSourceEventId"] = baseline["source_event_id"].clone();
         pair["candidateSourceEventId"] = variant["source_event_id"].clone();
@@ -485,6 +650,16 @@ pub(crate) fn build_paired_return_stream_with_portfolio_intervals(
     replay
 }
 
+fn copy_valid_structure_observation(leg: &mut Value, row: &Value) {
+    let disposition = row["structure_evidence_disposition"]
+        .as_str()
+        .unwrap_or_default();
+    if structure_observation_is_valid(&row["structure_observation"], disposition) {
+        leg["structure_observation"] = row["structure_observation"].clone();
+        leg["structure_observation_disposition"] = json!(disposition);
+    }
+}
+
 /// Compact descriptive assessments keyed by exact profile, detector and
 /// context. These summaries never publish or select a structure policy.
 fn structure_policy_assessments(pairs: &[Value], run_id: &str) -> (Value, bool) {
@@ -505,15 +680,38 @@ fn structure_policy_assessments(pairs: &[Value], run_id: &str) -> (Value, bool) 
             .as_object()
             .map(|_| &pair["candidate"]["structure_attribution"])
             .unwrap_or(&pair["structure_attribution"]);
+        // Registry presence is not support. Only an exact detector-to-ID
+        // mapping with its canonical variant can enter policy-scope grouping;
+        // rejected identities remain visible in the catalogue disposition
+        // census instead of becoming descriptive policy evidence.
+        if structure_policy_catalogue_gate(attribution).is_err() {
+            continue;
+        }
         let Some(cluster) = attribution["opportunity_cluster_id"].as_str() else {
             continue;
         };
-        if attribution["catalogue_id"] == "REV-123"
-            && !structure_policy_source_occurrence_is_complete(attribution)
+        if matches!(
+            attribution["catalogue_id"].as_str(),
+            Some(
+                "REV-123"
+                    | "REV-3DRIVE"
+                    | "CLASS-DOUBLE"
+                    | "CLASS-HS"
+                    | "CLASS-TRIPLE"
+                    | "CLASS-CHANNEL"
+                    | "CLASS-RECTANGLE"
+                    | "CLASS-ASCENDING-TRIANGLE"
+                    | "CLASS-DESCENDING-TRIANGLE"
+                    | "CLASS-SYMMETRIC-TRIANGLE"
+                    | "CLASS-RISING-WEDGE"
+                    | "CLASS-FALLING-WEDGE"
+            )
+        ) && !structure_policy_source_occurrence_is_complete(attribution)
         {
-            // REV-123 is only source-usable with its immutable, complete
-            // occurrence geometry and confirmation/expiry chronology. Never
-            // promote a scope-only identity after dropping that geometry.
+            // These geometry-bearing reversal sources are usable only with
+            // immutable, complete occurrence geometry and confirmation/
+            // expiry chronology. Never promote a scope-only identity after
+            // dropping that geometry.
             continue;
         }
         let (
@@ -532,9 +730,19 @@ fn structure_policy_assessments(pairs: &[Value], run_id: &str) -> (Value, bool) 
         else {
             continue;
         };
-        let profile_id = pair["candidate"]["profile_id"].as_str().unwrap_or_default();
-        let profile_version = pair["candidate"]["profile_version"]
+        // Scout replay's `profile_id` may identify a parameter fingerprint,
+        // while source_profile_id/version identify the authoritative profile
+        // that produced the outcome. Prefer the latter for policy scope and
+        // retain legacy fallback for rows without source lineage.
+        let profile_id = pair["candidate"]["source_profile_id"]
+            .as_str()
+            .filter(|value| !value.trim().is_empty())
+            .or_else(|| pair["candidate"]["profile_id"].as_str())
+            .unwrap_or_default();
+        let profile_version = pair["candidate"]["source_profile_version"]
             .as_u64()
+            .filter(|version| *version > 0)
+            .or_else(|| pair["candidate"]["profile_version"].as_u64())
             .unwrap_or_default();
         if profile_id.is_empty() || profile_version == 0 {
             continue;
@@ -841,9 +1049,13 @@ fn structure_policy_assessments(pairs: &[Value], run_id: &str) -> (Value, bool) 
             assessment["policy_status"] = json!("rejected_not_selected");
             assessment["publication_eligible"] = json!(false);
             assessment["selected"] = json!(false);
-            assessment["baseline_preserved"] = json!(true);
             assessment["qualified_policy_reference"] = Value::Null;
         }
+        // Catalogue evidence assessments never select a new policy by
+        // themselves. Preserve the unchanged strategy baseline for every
+        // detector until the separately gated action-certificate path marks
+        // a candidate selected.
+        assessment["baseline_preserved"] = json!(true);
         assessment
     }).collect::<Vec<_>>();
     (json!(assessments), truncated)
@@ -1678,17 +1890,29 @@ fn structure_policy_catalogue_gate(identity: &Value) -> Result<(), &'static str>
     }
 }
 
-/// Strict occurrence gate for REV-123 action evidence. Policy scope omits
-/// these occurrence-specific values, so validate the full source attribution
-/// before any grouping can discard the geometry.
+/// Strict occurrence gate for supported reversal and classical pattern
+/// evidence. Policy scope omits occurrence-specific values, so validate the
+/// full source attribution before any grouping can discard the geometry.
 fn structure_policy_source_occurrence_is_complete(attribution: &Value) -> bool {
     let Ok(source) = serde_json::from_value::<strategy::StructureAttribution>(attribution.clone())
     else {
         return false;
     };
-    if source.catalogue_id != "REV-123"
-        || source.detector_id != "REV-123:v1"
-        || source.detector_version != "REV-123:v1"
+    if !matches!(
+        source.catalogue_id.as_str(),
+        "REV-123"
+            | "REV-3DRIVE"
+            | "CLASS-DOUBLE"
+            | "CLASS-HS"
+            | "CLASS-TRIPLE"
+            | "CLASS-CHANNEL"
+            | "CLASS-RECTANGLE"
+            | "CLASS-ASCENDING-TRIANGLE"
+            | "CLASS-DESCENDING-TRIANGLE"
+            | "CLASS-SYMMETRIC-TRIANGLE"
+            | "CLASS-RISING-WEDGE"
+            | "CLASS-FALLING-WEDGE"
+    ) || source.detector_id != source.detector_version
         || source.variant_id != "default"
         || !source.is_valid()
         || !source.has_verified_parameters()
@@ -1699,6 +1923,288 @@ fn structure_policy_source_occurrence_is_complete(attribution: &Value) -> bool {
     let Some(context) = source.context.as_ref() else {
         return false;
     };
+    if matches!(
+        source.catalogue_id.as_str(),
+        "CLASS-CHANNEL"
+            | "CLASS-RECTANGLE"
+            | "CLASS-ASCENDING-TRIANGLE"
+            | "CLASS-DESCENDING-TRIANGLE"
+            | "CLASS-SYMMETRIC-TRIANGLE"
+            | "CLASS-RISING-WEDGE"
+            | "CLASS-FALLING-WEDGE"
+    ) {
+        // The shared Strategy attribution contract validates detector-specific
+        // pivot shape, chronology, anchor, invalidation and target geometry.
+        // Learning additionally requires all occurrence timestamps and levels
+        // to agree with the context retained in the paired replay.
+        let Some(geometry) = context.structure_pattern_geometry.as_ref() else {
+            return false;
+        };
+        let (Some(occurred), Some(detected), Some(confirmed), Some(expiry)) = (
+            geometry.occurred_at_ms,
+            geometry.detected_at_ms,
+            geometry.confirmed_at_ms,
+            geometry.expiry_at_ms,
+        ) else {
+            return false;
+        };
+        return geometry.detector_id == source.detector_version
+            && context.occurred_at_ms == Some(occurred)
+            && context.detected_at_ms == Some(detected)
+            && context.confirmed_at_ms == Some(confirmed)
+            && context.expiry_at_ms == Some(expiry)
+            && context.level == geometry.invalidation_level
+            && context.target_level == geometry.target_level;
+    }
+    if matches!(
+        source.catalogue_id.as_str(),
+        "CLASS-DOUBLE" | "CLASS-HS" | "CLASS-TRIPLE"
+    ) {
+        if source.detector_version
+            != match source.catalogue_id.as_str() {
+                "CLASS-DOUBLE" => "CLASS-DOUBLE:v1",
+                "CLASS-HS" => "CLASS-HS:v1",
+                "CLASS-TRIPLE" => "CLASS-TRIPLE:v1",
+                _ => unreachable!(),
+            }
+        {
+            return false;
+        }
+        let Some(geometry) = context.structure_pattern_geometry.as_ref() else {
+            return false;
+        };
+        let (
+            Some(pivots),
+            Some(detected),
+            Some(confirmed),
+            Some(observed),
+            Some(anchor),
+            Some(invalidation),
+            Some(target),
+            Some(occurred),
+            Some(detected_at),
+            Some(confirmed_at),
+            Some(expiry),
+            Some(direction),
+        ) = (
+            geometry.pivots.as_ref(),
+            geometry.pivot_detection_at_ms.as_ref(),
+            geometry.pivot_confirmation_at_ms.as_ref(),
+            geometry.observed_at_ms,
+            geometry.invalidation_anchor_index,
+            geometry.invalidation_level,
+            geometry.target_level,
+            geometry.occurred_at_ms,
+            geometry.detected_at_ms,
+            geometry.confirmed_at_ms,
+            geometry.expiry_at_ms,
+            context.direction.as_deref(),
+        )
+        else {
+            return false;
+        };
+        let expected_count = match source.catalogue_id.as_str() {
+            "CLASS-DOUBLE" => 4,
+            "CLASS-HS" => 5,
+            "CLASS-TRIPLE" => 6,
+            _ => unreachable!(),
+        };
+        let same_price = |left: f64, right: f64| {
+            (left - right).abs() <= f64::EPSILON * left.abs().max(right.abs()).max(1.0) * 8.0
+        };
+        let causal_pivots = pivots.len() == expected_count
+            && detected.len() == expected_count
+            && confirmed.len() == expected_count
+            && pivots
+                .iter()
+                .all(|(at, price)| *at > 0 && *at <= observed && price.is_finite() && *price > 0.0)
+            && pivots.windows(2).all(|pair| pair[0].0 < pair[1].0)
+            && detected
+                .iter()
+                .zip(pivots)
+                .all(|(at, (pivot_at, _))| *at >= *pivot_at && *at <= observed)
+            && confirmed
+                .iter()
+                .zip(detected)
+                .all(|(at, detected_at)| *at >= *detected_at && *at <= observed)
+            && occurred > 0
+            && occurred <= detected_at
+            && detected_at <= confirmed_at
+            && confirmed_at <= observed
+            && confirmed_at <= expiry
+            && geometry
+                .invalidated_at_ms
+                .is_none_or(|at| confirmed_at <= at && at <= observed)
+            && geometry
+                .expired_at_ms
+                .is_none_or(|at| expiry < at && at <= observed)
+            && !(geometry.invalidated_at_ms.is_some() && geometry.expired_at_ms.is_some())
+            && context.occurred_at_ms == Some(occurred)
+            && context.detected_at_ms == Some(detected_at)
+            && context.confirmed_at_ms == Some(confirmed_at)
+            && context.expiry_at_ms == Some(expiry)
+            && context
+                .level
+                .is_some_and(|level| same_price(level, invalidation))
+            && context
+                .target_level
+                .is_some_and(|level| same_price(level, target));
+        if !causal_pivots {
+            return false;
+        }
+        let pattern_valid = match (source.catalogue_id.as_str(), direction) {
+            ("CLASS-DOUBLE", "bearish") => {
+                matches!(anchor, 1 | 3)
+                    && pivots[0].1 < pivots[1].1
+                    && pivots[2].1 < pivots[1].1
+                    && pivots[2].1 < pivots[3].1
+                    && same_price(invalidation, pivots[1].1.max(pivots[3].1))
+                    && target < pivots[2].1
+            }
+            ("CLASS-DOUBLE", "bullish") => {
+                matches!(anchor, 1 | 3)
+                    && pivots[0].1 > pivots[1].1
+                    && pivots[2].1 > pivots[1].1
+                    && pivots[2].1 > pivots[3].1
+                    && same_price(invalidation, pivots[1].1.min(pivots[3].1))
+                    && target > pivots[2].1
+            }
+            ("CLASS-HS", "bearish") => {
+                anchor == 2
+                    && pivots[0].1 < pivots[2].1
+                    && pivots[4].1 < pivots[2].1
+                    && same_price(invalidation, pivots[2].1)
+                    && target < pivots[3].1
+            }
+            ("CLASS-HS", "bullish") => {
+                anchor == 2
+                    && pivots[0].1 > pivots[2].1
+                    && pivots[4].1 > pivots[2].1
+                    && same_price(invalidation, pivots[2].1)
+                    && target > pivots[3].1
+            }
+            ("CLASS-TRIPLE", "bearish") => {
+                let high_edge = pivots[1].1.max(pivots[3].1).max(pivots[5].1);
+                let reaction_span = pivots[4].0.saturating_sub(pivots[2].0);
+                let neckline = pivots[2].1
+                    + (pivots[4].1 - pivots[2].1) * confirmed_at.saturating_sub(pivots[2].0) as f64
+                        / reaction_span.max(1) as f64;
+                let height = (pivots[1].1 + pivots[3].1 + pivots[5].1) / 3.0
+                    - (pivots[2].1 + pivots[4].1) / 2.0;
+                let expected_anchor = [1, 3, 5]
+                    .into_iter()
+                    .find(|index| same_price(pivots[*index].1, high_edge));
+                expected_anchor == Some(anchor)
+                    && occurred == pivots[0].0
+                    && detected_at == *detected.iter().max().unwrap_or(&0)
+                    && confirmed_at > *confirmed.iter().max().unwrap_or(&0)
+                    && pivots[0].1 < pivots[1].1
+                    && pivots[1].1 > pivots[2].1
+                    && pivots[2].1 < pivots[3].1
+                    && pivots[3].1 > pivots[4].1
+                    && pivots[4].1 < pivots[5].1
+                    && pivots[1].1 > pivots[2].1
+                    && pivots[3].1 > pivots[2].1
+                    && same_price(invalidation, pivots[1].1.max(pivots[3].1).max(pivots[5].1))
+                    && height > 0.0
+                    && same_price(target, neckline - height)
+            }
+            ("CLASS-TRIPLE", "bullish") => {
+                let low_edge = pivots[1].1.min(pivots[3].1).min(pivots[5].1);
+                let reaction_span = pivots[4].0.saturating_sub(pivots[2].0);
+                let neckline = pivots[2].1
+                    + (pivots[4].1 - pivots[2].1) * confirmed_at.saturating_sub(pivots[2].0) as f64
+                        / reaction_span.max(1) as f64;
+                let height = (pivots[2].1 + pivots[4].1) / 2.0
+                    - (pivots[1].1 + pivots[3].1 + pivots[5].1) / 3.0;
+                let expected_anchor = [1, 3, 5]
+                    .into_iter()
+                    .find(|index| same_price(pivots[*index].1, low_edge));
+                expected_anchor == Some(anchor)
+                    && occurred == pivots[0].0
+                    && detected_at == *detected.iter().max().unwrap_or(&0)
+                    && confirmed_at > *confirmed.iter().max().unwrap_or(&0)
+                    && pivots[0].1 > pivots[1].1
+                    && pivots[1].1 < pivots[2].1
+                    && pivots[2].1 > pivots[3].1
+                    && pivots[3].1 < pivots[4].1
+                    && pivots[4].1 > pivots[5].1
+                    && pivots[1].1 < pivots[2].1
+                    && pivots[3].1 < pivots[2].1
+                    && same_price(invalidation, pivots[1].1.min(pivots[3].1).min(pivots[5].1))
+                    && height > 0.0
+                    && same_price(target, neckline + height)
+            }
+            _ => false,
+        };
+        return geometry.detector_id == source.detector_version && pattern_valid;
+    }
+    if source.catalogue_id == "REV-3DRIVE" {
+        let Some(geometry) = context.structure_geometry.as_ref() else {
+            return false;
+        };
+        let (
+            Some(pivots),
+            Some(occurred),
+            Some(detected),
+            Some(confirmed),
+            Some(expiry),
+            Some(level),
+            Some(target),
+            Some(direction),
+        ) = (
+            geometry.pivots.as_ref(),
+            context.occurred_at_ms,
+            context.detected_at_ms,
+            context.confirmed_at_ms,
+            context.expiry_at_ms,
+            context.level,
+            context.target_level,
+            context.direction.as_deref(),
+        )
+        else {
+            return false;
+        };
+        if pivots.len() != 5
+            || pivots
+                .iter()
+                .any(|(at, price)| *at == 0 || !price.is_finite() || *price <= 0.0)
+            || !pivots.windows(2).all(|pair| pair[0].0 < pair[1].0)
+            || geometry.point1 != Some(pivots[0])
+            || geometry.point2 != Some(pivots[2])
+            || geometry.point3 != Some(pivots[4])
+            || geometry.invalidation_level != Some(pivots[4].1)
+            || level != pivots[2].1
+            || occurred != pivots[4].0
+            || occurred > detected
+            || detected > confirmed
+            || pivots[4].0 > confirmed
+            || confirmed > expiry
+            || !match direction {
+                "bullish" => {
+                    target == pivots[3].1
+                        && target > level
+                        && pivots[0].1 > pivots[2].1
+                        && pivots[2].1 > pivots[4].1
+                        && pivots[1].1 > pivots[3].1
+                }
+                "bearish" => {
+                    target == pivots[3].1
+                        && target < level
+                        && pivots[0].1 < pivots[2].1
+                        && pivots[2].1 < pivots[4].1
+                        && pivots[1].1 < pivots[3].1
+                }
+                _ => false,
+            }
+        {
+            return false;
+        }
+        return true;
+    }
+    if source.detector_id != "REV-123:v1" {
+        return false;
+    }
     let Some(geometry) = context.structure_geometry.as_ref() else {
         return false;
     };
@@ -3140,6 +3646,7 @@ pub(crate) fn offline_synthetic_action_certificate_replay_for_holdout(
         stop_anchor: "sweep_extreme_plus_atr_buffer".to_owned(),
         stop_buffer_atr: 0.1,
         target_anchor: "confirmed_opposing_swing".to_owned(),
+        pattern_boundary: None,
         trailing_activation_percent: None,
         trailing_distance_percent: None,
     };
@@ -3551,8 +4058,41 @@ fn structure_catalogue_coverage(pairs: &[Value]) -> Value {
             )
         })
         .collect::<BTreeMap<_, _>>();
+    let mut observation_counts = strategy::structure_catalogue::STRUCTURE_CATALOGUE
+        .iter()
+        .map(|entry| {
+            (
+                entry.id,
+                STRUCTURE_OBSERVATION_DISPOSITIONS
+                    .into_iter()
+                    .map(|disposition| (disposition, 0_u64))
+                    .collect::<BTreeMap<_, _>>(),
+            )
+        })
+        .collect::<BTreeMap<_, _>>();
     let mut unregistered_attributions = 0_u64;
+    let mut invalid_source_observations = 0_u64;
     for pair in pairs {
+        let observation = pair["candidate"]["structure_observation"]
+            .as_object()
+            .map(|_| &pair["candidate"]["structure_observation"])
+            .unwrap_or(&pair["structure_observation"]);
+        if observation.is_object() {
+            let disposition = pair["candidate"]["structure_observation_disposition"]
+                .as_str()
+                .or_else(|| pair["structure_observation_disposition"].as_str())
+                .or_else(|| pair["candidate"]["structure_evidence_disposition"].as_str())
+                .or_else(|| pair["structure_evidence_disposition"].as_str())
+                .unwrap_or_default();
+            if !structure_observation_is_valid(observation, disposition) {
+                invalid_source_observations = invalid_source_observations.saturating_add(1);
+            } else if let Some(catalogue_id) = observation["catalogue_id"].as_str() {
+                if let Some(dispositions) = observation_counts.get_mut(catalogue_id) {
+                    let count = dispositions.entry(disposition).or_default();
+                    *count = count.saturating_add(1);
+                }
+            }
+        }
         let attribution = pair["candidate"]["structure_attribution"]
             .as_object()
             .map(|_| &pair["candidate"]["structure_attribution"])
@@ -3593,6 +4133,11 @@ fn structure_catalogue_coverage(pairs: &[Value]) -> Value {
             let pair_count = disposition_counts.values().copied().sum::<u64>();
             let capability =
                 strategy::structure_catalogue::structure_catalogue_capability(entry.id);
+            let source_observation_disposition_counts = &observation_counts[entry.id];
+            let source_observation_count = source_observation_disposition_counts
+                .values()
+                .copied()
+                .sum::<u64>();
             let current_disposition = if observed.is_empty() {
                 match capability {
                     Some(
@@ -3617,13 +4162,18 @@ fn structure_catalogue_coverage(pairs: &[Value]) -> Value {
                 }
                 None => "unknown",
             };
-            let gap_reason = (pair_count == 0).then_some(match capability {
-                Some(strategy::structure_catalogue::StructureCatalogueCapability::Unsupported) => {
-                    "detector_not_implemented"
-                }
-                Some(strategy::structure_catalogue::StructureCatalogueCapability::Supported)
-                | None => "no_attributed_structure_pair_observed",
-            });
+            let gap_reason =
+                (pair_count == 0).then_some(if source_observation_count > 0 {
+                    "source_observations_not_pairable"
+                } else {
+                    match capability {
+                    Some(
+                        strategy::structure_catalogue::StructureCatalogueCapability::Unsupported,
+                    ) => "detector_not_implemented",
+                    Some(strategy::structure_catalogue::StructureCatalogueCapability::Supported)
+                    | None => "no_attributed_structure_pair_observed",
+                    }
+                });
             json!({
                 "catalogue_id":entry.id,
                 "family":format!("{:?}", entry.family).to_lowercase(),
@@ -3632,6 +4182,8 @@ fn structure_catalogue_coverage(pairs: &[Value]) -> Value {
                 "disposition":current_disposition,
                 "observed_dispositions":observed,
                 "disposition_counts":disposition_counts,
+                "source_observation_count":source_observation_count,
+                "source_observation_disposition_counts":source_observation_disposition_counts,
                 "acquisition_gap_reason":gap_reason
             })
         })
@@ -3640,6 +4192,7 @@ fn structure_catalogue_coverage(pairs: &[Value]) -> Value {
         "schema_version":1,
         "registry_count":catalogue.len(),
         "unregistered_attributions":unregistered_attributions,
+        "invalid_source_observations":invalid_source_observations,
         "catalogue":catalogue
     })
 }
@@ -6544,7 +7097,11 @@ mod tests {
                 .unwrap()
                 .iter()
                 .all(|row| {
-                    row["publication_eligible"] == false && row["baseline_preserved"] == true
+                    row["action_certificate"].is_null()
+                        && row["publication_eligible"] == false
+                        && row["selected"] == false
+                        && row["baseline_preserved"] == true
+                        && row["qualified_policy_reference"].is_null()
                 })
         );
     }
@@ -6575,6 +7132,95 @@ mod tests {
                     row["publication_eligible"] == false && row["baseline_preserved"] == true
                 })
         );
+    }
+
+    #[cfg(feature = "test-support")]
+    #[test]
+    fn strict_action_verifier_requires_exact_source_policy_identity_and_context() {
+        let replay = offline_synthetic_action_certificate_replay(crate::now_ms());
+        let assessment = &replay["structurePolicyAssessments"][0];
+        let comparison_id = "offline-rev-sfp-comparison-v1";
+        let action_sha256 = assessment["action_sha256"].as_str().unwrap();
+        let census_records = replay["structureActionAssignmentCensus"]["records"]
+            .as_array()
+            .unwrap();
+        let candidate_records = census_records
+            .iter()
+            .filter(|record| action_census_role(record) == Some("candidate"))
+            .collect::<Vec<_>>();
+        assert_eq!(candidate_records.len(), 94);
+        assert!(
+            action_candidate_payload(
+                &candidate_records,
+                comparison_id,
+                assessment["profile_id"].as_str().unwrap(),
+                assessment["profile_version"].as_u64().unwrap(),
+                action_sha256,
+                &assessment["identity"],
+                ActionEvidenceMode::TestOnly,
+            )
+            .is_some()
+        );
+
+        let mut mismatched_source_records = candidate_records
+            .iter()
+            .map(|record| (*record).clone())
+            .collect::<Vec<_>>();
+        mismatched_source_records[0]["assignment"]["attribution"]["context"]["timeframe"] =
+            json!("30000ms");
+        let mismatched_source_refs = mismatched_source_records.iter().collect::<Vec<_>>();
+        assert!(
+            action_candidate_payload(
+                &mismatched_source_refs,
+                comparison_id,
+                assessment["profile_id"].as_str().unwrap(),
+                assessment["profile_version"].as_u64().unwrap(),
+                action_sha256,
+                &assessment["identity"],
+                ActionEvidenceMode::TestOnly,
+            )
+            .is_none()
+        );
+
+        let mut mismatched_assessment_identity = assessment["identity"].clone();
+        mismatched_assessment_identity["context"]["timeframe"] = json!("30000ms");
+        assert!(
+            action_candidate_payload(
+                &candidate_records,
+                comparison_id,
+                assessment["profile_id"].as_str().unwrap(),
+                assessment["profile_version"].as_u64().unwrap(),
+                action_sha256,
+                &mismatched_assessment_identity,
+                ActionEvidenceMode::TestOnly,
+            )
+            .is_none()
+        );
+
+        for (field, wrong) in [
+            ("detector_version", json!("REV-SFP:v2")),
+            ("variant_id", json!("other-variant")),
+            (
+                "parameters_sha256",
+                json!("sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"),
+            ),
+        ] {
+            let mut mismatched_identity = assessment["identity"].clone();
+            mismatched_identity[field] = wrong;
+            assert!(
+                action_candidate_payload(
+                    &candidate_records,
+                    comparison_id,
+                    assessment["profile_id"].as_str().unwrap(),
+                    assessment["profile_version"].as_u64().unwrap(),
+                    action_sha256,
+                    &mismatched_identity,
+                    ActionEvidenceMode::TestOnly,
+                )
+                .is_none(),
+                "strict action verifier must reject mismatched {field}"
+            );
+        }
     }
 
     #[test]
@@ -6702,6 +7348,7 @@ mod tests {
                     point2: Some((2_000, 100.0)),
                     point3: Some((3_000, 99.5)),
                     invalidation_level: Some(99.0),
+                    pivots: None,
                 }),
                 occurred_at_ms: Some(1_000),
                 detected_at_ms: Some(3_500),
@@ -6759,6 +7406,472 @@ mod tests {
     }
 
     #[test]
+    fn rev3drive_policy_assessment_requires_complete_five_pivot_occurrence() {
+        let parameters = BTreeMap::from([
+            ("confirmed_pivots".to_owned(), 5.0),
+            ("strictly_progressive_drive_extremes".to_owned(), 1.0),
+            ("strictly_progressive_reaction_pivots".to_owned(), 1.0),
+            ("confirmation_close_beyond_final_reaction".to_owned(), 1.0),
+            (
+                "expiry_bars_after_final_pivot_confirmation".to_owned(),
+                20.0,
+            ),
+            ("pivot_left".to_owned(), 2.0),
+            ("pivot_right".to_owned(), 2.0),
+        ]);
+        let pivots = vec![
+            (10, 100.0),
+            (20, 110.0),
+            (30, 98.0),
+            (40, 108.0),
+            (50, 96.0),
+        ];
+        let source = strategy::StructureAttribution {
+            schema_version: strategy::StructureAttribution::SCHEMA_VERSION.into(),
+            catalogue_id: "REV-3DRIVE".into(),
+            detector_id: "REV-3DRIVE:v1".into(),
+            detector_version: "REV-3DRIVE:v1".into(),
+            variant_id: "default".into(),
+            parameters_sha256: strategy::StructureAttribution::parameters_sha256_for(&parameters),
+            parameters: Some(parameters),
+            opportunity_cluster_id: "op1-0123456789abcdef0123456789abcdef".into(),
+            arm_role: "context".into(),
+            context: Some(strategy::StructureAttributionContext {
+                timeframe: Some("60000ms".into()),
+                direction: Some("bullish".into()),
+                market_regime: Some("trend".into()),
+                horizon_seconds: Some(60),
+                level: Some(98.0),
+                target_level: Some(108.0),
+                structure_geometry: Some(strategy::StructureReversalGeometry {
+                    point1: Some(pivots[0]),
+                    point2: Some(pivots[2]),
+                    point3: Some(pivots[4]),
+                    invalidation_level: Some(96.0),
+                    pivots: Some(pivots),
+                }),
+                occurred_at_ms: Some(50),
+                detected_at_ms: Some(60),
+                confirmed_at_ms: Some(60),
+                expiry_at_ms: Some(100),
+                ..Default::default()
+            }),
+        };
+        let pair = |attribution: Value| {
+            json!({
+                "candidate":{"structure_attribution":attribution,"profile_id":"p1","profile_version":2},
+                "symbol":"BTC-USDT","strategy":"live-momentum","direction":"bullish",
+                "market_regime":"trend","horizon_seconds":60,"evaluated_timestamp_ms":61
+            })
+        };
+        let mut valid = serde_json::to_value(&source).unwrap();
+        assert!(structure_policy_source_occurrence_is_complete(&valid));
+        let (assessments, truncated) =
+            structure_policy_assessments(&[pair(valid.clone())], "rev3drive-source");
+        assert!(!truncated);
+        assert_eq!(assessments.as_array().unwrap().len(), 1);
+        assert_eq!(assessments[0]["identity"]["catalogue_id"], "REV-3DRIVE");
+        // A valid source occurrence cannot manufacture paired returns.
+        assert_eq!(assessments[0]["disposition"], "incomplete");
+
+        valid["context"]["structure_geometry"]["pivots"][4][1] = json!(95.0);
+        assert!(!structure_policy_source_occurrence_is_complete(&valid));
+        let (incomplete, _) = structure_policy_assessments(&[pair(valid)], "rev3drive-incomplete");
+        assert!(incomplete.as_array().unwrap().is_empty());
+
+        let mut expired = serde_json::to_value(&source).unwrap();
+        expired["context"]["expiry_at_ms"] = json!(59);
+        assert!(!structure_policy_source_occurrence_is_complete(&expired));
+        let (stale, _) = structure_policy_assessments(&[pair(expired)], "rev3drive-expired");
+        assert!(stale.as_array().unwrap().is_empty());
+
+        let mut mismatch = serde_json::to_value(&source).unwrap();
+        mismatch["context"]["structure_geometry"]["point2"][1] = json!(99.0);
+        assert!(!structure_policy_source_occurrence_is_complete(&mismatch));
+        let (mismatched, _) = structure_policy_assessments(&[pair(mismatch)], "rev3drive-mismatch");
+        assert!(mismatched.as_array().unwrap().is_empty());
+    }
+
+    #[test]
+    fn classical_policy_assessment_requires_exact_causal_pattern_occurrence() {
+        let build = |catalogue: &str, direction: &str| {
+            let detector = format!("{catalogue}:v1");
+            let parameters = if catalogue == "CLASS-TRIPLE" {
+                BTreeMap::from([
+                    ("confirmed_pivots".to_owned(), 6.0),
+                    ("maximum_extreme_difference_atr".to_owned(), 0.25),
+                    ("minimum_reaction_depth_atr".to_owned(), 0.75),
+                    ("minimum_prior_extension_atr".to_owned(), 0.75),
+                    ("minimum_reaction_separation_bars".to_owned(), 2.0),
+                    ("maximum_formation_bars".to_owned(), 100.0),
+                    (
+                        "confirmation_close_strictly_beyond_projected_neckline".to_owned(),
+                        1.0,
+                    ),
+                    ("invalidation_strictly_beyond_outer_extreme".to_owned(), 1.0),
+                    (
+                        "expiry_bars_after_third_extreme_confirmation".to_owned(),
+                        20.0,
+                    ),
+                    ("pivot_left".to_owned(), 2.0),
+                    ("pivot_right".to_owned(), 2.0),
+                ])
+            } else {
+                BTreeMap::from([
+                    (
+                        "confirmed_pivots".to_owned(),
+                        if catalogue == "CLASS-DOUBLE" {
+                            4.0
+                        } else {
+                            5.0
+                        },
+                    ),
+                    ("pivot_left".to_owned(), 2.0),
+                    ("pivot_right".to_owned(), 2.0),
+                ])
+            };
+            let (pivots, anchor, invalidation, target, occurred) = match (catalogue, direction) {
+                ("CLASS-DOUBLE", "bearish") => (
+                    vec![(100, 90.0), (200, 110.0), (300, 95.0), (400, 109.0)],
+                    1,
+                    110.0,
+                    80.0,
+                    300,
+                ),
+                ("CLASS-DOUBLE", "bullish") => (
+                    vec![(100, 110.0), (200, 90.0), (300, 105.0), (400, 91.0)],
+                    1,
+                    90.0,
+                    120.0,
+                    300,
+                ),
+                ("CLASS-HS", "bearish") => (
+                    vec![
+                        (100, 100.0),
+                        (200, 90.0),
+                        (300, 115.0),
+                        (400, 91.0),
+                        (500, 101.0),
+                    ],
+                    2,
+                    115.0,
+                    80.0,
+                    300,
+                ),
+                ("CLASS-HS", "bullish") => (
+                    vec![
+                        (100, 100.0),
+                        (200, 110.0),
+                        (300, 95.0),
+                        (400, 109.0),
+                        (500, 99.0),
+                    ],
+                    2,
+                    95.0,
+                    120.0,
+                    300,
+                ),
+                ("CLASS-TRIPLE", "bearish") => (
+                    vec![
+                        (100, 80.0),
+                        (200, 100.0),
+                        (300, 90.0),
+                        (400, 101.0),
+                        (500, 91.0),
+                        (600, 100.5),
+                    ],
+                    3,
+                    101.0,
+                    81.8,
+                    100,
+                ),
+                ("CLASS-TRIPLE", "bullish") => (
+                    vec![
+                        (100, 120.0),
+                        (200, 100.0),
+                        (300, 110.0),
+                        (400, 99.0),
+                        (500, 109.0),
+                        (600, 100.5),
+                    ],
+                    3,
+                    99.0,
+                    117.86666666666666,
+                    100,
+                ),
+                _ => unreachable!(),
+            };
+            let detected = pivots.iter().map(|(at, _)| at + 10).collect::<Vec<_>>();
+            let confirmed = pivots.iter().map(|(at, _)| at + 50).collect::<Vec<_>>();
+            let observed = pivots.last().unwrap().0 + 100;
+            let detected_at = *detected.last().unwrap();
+            let confirmed_at = *confirmed.last().unwrap() + 10;
+            let geometry = strategy::StructurePatternGeometry {
+                detector_id: detector.clone(),
+                observed_at_ms: Some(observed),
+                pivots: Some(pivots),
+                pivot_detection_at_ms: Some(detected),
+                pivot_confirmation_at_ms: Some(confirmed),
+                invalidation_anchor_index: Some(anchor),
+                invalidation_level: Some(invalidation),
+                target_level: Some(target),
+                occurred_at_ms: Some(occurred),
+                detected_at_ms: Some(detected_at),
+                confirmed_at_ms: Some(confirmed_at),
+                expiry_at_ms: Some(confirmed_at + 1_000),
+                ..Default::default()
+            };
+            let source = strategy::StructureAttribution {
+                schema_version: strategy::StructureAttribution::SCHEMA_VERSION.into(),
+                catalogue_id: catalogue.into(),
+                detector_id: detector.clone(),
+                detector_version: detector,
+                variant_id: "default".into(),
+                parameters_sha256: strategy::StructureAttribution::parameters_sha256_for(
+                    &parameters,
+                ),
+                parameters: Some(parameters),
+                opportunity_cluster_id: "op1-0123456789abcdef0123456789abcdef".into(),
+                arm_role: "context".into(),
+                context: Some(strategy::StructureAttributionContext {
+                    timeframe: Some("60000ms".into()),
+                    direction: Some(direction.into()),
+                    market_regime: Some("trend".into()),
+                    horizon_seconds: Some(60),
+                    level: Some(invalidation),
+                    target_level: Some(target),
+                    structure_pattern_geometry: Some(geometry),
+                    occurred_at_ms: Some(occurred),
+                    detected_at_ms: Some(detected_at),
+                    confirmed_at_ms: Some(confirmed_at),
+                    expiry_at_ms: Some(confirmed_at + 1_000),
+                    ..Default::default()
+                }),
+            };
+            serde_json::to_value(source).unwrap()
+        };
+        let pair = |attribution: Value, direction: &str| {
+            let evaluated_timestamp_ms = attribution["context"]["confirmed_at_ms"]
+                .as_u64()
+                .unwrap_or(561);
+            json!({
+                "candidate":{"structure_attribution":attribution,"profile_id":"p1","profile_version":2},
+                "symbol":"BTC-USDT","strategy":"live-momentum","direction":direction,
+                "market_regime":"trend","horizon_seconds":60,"evaluated_timestamp_ms":evaluated_timestamp_ms
+            })
+        };
+
+        for (catalogue, direction) in [
+            ("CLASS-DOUBLE", "bearish"),
+            ("CLASS-DOUBLE", "bullish"),
+            ("CLASS-HS", "bearish"),
+            ("CLASS-HS", "bullish"),
+            ("CLASS-TRIPLE", "bearish"),
+            ("CLASS-TRIPLE", "bullish"),
+        ] {
+            let source = build(catalogue, direction);
+            assert!(
+                structure_policy_source_occurrence_is_complete(&source),
+                "valid mirrored {catalogue} {direction} evidence should pass"
+            );
+            let (assessments, truncated) = structure_policy_assessments(
+                &[pair(source.clone(), direction)],
+                "classical-source",
+            );
+            assert!(!truncated);
+            assert_eq!(assessments.as_array().unwrap().len(), 1);
+            assert_eq!(assessments[0]["identity"]["catalogue_id"], catalogue);
+            assert_eq!(
+                assessments[0]["identity"]["detector_version"],
+                json!(format!("{catalogue}:v1"))
+            );
+            assert_eq!(
+                assessments[0]["identity"]["parameters_sha256"],
+                source["parameters_sha256"]
+            );
+            assert_eq!(
+                assessments[0]["identity"]["parameters"],
+                source["parameters"]
+            );
+            assert_eq!(assessments[0]["disposition"], "incomplete");
+            assert_eq!(assessments[0]["baseline_preserved"], true);
+
+            let mut bad = source.clone();
+            let observed = bad["context"]["structure_pattern_geometry"]["observed_at_ms"]
+                .as_u64()
+                .unwrap_or_default();
+            bad["context"]["structure_pattern_geometry"]["pivot_confirmation_at_ms"][0] =
+                json!(observed + 1);
+            assert!(!structure_policy_source_occurrence_is_complete(&bad));
+            let (excluded, _) =
+                structure_policy_assessments(&[pair(bad, direction)], "classical-future-pivot");
+            assert!(excluded.as_array().unwrap().is_empty());
+
+            let mut expired = source.clone();
+            expired["context"]["expiry_at_ms"] = json!(559);
+            assert!(!structure_policy_source_occurrence_is_complete(&expired));
+
+            let mut bad_identity = source;
+            bad_identity["variant_id"] = json!("noncanonical");
+            assert!(!structure_policy_source_occurrence_is_complete(
+                &bad_identity
+            ));
+            if catalogue == "CLASS-TRIPLE" {
+                let mut wrong_parameters = build(catalogue, direction);
+                wrong_parameters["parameters"]["maximum_extreme_difference_atr"] = json!(0.30);
+                let parameters = serde_json::from_value::<BTreeMap<String, f64>>(
+                    wrong_parameters["parameters"].clone(),
+                )
+                .unwrap();
+                wrong_parameters["parameters_sha256"] = json!(
+                    strategy::StructureAttribution::parameters_sha256_for(&parameters)
+                );
+                assert!(!structure_policy_source_occurrence_is_complete(
+                    &wrong_parameters
+                ));
+                let mut wrong_target = build(catalogue, direction);
+                let target = wrong_target["context"]["target_level"].as_f64().unwrap();
+                wrong_target["context"]["target_level"] = json!(target + 1.0);
+                wrong_target["context"]["structure_pattern_geometry"]["target_level"] =
+                    json!(target + 1.0);
+                assert!(!structure_policy_source_occurrence_is_complete(
+                    &wrong_target
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn classical_policy_assessment_excludes_pattern_sources_without_geometry() {
+        for catalogue in [
+            "CLASS-CHANNEL",
+            "CLASS-RECTANGLE",
+            "CLASS-ASCENDING-TRIANGLE",
+            "CLASS-DESCENDING-TRIANGLE",
+            "CLASS-SYMMETRIC-TRIANGLE",
+            "CLASS-RISING-WEDGE",
+            "CLASS-FALLING-WEDGE",
+        ] {
+            let detector = format!("{catalogue}:v1");
+            let parameters = BTreeMap::from([("fixture_parameter".to_owned(), 1.0)]);
+            let attribution = strategy::StructureAttribution {
+                schema_version: strategy::StructureAttribution::SCHEMA_VERSION.into(),
+                catalogue_id: catalogue.into(),
+                detector_id: detector.clone(),
+                detector_version: detector,
+                variant_id: "default".into(),
+                parameters_sha256: strategy::StructureAttribution::parameters_sha256_for(
+                    &parameters,
+                ),
+                parameters: Some(parameters),
+                opportunity_cluster_id: "op1-0123456789abcdef0123456789abcdef".into(),
+                arm_role: "context".into(),
+                context: Some(strategy::StructureAttributionContext {
+                    timeframe: Some("60000ms".into()),
+                    direction: Some("bullish".into()),
+                    market_regime: Some("trend".into()),
+                    horizon_seconds: Some(60),
+                    ..Default::default()
+                }),
+            };
+            let attribution = serde_json::to_value(attribution).unwrap();
+            assert!(
+                !structure_policy_source_occurrence_is_complete(&attribution),
+                "{catalogue} without typed source geometry must fail closed"
+            );
+            let pair = json!({
+                "candidate": {
+                    "structure_attribution": attribution,
+                    "profile_id": "profile-1",
+                    "profile_version": 1
+                },
+                "symbol": "BTC-USDT",
+                "strategy": "live-momentum",
+                "direction": "bullish",
+                "market_regime": "trend",
+                "horizon_seconds": 60
+            });
+            let (assessments, truncated) =
+                structure_policy_assessments(&[pair], "missing-classical-geometry");
+            assert!(!truncated);
+            assert!(
+                assessments.as_array().unwrap().is_empty(),
+                "{catalogue} source without geometry must not become policy evidence"
+            );
+        }
+    }
+
+    #[test]
+    fn policy_assessments_exclude_unsupported_and_mismatched_catalogue_identities() {
+        let parameters = BTreeMap::from([("lookback".to_owned(), 3.0)]);
+        let parameters_sha256 = strategy::StructureAttribution::parameters_sha256_for(&parameters);
+        let attribution = |catalogue_id: &str, detector: &str| {
+            json!({
+                "schema_version":"structure_attribution:v1",
+                "catalogue_id":catalogue_id,
+                "detector_id":detector,
+                "detector_version":detector,
+                "variant_id":"default",
+                "parameters_sha256":parameters_sha256.clone(),
+                "parameters":parameters.clone(),
+                "opportunity_cluster_id":"op1-0123456789abcdef0123456789abcdef",
+                "arm_role":"context",
+                "context":{
+                    "timeframe":"60000ms",
+                    "direction":"bullish",
+                    "market_regime":"trend",
+                    "horizon_seconds":60
+                }
+            })
+        };
+        let unsupported = json!({
+            "candidate":{
+                "structure_attribution":attribution("HARM-GARTLEY", "HARM-GARTLEY:v1"),
+                "profile_id":"profile-1",
+                "profile_version":1,
+                "structure_evidence_disposition":"unsupported"
+            },
+            "symbol":"BTC-USDT",
+            "strategy":"live-momentum",
+            "direction":"bullish",
+            "market_regime":"trend",
+            "horizon_seconds":60
+        });
+        let mismatched = json!({
+            "candidate":{
+                "structure_attribution":attribution("REV-SFP", "REV-2BAR:v1"),
+                "profile_id":"profile-1",
+                "profile_version":1,
+                "structure_evidence_disposition":"mismatched"
+            },
+            "symbol":"BTC-USDT",
+            "strategy":"live-momentum",
+            "direction":"bullish",
+            "market_regime":"trend",
+            "horizon_seconds":60
+        });
+        let pairs = [unsupported, mismatched];
+
+        let (assessments, truncated) =
+            structure_policy_assessments(&pairs, "invalid-catalogue-identities");
+        assert!(!truncated);
+        assert!(assessments.as_array().unwrap().is_empty());
+
+        let coverage = structure_catalogue_coverage(&pairs);
+        let catalogue = coverage["catalogue"].as_array().unwrap();
+        let unsupported_row = catalogue
+            .iter()
+            .find(|row| row["catalogue_id"] == "HARM-GARTLEY")
+            .unwrap();
+        assert_eq!(unsupported_row["disposition_counts"]["unsupported"], 1);
+        let mismatched_row = catalogue
+            .iter()
+            .find(|row| row["catalogue_id"] == "REV-SFP")
+            .unwrap();
+        assert_eq!(mismatched_row["disposition_counts"]["mismatched"], 1);
+    }
+
+    #[test]
     fn structure_catalogue_coverage_lists_every_id_and_explicit_gaps() {
         let coverage = structure_catalogue_coverage(&[
             json!({
@@ -6799,8 +7912,43 @@ mod tests {
             }),
         ]);
         let catalogue = coverage["catalogue"].as_array().unwrap();
-        assert_eq!(coverage["registry_count"], 52);
-        assert_eq!(catalogue.len(), 52);
+        let expected_registry_ids = strategy::structure_catalogue::STRUCTURE_CATALOGUE
+            .iter()
+            .map(|entry| entry.id)
+            .collect::<BTreeSet<_>>();
+        let expected_registry_count = expected_registry_ids.len();
+        assert_eq!(coverage["registry_count"], expected_registry_count);
+        assert_eq!(catalogue.len(), expected_registry_count);
+        let actual_ids = catalogue
+            .iter()
+            .map(|entry| entry["catalogue_id"].as_str().unwrap())
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            actual_ids.len(),
+            catalogue.len(),
+            "registry rows must be unique"
+        );
+        assert_eq!(
+            actual_ids, expected_registry_ids,
+            "every current registry ID must have exactly one explicit disposition row"
+        );
+        for entry in catalogue {
+            for disposition in [
+                "positive",
+                "negative",
+                "incomplete",
+                "stale",
+                "mismatched",
+                "unsupported",
+                "untested",
+            ] {
+                assert!(
+                    entry["disposition_counts"][disposition].is_number(),
+                    "{} must retain the {disposition} disposition bucket",
+                    entry["catalogue_id"]
+                );
+            }
+        }
         let find = |id: &str| {
             catalogue
                 .iter()
@@ -6828,6 +7976,91 @@ mod tests {
             "detector_not_implemented"
         );
         assert_eq!(coverage["unregistered_attributions"], 1);
+    }
+
+    #[test]
+    fn source_structure_observations_are_validated_and_covered_separately() {
+        let observation = json!({
+            "schema_version":"structure_observation:v1",
+            "catalogue_id":"REV-2BAR",
+            "detector_id":"REV-2BAR:v1",
+            "detector_version":"REV-2BAR:v1",
+            "variant_id":"default",
+            "parameters_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "opportunity_cluster_id":null,
+            "observed_at_ms":100,
+            "occurred_at_ms":80,
+            "detected_at_ms":90,
+            "confirmed_at_ms":95,
+            "expiry_at_ms":200,
+            "source_projection":{
+                "catalogue_id":"REV-2BAR",
+                "detector_id":"REV-2BAR:v1",
+                "detector_version":"REV-2BAR:v1",
+                "variant_id":"default",
+                "parameters_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "opportunity_cluster_id":null,
+                "observed_at_ms":100,
+                "occurred_at_ms":80,
+                "detected_at_ms":90,
+                "confirmed_at_ms":95,
+                "expiry_at_ms":200,
+                "opportunity_identity_version":0,
+                "availability":"available",
+                "market_stream_status":"continuous",
+                "result":"match"
+            }
+        });
+        assert!(structure_observation_is_valid(&observation, "incomplete"));
+        assert!(!structure_observation_is_valid(&observation, "positive"));
+        let mut stale = observation.clone();
+        stale["expiry_at_ms"] = json!(99);
+        stale["source_projection"]["expiry_at_ms"] = json!(99);
+        assert!(structure_observation_is_valid(&stale, "stale"));
+        let mut unsupported = observation.clone();
+        for field in ["catalogue_id", "detector_id", "detector_version"] {
+            let value = match field {
+                "catalogue_id" => "HARM-GARTLEY",
+                _ => "HARM-GARTLEY:v1",
+            };
+            unsupported[field] = json!(value);
+            unsupported["source_projection"][field] = json!(value);
+        }
+        assert!(structure_observation_is_valid(&unsupported, "unsupported"));
+        let mut mismatched = observation.clone();
+        mismatched["detector_id"] = json!("REV-3BAR:v1");
+        mismatched["detector_version"] = json!("REV-3BAR:v1");
+        mismatched["source_projection"]["detector_id"] = json!("REV-3BAR:v1");
+        mismatched["source_projection"]["detector_version"] = json!("REV-3BAR:v1");
+        assert!(structure_observation_is_valid(&mismatched, "mismatched"));
+        let pair = json!({
+            "candidate":{"structure_observation":observation,"structure_evidence_disposition":"incomplete"}
+        });
+        let mut mismatch = pair.clone();
+        mismatch["candidate"]["structure_observation"]["source_projection"]["catalogue_id"] =
+            json!("REV-3DRIVE");
+        let coverage = structure_catalogue_coverage(&[pair.clone(), mismatch]);
+        assert_eq!(coverage["invalid_source_observations"], 1);
+        let catalogue = coverage["catalogue"].as_array().unwrap();
+        let rev2bar = catalogue
+            .iter()
+            .find(|entry| entry["catalogue_id"] == "REV-2BAR")
+            .unwrap();
+        assert_eq!(rev2bar["pair_count"], 0);
+        assert_eq!(rev2bar["disposition"], "untested");
+        assert_eq!(rev2bar["source_observation_count"], 1);
+        assert_eq!(
+            rev2bar["acquisition_gap_reason"],
+            "source_observations_not_pairable"
+        );
+        assert_eq!(
+            rev2bar["source_observation_disposition_counts"]["incomplete"],
+            1
+        );
+        assert_eq!(
+            structure_policy_assessments(&[pair], "observation-only").0,
+            json!([])
+        );
     }
 
     #[test]
@@ -6988,6 +8221,85 @@ mod tests {
             blockers
                 .iter()
                 .any(|b| b == "structural_alternative_arm_unscored")
+        );
+    }
+
+    #[test]
+    fn structure_policy_assessments_keep_exact_profile_detector_hash_and_context_scopes() {
+        let parameters = BTreeMap::from([("lookback".to_owned(), 3.0)]);
+        let parameters_sha256 = strategy::StructureAttribution::parameters_sha256_for(&parameters);
+        let pair = |profile_id: &str, profile_version: u64, timeframe: &str| {
+            json!({
+                "candidate": {
+                    "profile_id":"parameter-fingerprint",
+                    "profile_version":1,
+                    "source_profile_id":profile_id,
+                    "source_profile_version":profile_version,
+                    "structure_attribution": {
+                        "schema_version":"structure_attribution:v1",
+                        "catalogue_id":"REV-SFP",
+                        "detector_id":"REV-SFP:v1",
+                        "detector_version":"REV-SFP:v1",
+                        "variant_id":"default",
+                        "parameters_sha256":parameters_sha256,
+                        "parameters":parameters,
+                        "opportunity_cluster_id":format!("{profile_id}-{profile_version}-{timeframe}"),
+                        "context":{"timeframe":timeframe,"direction":"long","market_regime":"trend","horizon_seconds":300}
+                    }
+                },
+                "symbol":"BTC-USDT","strategy":"live-momentum","direction":"long",
+                "market_regime":"trend","horizon_seconds":300,
+                "cost_status":"one_or_both_arms_missing_cost_breakdown",
+                "evaluated_timestamp_ms":10
+            })
+        };
+
+        let exact = pair("profile-a", 7, "5m");
+        let different_profile_version = pair("profile-a", 8, "5m");
+        let different_context = pair("profile-a", 7, "15m");
+        let mut hash_mismatch = pair("profile-a", 7, "5m");
+        hash_mismatch["candidate"]["structure_attribution"]["parameters"]["lookback"] = json!(4.0);
+
+        let (assessments, truncated) = structure_policy_assessments(
+            &[
+                exact,
+                different_profile_version,
+                different_context,
+                hash_mismatch,
+            ],
+            "exact-scope-test",
+        );
+        assert!(!truncated);
+        let assessments = assessments.as_array().unwrap();
+        assert_eq!(assessments.len(), 3, "hash-mismatched source is rejected");
+        assert!(assessments.iter().all(|assessment| {
+            assessment["disposition"] == "incomplete"
+                && assessment["publication_eligible"] == false
+                && assessment["selected"] == false
+                && assessment["baseline_preserved"] == true
+        }));
+        assert!(assessments.iter().any(|assessment| {
+            assessment["profile_id"] == "profile-a"
+                && assessment["profile_version"] == 7
+                && assessment["identity"]["parameters_sha256"] == parameters_sha256
+                && assessment["timeframe"] == "5m"
+        }));
+        assert!(assessments.iter().any(|assessment| {
+            assessment["profile_id"] == "profile-a"
+                && assessment["profile_version"] == 8
+                && assessment["timeframe"] == "5m"
+        }));
+        assert!(assessments.iter().any(|assessment| {
+            assessment["profile_id"] == "profile-a"
+                && assessment["profile_version"] == 7
+                && assessment["timeframe"] == "15m"
+        }));
+
+        let mut mismatched_version = assessments[0]["identity"].clone();
+        mismatched_version["detector_version"] = json!("REV-SFP:v2");
+        assert_eq!(
+            structure_policy_catalogue_gate(&mismatched_version),
+            Err("structure_detector_identity_mismatch")
         );
     }
 
@@ -8078,6 +9390,37 @@ mod tests {
 
     #[test]
     fn paired_returns_require_comparable_arms_and_never_invent_cash_periods() {
+        let structure_observation = json!({
+            "schema_version":"structure_observation:v1",
+            "catalogue_id":"REV-2BAR",
+            "detector_id":"REV-2BAR:v1",
+            "detector_version":"REV-2BAR:v1",
+            "variant_id":"default",
+            "parameters_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "opportunity_cluster_id":null,
+            "observed_at_ms":100,
+            "occurred_at_ms":80,
+            "detected_at_ms":90,
+            "confirmed_at_ms":95,
+            "expiry_at_ms":200,
+            "source_projection":{
+                "catalogue_id":"REV-2BAR",
+                "detector_id":"REV-2BAR:v1",
+                "detector_version":"REV-2BAR:v1",
+                "variant_id":"default",
+                "parameters_sha256":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+                "opportunity_cluster_id":null,
+                "observed_at_ms":100,
+                "occurred_at_ms":80,
+                "detected_at_ms":90,
+                "confirmed_at_ms":95,
+                "expiry_at_ms":200,
+                "opportunity_identity_version":0,
+                "availability":"available",
+                "market_stream_status":"continuous",
+                "result":"match"
+            }
+        });
         let outcomes = json!({
             "coverage": {"returnedRecords": 2},
             "outcomes": [
@@ -8127,6 +9470,7 @@ mod tests {
                         "arm_role":"context"
                     },
                     "structure_evidence_disposition":"incomplete",
+                    "structure_observation":structure_observation,
                     "net_return_percent":0.5,
                     "notional_usd":100.0,
                     "portfolio_weight":1.0,
@@ -8151,6 +9495,11 @@ mod tests {
         let pair = &stream["pairedObservations"][0];
         assert_eq!(pair["structure_attribution"]["catalogue_id"], "REV-SFP");
         assert_eq!(pair["structure_evidence_disposition"], "incomplete");
+        assert_eq!(pair["structure_observation"]["catalogue_id"], "REV-2BAR");
+        assert_eq!(
+            pair["candidate"]["structure_observation"]["detector_version"],
+            "REV-2BAR:v1"
+        );
         assert_eq!(pair["candidate"]["opportunity_id"], "opportunity-1");
         assert!(stream["pairedObservations"][0]["net_return_delta_percent"].is_null());
         assert_eq!(

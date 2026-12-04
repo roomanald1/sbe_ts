@@ -4,9 +4,10 @@
 //! structure carries event-time provenance; `known_at_ms` on queries prevents replay from
 //! observing facts that were confirmed later.
 
+use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Candle {
     pub open_time_ms: u64,
     pub close_time_ms: u64,
@@ -20,7 +21,7 @@ pub struct Candle {
     pub closed: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Availability {
     WarmingUp,
     Available,
@@ -33,7 +34,7 @@ pub enum Availability {
     MissingRequiredData,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelStatus {
     pub availability: Availability,
     pub observed_at_ms: Option<u64>,
@@ -43,13 +44,13 @@ pub struct ModelStatus {
     pub restart_generation: u64,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SwingKind {
     High,
     Low,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum SwingClass {
     HH,
     HL,
@@ -60,7 +61,7 @@ pub enum SwingClass {
     Unclassified,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Swing {
     pub kind: SwingKind,
     pub class: SwingClass,
@@ -72,7 +73,7 @@ pub struct Swing {
     pub developing: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ZoneKind {
     Support,
     Resistance,
@@ -80,7 +81,7 @@ pub enum ZoneKind {
     DemandHypothesis,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Lifecycle {
     Developing,
     Active,
@@ -89,7 +90,7 @@ pub enum Lifecycle {
     Expired,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Zone {
     pub id: u64,
     pub kind: ZoneKind,
@@ -114,7 +115,7 @@ pub struct Zone {
     pub lifecycle: Lifecycle,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Trendline {
     pub from: (u64, f64),
     pub to: (u64, f64),
@@ -122,14 +123,14 @@ pub struct Trendline {
     pub confirmed_at_ms: u64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Channel {
     pub lower: Trendline,
     pub upper: Trendline,
     pub confirmed_at_ms: u64,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PriceRange {
     pub lower: f64,
     pub upper: f64,
@@ -139,7 +140,7 @@ pub struct PriceRange {
     pub lifecycle: Lifecycle,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum StructureEventKind {
     BosUp,
     BosDown,
@@ -154,7 +155,7 @@ pub enum StructureEventKind {
     Retest,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StructureEvent {
     pub kind: StructureEventKind,
     pub level: f64,
@@ -164,14 +165,14 @@ pub struct StructureEvent {
     pub invalidated_at_ms: Option<u64>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum LevelPeriod {
     Session,
     Day,
     Week,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PeriodLevels {
     pub period: LevelPeriod,
     pub starts_at_ms: u64,
@@ -181,7 +182,7 @@ pub struct PeriodLevels {
     pub closed: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct StructureSnapshot {
     pub status: ModelStatus,
     pub swings: Vec<Swing>,
@@ -199,25 +200,34 @@ pub struct StructureSnapshot {
     pub swing_failures: Vec<SwingFailureAssessment>,
     /// Latest causal shared-pivot REV-123 hypothesis.
     pub reversal_123: Reversal123Assessment,
+    /// Latest causal three-drive reversal hypothesis from confirmed shared swings.
+    pub reversal_3drive: Reversal3DriveAssessment,
+    /// Latest five-pivot Quasimodo reversal hypothesis from confirmed shared swings.
+    pub reversal_qm: Reversal3DriveAssessment,
+    /// Latest bounded, closed-bar CLASS-CUP continuation hypothesis.
+    pub class_cup: ClassCupAssessment,
+    /// Bounded classical swing-pattern hypotheses sourced from confirmed swings.
+    pub classical_reversals: Vec<ClassicalReversalAssessment>,
 }
 
 /// Versioned detector output. These are descriptive hypotheses, never trade instructions.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReversalResult {
     Unavailable(Availability),
     NoMatch,
     Match,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ReversalDirection {
     Bullish,
     Bearish,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct CandleReversalAssessment {
     /// Stable detector ID, including rule version.
+    #[serde(serialize_with = "static_detector_id_serde::serialize")]
     pub detector_id: &'static str,
     pub result: ReversalResult,
     pub direction: Option<ReversalDirection>,
@@ -225,10 +235,34 @@ pub struct CandleReversalAssessment {
     pub bars_required: usize,
 }
 
+#[derive(Deserialize)]
+struct CandleReversalAssessmentOwned {
+    detector_id: String,
+    result: ReversalResult,
+    direction: Option<ReversalDirection>,
+    observed_at_ms: Option<u64>,
+    bars_required: usize,
+}
+
+impl TryFrom<CandleReversalAssessmentOwned> for CandleReversalAssessment {
+    type Error = String;
+    fn try_from(value: CandleReversalAssessmentOwned) -> Result<Self, Self::Error> {
+        Ok(Self {
+            detector_id: static_detector_id_serde::resolve(&value.detector_id)
+                .ok_or_else(|| "unsupported structure detector ID".to_owned())?,
+            result: value.result,
+            direction: value.direction,
+            observed_at_ms: value.observed_at_ms,
+            bars_required: value.bars_required,
+        })
+    }
+}
+
 /// Point geometry for a causal 1-2-3 reversal hypothesis. Prices are observations,
 /// not selected order levels or profitability claims.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Reversal123Assessment {
+    #[serde(serialize_with = "static_detector_id_serde::serialize")]
     pub detector_id: &'static str,
     pub result: ReversalResult,
     pub direction: Option<ReversalDirection>,
@@ -244,7 +278,356 @@ pub struct Reversal123Assessment {
     pub expiry_at_ms: Option<u64>,
 }
 
+#[derive(Deserialize)]
+struct Reversal123AssessmentOwned {
+    detector_id: String,
+    result: ReversalResult,
+    direction: Option<ReversalDirection>,
+    observed_at_ms: Option<u64>,
+    point1: Option<(u64, f64)>,
+    point2: Option<(u64, f64)>,
+    point3: Option<(u64, f64)>,
+    invalidation_level: Option<f64>,
+    target_level: Option<f64>,
+    occurred_at_ms: Option<u64>,
+    detected_at_ms: Option<u64>,
+    confirmed_at_ms: Option<u64>,
+    expiry_at_ms: Option<u64>,
+}
+
+impl TryFrom<Reversal123AssessmentOwned> for Reversal123Assessment {
+    type Error = String;
+    fn try_from(value: Reversal123AssessmentOwned) -> Result<Self, Self::Error> {
+        Ok(Self {
+            detector_id: static_detector_id_serde::resolve(&value.detector_id)
+                .ok_or_else(|| "unsupported structure detector ID".to_owned())?,
+            result: value.result,
+            direction: value.direction,
+            observed_at_ms: value.observed_at_ms,
+            point1: value.point1,
+            point2: value.point2,
+            point3: value.point3,
+            invalidation_level: value.invalidation_level,
+            target_level: value.target_level,
+            occurred_at_ms: value.occurred_at_ms,
+            detected_at_ms: value.detected_at_ms,
+            confirmed_at_ms: value.confirmed_at_ms,
+            expiry_at_ms: value.expiry_at_ms,
+        })
+    }
+}
+
+/// Three alternating directional legs after a directional swing sequence. A match
+/// describes pivot geometry only; it is not a trade instruction or divergence claim.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Reversal3DriveAssessment {
+    #[serde(serialize_with = "static_detector_id_serde::serialize")]
+    pub detector_id: &'static str,
+    pub result: ReversalResult,
+    pub direction: Option<ReversalDirection>,
+    pub observed_at_ms: Option<u64>,
+    pub pivots: [Option<(u64, f64)>; 5],
+    /// Compatibility anchors are the first, third and fifth ordered pivots.
+    pub point1: Option<(u64, f64)>,
+    pub point2: Option<(u64, f64)>,
+    pub point3: Option<(u64, f64)>,
+    pub invalidation_level: Option<f64>,
+    pub target_level: Option<f64>,
+    pub occurred_at_ms: Option<u64>,
+    pub detected_at_ms: Option<u64>,
+    pub confirmed_at_ms: Option<u64>,
+    pub expiry_at_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct Reversal3DriveAssessmentOwned {
+    detector_id: String,
+    result: ReversalResult,
+    direction: Option<ReversalDirection>,
+    observed_at_ms: Option<u64>,
+    pivots: [Option<(u64, f64)>; 5],
+    point1: Option<(u64, f64)>,
+    point2: Option<(u64, f64)>,
+    point3: Option<(u64, f64)>,
+    invalidation_level: Option<f64>,
+    target_level: Option<f64>,
+    occurred_at_ms: Option<u64>,
+    detected_at_ms: Option<u64>,
+    confirmed_at_ms: Option<u64>,
+    expiry_at_ms: Option<u64>,
+}
+
+impl TryFrom<Reversal3DriveAssessmentOwned> for Reversal3DriveAssessment {
+    type Error = String;
+    fn try_from(value: Reversal3DriveAssessmentOwned) -> Result<Self, Self::Error> {
+        Ok(Self {
+            detector_id: static_detector_id_serde::resolve(&value.detector_id)
+                .ok_or_else(|| "unsupported structure detector ID".to_owned())?,
+            result: value.result,
+            direction: value.direction,
+            observed_at_ms: value.observed_at_ms,
+            pivots: value.pivots,
+            point1: value.point1,
+            point2: value.point2,
+            point3: value.point3,
+            invalidation_level: value.invalidation_level,
+            target_level: value.target_level,
+            occurred_at_ms: value.occurred_at_ms,
+            detected_at_ms: value.detected_at_ms,
+            confirmed_at_ms: value.confirmed_at_ms,
+            expiry_at_ms: value.expiry_at_ms,
+        })
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ClassCupLifecycle {
+    Unavailable(Availability),
+    NoMatch,
+    Developing,
+    Confirmed,
+    Invalidated,
+    Expired,
+}
+
+/// Ordered closed-source pivot geometry: advance origin, left rim, left bowl,
+/// inner-left, base, inner-right, right bowl, right rim, handle low.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ClassCupAssessment {
+    #[serde(serialize_with = "static_detector_id_serde::serialize")]
+    pub detector_id: &'static str,
+    pub lifecycle: ClassCupLifecycle,
+    pub observed_at_ms: Option<u64>,
+    pub pivots: [Option<(u64, f64)>; 9],
+    pub pivot_detection_at_ms: [Option<u64>; 9],
+    pub pivot_confirmation_at_ms: [Option<u64>; 9],
+    pub rim_level: Option<f64>,
+    pub base_level: Option<f64>,
+    pub invalidation_level: Option<f64>,
+    pub target_level: Option<f64>,
+    pub occurred_at_ms: Option<u64>,
+    pub detected_at_ms: Option<u64>,
+    pub confirmed_at_ms: Option<u64>,
+    pub invalidated_at_ms: Option<u64>,
+    pub expired_at_ms: Option<u64>,
+    pub expiry_at_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ClassCupAssessmentOwned {
+    detector_id: String,
+    lifecycle: ClassCupLifecycle,
+    observed_at_ms: Option<u64>,
+    pivots: [Option<(u64, f64)>; 9],
+    pivot_detection_at_ms: [Option<u64>; 9],
+    pivot_confirmation_at_ms: [Option<u64>; 9],
+    rim_level: Option<f64>,
+    base_level: Option<f64>,
+    invalidation_level: Option<f64>,
+    target_level: Option<f64>,
+    occurred_at_ms: Option<u64>,
+    detected_at_ms: Option<u64>,
+    confirmed_at_ms: Option<u64>,
+    invalidated_at_ms: Option<u64>,
+    expired_at_ms: Option<u64>,
+    expiry_at_ms: Option<u64>,
+}
+
+impl TryFrom<ClassCupAssessmentOwned> for ClassCupAssessment {
+    type Error = String;
+    fn try_from(value: ClassCupAssessmentOwned) -> Result<Self, Self::Error> {
+        Ok(Self {
+            detector_id: static_detector_id_serde::resolve(&value.detector_id)
+                .ok_or_else(|| "unsupported structure detector ID".to_owned())?,
+            lifecycle: value.lifecycle,
+            observed_at_ms: value.observed_at_ms,
+            pivots: value.pivots,
+            pivot_detection_at_ms: value.pivot_detection_at_ms,
+            pivot_confirmation_at_ms: value.pivot_confirmation_at_ms,
+            rim_level: value.rim_level,
+            base_level: value.base_level,
+            invalidation_level: value.invalidation_level,
+            target_level: value.target_level,
+            occurred_at_ms: value.occurred_at_ms,
+            detected_at_ms: value.detected_at_ms,
+            confirmed_at_ms: value.confirmed_at_ms,
+            invalidated_at_ms: value.invalidated_at_ms,
+            expired_at_ms: value.expired_at_ms,
+            expiry_at_ms: value.expiry_at_ms,
+        })
+    }
+}
+
+/// Shared lifecycle and exact source-pivot geometry for classical multi-swing
+/// hypotheses. This remains descriptive evidence, not an order signal.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ClassicalReversalAssessment {
+    #[serde(serialize_with = "static_detector_id_serde::serialize")]
+    pub detector_id: &'static str,
+    pub result: ReversalResult,
+    pub direction: Option<ReversalDirection>,
+    pub observed_at_ms: Option<u64>,
+    pub pivots: Vec<(u64, f64)>,
+    pub pivot_detection_at_ms: Vec<u64>,
+    pub pivot_confirmation_at_ms: Vec<u64>,
+    pub invalidation_anchor_index: Option<usize>,
+    pub invalidation_level: Option<f64>,
+    pub target_level: Option<f64>,
+    pub occurred_at_ms: Option<u64>,
+    pub detected_at_ms: Option<u64>,
+    pub confirmed_at_ms: Option<u64>,
+    pub invalidated_at_ms: Option<u64>,
+    pub expired_at_ms: Option<u64>,
+    pub expiry_at_ms: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct ClassicalReversalAssessmentOwned {
+    detector_id: String,
+    result: ReversalResult,
+    direction: Option<ReversalDirection>,
+    observed_at_ms: Option<u64>,
+    pivots: Vec<(u64, f64)>,
+    pivot_detection_at_ms: Vec<u64>,
+    pivot_confirmation_at_ms: Vec<u64>,
+    invalidation_anchor_index: Option<usize>,
+    invalidation_level: Option<f64>,
+    target_level: Option<f64>,
+    occurred_at_ms: Option<u64>,
+    detected_at_ms: Option<u64>,
+    confirmed_at_ms: Option<u64>,
+    invalidated_at_ms: Option<u64>,
+    expired_at_ms: Option<u64>,
+    expiry_at_ms: Option<u64>,
+}
+
+impl TryFrom<ClassicalReversalAssessmentOwned> for ClassicalReversalAssessment {
+    type Error = String;
+    fn try_from(value: ClassicalReversalAssessmentOwned) -> Result<Self, Self::Error> {
+        Ok(Self {
+            detector_id: static_detector_id_serde::resolve(&value.detector_id)
+                .ok_or_else(|| "unsupported structure detector ID".to_owned())?,
+            result: value.result,
+            direction: value.direction,
+            observed_at_ms: value.observed_at_ms,
+            pivots: value.pivots,
+            pivot_detection_at_ms: value.pivot_detection_at_ms,
+            pivot_confirmation_at_ms: value.pivot_confirmation_at_ms,
+            invalidation_anchor_index: value.invalidation_anchor_index,
+            invalidation_level: value.invalidation_level,
+            target_level: value.target_level,
+            occurred_at_ms: value.occurred_at_ms,
+            detected_at_ms: value.detected_at_ms,
+            confirmed_at_ms: value.confirmed_at_ms,
+            invalidated_at_ms: value.invalidated_at_ms,
+            expired_at_ms: value.expired_at_ms,
+            expiry_at_ms: value.expiry_at_ms,
+        })
+    }
+}
+
 const REVERSAL_123_DETECTOR_ID: &str = "REV-123:v1";
+const REVERSAL_3DRIVE_DETECTOR_ID: &str = "REV-3DRIVE:v1";
+const REVERSAL_QM_DETECTOR_ID: &str = "REV-QM:v1";
+const CLASS_CUP_DETECTOR_ID: &str = "CLASS-CUP:v1";
+const CLASS_DOUBLE_DETECTOR_ID: &str = "CLASS-DOUBLE:v1";
+const CLASS_HS_DETECTOR_ID: &str = "CLASS-HS:v1";
+const CLASS_TRIPLE_DETECTOR_ID: &str = "CLASS-TRIPLE:v1";
+const CLASS_CHANNEL_DETECTOR_ID: &str = "CLASS-CHANNEL:v1";
+const CLASS_RECTANGLE_DETECTOR_ID: &str = "CLASS-RECTANGLE:v1";
+const CLASS_ASCENDING_TRIANGLE_DETECTOR_ID: &str = "CLASS-ASCENDING-TRIANGLE:v1";
+const CLASS_DESCENDING_TRIANGLE_DETECTOR_ID: &str = "CLASS-DESCENDING-TRIANGLE:v1";
+const CLASS_SYMMETRIC_TRIANGLE_DETECTOR_ID: &str = "CLASS-SYMMETRIC-TRIANGLE:v1";
+const CLASS_RISING_WEDGE_DETECTOR_ID: &str = "CLASS-RISING-WEDGE:v1";
+const CLASS_FALLING_WEDGE_DETECTOR_ID: &str = "CLASS-FALLING-WEDGE:v1";
+const CLASSICAL_REVERSAL_EXPIRY_BARS: u64 = 20;
+const CLASSICAL_CONVERGING_EXPIRY_BARS: u64 = 10;
+const CLASSICAL_CONVERGING_FLAT_SLOPE_ATR: f64 = 0.25;
+const CLASSICAL_CONVERGING_MIN_SLOPE_ATR: f64 = 0.25;
+const CLASSICAL_CONVERGING_MIN_WIDTH_REDUCTION: f64 = 0.10;
+const CLASS_DOUBLE_EQUALITY_ATR: f64 = 0.25;
+const CLASS_DOUBLE_REACTION_ATR: f64 = 0.75;
+const CLASS_HS_SHOULDER_ATR: f64 = 0.50;
+const CLASS_HS_HEAD_PROMINENCE_ATR: f64 = 0.50;
+const CLASS_CUP_EXPIRY_BARS: u64 = 30;
+const CLASS_CUP_RIM_TOLERANCE_DEPTH: f64 = 0.15;
+const CLASS_CUP_MAX_HANDLE_RETRACE_DEPTH: f64 = 0.50;
+const CLASS_CUP_MIN_DURATION_BARS: u64 = 6;
+const CLASS_CUP_MAX_DURATION_BARS: u64 = 200;
+const CLASS_RECTANGLE_MIN_FORMATION_BARS: u64 = 10;
+const CLASS_RECTANGLE_MAX_FORMATION_BARS: u64 = 100;
+const CLASS_RECTANGLE_MAX_BOUNDARY_DRIFT_ATR: f64 = 0.25;
+const CLASS_RECTANGLE_MIN_WIDTH_ATR: f64 = 0.5;
+const CLASS_RECTANGLE_MAX_WIDTH_ATR: f64 = 8.0;
+
+fn unavailable_reversal_qm(
+    status: Availability,
+    observed_at_ms: Option<u64>,
+) -> Reversal3DriveAssessment {
+    Reversal3DriveAssessment {
+        detector_id: REVERSAL_QM_DETECTOR_ID,
+        result: ReversalResult::Unavailable(status),
+        direction: None,
+        observed_at_ms,
+        pivots: [None; 5],
+        point1: None,
+        point2: None,
+        point3: None,
+        invalidation_level: None,
+        target_level: None,
+        occurred_at_ms: None,
+        detected_at_ms: None,
+        confirmed_at_ms: None,
+        expiry_at_ms: None,
+    }
+}
+const CLASS_CUP_MAX_INNER_ASYMMETRY_DEPTH: f64 = 0.75;
+
+fn unavailable_class_cup(status: Availability, observed_at_ms: Option<u64>) -> ClassCupAssessment {
+    ClassCupAssessment {
+        detector_id: CLASS_CUP_DETECTOR_ID,
+        lifecycle: ClassCupLifecycle::Unavailable(status),
+        observed_at_ms,
+        pivots: [None; 9],
+        pivot_detection_at_ms: [None; 9],
+        pivot_confirmation_at_ms: [None; 9],
+        rim_level: None,
+        base_level: None,
+        invalidation_level: None,
+        target_level: None,
+        occurred_at_ms: None,
+        detected_at_ms: None,
+        confirmed_at_ms: None,
+        invalidated_at_ms: None,
+        expired_at_ms: None,
+        expiry_at_ms: None,
+    }
+}
+
+fn unavailable_classical_reversal(
+    detector_id: &'static str,
+    status: Availability,
+    observed_at_ms: Option<u64>,
+) -> ClassicalReversalAssessment {
+    ClassicalReversalAssessment {
+        detector_id,
+        result: ReversalResult::Unavailable(status),
+        direction: None,
+        observed_at_ms,
+        pivots: Vec::new(),
+        pivot_detection_at_ms: Vec::new(),
+        pivot_confirmation_at_ms: Vec::new(),
+        invalidation_anchor_index: None,
+        invalidation_level: None,
+        target_level: None,
+        occurred_at_ms: None,
+        detected_at_ms: None,
+        confirmed_at_ms: None,
+        invalidated_at_ms: None,
+        expired_at_ms: None,
+        expiry_at_ms: None,
+    }
+}
 const REVERSAL_123_EXPIRY_BARS: u64 = 20;
 
 const REVERSAL_DETECTORS: [(&str, usize); 6] = [
@@ -257,21 +640,22 @@ const REVERSAL_DETECTORS: [(&str, usize); 6] = [
 ];
 
 /// Versioned continuation output. A match describes completed-bar geometry, not an order signal.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContinuationResult {
     Unavailable(Availability),
     NoMatch,
     Match,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ContinuationDirection {
     Bullish,
     Bearish,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ContinuationAssessment {
+    #[serde(serialize_with = "static_detector_id_serde::serialize")]
     pub detector_id: &'static str,
     pub result: ContinuationResult,
     pub direction: Option<ContinuationDirection>,
@@ -293,10 +677,54 @@ pub struct ContinuationAssessment {
     pub countertrend_close_at_ms: Option<u64>,
 }
 
+#[derive(Deserialize)]
+struct ContinuationAssessmentOwned {
+    detector_id: String,
+    result: ContinuationResult,
+    direction: Option<ContinuationDirection>,
+    observed_at_ms: Option<u64>,
+    bars_required: usize,
+    boundary_level: Option<f64>,
+    breakout_at_ms: Option<u64>,
+    retest_at_ms: Option<u64>,
+    atr_at_breakout: Option<f64>,
+    retest_tolerance_atr: Option<f64>,
+    expiry_at_ms: Option<u64>,
+    attempt_number: Option<u8>,
+    trend_swing_occurrence_at_ms: Option<[u64; 4]>,
+    trend_swing_confirmation_at_ms: Option<[u64; 4]>,
+    countertrend_close_at_ms: Option<u64>,
+}
+
+impl TryFrom<ContinuationAssessmentOwned> for ContinuationAssessment {
+    type Error = String;
+    fn try_from(value: ContinuationAssessmentOwned) -> Result<Self, Self::Error> {
+        Ok(Self {
+            detector_id: static_detector_id_serde::resolve(&value.detector_id)
+                .ok_or_else(|| "unsupported structure detector ID".to_owned())?,
+            result: value.result,
+            direction: value.direction,
+            observed_at_ms: value.observed_at_ms,
+            bars_required: value.bars_required,
+            boundary_level: value.boundary_level,
+            breakout_at_ms: value.breakout_at_ms,
+            retest_at_ms: value.retest_at_ms,
+            atr_at_breakout: value.atr_at_breakout,
+            retest_tolerance_atr: value.retest_tolerance_atr,
+            expiry_at_ms: value.expiry_at_ms,
+            attempt_number: value.attempt_number,
+            trend_swing_occurrence_at_ms: value.trend_swing_occurrence_at_ms,
+            trend_swing_confirmation_at_ms: value.trend_swing_confirmation_at_ms,
+            countertrend_close_at_ms: value.countertrend_close_at_ms,
+        })
+    }
+}
+
 /// A causal, descriptive REV-SFP assessment over shared swing/sweep/reclaim events.
 /// `Match` means only that completed OHLC penetrated and reclaimed a confirmed swing.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct SwingFailureAssessment {
+    #[serde(serialize_with = "static_detector_id_serde::serialize")]
     pub detector_id: &'static str,
     pub result: ReversalResult,
     pub direction: Option<ReversalDirection>,
@@ -314,6 +742,147 @@ pub struct SwingFailureAssessment {
     pub confirmed_at_ms: Option<u64>,
     pub expiry_at_ms: Option<u64>,
     pub confirmation_bars: Option<u8>,
+}
+
+#[derive(Deserialize)]
+struct SwingFailureAssessmentOwned {
+    detector_id: String,
+    result: ReversalResult,
+    direction: Option<ReversalDirection>,
+    observed_at_ms: Option<u64>,
+    level: Option<f64>,
+    sweep_extreme: Option<f64>,
+    target_level: Option<f64>,
+    atr_at_sweep: Option<f64>,
+    penetration_atr: Option<f64>,
+    occurred_at_ms: Option<u64>,
+    detected_at_ms: Option<u64>,
+    confirmed_at_ms: Option<u64>,
+    expiry_at_ms: Option<u64>,
+    confirmation_bars: Option<u8>,
+}
+
+impl TryFrom<SwingFailureAssessmentOwned> for SwingFailureAssessment {
+    type Error = String;
+    fn try_from(value: SwingFailureAssessmentOwned) -> Result<Self, Self::Error> {
+        Ok(Self {
+            detector_id: static_detector_id_serde::resolve(&value.detector_id)
+                .ok_or_else(|| "unsupported structure detector ID".to_owned())?,
+            result: value.result,
+            direction: value.direction,
+            observed_at_ms: value.observed_at_ms,
+            level: value.level,
+            sweep_extreme: value.sweep_extreme,
+            target_level: value.target_level,
+            atr_at_sweep: value.atr_at_sweep,
+            penetration_atr: value.penetration_atr,
+            occurred_at_ms: value.occurred_at_ms,
+            detected_at_ms: value.detected_at_ms,
+            confirmed_at_ms: value.confirmed_at_ms,
+            expiry_at_ms: value.expiry_at_ms,
+            confirmation_bars: value.confirmation_bars,
+        })
+    }
+}
+
+/// Checkpoint deserialization only permits detector IDs compiled into this Insights version.
+/// The assessment API retains static IDs without leaking owned strings across restarts.
+mod static_detector_id_serde {
+    use serde::Serializer;
+
+    pub fn serialize<S>(value: &&'static str, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        serializer.serialize_str(value)
+    }
+
+    pub fn resolve(value: &str) -> Option<&'static str> {
+        match value {
+            "REV-2BAR:v1" => Some("REV-2BAR:v1"),
+            "REV-3BAR:v1" => Some("REV-3BAR:v1"),
+            "REV-PIN:v1" => Some("REV-PIN:v1"),
+            "REV-OUTSIDE:v1" => Some("REV-OUTSIDE:v1"),
+            "REV-TWEEZER:v1" => Some("REV-TWEEZER:v1"),
+            "HYP-ENGULF:v1" => Some("HYP-ENGULF:v1"),
+            "REV-123:v1" => Some("REV-123:v1"),
+            "REV-3DRIVE:v1" => Some("REV-3DRIVE:v1"),
+            "REV-QM:v1" => Some("REV-QM:v1"),
+            "CLASS-CUP:v1" => Some("CLASS-CUP:v1"),
+            "CLASS-DOUBLE:v1" => Some("CLASS-DOUBLE:v1"),
+            "CLASS-HS:v1" => Some("CLASS-HS:v1"),
+            "CLASS-TRIPLE:v1" => Some("CLASS-TRIPLE:v1"),
+            "CLASS-CHANNEL:v1" => Some("CLASS-CHANNEL:v1"),
+            "CLASS-RECTANGLE:v1" => Some("CLASS-RECTANGLE:v1"),
+            "CLASS-ASCENDING-TRIANGLE:v1" => Some("CLASS-ASCENDING-TRIANGLE:v1"),
+            "CLASS-DESCENDING-TRIANGLE:v1" => Some("CLASS-DESCENDING-TRIANGLE:v1"),
+            "CLASS-SYMMETRIC-TRIANGLE:v1" => Some("CLASS-SYMMETRIC-TRIANGLE:v1"),
+            "CLASS-RISING-WEDGE:v1" => Some("CLASS-RISING-WEDGE:v1"),
+            "CLASS-FALLING-WEDGE:v1" => Some("CLASS-FALLING-WEDGE:v1"),
+            "CONT-IB:v1" => Some("CONT-IB:v1"),
+            "CONT-NR4:v1" => Some("CONT-NR4:v1"),
+            "NR7:v1" => Some("NR7:v1"),
+            "CONT-SQUEEZE:v1" => Some("CONT-SQUEEZE:v1"),
+            "CONT-BP:v1" => Some("CONT-BP:v1"),
+            "CONT-H1H2-L1L2:v1" => Some("CONT-H1H2-L1L2:v1"),
+            "REV-SFP:v1" => Some("REV-SFP:v1"),
+            _ => None,
+        }
+    }
+}
+
+macro_rules! impl_owned_detector_assessment_deserialize {
+    ($assessment:ty, $owned:ty) => {
+        impl<'de> Deserialize<'de> for $assessment {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: serde::Deserializer<'de>,
+            {
+                let owned = <$owned as Deserialize<'de>>::deserialize(deserializer)?;
+                <$assessment as TryFrom<$owned>>::try_from(owned).map_err(serde::de::Error::custom)
+            }
+        }
+    };
+}
+
+// Keep these generic impls explicit: derived `try_from` can reintroduce an inferred
+// `'de: 'static` bound from the destination's compiled detector-ID references.
+impl_owned_detector_assessment_deserialize!(
+    CandleReversalAssessment,
+    CandleReversalAssessmentOwned
+);
+impl_owned_detector_assessment_deserialize!(Reversal123Assessment, Reversal123AssessmentOwned);
+impl_owned_detector_assessment_deserialize!(
+    Reversal3DriveAssessment,
+    Reversal3DriveAssessmentOwned
+);
+impl_owned_detector_assessment_deserialize!(ClassCupAssessment, ClassCupAssessmentOwned);
+impl_owned_detector_assessment_deserialize!(
+    ClassicalReversalAssessment,
+    ClassicalReversalAssessmentOwned
+);
+impl_owned_detector_assessment_deserialize!(ContinuationAssessment, ContinuationAssessmentOwned);
+impl_owned_detector_assessment_deserialize!(SwingFailureAssessment, SwingFailureAssessmentOwned);
+
+#[cfg(test)]
+mod checkpoint_detector_id_tests {
+    use super::*;
+
+    #[test]
+    fn owned_checkpoint_assessment_accepts_only_compiled_detector_ids() {
+        let assessment = CandleReversalAssessment {
+            detector_id: "REV-2BAR:v1",
+            result: ReversalResult::NoMatch,
+            direction: None,
+            observed_at_ms: Some(60_000),
+            bars_required: 2,
+        };
+        let encoded = serde_json::to_string(&assessment).unwrap();
+        let decoded: CandleReversalAssessment = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, assessment);
+        let unknown = encoded.replace("REV-2BAR:v1", "REV-UNREGISTERED:v1");
+        assert!(serde_json::from_str::<CandleReversalAssessment>(&unknown).is_err());
+    }
 }
 
 // REV-SFP:v1 uses a documented 0.10 ATR minimum and 0.50 ATR maximum penetration,
@@ -389,7 +958,7 @@ struct H1H2L1L2Match {
     expiry_at_ms: u64,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Config {
     pub interval_ms: u64,
     pub source_timeframe_ms: u64,
@@ -420,7 +989,7 @@ impl Default for Config {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct MarketStructureModel {
     config: Config,
     bars: VecDeque<Candle>,
@@ -472,6 +1041,100 @@ impl MarketStructureModel {
             trend: 0,
             pending_sweep: None,
         }
+    }
+
+    /// Serialize the complete bounded detector state for a versioned Insights checkpoint.
+    /// This includes retained candles, derived structures, exact as-of snapshots and ID
+    /// allocation state; candle-only replay is not an equivalent restart after retention.
+    pub(crate) fn checkpoint_bytes(&self) -> Option<Vec<u8>> {
+        use bincode::Options;
+
+        if !self.checkpoint_state_is_valid() {
+            return None;
+        }
+        let bytes = bincode::DefaultOptions::new()
+            .with_limit(32 * 1024 * 1024)
+            .serialize(self)
+            .ok()?;
+        (bytes.len() <= 32 * 1024 * 1024).then_some(bytes)
+    }
+
+    /// Decode only bounded, production-configured model state. The caller separately verifies
+    /// the checkpoint envelope's source identity, cursor, epoch and checksum.
+    pub(crate) fn from_checkpoint_bytes(bytes: &[u8]) -> Option<Self> {
+        use bincode::Options;
+
+        if bytes.is_empty() || bytes.len() > 32 * 1024 * 1024 {
+            return None;
+        }
+        let model: Self = bincode::DefaultOptions::new()
+            .with_limit(32 * 1024 * 1024)
+            .reject_trailing_bytes()
+            .deserialize(bytes)
+            .ok()?;
+        model.checkpoint_state_is_valid().then_some(model)
+    }
+
+    fn checkpoint_state_is_valid(&self) -> bool {
+        let config = &self.config;
+        if config.interval_ms != 60_000
+            || config.source_timeframe_ms != 60_000
+            || config.max_bars != 512
+            || config.max_structures != 256
+            || config.pivot_left != 2
+            || config.pivot_right != 2
+            || config.stale_after_ms != 180_000
+            || config.equal_tolerance_atr != 0.1
+            || config.zone_width_atr != 0.2
+            || config.session_start_utc_hour != 0
+            || self.bars.is_empty()
+            || self.bars.len() > config.max_bars
+            || self.history.len() > config.max_bars
+            || self.swings.len() > config.max_structures
+            || self.zones.len() > config.max_structures
+            || self.trendlines.len() > config.max_structures
+            || self.channels.len() > config.max_structures
+            || self.ranges.len() > config.max_structures
+            || self.events.len() > config.max_structures
+            || self.periods.len() > config.max_structures
+            || self.next_id == 0
+            || self
+                .zones
+                .iter()
+                .map(|zone| zone.id)
+                .max()
+                .is_some_and(|maximum| self.next_id <= maximum)
+        {
+            return false;
+        }
+        if self.bars.iter().any(|candle| !valid(candle))
+            || self
+                .bars
+                .iter()
+                .zip(self.bars.iter().skip(1))
+                .any(|(left, right)| right.close_time_ms <= left.close_time_ms)
+        {
+            return false;
+        }
+        self.status.last_closed_at_ms == self.bars.back().map(|candle| candle.close_time_ms)
+            && self.status.observed_at_ms.is_some()
+            && self.status.restart_generation > 0
+            && self.zones.iter().all(|zone| {
+                zone.lower.is_finite()
+                    && zone.upper.is_finite()
+                    && zone.lower <= zone.upper
+                    && zone.relevance.is_finite()
+            })
+            && self.events.iter().all(|event| event.level.is_finite())
+            && self.history.iter().all(|snapshot| {
+                snapshot.swings.len() <= config.max_structures
+                    && snapshot.zones.len() <= config.max_structures
+                    && snapshot.trendlines.len() <= config.max_structures
+                    && snapshot.channels.len() <= config.max_structures
+                    && snapshot.ranges.len() <= config.max_structures
+                    && snapshot.events.len() <= config.max_structures
+                    && snapshot.period_levels.len() <= config.max_structures
+            })
     }
 
     pub fn status(&self) -> &ModelStatus {
@@ -604,6 +1267,31 @@ impl MarketStructureModel {
                 confirmed_at_ms: None,
                 expiry_at_ms: None,
             };
+            empty.reversal_3drive = Reversal3DriveAssessment {
+                detector_id: REVERSAL_3DRIVE_DETECTOR_ID,
+                result: ReversalResult::Unavailable(Availability::Restarted),
+                direction: None,
+                observed_at_ms: None,
+                pivots: [None; 5],
+                point1: None,
+                point2: None,
+                point3: None,
+                invalidation_level: None,
+                target_level: None,
+                occurred_at_ms: None,
+                detected_at_ms: None,
+                confirmed_at_ms: None,
+                expiry_at_ms: None,
+            };
+            empty.reversal_qm = unavailable_reversal_qm(Availability::Restarted, None);
+            empty.class_cup = unavailable_class_cup(Availability::Restarted, None);
+            for assessment in &mut empty.classical_reversals {
+                *assessment = unavailable_classical_reversal(
+                    assessment.detector_id,
+                    Availability::Restarted,
+                    None,
+                );
+            }
             return empty;
         };
         let mut snapshot = snapshot.clone();
@@ -627,6 +1315,17 @@ impl MarketStructureModel {
             snapshot.reversal_123.detected_at_ms = None;
             snapshot.reversal_123.confirmed_at_ms = None;
             snapshot.reversal_123.expiry_at_ms = None;
+            snapshot.class_cup =
+                unavailable_class_cup(Availability::Stale, snapshot.status.observed_at_ms);
+            snapshot.reversal_qm =
+                unavailable_reversal_qm(Availability::Stale, snapshot.status.observed_at_ms);
+            for assessment in &mut snapshot.classical_reversals {
+                *assessment = unavailable_classical_reversal(
+                    assessment.detector_id,
+                    Availability::Stale,
+                    snapshot.status.observed_at_ms,
+                );
+            }
             for assessment in &mut snapshot.candle_reversals {
                 assessment.result = ReversalResult::Unavailable(Availability::Stale);
                 assessment.direction = None;
@@ -667,6 +1366,1524 @@ impl MarketStructureModel {
             continuations: self.current_continuation_assessments(),
             swing_failures: self.current_swing_failure_assessments(),
             reversal_123: self.current_reversal_123_assessment(),
+            reversal_3drive: self.current_reversal_3drive_assessment(),
+            reversal_qm: self.current_reversal_qm_assessment(),
+            class_cup: self.current_class_cup_assessment(),
+            classical_reversals: self.current_classical_reversal_assessments(),
+        }
+    }
+
+    fn current_class_cup_assessment(&self) -> ClassCupAssessment {
+        let unavailable = |status| unavailable_class_cup(status, self.status.observed_at_ms);
+        let Some(last_bar) = self.bars.back().filter(|bar| bar.closed) else {
+            return unavailable(if self.bars.is_empty() {
+                self.status.availability
+            } else {
+                Availability::DevelopingOnly
+            });
+        };
+        if self.status.availability != Availability::Available {
+            return unavailable(self.status.availability);
+        }
+        let swings: Vec<_> = self
+            .swings
+            .iter()
+            .filter(|swing| !swing.developing && swing.confirmed_at_ms.is_some())
+            .collect();
+        if swings.len() < 9 {
+            return unavailable(Availability::WarmingUp);
+        }
+        let pivots = &swings[swings.len() - 9..];
+        let expected = [
+            SwingKind::Low,
+            SwingKind::High,
+            SwingKind::Low,
+            SwingKind::High,
+            SwingKind::Low,
+            SwingKind::High,
+            SwingKind::Low,
+            SwingKind::High,
+            SwingKind::Low,
+        ];
+        let no_match = || ClassCupAssessment {
+            detector_id: CLASS_CUP_DETECTOR_ID,
+            lifecycle: ClassCupLifecycle::NoMatch,
+            observed_at_ms: self.status.last_closed_at_ms,
+            pivots: [None; 9],
+            pivot_detection_at_ms: [None; 9],
+            pivot_confirmation_at_ms: [None; 9],
+            rim_level: None,
+            base_level: None,
+            invalidation_level: None,
+            target_level: None,
+            occurred_at_ms: None,
+            detected_at_ms: None,
+            confirmed_at_ms: None,
+            invalidated_at_ms: None,
+            expired_at_ms: None,
+            expiry_at_ms: None,
+        };
+        if pivots
+            .iter()
+            .zip(expected)
+            .any(|(pivot, kind)| pivot.kind != kind)
+        {
+            return no_match();
+        }
+        let (
+            advance,
+            left_rim,
+            bowl_left,
+            inner_left,
+            base,
+            inner_right,
+            bowl_right,
+            right_rim,
+            handle,
+        ) = (
+            pivots[0], pivots[1], pivots[2], pivots[3], pivots[4], pivots[5], pivots[6], pivots[7],
+            pivots[8],
+        );
+        let rim = (left_rim.price + right_rim.price) / 2.0;
+        let depth = rim - base.price;
+        if !depth.is_finite() || depth <= 0.0 {
+            return no_match();
+        }
+        let depth_fraction = depth / rim;
+        let cup_duration = right_rim
+            .occurrence_at_ms
+            .saturating_sub(left_rim.occurrence_at_ms);
+        let period_ms = self.config.interval_ms.max(1);
+        let midpoint_offset = base
+            .occurrence_at_ms
+            .abs_diff(left_rim.occurrence_at_ms.saturating_add(cup_duration / 2));
+        let valid_shape = left_rim.price > advance.price
+            && left_rim.price - advance.price >= depth * 0.5
+            && (left_rim.price - right_rim.price).abs() <= depth * CLASS_CUP_RIM_TOLERANCE_DEPTH
+            && (0.05..=0.35).contains(&depth_fraction)
+            && bowl_left.price > base.price
+            && bowl_right.price > base.price
+            && inner_left.price > bowl_left.price
+            && inner_left.price < left_rim.price
+            && inner_right.price > bowl_right.price
+            && inner_right.price < right_rim.price
+            && (inner_left.price - inner_right.price).abs()
+                <= depth * CLASS_CUP_MAX_INNER_ASYMMETRY_DEPTH
+            && cup_duration >= period_ms.saturating_mul(CLASS_CUP_MIN_DURATION_BARS)
+            && cup_duration <= period_ms.saturating_mul(CLASS_CUP_MAX_DURATION_BARS)
+            && midpoint_offset <= cup_duration.saturating_mul(3) / 10
+            && handle.price < right_rim.price
+            && handle.price > bowl_right.price
+            && right_rim.price - handle.price <= depth * CLASS_CUP_MAX_HANDLE_RETRACE_DEPTH;
+        if !valid_shape {
+            return no_match();
+        }
+        let expiry = handle
+            .confirmed_at_ms
+            .unwrap_or(handle.detected_at_ms)
+            .saturating_add(period_ms.saturating_mul(CLASS_CUP_EXPIRY_BARS));
+        let invalidation_level = handle.price;
+        let invalidated = last_bar.low < invalidation_level || last_bar.low < base.price;
+        let expired = last_bar.close_time_ms > expiry;
+        let confirmed = !invalidated && !expired && last_bar.close > rim;
+        let lifecycle = if invalidated {
+            ClassCupLifecycle::Invalidated
+        } else if expired {
+            ClassCupLifecycle::Expired
+        } else if confirmed {
+            ClassCupLifecycle::Confirmed
+        } else {
+            ClassCupLifecycle::Developing
+        };
+        ClassCupAssessment {
+            detector_id: CLASS_CUP_DETECTOR_ID,
+            lifecycle,
+            observed_at_ms: self.status.last_closed_at_ms,
+            pivots: std::array::from_fn(|i| Some((pivots[i].occurrence_at_ms, pivots[i].price))),
+            pivot_detection_at_ms: std::array::from_fn(|i| Some(pivots[i].detected_at_ms)),
+            pivot_confirmation_at_ms: std::array::from_fn(|i| pivots[i].confirmed_at_ms),
+            rim_level: Some(rim),
+            base_level: Some(base.price),
+            invalidation_level: Some(invalidation_level),
+            target_level: Some(rim + depth),
+            occurred_at_ms: Some(handle.occurrence_at_ms),
+            detected_at_ms: Some(handle.detected_at_ms),
+            confirmed_at_ms: confirmed.then_some(last_bar.close_time_ms),
+            invalidated_at_ms: invalidated.then_some(last_bar.close_time_ms),
+            expired_at_ms: expired.then_some(last_bar.close_time_ms),
+            expiry_at_ms: Some(expiry),
+        }
+    }
+
+    fn current_classical_reversal_assessments(&self) -> Vec<ClassicalReversalAssessment> {
+        vec![
+            self.current_class_double_assessment(),
+            self.current_class_hs_assessment(),
+            self.current_class_triple_assessment(),
+            self.current_class_channel_assessment(),
+            self.current_class_rectangle_assessment(),
+            self.current_class_triangle_assessment(CLASS_ASCENDING_TRIANGLE_DETECTOR_ID),
+            self.current_class_triangle_assessment(CLASS_DESCENDING_TRIANGLE_DETECTOR_ID),
+            self.current_class_triangle_assessment(CLASS_SYMMETRIC_TRIANGLE_DETECTOR_ID),
+            self.current_class_triangle_assessment(CLASS_RISING_WEDGE_DETECTOR_ID),
+            self.current_class_triangle_assessment(CLASS_FALLING_WEDGE_DETECTOR_ID),
+        ]
+    }
+
+    /// Converging-pattern variants share the existing confirmed high/low
+    /// trendlines. A structural candidate is directional only after a strict
+    /// closed-bar boundary break; no pre-break direction is emitted.
+    fn current_class_triangle_assessment(
+        &self,
+        detector_id: &'static str,
+    ) -> ClassicalReversalAssessment {
+        let unavailable = |status| {
+            unavailable_classical_reversal(detector_id, status, self.status.observed_at_ms)
+        };
+        let no_match = || ClassicalReversalAssessment {
+            detector_id,
+            result: ReversalResult::NoMatch,
+            direction: None,
+            observed_at_ms: self.status.last_closed_at_ms,
+            pivots: Vec::new(),
+            pivot_detection_at_ms: Vec::new(),
+            pivot_confirmation_at_ms: Vec::new(),
+            invalidation_anchor_index: None,
+            invalidation_level: None,
+            target_level: None,
+            occurred_at_ms: None,
+            detected_at_ms: None,
+            confirmed_at_ms: None,
+            invalidated_at_ms: None,
+            expired_at_ms: None,
+            expiry_at_ms: None,
+        };
+        let Some(last_bar) = self.bars.back().filter(|bar| bar.closed) else {
+            return unavailable(if self.bars.is_empty() {
+                self.status.availability
+            } else {
+                Availability::DevelopingOnly
+            });
+        };
+        if self.status.availability != Availability::Available {
+            return unavailable(self.status.availability);
+        }
+        let Some(upper) = self
+            .trendlines
+            .iter()
+            .rev()
+            .find(|line| line.kind == SwingKind::High)
+        else {
+            return unavailable(Availability::WarmingUp);
+        };
+        let Some(lower) = self
+            .trendlines
+            .iter()
+            .rev()
+            .find(|line| line.kind == SwingKind::Low)
+        else {
+            return unavailable(Availability::WarmingUp);
+        };
+        let Some(atr) = self.atr().filter(|atr| atr.is_finite() && *atr > 0.0) else {
+            return unavailable(Availability::MissingRequiredData);
+        };
+        let prices = [upper.from.1, upper.to.1, lower.from.1, lower.to.1];
+        if upper.from.0 >= upper.to.0
+            || lower.from.0 >= lower.to.0
+            || upper.confirmed_at_ms > last_bar.close_time_ms
+            || lower.confirmed_at_ms > last_bar.close_time_ms
+            || !prices
+                .into_iter()
+                .all(|price| price.is_finite() && price > 0.0)
+        {
+            return unavailable(Availability::MissingRequiredData);
+        }
+
+        let mut pivots = vec![upper.from, lower.from, upper.to, lower.to];
+        pivots.sort_by_key(|pivot| pivot.0);
+        if pivots.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            return unavailable(Availability::MissingRequiredData);
+        }
+        let Some(source_swings) = pivots
+            .iter()
+            .map(|(at, price)| {
+                self.swings.iter().find(|swing| {
+                    !swing.developing
+                        && swing.confirmed_at_ms.is_some()
+                        && swing.occurrence_at_ms == *at
+                        && (swing.price - *price).abs() <= f64::EPSILON * price.abs().max(1.0) * 8.0
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return unavailable(Availability::MissingRequiredData);
+        };
+        if source_swings
+            .windows(2)
+            .any(|pair| pair[0].kind == pair[1].kind)
+            || source_swings
+                .iter()
+                .filter(|swing| swing.kind == SwingKind::High)
+                .count()
+                != 2
+            || source_swings
+                .iter()
+                .filter(|swing| swing.kind == SwingKind::Low)
+                .count()
+                != 2
+        {
+            return no_match();
+        }
+
+        let start_at = upper.from.0.max(lower.from.0);
+        let end_at = last_bar.close_time_ms;
+        if start_at >= end_at {
+            return unavailable(Availability::MissingRequiredData);
+        }
+        let line_slope =
+            |line: &Trendline| (line.to.1 - line.from.1) / (line.to.0 - line.from.0) as f64;
+        let project = |line: &Trendline, at_ms: u64| {
+            line.from.1 + line_slope(line) * at_ms.saturating_sub(line.from.0) as f64
+        };
+        let upper_start = project(upper, start_at);
+        let lower_start = project(lower, start_at);
+        let upper_observed = project(upper, end_at);
+        let lower_observed = project(lower, end_at);
+        let start_width = upper_start - lower_start;
+        let end_width = upper_observed - lower_observed;
+        let start_width_atr = start_width / atr;
+        let upper_change_atr = (upper_observed - upper_start) / atr;
+        let lower_change_atr = (lower_observed - lower_start) / atr;
+        let convergence_fraction = if start_width > 0.0 {
+            (start_width - end_width) / start_width
+        } else {
+            f64::NEG_INFINITY
+        };
+        let converges = start_width_atr.is_finite()
+            && upper_change_atr.is_finite()
+            && lower_change_atr.is_finite()
+            && (0.5..=8.0).contains(&start_width_atr)
+            && end_width.is_finite()
+            && end_width > 0.0
+            && convergence_fraction >= CLASSICAL_CONVERGING_MIN_WIDTH_REDUCTION;
+        let is_shape = match detector_id {
+            CLASS_ASCENDING_TRIANGLE_DETECTOR_ID => {
+                upper_change_atr.abs() <= CLASSICAL_CONVERGING_FLAT_SLOPE_ATR
+                    && lower_change_atr >= CLASSICAL_CONVERGING_MIN_SLOPE_ATR
+            }
+            CLASS_DESCENDING_TRIANGLE_DETECTOR_ID => {
+                lower_change_atr.abs() <= CLASSICAL_CONVERGING_FLAT_SLOPE_ATR
+                    && upper_change_atr <= -CLASSICAL_CONVERGING_MIN_SLOPE_ATR
+            }
+            CLASS_SYMMETRIC_TRIANGLE_DETECTOR_ID => {
+                upper_change_atr <= -CLASSICAL_CONVERGING_MIN_SLOPE_ATR
+                    && lower_change_atr >= CLASSICAL_CONVERGING_MIN_SLOPE_ATR
+            }
+            CLASS_RISING_WEDGE_DETECTOR_ID => {
+                upper_change_atr >= CLASSICAL_CONVERGING_MIN_SLOPE_ATR
+                    && lower_change_atr >= CLASSICAL_CONVERGING_MIN_SLOPE_ATR
+                    && upper_change_atr < lower_change_atr
+            }
+            CLASS_FALLING_WEDGE_DETECTOR_ID => {
+                upper_change_atr <= -CLASSICAL_CONVERGING_MIN_SLOPE_ATR
+                    && lower_change_atr <= -CLASSICAL_CONVERGING_MIN_SLOPE_ATR
+                    && upper_change_atr < lower_change_atr
+            }
+            _ => return unavailable(Availability::MissingRequiredData),
+        };
+        if !converges || !is_shape {
+            return no_match();
+        }
+
+        let line_confirmed_at_ms = upper.confirmed_at_ms.max(lower.confirmed_at_ms).max(
+            source_swings
+                .iter()
+                .filter_map(|swing| swing.confirmed_at_ms)
+                .max()
+                .unwrap_or(0),
+        );
+        let period_ms = self.config.interval_ms.max(1);
+        let formation_expiry_at_ms = line_confirmed_at_ms
+            .saturating_add(period_ms.saturating_mul(CLASSICAL_CONVERGING_EXPIRY_BARS));
+        let breakout = self
+            .bars
+            .iter()
+            .filter(|bar| {
+                bar.closed
+                    && bar.close_time_ms > line_confirmed_at_ms
+                    && bar.close_time_ms <= formation_expiry_at_ms
+            })
+            .find_map(|bar| {
+                let upper_at_close = project(upper, bar.close_time_ms);
+                let lower_at_close = project(lower, bar.close_time_ms);
+                if bar.close > upper_at_close {
+                    Some((bar.close_time_ms, true))
+                } else if bar.close < lower_at_close {
+                    Some((bar.close_time_ms, false))
+                } else {
+                    None
+                }
+            });
+        let expiry_at_ms = breakout.map_or(formation_expiry_at_ms, |(at_ms, _)| {
+            at_ms.saturating_add(period_ms.saturating_mul(CLASSICAL_CONVERGING_EXPIRY_BARS))
+        });
+        let invalidation = breakout.and_then(|(breakout_at_ms, broke_up)| {
+            self.bars
+                .iter()
+                .filter(|bar| bar.closed && bar.close_time_ms > breakout_at_ms)
+                .filter(|bar| bar.close_time_ms <= expiry_at_ms)
+                .find_map(|bar| {
+                    let opposite_boundary = if broke_up { lower } else { upper };
+                    let boundary = project(opposite_boundary, bar.close_time_ms);
+                    ((broke_up && bar.close < boundary) || (!broke_up && bar.close > boundary))
+                        .then_some(bar.close_time_ms)
+                })
+        });
+        let expired = last_bar.close_time_ms > expiry_at_ms && invalidation.is_none();
+        let breakout_direction = breakout.map(|(_, broke_up)| {
+            if broke_up {
+                ReversalDirection::Bullish
+            } else {
+                ReversalDirection::Bearish
+            }
+        });
+        let invalidation_boundary =
+            breakout.map(|(at_ms, broke_up)| project(if broke_up { lower } else { upper }, at_ms));
+        let invalidation_anchor_index = breakout.and_then(|(_, broke_up)| {
+            let anchor = if broke_up { lower.to } else { upper.to };
+            pivots.iter().position(|pivot| pivot.0 == anchor.0)
+        });
+        let target_level = breakout.map(|(at_ms, broke_up)| {
+            let boundary = project(if broke_up { upper } else { lower }, at_ms);
+            if broke_up {
+                boundary + start_width
+            } else {
+                boundary - start_width
+            }
+        });
+        let detected_at_ms = source_swings
+            .iter()
+            .map(|swing| swing.detected_at_ms)
+            .max()
+            .unwrap_or(line_confirmed_at_ms);
+        let invalidated = invalidation.is_some();
+        ClassicalReversalAssessment {
+            detector_id,
+            result: if invalidated || expired {
+                ReversalResult::NoMatch
+            } else {
+                ReversalResult::Match
+            },
+            direction: (!invalidated && !expired)
+                .then_some(breakout_direction)
+                .flatten(),
+            observed_at_ms: Some(end_at),
+            pivots,
+            pivot_detection_at_ms: source_swings
+                .iter()
+                .map(|swing| swing.detected_at_ms)
+                .collect(),
+            pivot_confirmation_at_ms: source_swings
+                .iter()
+                .map(|swing| swing.confirmed_at_ms.unwrap_or(swing.detected_at_ms))
+                .collect(),
+            invalidation_anchor_index,
+            invalidation_level: invalidation_boundary,
+            target_level,
+            occurred_at_ms: source_swings.first().map(|swing| swing.occurrence_at_ms),
+            detected_at_ms: Some(detected_at_ms),
+            confirmed_at_ms: breakout.map(|(at_ms, _)| at_ms),
+            invalidated_at_ms: invalidation,
+            expired_at_ms: expired.then_some(end_at),
+            expiry_at_ms: Some(expiry_at_ms),
+        }
+    }
+
+    /// CLASS-CHANNEL reuses the latest confirmed upper/lower lines constructed
+    /// from the shared swing model. It does not fit a second set of boundaries.
+    fn current_class_channel_assessment(&self) -> ClassicalReversalAssessment {
+        let unavailable = |status| {
+            unavailable_classical_reversal(
+                CLASS_CHANNEL_DETECTOR_ID,
+                status,
+                self.status.observed_at_ms,
+            )
+        };
+        let no_match = || ClassicalReversalAssessment {
+            detector_id: CLASS_CHANNEL_DETECTOR_ID,
+            result: ReversalResult::NoMatch,
+            direction: None,
+            observed_at_ms: self.status.last_closed_at_ms,
+            pivots: Vec::new(),
+            pivot_detection_at_ms: Vec::new(),
+            pivot_confirmation_at_ms: Vec::new(),
+            invalidation_anchor_index: None,
+            invalidation_level: None,
+            target_level: None,
+            occurred_at_ms: None,
+            detected_at_ms: None,
+            confirmed_at_ms: None,
+            invalidated_at_ms: None,
+            expired_at_ms: None,
+            expiry_at_ms: None,
+        };
+        let Some(last_bar) = self.bars.back().filter(|bar| bar.closed) else {
+            return unavailable(if self.bars.is_empty() {
+                self.status.availability
+            } else {
+                Availability::DevelopingOnly
+            });
+        };
+        if self.status.availability != Availability::Available {
+            return unavailable(self.status.availability);
+        }
+        let Some(channel) = self.channels.back() else {
+            return unavailable(Availability::WarmingUp);
+        };
+        let Some(atr) = self.atr().filter(|value| value.is_finite() && *value > 0.0) else {
+            return unavailable(Availability::MissingRequiredData);
+        };
+        let upper = &channel.upper;
+        let lower = &channel.lower;
+        let duration = upper
+            .to
+            .0
+            .max(lower.to.0)
+            .saturating_sub(upper.from.0.min(lower.from.0));
+        if upper.from.0 >= upper.to.0
+            || lower.from.0 >= lower.to.0
+            || upper.kind != SwingKind::High
+            || lower.kind != SwingKind::Low
+            || duration == 0
+            || ![upper.from.1, upper.to.1, lower.from.1, lower.to.1]
+                .into_iter()
+                .all(|price| price.is_finite() && price > 0.0)
+        {
+            return unavailable(Availability::MissingRequiredData);
+        }
+        let slope = |line: &Trendline| (line.to.1 - line.from.1) / (line.to.0 - line.from.0) as f64;
+        let upper_slope = slope(upper);
+        let lower_slope = slope(lower);
+        let slope_difference_atr = (upper_slope - lower_slope).abs() * duration as f64 / atr;
+        let projected = |line: &Trendline, at: u64| {
+            line.from.1 + slope(line) * at.saturating_sub(line.from.0) as f64
+        };
+        let start_at = upper.from.0.max(lower.from.0);
+        let start_width = projected(upper, start_at) - projected(lower, start_at);
+        let end_width =
+            projected(upper, last_bar.close_time_ms) - projected(lower, last_bar.close_time_ms);
+        let valid = slope_difference_atr <= 0.25
+            && ((upper_slope > 0.0 && lower_slope > 0.0)
+                || (upper_slope < 0.0 && lower_slope < 0.0))
+            && start_width >= atr * 0.5
+            && start_width <= atr * 8.0
+            && end_width > 0.0
+            && end_width <= atr * 8.0;
+        if !valid {
+            return no_match();
+        }
+        let mut pivots = vec![upper.from, upper.to, lower.from, lower.to];
+        pivots.sort_by_key(|pivot| pivot.0);
+        if pivots.windows(2).any(|pair| pair[0].0 >= pair[1].0) {
+            return unavailable(Availability::MissingRequiredData);
+        }
+        let Some(source_swings) = pivots
+            .iter()
+            .map(|(at, price)| {
+                self.swings.iter().find(|swing| {
+                    !swing.developing
+                        && swing.occurrence_at_ms == *at
+                        && (swing.price - *price).abs() <= f64::EPSILON * price.abs().max(1.0) * 8.0
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return unavailable(Availability::MissingRequiredData);
+        };
+        if source_swings
+            .windows(2)
+            .any(|pair| pair[0].kind == pair[1].kind)
+            || source_swings[0].kind != source_swings[2].kind
+            || source_swings[1].kind != source_swings[3].kind
+        {
+            return no_match();
+        }
+        let observed = last_bar.close_time_ms;
+        let detected = source_swings
+            .iter()
+            .map(|swing| swing.detected_at_ms)
+            .max()
+            .unwrap_or(observed);
+        let confirmed = channel.confirmed_at_ms.max(
+            source_swings
+                .iter()
+                .filter_map(|swing| swing.confirmed_at_ms)
+                .max()
+                .unwrap_or(0),
+        );
+        let period = self.config.interval_ms.max(1);
+        let expiry =
+            confirmed.saturating_add(period.saturating_mul(CLASSICAL_REVERSAL_EXPIRY_BARS));
+        let upper_now = projected(upper, observed);
+        let lower_now = projected(lower, observed);
+        let invalidated = last_bar.close > upper_now || last_bar.close < lower_now;
+        let upper_broken = last_bar.close > upper_now;
+        let lower_broken = last_bar.close < lower_now;
+        let invalidation_anchor_price = if upper_broken || (!lower_broken && upper_slope < 0.0) {
+            upper.to.1
+        } else {
+            lower.to.1
+        };
+        let invalidation_level = invalidation_anchor_price;
+        let invalidation_anchor_index = pivots.iter().position(|pivot| {
+            (pivot.1 - invalidation_anchor_price).abs()
+                <= f64::EPSILON * pivot.1.abs().max(1.0) * 8.0
+        });
+        let expired = observed > expiry && !invalidated;
+        let direction = if upper_slope > 0.0 && lower_slope > 0.0 {
+            Some(ReversalDirection::Bullish)
+        } else if upper_slope < 0.0 && lower_slope < 0.0 {
+            Some(ReversalDirection::Bearish)
+        } else {
+            None
+        };
+        ClassicalReversalAssessment {
+            detector_id: CLASS_CHANNEL_DETECTOR_ID,
+            result: if invalidated || expired {
+                ReversalResult::NoMatch
+            } else {
+                ReversalResult::Match
+            },
+            direction: (!invalidated && !expired).then_some(direction).flatten(),
+            observed_at_ms: Some(observed),
+            pivots,
+            pivot_detection_at_ms: source_swings
+                .iter()
+                .map(|swing| swing.detected_at_ms)
+                .collect(),
+            pivot_confirmation_at_ms: source_swings
+                .iter()
+                .map(|swing| swing.confirmed_at_ms.unwrap_or(swing.detected_at_ms))
+                .collect(),
+            invalidation_anchor_index,
+            invalidation_level: Some(invalidation_level),
+            target_level: None,
+            occurred_at_ms: source_swings.first().map(|swing| swing.occurrence_at_ms),
+            detected_at_ms: Some(detected),
+            confirmed_at_ms: Some(confirmed),
+            invalidated_at_ms: invalidated.then_some(observed),
+            expired_at_ms: expired.then_some(observed),
+            expiry_at_ms: Some(expiry),
+        }
+    }
+
+    /// CLASS-RECTANGLE reuses the shared confirmed upper/lower channel lines,
+    /// but only accepts two separated contacts on each near-horizontal edge.
+    /// The formation has no directional bias until a completed close breaks
+    /// one boundary; a later close back into the range invalidates that break.
+    fn current_class_rectangle_assessment(&self) -> ClassicalReversalAssessment {
+        let unavailable = |status| {
+            unavailable_classical_reversal(
+                CLASS_RECTANGLE_DETECTOR_ID,
+                status,
+                self.status.observed_at_ms,
+            )
+        };
+        let no_match = || ClassicalReversalAssessment {
+            detector_id: CLASS_RECTANGLE_DETECTOR_ID,
+            result: ReversalResult::NoMatch,
+            direction: None,
+            observed_at_ms: self.status.last_closed_at_ms,
+            pivots: Vec::new(),
+            pivot_detection_at_ms: Vec::new(),
+            pivot_confirmation_at_ms: Vec::new(),
+            invalidation_anchor_index: None,
+            invalidation_level: None,
+            target_level: None,
+            occurred_at_ms: None,
+            detected_at_ms: None,
+            confirmed_at_ms: None,
+            invalidated_at_ms: None,
+            expired_at_ms: None,
+            expiry_at_ms: None,
+        };
+        let Some(last_bar) = self.bars.back().filter(|bar| bar.closed) else {
+            return unavailable(if self.bars.is_empty() {
+                self.status.availability
+            } else {
+                Availability::DevelopingOnly
+            });
+        };
+        if self.status.availability != Availability::Available {
+            return unavailable(self.status.availability);
+        }
+        let Some(channel) = self.channels.back() else {
+            return unavailable(Availability::WarmingUp);
+        };
+        let Some(atr) = self.atr().filter(|value| value.is_finite() && *value > 0.0) else {
+            return unavailable(Availability::MissingRequiredData);
+        };
+        let upper = &channel.upper;
+        let lower = &channel.lower;
+        let mut pivots = vec![upper.from, lower.from, upper.to, lower.to];
+        pivots.sort_by_key(|pivot| pivot.0);
+        if upper.kind != SwingKind::High
+            || lower.kind != SwingKind::Low
+            || upper.from.0 >= upper.to.0
+            || lower.from.0 >= lower.to.0
+            || pivots.windows(2).any(|pair| pair[0].0 >= pair[1].0)
+            || ![upper.from.1, upper.to.1, lower.from.1, lower.to.1]
+                .into_iter()
+                .all(|price| price.is_finite() && price > 0.0)
+            || channel.confirmed_at_ms > last_bar.close_time_ms
+        {
+            return unavailable(Availability::MissingRequiredData);
+        }
+        let Some(source_swings) = pivots
+            .iter()
+            .map(|(at, price)| {
+                self.swings.iter().find(|swing| {
+                    !swing.developing
+                        && swing
+                            .confirmed_at_ms
+                            .is_some_and(|confirmed| confirmed <= last_bar.close_time_ms)
+                        && swing.occurrence_at_ms == *at
+                        && (swing.price - *price).abs() <= f64::EPSILON * price.abs().max(1.0) * 8.0
+                })
+            })
+            .collect::<Option<Vec<_>>>()
+        else {
+            return unavailable(Availability::MissingRequiredData);
+        };
+        if source_swings
+            .windows(2)
+            .any(|pair| pair[0].kind == pair[1].kind)
+            || source_swings
+                .iter()
+                .filter(|swing| swing.kind == SwingKind::High)
+                .count()
+                != 2
+            || source_swings
+                .iter()
+                .filter(|swing| swing.kind == SwingKind::Low)
+                .count()
+                != 2
+        {
+            return no_match();
+        }
+
+        let formation_start = pivots.first().map(|pivot| pivot.0).unwrap_or_default();
+        let formation_end = pivots.last().map(|pivot| pivot.0).unwrap_or_default();
+        let formation_bars = formation_end
+            .saturating_sub(formation_start)
+            .div_euclid(self.config.interval_ms.max(1));
+        if !(CLASS_RECTANGLE_MIN_FORMATION_BARS..=CLASS_RECTANGLE_MAX_FORMATION_BARS)
+            .contains(&formation_bars)
+        {
+            return no_match();
+        }
+        let project = |line: &Trendline, at_ms: u64| {
+            line.from.1
+                + (line.to.1 - line.from.1) / (line.to.0 - line.from.0) as f64
+                    * at_ms.saturating_sub(line.from.0) as f64
+        };
+        let upper_drift_atr = (upper.to.1 - upper.from.1).abs() / atr;
+        let lower_drift_atr = (lower.to.1 - lower.from.1).abs() / atr;
+        let common_start = upper.from.0.max(lower.from.0);
+        let formation_width = project(upper, common_start) - project(lower, common_start);
+        let current_width =
+            project(upper, last_bar.close_time_ms) - project(lower, last_bar.close_time_ms);
+        let formation_width_atr = formation_width / atr;
+        let current_width_atr = current_width / atr;
+        let shape_is_rectangle = upper_drift_atr.is_finite()
+            && lower_drift_atr.is_finite()
+            && upper_drift_atr <= CLASS_RECTANGLE_MAX_BOUNDARY_DRIFT_ATR
+            && lower_drift_atr <= CLASS_RECTANGLE_MAX_BOUNDARY_DRIFT_ATR
+            && formation_width_atr.is_finite()
+            && current_width_atr.is_finite()
+            && (CLASS_RECTANGLE_MIN_WIDTH_ATR..=CLASS_RECTANGLE_MAX_WIDTH_ATR)
+                .contains(&formation_width_atr)
+            && (CLASS_RECTANGLE_MIN_WIDTH_ATR..=CLASS_RECTANGLE_MAX_WIDTH_ATR)
+                .contains(&current_width_atr);
+        if !shape_is_rectangle {
+            return no_match();
+        }
+
+        let formation_confirmed_at_ms = channel.confirmed_at_ms.max(
+            source_swings
+                .iter()
+                .filter_map(|swing| swing.confirmed_at_ms)
+                .max()
+                .unwrap_or_default(),
+        );
+        let period_ms = self.config.interval_ms.max(1);
+        let expiry_at_ms = formation_confirmed_at_ms
+            .saturating_add(period_ms.saturating_mul(CLASSICAL_REVERSAL_EXPIRY_BARS));
+        let breakout = self
+            .bars
+            .iter()
+            .filter(|bar| {
+                bar.closed
+                    && bar.close_time_ms > formation_confirmed_at_ms
+                    && bar.close_time_ms <= expiry_at_ms
+            })
+            .find_map(|bar| {
+                let upper_at_close = project(upper, bar.close_time_ms);
+                let lower_at_close = project(lower, bar.close_time_ms);
+                if bar.close > upper_at_close {
+                    Some((bar.close_time_ms, true))
+                } else if bar.close < lower_at_close {
+                    Some((bar.close_time_ms, false))
+                } else {
+                    None
+                }
+            });
+        let invalidated_at_ms = breakout.and_then(|(breakout_at, broke_up)| {
+            self.bars
+                .iter()
+                .filter(|bar| bar.closed && bar.close_time_ms > breakout_at)
+                .find(|bar| {
+                    let upper_at_close = project(upper, bar.close_time_ms);
+                    let lower_at_close = project(lower, bar.close_time_ms);
+                    if broke_up {
+                        bar.close <= upper_at_close
+                    } else {
+                        bar.close >= lower_at_close
+                    }
+                })
+                .map(|bar| bar.close_time_ms)
+        });
+        let observed_at_ms = last_bar.close_time_ms;
+        let expired = observed_at_ms > expiry_at_ms;
+        let terminal = invalidated_at_ms.is_some() || expired;
+        let direction = breakout.and_then(|(_, broke_up)| {
+            (!terminal).then_some(if broke_up {
+                ReversalDirection::Bullish
+            } else {
+                ReversalDirection::Bearish
+            })
+        });
+        let invalidation_anchor =
+            breakout.map(|(_, broke_up)| if broke_up { lower.to } else { upper.to });
+        let invalidation_level = invalidation_anchor.map(|(_, price)| price);
+        let invalidation_anchor_index = invalidation_anchor
+            .and_then(|anchor| pivots.iter().position(|pivot| pivot.0 == anchor.0));
+        let target_level = breakout.and_then(|(at_ms, broke_up)| {
+            let upper_at_breakout = project(upper, at_ms);
+            let lower_at_breakout = project(lower, at_ms);
+            let width = upper_at_breakout - lower_at_breakout;
+            let target = if broke_up {
+                upper_at_breakout + width
+            } else {
+                lower_at_breakout - width
+            };
+            (target.is_finite() && target > 0.0).then_some(target)
+        });
+        ClassicalReversalAssessment {
+            detector_id: CLASS_RECTANGLE_DETECTOR_ID,
+            result: if terminal {
+                ReversalResult::NoMatch
+            } else {
+                ReversalResult::Match
+            },
+            direction,
+            observed_at_ms: Some(observed_at_ms),
+            pivots,
+            pivot_detection_at_ms: source_swings
+                .iter()
+                .map(|swing| swing.detected_at_ms)
+                .collect(),
+            pivot_confirmation_at_ms: source_swings
+                .iter()
+                .map(|swing| swing.confirmed_at_ms.unwrap_or(swing.detected_at_ms))
+                .collect(),
+            invalidation_anchor_index,
+            invalidation_level,
+            target_level,
+            occurred_at_ms: source_swings.first().map(|swing| swing.occurrence_at_ms),
+            detected_at_ms: source_swings.iter().map(|swing| swing.detected_at_ms).max(),
+            confirmed_at_ms: direction.and_then(|_| breakout.map(|(at_ms, _)| at_ms)),
+            invalidated_at_ms,
+            expired_at_ms: expired.then_some(observed_at_ms),
+            expiry_at_ms: Some(expiry_at_ms),
+        }
+    }
+
+    /// CLASS-DOUBLE:v1 uses an established move, an intervening reaction, and
+    /// a second equal extreme. It confirms only on a strict close through the
+    /// reaction swing; the mirrored bottom follows the same measurements.
+    fn current_class_double_assessment(&self) -> ClassicalReversalAssessment {
+        self.current_classical_reversal_assessment(CLASS_DOUBLE_DETECTOR_ID, false)
+    }
+
+    /// CLASS-HS:v1 requires five alternating confirmed swings, bounded
+    /// shoulder symmetry and head prominence. The neckline is interpolated
+    /// causally between the two reaction pivots; inverse geometry is mirrored.
+    fn current_class_hs_assessment(&self) -> ClassicalReversalAssessment {
+        self.current_classical_reversal_assessment(CLASS_HS_DETECTOR_ID, true)
+    }
+
+    /// CLASS-TRIPLE:v1 uses a prior move and three equal confirmed extrema,
+    /// separated by two confirmed reactions. Breakout is a strict close past
+    /// the causally projected reaction neckline; the inverse is mirrored.
+    fn current_class_triple_assessment(&self) -> ClassicalReversalAssessment {
+        let detector_id = CLASS_TRIPLE_DETECTOR_ID;
+        let unavailable = |status| {
+            unavailable_classical_reversal(detector_id, status, self.status.observed_at_ms)
+        };
+        let no_match = || ClassicalReversalAssessment {
+            detector_id,
+            result: ReversalResult::NoMatch,
+            direction: None,
+            observed_at_ms: self.status.last_closed_at_ms,
+            pivots: Vec::new(),
+            pivot_detection_at_ms: Vec::new(),
+            pivot_confirmation_at_ms: Vec::new(),
+            invalidation_anchor_index: None,
+            invalidation_level: None,
+            target_level: None,
+            occurred_at_ms: None,
+            detected_at_ms: None,
+            confirmed_at_ms: None,
+            invalidated_at_ms: None,
+            expired_at_ms: None,
+            expiry_at_ms: None,
+        };
+        let Some(last_bar) = self.bars.back().filter(|bar| bar.closed) else {
+            return unavailable(if self.bars.is_empty() {
+                self.status.availability
+            } else {
+                Availability::DevelopingOnly
+            });
+        };
+        if self.status.availability != Availability::Available {
+            return unavailable(self.status.availability);
+        }
+        let swings: Vec<_> = self
+            .swings
+            .iter()
+            .filter(|swing| {
+                !swing.developing
+                    && swing.confirmed_at_ms.is_some_and(|confirmed_at| {
+                        swing.detected_at_ms <= last_bar.close_time_ms
+                            && confirmed_at <= last_bar.close_time_ms
+                    })
+            })
+            .collect();
+        if swings.len() < 6 {
+            return unavailable(Availability::WarmingUp);
+        }
+        let pivots = &swings[swings.len() - 6..];
+        let prior = pivots[0];
+        let formation_pivots = &pivots[1..];
+        let Some(atr) = self.atr().filter(|atr| atr.is_finite() && *atr > 0.0) else {
+            return unavailable(Availability::MissingRequiredData);
+        };
+        let bearish = prior.kind == SwingKind::Low
+            && formation_pivots[0].kind == SwingKind::High
+            && formation_pivots[1].kind == SwingKind::Low
+            && formation_pivots[2].kind == SwingKind::High
+            && formation_pivots[3].kind == SwingKind::Low
+            && formation_pivots[4].kind == SwingKind::High;
+        let bullish = prior.kind == SwingKind::High
+            && formation_pivots[0].kind == SwingKind::Low
+            && formation_pivots[1].kind == SwingKind::High
+            && formation_pivots[2].kind == SwingKind::Low
+            && formation_pivots[3].kind == SwingKind::High
+            && formation_pivots[4].kind == SwingKind::Low;
+        if !bearish && !bullish {
+            return no_match();
+        }
+        let extrema = [
+            formation_pivots[0],
+            formation_pivots[2],
+            formation_pivots[4],
+        ];
+        let reactions = [formation_pivots[1], formation_pivots[3]];
+        let mean_extreme = extrema.iter().map(|pivot| pivot.price).sum::<f64>() / 3.0;
+        let extreme_edge = if bearish {
+            extrema
+                .iter()
+                .map(|pivot| pivot.price)
+                .fold(f64::NEG_INFINITY, f64::max)
+        } else {
+            extrema
+                .iter()
+                .map(|pivot| pivot.price)
+                .fold(f64::INFINITY, f64::min)
+        };
+        let reaction = (reactions[0].price + reactions[1].price) / 2.0;
+        let span = reactions[1]
+            .occurrence_at_ms
+            .saturating_sub(reactions[0].occurrence_at_ms);
+        let elapsed = last_bar
+            .close_time_ms
+            .saturating_sub(reactions[0].occurrence_at_ms);
+        let neckline = reactions[0].price
+            + (reactions[1].price - reactions[0].price) * (elapsed as f64 / span.max(1) as f64);
+        let height = if bearish {
+            mean_extreme - reaction
+        } else {
+            reaction - mean_extreme
+        };
+        let formation = formation_pivots[4]
+            .occurrence_at_ms
+            .saturating_sub(formation_pivots[0].occurrence_at_ms);
+        let interval = self.config.interval_ms.max(1);
+        let valid = extrema
+            .iter()
+            .all(|pivot| pivot.price.is_finite() && pivot.price > 0.0)
+            && reactions
+                .iter()
+                .all(|pivot| pivot.price.is_finite() && pivot.price > 0.0)
+            && (extrema
+                .iter()
+                .map(|pivot| pivot.price)
+                .fold(f64::NEG_INFINITY, f64::max)
+                - extrema
+                    .iter()
+                    .map(|pivot| pivot.price)
+                    .fold(f64::INFINITY, f64::min))
+                <= atr * 0.25
+            && height >= atr * 0.75
+            && reactions[0]
+                .occurrence_at_ms
+                .abs_diff(reactions[1].occurrence_at_ms)
+                >= interval.saturating_mul(2)
+            && formation <= interval.saturating_mul(100)
+            && if bearish {
+                formation_pivots[0].price - prior.price >= atr * 0.75
+            } else {
+                prior.price - formation_pivots[0].price >= atr * 0.75
+            };
+        if !valid || span == 0 || !neckline.is_finite() || height <= 0.0 {
+            return no_match();
+        }
+        let invalidated = if bearish {
+            last_bar.high > extreme_edge
+        } else {
+            last_bar.low < extreme_edge
+        };
+        let confirmed = if bearish {
+            last_bar.close < neckline
+        } else {
+            last_bar.close > neckline
+        };
+        let terminal = formation_pivots[4];
+        let expiry = terminal
+            .confirmed_at_ms
+            .unwrap_or(terminal.detected_at_ms)
+            .saturating_add(interval.saturating_mul(CLASSICAL_REVERSAL_EXPIRY_BARS));
+        let expired = last_bar.close_time_ms > expiry;
+        let direction = if invalidated || expired || !confirmed {
+            None
+        } else if bearish {
+            Some(ReversalDirection::Bearish)
+        } else {
+            Some(ReversalDirection::Bullish)
+        };
+        let anchor = extrema
+            .iter()
+            .position(|pivot| pivot.price == extreme_edge)
+            .map(|i| [1, 3, 5][i]);
+        ClassicalReversalAssessment {
+            detector_id,
+            result: if invalidated || expired || !confirmed {
+                ReversalResult::NoMatch
+            } else {
+                ReversalResult::Match
+            },
+            direction,
+            observed_at_ms: Some(last_bar.close_time_ms),
+            pivots: pivots
+                .iter()
+                .map(|pivot| (pivot.occurrence_at_ms, pivot.price))
+                .collect(),
+            pivot_detection_at_ms: pivots.iter().map(|pivot| pivot.detected_at_ms).collect(),
+            pivot_confirmation_at_ms: pivots
+                .iter()
+                .map(|pivot| pivot.confirmed_at_ms.unwrap_or(pivot.detected_at_ms))
+                .collect(),
+            invalidation_anchor_index: anchor,
+            invalidation_level: Some(extreme_edge),
+            target_level: Some(if bearish {
+                neckline - height
+            } else {
+                neckline + height
+            }),
+            occurred_at_ms: Some(prior.occurrence_at_ms),
+            detected_at_ms: pivots.iter().map(|pivot| pivot.detected_at_ms).max(),
+            confirmed_at_ms: (confirmed && !invalidated && !expired)
+                .then_some(last_bar.close_time_ms),
+            invalidated_at_ms: invalidated.then_some(last_bar.close_time_ms),
+            expired_at_ms: expired.then_some(last_bar.close_time_ms),
+            expiry_at_ms: Some(expiry),
+        }
+    }
+
+    fn current_classical_reversal_assessment(
+        &self,
+        detector_id: &'static str,
+        head_and_shoulders: bool,
+    ) -> ClassicalReversalAssessment {
+        let unavailable = |status| {
+            unavailable_classical_reversal(detector_id, status, self.status.observed_at_ms)
+        };
+        let Some(last_bar) = self.bars.back().filter(|bar| bar.closed) else {
+            return unavailable(if self.bars.is_empty() {
+                self.status.availability
+            } else {
+                Availability::DevelopingOnly
+            });
+        };
+        if self.status.availability != Availability::Available {
+            return unavailable(self.status.availability);
+        }
+        let swings: Vec<_> = self
+            .swings
+            .iter()
+            .filter(|swing| !swing.developing && swing.confirmed_at_ms.is_some())
+            .collect();
+        let required = if head_and_shoulders { 6 } else { 4 };
+        if swings.len() < required {
+            return unavailable(Availability::WarmingUp);
+        }
+        let pattern_pivots = if head_and_shoulders { 5 } else { 4 };
+        let pivots = &swings[swings.len() - pattern_pivots..];
+        let prior_swing = head_and_shoulders.then(|| swings[swings.len() - pattern_pivots - 1]);
+        let no_match = || ClassicalReversalAssessment {
+            detector_id,
+            result: ReversalResult::NoMatch,
+            direction: None,
+            observed_at_ms: self.status.last_closed_at_ms,
+            pivots: Vec::new(),
+            pivot_detection_at_ms: Vec::new(),
+            pivot_confirmation_at_ms: Vec::new(),
+            invalidation_anchor_index: None,
+            invalidation_level: None,
+            target_level: None,
+            occurred_at_ms: None,
+            detected_at_ms: None,
+            confirmed_at_ms: None,
+            invalidated_at_ms: None,
+            expired_at_ms: None,
+            expiry_at_ms: None,
+        };
+        let Some(atr) = self.atr().filter(|atr| atr.is_finite() && *atr > 0.0) else {
+            return unavailable(Availability::MissingRequiredData);
+        };
+        let bullish = match detector_id {
+            CLASS_DOUBLE_DETECTOR_ID => {
+                pivots[0].kind == SwingKind::High
+                    && pivots[1].kind == SwingKind::Low
+                    && pivots[2].kind == SwingKind::High
+                    && pivots[3].kind == SwingKind::Low
+            }
+            _ => {
+                pivots[0].kind == SwingKind::Low
+                    && pivots[1].kind == SwingKind::High
+                    && pivots[2].kind == SwingKind::Low
+                    && pivots[3].kind == SwingKind::High
+                    && pivots[4].kind == SwingKind::Low
+            }
+        };
+        let bearish = match detector_id {
+            CLASS_DOUBLE_DETECTOR_ID => {
+                pivots[0].kind == SwingKind::Low
+                    && pivots[1].kind == SwingKind::High
+                    && pivots[2].kind == SwingKind::Low
+                    && pivots[3].kind == SwingKind::High
+            }
+            _ => {
+                pivots[0].kind == SwingKind::High
+                    && pivots[1].kind == SwingKind::Low
+                    && pivots[2].kind == SwingKind::High
+                    && pivots[3].kind == SwingKind::Low
+                    && pivots[4].kind == SwingKind::High
+            }
+        };
+        if !bullish && !bearish {
+            return no_match();
+        }
+
+        let (is_match, invalidation, target, terminal_index) = if detector_id
+            == CLASS_DOUBLE_DETECTOR_ID
+        {
+            let (origin, first, reaction, second) = (pivots[0], pivots[1], pivots[2], pivots[3]);
+            let height = if bearish {
+                (first.price + second.price) / 2.0 - reaction.price
+            } else {
+                reaction.price - (first.price + second.price) / 2.0
+            };
+            let separation = first.occurrence_at_ms.abs_diff(second.occurrence_at_ms);
+            let duration = origin.occurrence_at_ms.abs_diff(second.occurrence_at_ms);
+            let valid = height >= atr * CLASS_DOUBLE_REACTION_ATR
+                && (first.price - second.price).abs() <= atr * CLASS_DOUBLE_EQUALITY_ATR
+                && (if bearish {
+                    first.price - origin.price >= atr * CLASS_DOUBLE_REACTION_ATR
+                } else {
+                    origin.price - first.price >= atr * CLASS_DOUBLE_REACTION_ATR
+                })
+                && separation >= self.config.interval_ms.max(1).saturating_mul(2)
+                && duration <= self.config.interval_ms.max(1).saturating_mul(100);
+            let edge = if bearish {
+                first.price.max(second.price)
+            } else {
+                first.price.min(second.price)
+            };
+            let invalidated = if bearish {
+                last_bar.high > edge
+            } else {
+                last_bar.low < edge
+            };
+            let confirmed = if bearish {
+                last_bar.close < reaction.price
+            } else {
+                last_bar.close > reaction.price
+            };
+            (
+                valid,
+                edge,
+                if bearish {
+                    reaction.price - height
+                } else {
+                    reaction.price + height
+                },
+                (invalidated, confirmed, second),
+            )
+        } else {
+            let (left, neck_left, head, neck_right, right) =
+                (pivots[0], pivots[1], pivots[2], pivots[3], pivots[4]);
+            let (shoulder_delta, head_prominence, neckline_delta) = if bearish {
+                (
+                    (left.price - right.price).abs(),
+                    head.price - left.price.max(right.price),
+                    (neck_right.price - neck_left.price).abs(),
+                )
+            } else {
+                (
+                    (left.price - right.price).abs(),
+                    left.price.min(right.price) - head.price,
+                    (neck_right.price - neck_left.price).abs(),
+                )
+            };
+            let valid = shoulder_delta <= atr * CLASS_HS_SHOULDER_ATR
+                && head_prominence >= atr * CLASS_HS_HEAD_PROMINENCE_ATR
+                && neckline_delta <= atr * CLASS_DOUBLE_REACTION_ATR
+                && right.occurrence_at_ms.saturating_sub(left.occurrence_at_ms)
+                    >= self.config.interval_ms.max(1).saturating_mul(4)
+                && right.occurrence_at_ms.saturating_sub(left.occurrence_at_ms)
+                    <= self.config.interval_ms.max(1).saturating_mul(100)
+                && prior_swing.is_some_and(|prior| {
+                    if bearish {
+                        prior.kind == SwingKind::Low
+                            && left.price - prior.price >= atr * CLASS_DOUBLE_REACTION_ATR
+                    } else {
+                        prior.kind == SwingKind::High
+                            && prior.price - left.price >= atr * CLASS_DOUBLE_REACTION_ATR
+                    }
+                });
+            let elapsed = last_bar
+                .close_time_ms
+                .saturating_sub(neck_left.occurrence_at_ms);
+            let span = neck_right
+                .occurrence_at_ms
+                .saturating_sub(neck_left.occurrence_at_ms)
+                .max(1);
+            let projected_neck = neck_left.price
+                + (neck_right.price - neck_left.price) * (elapsed as f64 / span as f64);
+            let invalidated = if bearish {
+                last_bar.high > head.price
+            } else {
+                last_bar.low < head.price
+            };
+            let confirmed = if bearish {
+                last_bar.close < projected_neck
+            } else {
+                last_bar.close > projected_neck
+            };
+            let height = if bearish {
+                head.price - projected_neck
+            } else {
+                projected_neck - head.price
+            };
+            (
+                valid,
+                head.price,
+                if bearish {
+                    projected_neck - height
+                } else {
+                    projected_neck + height
+                },
+                (invalidated, confirmed, right),
+            )
+        };
+        if !is_match {
+            return no_match();
+        }
+        let (invalidated, confirmed, terminal) = terminal_index;
+        let period = self.config.interval_ms.max(1);
+        let expiry = terminal
+            .confirmed_at_ms
+            .unwrap_or(terminal.detected_at_ms)
+            .saturating_add(period.saturating_mul(CLASSICAL_REVERSAL_EXPIRY_BARS));
+        let expired = last_bar.close_time_ms > expiry;
+        let direction = if bullish {
+            ReversalDirection::Bullish
+        } else {
+            ReversalDirection::Bearish
+        };
+        ClassicalReversalAssessment {
+            detector_id,
+            result: if invalidated || expired {
+                ReversalResult::NoMatch
+            } else {
+                ReversalResult::Match
+            },
+            direction: (!invalidated && !expired).then_some(direction),
+            observed_at_ms: self.status.last_closed_at_ms,
+            pivots: pivots
+                .iter()
+                .map(|pivot| (pivot.occurrence_at_ms, pivot.price))
+                .collect(),
+            pivot_detection_at_ms: pivots.iter().map(|pivot| pivot.detected_at_ms).collect(),
+            pivot_confirmation_at_ms: pivots
+                .iter()
+                .map(|pivot| pivot.confirmed_at_ms.unwrap_or(pivot.detected_at_ms))
+                .collect(),
+            invalidation_anchor_index: Some(if head_and_shoulders {
+                2
+            } else if (bearish && pivots[3].price >= pivots[1].price)
+                || (bullish && pivots[3].price <= pivots[1].price)
+            {
+                3
+            } else {
+                1
+            }),
+            invalidation_level: Some(invalidation),
+            target_level: Some(target),
+            occurred_at_ms: Some(terminal.occurrence_at_ms),
+            detected_at_ms: Some(terminal.detected_at_ms),
+            confirmed_at_ms: (confirmed && !invalidated && !expired)
+                .then_some(last_bar.close_time_ms),
+            invalidated_at_ms: invalidated.then_some(last_bar.close_time_ms),
+            expired_at_ms: expired.then_some(last_bar.close_time_ms),
+            expiry_at_ms: Some(expiry),
+        }
+    }
+
+    fn current_reversal_3drive_assessment(&self) -> Reversal3DriveAssessment {
+        let unavailable = |status| Reversal3DriveAssessment {
+            detector_id: REVERSAL_3DRIVE_DETECTOR_ID,
+            result: ReversalResult::Unavailable(status),
+            direction: None,
+            observed_at_ms: self.status.observed_at_ms,
+            pivots: [None; 5],
+            point1: None,
+            point2: None,
+            point3: None,
+            invalidation_level: None,
+            target_level: None,
+            occurred_at_ms: None,
+            detected_at_ms: None,
+            confirmed_at_ms: None,
+            expiry_at_ms: None,
+        };
+        let Some(last_bar) = self.bars.back().filter(|bar| bar.closed) else {
+            return unavailable(if self.bars.is_empty() {
+                self.status.availability
+            } else {
+                Availability::DevelopingOnly
+            });
+        };
+        if self.status.availability != Availability::Available {
+            return unavailable(self.status.availability);
+        }
+        let swings: Vec<_> = self
+            .swings
+            .iter()
+            .filter(|s| !s.developing && s.confirmed_at_ms.is_some())
+            .collect();
+        if swings.len() < 5 {
+            return unavailable(Availability::WarmingUp);
+        }
+        let pivots = &swings[swings.len() - 5..];
+        if pivots.windows(2).any(|w| w[0].kind == w[1].kind) {
+            return Reversal3DriveAssessment {
+                result: ReversalResult::NoMatch,
+                direction: None,
+                pivots: [None; 5],
+                point1: None,
+                point2: None,
+                point3: None,
+                invalidation_level: None,
+                target_level: None,
+                occurred_at_ms: None,
+                detected_at_ms: None,
+                confirmed_at_ms: None,
+                expiry_at_ms: None,
+                ..unavailable(self.status.availability)
+            };
+        }
+        let bullish = pivots[0].kind == SwingKind::Low
+            && [pivots[0].price, pivots[2].price, pivots[4].price]
+                .windows(2)
+                .all(|w| w[1] < w[0])
+            && [pivots[1].price, pivots[3].price]
+                .windows(2)
+                .all(|w| w[1] < w[0]);
+        let bearish = pivots[0].kind == SwingKind::High
+            && [pivots[0].price, pivots[2].price, pivots[4].price]
+                .windows(2)
+                .all(|w| w[1] > w[0])
+            && [pivots[1].price, pivots[3].price]
+                .windows(2)
+                .all(|w| w[1] > w[0]);
+        if !bullish && !bearish {
+            return Reversal3DriveAssessment {
+                result: ReversalResult::NoMatch,
+                direction: None,
+                pivots: [None; 5],
+                point1: None,
+                point2: None,
+                point3: None,
+                invalidation_level: None,
+                target_level: None,
+                occurred_at_ms: None,
+                detected_at_ms: None,
+                confirmed_at_ms: None,
+                expiry_at_ms: None,
+                ..unavailable(self.status.availability)
+            };
+        }
+        let direction = if bullish {
+            ReversalDirection::Bullish
+        } else {
+            ReversalDirection::Bearish
+        };
+        let terminal = pivots[4].price;
+        let invalidated = if bullish {
+            last_bar.low < terminal
+        } else {
+            last_bar.high > terminal
+        };
+        let confirmed = if bullish {
+            last_bar.close > pivots[3].price
+        } else {
+            last_bar.close < pivots[3].price
+        };
+        let period = self.config.interval_ms.max(1);
+        let confirmed_at_ms = confirmed.then_some(last_bar.close_time_ms);
+        let expiry_at_ms = pivots[4]
+            .confirmed_at_ms
+            .map(|t| t.saturating_add(period.saturating_mul(20)));
+        let expired = expiry_at_ms.is_some_and(|t| last_bar.close_time_ms > t);
+        Reversal3DriveAssessment {
+            detector_id: REVERSAL_3DRIVE_DETECTOR_ID,
+            result: if invalidated || expired {
+                ReversalResult::NoMatch
+            } else {
+                ReversalResult::Match
+            },
+            direction: (!invalidated && !expired).then_some(direction),
+            observed_at_ms: self.status.last_closed_at_ms,
+            pivots: std::array::from_fn(|i| Some((pivots[i].occurrence_at_ms, pivots[i].price))),
+            point1: Some((pivots[0].occurrence_at_ms, pivots[0].price)),
+            point2: Some((pivots[2].occurrence_at_ms, pivots[2].price)),
+            point3: Some((pivots[4].occurrence_at_ms, pivots[4].price)),
+            invalidation_level: Some(terminal),
+            target_level: Some(pivots[3].price),
+            occurred_at_ms: Some(pivots[4].occurrence_at_ms),
+            detected_at_ms: Some(pivots[4].detected_at_ms),
+            confirmed_at_ms,
+            expiry_at_ms,
+        }
+    }
+
+    /// Bounded REV-QM:v1 variant: five alternating confirmed pivots. For a
+    /// bearish setup, HH/HL/HH/LL/LH is followed by a close strictly below the
+    /// break low; bullish is the exact mirror. Geometry is descriptive only.
+    fn current_reversal_qm_assessment(&self) -> Reversal3DriveAssessment {
+        let unavailable = |status| unavailable_reversal_qm(status, self.status.observed_at_ms);
+        let Some(last_bar) = self.bars.back().filter(|bar| bar.closed) else {
+            return unavailable(if self.bars.is_empty() {
+                self.status.availability
+            } else {
+                Availability::DevelopingOnly
+            });
+        };
+        if self.status.availability != Availability::Available {
+            return unavailable(self.status.availability);
+        }
+        let swings: Vec<_> = self
+            .swings
+            .iter()
+            .filter(|s| !s.developing && s.confirmed_at_ms.is_some())
+            .collect();
+        if swings.len() < 5 {
+            return unavailable(Availability::WarmingUp);
+        }
+        let pivots = &swings[swings.len() - 5..];
+        let bearish = pivots.windows(2).all(|w| w[0].kind != w[1].kind)
+            && pivots[0].kind == SwingKind::High
+            && pivots[2].price > pivots[0].price
+            && pivots[1].price > pivots[3].price
+            && pivots[4].price < pivots[2].price
+            && pivots[4].price > pivots[3].price;
+        let bullish = pivots.windows(2).all(|w| w[0].kind != w[1].kind)
+            && pivots[0].kind == SwingKind::Low
+            && pivots[2].price < pivots[0].price
+            && pivots[1].price < pivots[3].price
+            && pivots[4].price > pivots[2].price
+            && pivots[4].price < pivots[3].price;
+        if !bullish && !bearish {
+            return Reversal3DriveAssessment {
+                detector_id: REVERSAL_QM_DETECTOR_ID,
+                result: ReversalResult::NoMatch,
+                ..unavailable(self.status.availability)
+            };
+        }
+        let bullish = bullish;
+        let direction = if bullish {
+            ReversalDirection::Bullish
+        } else {
+            ReversalDirection::Bearish
+        };
+        let invalidation_level = pivots[4].price;
+        let invalidated = if bullish {
+            last_bar.low < invalidation_level
+        } else {
+            last_bar.high > invalidation_level
+        };
+        let confirmed = if bullish {
+            last_bar.close > pivots[3].price
+        } else {
+            last_bar.close < pivots[3].price
+        };
+        let period = self.config.interval_ms.max(1);
+        let expiry_at_ms = pivots[4]
+            .confirmed_at_ms
+            .map(|t| t.saturating_add(period.saturating_mul(20)));
+        let expired = expiry_at_ms.is_some_and(|t| last_bar.close_time_ms > t);
+        Reversal3DriveAssessment {
+            detector_id: REVERSAL_QM_DETECTOR_ID,
+            result: if invalidated || expired {
+                ReversalResult::NoMatch
+            } else {
+                ReversalResult::Match
+            },
+            direction: (!invalidated && !expired).then_some(direction),
+            observed_at_ms: self.status.last_closed_at_ms,
+            pivots: std::array::from_fn(|i| Some((pivots[i].occurrence_at_ms, pivots[i].price))),
+            point1: Some((pivots[0].occurrence_at_ms, pivots[0].price)),
+            point2: Some((pivots[2].occurrence_at_ms, pivots[2].price)),
+            point3: Some((pivots[4].occurrence_at_ms, pivots[4].price)),
+            invalidation_level: Some(invalidation_level),
+            target_level: Some(pivots[3].price),
+            occurred_at_ms: Some(pivots[4].occurrence_at_ms),
+            detected_at_ms: Some(pivots[4].detected_at_ms),
+            confirmed_at_ms: confirmed.then_some(last_bar.close_time_ms),
+            expiry_at_ms,
         }
     }
 
@@ -2345,6 +4562,1280 @@ mod tests {
                 .push_back(swing(SwingKind::High, SwingClass::LH, 104.0, 5));
         }
         model
+    }
+
+    #[test]
+    fn rev_3drive_uses_confirmed_mirrored_pivots_and_expires_causally() {
+        let m = reversal_3drive_fixture(true, 99.0, 94.0, 100.0, 359_999, true);
+        let a = m.current_reversal_3drive_assessment();
+        assert_eq!(a.detector_id, "REV-3DRIVE:v1");
+        assert_eq!(a.result, ReversalResult::Match);
+        assert_eq!(a.direction, Some(ReversalDirection::Bullish));
+        assert_eq!(a.pivots.len(), 5);
+        assert_eq!(a.point1, a.pivots[0]);
+        assert_eq!(a.point2, a.pivots[2]);
+        assert_eq!(a.point3, a.pivots[4]);
+        assert_eq!(a.invalidation_level, Some(86.0));
+        assert!(a.expiry_at_ms.is_some());
+        assert_eq!(a.confirmed_at_ms, Some(359_999));
+        let bearish = reversal_3drive_fixture(false, 101.0, 94.0, 106.0, 359_999, true)
+            .current_reversal_3drive_assessment();
+        assert_eq!(bearish.result, ReversalResult::Match);
+        assert_eq!(bearish.direction, Some(ReversalDirection::Bearish));
+        assert_eq!(bearish.confirmed_at_ms, Some(359_999));
+    }
+
+    fn reversal_3drive_fixture(
+        bullish: bool,
+        close: f64,
+        low: f64,
+        high: f64,
+        close_time_ms: u64,
+        closed: bool,
+    ) -> MarketStructureModel {
+        let mut m = model();
+        m.status.availability = Availability::Available;
+        m.status.observed_at_ms = Some(close_time_ms);
+        m.status.last_closed_at_ms = Some(close_time_ms);
+        let mut bar = candle_ohlc(5, close, high.max(close), low.min(close), close, closed);
+        bar.close_time_ms = close_time_ms;
+        m.bars.push_back(bar);
+        let pivots = if bullish {
+            [
+                (SwingKind::Low, 90.0),
+                (SwingKind::High, 100.0),
+                (SwingKind::Low, 88.0),
+                (SwingKind::High, 98.0),
+                (SwingKind::Low, 86.0),
+            ]
+        } else {
+            [
+                (SwingKind::High, 110.0),
+                (SwingKind::Low, 100.0),
+                (SwingKind::High, 112.0),
+                (SwingKind::Low, 102.0),
+                (SwingKind::High, 114.0),
+            ]
+        };
+        for (i, (kind, price)) in pivots.into_iter().enumerate() {
+            m.swings.push_back(swing(
+                kind,
+                SwingClass::Unclassified,
+                price,
+                i as u64 * 60_000,
+            ));
+        }
+        m
+    }
+
+    #[test]
+    fn rev_3drive_requires_strict_confirmation_and_respects_terminal_boundaries() {
+        let equal_confirmation = reversal_3drive_fixture(true, 98.0, 86.0, 99.0, 359_999, true)
+            .current_reversal_3drive_assessment();
+        assert_eq!(equal_confirmation.result, ReversalResult::Match);
+        assert_eq!(
+            equal_confirmation.direction,
+            Some(ReversalDirection::Bullish)
+        );
+        assert_eq!(equal_confirmation.confirmed_at_ms, None);
+        assert_eq!(equal_confirmation.point3, Some((240_000, 86.0)));
+
+        let invalidated = reversal_3drive_fixture(true, 98.0, 85.99, 99.0, 359_999, true)
+            .current_reversal_3drive_assessment();
+        assert_eq!(invalidated.result, ReversalResult::NoMatch);
+        assert_eq!(invalidated.direction, None);
+        assert_eq!(invalidated.invalidation_level, Some(86.0));
+    }
+
+    #[test]
+    fn rev_3drive_expires_after_bounded_window_and_requires_closed_input() {
+        let expired = reversal_3drive_fixture(true, 99.0, 94.0, 100.0, 1_500_001, true)
+            .current_reversal_3drive_assessment();
+        assert_eq!(expired.result, ReversalResult::NoMatch);
+        assert_eq!(expired.direction, None);
+        assert_eq!(expired.expiry_at_ms, Some(1_500_000));
+
+        let developing = reversal_3drive_fixture(true, 98.0, 94.0, 99.0, 359_999, false)
+            .current_reversal_3drive_assessment();
+        assert_eq!(
+            developing.result,
+            ReversalResult::Unavailable(Availability::DevelopingOnly)
+        );
+        assert_eq!(developing.direction, None);
+        assert_eq!(developing.pivots, [None; 5]);
+    }
+
+    fn reversal_qm_fixture(
+        bullish: bool,
+        close: f64,
+        low: f64,
+        high: f64,
+        close_time_ms: u64,
+        closed: bool,
+    ) -> MarketStructureModel {
+        let mut m = model();
+        m.status.availability = Availability::Available;
+        m.status.observed_at_ms = Some(close_time_ms);
+        m.status.last_closed_at_ms = Some(close_time_ms);
+        let mut bar = candle_ohlc(5, close, high.max(close), low.min(close), close, closed);
+        bar.close_time_ms = close_time_ms;
+        m.bars.push_back(bar);
+        let pivots = if bullish {
+            [
+                (SwingKind::Low, 90.0),
+                (SwingKind::High, 100.0),
+                (SwingKind::Low, 88.0),
+                (SwingKind::High, 101.0),
+                (SwingKind::Low, 92.0),
+            ]
+        } else {
+            [
+                (SwingKind::High, 110.0),
+                (SwingKind::Low, 100.0),
+                (SwingKind::High, 112.0),
+                (SwingKind::Low, 99.0),
+                (SwingKind::High, 108.0),
+            ]
+        };
+        for (i, (kind, price)) in pivots.into_iter().enumerate() {
+            m.swings.push_back(swing(
+                kind,
+                SwingClass::Unclassified,
+                price,
+                i as u64 * 60_000,
+            ));
+        }
+        m
+    }
+
+    #[test]
+    fn rev_qm_is_mirrored_causal_and_respects_confirmation_invalidation_expiry_and_replay() {
+        let mut bearish = reversal_qm_fixture(false, 98.0, 97.0, 107.0, 359_999, true);
+        bearish.record_snapshot();
+        let assessment = bearish.current_reversal_qm_assessment();
+        assert_eq!(assessment.detector_id, "REV-QM:v1");
+        assert_eq!(assessment.result, ReversalResult::Match);
+        assert_eq!(assessment.direction, Some(ReversalDirection::Bearish));
+        assert_eq!(assessment.pivots.len(), 5);
+        assert_eq!(assessment.confirmed_at_ms, Some(359_999));
+        assert_eq!(bearish.snapshot_at(359_999).reversal_qm, assessment);
+
+        let bullish = reversal_qm_fixture(true, 102.0, 93.0, 103.0, 359_999, true)
+            .current_reversal_qm_assessment();
+        assert_eq!(bullish.result, ReversalResult::Match);
+        assert_eq!(bullish.direction, Some(ReversalDirection::Bullish));
+        assert_eq!(bullish.confirmed_at_ms, Some(359_999));
+
+        let boundary = reversal_qm_fixture(false, 99.0, 97.0, 107.0, 359_999, true)
+            .current_reversal_qm_assessment();
+        assert_eq!(boundary.result, ReversalResult::Match);
+        assert_eq!(boundary.confirmed_at_ms, None);
+
+        let invalidated = reversal_qm_fixture(false, 98.0, 97.0, 108.01, 359_999, true)
+            .current_reversal_qm_assessment();
+        assert_eq!(invalidated.result, ReversalResult::NoMatch);
+        assert_eq!(invalidated.direction, None);
+
+        let expired = reversal_qm_fixture(false, 98.0, 97.0, 107.0, 1_500_001, true)
+            .current_reversal_qm_assessment();
+        assert_eq!(expired.result, ReversalResult::NoMatch);
+        assert_eq!(expired.expiry_at_ms, Some(1_500_000));
+
+        let mut unavailable = reversal_qm_fixture(false, 98.0, 97.0, 107.0, 359_999, true);
+        unavailable.status.availability = Availability::Gap;
+        assert_eq!(
+            unavailable.current_reversal_qm_assessment().result,
+            ReversalResult::Unavailable(Availability::Gap)
+        );
+    }
+
+    fn class_cup_fixture(
+        close: f64,
+        low: f64,
+        high: f64,
+        close_time_ms: u64,
+    ) -> MarketStructureModel {
+        let mut m = model();
+        m.status.availability = Availability::Available;
+        m.status.observed_at_ms = Some(close_time_ms);
+        m.status.last_closed_at_ms = Some(close_time_ms);
+        let mut bar = candle_ohlc(10, close, high.max(close), low.min(close), close, true);
+        bar.close_time_ms = close_time_ms;
+        m.bars.push_back(bar);
+        for (i, (kind, price)) in [
+            (SwingKind::Low, 80.0),
+            (SwingKind::High, 100.0),
+            (SwingKind::Low, 85.0),
+            (SwingKind::High, 90.0),
+            (SwingKind::Low, 80.0),
+            (SwingKind::High, 92.0),
+            (SwingKind::Low, 86.0),
+            (SwingKind::High, 100.0),
+            (SwingKind::Low, 92.0),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            m.swings.push_back(swing(
+                kind,
+                SwingClass::Unclassified,
+                price,
+                i as u64 * 60_000,
+            ));
+        }
+        m
+    }
+
+    #[test]
+    fn class_cup_develops_from_causal_rounded_pivots_and_confirms_on_strict_rim_close() {
+        let developing_model = class_cup_fixture(99.0, 94.0, 100.0, 659_999);
+        let developing = developing_model.current_class_cup_assessment();
+        assert_eq!(developing.detector_id, "CLASS-CUP:v1");
+        assert_eq!(developing.lifecycle, ClassCupLifecycle::Developing);
+        assert_eq!(developing.pivots.len(), 9);
+        assert_eq!(developing.rim_level, Some(100.0));
+        assert_eq!(developing.base_level, Some(80.0));
+        assert_eq!(developing.invalidation_level, Some(92.0));
+        assert_eq!(developing.target_level, Some(120.0));
+        assert_eq!(developing.occurred_at_ms, Some(480_000));
+        assert_eq!(developing.detected_at_ms, Some(540_000));
+        assert_eq!(developing.confirmed_at_ms, None);
+        assert_eq!(developing.pivot_detection_at_ms.len(), 9);
+        assert_eq!(developing.pivot_confirmation_at_ms.len(), 9);
+        assert!(
+            developing
+                .pivot_detection_at_ms
+                .iter()
+                .zip(developing.pivot_confirmation_at_ms.iter())
+                .all(|(detected, confirmed)| (*detected)
+                    .zip(*confirmed)
+                    .is_some_and(|(d, c)| d <= c))
+        );
+
+        let equal_rim =
+            class_cup_fixture(100.0, 94.0, 100.0, 659_999).current_class_cup_assessment();
+        assert_eq!(equal_rim.lifecycle, ClassCupLifecycle::Developing);
+        assert_eq!(equal_rim.confirmed_at_ms, None);
+
+        let confirmed =
+            class_cup_fixture(100.01, 94.0, 101.0, 659_999).current_class_cup_assessment();
+        assert_eq!(confirmed.lifecycle, ClassCupLifecycle::Confirmed);
+        assert_eq!(confirmed.confirmed_at_ms, Some(659_999));
+    }
+
+    #[test]
+    fn class_cup_rejects_bad_shape_and_tracks_invalidation_expiry_and_replay() {
+        let mut bad_advance = class_cup_fixture(99.0, 94.0, 100.0, 659_999);
+        bad_advance.swings[0].price = 99.0;
+        assert_eq!(
+            bad_advance.current_class_cup_assessment().lifecycle,
+            ClassCupLifecycle::NoMatch
+        );
+
+        let invalidated =
+            class_cup_fixture(99.0, 91.99, 100.0, 659_999).current_class_cup_assessment();
+        assert_eq!(invalidated.lifecycle, ClassCupLifecycle::Invalidated);
+        assert_eq!(invalidated.invalidation_level, Some(92.0));
+        assert_eq!(invalidated.invalidated_at_ms, Some(659_999));
+        assert_eq!(invalidated.expired_at_ms, None);
+
+        // Handle pivot confirmation is 540,000ms; expiry is exactly 30 intervals later.
+        let boundary_expiry =
+            class_cup_fixture(99.0, 94.0, 100.0, 2_340_000).current_class_cup_assessment();
+        assert_eq!(boundary_expiry.lifecycle, ClassCupLifecycle::Developing);
+        assert_eq!(boundary_expiry.expiry_at_ms, Some(2_340_000));
+        let expired =
+            class_cup_fixture(99.0, 94.0, 100.0, 2_340_001).current_class_cup_assessment();
+        assert_eq!(expired.lifecycle, ClassCupLifecycle::Expired);
+        assert_eq!(expired.expired_at_ms, Some(2_340_001));
+        assert_eq!(expired.invalidated_at_ms, None);
+
+        let mut replay = class_cup_fixture(99.0, 94.0, 100.0, 659_999);
+        let expected = replay.current_class_cup_assessment();
+        replay.record_snapshot();
+        assert_eq!(replay.snapshot_at(659_999).class_cup, expected);
+        assert_eq!(
+            replay.snapshot_at(659_998).class_cup.lifecycle,
+            ClassCupLifecycle::Unavailable(Availability::Restarted)
+        );
+        replay.status.observed_at_ms = Some(719_999);
+        replay.status.last_closed_at_ms = Some(719_999);
+        let latest = replay.bars.back_mut().unwrap();
+        latest.close = 101.0;
+        latest.high = 102.0;
+        latest.close_time_ms = 719_999;
+        replay.record_snapshot();
+        assert_eq!(
+            replay.snapshot_at(659_999).class_cup.lifecycle,
+            ClassCupLifecycle::Developing
+        );
+        assert_eq!(
+            replay.snapshot_at(719_999).class_cup.lifecycle,
+            ClassCupLifecycle::Confirmed
+        );
+    }
+
+    #[test]
+    fn class_cup_is_unavailable_without_confirmed_swings_or_on_stale_source() {
+        let mut warming = class_cup_fixture(99.0, 94.0, 100.0, 659_999);
+        warming.swings.pop_back();
+        assert_eq!(
+            warming.current_class_cup_assessment().lifecycle,
+            ClassCupLifecycle::Unavailable(Availability::WarmingUp)
+        );
+
+        let mut stale = class_cup_fixture(99.0, 94.0, 100.0, 659_999);
+        stale.status.availability = Availability::Stale;
+        assert_eq!(
+            stale.current_class_cup_assessment().lifecycle,
+            ClassCupLifecycle::Unavailable(Availability::Stale)
+        );
+    }
+
+    fn classical_reversal_fixture(
+        detector_id: &'static str,
+        bullish: bool,
+        close: f64,
+        low: f64,
+        high: f64,
+        close_time_ms: u64,
+    ) -> MarketStructureModel {
+        let mut m = model();
+        m.status.availability = Availability::Available;
+        m.status.observed_at_ms = Some(close_time_ms);
+        m.status.last_closed_at_ms = Some(close_time_ms);
+        let mut bar = candle_ohlc(5, close, high.max(close), low.min(close), close, true);
+        bar.close_time_ms = close_time_ms;
+        m.bars.push_back(bar);
+        let pivots: Vec<(SwingKind, f64)> = match (detector_id, bullish) {
+            (CLASS_DOUBLE_DETECTOR_ID, false) => vec![
+                (SwingKind::Low, 85.0),
+                (SwingKind::High, 100.0),
+                (SwingKind::Low, 94.0),
+                (SwingKind::High, 100.1),
+            ],
+            (CLASS_DOUBLE_DETECTOR_ID, true) => vec![
+                (SwingKind::High, 115.0),
+                (SwingKind::Low, 100.0),
+                (SwingKind::High, 106.0),
+                (SwingKind::Low, 99.9),
+            ],
+            (CLASS_HS_DETECTOR_ID, false) => vec![
+                (SwingKind::Low, 80.0),
+                (SwingKind::High, 110.0),
+                (SwingKind::Low, 100.0),
+                (SwingKind::High, 115.0),
+                (SwingKind::Low, 99.0),
+                (SwingKind::High, 110.0),
+            ],
+            (CLASS_HS_DETECTOR_ID, true) => vec![
+                (SwingKind::High, 120.0),
+                (SwingKind::Low, 90.0),
+                (SwingKind::High, 100.0),
+                (SwingKind::Low, 85.0),
+                (SwingKind::High, 101.0),
+                (SwingKind::Low, 90.0),
+            ],
+            (CLASS_TRIPLE_DETECTOR_ID, false) => vec![
+                (SwingKind::Low, 70.0),
+                (SwingKind::High, 100.0),
+                (SwingKind::Low, 90.0),
+                (SwingKind::High, 101.0),
+                (SwingKind::Low, 91.0),
+                (SwingKind::High, 100.5),
+            ],
+            (CLASS_TRIPLE_DETECTOR_ID, true) => vec![
+                (SwingKind::High, 130.0),
+                (SwingKind::Low, 100.0),
+                (SwingKind::High, 110.0),
+                (SwingKind::Low, 99.0),
+                (SwingKind::High, 109.0),
+                (SwingKind::Low, 100.5),
+            ],
+            _ => unreachable!(),
+        };
+        for (i, (kind, price)) in pivots.into_iter().enumerate() {
+            m.swings.push_back(swing(
+                kind,
+                SwingClass::Unclassified,
+                price,
+                i as u64 * 60_000,
+            ));
+        }
+        m
+    }
+
+    fn assess_classical_reversal(
+        model: &MarketStructureModel,
+        detector_id: &'static str,
+    ) -> ClassicalReversalAssessment {
+        model
+            .current_classical_reversal_assessment(detector_id, detector_id == CLASS_HS_DETECTOR_ID)
+    }
+
+    #[test]
+    fn class_double_has_mirrored_confirmed_geometry_and_strict_boundaries() {
+        let mut top =
+            classical_reversal_fixture(CLASS_DOUBLE_DETECTOR_ID, false, 93.0, 92.0, 96.0, 359_999);
+        top.record_snapshot();
+        let bearish = assess_classical_reversal(&top, CLASS_DOUBLE_DETECTOR_ID);
+        assert_eq!(bearish.detector_id, "CLASS-DOUBLE:v1");
+        assert_eq!(bearish.result, ReversalResult::Match);
+        assert_eq!(bearish.direction, Some(ReversalDirection::Bearish));
+        assert_eq!(bearish.pivots.len(), 4);
+        assert_eq!(bearish.pivot_detection_at_ms.len(), 4);
+        assert_eq!(bearish.pivot_confirmation_at_ms.len(), 4);
+        assert_eq!(bearish.invalidation_level, Some(100.1));
+        assert!(
+            bearish
+                .target_level
+                .is_some_and(|target| (target - 87.95).abs() < 1e-9)
+        );
+        assert_eq!(bearish.confirmed_at_ms, Some(359_999));
+        assert_eq!(top.snapshot_at(359_999).classical_reversals[0], bearish);
+
+        let bullish_model = classical_reversal_fixture(
+            CLASS_DOUBLE_DETECTOR_ID,
+            true,
+            107.0,
+            102.0,
+            108.0,
+            359_999,
+        );
+        let bullish = assess_classical_reversal(&bullish_model, CLASS_DOUBLE_DETECTOR_ID);
+        assert_eq!(bullish.result, ReversalResult::Match);
+        assert_eq!(bullish.direction, Some(ReversalDirection::Bullish));
+        assert_eq!(bullish.confirmed_at_ms, Some(359_999));
+
+        let equal_neckline =
+            classical_reversal_fixture(CLASS_DOUBLE_DETECTOR_ID, false, 94.0, 93.0, 98.0, 359_999);
+        let boundary = assess_classical_reversal(&equal_neckline, CLASS_DOUBLE_DETECTOR_ID);
+        assert_eq!(boundary.result, ReversalResult::Match);
+        assert_eq!(boundary.confirmed_at_ms, None);
+
+        let invalidated = classical_reversal_fixture(
+            CLASS_DOUBLE_DETECTOR_ID,
+            false,
+            98.0,
+            96.0,
+            100.11,
+            359_999,
+        );
+        let terminal = assess_classical_reversal(&invalidated, CLASS_DOUBLE_DETECTOR_ID);
+        assert_eq!(terminal.result, ReversalResult::NoMatch);
+        assert_eq!(terminal.invalidated_at_ms, Some(359_999));
+
+        let mut unequal_peaks =
+            classical_reversal_fixture(CLASS_DOUBLE_DETECTOR_ID, false, 96.0, 95.0, 99.0, 359_999);
+        unequal_peaks.swings[3].price = 104.0;
+        assert_eq!(
+            assess_classical_reversal(&unequal_peaks, CLASS_DOUBLE_DETECTOR_ID).result,
+            ReversalResult::NoMatch
+        );
+
+        let expired = classical_reversal_fixture(
+            CLASS_DOUBLE_DETECTOR_ID,
+            false,
+            96.0,
+            95.0,
+            99.0,
+            1_440_001,
+        );
+        let terminal = assess_classical_reversal(&expired, CLASS_DOUBLE_DETECTOR_ID);
+        assert_eq!(terminal.result, ReversalResult::NoMatch);
+        assert_eq!(terminal.expiry_at_ms, Some(1_440_000));
+        assert_eq!(terminal.expired_at_ms, Some(1_440_001));
+    }
+
+    #[test]
+    fn class_hs_has_mirrored_neckline_confirmation_and_geometry_boundaries() {
+        let mut bearish_model =
+            classical_reversal_fixture(CLASS_HS_DETECTOR_ID, false, 95.0, 94.0, 100.0, 419_999);
+        bearish_model.record_snapshot();
+        let bearish = assess_classical_reversal(&bearish_model, CLASS_HS_DETECTOR_ID);
+        assert_eq!(bearish.detector_id, "CLASS-HS:v1");
+        assert_eq!(bearish.result, ReversalResult::Match);
+        assert_eq!(bearish.direction, Some(ReversalDirection::Bearish));
+        assert_eq!(bearish.pivots.len(), 5);
+        assert_eq!(bearish.invalidation_level, Some(115.0));
+        assert_eq!(bearish.confirmed_at_ms, Some(419_999));
+        assert_eq!(
+            bearish_model.snapshot_at(419_999).classical_reversals[1],
+            bearish
+        );
+
+        let bullish_model =
+            classical_reversal_fixture(CLASS_HS_DETECTOR_ID, true, 105.0, 102.0, 107.0, 419_999);
+        let bullish = assess_classical_reversal(&bullish_model, CLASS_HS_DETECTOR_ID);
+        assert_eq!(bullish.result, ReversalResult::Match);
+        assert_eq!(bullish.direction, Some(ReversalDirection::Bullish));
+
+        // Strict neckline confirmation: equal close remains developing.
+        let equal_neckline =
+            classical_reversal_fixture(CLASS_HS_DETECTOR_ID, false, 97.5, 96.0, 99.0, 420_000);
+        let boundary = assess_classical_reversal(&equal_neckline, CLASS_HS_DETECTOR_ID);
+        assert_eq!(boundary.result, ReversalResult::Match);
+        assert_eq!(boundary.confirmed_at_ms, None);
+
+        let invalidated =
+            classical_reversal_fixture(CLASS_HS_DETECTOR_ID, false, 115.0, 113.5, 115.01, 419_999);
+        let terminal = assess_classical_reversal(&invalidated, CLASS_HS_DETECTOR_ID);
+        assert_eq!(terminal.result, ReversalResult::NoMatch);
+        assert_eq!(
+            terminal.invalidated_at_ms,
+            Some(419_999),
+            "assessment: {terminal:?}"
+        );
+
+        let mut wrong_geometry =
+            classical_reversal_fixture(CLASS_HS_DETECTOR_ID, false, 95.0, 94.0, 100.0, 419_999);
+        wrong_geometry.swings[2].price = 109.0;
+        assert_eq!(
+            assess_classical_reversal(&wrong_geometry, CLASS_HS_DETECTOR_ID).result,
+            ReversalResult::NoMatch
+        );
+
+        let expiry_boundary =
+            classical_reversal_fixture(CLASS_HS_DETECTOR_ID, false, 95.0, 94.0, 100.0, 1_560_000);
+        assert_eq!(
+            assess_classical_reversal(&expiry_boundary, CLASS_HS_DETECTOR_ID).result,
+            ReversalResult::Match
+        );
+        let expired =
+            classical_reversal_fixture(CLASS_HS_DETECTOR_ID, false, 95.0, 94.0, 100.0, 1_560_001);
+        let terminal = assess_classical_reversal(&expired, CLASS_HS_DETECTOR_ID);
+        assert_eq!(terminal.result, ReversalResult::NoMatch);
+        assert_eq!(terminal.expired_at_ms, Some(1_560_001));
+    }
+
+    #[test]
+    fn class_triple_is_mirrored_causal_bounded_and_restart_replayable() {
+        let mut top =
+            classical_reversal_fixture(CLASS_TRIPLE_DETECTOR_ID, false, 89.0, 88.0, 94.0, 419_999);
+        top.record_snapshot();
+        let bearish = top.current_class_triple_assessment();
+        assert_eq!(bearish.detector_id, "CLASS-TRIPLE:v1");
+        assert_eq!(bearish.result, ReversalResult::Match);
+        assert_eq!(bearish.direction, Some(ReversalDirection::Bearish));
+        assert_eq!(bearish.pivots.len(), 6);
+        assert_eq!(bearish.occurred_at_ms, Some(0));
+        assert_eq!(bearish.invalidation_anchor_index, Some(3));
+        assert_eq!(bearish.invalidation_level, Some(101.0));
+        assert!(bearish.target_level.is_some_and(|target| target < 90.0));
+        assert_eq!(bearish.confirmed_at_ms, Some(419_999));
+        assert_eq!(top.snapshot_at(419_999).classical_reversals[2], bearish);
+
+        let bottom = classical_reversal_fixture(
+            CLASS_TRIPLE_DETECTOR_ID,
+            true,
+            111.0,
+            106.0,
+            112.0,
+            419_999,
+        );
+        let bullish = bottom.current_class_triple_assessment();
+        assert_eq!(bullish.result, ReversalResult::Match);
+        assert_eq!(bullish.direction, Some(ReversalDirection::Bullish));
+        assert_eq!(bullish.invalidation_anchor_index, Some(3));
+        assert_eq!(bullish.invalidation_level, Some(99.0));
+        assert!(bullish.target_level.is_some_and(|target| target > 110.0));
+
+        let equal_neckline =
+            classical_reversal_fixture(CLASS_TRIPLE_DETECTOR_ID, false, 92.5, 91.0, 95.0, 420_000);
+        assert_eq!(
+            equal_neckline
+                .current_class_triple_assessment()
+                .confirmed_at_ms,
+            None
+        );
+
+        let mut too_short =
+            classical_reversal_fixture(CLASS_TRIPLE_DETECTOR_ID, false, 89.0, 88.0, 94.0, 419_999);
+        too_short.swings[4].occurrence_at_ms = 181_000;
+        assert_eq!(
+            too_short.current_class_triple_assessment().result,
+            ReversalResult::NoMatch
+        );
+        let mut unequal_extreme =
+            classical_reversal_fixture(CLASS_TRIPLE_DETECTOR_ID, false, 89.0, 88.0, 94.0, 419_999);
+        unequal_extreme.swings[5].price = 103.0;
+        assert_eq!(
+            unequal_extreme.current_class_triple_assessment().result,
+            ReversalResult::NoMatch
+        );
+        let invalidated = classical_reversal_fixture(
+            CLASS_TRIPLE_DETECTOR_ID,
+            false,
+            100.0,
+            95.0,
+            101.01,
+            419_999,
+        )
+        .current_class_triple_assessment();
+        assert_eq!(invalidated.result, ReversalResult::NoMatch);
+        assert_eq!(invalidated.invalidated_at_ms, Some(419_999));
+
+        let mut future_pivot =
+            classical_reversal_fixture(CLASS_TRIPLE_DETECTOR_ID, false, 89.0, 88.0, 94.0, 359_999);
+        assert_eq!(
+            future_pivot.current_class_triple_assessment().result,
+            ReversalResult::Unavailable(Availability::WarmingUp)
+        );
+
+        let mut stale =
+            classical_reversal_fixture(CLASS_TRIPLE_DETECTOR_ID, false, 89.0, 88.0, 94.0, 419_999);
+        stale.status.availability = Availability::Stale;
+        assert_eq!(
+            stale.current_class_triple_assessment().result,
+            ReversalResult::Unavailable(Availability::Stale)
+        );
+        let mut gapped =
+            classical_reversal_fixture(CLASS_TRIPLE_DETECTOR_ID, false, 89.0, 88.0, 94.0, 419_999);
+        gapped.status.availability = Availability::Gap;
+        assert_eq!(
+            gapped.current_class_triple_assessment().result,
+            ReversalResult::Unavailable(Availability::Gap)
+        );
+
+        let mut gap = classical_reversal_fixture(
+            CLASS_TRIPLE_DETECTOR_ID,
+            false,
+            89.0,
+            88.0,
+            94.0,
+            6_619_999,
+        );
+        gap.swings[5].occurrence_at_ms = 6_200_000;
+        gap.swings[5].detected_at_ms = 6_260_000;
+        gap.swings[5].confirmed_at_ms = Some(6_260_000);
+        assert_eq!(
+            gap.current_class_triple_assessment().result,
+            ReversalResult::NoMatch
+        );
+
+        let expired = classical_reversal_fixture(
+            CLASS_TRIPLE_DETECTOR_ID,
+            false,
+            89.0,
+            88.0,
+            94.0,
+            1_560_001,
+        )
+        .current_class_triple_assessment();
+        let expiry_boundary = classical_reversal_fixture(
+            CLASS_TRIPLE_DETECTOR_ID,
+            false,
+            89.0,
+            88.0,
+            94.0,
+            1_560_000,
+        )
+        .current_class_triple_assessment();
+        assert_eq!(expiry_boundary.expiry_at_ms, Some(1_560_000));
+        assert_eq!(expiry_boundary.expired_at_ms, None);
+        assert_eq!(expired.result, ReversalResult::NoMatch);
+        assert_eq!(expired.expired_at_ms, Some(1_560_001));
+
+        let mut replay = top;
+        replay.record_snapshot();
+        assert_eq!(replay.snapshot_at(419_999).classical_reversals[2], bearish);
+        assert_eq!(
+            replay.snapshot_at(419_998).classical_reversals[2].result,
+            ReversalResult::Unavailable(Availability::Restarted)
+        );
+    }
+
+    fn classical_triangle_fixture(
+        detector_id: &'static str,
+        observed_at_ms: u64,
+        close: f64,
+    ) -> MarketStructureModel {
+        let mut model = model();
+        model.status.availability = Availability::Available;
+        model.status.observed_at_ms = Some(observed_at_ms);
+        model.status.last_closed_at_ms = Some(observed_at_ms);
+        for i in 0..10 {
+            model
+                .bars
+                .push_back(candle_ohlc(i, close, close + 1.0, close - 1.0, close, true));
+        }
+        let (upper_end, lower_end) = match detector_id {
+            CLASS_ASCENDING_TRIANGLE_DETECTOR_ID => (110.0, 98.0),
+            CLASS_DESCENDING_TRIANGLE_DETECTOR_ID => (107.0, 95.0),
+            CLASS_SYMMETRIC_TRIANGLE_DETECTOR_ID => (108.0, 97.0),
+            CLASS_RISING_WEDGE_DETECTOR_ID => (112.0, 99.0),
+            CLASS_FALLING_WEDGE_DETECTOR_ID => (105.5, 93.0),
+            _ => panic!("unsupported converging-pattern fixture ID: {detector_id}"),
+        };
+        let pivots = [
+            (SwingKind::High, 120_000, 110.0),
+            (SwingKind::Low, 240_000, 95.0),
+            (SwingKind::High, 360_000, upper_end),
+            (SwingKind::Low, 480_000, lower_end),
+        ];
+        for (kind, at, price) in pivots {
+            model
+                .swings
+                .push_back(swing(kind, SwingClass::Unclassified, price, at));
+        }
+        model.trendlines.push_back(Trendline {
+            from: (120_000, 110.0),
+            to: (360_000, upper_end),
+            kind: SwingKind::High,
+            confirmed_at_ms: 420_000,
+        });
+        model.trendlines.push_back(Trendline {
+            from: (240_000, 95.0),
+            to: (480_000, lower_end),
+            kind: SwingKind::Low,
+            confirmed_at_ms: 540_000,
+        });
+        model
+    }
+
+    fn append_triangle_bar(model: &mut MarketStructureModel, at_ms: u64, close: f64) {
+        model.bars.push_back(Candle {
+            open_time_ms: at_ms.saturating_sub(59_999),
+            close_time_ms: at_ms,
+            open: close,
+            high: close + 1.0,
+            low: close - 1.0,
+            close,
+            volume: 1.0,
+            signed_flow: None,
+            closed: true,
+        });
+        model.status.availability = Availability::Available;
+        model.status.observed_at_ms = Some(at_ms);
+        model.status.last_closed_at_ms = Some(at_ms);
+    }
+
+    fn triangle_assessment(
+        model: &MarketStructureModel,
+        detector_id: &'static str,
+    ) -> ClassicalReversalAssessment {
+        model
+            .current_classical_reversal_assessments()
+            .into_iter()
+            .find(|assessment| assessment.detector_id == detector_id)
+            .expect("the versioned triangle assessment is always present")
+    }
+
+    fn classical_channel_fixture(
+        rising: bool,
+        observed_at_ms: u64,
+        close: f64,
+    ) -> MarketStructureModel {
+        let mut model = model();
+        model.status.availability = Availability::Available;
+        model.status.observed_at_ms = Some(observed_at_ms);
+        model.status.last_closed_at_ms = Some(observed_at_ms);
+        for i in 0..8 {
+            model
+                .bars
+                .push_back(candle_ohlc(i, 100.0, 101.0, 99.0, 100.0, true));
+        }
+        model.bars.push_back(Candle {
+            open_time_ms: observed_at_ms.saturating_sub(59_999),
+            close_time_ms: observed_at_ms,
+            open: close,
+            high: close + 1.0,
+            low: close - 1.0,
+            close,
+            volume: 1.0,
+            signed_flow: None,
+            closed: true,
+        });
+        let (highs, lows) = if rising {
+            (
+                [(120_000, 110.0), (360_000, 112.0)],
+                [(240_000, 100.0), (480_000, 102.0)],
+            )
+        } else {
+            (
+                [(120_000, 112.0), (360_000, 110.0)],
+                [(240_000, 102.0), (480_000, 100.0)],
+            )
+        };
+        for (at, price) in highs {
+            model
+                .swings
+                .push_back(swing(SwingKind::High, SwingClass::Unclassified, price, at));
+        }
+        for (at, price) in lows {
+            model
+                .swings
+                .push_back(swing(SwingKind::Low, SwingClass::Unclassified, price, at));
+        }
+        let (upper, lower) = if rising {
+            (112.0, 102.0)
+        } else {
+            (110.0, 100.0)
+        };
+        model.channels.push_back(Channel {
+            upper: Trendline {
+                from: (120_000, if rising { 110.0 } else { 112.0 }),
+                to: (360_000, upper),
+                kind: SwingKind::High,
+                confirmed_at_ms: 540_000,
+            },
+            lower: Trendline {
+                from: (240_000, if rising { 100.0 } else { 102.0 }),
+                to: (480_000, lower),
+                kind: SwingKind::Low,
+                confirmed_at_ms: 540_000,
+            },
+            confirmed_at_ms: 540_000,
+        });
+        model
+    }
+
+    #[test]
+    fn class_channel_reuses_confirmed_lines_and_enforces_parallel_boundary_lifecycle() {
+        let rising = classical_channel_fixture(true, 599_999, 108.0);
+        let assessed = rising.current_class_channel_assessment();
+        assert_eq!(assessed.detector_id, "CLASS-CHANNEL:v1");
+        assert_eq!(assessed.result, ReversalResult::Match);
+        assert_eq!(assessed.direction, Some(ReversalDirection::Bullish));
+        assert_eq!(assessed.pivots.len(), 4);
+        assert_eq!(assessed.pivot_detection_at_ms.len(), 4);
+        assert_eq!(assessed.pivot_confirmation_at_ms.len(), 4);
+        assert_eq!(assessed.confirmed_at_ms, Some(540_000));
+        assert_eq!(assessed.expiry_at_ms, Some(1_740_000));
+
+        let falling = classical_channel_fixture(false, 599_999, 104.0);
+        let assessed = falling.current_class_channel_assessment();
+        assert_eq!(assessed.result, ReversalResult::Match);
+        assert_eq!(assessed.direction, Some(ReversalDirection::Bearish));
+
+        // A close exactly on the projected edge is not a strict invalidation.
+        let upper_edge = 110.0 + (2.0 / 240_000.0) * 479_999.0;
+        let edge_model = classical_channel_fixture(true, 599_999, upper_edge);
+        assert_eq!(
+            edge_model
+                .current_class_channel_assessment()
+                .invalidated_at_ms,
+            None
+        );
+        let outside = classical_channel_fixture(true, 599_999, upper_edge + 0.01);
+        let invalidated = outside.current_class_channel_assessment();
+        assert_eq!(invalidated.result, ReversalResult::NoMatch);
+        assert_eq!(invalidated.invalidated_at_ms, Some(599_999));
+
+        let expiry_edge = classical_channel_fixture(true, 1_740_000, 119.0);
+        assert_eq!(
+            expiry_edge.current_class_channel_assessment().result,
+            ReversalResult::Match
+        );
+        let expired = classical_channel_fixture(true, 1_740_001, 119.0);
+        assert_eq!(
+            expired.current_class_channel_assessment().expired_at_ms,
+            Some(1_740_001)
+        );
+
+        let mut non_parallel = rising;
+        non_parallel.channels.back_mut().unwrap().upper.to.1 = 114.0;
+        assert_eq!(
+            non_parallel.current_class_channel_assessment().result,
+            ReversalResult::NoMatch
+        );
+    }
+
+    fn classical_rectangle_fixture(
+        closes: &[f64],
+        last_close_at_ms: Option<u64>,
+    ) -> MarketStructureModel {
+        let mut model = model();
+        model.status.availability = Availability::Available;
+        let base_bars = 17usize;
+        for i in 0..base_bars {
+            model
+                .bars
+                .push_back(candle_ohlc(i as u64, 100.0, 101.0, 99.0, 100.0, true));
+        }
+        for (offset, close) in closes.iter().copied().enumerate() {
+            let index = base_bars as u64 + offset as u64;
+            let mut bar = candle_ohlc(index, 100.0, close.max(101.0), close.min(99.0), close, true);
+            if last_close_at_ms.is_some() && offset + 1 == closes.len() {
+                bar.close_time_ms = last_close_at_ms.unwrap();
+            }
+            model.bars.push_back(bar);
+        }
+        let last_closed_at_ms = model.bars.back().unwrap().close_time_ms;
+        model.status.observed_at_ms = Some(last_closed_at_ms);
+        model.status.last_closed_at_ms = Some(last_closed_at_ms);
+        for (kind, price, at) in [
+            (SwingKind::High, 110.0, 119_999),
+            (SwingKind::Low, 100.0, 359_999),
+            (SwingKind::High, 110.0, 719_999),
+            (SwingKind::Low, 100.0, 959_999),
+        ] {
+            model
+                .swings
+                .push_back(swing(kind, SwingClass::Unclassified, price, at));
+        }
+        model.channels.push_back(Channel {
+            upper: Trendline {
+                from: (119_999, 110.0),
+                to: (719_999, 110.0),
+                kind: SwingKind::High,
+                confirmed_at_ms: 1_019_999,
+            },
+            lower: Trendline {
+                from: (359_999, 100.0),
+                to: (959_999, 100.0),
+                kind: SwingKind::Low,
+                confirmed_at_ms: 1_019_999,
+            },
+            confirmed_at_ms: 1_019_999,
+        });
+        model
+    }
+
+    #[test]
+    fn class_rectangle_requires_separated_interactions_and_projects_mirrored_breakout_lifecycle() {
+        let developing = classical_rectangle_fixture(&[], None);
+        let forming = developing.current_class_rectangle_assessment();
+        assert_eq!(forming.result, ReversalResult::Match);
+        assert_eq!(
+            forming.direction, None,
+            "a developing range has no directional bias"
+        );
+        assert_eq!(
+            forming.pivots,
+            vec![
+                (119_999, 110.0),
+                (359_999, 100.0),
+                (719_999, 110.0),
+                (959_999, 100.0),
+            ]
+        );
+        assert_eq!(forming.confirmed_at_ms, None);
+        assert_eq!(forming.expiry_at_ms, Some(2_219_999));
+
+        let boundary =
+            classical_rectangle_fixture(&[110.0], None).current_class_rectangle_assessment();
+        assert_eq!(boundary.result, ReversalResult::Match);
+        assert_eq!(
+            boundary.direction, None,
+            "a close on the edge is not a strict breakout"
+        );
+
+        let bullish =
+            classical_rectangle_fixture(&[111.0], None).current_class_rectangle_assessment();
+        assert_eq!(bullish.result, ReversalResult::Match);
+        assert_eq!(bullish.direction, Some(ReversalDirection::Bullish));
+        assert_eq!(bullish.confirmed_at_ms, Some(1_079_999));
+        assert_eq!(bullish.invalidation_level, Some(100.0));
+        assert_eq!(bullish.invalidation_anchor_index, Some(3));
+        assert_eq!(bullish.target_level, Some(120.0));
+
+        let bearish =
+            classical_rectangle_fixture(&[99.0], None).current_class_rectangle_assessment();
+        assert_eq!(bearish.result, ReversalResult::Match);
+        assert_eq!(bearish.direction, Some(ReversalDirection::Bearish));
+        assert_eq!(bearish.target_level, Some(90.0));
+
+        let reclaimed =
+            classical_rectangle_fixture(&[111.0, 100.0], None).current_class_rectangle_assessment();
+        assert_eq!(reclaimed.result, ReversalResult::NoMatch);
+        assert_eq!(reclaimed.invalidated_at_ms, Some(1_139_999));
+
+        let at_expiry = classical_rectangle_fixture(&[100.0], Some(2_219_999))
+            .current_class_rectangle_assessment();
+        assert_eq!(at_expiry.result, ReversalResult::Match);
+        assert_eq!(at_expiry.expired_at_ms, None);
+        let after_expiry = classical_rectangle_fixture(&[100.0], Some(2_220_000))
+            .current_class_rectangle_assessment();
+        assert_eq!(after_expiry.result, ReversalResult::NoMatch);
+        assert_eq!(after_expiry.expired_at_ms, Some(2_220_000));
+
+        let mut unclosed = classical_rectangle_fixture(&[], None);
+        unclosed.bars.back_mut().unwrap().closed = false;
+        assert_eq!(
+            unclosed.current_class_rectangle_assessment().result,
+            ReversalResult::Unavailable(Availability::DevelopingOnly)
+        );
+
+        let mut too_narrow = classical_rectangle_fixture(&[], None);
+        too_narrow.channels.back_mut().unwrap().upper.from.1 = 100.5;
+        too_narrow.channels.back_mut().unwrap().upper.to.1 = 100.5;
+        for swing in too_narrow
+            .swings
+            .iter_mut()
+            .filter(|swing| swing.kind == SwingKind::High)
+        {
+            swing.price = 100.5;
+        }
+        assert_eq!(
+            too_narrow.current_class_rectangle_assessment().result,
+            ReversalResult::NoMatch,
+            "ranges below the minimum ATR width are rejected"
+        );
+
+        let mut unavailable = classical_rectangle_fixture(&[], None);
+        unavailable.status.availability = Availability::Stale;
+        assert_eq!(
+            unavailable.current_class_rectangle_assessment().result,
+            ReversalResult::Unavailable(Availability::Stale)
+        );
+    }
+
+    #[test]
+    fn classical_triangle_variants_reuse_confirmed_lines_and_withhold_direction_before_breakout() {
+        for detector_id in [
+            CLASS_ASCENDING_TRIANGLE_DETECTOR_ID,
+            CLASS_DESCENDING_TRIANGLE_DETECTOR_ID,
+            CLASS_SYMMETRIC_TRIANGLE_DETECTOR_ID,
+            CLASS_RISING_WEDGE_DETECTOR_ID,
+            CLASS_FALLING_WEDGE_DETECTOR_ID,
+        ] {
+            // The falling wedge's upper boundary is below 103 at this observation;
+            // keep the fixture inside the formation until the explicit breakout.
+            let close = if detector_id == CLASS_FALLING_WEDGE_DETECTOR_ID {
+                97.0
+            } else {
+                103.0
+            };
+            let model = classical_triangle_fixture(detector_id, 599_999, close);
+            let assessed = triangle_assessment(&model, detector_id);
+            assert_eq!(assessed.result, ReversalResult::Match, "{detector_id}");
+            assert_eq!(
+                assessed.direction, None,
+                "pre-break direction: {detector_id}"
+            );
+            assert_eq!(assessed.confirmed_at_ms, None, "{detector_id}");
+            assert_eq!(assessed.pivots.len(), 4, "{detector_id}");
+            assert_eq!(assessed.pivot_detection_at_ms.len(), 4, "{detector_id}");
+            assert_eq!(assessed.pivot_confirmation_at_ms.len(), 4, "{detector_id}");
+            assert_eq!(assessed.occurred_at_ms, Some(120_000), "{detector_id}");
+            assert_eq!(assessed.detected_at_ms, Some(540_000), "{detector_id}");
+            assert_eq!(assessed.expiry_at_ms, Some(1_140_000), "{detector_id}");
+        }
+
+        let wrong_variant =
+            classical_triangle_fixture(CLASS_DESCENDING_TRIANGLE_DETECTOR_ID, 599_999, 103.0);
+        assert_eq!(
+            triangle_assessment(&wrong_variant, CLASS_ASCENDING_TRIANGLE_DETECTOR_ID).result,
+            ReversalResult::NoMatch
+        );
+
+        let mut stale =
+            classical_triangle_fixture(CLASS_ASCENDING_TRIANGLE_DETECTOR_ID, 599_999, 103.0);
+        stale.status.availability = Availability::Stale;
+        assert_eq!(
+            triangle_assessment(&stale, CLASS_ASCENDING_TRIANGLE_DETECTOR_ID).result,
+            ReversalResult::Unavailable(Availability::Stale)
+        );
+    }
+
+    #[test]
+    fn classical_wedges_reuse_confirmed_lines_and_require_strict_causal_breakout() {
+        for detector_id in [
+            CLASS_RISING_WEDGE_DETECTOR_ID,
+            CLASS_FALLING_WEDGE_DETECTOR_ID,
+        ] {
+            // Falling-wedge upper boundary projects below 103 here; 97 is inside
+            // the converging boundaries and therefore is genuinely pre-breakout.
+            let close = if detector_id == CLASS_FALLING_WEDGE_DETECTOR_ID {
+                97.0
+            } else {
+                103.0
+            };
+            let mut model = classical_triangle_fixture(detector_id, 599_999, close);
+            model.record_snapshot();
+            let developing = triangle_assessment(&model, detector_id);
+            assert_eq!(developing.result, ReversalResult::Match, "{detector_id}");
+            assert_eq!(developing.direction, None, "{detector_id}");
+            assert_eq!(developing.confirmed_at_ms, None, "{detector_id}");
+            assert_eq!(developing.pivots.len(), 4, "{detector_id}");
+            assert_eq!(
+                model
+                    .snapshot_at(599_999)
+                    .classical_reversals
+                    .iter()
+                    .find(|assessment| assessment.detector_id == detector_id),
+                Some(&developing)
+            );
+        }
+
+        // Same-sign parallel boundaries are a channel, not either wedge.
+        let mut parallel =
+            classical_triangle_fixture(CLASS_RISING_WEDGE_DETECTOR_ID, 599_999, 103.0);
+        parallel.trendlines[0].to.1 = 114.0;
+        parallel.swings[2].price = 114.0;
+        assert_eq!(
+            triangle_assessment(&parallel, CLASS_RISING_WEDGE_DETECTOR_ID).result,
+            ReversalResult::NoMatch
+        );
+
+        // A converging triangle has opposite-sign slopes and cannot be relabelled as a wedge.
+        let triangle =
+            classical_triangle_fixture(CLASS_SYMMETRIC_TRIANGLE_DETECTOR_ID, 599_999, 103.0);
+        assert_eq!(
+            triangle_assessment(&triangle, CLASS_RISING_WEDGE_DETECTOR_ID).result,
+            ReversalResult::NoMatch
+        );
+        assert_eq!(
+            triangle_assessment(&triangle, CLASS_FALLING_WEDGE_DETECTOR_ID).result,
+            ReversalResult::NoMatch
+        );
+
+        let mut stale = classical_triangle_fixture(CLASS_RISING_WEDGE_DETECTOR_ID, 599_999, 103.0);
+        stale.status.availability = Availability::Stale;
+        assert_eq!(
+            triangle_assessment(&stale, CLASS_RISING_WEDGE_DETECTOR_ID).result,
+            ReversalResult::Unavailable(Availability::Stale)
+        );
+
+        let mut expired =
+            classical_triangle_fixture(CLASS_FALLING_WEDGE_DETECTOR_ID, 1_140_001, 97.0);
+        append_triangle_bar(&mut expired, 1_140_001, 89.0);
+        assert_eq!(
+            triangle_assessment(&expired, CLASS_FALLING_WEDGE_DETECTOR_ID).expired_at_ms,
+            Some(1_140_001)
+        );
+
+        let mut rising = classical_triangle_fixture(CLASS_RISING_WEDGE_DETECTOR_ID, 599_999, 103.0);
+        rising.record_snapshot();
+        let prior = triangle_assessment(&rising, CLASS_RISING_WEDGE_DETECTOR_ID);
+        let upper_boundary = 110.0 + (2.0 / 240_000.0) * 539_999.0;
+        append_triangle_bar(&mut rising, 659_999, upper_boundary);
+        let boundary = triangle_assessment(&rising, CLASS_RISING_WEDGE_DETECTOR_ID);
+        assert_eq!(boundary.result, ReversalResult::Match);
+        assert_eq!(
+            boundary.direction, None,
+            "equality with projected boundary is not confirmation"
+        );
+
+        append_triangle_bar(&mut rising, 719_999, 115.01);
+        let breakout = triangle_assessment(&rising, CLASS_RISING_WEDGE_DETECTOR_ID);
+        assert_eq!(breakout.detector_id, "CLASS-RISING-WEDGE:v1");
+        assert_eq!(breakout.result, ReversalResult::Match);
+        assert_eq!(breakout.direction, Some(ReversalDirection::Bullish));
+        assert_eq!(breakout.confirmed_at_ms, Some(719_999));
+        assert_eq!(
+            rising
+                .snapshot_at(599_999)
+                .classical_reversals
+                .iter()
+                .find(|assessment| assessment.detector_id == CLASS_RISING_WEDGE_DETECTOR_ID),
+            Some(&prior)
+        );
+
+        append_triangle_bar(&mut rising, 779_999, 90.0);
+        let failed = triangle_assessment(&rising, CLASS_RISING_WEDGE_DETECTOR_ID);
+        assert_eq!(failed.result, ReversalResult::NoMatch);
+        assert_eq!(failed.invalidated_at_ms, Some(779_999));
+        assert_eq!(failed.direction, None);
+
+        let mut falling =
+            classical_triangle_fixture(CLASS_FALLING_WEDGE_DETECTOR_ID, 599_999, 97.0);
+        append_triangle_bar(&mut falling, 659_999, 91.49);
+        let bearish = triangle_assessment(&falling, CLASS_FALLING_WEDGE_DETECTOR_ID);
+        assert_eq!(bearish.direction, Some(ReversalDirection::Bearish));
+        assert_eq!(bearish.confirmed_at_ms, Some(659_999));
+    }
+
+    #[test]
+    fn classical_triangle_breakout_is_strict_mirrored_and_failed_breakout_invalidates() {
+        let mut edge =
+            classical_triangle_fixture(CLASS_ASCENDING_TRIANGLE_DETECTOR_ID, 599_999, 103.0);
+        // The upper boundary is exactly flat at 110; equality is not a break.
+        append_triangle_bar(&mut edge, 659_999, 110.0);
+        let boundary = triangle_assessment(&edge, CLASS_ASCENDING_TRIANGLE_DETECTOR_ID);
+        assert_eq!(boundary.result, ReversalResult::Match);
+        assert_eq!(boundary.confirmed_at_ms, None);
+        assert_eq!(boundary.direction, None);
+
+        let mut upward =
+            classical_triangle_fixture(CLASS_ASCENDING_TRIANGLE_DETECTOR_ID, 599_999, 103.0);
+        append_triangle_bar(&mut upward, 659_999, 110.01);
+        let confirmed = triangle_assessment(&upward, CLASS_ASCENDING_TRIANGLE_DETECTOR_ID);
+        assert_eq!(confirmed.result, ReversalResult::Match);
+        assert_eq!(confirmed.confirmed_at_ms, Some(659_999));
+        assert_eq!(confirmed.direction, Some(ReversalDirection::Bullish));
+        assert!(confirmed.target_level.is_some_and(|target| target > 110.0));
+        assert!(confirmed.invalidation_level.is_some());
+
+        let mut downward =
+            classical_triangle_fixture(CLASS_SYMMETRIC_TRIANGLE_DETECTOR_ID, 599_999, 103.0);
+        append_triangle_bar(&mut downward, 659_999, 97.0);
+        let mirrored = triangle_assessment(&downward, CLASS_SYMMETRIC_TRIANGLE_DETECTOR_ID);
+        assert_eq!(mirrored.result, ReversalResult::Match);
+        assert_eq!(mirrored.confirmed_at_ms, Some(659_999));
+        assert_eq!(mirrored.direction, Some(ReversalDirection::Bearish));
+        assert!(mirrored.target_level.is_some_and(|target| target < 98.0));
+
+        let mut failed =
+            classical_triangle_fixture(CLASS_ASCENDING_TRIANGLE_DETECTOR_ID, 599_999, 103.0);
+        append_triangle_bar(&mut failed, 659_999, 110.01);
+        append_triangle_bar(&mut failed, 719_999, 90.0);
+        let terminal = triangle_assessment(&failed, CLASS_ASCENDING_TRIANGLE_DETECTOR_ID);
+        assert_eq!(terminal.result, ReversalResult::NoMatch);
+        assert_eq!(terminal.confirmed_at_ms, Some(659_999));
+        assert_eq!(terminal.invalidated_at_ms, Some(719_999));
+        assert_eq!(terminal.direction, None);
+    }
+
+    #[test]
+    fn classical_triangle_width_shape_expiry_and_asof_replay_are_bounded() {
+        let mut non_convergent =
+            classical_triangle_fixture(CLASS_ASCENDING_TRIANGLE_DETECTOR_ID, 599_999, 103.0);
+        non_convergent.trendlines[0].to.1 = 111.0;
+        non_convergent.swings[2].price = 111.0;
+        assert_eq!(
+            triangle_assessment(&non_convergent, CLASS_ASCENDING_TRIANGLE_DETECTOR_ID).result,
+            ReversalResult::NoMatch
+        );
+
+        let mut expiry_boundary =
+            classical_triangle_fixture(CLASS_ASCENDING_TRIANGLE_DETECTOR_ID, 599_999, 103.0);
+        // Keep the post-confirmation bars inside the projected channel so this
+        // checks formation expiry rather than starting breakout expiry.
+        append_triangle_bar(&mut expiry_boundary, 1_140_000, 108.0);
+        assert_eq!(
+            triangle_assessment(&expiry_boundary, CLASS_ASCENDING_TRIANGLE_DETECTOR_ID).result,
+            ReversalResult::Match
+        );
+        append_triangle_bar(&mut expiry_boundary, 1_140_001, 108.0);
+        let expired = triangle_assessment(&expiry_boundary, CLASS_ASCENDING_TRIANGLE_DETECTOR_ID);
+        assert_eq!(expired.result, ReversalResult::NoMatch);
+        assert_eq!(expired.expiry_at_ms, Some(1_140_000));
+        assert_eq!(expired.expired_at_ms, Some(1_140_001));
+
+        let mut asof =
+            classical_triangle_fixture(CLASS_ASCENDING_TRIANGLE_DETECTOR_ID, 599_999, 103.0);
+        asof.record_snapshot();
+        let expected = triangle_assessment(&asof, CLASS_ASCENDING_TRIANGLE_DETECTOR_ID);
+        let replay = asof.clone();
+        assert_eq!(
+            triangle_assessment(&replay, CLASS_ASCENDING_TRIANGLE_DETECTOR_ID),
+            expected
+        );
+        asof.update(Candle {
+            open_time_ms: 600_000,
+            close_time_ms: 659_999,
+            open: 103.0,
+            high: 104.0,
+            low: 102.0,
+            close: 103.0,
+            volume: 1.0,
+            signed_flow: None,
+            closed: true,
+        });
+        let historical = asof.snapshot_at(599_999);
+        assert_eq!(
+            historical
+                .classical_reversals
+                .iter()
+                .find(|assessment| {
+                    assessment.detector_id == CLASS_ASCENDING_TRIANGLE_DETECTOR_ID
+                })
+                .unwrap(),
+            &expected,
+            "a later bar must not repaint the as-of triangle projection"
+        );
     }
 
     fn candle_ohlc(i: u64, open: f64, high: f64, low: f64, close: f64, closed: bool) -> Candle {

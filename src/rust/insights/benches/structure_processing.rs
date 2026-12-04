@@ -4,8 +4,10 @@ mod support;
 use std::hint::black_box;
 
 use insights::market_structure::{Candle, Config, MarketStructureModel};
+use insights::signals::SignalEngine;
 
 const MODEL_COUNT: usize = 64;
+const STRUCTURE_HISTORY_CAP: u64 = 512;
 const SNAPSHOT_EVERY_UPDATES: u64 = 14;
 
 struct StructureState {
@@ -28,6 +30,20 @@ fn setup() -> StructureState {
             .collect(),
         next_indices: vec![0; MODEL_COUNT],
     }
+}
+
+/// Warm each production structure state to its configured candle-history cap.
+/// The resulting workload measures update/snapshot cost after retention starts
+/// evicting old structures, rather than only measuring cold growth.
+fn setup_saturated() -> StructureState {
+    let mut state = setup();
+    for (model, next_index) in state.models.iter_mut().zip(&mut state.next_indices) {
+        for index in 0..STRUCTURE_HISTORY_CAP {
+            model.update(candle_for(index));
+        }
+        *next_index = STRUCTURE_HISTORY_CAP;
+    }
+    state
 }
 
 fn candle_for(index: u64) -> Candle {
@@ -70,8 +86,147 @@ fn update_shared_structure_models(state: &mut StructureState, iterations: usize)
     }
 }
 
+fn setup_production_engine() -> SignalEngine {
+    SignalEngine::default()
+}
+
+struct SaturatedProductionEngine {
+    engine: SignalEngine,
+    next_index: u64,
+}
+
+fn setup_saturated_production_engine() -> SaturatedProductionEngine {
+    let mut engine = SignalEngine::default();
+    // One extra event closes the 512th one-minute candle in the production
+    // assembler before the measured interval starts.
+    for index in 0..=STRUCTURE_HISTORY_CAP {
+        let timestamp = 1_000_u64.saturating_add(index.saturating_mul(60_000));
+        let phase = (index % 40) as i32 - 20;
+        let price = 100.0 + phase as f64 * 0.025;
+        engine.on_trade(
+            timestamp,
+            price,
+            1.0,
+            index % 2 == 0,
+            Some(&format!("bench-warmup-{index}")),
+        );
+    }
+    SaturatedProductionEngine {
+        engine,
+        next_index: STRUCTURE_HISTORY_CAP + 1,
+    }
+}
+
+fn setup_checkpointed_production_engine() -> SaturatedProductionEngine {
+    let mut engine = SignalEngine::default();
+    engine.restore_structure_identity_checkpoint("BENCH-USDT", None);
+    for index in 0..=STRUCTURE_HISTORY_CAP {
+        let timestamp = 1_000_u64.saturating_add(index.saturating_mul(60_000));
+        let phase = (index % 40) as i32 - 20;
+        let price = 100.0 + phase as f64 * 0.025;
+        engine.on_trade(
+            timestamp,
+            price,
+            1.0,
+            index % 2 == 0,
+            Some(&format!("checkpoint-warmup-{index}")),
+        );
+        if engine
+            .take_structure_closed_candle_checkpoint("BENCH-USDT")
+            .is_some()
+        {
+            black_box(engine.structure_model_checkpoint("BENCH-USDT"));
+        }
+    }
+    SaturatedProductionEngine {
+        engine,
+        next_index: STRUCTURE_HISTORY_CAP + 1,
+    }
+}
+
+fn saturated_production_trade_ingress(state: &mut SaturatedProductionEngine, iterations: usize) {
+    for _ in 0..iterations {
+        let index = state.next_index;
+        state.next_index = index.saturating_add(1);
+        let timestamp = 1_000_u64.saturating_add(index.saturating_mul(60_000));
+        let phase = (index % 40) as i32 - 20;
+        let price = 100.0 + phase as f64 * 0.025;
+        state.engine.on_trade(
+            timestamp,
+            price,
+            1.0,
+            index % 2 == 0,
+            Some(&format!("bench-{index}")),
+        );
+        if index % SNAPSHOT_EVERY_UPDATES == 0 {
+            if let Some(snapshot) = state.engine.snapshot("BENCH-USDT", timestamp) {
+                black_box((&snapshot.candle_reversals, &snapshot.continuations));
+            }
+        }
+    }
+}
+
+fn production_trade_ingress_with_periodic_checkpoints(
+    state: &mut SaturatedProductionEngine,
+    iterations: usize,
+) {
+    for _ in 0..iterations {
+        let index = state.next_index;
+        state.next_index = index.saturating_add(1);
+        let timestamp = 1_000_u64.saturating_add(index.saturating_mul(60_000));
+        let phase = (index % 40) as i32 - 20;
+        let price = 100.0 + phase as f64 * 0.025;
+        state.engine.on_trade(
+            timestamp,
+            price,
+            1.0,
+            index % 2 == 0,
+            Some(&format!("checkpoint-bench-{index}")),
+        );
+        if state
+            .engine
+            .take_structure_closed_candle_checkpoint("BENCH-USDT")
+            .is_some()
+        {
+            if let Some(checkpoint) = state.engine.structure_model_checkpoint("BENCH-USDT") {
+                black_box((checkpoint.model_bytes.len(), checkpoint.sha256));
+            }
+        }
+    }
+}
+
+/// Measure the actual per-symbol signal-engine trade ingress, which performs
+/// bounded event validation, candle assembly, closed-candle model updates and
+/// periodic live snapshots. This is intentionally reported separately from the
+/// isolated model benchmark above.
+fn production_trade_ingress(engine: &mut SignalEngine, iterations: usize) {
+    for index in 0..iterations as u64 {
+        let timestamp = 1_000_u64.saturating_add(index.saturating_mul(60_000));
+        let phase = (index % 40) as i32 - 20;
+        let price = 100.0 + phase as f64 * 0.025;
+        engine.on_trade(
+            timestamp,
+            price,
+            1.0,
+            index % 2 == 0,
+            Some(&format!("bench-{index}")),
+        );
+        if index % SNAPSHOT_EVERY_UPDATES == 0 {
+            if let Some(snapshot) = engine.snapshot("BENCH-USDT", timestamp) {
+                black_box((&snapshot.candle_reversals, &snapshot.continuations));
+            }
+        }
+    }
+}
+
 fn main() {
     const ITERATIONS: usize = 14_000;
+    let checkpoint_sample = setup_checkpointed_production_engine()
+        .engine
+        .structure_model_checkpoint("BENCH-USDT")
+        .map(|checkpoint| checkpoint.model_bytes.len())
+        .unwrap_or_default();
+    println!("full-model-checkpoint compressed_bytes={checkpoint_sample}");
     support::measure(
         "closed-candle fixture generation without shared structure processing",
         ITERATIONS,
@@ -83,5 +238,29 @@ fn main() {
         ITERATIONS,
         setup,
         update_shared_structure_models,
+    );
+    support::measure(
+        "retention-saturated shared structure updates across 64 models with 14-update snapshots",
+        ITERATIONS,
+        setup_saturated,
+        update_shared_structure_models,
+    );
+    support::measure(
+        "production SignalEngine per-symbol trade ingress with candle assembly and 14-update snapshots",
+        ITERATIONS,
+        setup_production_engine,
+        production_trade_ingress,
+    );
+    support::measure(
+        "production SignalEngine trade ingress after 512-minute structure history saturation",
+        ITERATIONS,
+        setup_saturated_production_engine,
+        saturated_production_trade_ingress,
+    );
+    support::measure(
+        "production SignalEngine trade ingress with full model checkpoint every 64 closed bars",
+        ITERATIONS,
+        setup_checkpointed_production_engine,
+        production_trade_ingress_with_periodic_checkpoints,
     );
 }

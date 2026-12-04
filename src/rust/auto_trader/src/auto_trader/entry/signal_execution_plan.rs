@@ -2090,9 +2090,12 @@ fn resolve_rev_sfp_entry_policy(
             .and_then(serde_json::Value::as_u64)
             .or_else(|| strategy_profile.and_then(|profile| profile.profile_version)),
     );
-    let Some(attribution) =
-        attribution.filter(|value| matches!(value.catalogue_id.as_str(), "REV-SFP" | "REV-123"))
-    else {
+    let Some(attribution) = attribution.filter(|value| {
+        matches!(
+            value.catalogue_id.as_str(),
+            "REV-SFP" | "REV-123" | "CLASS-RECTANGLE"
+        )
+    }) else {
         return RevSfpPolicyResolution {
             overlay: None,
             audit: rev_sfp_policy_reference_audit(
@@ -2144,6 +2147,32 @@ fn resolve_rev_sfp_entry_policy(
                     reference.as_ref(),
                     "baseline_rejected_source_identity",
                     "rev_123_requires_exact_source_minted_detector_variant_parameters_and_geometry",
+                ),
+            };
+        }
+    }
+    if attribution.catalogue_id == "CLASS-RECTANGLE" {
+        let source_matches = signal
+            .candle_reversals
+            .iter()
+            .filter(|projection| projection.catalogue_id.as_deref() == Some("CLASS-RECTANGLE"))
+            .filter_map(|projection| {
+                projection.source_attribution(signal.market_regime.as_deref(), None)
+            })
+            .filter(|source| source == &attribution)
+            .count();
+        if attribution.detector_id != "CLASS-RECTANGLE:v1"
+            || attribution.detector_version != "CLASS-RECTANGLE:v1"
+            || attribution.variant_id != "default"
+            || source_matches != 1
+            || !attribution.is_valid()
+        {
+            return RevSfpPolicyResolution {
+                overlay: None,
+                audit: rev_sfp_policy_reference_audit(
+                    reference.as_ref(),
+                    "baseline_rejected_source_identity",
+                    "rectangle_requires_exact_source_minted_detector_variant_parameters_geometry_and_opportunity",
                 ),
             };
         }
@@ -2276,6 +2305,37 @@ fn resolve_rev_sfp_entry_policy(
                 .target_level
                 .is_some_and(|value| value.is_finite() && value > 0.0)
             && context.structure_geometry.is_some()
+    } else if attribution.catalogue_id == "CLASS-RECTANGLE" {
+        context.direction.as_deref() == Some(signal.direction.as_str())
+            && matches!(signal.direction.as_str(), "bullish" | "bearish")
+            && context
+                .structure_pattern_geometry
+                .as_ref()
+                .is_some_and(|geometry| {
+                    geometry.detector_id == "CLASS-RECTANGLE:v1"
+                        && geometry.invalidated_at_ms.is_none()
+                        && geometry.expired_at_ms.is_none()
+                        && geometry.observed_at_ms.is_some_and(|observed| {
+                            observed >= signal.timestamp
+                                && observed <= now_ms
+                                && geometry
+                                    .expiry_at_ms
+                                    .is_some_and(|expiry| observed <= expiry)
+                        })
+                        && rectangle_pattern_anchor_prices(geometry, &signal.direction).is_some_and(
+                            |(stop, target)| {
+                                context.level.is_some_and(|level| {
+                                    (level - stop).abs()
+                                        <= f64::EPSILON * level.abs().max(stop.abs()).max(1.0) * 8.0
+                                }) && context.target_level.is_some_and(|source_target| {
+                                    (source_target - target).abs()
+                                        <= f64::EPSILON
+                                            * source_target.abs().max(target.abs()).max(1.0)
+                                            * 8.0
+                                })
+                            },
+                        )
+                })
     } else {
         context
             .level
@@ -2346,14 +2406,25 @@ fn resolve_rev_sfp_entry_policy(
     }
     let expected_stop_anchor = if attribution.catalogue_id == "REV-123" {
         "point1_invalidation"
+    } else if attribution.catalogue_id == "CLASS-RECTANGLE" {
+        "pattern_invalidation"
     } else {
         "sweep_extreme_plus_atr_buffer"
     };
+    let action_supported =
+        if attribution.catalogue_id == "CLASS-RECTANGLE" {
+            action.pattern_boundary.as_ref().is_some_and(|selector| {
+                selector.is_valid() && selector.pattern_id == "CLASS-RECTANGLE"
+            }) && action.target_anchor == "pattern_target"
+                && action.stop_buffer_atr == 0.0
+        } else {
+            action.pattern_boundary.is_none() && action.target_anchor == "confirmed_opposing_swing"
+        };
     if action.entry_timing != "confirmation_close"
         || action.entry_buffer_atr.is_some_and(|buffer| buffer != 0.0)
         || action.stop_anchor != expected_stop_anchor
-        || (attribution.catalogue_id == "REV-123" && action.stop_buffer_atr != 0.0)
-        || action.target_anchor != "confirmed_opposing_swing"
+        || (attribution.catalogue_id != "REV-SFP" && action.stop_buffer_atr != 0.0)
+        || !action_supported
         || action.trailing_activation_percent.is_some()
         || action.trailing_distance_percent.is_some()
     {
@@ -2376,14 +2447,43 @@ fn resolve_rev_sfp_entry_policy(
             ),
         };
     };
-    let Some((stop_price, target_price, stop_loss_percent, take_profit_percent)) =
+    let anchors = if attribution.catalogue_id == "CLASS-RECTANGLE" {
+        context
+            .structure_pattern_geometry
+            .as_ref()
+            .and_then(|geometry| rectangle_pattern_anchor_prices(geometry, &signal.direction))
+            .and_then(|(stop_price, target_price)| {
+                let directionally_valid = match signal.direction.as_str() {
+                    "bullish" => {
+                        stop_price < entry_reference_price && target_price > entry_reference_price
+                    }
+                    "bearish" => {
+                        stop_price > entry_reference_price && target_price < entry_reference_price
+                    }
+                    _ => false,
+                };
+                if !directionally_valid {
+                    return None;
+                }
+                let stop_percent =
+                    (entry_reference_price - stop_price).abs() / entry_reference_price * 100.0;
+                let target_percent =
+                    (target_price - entry_reference_price).abs() / entry_reference_price * 100.0;
+                (stop_percent.is_finite()
+                    && stop_percent > 0.0
+                    && target_percent.is_finite()
+                    && target_percent > 0.0)
+                    .then_some((stop_price, target_price, stop_percent, target_percent))
+            })
+    } else {
         rev_sfp_anchor_exit_percents(
             &signal.direction,
             entry_reference_price,
             &attribution,
             action,
         )
-    else {
+    };
+    let Some((stop_price, target_price, stop_loss_percent, take_profit_percent)) = anchors else {
         return RevSfpPolicyResolution {
             overlay: None,
             audit: rev_sfp_policy_reference_audit(
@@ -2445,48 +2545,99 @@ fn resolve_rev_sfp_entry_policy(
         };
     };
     let action_sha256 = policy.action_sha256.clone();
-    let audit = serde_json::json!({
-        "schema_version": 1,
-        "status": "applied",
-        "reason": "validated_confirmation_close_and_static_anchor_protection_applied",
-        "baseline_preserved": false,
-        "policy_reference": reference,
-        "action_sha256": action_sha256,
-        "source_insight_event_id": source_event_id,
-        "opportunity_cluster_id": attribution.opportunity_cluster_id,
-        "catalogue_id": attribution.catalogue_id,
-        "detector_id": attribution.detector_id,
-        "detector_version": attribution.detector_version,
-        "variant_id": attribution.variant_id,
-        "parameters_sha256": attribution.parameters_sha256,
-        "profile_id": policy.profile_id,
-        "profile_version": policy.profile_version,
-        "source_evidence_run_id": policy.source_evidence_run_id,
-        "source_certificate_id": policy.source_certificate_id,
-        "source_certificate_hash": policy.source_certificate_hash,
-        "decision_timestamp_ms": signal.timestamp,
-        "confirmed_at_ms": context.confirmed_at_ms,
-        "expiry_at_ms": context.expiry_at_ms,
-        "entry_timing": action.entry_timing,
-        "stop_anchor": action.stop_anchor,
-        "stop_buffer_atr": action.stop_buffer_atr,
-        "target_anchor": action.target_anchor,
-        "source_level": context.level,
-        "source_sweep_extreme": context.sweep_extreme,
-        "source_atr_at_sweep": context.atr_at_sweep,
-        "source_target_level": context.target_level,
-        "source_structure_geometry": context.structure_geometry,
-        "entry_reference_price": entry_reference_price,
-        "selected_stop_price": stop_price,
-        "selected_target_price": target_price,
-        "selected_stop_loss_percent": stop_loss_percent,
-        "exact_anchor_stop_loss_percent": anchor_stop_loss_percent,
-        "stop_risk_budget_rounding": "up_to_strategy_step",
-        "exact_anchor_take_profit_percent": exact_anchor_take_profit_percent,
-        "take_profit_percent_rounding": "nearest_strategy_step_for_reported_parameter",
-        "selected_take_profit_percent": take_profit_percent,
-        "risk_bound": "existing_stop_risk_bounded_notional",
-    });
+    // Serialize the deep typed contracts before constructing the shallow
+    // audit object. This keeps serde_json's `json!` macro expansion bounded
+    // without changing the persisted audit shape.
+    let policy_reference_value =
+        serde_json::to_value(&reference).unwrap_or(serde_json::Value::Null);
+    let selected_policy_action_value =
+        serde_json::to_value(&action).unwrap_or(serde_json::Value::Null);
+    let policy_identity_value =
+        serde_json::to_value(&policy.identity).unwrap_or(serde_json::Value::Null);
+    let source_structure_geometry_value = context
+        .structure_geometry
+        .as_ref()
+        .and_then(|geometry| serde_json::to_value(geometry).ok());
+    let source_pattern_geometry_value = context
+        .structure_pattern_geometry
+        .as_ref()
+        .and_then(|geometry| serde_json::to_value(geometry).ok());
+    // Keep each macro input shallow: serde_json::json! recursively expands
+    // every object field, so a single wide object can exceed the crate limit.
+    let mut audit = serde_json::Map::new();
+    audit.extend(
+        serde_json::json!({
+            "schema_version": 1,
+            "status": "applied",
+            "reason": "validated_confirmation_close_and_static_anchor_protection_applied",
+            "baseline_preserved": false,
+            "policy_reference": policy_reference_value,
+            "action_sha256": action_sha256,
+            "selected_policy_action": selected_policy_action_value,
+            "policy_identity": policy_identity_value,
+            "policy_as_of_ms": policy.as_of_ms,
+            "source_insight_event_id": source_event_id,
+            "opportunity_cluster_id": attribution.opportunity_cluster_id,
+            "catalogue_id": attribution.catalogue_id,
+            "detector_id": attribution.detector_id,
+        })
+        .as_object()
+        .expect("JSON audit group is an object")
+        .clone(),
+    );
+    audit.extend(
+        serde_json::json!({
+            "detector_version": attribution.detector_version,
+            "variant_id": attribution.variant_id,
+            "parameters_sha256": attribution.parameters_sha256,
+            "profile_id": policy.profile_id,
+            "profile_version": policy.profile_version,
+            "source_evidence_run_id": policy.source_evidence_run_id,
+            "source_certificate_id": policy.source_certificate_id,
+            "source_certificate_hash": policy.source_certificate_hash,
+            "decision_timestamp_ms": signal.timestamp,
+            "confirmed_at_ms": context.confirmed_at_ms,
+            "expiry_at_ms": context.expiry_at_ms,
+            "entry_timing": action.entry_timing,
+            "stop_anchor": action.stop_anchor,
+        })
+        .as_object()
+        .expect("JSON audit group is an object")
+        .clone(),
+    );
+    audit.extend(
+        serde_json::json!({
+            "stop_buffer_atr": action.stop_buffer_atr,
+            "target_anchor": action.target_anchor,
+            "source_level": context.level,
+            "source_sweep_extreme": context.sweep_extreme,
+            "source_atr_at_sweep": context.atr_at_sweep,
+            "source_target_level": context.target_level,
+            "source_structure_geometry": source_structure_geometry_value,
+            "source_pattern_geometry": source_pattern_geometry_value,
+            "entry_reference_price": entry_reference_price,
+            "selected_stop_price": stop_price,
+            "selected_target_price": target_price,
+            "selected_stop_loss_percent": stop_loss_percent,
+            "exact_anchor_stop_loss_percent": anchor_stop_loss_percent,
+        })
+        .as_object()
+        .expect("JSON audit group is an object")
+        .clone(),
+    );
+    audit.extend(
+        serde_json::json!({
+            "stop_risk_budget_rounding": "up_to_strategy_step",
+            "exact_anchor_take_profit_percent": exact_anchor_take_profit_percent,
+            "take_profit_percent_rounding": "nearest_strategy_step_for_reported_parameter",
+            "selected_take_profit_percent": take_profit_percent,
+            "risk_bound": "existing_stop_risk_bounded_notional",
+        })
+        .as_object()
+        .expect("JSON audit group is an object")
+        .clone(),
+    );
+    let audit = serde_json::Value::Object(audit);
     RevSfpPolicyResolution {
         overlay: Some(RevSfpEntryOverlay {
             stop_loss_percent,
@@ -3005,12 +3156,11 @@ async fn prepare_signal_execution_plan(
         exit_parameter_provenance["take_profit"]["absolute_anchor_price"] =
             serde_json::json!(overlay.target_price);
     } else if let Some(overlay) = structure_policy_resolution.overlay.as_ref() {
-        let source =
-            if structure_policy_resolution.audit["catalogue_id"].as_str() == Some("REV-123") {
-                "validated_rev_123_structure_policy"
-            } else {
-                "validated_rev_sfp_structure_policy"
-            };
+        let source = match structure_policy_resolution.audit["catalogue_id"].as_str() {
+            Some("REV-123") => "validated_rev_123_structure_policy",
+            Some("CLASS-RECTANGLE") => "validated_class_rectangle_structure_policy",
+            _ => "validated_rev_sfp_structure_policy",
+        };
         exit_parameter_provenance["stop_loss"]["source"] = serde_json::json!(source);
         exit_parameter_provenance["stop_loss"]["absolute_anchor_price"] =
             serde_json::json!(overlay.stop_price);
@@ -5589,6 +5739,7 @@ mod rev_sfp_entry_policy_consumer_tests {
                 sweep_extreme: Some(99.0),
                 target_level: Some(105.0),
                 structure_geometry: None,
+                structure_pattern_geometry: None,
                 atr_at_sweep: Some(2.0),
                 atr_at_structure: None,
                 penetration_atr: Some(0.2),
@@ -5701,6 +5852,7 @@ mod rev_sfp_entry_policy_consumer_tests {
                 point2: Some((2_000, 100.0)),
                 point3: Some((3_000, 99.5)),
                 invalidation_level: Some(99.0),
+                pivots: None,
             }),
             opportunity_cluster_id: Some("op1-00000000000000000000000000000001".into()),
             catalogue_id: Some("REV-123".into()),
@@ -5740,6 +5892,7 @@ mod rev_sfp_entry_policy_consumer_tests {
             target_anchor: "confirmed_opposing_swing".into(),
             trailing_activation_percent: None,
             trailing_distance_percent: None,
+            pattern_boundary: None,
         };
         let identity = strategy::StructurePolicyIdentity {
             schema_version: strategy::StructurePolicyIdentity::SCHEMA_VERSION.into(),
@@ -5784,6 +5937,167 @@ mod rev_sfp_entry_policy_consumer_tests {
             &fixture.capability_token,
         );
         (signal, settings, fixture.capability_token)
+    }
+
+    fn rectangle_case(now_ms: u64) -> (Signal, Settings) {
+        let parameters = BTreeMap::from([
+            ("shared_confirmed_channel_lines".to_owned(), 1.0),
+            (
+                "confirmed_alternating_boundary_interactions".to_owned(),
+                4.0,
+            ),
+            ("minimum_formation_bars".to_owned(), 10.0),
+            ("maximum_formation_bars".to_owned(), 100.0),
+            ("maximum_boundary_drift_atr".to_owned(), 0.25),
+            ("minimum_width_atr".to_owned(), 0.5),
+            ("maximum_width_atr".to_owned(), 8.0),
+            ("strict_closed_bar_breakout".to_owned(), 1.0),
+            ("invalidation_close_reclaims_rectangle".to_owned(), 1.0),
+            ("expiry_bars_after_line_confirmation".to_owned(), 20.0),
+        ]);
+        let parameters_sha256 = strategy::StructureAttribution::parameters_sha256_for(&parameters)
+            .strip_prefix("sha256:")
+            .expect("canonical SHA-256 prefix")
+            .to_owned();
+        let geometry = strategy::StructurePatternGeometry {
+            detector_id: "CLASS-RECTANGLE:v1".into(),
+            observed_at_ms: Some(now_ms),
+            pivots: Some(vec![
+                (now_ms - 400, 101.0),
+                (now_ms - 300, 100.0),
+                (now_ms - 200, 101.1),
+                (now_ms - 100, 100.1),
+            ]),
+            pivot_detection_at_ms: Some(vec![
+                now_ms - 390,
+                now_ms - 290,
+                now_ms - 190,
+                now_ms - 90,
+            ]),
+            pivot_confirmation_at_ms: Some(vec![
+                now_ms - 380,
+                now_ms - 280,
+                now_ms - 180,
+                now_ms - 80,
+            ]),
+            invalidation_anchor_index: Some(3),
+            invalidation_level: Some(100.1),
+            target_level: Some(102.25),
+            occurred_at_ms: Some(now_ms - 400),
+            detected_at_ms: Some(now_ms - 90),
+            confirmed_at_ms: Some(now_ms),
+            invalidated_at_ms: None,
+            expired_at_ms: None,
+            expiry_at_ms: Some(now_ms + 2_000),
+        };
+        let projection = strategy::StructureReversalProjection {
+            detector_id: "CLASS-RECTANGLE:v1".into(),
+            result: "match".into(),
+            direction: Some("bullish".into()),
+            timeframe_ms: 60_000,
+            availability: "available".into(),
+            market_stream_status: "continuous".into(),
+            level: Some(100.1),
+            target_level: Some(102.25),
+            occurred_at_ms: Some(now_ms - 400),
+            detected_at_ms: Some(now_ms - 90),
+            confirmed_at_ms: Some(now_ms),
+            expiry_at_ms: Some(now_ms + 2_000),
+            pattern_geometry: Some(geometry),
+            opportunity_cluster_id: Some("op1-00000000000000000000000000000001".into()),
+            catalogue_id: Some("CLASS-RECTANGLE".into()),
+            opportunity_identity_version: Some(1),
+            detector_version: Some("CLASS-RECTANGLE:v1".into()),
+            variant_id: Some("default".into()),
+            parameters_sha256: Some(parameters_sha256),
+            parameters: Some(parameters),
+            ..Default::default()
+        };
+        let source = projection
+            .source_attribution(Some("range"), Some(60))
+            .expect("complete exact CLASS-RECTANGLE projection yields typed source attribution");
+        assert!(source.is_valid());
+        let mut signal = Signal {
+            symbol: "BTC-USDT".into(),
+            strategy: Some("live-momentum".into()),
+            direction: "bullish".into(),
+            market_regime: Some("range".into()),
+            timestamp: now_ms,
+            strength: 0.8,
+            score: 0.8,
+            strategy_candidate: true,
+            candle_reversals: vec![projection],
+            ..Signal::default()
+        };
+        let mut envelope = learning::test_support::test_only_structure_policy_mechanism_fixture(
+            now_ms,
+            "profile-btc-v4",
+            4,
+            "range",
+        )
+        .qualification;
+        let action = strategy::StructurePolicyAction {
+            schema_version: 1,
+            entry_timing: "confirmation_close".into(),
+            entry_buffer_atr: None,
+            stop_anchor: "pattern_invalidation".into(),
+            stop_buffer_atr: 0.0,
+            target_anchor: "pattern_target".into(),
+            trailing_activation_percent: None,
+            trailing_distance_percent: None,
+            pattern_boundary: Some(strategy::core::feedback::StructurePatternBoundarySelector {
+                pattern_id: "CLASS-RECTANGLE".into(),
+                stop_anchor: "pattern_invalidation".into(),
+                target_anchor: "pattern_target".into(),
+            }),
+        };
+        envelope.qualification.action = action;
+        envelope.qualification.identity = strategy::StructurePolicyIdentity {
+            schema_version: strategy::StructurePolicyIdentity::SCHEMA_VERSION.into(),
+            catalogue_id: source.catalogue_id.clone(),
+            detector_id: source.detector_id.clone(),
+            detector_version: source.detector_version.clone(),
+            variant_id: source.variant_id.clone(),
+            parameters_sha256: source.parameters_sha256.clone(),
+            parameters: source.parameters.clone(),
+            context: source
+                .context
+                .as_ref()
+                .map(|context| context.policy_scope()),
+        };
+        envelope.qualification.attribution = source.clone();
+        envelope.qualification.timeframe = "60000ms".into();
+        envelope.qualification.horizon_seconds = 60;
+        let fixture =
+            learning::test_support::test_only_publish_structure_policy_mechanism(envelope)
+                .expect("exact test-only rectangle action is publishable for isolated consumption");
+        let reference = strategy::StructurePolicyReference {
+            policy_id: fixture.policy.policy_id.clone(),
+            policy_version: fixture.policy.policy_version,
+            policy_hash: fixture.policy.policy_hash.clone(),
+            profile_id: fixture.policy.profile_id.clone(),
+            profile_version: fixture.policy.profile_version,
+        };
+        signal.strategy_decision = Some(serde_json::json!({
+            "learning_profile_id":"profile-btc-v4",
+            "learning_profile_version":4,
+            "source_insight_event_id":"insights-event:rectangle-exit-test",
+            "structure_attribution":source,
+            "structure_policy_reference":reference,
+            "strategy_parameters":{
+                "scout_minimum_walk_forward_samples":1.0,
+                "scout_maximum_evidence_age_seconds":604800.0
+            }
+        }));
+        let mut settings = Settings::default();
+        settings.test_only_structure_policy_token = Some(fixture.capability_token.clone());
+        settings.learned_structure_policies = apply_test_only_structure_policies(
+            vec![fixture.policy],
+            now_ms,
+            &fixture.capability_token,
+        );
+        settings.strategies = vec![Strategy::LiveMomentum];
+        (signal, settings)
     }
 
     #[test]
@@ -5834,6 +6148,292 @@ mod rev_sfp_entry_policy_consumer_tests {
         assert_eq!(resolution.audit["catalogue_id"], "REV-123");
         assert_eq!(resolution.audit["stop_anchor"], "point1_invalidation");
         assert_eq!(resolution.audit["baseline_preserved"], false);
+    }
+
+    #[tokio::test]
+    async fn rev123_policy_is_consumed_by_production_entry_plan_and_falls_back_closed() {
+        let now_ms = 1_800_000_000_000;
+        let (mut signal, mut settings, _) = rev123_case(now_ms);
+        // The real planner allocates only selected strategy candidates with a
+        // nonzero directional confidence; keep the source event identical
+        // while supplying the minimal deterministic selection context.
+        signal.strategy_candidate = true;
+        signal.strength = 0.8;
+        signal.score = 0.8;
+        settings.strategies = vec![Strategy::LiveMomentum];
+        let bounded_scout_limits = Strategy::LiveMomentum
+            .parameter_specs()
+            .into_iter()
+            .filter(|spec| {
+                matches!(
+                    spec.key,
+                    StrategyParameterKey::ScoutMinimumWalkForwardSamples
+                        | StrategyParameterKey::ScoutMaximumEvidenceAgeSeconds
+                )
+            })
+            .map(|spec| (spec.key.as_str().to_owned(), spec.default))
+            .collect::<BTreeMap<_, _>>();
+        signal.strategy_decision.as_mut().unwrap()["strategy_parameters"] =
+            serde_json::json!(bounded_scout_limits);
+        async fn execute_plan(
+            signal: &Signal,
+            settings: Settings,
+            now_ms: u64,
+            index: usize,
+        ) -> Result<SignalExecutionPlan, String> {
+            let state = benchmark_fixture_state(settings.clone(), "rev123-entry-consumer", index);
+            let dashboard = Dashboard {
+                best: vec![signal.clone()],
+                missed_opportunity_bands: Arc::new(Vec::new()),
+                markets: Arc::new(BTreeMap::new()),
+                queued_at: None,
+                queue_wait_ms: None,
+            };
+            let market = benchmark_local_market(now_ms);
+            let plan = prepare_signal_execution_plan(
+                &state,
+                settings.clone(),
+                signal,
+                &dashboard,
+                &market,
+                100.0,
+                99.99,
+                100.01,
+                now_ms,
+                1.0,
+                true,
+                true,
+                settings.stop_loss_percent,
+                settings.take_profit_percent,
+            )
+            .await;
+            cleanup_benchmark_fixture_files("rev123-entry-consumer", index + 1);
+            plan
+        }
+
+        let applied = execute_plan(&signal, settings.clone(), now_ms, 0)
+            .await
+            .expect("the actual entry planner accepts a complete test-only policy mechanism");
+        let application = &applied.exit_parameter_provenance["structure_policy_application"];
+        assert_eq!(application["status"], "applied");
+        assert_eq!(application["entry_timing"], "confirmation_close");
+        assert_eq!(application["decision_timestamp_ms"], now_ms);
+        assert_eq!(application["confirmed_at_ms"], now_ms);
+        assert_eq!(
+            applied.exit_parameter_provenance["stop_loss"]["source"],
+            "validated_rev_123_structure_policy"
+        );
+        assert_eq!(
+            applied.exit_parameter_provenance["stop_loss"]["absolute_anchor_price"],
+            99.0
+        );
+        assert_eq!(
+            applied.exit_parameter_provenance["take_profit"]["absolute_anchor_price"],
+            103.0
+        );
+
+        let mut mismatched = signal.clone();
+        let geometry = mismatched.candle_reversals[0].geometry.as_mut().unwrap();
+        geometry.point1 = Some((1_000, 98.0));
+        geometry.invalidation_level = Some(98.0);
+        let mismatch_plan = execute_plan(&mismatched, settings.clone(), now_ms, 1)
+            .await
+            .expect("mismatched source geometry preserves the ordinary entry plan");
+        assert_ne!(
+            mismatch_plan.exit_parameter_provenance["structure_policy_application"]["status"],
+            "applied"
+        );
+        assert_ne!(
+            mismatch_plan.exit_parameter_provenance["stop_loss"]["source"],
+            "validated_rev_123_structure_policy"
+        );
+
+        let mut unavailable = settings.clone();
+        unavailable.learned_structure_policies.clear();
+        let unavailable_plan = execute_plan(&signal, unavailable, now_ms, 2)
+            .await
+            .expect("an unavailable referenced policy falls back to the ordinary entry plan");
+        assert_eq!(
+            unavailable_plan.exit_parameter_provenance["structure_policy_application"]["status"],
+            "baseline_unknown_policy"
+        );
+        assert_ne!(
+            unavailable_plan.exit_parameter_provenance["stop_loss"]["source"],
+            "validated_rev_123_structure_policy"
+        );
+        assert_eq!(
+            mismatch_plan.effective_stop_loss_percent, unavailable_plan.effective_stop_loss_percent,
+            "mismatched source geometry must preserve the ordinary stop"
+        );
+        assert_eq!(
+            mismatch_plan.effective_take_profit_percent,
+            unavailable_plan.effective_take_profit_percent,
+            "mismatched source geometry must preserve the ordinary target"
+        );
+    }
+
+    #[tokio::test]
+    async fn rectangle_entry_plan_snapshot_reaches_protective_maintenance_with_exact_fill_risk() {
+        let now_ms = 1_800_000_000_500;
+        let (mut signal, mut settings) = rectangle_case(now_ms);
+        let bounded_scout_limits = Strategy::LiveMomentum
+            .parameter_specs()
+            .into_iter()
+            .filter(|spec| {
+                matches!(
+                    spec.key,
+                    StrategyParameterKey::ScoutMinimumWalkForwardSamples
+                        | StrategyParameterKey::ScoutMaximumEvidenceAgeSeconds
+                )
+            })
+            .map(|spec| (spec.key.as_str().to_owned(), spec.default))
+            .collect::<BTreeMap<_, _>>();
+        signal.strategy_decision.as_mut().unwrap()["strategy_parameters"] =
+            serde_json::json!(bounded_scout_limits);
+        let state = benchmark_fixture_state(settings.clone(), "rectangle-pm-consumer", 0);
+        let dashboard = Dashboard {
+            best: vec![signal.clone()],
+            missed_opportunity_bands: Arc::new(Vec::new()),
+            markets: Arc::new(BTreeMap::new()),
+            queued_at: None,
+            queue_wait_ms: None,
+        };
+        let market = benchmark_local_market(now_ms);
+        let plan = prepare_signal_execution_plan(
+            &state,
+            settings.clone(),
+            &signal,
+            &dashboard,
+            &market,
+            101.2,
+            101.19,
+            101.21,
+            now_ms,
+            1.0,
+            true,
+            true,
+            settings.stop_loss_percent,
+            settings.take_profit_percent,
+        )
+        .await
+        .expect("the actual entry planner accepts the exact test-only rectangle policy");
+        cleanup_benchmark_fixture_files("rectangle-pm-consumer", 1);
+
+        let application = &plan.exit_parameter_provenance["structure_policy_application"];
+        assert_eq!(application["status"], "applied");
+        assert_eq!(application["catalogue_id"], "CLASS-RECTANGLE");
+        assert_eq!(application["detector_id"], "CLASS-RECTANGLE:v1");
+        assert_eq!(application["variant_id"], "default");
+        assert_eq!(application["stop_anchor"], "pattern_invalidation");
+        assert_eq!(application["target_anchor"], "pattern_target");
+        assert_eq!(application["selected_stop_price"], 100.1);
+        assert_eq!(application["selected_target_price"], 102.25);
+        assert_eq!(
+            plan.exit_parameter_provenance["stop_loss"]["source"],
+            "validated_class_rectangle_structure_policy"
+        );
+        assert_eq!(
+            plan.exit_parameter_provenance["take_profit"]["source"],
+            "validated_class_rectangle_structure_policy"
+        );
+
+        // Selected-order lifecycle freezes the exact source attribution and
+        // policy reference from the entry decision alongside the plan audit.
+        let decision = signal.strategy_decision.as_ref().unwrap();
+        let attribution: strategy::StructureAttribution =
+            serde_json::from_value(decision["structure_attribution"].clone()).unwrap();
+        let reference: strategy::StructurePolicyReference =
+            serde_json::from_value(decision["structure_policy_reference"].clone()).unwrap();
+        let mut position = TraderPosition {
+            quantity: 1.0,
+            average_entry_price: 101.21,
+            entry_timestamp_ms: now_ms,
+            stop_loss_percent: Some(plan.effective_stop_loss_percent),
+            exit_parameter_provenance: Some(plan.exit_parameter_provenance.clone()),
+            ..TraderPosition::default()
+        };
+        position.lifecycle_identity = Some(CanonicalLifecycleIdentity {
+            schema_version: 1,
+            opportunity_id: attribution.opportunity_cluster_id.clone(),
+            episode_id: "rectangle-entry-episode".into(),
+            trade_id: "rectangle-entry-trade".into(),
+            profile_id: Some(reference.profile_id.clone()),
+            profile_hash: None,
+            profile_version: Some(reference.profile_version),
+            structure_attribution: Some(attribution.clone()),
+            structure_policy_reference: Some(reference.clone()),
+            execution_mode: "paper".into(),
+            entry_policy: "strict".into(),
+            source: "auto_trader_entry_reservation".into(),
+        });
+        let fill_request = serde_json::json!({
+            "client_order_id":"rectangle-entry-order",
+            "symbol":"BTC-USDT",
+            "side":"buy"
+        });
+        let fill_response = serde_json::json!({
+            "filled_quantity":1.0,
+            "fill_evidence":[{
+                "fill_id":"pm-fill:v1:rectangle-test:1",
+                "parent_order_id":"rectangle-entry-order",
+                "client_order_id":"rectangle-entry-order",
+                "symbol":"BTC-USDT",
+                "side":"buy",
+                "quantity":1.0,
+                "execution_price":101.21
+            }]
+        });
+        super::update_initial_risk_reference(
+            &mut position,
+            &fill_response,
+            &fill_request,
+            plan.effective_stop_loss_percent,
+        );
+        position.entry_fill_ids = vec!["pm-fill:v1:rectangle-test:1".into()];
+        assert_eq!(
+            position.initial_risk_reference.as_ref().unwrap().status,
+            "complete",
+            "PM-linked fill evidence establishes the stop-risk budget used by protection"
+        );
+        assert_eq!(
+            super::validated_structure_policy_anchor(&position, "stop_loss", now_ms),
+            Some(100.1)
+        );
+        assert_eq!(
+            super::validated_structure_policy_anchor(&position, "take_profit", now_ms),
+            Some(102.25)
+        );
+        let trigger = super::profile_trigger_override_at(
+            &position,
+            super::ProfileProtectionTarget {
+                net_return_percent: -0.5,
+                reason: "initial-stop-floor",
+            },
+            now_ms,
+        )
+        .expect("production PM protection selection consumes the entry-plan source snapshot");
+        assert_eq!(trigger.trigger_price, 100.1);
+        assert_eq!(
+            trigger.policy_source,
+            "validated_class_rectangle_structure_policy_absolute_stop_anchor"
+        );
+
+        let mut expired = position.clone();
+        assert_eq!(
+            super::validated_structure_policy_anchor(&expired, "stop_loss", now_ms + 2_001),
+            None,
+            "the PM consumer must preserve its fallback after source expiry"
+        );
+        expired
+            .initial_risk_reference
+            .as_mut()
+            .unwrap()
+            .quote_amount = Some(0.01);
+        assert_eq!(
+            super::validated_structure_policy_anchor(&expired, "stop_loss", now_ms),
+            None,
+            "the PM consumer must preserve its fallback when filled-risk evidence is insufficient"
+        );
     }
 
     #[test]
@@ -5910,11 +6510,19 @@ mod rev_sfp_entry_policy_consumer_tests {
                         .remove("structure_policy_reference");
                 }
                 1 => {
-                    let policy = settings.learned_structure_policies.values_mut().next().unwrap();
+                    let policy = settings
+                        .learned_structure_policies
+                        .values_mut()
+                        .next()
+                        .unwrap();
                     policy.as_of_ms = now_ms.saturating_sub(MAX_STRUCTURE_POLICY_AGE_MS + 1);
                 }
                 2 => {
-                    let policy = settings.learned_structure_policies.values_mut().next().unwrap();
+                    let policy = settings
+                        .learned_structure_policies
+                        .values_mut()
+                        .next()
+                        .unwrap();
                     policy.action.as_mut().unwrap().stop_anchor = "unsupported_anchor".into();
                 }
                 3 => {
@@ -5936,7 +6544,10 @@ mod rev_sfp_entry_policy_consumer_tests {
                 false,
                 false,
             );
-            assert!(resolution.overlay.is_none(), "mutation {mutate} must abstain");
+            assert!(
+                resolution.overlay.is_none(),
+                "mutation {mutate} must abstain"
+            );
             assert_eq!(resolution.audit["baseline_preserved"], true);
         }
     }
@@ -6111,6 +6722,7 @@ mod rev_sfp_entry_policy_consumer_tests {
             target_anchor: "confirmed_opposing_swing".into(),
             trailing_activation_percent: None,
             trailing_distance_percent: None,
+            pattern_boundary: None,
         };
         let long = rev_sfp_anchor_exit_percents("bullish", 100.5, &attribution, &action).unwrap();
         assert!((long.0 - 98.8).abs() < 1e-12);
@@ -6153,6 +6765,7 @@ mod rev_sfp_entry_policy_consumer_tests {
             target_anchor: "confirmed_opposing_swing".into(),
             trailing_activation_percent: None,
             trailing_distance_percent: None,
+            pattern_boundary: None,
         };
         action.entry_timing = "first_reclaim_retest".into();
         assert!(rev_sfp_anchor_exit_percents("bullish", 100.5, &attribution, &action).is_none());
