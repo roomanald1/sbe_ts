@@ -482,6 +482,54 @@ fn live_profile_for_symbol(
     )
 }
 
+const LIVE_STRUCTURE_POLICY_MAX_AGE_MS: u64 = 24 * 60 * 60 * 1_000;
+const LIVE_STRUCTURE_POLICY_CLOCK_SKEW_MS: u64 = 5 * 60 * 1_000;
+const MAX_LIVE_STRUCTURE_POLICIES: usize = 2_048;
+
+fn structure_policies_for_live_profiles(
+    settings: &Settings,
+    profiles: &[strategy::LiveStrategyProfile],
+    strategy: Strategy,
+    now_ms: u64,
+) -> Vec<strategy::LearnedStructurePolicy> {
+    let mut policies = settings
+        .learned_structure_policies
+        .values()
+        .filter(|policy| {
+            let age_valid = policy.as_of_ms
+                <= now_ms.saturating_add(LIVE_STRUCTURE_POLICY_CLOCK_SKEW_MS)
+                && now_ms.saturating_sub(policy.as_of_ms) <= LIVE_STRUCTURE_POLICY_MAX_AGE_MS;
+            age_valid
+                && policy.is_publishable()
+                && policy.strategy == strategy.as_str()
+                && profiles.iter().any(|profile| {
+                    policy.symbol == profile.profile_symbol
+                        && policy.profile_id == profile.profile_id
+                        && policy.profile_version == profile.version
+                })
+        })
+        .cloned()
+        .collect::<Vec<_>>();
+    policies.sort_by(|left, right| {
+        (
+            &left.symbol,
+            &left.profile_id,
+            left.profile_version,
+            &left.policy_id,
+            left.policy_version,
+        )
+            .cmp(&(
+                &right.symbol,
+                &right.profile_id,
+                right.profile_version,
+                &right.policy_id,
+                right.policy_version,
+            ))
+    });
+    policies.truncate(MAX_LIVE_STRUCTURE_POLICIES);
+    policies
+}
+
 fn build_live_strategy_profile_set(
     settings: &Settings,
     trader_enabled: bool,
@@ -605,6 +653,8 @@ fn build_live_strategy_profile_set(
     episode_reset_generations.sort_by(|left, right| {
         (&left.symbol, &left.profile_id).cmp(&(&right.symbol, &right.profile_id))
     });
+    let structure_policies =
+        structure_policies_for_live_profiles(settings, &profiles, strategy, current_time_ms());
     let enabled =
         trader_enabled && (settings.strategies.contains(&strategy) || !open_positions.is_empty());
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -648,12 +698,20 @@ fn build_live_strategy_profile_set(
         reset.profile_id.hash(&mut hasher);
         reset.generation.hash(&mut hasher);
     }
+    for policy in &structure_policies {
+        policy.policy_id.hash(&mut hasher);
+        policy.policy_version.hash(&mut hasher);
+        policy.policy_hash.hash(&mut hasher);
+        policy.profile_id.hash(&mut hasher);
+        policy.profile_version.hash(&mut hasher);
+    }
     strategy::LiveStrategyProfileSet {
         contract_version: strategy::LIVE_EVALUATION_CONTRACT_VERSION,
         set_version: hasher.finish(),
         strategy,
         enabled,
         profiles,
+        structure_policies,
         open_positions,
         episode_reset_generations,
     }

@@ -221,6 +221,11 @@ pub struct LiveStrategyProfileSet {
     pub strategy: Strategy,
     pub enabled: bool,
     pub profiles: Vec<LiveStrategyProfile>,
+    /// Independently qualified, source-backed structure policies scoped to
+    /// the exact profile identity. Consumers must still bind each policy to
+    /// the current signal opportunity before accepting a reference.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub structure_policies: Vec<crate::LearnedStructurePolicy>,
     #[serde(default)]
     pub open_positions: Vec<LiveStrategyOpenPosition>,
     /// Persisted reset generations for a thesis after a fully filled closing
@@ -399,6 +404,12 @@ pub enum LiveEvaluationInput {
         signal: StrategyMarketSignal,
         daily_features: Option<DailyStrategySignalFeatures>,
         walk_forward_evidence: Option<StrategyWalkForwardEvidence>,
+        /// Present only when one publishable profile policy exactly matches a
+        /// source-issued current opportunity in `signal`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        structure_policy_reference: Option<crate::StructurePolicyReference>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        structure_policy_opportunity: Option<crate::StructureAttribution>,
     },
     OpenPosition {
         position: LivePositionContext,
@@ -1322,6 +1333,7 @@ mod socket_contract_tests {
             strategy: Strategy::LiveMomentum,
             enabled: true,
             profiles: Vec::new(),
+            structure_policies: Vec::new(),
             open_positions: Vec::new(),
             episode_reset_generations: Vec::new(),
         };
