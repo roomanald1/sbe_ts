@@ -249,6 +249,34 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.doesNotMatch(html, /invalidation anchor|pivot \d+|sweep extreme/);
   });
 
+  it('labels a post-decision invalidation separately from the decision-time state', () => {
+    const html = renderToStaticMarkup(
+      createElement(ClosedExcursionPath, {
+        path: {
+          entryPrice: 100,
+          entryTimestampMs: 1_000,
+          direction: 1,
+          quotes: [{ timestamp: 1_000, bid: 100, ask: 100.1 }],
+        },
+        structureOverlay: {
+          status: 'known',
+          lifecycle: 'confirmed',
+          subsequentLifecycle: { state: 'invalidated', atMs: 1_500 },
+          hindsight: 'not_provided',
+          basis: 'decision_time',
+          policyReferenceStatus: 'unknown',
+          geometryStatus: 'complete',
+          points: [],
+          decisionAtMs: 1_000,
+          invalidatedAtMs: 1_500,
+        },
+      }),
+    );
+    assert.match(html, /Lifecycle confirmed, hindsight not_provided/);
+    assert.match(html, /Later source lifecycle invalidated at/);
+    assert.match(html, /invalidated 1970-01-01T00:00:01.500Z/);
+  });
+
   it('projects only pivots confirmed by entry and marks expired source geometry stale', () => {
     const sourced = position({
       openedAt: 1_000,
@@ -347,6 +375,7 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
       },
     });
     assert.equal(stale?.status, 'stale');
+    assert.equal(stale?.lifecycle, 'expired');
     assert.equal(stale?.geometryStatus, 'unavailable');
     assert.deepEqual(stale?.points, []);
 

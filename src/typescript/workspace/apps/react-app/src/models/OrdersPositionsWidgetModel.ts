@@ -219,6 +219,10 @@ export type ClosedPositionRecord = AutoTraderOutcome & {
 export type PositionStructureOverlay = {
   status: 'known' | 'unknown' | 'stale';
   lifecycle: 'confirmed' | 'invalidated' | 'expired' | 'unknown';
+  subsequentLifecycle?: {
+    state: 'invalidated' | 'expired';
+    atMs: number;
+  };
   hindsight: 'not_provided';
   basis: 'decision_time';
   policyReferenceStatus: 'known' | 'unknown';
@@ -293,6 +297,7 @@ export function projectPositionStructureOverlay(
         : {}),
     };
   }
+  const decisionTimeMs = decisionAtMs!;
   const patternGeometry = context?.structure_pattern_geometry;
   const reversalGeometry = context?.structure_geometry;
   const rawPivots = patternGeometry?.pivots ?? reversalGeometry?.pivots;
@@ -300,7 +305,7 @@ export function projectPositionStructureOverlay(
     patternGeometry?.confirmed_at_ms ?? context?.confirmed_at_ms;
   const formationConfirmedByDecision =
     Number.isFinite(formationConfirmedAt) &&
-    formationConfirmedAt! <= decisionAtMs;
+    formationConfirmedAt! <= decisionTimeMs;
   const confirmations = patternGeometry?.pivot_confirmation_at_ms;
   const detections = patternGeometry?.pivot_detection_at_ms;
   const points: PositionStructureOverlay['points'] = [];
@@ -336,8 +341,8 @@ export function projectPositionStructureOverlay(
       if (
         !Number.isFinite(detectedAt) ||
         !Number.isFinite(confirmedAt) ||
-        detectedAt! > decisionAtMs ||
-        confirmedAt! > decisionAtMs ||
+        detectedAt! > decisionTimeMs ||
+        confirmedAt! > decisionTimeMs ||
         detectedAt! < pivot[0] ||
         confirmedAt! < detectedAt!
       ) {
@@ -364,7 +369,7 @@ export function projectPositionStructureOverlay(
       patternGeometry?.confirmed_at_ms ?? context?.confirmed_at_ms;
     if (
       Number.isFinite(confirmationTime) &&
-      confirmationTime! <= decisionAtMs
+      confirmationTime! <= decisionTimeMs
     ) {
       const invalidation =
         patternGeometry?.invalidation_level ??
@@ -381,7 +386,7 @@ export function projectPositionStructureOverlay(
         Number.isFinite(invalidation) &&
         invalidation > 0 &&
         Number.isFinite(invalidationTimestamp) &&
-        invalidationTimestamp! <= decisionAtMs
+        invalidationTimestamp! <= decisionTimeMs
       ) {
         points.push({
           timestamp: invalidationTimestamp!,
@@ -426,10 +431,31 @@ export function projectPositionStructureOverlay(
     undefined;
   const expiredAtMs =
     patternGeometry?.expired_at_ms ?? context?.expired_at_ms ?? undefined;
+  const decisionTerminalEvents = [
+    ...(Number.isFinite(invalidatedAtMs) && invalidatedAtMs! <= decisionTimeMs
+      ? [{ state: 'invalidated' as const, atMs: invalidatedAtMs! }]
+      : []),
+    ...(Number.isFinite(expiredAtMs) && expiredAtMs! <= decisionTimeMs
+      ? [{ state: 'expired' as const, atMs: expiredAtMs! }]
+      : []),
+    ...(Number.isFinite(expiryAtMs) && expiryAtMs! <= decisionTimeMs
+      ? [{ state: 'expired' as const, atMs: expiryAtMs! }]
+      : []),
+  ].sort((left, right) => left.atMs - right.atMs);
+  const decisionTerminalLifecycle = decisionTerminalEvents[0]?.state;
+  const laterTerminalEvents = [
+    ...(Number.isFinite(invalidatedAtMs) && invalidatedAtMs! > decisionTimeMs
+      ? [{ state: 'invalidated' as const, atMs: invalidatedAtMs! }]
+      : []),
+    ...(Number.isFinite(expiredAtMs) && expiredAtMs! > decisionTimeMs
+      ? [{ state: 'expired' as const, atMs: expiredAtMs! }]
+      : []),
+  ].sort((left, right) => left.atMs - right.atMs);
+  const subsequentLifecycle = laterTerminalEvents[0];
   const staleAtDecision =
-    (Number.isFinite(expiryAtMs) && expiryAtMs! <= decisionAtMs) ||
-    (Number.isFinite(invalidatedAtMs) && invalidatedAtMs! <= decisionAtMs) ||
-    (Number.isFinite(expiredAtMs) && expiredAtMs! <= decisionAtMs);
+    (Number.isFinite(expiryAtMs) && expiryAtMs! <= decisionTimeMs) ||
+    (Number.isFinite(invalidatedAtMs) && invalidatedAtMs! <= decisionTimeMs) ||
+    (Number.isFinite(expiredAtMs) && expiredAtMs! <= decisionTimeMs);
   if (staleAtDecision) points.length = 0;
   const harmonicGeometry = patternGeometry?.harmonic_geometry;
   const harmonicSourceConfirmedByDecision =
@@ -437,7 +463,7 @@ export function projectPositionStructureOverlay(
     attribution?.detectorId === 'HARM-ABCD:v1' &&
     patternGeometry?.detector_id === 'HARM-ABCD:v1' &&
     Number.isFinite(patternGeometry.confirmed_at_ms) &&
-    patternGeometry.confirmed_at_ms! <= decisionAtMs &&
+    patternGeometry.confirmed_at_ms! <= decisionTimeMs &&
     formationConfirmedByDecision &&
     !staleAtDecision;
   const harmonicEvidence = harmonicSourceConfirmedByDecision
@@ -483,13 +509,14 @@ export function projectPositionStructureOverlay(
         : completeIdentity && formationConfirmedByDecision
           ? 'known'
           : 'unknown',
-    lifecycle: Number.isFinite(invalidatedAtMs)
-      ? 'invalidated'
-      : Number.isFinite(expiredAtMs)
-        ? 'expired'
-        : Number.isFinite(context?.confirmed_at_ms)
-          ? 'confirmed'
-          : 'unknown',
+    lifecycle:
+      decisionTerminalLifecycle ??
+      (typeof context?.confirmed_at_ms === 'number' &&
+      Number.isFinite(context.confirmed_at_ms) &&
+      context.confirmed_at_ms <= decisionTimeMs
+        ? 'confirmed'
+        : 'unknown'),
+    ...(subsequentLifecycle ? { subsequentLifecycle } : {}),
     hindsight: 'not_provided',
     basis: 'decision_time',
     geometryStatus: staleAtDecision ? 'unavailable' : geometryStatus,

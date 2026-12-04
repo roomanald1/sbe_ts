@@ -192,6 +192,44 @@ describe('OrdersPositionsWidgetModel', () => {
     assert.equal(unsupportedDetector?.harmonicEvidence, undefined);
   });
 
+  it('keeps post-decision invalidation separate from the decision-time lifecycle', () => {
+    const projected = projectPositionStructureOverlay(
+      outcome({
+        decisionAt: 1_000,
+        structureAttribution: {
+          schemaVersion: 'structure_attribution:v1',
+          catalogueId: 'REV-SFP',
+          detectorId: 'REV-SFP:v1',
+          detectorVersion: 'REV-SFP:v1',
+          variantId: 'sweep-reclaim',
+          parametersSha256: `sha256:${'a'.repeat(64)}`,
+          opportunityClusterId: 'op1-0123456789abcdef0123456789abcdef',
+          armRole: 'primary',
+          context: {
+            occurred_at_ms: 800,
+            detected_at_ms: 900,
+            confirmed_at_ms: 950,
+            invalidated_at_ms: 1_500,
+            direction: 'bullish',
+            timeframe: '1m',
+            level: 100,
+            sweep_extreme: 99,
+          },
+        },
+      }),
+    );
+
+    assert.equal(projected?.status, 'known');
+    assert.equal(projected?.lifecycle, 'confirmed');
+    assert.deepEqual(projected?.subsequentLifecycle, {
+      state: 'invalidated',
+      atMs: 1_500,
+    });
+    assert.ok(
+      projected?.points.some((point) => point.role === 'sweep extreme'),
+    );
+  });
+
   it('groups summary and fill rows only by a unique canonical trade ID', () => {
     const summary = outcome({
       rowId: 'ledger-summary:trade-1',

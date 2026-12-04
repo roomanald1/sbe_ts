@@ -1882,15 +1882,11 @@ function ExcursionPathChart({
             {structureOverlay.direction ?? 'direction unavailable'} /{' '}
             {structureOverlay.timeframe ?? 'timeframe unavailable'}; geometry{' '}
             {structureOverlay.geometryStatus} at decision time. This is setup
-            provenance, not a fill. Lifecycle {structureOverlay.lifecycle}
-            {structureOverlay.invalidatedAtMs
-              ? ` at ${provenanceTimestamp(structureOverlay.invalidatedAtMs)}`
-              : ''}
-            {structureOverlay.expiredAtMs
-              ? ` at ${provenanceTimestamp(structureOverlay.expiredAtMs)}`
-              : ''}
-            , hindsight {structureOverlay.hindsight}. Policy{' '}
-            {structureOverlay.policyReference?.policyId ?? 'unknown'} v
+            provenance, not a fill. Lifecycle {structureOverlay.lifecycle},
+            hindsight {structureOverlay.hindsight}.
+            {structureOverlay.subsequentLifecycle &&
+              ` Later source lifecycle ${structureOverlay.subsequentLifecycle.state} at ${provenanceTimestamp(structureOverlay.subsequentLifecycle.atMs)}.`}{' '}
+            Policy {structureOverlay.policyReference?.policyId ?? 'unknown'} v
             {structureOverlay.policyReference?.policyVersion ?? 'unknown'} (
             {structureOverlay.policyReferenceStatus}). Catalogue{' '}
             {structureOverlay.attribution?.catalogueId ?? 'unavailable'};
@@ -1908,7 +1904,9 @@ function ExcursionPathChart({
             detected {provenanceTimestamp(structureOverlay.detectedAtMs)};
             confirmed {provenanceTimestamp(structureOverlay.confirmedAtMs)};
             expiry {provenanceTimestamp(structureOverlay.expiryAtMs)}; decision{' '}
-            {provenanceTimestamp(structureOverlay.decisionAtMs)}.
+            {provenanceTimestamp(structureOverlay.decisionAtMs)}; invalidated{' '}
+            {provenanceTimestamp(structureOverlay.invalidatedAtMs)}; expired{' '}
+            {provenanceTimestamp(structureOverlay.expiredAtMs)}.
             {structureOverlay.status === 'stale' &&
               ' Evidence was stale at entry; geometry is omitted.'}
             {structureOverlay.status === 'known' &&
