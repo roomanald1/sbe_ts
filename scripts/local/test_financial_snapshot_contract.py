@@ -23,6 +23,10 @@ from financial import (
     validate_pm_durable_ledger_epoch,
 )
 from financial_snapshot import (
+    MARK_EVIDENCE_MAX_PER_SYMBOL,
+    MARK_EVIDENCE_MAX_RECORDS,
+    MARK_EVIDENCE_RETENTION_MS,
+    MARK_EVIDENCE_SAMPLE_INTERVAL_MS,
     collect_market_mark_history,
     collect_match_evidence_ledger,
     collect_paged_source,
@@ -32,6 +36,12 @@ from common import api as diagnostic_api
 
 
 class FinancialSnapshotContractTests(unittest.TestCase):
+    def test_market_mark_history_sampling_and_retention_bounds_match_contract(self):
+        self.assertEqual(MARK_EVIDENCE_RETENTION_MS, 30 * 60 * 1_000)
+        self.assertEqual(MARK_EVIDENCE_SAMPLE_INTERVAL_MS, 10_000)
+        self.assertEqual(MARK_EVIDENCE_MAX_PER_SYMBOL, 180)
+        self.assertEqual(MARK_EVIDENCE_MAX_RECORDS, 128 * 180)
+
     def test_diagnostic_allowlist_permits_only_bounded_paper_market_marks(self):
         params = {"symbol": "BTC-USDT", "after_cursor": 0, "limit": 500}
         response = {
@@ -1232,7 +1242,7 @@ class FinancialSnapshotContractTests(unittest.TestCase):
             "has_more": False,
             "contract_version": 1,
             "retention_ms": 1_800_000,
-            "sample_interval_ms": 4_000,
+            "sample_interval_ms": 10_000,
             "freshness_max_age_ms": 5_000,
         }
         response = {
@@ -1272,7 +1282,7 @@ class FinancialSnapshotContractTests(unittest.TestCase):
         page = {
             "evidence": [mark], "next_cursor": 8, "has_more": True,
             "contract_version": 1, "retention_ms": 1_800_000,
-            "sample_interval_ms": 4_000, "freshness_max_age_ms": 5_000,
+            "sample_interval_ms": 10_000, "freshness_max_age_ms": 5_000,
         }
         response = {"body": page, "bytes": 10, "route": "/internal/market-mark-evidence"}
         with patch("financial_snapshot.api", return_value=response), \
@@ -2142,7 +2152,7 @@ class FinancialSnapshotContractTests(unittest.TestCase):
                 "source_system": "paper_exchange.market_data_cache",
                 "complete": True,
                 "retention_ms": 1_800_000,
-                "sample_interval_ms": 4_000,
+                "sample_interval_ms": 10_000,
                 "freshness_max_age_ms": 5_000,
                 "queried_symbols": ["BTC-USDT", "ETH-USDT"],
                 "complete_symbols": ["BTC-USDT", "ETH-USDT"],
@@ -2440,7 +2450,7 @@ class FinancialSnapshotContractTests(unittest.TestCase):
                         "source_system": "paper_exchange.market_data_cache",
                         "complete": True,
                         "retention_ms": 1_800_000,
-                        "sample_interval_ms": 4_000,
+                        "sample_interval_ms": 10_000,
                         "freshness_max_age_ms": 5_000,
                         "queried_symbols": [],
                         "complete_symbols": [],

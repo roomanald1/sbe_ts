@@ -420,7 +420,7 @@ mod tests {
                     "has_more": false,
                     "contract_version": 1,
                     "retention_ms": 1_800_000,
-                    "sample_interval_ms": 4_000,
+                    "sample_interval_ms": 10_000,
                     "freshness_max_age_ms": 5_000
                 }))
             }),

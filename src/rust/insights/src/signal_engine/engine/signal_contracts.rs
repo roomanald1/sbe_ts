@@ -198,6 +198,18 @@ pub struct StructurePatternGeometry {
     pub invalidated_at_ms: Option<u64>,
     pub expired_at_ms: Option<u64>,
     pub expiry_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harmonic_geometry: Option<StructureHarmonicGeometry>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct StructureHarmonicGeometry {
+    pub measured_ratios: std::collections::BTreeMap<String, f64>,
+    pub ratio_residuals: std::collections::BTreeMap<String, f64>,
+    pub completion_zone_lower: Option<f64>,
+    pub completion_zone_upper: Option<f64>,
+    pub completion_zone_atr: Option<f64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]

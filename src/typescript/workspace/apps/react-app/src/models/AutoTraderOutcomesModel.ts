@@ -85,6 +85,13 @@ type RawStructureAttribution = {
       invalidated_at_ms?: number | null;
       expired_at_ms?: number | null;
       expiry_at_ms?: number | null;
+      harmonic_geometry?: {
+        measured_ratios?: Record<string, number>;
+        ratio_residuals?: Record<string, number>;
+        completion_zone_lower?: number | null;
+        completion_zone_upper?: number | null;
+        completion_zone_atr?: number | null;
+      } | null;
     } | null;
   } | null;
 };

@@ -120,6 +120,20 @@ pub struct StructurePatternGeometry {
     pub invalidated_at_ms: Option<u64>,
     pub expired_at_ms: Option<u64>,
     pub expiry_at_ms: Option<u64>,
+    /// Exact measured HARM-ABCD ratios and the source-projected completion
+    /// zone. Present only for the HARM-ABCD:v1 detector.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub harmonic_geometry: Option<StructureHarmonicGeometry>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, PartialEq, Serialize)]
+#[serde(default)]
+pub struct StructureHarmonicGeometry {
+    pub measured_ratios: BTreeMap<String, f64>,
+    pub ratio_residuals: BTreeMap<String, f64>,
+    pub completion_zone_lower: Option<f64>,
+    pub completion_zone_upper: Option<f64>,
+    pub completion_zone_atr: Option<f64>,
 }
 
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
@@ -1041,6 +1055,15 @@ pub enum StrategySpecificSignal {
     },
 }
 
+/// Typed binding passed to an evaluator only after the live worker revalidates
+/// the active policy, exact profile and current source opportunity.
+#[derive(Clone, Debug)]
+pub(crate) struct ValidatedStructurePolicyInput {
+    pub(crate) reference: crate::StructurePolicyReference,
+    pub(crate) action: crate::StructurePolicyAction,
+    pub(crate) opportunity: crate::StructureAttribution,
+}
+
 /// Typed strategy-only input shared by AutoTrader and Scouts. Market calculations and
 /// lifecycle context are prepared by the caller; evaluators do not read feeds.
 #[derive(Clone, Debug)]
@@ -1049,6 +1072,7 @@ pub struct StrategyInput {
     pub specific_signal: Option<StrategySpecificSignal>,
     pub daily_features: Option<DailyStrategySignalFeatures>,
     pub walk_forward_evidence: Option<StrategyWalkForwardEvidence>,
+    pub(crate) structure_policy: Option<ValidatedStructurePolicyInput>,
     pub direction: Option<SignalDirection>,
     pub strategy: Option<crate::Strategy>,
     pub parameters: BTreeMap<String, f64>,
@@ -1088,6 +1112,7 @@ impl StrategyInput {
             specific_signal: None,
             daily_features,
             walk_forward_evidence,
+            structure_policy: None,
             direction: SignalDirection::from_wire(&signal.direction),
             strategy,
             parameters: parameters.clone(),
@@ -1108,6 +1133,7 @@ impl StrategyInput {
             specific_signal: None,
             daily_features: None,
             walk_forward_evidence: None,
+            structure_policy: None,
             direction: None,
             strategy: None,
             parameters: parameters.clone(),
@@ -1132,6 +1158,7 @@ impl StrategyInput {
             }),
             daily_features: None,
             walk_forward_evidence: None,
+            structure_policy: None,
             direction: None,
             strategy: Some(crate::Strategy::DatedCarry),
             parameters: parameters.clone(),
@@ -1166,6 +1193,7 @@ impl StrategyInput {
             }),
             daily_features: None,
             walk_forward_evidence: None,
+            structure_policy: None,
             direction: None,
             strategy: Some(crate::Strategy::DatedCarry),
             parameters: parameters.clone(),
@@ -1404,7 +1432,7 @@ mod walk_forward_evidence_contract_tests {
 mod structure_projection_contract_tests {
     use super::{
         StrategyInput, StrategyMarketSignal, StructureAttribution, StructureContinuationProjection,
-        StructureReversalGeometry, StructureReversalProjection,
+        StructureCupGeometry, StructureReversalGeometry, StructureReversalProjection,
     };
     use std::collections::BTreeMap;
 
@@ -1864,6 +1892,7 @@ pub struct StrategySignal<'a> {
     pub specific_signal: Option<StrategySpecificSignal>,
     pub daily_features: Option<DailyStrategySignalFeatures>,
     pub walk_forward_evidence: Option<StrategyWalkForwardEvidence>,
+    pub(crate) structure_policy: Option<&'a ValidatedStructurePolicyInput>,
     pub direction: Option<SignalDirection>,
     pub strategy: Option<crate::Strategy>,
     pub parameters: &'a BTreeMap<String, f64>,
@@ -1895,6 +1924,7 @@ impl<'a> StrategySignal<'a> {
             specific_signal: None,
             daily_features,
             walk_forward_evidence,
+            structure_policy: None,
             direction: SignalDirection::from_wire(&signal.direction),
             strategy: signal
                 .strategy
@@ -1918,6 +1948,7 @@ impl<'a> StrategySignal<'a> {
             specific_signal: None,
             daily_features: None,
             walk_forward_evidence: None,
+            structure_policy: None,
             direction: None,
             strategy: None,
             parameters,
@@ -1942,6 +1973,7 @@ impl<'a> StrategySignal<'a> {
             }),
             daily_features: None,
             walk_forward_evidence: None,
+            structure_policy: None,
             direction: None,
             strategy: Some(crate::Strategy::DatedCarry),
             parameters,
@@ -1976,6 +2008,7 @@ impl<'a> StrategySignal<'a> {
             }),
             daily_features: None,
             walk_forward_evidence: None,
+            structure_policy: None,
             direction: None,
             strategy: Some(crate::Strategy::DatedCarry),
             parameters,
@@ -2045,6 +2078,7 @@ impl StrategyInputLike for StrategyInput {
             specific_signal: self.specific_signal.clone(),
             daily_features: self.daily_features,
             walk_forward_evidence: self.walk_forward_evidence.clone(),
+            structure_policy: self.structure_policy.as_ref(),
             direction: self.direction,
             strategy: self.strategy,
             parameters: &self.parameters,

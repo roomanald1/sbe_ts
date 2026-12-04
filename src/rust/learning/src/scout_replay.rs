@@ -7865,11 +7865,39 @@ mod tests {
         assert!(source.is_valid());
         let source_value = serde_json::to_value(&source).unwrap();
         let source_geometry = source_value["context"]["cup_geometry"].clone();
-        let mut pair = json!({
-            "candidate":{"structure_attribution":source_value,"profile_id":"p1","profile_version":2},
-            "symbol":"BTC-USDT","strategy":"live-momentum","direction":"bullish",
-            "market_regime":"trend","horizon_seconds":60,"evaluated_timestamp_ms":659999
-        });
+        let comparison_id = "class-cup-comparison";
+        let opportunity_id = "class-cup-opportunity";
+        let outcome = |outcome_id: &str, role: &str, attribution: Value| {
+            let mut row = json!({
+                "outcome_id":outcome_id,"scout_comparison_id":comparison_id,
+                "scout_comparison_role":role,"profile_id":"p1","profile_version":2,
+                "source_profile_id":"p1","source_profile_version":2,
+                "symbol":"BTC-USDT","strategy":"live-momentum","market_regime":"trend",
+                "direction":"bullish","horizon_seconds":60,
+                "exit_scenario":"default","opportunity_id":opportunity_id,"episode_id":"episode-1",
+                "signal_timestamp_ms":600000,"evaluated_timestamp_ms":659999,
+                "source_event_id":format!("event-{outcome_id}"),"net_return_percent":0.0,
+                "cost_breakdown":{},"strategy_parameters":{},"learning_context":{}
+            });
+            if !attribution.is_null() {
+                row["structure_attribution"] = attribution;
+            }
+            row
+        };
+        let paired = build_paired_return_stream(
+            &json!({"outcomes":[
+                outcome("baseline-1", "baseline", Value::Null),
+                outcome("candidate-1", "candidate", source_value)
+            ]}),
+            &json!({"selected":[]}),
+        );
+        assert_eq!(paired["pairedObservations"].as_array().unwrap().len(), 1);
+        let mut pair = paired["pairedObservations"][0].clone();
+        assert_eq!(
+            pair["candidate"]["structure_attribution"]["opportunity_cluster_id"],
+            "op1-0123456789abcdef0123456789abcdef"
+        );
+        assert_eq!(pair["candidate"]["source_profile_version"], 2);
         let attribution = &pair["candidate"]["structure_attribution"];
         assert!(structure_policy_source_occurrence_is_complete(attribution));
         let (assessments, truncated) =
@@ -7877,6 +7905,8 @@ mod tests {
         assert!(!truncated);
         assert_eq!(assessments.as_array().unwrap().len(), 1);
         assert_eq!(assessments[0]["identity"]["catalogue_id"], "CLASS-CUP");
+        assert_eq!(assessments[0]["profile_id"], "p1");
+        assert_eq!(assessments[0]["profile_version"], 2);
         assert_eq!(
             assessments[0]["identity"]["parameters"],
             pair["candidate"]["structure_attribution"]["parameters"]

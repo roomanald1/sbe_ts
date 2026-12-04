@@ -5,7 +5,7 @@
 //! observing facts that were confirmed later.
 
 use serde::{Deserialize, Serialize};
-use std::collections::VecDeque;
+use std::collections::{BTreeMap, VecDeque};
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Candle {
@@ -479,6 +479,22 @@ pub struct ClassicalReversalAssessment {
     pub invalidated_at_ms: Option<u64>,
     pub expired_at_ms: Option<u64>,
     pub expiry_at_ms: Option<u64>,
+    // This assessment is embedded in bincode model checkpoints; unlike JSON
+    // DTO projections, its optional slot must remain positional even when absent.
+    #[serde(default)]
+    pub harmonic_geometry: Option<StructureHarmonicGeometry>,
+}
+
+/// Source-measured HARM-ABCD ratios and completion zone projected from shared
+/// confirmed pivots and ATR; descriptive evidence only.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct StructureHarmonicGeometry {
+    pub measured_ratios: BTreeMap<String, f64>,
+    pub ratio_residuals: BTreeMap<String, f64>,
+    pub completion_zone_lower: Option<f64>,
+    pub completion_zone_upper: Option<f64>,
+    pub completion_zone_atr: Option<f64>,
 }
 
 #[derive(Deserialize)]
@@ -499,6 +515,8 @@ struct ClassicalReversalAssessmentOwned {
     invalidated_at_ms: Option<u64>,
     expired_at_ms: Option<u64>,
     expiry_at_ms: Option<u64>,
+    #[serde(default)]
+    harmonic_geometry: Option<StructureHarmonicGeometry>,
 }
 
 impl TryFrom<ClassicalReversalAssessmentOwned> for ClassicalReversalAssessment {
@@ -522,6 +540,7 @@ impl TryFrom<ClassicalReversalAssessmentOwned> for ClassicalReversalAssessment {
             invalidated_at_ms: value.invalidated_at_ms,
             expired_at_ms: value.expired_at_ms,
             expiry_at_ms: value.expiry_at_ms,
+            harmonic_geometry: value.harmonic_geometry,
         })
     }
 }
@@ -535,6 +554,7 @@ const CLASS_HS_DETECTOR_ID: &str = "CLASS-HS:v1";
 const CLASS_TRIPLE_DETECTOR_ID: &str = "CLASS-TRIPLE:v1";
 const CLASS_CHANNEL_DETECTOR_ID: &str = "CLASS-CHANNEL:v1";
 const CLASS_RECTANGLE_DETECTOR_ID: &str = "CLASS-RECTANGLE:v1";
+const HARM_ABCD_DETECTOR_ID: &str = "HARM-ABCD:v1";
 const CLASS_ASCENDING_TRIANGLE_DETECTOR_ID: &str = "CLASS-ASCENDING-TRIANGLE:v1";
 const CLASS_DESCENDING_TRIANGLE_DETECTOR_ID: &str = "CLASS-DESCENDING-TRIANGLE:v1";
 const CLASS_SYMMETRIC_TRIANGLE_DETECTOR_ID: &str = "CLASS-SYMMETRIC-TRIANGLE:v1";
@@ -626,6 +646,7 @@ fn unavailable_classical_reversal(
         invalidated_at_ms: None,
         expired_at_ms: None,
         expiry_at_ms: None,
+        harmonic_geometry: None,
     }
 }
 const REVERSAL_123_EXPIRY_BARS: u64 = 20;
@@ -814,6 +835,7 @@ mod static_detector_id_serde {
             "CLASS-TRIPLE:v1" => Some("CLASS-TRIPLE:v1"),
             "CLASS-CHANNEL:v1" => Some("CLASS-CHANNEL:v1"),
             "CLASS-RECTANGLE:v1" => Some("CLASS-RECTANGLE:v1"),
+            "HARM-ABCD:v1" => Some("HARM-ABCD:v1"),
             "CLASS-ASCENDING-TRIANGLE:v1" => Some("CLASS-ASCENDING-TRIANGLE:v1"),
             "CLASS-DESCENDING-TRIANGLE:v1" => Some("CLASS-DESCENDING-TRIANGLE:v1"),
             "CLASS-SYMMETRIC-TRIANGLE:v1" => Some("CLASS-SYMMETRIC-TRIANGLE:v1"),
@@ -1522,6 +1544,7 @@ impl MarketStructureModel {
             self.current_class_triple_assessment(),
             self.current_class_channel_assessment(),
             self.current_class_rectangle_assessment(),
+            self.current_harm_abcd_assessment(),
             self.current_class_triangle_assessment(CLASS_ASCENDING_TRIANGLE_DETECTOR_ID),
             self.current_class_triangle_assessment(CLASS_DESCENDING_TRIANGLE_DETECTOR_ID),
             self.current_class_triangle_assessment(CLASS_SYMMETRIC_TRIANGLE_DETECTOR_ID),
@@ -1557,6 +1580,7 @@ impl MarketStructureModel {
             invalidated_at_ms: None,
             expired_at_ms: None,
             expiry_at_ms: None,
+            harmonic_geometry: None,
         };
         let Some(last_bar) = self.bars.back().filter(|bar| bar.closed) else {
             return unavailable(if self.bars.is_empty() {
@@ -1796,6 +1820,7 @@ impl MarketStructureModel {
             invalidated_at_ms: invalidation,
             expired_at_ms: expired.then_some(end_at),
             expiry_at_ms: Some(expiry_at_ms),
+            harmonic_geometry: None,
         }
     }
 
@@ -1826,6 +1851,7 @@ impl MarketStructureModel {
             invalidated_at_ms: None,
             expired_at_ms: None,
             expiry_at_ms: None,
+            harmonic_geometry: None,
         };
         let Some(last_bar) = self.bars.back().filter(|bar| bar.closed) else {
             return unavailable(if self.bars.is_empty() {
@@ -1974,6 +2000,7 @@ impl MarketStructureModel {
             invalidated_at_ms: invalidated.then_some(observed),
             expired_at_ms: expired.then_some(observed),
             expiry_at_ms: Some(expiry),
+            harmonic_geometry: None,
         }
     }
 
@@ -2006,6 +2033,7 @@ impl MarketStructureModel {
             invalidated_at_ms: None,
             expired_at_ms: None,
             expiry_at_ms: None,
+            harmonic_geometry: None,
         };
         let Some(last_bar) = self.bars.back().filter(|bar| bar.closed) else {
             return unavailable(if self.bars.is_empty() {
@@ -2206,6 +2234,210 @@ impl MarketStructureModel {
             invalidated_at_ms,
             expired_at_ms: expired.then_some(observed_at_ms),
             expiry_at_ms: Some(expiry_at_ms),
+            harmonic_geometry: None,
+        }
+    }
+
+    /// HARM-ABCD:v1 uses four alternating, source-confirmed pivots. BC/AB is
+    /// constrained to the canonical bounded range and CD is compared to an
+    /// equal-leg completion projected into a half-ATR zone. This is geometry
+    /// evidence only; no order or profitability claim is implied.
+    fn current_harm_abcd_assessment(&self) -> ClassicalReversalAssessment {
+        let unavailable = |status| {
+            unavailable_classical_reversal(
+                HARM_ABCD_DETECTOR_ID,
+                status,
+                self.status.observed_at_ms,
+            )
+        };
+        let no_match = || ClassicalReversalAssessment {
+            detector_id: HARM_ABCD_DETECTOR_ID,
+            result: ReversalResult::NoMatch,
+            direction: None,
+            observed_at_ms: self.status.last_closed_at_ms,
+            pivots: Vec::new(),
+            pivot_detection_at_ms: Vec::new(),
+            pivot_confirmation_at_ms: Vec::new(),
+            invalidation_anchor_index: None,
+            invalidation_level: None,
+            target_level: None,
+            occurred_at_ms: None,
+            detected_at_ms: None,
+            confirmed_at_ms: None,
+            invalidated_at_ms: None,
+            expired_at_ms: None,
+            expiry_at_ms: None,
+            harmonic_geometry: None,
+        };
+        let Some(last_bar) = self.bars.back().filter(|bar| bar.closed) else {
+            return unavailable(if self.bars.is_empty() {
+                self.status.availability
+            } else {
+                Availability::DevelopingOnly
+            });
+        };
+        if self.status.availability != Availability::Available {
+            return unavailable(self.status.availability);
+        }
+        let Some(atr) = self.atr().filter(|atr| atr.is_finite() && *atr > 0.0) else {
+            return unavailable(Availability::MissingRequiredData);
+        };
+        let swings = self
+            .swings
+            .iter()
+            .filter(|swing| {
+                !swing.developing
+                    && swing.invalidated_at_ms.is_none()
+                    && swing
+                        .confirmed_at_ms
+                        .is_some_and(|at| at <= last_bar.close_time_ms)
+                    && swing.occurrence_at_ms <= last_bar.close_time_ms
+            })
+            .collect::<Vec<_>>();
+        if swings.len() < 4 {
+            return unavailable(Availability::WarmingUp);
+        }
+        let pivots = &swings[swings.len() - 4..];
+        if pivots.windows(2).any(|pair| {
+            pair[0].kind == pair[1].kind || pair[0].occurrence_at_ms >= pair[1].occurrence_at_ms
+        }) || pivots.iter().any(|swing| {
+            !swing.price.is_finite()
+                || swing.price <= 0.0
+                || swing.occurrence_at_ms > swing.detected_at_ms
+                || swing.confirmed_at_ms.is_none_or(|confirmed| {
+                    swing.detected_at_ms > confirmed || confirmed > last_bar.close_time_ms
+                })
+        }) {
+            return no_match();
+        }
+        let bullish = pivots[0].kind == SwingKind::High;
+        let orientation_valid = if bullish {
+            pivots[0].kind == SwingKind::High
+                && pivots[1].kind == SwingKind::Low
+                && pivots[2].kind == SwingKind::High
+                && pivots[3].kind == SwingKind::Low
+                && pivots[0].price > pivots[1].price
+                && pivots[2].price > pivots[1].price
+                && pivots[2].price > pivots[3].price
+        } else {
+            pivots[0].kind == SwingKind::Low
+                && pivots[1].kind == SwingKind::High
+                && pivots[2].kind == SwingKind::Low
+                && pivots[3].kind == SwingKind::High
+                && pivots[0].price < pivots[1].price
+                && pivots[2].price < pivots[1].price
+                && pivots[2].price < pivots[3].price
+        };
+        let ab = (pivots[1].price - pivots[0].price).abs();
+        let bc = (pivots[2].price - pivots[1].price).abs();
+        let cd = (pivots[3].price - pivots[2].price).abs();
+        if !orientation_valid || !ab.is_finite() || ab <= f64::EPSILON {
+            return no_match();
+        }
+        let bc_ab = bc / ab;
+        let cd_ab = cd / ab;
+        let cd_bc = cd / bc;
+        if !bc_ab.is_finite()
+            || !cd_ab.is_finite()
+            || !cd_bc.is_finite()
+            || !(0.382..=0.886).contains(&bc_ab)
+            || !(0.90..=1.10).contains(&cd_ab)
+        {
+            return no_match();
+        }
+        let projected_d = if bullish {
+            pivots[2].price - ab
+        } else {
+            pivots[2].price + ab
+        };
+        let completion_zone_atr = 0.50;
+        let half_width = atr * completion_zone_atr / 2.0;
+        let lower = projected_d - half_width;
+        let upper = projected_d + half_width;
+        if !projected_d.is_finite()
+            || !lower.is_finite()
+            || !upper.is_finite()
+            || lower <= 0.0
+            || upper <= lower
+            || pivots[3].price < lower
+            || pivots[3].price > upper
+        {
+            return no_match();
+        }
+        let latest_pivot_confirmation = pivots
+            .iter()
+            .filter_map(|swing| swing.confirmed_at_ms)
+            .max()
+            .unwrap_or(u64::MAX);
+        if latest_pivot_confirmation >= last_bar.close_time_ms {
+            return unavailable(Availability::DevelopingOnly);
+        }
+        let expiry_at_ms = latest_pivot_confirmation
+            .saturating_add(self.config.interval_ms.max(1).saturating_mul(10));
+        let invalidation_level = if bullish { lower } else { upper };
+        let invalidated_at_ms = self
+            .bars
+            .iter()
+            .filter(|bar| {
+                bar.closed
+                    && bar.close_time_ms > latest_pivot_confirmation
+                    && bar.close_time_ms <= expiry_at_ms
+            })
+            .find_map(|bar| {
+                ((bullish && bar.close < lower) || (!bullish && bar.close > upper))
+                    .then_some(bar.close_time_ms)
+            });
+        let expired = last_bar.close_time_ms > expiry_at_ms && invalidated_at_ms.is_none();
+        let terminal = invalidated_at_ms.is_some() || expired;
+        let direction = (!terminal).then_some(if bullish {
+            ReversalDirection::Bullish
+        } else {
+            ReversalDirection::Bearish
+        });
+        let mut measured_ratios = BTreeMap::new();
+        measured_ratios.insert("bc_ab".to_owned(), bc_ab);
+        measured_ratios.insert("cd_ab".to_owned(), cd_ab);
+        measured_ratios.insert("cd_bc".to_owned(), cd_bc);
+        let mut ratio_residuals = BTreeMap::new();
+        ratio_residuals.insert("cd_ab_to_equal_leg".to_owned(), (cd_ab - 1.0).abs());
+        ratio_residuals.insert(
+            "cd_bc_to_reciprocal_bc_ab".to_owned(),
+            (cd_bc - 1.0 / bc_ab).abs(),
+        );
+        ClassicalReversalAssessment {
+            detector_id: HARM_ABCD_DETECTOR_ID,
+            result: if terminal {
+                ReversalResult::NoMatch
+            } else {
+                ReversalResult::Match
+            },
+            direction,
+            observed_at_ms: Some(last_bar.close_time_ms),
+            pivots: pivots
+                .iter()
+                .map(|swing| (swing.occurrence_at_ms, swing.price))
+                .collect(),
+            pivot_detection_at_ms: pivots.iter().map(|swing| swing.detected_at_ms).collect(),
+            pivot_confirmation_at_ms: pivots
+                .iter()
+                .map(|swing| swing.confirmed_at_ms.unwrap_or(swing.detected_at_ms))
+                .collect(),
+            invalidation_anchor_index: Some(3),
+            invalidation_level: Some(invalidation_level),
+            target_level: Some(pivots[2].price),
+            occurred_at_ms: Some(pivots[0].occurrence_at_ms),
+            detected_at_ms: pivots.iter().map(|swing| swing.detected_at_ms).max(),
+            confirmed_at_ms: Some(last_bar.close_time_ms),
+            invalidated_at_ms,
+            expired_at_ms: expired.then_some(last_bar.close_time_ms),
+            expiry_at_ms: Some(expiry_at_ms),
+            harmonic_geometry: Some(StructureHarmonicGeometry {
+                measured_ratios,
+                ratio_residuals,
+                completion_zone_lower: Some(lower),
+                completion_zone_upper: Some(upper),
+                completion_zone_atr: Some(atr),
+            }),
         }
     }
 
@@ -2248,6 +2480,7 @@ impl MarketStructureModel {
             invalidated_at_ms: None,
             expired_at_ms: None,
             expiry_at_ms: None,
+            harmonic_geometry: None,
         };
         let Some(last_bar) = self.bars.back().filter(|bar| bar.closed) else {
             return unavailable(if self.bars.is_empty() {
@@ -2418,6 +2651,7 @@ impl MarketStructureModel {
             invalidated_at_ms: invalidated.then_some(last_bar.close_time_ms),
             expired_at_ms: expired.then_some(last_bar.close_time_ms),
             expiry_at_ms: Some(expiry),
+            harmonic_geometry: None,
         }
     }
 
@@ -2468,6 +2702,7 @@ impl MarketStructureModel {
             invalidated_at_ms: None,
             expired_at_ms: None,
             expiry_at_ms: None,
+            harmonic_geometry: None,
         };
         let Some(atr) = self.atr().filter(|atr| atr.is_finite() && *atr > 0.0) else {
             return unavailable(Availability::MissingRequiredData);
@@ -2669,6 +2904,7 @@ impl MarketStructureModel {
             invalidated_at_ms: invalidated.then_some(last_bar.close_time_ms),
             expired_at_ms: expired.then_some(last_bar.close_time_ms),
             expiry_at_ms: Some(expiry),
+            harmonic_geometry: None,
         }
     }
 
@@ -4786,6 +5022,45 @@ mod tests {
         m
     }
 
+    fn harmonic_abcd_fixture(
+        bullish: bool,
+        close: f64,
+        close_time_ms: u64,
+    ) -> MarketStructureModel {
+        let mut m = model();
+        m.status.availability = Availability::Available;
+        m.status.observed_at_ms = Some(close_time_ms);
+        m.status.last_closed_at_ms = Some(close_time_ms);
+        let mut bar = candle_ohlc(5, close, close + 1.0, close - 1.0, close, true);
+        bar.open_time_ms = close_time_ms.saturating_sub(59_999);
+        bar.close_time_ms = close_time_ms;
+        m.bars.push_back(bar);
+        let pivots = if bullish {
+            [
+                (SwingKind::High, 100.0),
+                (SwingKind::Low, 90.0),
+                (SwingKind::High, 95.0),
+                (SwingKind::Low, 85.0),
+            ]
+        } else {
+            [
+                (SwingKind::Low, 90.0),
+                (SwingKind::High, 100.0),
+                (SwingKind::Low, 95.0),
+                (SwingKind::High, 105.0),
+            ]
+        };
+        for (index, (kind, price)) in pivots.into_iter().enumerate() {
+            m.swings.push_back(swing(
+                kind,
+                SwingClass::Unclassified,
+                price,
+                index as u64 * 60_000,
+            ));
+        }
+        m
+    }
+
     #[test]
     fn class_cup_develops_from_causal_rounded_pivots_and_confirms_on_strict_rim_close() {
         let developing_model = class_cup_fixture(99.0, 94.0, 100.0, 659_999);
@@ -4890,6 +5165,96 @@ mod tests {
             stale.current_class_cup_assessment().lifecycle,
             ClassCupLifecycle::Unavailable(Availability::Stale)
         );
+    }
+
+    #[test]
+    fn harm_abcd_emits_causal_mirrored_ratios_and_completion_zone() {
+        for (bullish, expected_direction) in [
+            (true, ReversalDirection::Bullish),
+            (false, ReversalDirection::Bearish),
+        ] {
+            let model = harmonic_abcd_fixture(bullish, if bullish { 85.0 } else { 105.0 }, 299_999);
+            let assessment = model.current_harm_abcd_assessment();
+            assert_eq!(assessment.detector_id, HARM_ABCD_DETECTOR_ID);
+            assert_eq!(assessment.result, ReversalResult::Match);
+            assert_eq!(assessment.direction, Some(expected_direction));
+            assert_eq!(assessment.pivots.len(), 4);
+            assert_eq!(
+                assessment.pivot_detection_at_ms,
+                vec![60_000, 120_000, 180_000, 240_000]
+            );
+            assert_eq!(
+                assessment.pivot_confirmation_at_ms,
+                vec![60_000, 120_000, 180_000, 240_000]
+            );
+            assert_eq!(assessment.occurred_at_ms, Some(0));
+            assert_eq!(assessment.detected_at_ms, Some(240_000));
+            assert_eq!(assessment.confirmed_at_ms, Some(299_999));
+            assert!(
+                assessment.confirmed_at_ms.unwrap()
+                    > *assessment.pivot_confirmation_at_ms.iter().max().unwrap()
+            );
+            let geometry = assessment.harmonic_geometry.as_ref().unwrap();
+            assert_eq!(geometry.measured_ratios.get("bc_ab"), Some(&0.5));
+            assert_eq!(geometry.measured_ratios.get("cd_ab"), Some(&1.0));
+            assert_eq!(geometry.measured_ratios.get("cd_bc"), Some(&2.0));
+            assert_eq!(
+                geometry.ratio_residuals.get("cd_ab_to_equal_leg"),
+                Some(&0.0)
+            );
+            assert_eq!(
+                geometry.ratio_residuals.get("cd_bc_to_reciprocal_bc_ab"),
+                Some(&0.0)
+            );
+            assert_eq!(geometry.completion_zone_atr, Some(2.0));
+            if bullish {
+                assert_eq!(geometry.completion_zone_lower, Some(84.5));
+                assert_eq!(geometry.completion_zone_upper, Some(85.5));
+                assert_eq!(assessment.invalidation_level, Some(84.5));
+                assert_eq!(assessment.target_level, Some(95.0));
+            } else {
+                assert_eq!(geometry.completion_zone_lower, Some(104.5));
+                assert_eq!(geometry.completion_zone_upper, Some(105.5));
+                assert_eq!(assessment.invalidation_level, Some(105.5));
+                assert_eq!(assessment.target_level, Some(95.0));
+            }
+        }
+    }
+
+    #[test]
+    fn harm_abcd_rejects_missing_or_malformed_pivots_and_tracks_lifecycle() {
+        let mut missing = harmonic_abcd_fixture(true, 85.0, 299_999);
+        missing.swings.back_mut().unwrap().confirmed_at_ms = None;
+        assert_eq!(
+            missing.current_harm_abcd_assessment().result,
+            ReversalResult::Unavailable(Availability::WarmingUp)
+        );
+
+        let mut malformed = harmonic_abcd_fixture(true, 85.0, 299_999);
+        malformed.swings.back_mut().unwrap().kind = SwingKind::High;
+        assert_eq!(
+            malformed.current_harm_abcd_assessment().result,
+            ReversalResult::NoMatch
+        );
+
+        let mut outside_zone = harmonic_abcd_fixture(true, 85.0, 299_999);
+        outside_zone.swings.back_mut().unwrap().price = 84.0;
+        assert_eq!(
+            outside_zone.current_harm_abcd_assessment().result,
+            ReversalResult::NoMatch
+        );
+
+        let invalidated =
+            harmonic_abcd_fixture(true, 84.49, 299_999).current_harm_abcd_assessment();
+        assert_eq!(invalidated.result, ReversalResult::NoMatch);
+        assert_eq!(invalidated.invalidated_at_ms, Some(299_999));
+        assert_eq!(invalidated.expired_at_ms, None);
+
+        let expired = harmonic_abcd_fixture(true, 85.0, 840_001).current_harm_abcd_assessment();
+        assert_eq!(expired.result, ReversalResult::NoMatch);
+        assert_eq!(expired.expired_at_ms, Some(840_001));
+        assert_eq!(expired.expiry_at_ms, Some(840_000));
+        assert_eq!(expired.invalidated_at_ms, None);
     }
 
     fn classical_reversal_fixture(

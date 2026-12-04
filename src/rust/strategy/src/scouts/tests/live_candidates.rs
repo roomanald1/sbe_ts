@@ -35,6 +35,7 @@ mod tests {
             scout_arm_evidence: None,
             structure_geometry: None,
             structure_pattern_geometry: None,
+            cup_geometry: None,
         };
         let action = strategies::StructurePolicyAction {
             schema_version: 1,
@@ -43,6 +44,7 @@ mod tests {
             stop_anchor: "sweep_extreme_plus_atr_buffer".into(),
             stop_buffer_atr: 0.1,
             target_anchor: "confirmed_opposing_swing".into(),
+            pattern_boundary: None,
             trailing_activation_percent: None,
             trailing_distance_percent: None,
         };
@@ -121,6 +123,7 @@ mod tests {
                 scout_arm_evidence: None,
                 structure_geometry: None,
                 structure_pattern_geometry: None,
+                cup_geometry: None,
             }),
         }
     }

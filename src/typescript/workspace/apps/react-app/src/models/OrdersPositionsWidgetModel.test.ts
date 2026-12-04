@@ -127,6 +127,71 @@ describe('OrdersPositionsWidgetModel', () => {
     assert.deepEqual(legacy?.points, []);
   });
 
+  it('projects source-measured harmonic ratios and candidate zone only after confirmation by decision', () => {
+    const sourced = outcome({
+      decisionAt: 1_000,
+      structureAttribution: {
+        schemaVersion: 'structure_attribution:v1',
+        catalogueId: 'HARM-ABCD',
+        detectorId: 'HARM-ABCD:v1',
+        detectorVersion: 'HARM-ABCD:v1',
+        variantId: 'equal-leg',
+        parametersSha256: `sha256:${'a'.repeat(64)}`,
+        opportunityClusterId: 'harm-op-1',
+        armRole: 'primary',
+        context: {
+          confirmed_at_ms: 950,
+          structure_pattern_geometry: {
+            detector_id: 'HARM-ABCD:v1',
+            confirmed_at_ms: 950,
+            harmonic_geometry: {
+              measured_ratios: { cd_ab: 1.02, bc_ab: 0.618 },
+              ratio_residuals: { cd_ab_to_equal_leg: 0.02 },
+              completion_zone_lower: 84.5,
+              completion_zone_upper: 86.25,
+              completion_zone_atr: 0.35,
+            },
+          },
+        },
+      },
+    });
+    const projected = projectPositionStructureOverlay(sourced);
+    assert.deepEqual(projected?.harmonicEvidence, {
+      measuredRatios: [
+        { name: 'bc_ab', value: 0.618 },
+        { name: 'cd_ab', value: 1.02 },
+      ],
+      ratioResiduals: [{ name: 'cd_ab_to_equal_leg', value: 0.02 }],
+      completionZone: { lower: 84.5, upper: 86.25, atr: 0.35 },
+    });
+
+    const laterConfirmation = projectPositionStructureOverlay({
+      ...sourced,
+      structureAttribution: {
+        ...sourced.structureAttribution!,
+        context: {
+          ...sourced.structureAttribution!.context!,
+          confirmed_at_ms: 1_100,
+          structure_pattern_geometry: {
+            ...sourced.structureAttribution!.context!
+              .structure_pattern_geometry!,
+            confirmed_at_ms: 1_100,
+          },
+        },
+      },
+    });
+    assert.equal(laterConfirmation?.harmonicEvidence, undefined);
+
+    const unsupportedDetector = projectPositionStructureOverlay({
+      ...sourced,
+      structureAttribution: {
+        ...sourced.structureAttribution!,
+        detectorId: 'CLASS-DOUBLE:v1',
+      },
+    });
+    assert.equal(unsupportedDetector?.harmonicEvidence, undefined);
+  });
+
   it('groups summary and fill rows only by a unique canonical trade ID', () => {
     const summary = outcome({
       rowId: 'ledger-summary:trade-1',

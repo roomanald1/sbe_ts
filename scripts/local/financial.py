@@ -1382,7 +1382,7 @@ def reconcile_interval_position_marks(
             or type(market_history.get("retention_ms")) is not int
             or market_history.get("retention_ms") != 1_800_000
             or type(market_history.get("sample_interval_ms")) is not int
-            or market_history.get("sample_interval_ms") != 4_000
+            or market_history.get("sample_interval_ms") != 10_000
             or type(market_history.get("freshness_max_age_ms")) is not int
             or market_history.get("freshness_max_age_ms") != 5_000
             or not isinstance(market_history.get("marks"), list)):

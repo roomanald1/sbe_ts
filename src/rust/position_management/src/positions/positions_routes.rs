@@ -231,6 +231,39 @@ pub async fn start_test_rsocket_service_with_writer(
     Ok(start_position_rsocket(router, store, address))
 }
 
+/// Start the durable test PM service with its real barrier worker and
+/// source-validating market-mark pollers for every supplied fixture symbol.
+#[cfg(feature = "test-support")]
+pub async fn start_test_rsocket_service_with_writer_barrier_worker_and_market_mark_pollers(
+    path: PathBuf,
+    address: String,
+    symbols: &[&str],
+) -> anyhow::Result<(
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+    Vec<tokio::task::JoinHandle<()>>,
+)> {
+    crate::positions::paper_exchange_client::clear_paper_exchange_client_for_tests();
+    let store = Arc::new(PositionStore::load_from_path(path).await?);
+    let _ = POSITION_STORE_FOR_QUEUE_METRICS.set(Arc::clone(&store));
+    let mut market_mark_pollers = Vec::with_capacity(symbols.len());
+    for symbol in symbols {
+        match store.start_test_market_mark_poller(symbol).await {
+            Ok(worker) => market_mark_pollers.push(worker),
+            Err(error) => {
+                for worker in market_mark_pollers {
+                    worker.abort();
+                }
+                return Err(error);
+            }
+        }
+    }
+    let router = position_router(Arc::clone(&store));
+    let barrier_worker = tokio::spawn(barrier_order_loop(Arc::clone(&store)));
+    let server = start_position_rsocket(router, store, address);
+    Ok((server, barrier_worker, market_mark_pollers))
+}
+
 /// Start the real test RSocket service with only its existing barrier matcher
 /// worker enabled and a caller-owned virtual clock. Other service pollers stay
 /// disabled so this fixture has no unrelated feed or exchange dependencies.

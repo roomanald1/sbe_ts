@@ -1065,6 +1065,7 @@ async fn set_scout_configuration(
 // direction, so probes from unrelated instruments are never pooled.
 const MAX_PARAMETER_VARIANTS_PER_BATCH: usize = 5;
 const MAX_LIVE_PROFILES_PER_SYMBOL_DIRECTION: usize = 2;
+const MAX_SCOUT_PLAN_CANDIDATES: usize = 512;
 const SCOUT_PARAMETER_SAMPLE_INTERVAL_MS: u64 = 4 * 60 * 60 * 1_000;
 const MIN_BASELINE_LOSS_SAMPLES_FOR_WIDER_STOP_EXPLORATION: usize = 20;
 const MAX_BASELINE_WIN_RATE_FOR_WIDER_STOP_EXPLORATION: f64 = 0.45;
@@ -1097,6 +1098,21 @@ fn baseline_losses_are_obvious(
                 && realized_pnl.is_finite()
                 && realized_pnl < 0.0
         })
+}
+
+fn validate_live_scout_candidate_capacity(
+    candidate_count: usize,
+) -> Result<(), (StatusCode, String)> {
+    if candidate_count <= MAX_SCOUT_PLAN_CANDIDATES {
+        return Ok(());
+    }
+    Err((
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!(
+            "live Scout input produced {candidate_count} candidate groups, exceeding the {}-group ScoutPlan limit; request rejected without scheduling, retry as bounded source-opportunity batches",
+            MAX_SCOUT_PLAN_CANDIDATES
+        ),
+    ))
 }
 
 fn wider_stop_loss_probe(
@@ -3743,6 +3759,10 @@ async fn receive_live_scout_inputs(
     if candidates.is_empty() {
         return Ok(StatusCode::NO_CONTENT);
     }
+    // Reject the entire source batch before calling the planner. Never truncate
+    // here: omitted source opportunities would otherwise disappear without a
+    // durable disposition, while a larger ScoutPlan is rejected atomically.
+    validate_live_scout_candidate_capacity(candidates.len())?;
     let request_id = format!(
         "live-inputs:{}",
         probe_id(&serde_json::to_string(&candidates).unwrap_or_default())
@@ -3758,6 +3778,24 @@ async fn receive_live_scout_inputs(
     };
     let _ = create_scout_plan(State(service), Json(plan)).await?;
     Ok(StatusCode::ACCEPTED)
+}
+
+#[cfg(test)]
+mod live_scout_capacity_tests {
+    use super::{MAX_SCOUT_PLAN_CANDIDATES, validate_live_scout_candidate_capacity};
+    use axum::http::StatusCode;
+
+    #[test]
+    fn live_input_candidate_capacity_rejects_atomically_without_truncation() {
+        assert!(validate_live_scout_candidate_capacity(MAX_SCOUT_PLAN_CANDIDATES).is_ok());
+
+        let (status, detail) =
+            validate_live_scout_candidate_capacity(MAX_SCOUT_PLAN_CANDIDATES + 1).unwrap_err();
+        assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(detail.contains("513 candidate groups"));
+        assert!(detail.contains("rejected without scheduling"));
+        assert!(detail.contains("bounded source-opportunity batches"));
+    }
 }
 
 #[cfg(test)]
@@ -4722,13 +4760,17 @@ mod structure_attribution_pair_tests {
         ]);
         let geometry = strategies::StructurePatternGeometry {
             detector_id: "CLASS-RECTANGLE:v1".into(),
+            harmonic_geometry: None,
             observed_at_ms: Some(500),
             pivots: Some(vec![(100, 110.0), (200, 100.0), (300, 111.0), (400, 99.0)]),
             pivot_detection_at_ms: Some(vec![110, 210, 310, 410]),
             pivot_confirmation_at_ms: Some(vec![120, 220, 320, 420]),
             invalidation_anchor_index: Some(2),
             invalidation_level: Some(111.0),
-            target_level: Some(85.5),
+            // At confirmed_at_ms=500 the causal lower boundary projects to
+            // 98.5 and the upper boundary to 112.0; a one-width measured move
+            // therefore targets 85.0 for this bearish fixture.
+            target_level: Some(85.0),
             occurred_at_ms: Some(100),
             detected_at_ms: Some(410),
             confirmed_at_ms: Some(500),

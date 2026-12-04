@@ -140,32 +140,48 @@ fn profile_protective_barrier_target_return_percent(
         target = 0.0;
         reason = "breakeven-protection";
     }
-    let selected_structure_stop = position
-        .exit_parameter_provenance
-        .as_ref()
-        .is_some_and(|provenance| {
-            if provenance["structure_policy_application"]["status"] != "applied" {
-                return false;
-            }
-            matches!(
-                (
-                    provenance["structure_policy_application"]["catalogue_id"].as_str(),
-                    provenance["stop_loss"]["source"].as_str(),
-                ),
-                (
-                    Some("REV-SFP"),
-                    Some("validated_rev_sfp_structure_policy")
-                ) | (
-                    Some("REV-123"),
-                    Some("validated_rev_123_structure_policy")
-                ) | (
-                    Some("CLASS-RECTANGLE"),
-                    Some("validated_class_rectangle_structure_policy")
+    let selected_structure_stop =
+        position
+            .exit_parameter_provenance
+            .as_ref()
+            .is_some_and(|provenance| {
+                if provenance["structure_policy_application"]["status"] != "applied" {
+                    return false;
+                }
+                matches!(
+                    (
+                        provenance["structure_policy_application"]["catalogue_id"].as_str(),
+                        provenance["stop_loss"]["source"].as_str(),
+                    ),
+                    (Some("REV-SFP"), Some("validated_rev_sfp_structure_policy"))
+                        | (Some("REV-123"), Some("validated_rev_123_structure_policy"))
+                        | (
+                            Some("CLASS-RECTANGLE"),
+                            Some("validated_class_rectangle_structure_policy")
+                        )
+                        | (
+                            Some("CLASS-ASCENDING-TRIANGLE"),
+                            Some("validated_class_ascending_triangle_structure_policy")
+                        )
+                        | (
+                            Some("CLASS-DESCENDING-TRIANGLE"),
+                            Some("validated_class_descending_triangle_structure_policy")
+                        )
+                        | (
+                            Some("CLASS-SYMMETRIC-TRIANGLE"),
+                            Some("validated_class_symmetric_triangle_structure_policy")
+                        )
+                        | (
+                            Some("CLASS-RISING-WEDGE"),
+                            Some("validated_class_rising_wedge_structure_policy")
+                        )
+                        | (
+                            Some("CLASS-FALLING-WEDGE"),
+                            Some("validated_class_falling_wedge_structure_policy")
+                        )
                 )
-            )
-        });
-    (target > -stop_percent + 1e-9
-        || (reason == "initial-stop-floor" && selected_structure_stop))
+            });
+    (target > -stop_percent + 1e-9 || (reason == "initial-stop-floor" && selected_structure_stop))
         .then_some(ProfileProtectionTarget {
             net_return_percent: target,
             reason,
@@ -219,12 +235,29 @@ pub(super) fn profile_trigger_override_at(
     let profile_version = provenance["profile_version"].as_u64()?;
     let applied_structure_catalogue = provenance["structure_policy_application"]["catalogue_id"]
         .as_str()
-        .filter(|catalogue| matches!(*catalogue, "REV-SFP" | "REV-123" | "CLASS-RECTANGLE"));
+        .filter(|catalogue| {
+            matches!(
+                *catalogue,
+                "REV-SFP"
+                    | "REV-123"
+                    | "CLASS-RECTANGLE"
+                    | "CLASS-ASCENDING-TRIANGLE"
+                    | "CLASS-DESCENDING-TRIANGLE"
+                    | "CLASS-SYMMETRIC-TRIANGLE"
+                    | "CLASS-RISING-WEDGE"
+                    | "CLASS-FALLING-WEDGE"
+            )
+        });
     let expected_structure_stop_source =
         applied_structure_catalogue.map(|catalogue| match catalogue {
             "REV-SFP" => "validated_rev_sfp_structure_policy",
             "REV-123" => "validated_rev_123_structure_policy",
             "CLASS-RECTANGLE" => "validated_class_rectangle_structure_policy",
+            "CLASS-ASCENDING-TRIANGLE" => "validated_class_ascending_triangle_structure_policy",
+            "CLASS-DESCENDING-TRIANGLE" => "validated_class_descending_triangle_structure_policy",
+            "CLASS-SYMMETRIC-TRIANGLE" => "validated_class_symmetric_triangle_structure_policy",
+            "CLASS-RISING-WEDGE" => "validated_class_rising_wedge_structure_policy",
+            "CLASS-FALLING-WEDGE" => "validated_class_falling_wedge_structure_policy",
             _ => unreachable!(),
         });
     if target.reason == "initial-stop-floor"

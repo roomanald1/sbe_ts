@@ -83,10 +83,8 @@ fn benchmark_entry_intent_batch_timings()
 }
 
 #[cfg(feature = "benchmark-support")]
-fn benchmark_entry_intent_batch_timing_enabled()
--> &'static std::sync::atomic::AtomicBool {
-    static ENABLED: std::sync::OnceLock<std::sync::atomic::AtomicBool> =
-        std::sync::OnceLock::new();
+fn benchmark_entry_intent_batch_timing_enabled() -> &'static std::sync::atomic::AtomicBool {
+    static ENABLED: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
     ENABLED.get_or_init(|| std::sync::atomic::AtomicBool::new(false))
 }
 
@@ -1537,6 +1535,207 @@ where
     measurements
 }
 
+/// Produce repeated durable-before-submit observations on one shared
+/// AutoTrader state. Each bounded wave uses distinct allowlisted symbols and
+/// proceeds to the next wave only after the local PM double has returned a
+/// definitive rejection and AutoTrader has durably recorded that terminal
+/// outcome. This test-only rejection response frees the same symbol/strategy
+/// for a later independent candidate without editing production state or
+/// weakening pending-order controls. The measured event boundary still ends
+/// at the production order reservation; PM rejection and its recovery write
+/// are explicitly outside that latency distribution.
+async fn benchmark_durable_entry_rejection_waves(
+    event_count: usize,
+    wave_size: usize,
+) -> anyhow::Result<ProductionPathBenchmarkMeasurements> {
+    use std::time::Instant;
+    #[cfg(feature = "benchmark-support")]
+    begin_benchmark_entry_intent_batch_timing_capture();
+    let allowed_symbols = strategy::autotrader_allowed_symbols();
+    anyhow::ensure!(wave_size > 0 && wave_size <= allowed_symbols.len());
+    anyhow::ensure!(event_count >= 100 && event_count % wave_size == 0);
+    let state = Arc::new(benchmark_precomputed_ingress_state(
+        "ingress-repeatable-rejection",
+    ));
+    let mut event_samples_ms = Vec::with_capacity(event_count);
+    let mut queue_wait_samples_ms = Vec::with_capacity(event_count);
+    let mut successful_events = 0;
+    let mut eligible_event_count = 0;
+    let mut eligible_candidate_count = 0;
+    let mut eligibility_diagnostics_observed_events = 0;
+    let mut eligibility_diagnostics_missing_events = 0;
+    let mut submitted_decisions = Vec::with_capacity(event_count);
+    let mut submitted_order_events = 0;
+    let workload_started = Instant::now();
+
+    for wave_start in (0..event_count).step_by(wave_size) {
+        let mut tasks = JoinSet::new();
+        let wave_end = wave_start + wave_size;
+        for index in wave_start..wave_end {
+            let symbol = allowed_symbols[(index - wave_start) % wave_size].to_owned();
+            let dashboard = benchmark_precomputed_ingress_dashboard(index, &symbol);
+            let state = Arc::clone(&state);
+            let enqueued_at = Instant::now();
+            tasks.spawn(async move {
+                let mut dashboard = dashboard;
+                dashboard.queued_at = Some(enqueued_at);
+                let queue_wait_ms = enqueued_at.elapsed().as_secs_f64() * 1_000.0;
+                dashboard.queue_wait_ms = Some(queue_wait_ms);
+                let result = run_cycle_inner(&state, dashboard).await;
+                let event_latency_ms = enqueued_at.elapsed().as_secs_f64() * 1_000.0;
+                let decision_id = match &result {
+                    Ok(cycle) if cycle.status == "order_submitting" => {
+                        cycle_submission_decision_id(cycle)
+                    }
+                    _ => None,
+                };
+                (
+                    event_latency_ms,
+                    queue_wait_ms,
+                    result.is_ok(),
+                    result
+                        .as_ref()
+                        .ok()
+                        .and_then(cycle_eligible_candidate_count),
+                    decision_id,
+                )
+            });
+        }
+
+        let mut wave_decisions = Vec::with_capacity(wave_size);
+        while let Some(result) = tasks.join_next().await {
+            let (latency_ms, queue_wait_ms, successful, eligible_candidates, decision_id) = result
+                .map_err(|error| anyhow::anyhow!("repeatable entry wave task failed: {error}"))?;
+            event_samples_ms.push(latency_ms);
+            queue_wait_samples_ms.push(queue_wait_ms);
+            successful_events += usize::from(successful);
+            if let Some(eligible_candidates) = eligible_candidates {
+                eligibility_diagnostics_observed_events += 1;
+                eligible_event_count += usize::from(eligible_candidates > 0);
+                eligible_candidate_count += eligible_candidates;
+            } else {
+                eligibility_diagnostics_missing_events += 1;
+            }
+            let decision_id = decision_id.ok_or_else(|| {
+                anyhow::anyhow!("repeatable workload event did not reach order_submitting")
+            })?;
+            submitted_order_events += 1;
+            submitted_decisions.push((decision_id.clone(), latency_ms));
+            wave_decisions.push(decision_id);
+        }
+        anyhow::ensure!(
+            wave_decisions.len() == wave_size,
+            "each repeatable wave must submit one order per allowlisted symbol"
+        );
+        wait_for_benchmark_terminal_rejections(&state, &wave_decisions).await?;
+    }
+
+    let measured_elapsed = workload_started.elapsed();
+    let mut measurements = production_path_measurements(
+        event_samples_ms,
+        Vec::new(),
+        Vec::new(),
+        queue_wait_samples_ms,
+        state
+            .cycle_lock_wait_ms
+            .lock()
+            .await
+            .values()
+            .flatten()
+            .copied()
+            .collect(),
+        successful_events,
+        submitted_order_events,
+        event_count,
+        (eligibility_diagnostics_missing_events == 0).then_some(eligible_event_count),
+        (eligibility_diagnostics_missing_events == 0).then_some(eligible_candidate_count),
+        eligibility_diagnostics_observed_events,
+        eligibility_diagnostics_missing_events,
+        (state.audit_tx.dropped.load(Ordering::Relaxed)
+            + state.execution_audit_tx.dropped.load(Ordering::Relaxed)) as usize,
+        measured_elapsed,
+        Some(wave_size),
+        Some(wave_size),
+        Some(wave_size),
+        None,
+    );
+    #[cfg(feature = "benchmark-support")]
+    {
+        let event_latency_by_decision = submitted_decisions.into_iter().collect::<BTreeMap<_, _>>();
+        anyhow::ensure!(
+            event_latency_by_decision.len() == submitted_order_events,
+            "every repeatable submission must have one unique decision ID"
+        );
+        let batches = take_benchmark_entry_intent_batch_timings();
+        let mut correlations = Vec::with_capacity(event_latency_by_decision.len());
+        let mut observed_decisions = BTreeSet::new();
+        for batch in batches {
+            if !batch.committed {
+                continue;
+            }
+            for decision_id in &batch.decision_ids {
+                if let Some(event_latency_ms) = event_latency_by_decision.get(decision_id) {
+                    anyhow::ensure!(
+                        observed_decisions.insert(decision_id.clone()),
+                        "decision appears in multiple committed entry batches: {decision_id}"
+                    );
+                    correlations.push(BenchmarkEntryIntentDecisionCorrelation {
+                        decision_id: decision_id.clone(),
+                        event_latency_ms: *event_latency_ms,
+                        batch_decision_ids: batch.decision_ids.clone(),
+                        writer_lock_wait_ms: batch.writer_lock_wait_ms,
+                        batch_stage_timings_ms: batch.stage_timings_ms.clone(),
+                        stage_scope: "shared_group_commit_batch_not_per_decision",
+                    });
+                }
+            }
+        }
+        anyhow::ensure!(
+            observed_decisions == event_latency_by_decision.keys().cloned().collect(),
+            "every repeatable submission must join its exact committed entry batch"
+        );
+        correlations.sort_by(|left, right| left.decision_id.cmp(&right.decision_id));
+        measurements.entry_intent_decision_correlations = correlations;
+    }
+    collect_shared_state_timings(&state, &mut measurements);
+    Ok(measurements)
+}
+
+async fn wait_for_benchmark_terminal_rejections(
+    state: &AutoTraderState,
+    decision_ids: &[String],
+) -> anyhow::Result<()> {
+    anyhow::ensure!(!decision_ids.is_empty());
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+    loop {
+        let persisted = state
+            .settings_persist_durable_revision
+            .load(Ordering::Acquire)
+            >= state.settings_persist_revision.load(Ordering::Acquire);
+        let terminal = {
+            let settings = state.settings.lock().await;
+            decision_ids.iter().all(|decision_id| {
+                settings.orders.iter().any(|order| {
+                    order.decision_id.as_deref() == Some(decision_id.as_str())
+                        && order.status == "failed"
+                        && order
+                            .failure_reason
+                            .as_deref()
+                            .is_some_and(|reason| reason.contains("409 Conflict"))
+                })
+            })
+        };
+        if terminal && persisted {
+            return Ok(());
+        }
+        anyhow::ensure!(
+            tokio::time::Instant::now() < deadline,
+            "repeatable PM rejection did not reach a durable terminal order state"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+    }
+}
+
 async fn benchmark_precomputed_signal_ingress_burst(
     event_count: usize,
 ) -> ProductionPathBenchmarkMeasurements {
@@ -1778,11 +1977,14 @@ pub async fn run_local_production_path_benchmarks(
     use rsocket_rust_transport_websocket::WebsocketServerTransport;
     use std::sync::{
         Mutex as StdMutex,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     };
 
     #[derive(Clone)]
-    struct ServiceDouble(Arc<StdMutex<Vec<crate::service_rpc::RpcRequest>>>);
+    struct ServiceDouble(
+        Arc<StdMutex<Vec<crate::service_rpc::RpcRequest>>>,
+        Arc<AtomicBool>,
+    );
 
     #[rsocket_rust::async_trait]
     impl RSocket for ServiceDouble {
@@ -1804,6 +2006,12 @@ pub async fn run_local_production_path_benchmarks(
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .push(request.clone());
             let (status, body) = match (request.method.as_str(), request.path.as_str()) {
+                ("POST", "/positions/orders") if self.1.load(Ordering::Acquire) => (
+                    409,
+                    serde_json::json!({
+                        "error": "deterministic benchmark rejection after durable reservation"
+                    }),
+                ),
                 ("POST", "/positions/orders") => (
                     200,
                     serde_json::json!({
@@ -1850,7 +2058,8 @@ pub async fn run_local_production_path_benchmarks(
     drop(listener);
     let endpoint = format!("ws://{address}");
     let requests = Arc::new(StdMutex::new(Vec::new()));
-    let service = ServiceDouble(Arc::clone(&requests));
+    let reject_entry_orders = Arc::new(AtomicBool::new(false));
+    let service = ServiceDouble(Arc::clone(&requests), Arc::clone(&reject_entry_orders));
     let server = tokio::spawn(async move {
         RSocketFactory::receive()
             .transport(WebsocketServerTransport::from(address.to_string()))
@@ -1883,6 +2092,28 @@ pub async fn run_local_production_path_benchmarks(
     let multithread = benchmark_precomputed_signal_ingress_multithread(burst_event_count).await;
     let multithread_sustained =
         benchmark_precomputed_signal_ingress_multithread_sustained(burst_event_count).await;
+    const REPEATABLE_SUBMISSION_WAVES: usize = 13;
+    let repeatable_wave_size = strategy::autotrader_allowed_symbols()
+        .len()
+        .min(Settings::default().max_intraday_open_positions);
+    let repeatable_submission_count = repeatable_wave_size * REPEATABLE_SUBMISSION_WAVES;
+    anyhow::ensure!(
+        repeatable_submission_count >= 100,
+        "configured repeatable submission waves must provide at least 100 samples"
+    );
+    let requests_before_repeatable = requests
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len();
+    reject_entry_orders.store(true, Ordering::Release);
+    let repeatable_result =
+        benchmark_durable_entry_rejection_waves(repeatable_submission_count, repeatable_wave_size)
+            .await;
+    reject_entry_orders.store(false, Ordering::Release);
+    let requests_after_repeatable = requests
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .len();
     if let Some(previous) = previous_endpoint {
         unsafe { std::env::set_var("POSITION_MANAGEMENT_RSOCKET_URL", previous) };
     } else {
@@ -1894,6 +2125,13 @@ pub async fn run_local_production_path_benchmarks(
     cleanup_benchmark_fixture_files("ingress-burst", 1);
     cleanup_benchmark_fixture_files("ingress-multithread-allowlist-burst", 1);
     cleanup_benchmark_fixture_files("ingress-multithread-sustained", 1);
+    cleanup_benchmark_fixture_files("ingress-repeatable-rejection", 1);
+    let repeatable = repeatable_result?;
+    anyhow::ensure!(
+        requests_after_repeatable.saturating_sub(requests_before_repeatable)
+            == repeatable.submitted_order_events,
+        "repeatable benchmark PM request count must equal exact submitted-order count"
+    );
 
     let seen_requests = requests
         .lock()
@@ -2029,7 +2267,7 @@ pub async fn run_local_production_path_benchmarks(
     drop(seen_requests);
 
     let config = serde_json::json!({
-        "fixture_version": 2,
+        "fixture_version": 3,
         "event_count": event_count,
         "burst_event_count": burst_event_count,
         "burst_symbols": ["BTC-USDT", "ETH-USDT", "SOL-USDT", "XRP-USDT"],
@@ -2039,6 +2277,9 @@ pub async fn run_local_production_path_benchmarks(
         "sustained_batch_offered_rate_hz": 125,
         "sustained_batch_dispatch_interval_ms": 8,
         "sustained_batch_definition": "paced bounded-concurrency event batch; this is not a duration soak",
+        "repeatable_durable_submission_count": repeatable_submission_count,
+        "repeatable_durable_wave_size": repeatable_wave_size,
+        "repeatable_durable_pm_response": "409 definitive rejection after durable reservation; terminal snapshot awaited between waves",
         "state_model": "one-shared-autotrader-state-and-settings-path-per-workload",
         "position_management": "local-rsocket-zero-fill-double",
         "ingress": "live-momentum-precomputed-enter",
@@ -2055,7 +2296,7 @@ pub async fn run_local_production_path_benchmarks(
     } else {
         build_mode
     };
-    let records = vec![
+    let mut records = vec![
         AutoTraderPerformanceEvidence::from_production_measurements(
             &format!("autotrader-precomputed-ingress-{run_id}"),
             &ingress,
@@ -2091,12 +2332,26 @@ pub async fn run_local_production_path_benchmarks(
         AutoTraderPerformanceEvidence::from_production_measurements(
             &format!("autotrader-precomputed-ingress-multithread-sustained-{run_id}"),
             &multithread_sustained,
+            hardware.clone(),
+            git_head.clone(),
+            build_mode.clone(),
+            config_hash.clone(),
+        ),
+        AutoTraderPerformanceEvidence::from_production_measurements(
+            &format!("autotrader-durable-intent-repeatable-rejection-{run_id}"),
+            &repeatable,
             hardware,
             git_head,
             build_mode,
             config_hash,
         ),
     ];
+    if let Some(record) = records.last_mut() {
+        record.measurement_definition = format!(
+            "{}; bounded repeated same-symbol entry waves use deterministic Position Management 409 definitive rejections only after durable reservation; waits for failed status and terminal snapshot commit between waves; rejection/terminal snapshot latency excluded from event boundary",
+            record.measurement_definition
+        );
+    }
     Ok(records)
 }
 
@@ -2486,7 +2741,7 @@ mod benchmark_measurement_tests {
         )
         .await
         .expect("deterministic local fixture should run both production paths");
-        assert_eq!(records.len(), 5);
+        assert_eq!(records.len(), 6);
         for record in &mut records {
             record.source_tree_dirty = Some(source_tree_dirty);
         }
@@ -2495,6 +2750,15 @@ mod benchmark_measurement_tests {
             serde_json::to_string(&records).expect("evidence JSON must serialize")
         );
         for record in records {
+            let repeatable_rejection = record
+                .workload_id
+                .contains("durable-intent-repeatable-rejection");
+            let expected_events = if repeatable_rejection {
+                assert!(record.event_count >= 100);
+                record.event_count
+            } else {
+                EVENT_COUNT
+            };
             assert_eq!(
                 record.acceptance_state,
                 AUTOTRADER_BENCHMARK_ACCEPTANCE_STATE
@@ -2516,10 +2780,10 @@ mod benchmark_measurement_tests {
                     .iter()
                     .any(|boundary| { boundary.contains("raw market event ingress") })
             );
-            assert_eq!(record.event_count, EVENT_COUNT);
-            assert!(record.successful_events <= EVENT_COUNT);
-            assert!(record.submitted_order_events <= EVENT_COUNT);
-            assert!(record.candidate_event_count <= EVENT_COUNT);
+            assert_eq!(record.event_count, expected_events);
+            assert!(record.successful_events <= expected_events);
+            assert!(record.submitted_order_events <= expected_events);
+            assert!(record.candidate_event_count <= expected_events);
             assert_eq!(
                 record.eligibility_diagnostics_observed_events
                     + record.eligibility_diagnostics_missing_events,
@@ -2535,10 +2799,13 @@ mod benchmark_measurement_tests {
                     .eligible_candidate_count
                     .is_none_or(|count| count <= record.candidate_event_count)
             );
-            if record.workload_id.contains("precomputed-ingress") {
-                assert_eq!(record.candidate_event_count, EVENT_COUNT);
+            if record.workload_id.contains("precomputed-ingress") || repeatable_rejection {
+                assert_eq!(record.candidate_event_count, expected_events);
                 assert_eq!(record.eligibility_diagnostics_missing_events, 0);
-                assert_eq!(record.eligibility_diagnostics_observed_events, EVENT_COUNT);
+                assert_eq!(
+                    record.eligibility_diagnostics_observed_events,
+                    expected_events
+                );
                 assert!(
                     record.submitted_order_events
                         <= record
@@ -2552,7 +2819,7 @@ mod benchmark_measurement_tests {
             }
             assert_eq!(
                 record.non_submitted_events,
-                EVENT_COUNT - record.submitted_order_events
+                expected_events - record.submitted_order_events
             );
             assert!(record.events_per_second.is_finite() && record.events_per_second > 0.0);
             assert!(record.submitted_order_rate_per_second.is_finite());
@@ -2592,12 +2859,12 @@ mod benchmark_measurement_tests {
             } else {
                 assert_ne!(record.sampling_method, "all_eligible_events");
             }
-            assert!(record.response_timing_sample_count <= EVENT_COUNT);
+            assert!(record.response_timing_sample_count <= expected_events);
             assert!(record.response_timing_sample_count <= record.submitted_order_events);
             let burst = record.concurrent_events.is_some();
             for (name, distribution) in &record.measurements {
                 if name.ends_with(".event_latency") || name.ends_with(".queue_wait") {
-                    assert_eq!(distribution.sample_count, EVENT_COUNT);
+                    assert_eq!(distribution.sample_count, expected_events);
                 } else if name.ends_with(".cycle_lock_wait")
                     || name.contains(".cycle_lock_hold.")
                     || name.contains(".cycle_lock_scope.")
@@ -2611,13 +2878,13 @@ mod benchmark_measurement_tests {
                     );
                 }
             }
-            if record.workload_id.contains("multithread-sustained") {
+            if record.workload_id.contains("multithread-sustained") || repeatable_rejection {
                 #[cfg(feature = "benchmark-support")]
                 {
                     assert_eq!(
                         record.entry_intent_decision_correlations.len(),
                         record.submitted_order_events,
-                        "sustained ingress must correlate every submitted event with its committed batch"
+                        "measured multi-wave ingress must correlate every submitted event with its committed batch"
                     );
                     for correlation in &record.entry_intent_decision_correlations {
                         assert!(
@@ -2662,19 +2929,43 @@ mod benchmark_measurement_tests {
                 }
             }
             if burst {
-                assert_eq!(record.concurrent_events, Some(EVENT_COUNT));
+                if repeatable_rejection {
+                    assert_eq!(record.concurrent_events, record.max_in_flight);
+                    assert_eq!(
+                        record.max_in_flight,
+                        Some(
+                            strategy::autotrader_allowed_symbols()
+                                .len()
+                                .min(Settings::default().max_intraday_open_positions)
+                        )
+                    );
+                    assert_eq!(record.distinct_symbols, record.max_in_flight);
+                    assert_eq!(record.submitted_order_events, expected_events);
+                    assert!(
+                        record
+                            .measurement_definition
+                            .contains("409 definitive rejections only after durable reservation")
+                    );
+                } else {
+                    assert_eq!(record.concurrent_events, Some(EVENT_COUNT));
+                }
                 if record.workload_id.contains("ingress-burst")
                     && !record.workload_id.contains("multithread")
                 {
                     assert_eq!(record.distinct_symbols, Some(4));
                     assert!(record.submitted_order_events <= 4);
                 } else {
-                    assert_eq!(
-                        record.distinct_symbols,
+                    let expected_distinct_symbols = if repeatable_rejection {
+                        record.max_in_flight
+                    } else {
                         Some(strategy::autotrader_allowed_symbols().len())
-                    );
+                    };
+                    assert_eq!(record.distinct_symbols, expected_distinct_symbols);
                     assert_eq!(record.eligibility_diagnostics_missing_events, 0);
-                    assert_eq!(record.eligibility_diagnostics_observed_events, EVENT_COUNT);
+                    assert_eq!(
+                        record.eligibility_diagnostics_observed_events,
+                        expected_events
+                    );
                     let eligible_events = record
                         .eligible_event_count
                         .expect("burst eligibility diagnostics must be complete");
@@ -2698,7 +2989,7 @@ mod benchmark_measurement_tests {
                     .iter()
                     .find(|(name, _)| name.ends_with(".queue_wait"))
                     .expect("burst queue wait distribution is required");
-                assert_eq!(queue.1.sample_count, EVENT_COUNT);
+                assert_eq!(queue.1.sample_count, expected_events);
                 if record.workload_id.contains("multithread-sustained") {
                     assert!(record.measurement_definition.contains("not duration soaks"));
                     assert_eq!(record.max_in_flight, Some(16));
@@ -3079,8 +3370,9 @@ fn benchmark_snapshot_state(settings: Settings) -> AutoTraderState {
         price_path_sampler_last_error: Arc::new(Mutex::new(None)),
         settings_persist_notify: Arc::new(Notify::new()),
         settings_persist_write_lock: Arc::new(Mutex::new(())),
-        entry_diagnostic_history_last_checkpoint_requested_at:
-            Arc::new(std::sync::Mutex::new(None)),
+        entry_diagnostic_history_last_checkpoint_requested_at: Arc::new(std::sync::Mutex::new(
+            None,
+        )),
         settings_persist_revision: Arc::new(AtomicU64::new(0)),
         settings_persist_durable_revision: Arc::new(AtomicU64::new(0)),
         settings_persist_durable_waiters: Arc::new(AtomicU64::new(0)),

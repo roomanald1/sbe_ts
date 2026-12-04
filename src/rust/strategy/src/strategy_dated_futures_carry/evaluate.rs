@@ -177,6 +177,7 @@ mod tests {
             specific_signal: Some(specific_signal),
             daily_features: None,
             walk_forward_evidence: None,
+            structure_policy: None,
             direction: None,
             strategy: Some(Strategy::DatedCarry),
             parameters,

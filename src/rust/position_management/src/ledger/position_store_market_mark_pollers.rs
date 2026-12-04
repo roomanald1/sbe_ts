@@ -1,8 +1,8 @@
 const MAX_MARKET_MARKS: usize = 256;
 const MARKET_MARK_EVIDENCE_RETENTION_MS: u64 = 30 * 60 * 1_000;
 // Keep aligned with Paper Exchange's MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL
-// returned by /internal/market-mark-evidence (4 seconds).
-const MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL_MS: u64 = 4_000;
+// returned by /internal/market-mark-evidence (10 seconds).
+const MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL_MS: u64 = 10_000;
 const MARKET_MARK_EVIDENCE_FRESHNESS_MS: u64 = 5_000;
 const MAX_MARK_EVIDENCE_QUERY_BYTES: usize = 2_048;
 
@@ -824,11 +824,11 @@ mod market_mark_source_evidence_tests {
     fn source_evidence_requires_exact_identity_timestamp_and_both_book_sides() {
         let mark = mark();
         let mut page = evidence_page();
-        assert_eq!(MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL_MS, 4_000);
+        assert_eq!(MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL_MS, 10_000);
         assert!(market_mark_has_complete_source_identity("BTC-USD", &mark));
         assert!(market_mark_source_evidence_matches("BTC-USD", &mark, &page));
 
-        page.sample_interval_ms = 10_000;
+        page.sample_interval_ms = 4_000;
         assert!(!market_mark_source_evidence_matches(
             "BTC-USD", &mark, &page
         ));

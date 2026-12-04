@@ -875,6 +875,7 @@ impl StructureAttributionContext {
                         | "CLASS-SYMMETRIC-TRIANGLE:v1"
                         | "CLASS-RISING-WEDGE:v1"
                         | "CLASS-FALLING-WEDGE:v1" => 4,
+                        "HARM-ABCD:v1" => 4,
                         _ => return false,
                     };
                     if pivots.len() != expected_count
@@ -913,6 +914,8 @@ impl StructureAttributionContext {
                         anchor < expected_count
                     } else if geometry.detector_id == "CLASS-RECTANGLE:v1" {
                         matches!(anchor, 2 | 3)
+                    } else if geometry.detector_id == "HARM-ABCD:v1" {
+                        anchor == 3
                     } else if geometry.detector_id == "CLASS-TRIPLE:v1" {
                         matches!(anchor, 1 | 3 | 5)
                     } else if expected_count == 4 {
@@ -929,6 +932,7 @@ impl StructureAttributionContext {
                         geometry.detector_id.as_str(),
                         "CLASS-RISING-WEDGE:v1" | "CLASS-FALLING-WEDGE:v1"
                     );
+                    let harmonic = geometry.detector_id == "HARM-ABCD:v1";
                     let converging_provenance_valid = if triangle || wedge {
                         let highs = if pivots[0].1 > pivots[1].1 {
                             [pivots[0], pivots[2]]
@@ -1122,6 +1126,12 @@ impl StructureAttributionContext {
                                         target.is_finite() && target < invalidation
                                     })
                             }
+                            ("HARM-ABCD:v1", Some("bullish" | "bearish")) => {
+                                harmonic_abcd_pattern_geometry_is_valid(
+                                    geometry,
+                                    self.direction.as_deref().unwrap_or_default(),
+                                )
+                            }
                             _ => false,
                         };
                     observed > 0
@@ -1147,6 +1157,7 @@ impl StructureAttributionContext {
                         && anchor_valid
                         && converging_provenance_valid
                         && pattern_valid
+                        && geometry.harmonic_geometry.is_some() == harmonic
                         && (!wedge
                             || (geometry.invalidated_at_ms.is_none()
                                 && geometry.expired_at_ms.is_none()))
@@ -1575,6 +1586,124 @@ fn class_rectangle_pattern_geometry_is_valid(
     expected_target.is_finite() && expected_target > 0.0 && same_price(target, expected_target)
 }
 
+fn harmonic_abcd_pattern_geometry_is_valid(
+    geometry: &crate::StructurePatternGeometry,
+    direction: &str,
+) -> bool {
+    if geometry.detector_id != "HARM-ABCD:v1"
+        || geometry.invalidated_at_ms.is_some()
+        || geometry.expired_at_ms.is_some()
+        || !matches!(direction, "bullish" | "bearish")
+    {
+        return false;
+    }
+    let (Some(pivots), Some(detected), Some(confirmed), Some(observed), Some(harmonic)) = (
+        geometry.pivots.as_ref(),
+        geometry.pivot_detection_at_ms.as_ref(),
+        geometry.pivot_confirmation_at_ms.as_ref(),
+        geometry.observed_at_ms,
+        geometry.harmonic_geometry.as_ref(),
+    ) else {
+        return false;
+    };
+    if pivots.len() != 4 || detected.len() != 4 || confirmed.len() != 4 {
+        return false;
+    }
+    let same_price = |left: f64, right: f64| {
+        (left - right).abs() <= f64::EPSILON * left.abs().max(right.abs()).max(1.0) * 8.0
+    };
+    let is_bullish = direction == "bullish";
+    let orientation = if is_bullish {
+        pivots[0].1 > pivots[1].1 && pivots[2].1 > pivots[1].1 && pivots[2].1 > pivots[3].1
+    } else {
+        pivots[0].1 < pivots[1].1 && pivots[2].1 < pivots[1].1 && pivots[2].1 < pivots[3].1
+    };
+    let ab = (pivots[1].1 - pivots[0].1).abs();
+    let bc = (pivots[2].1 - pivots[1].1).abs();
+    let cd = (pivots[3].1 - pivots[2].1).abs();
+    if !orientation || !ab.is_finite() || ab <= f64::EPSILON || bc <= f64::EPSILON {
+        return false;
+    }
+    let bc_ab = bc / ab;
+    let cd_ab = cd / ab;
+    let cd_bc = cd / bc;
+    let exact_map = |map: &BTreeMap<String, f64>, expected: &[(&str, f64)]| {
+        map.len() == expected.len()
+            && expected.iter().all(|(key, value)| {
+                map.get(*key)
+                    .is_some_and(|actual| actual.is_finite() && same_price(*actual, *value))
+            })
+    };
+    let residual_equal_leg = (cd_ab - 1.0).abs();
+    let residual_reciprocal = (cd_bc - 1.0 / bc_ab).abs();
+    let (Some(zone_lower), Some(zone_upper), Some(zone_atr)) = (
+        harmonic.completion_zone_lower,
+        harmonic.completion_zone_upper,
+        harmonic.completion_zone_atr,
+    ) else {
+        return false;
+    };
+    let projected_d = if is_bullish {
+        pivots[2].1 - ab
+    } else {
+        pivots[2].1 + ab
+    };
+    let half_width = zone_atr * 0.25;
+    let expected_lower = projected_d - half_width;
+    let expected_upper = projected_d + half_width;
+    let target = geometry.target_level.unwrap_or(f64::NAN);
+    let invalidation = geometry.invalidation_level.unwrap_or(f64::NAN);
+    let expected_invalidation = if is_bullish { zone_lower } else { zone_upper };
+    bc_ab.is_finite()
+        && (0.382..=0.886).contains(&bc_ab)
+        && cd_ab.is_finite()
+        && (0.90..=1.10).contains(&cd_ab)
+        && cd_bc.is_finite()
+        && exact_map(
+            &harmonic.measured_ratios,
+            &[("bc_ab", bc_ab), ("cd_ab", cd_ab), ("cd_bc", cd_bc)],
+        )
+        && exact_map(
+            &harmonic.ratio_residuals,
+            &[
+                ("cd_ab_to_equal_leg", residual_equal_leg),
+                ("cd_bc_to_reciprocal_bc_ab", residual_reciprocal),
+            ],
+        )
+        && residual_equal_leg <= 0.10
+        && residual_reciprocal <= 0.10 / bc_ab
+        && zone_atr.is_finite()
+        && zone_atr > 0.0
+        && zone_lower.is_finite()
+        && zone_upper.is_finite()
+        && zone_lower > 0.0
+        && zone_upper > zone_lower
+        && same_price(zone_upper - zone_lower, zone_atr * 0.50)
+        && same_price(zone_lower, expected_lower)
+        && same_price(zone_upper, expected_upper)
+        && pivots[3].1 >= zone_lower
+        && pivots[3].1 <= zone_upper
+        && geometry.invalidation_anchor_index == Some(3)
+        && same_price(invalidation, expected_invalidation)
+        && same_price(target, pivots[2].1)
+        && if is_bullish {
+            target > invalidation
+        } else {
+            target < invalidation
+        }
+        && geometry.occurred_at_ms == Some(pivots[0].0)
+        && geometry.detected_at_ms == detected.iter().copied().max()
+        && confirmed
+            .iter()
+            .zip(detected)
+            .all(|(confirmed_at, detected_at)| {
+                *confirmed_at >= *detected_at && *confirmed_at <= observed
+            })
+        && geometry.confirmed_at_ms.is_some_and(|at| {
+            at > confirmed.iter().copied().max().unwrap_or(u64::MAX) && at <= observed
+        })
+}
+
 /// Pattern/detector identity for policy aggregates spanning many opportunities.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct StructurePolicyIdentity {
@@ -1729,6 +1858,32 @@ impl StructureAttribution {
             })
     }
 
+    fn canonical_harmonic_contract(&self) -> bool {
+        if self.detector_id != "HARM-ABCD:v1" {
+            return true;
+        }
+        let expected = BTreeMap::from([
+            ("confirmed_pivots", 4.0),
+            ("bc_ab_min", 0.382),
+            ("bc_ab_max", 0.886),
+            ("cd_ab_target", 1.0),
+            ("cd_ab_tolerance", 0.10),
+            ("completion_zone_width_atr", 0.50),
+            ("expiry_bars_after_completion", 10.0),
+            ("pivot_left", 2.0),
+            ("pivot_right", 2.0),
+        ]);
+        self.catalogue_id == "HARM-ABCD"
+            && self.detector_version == "HARM-ABCD:v1"
+            && self.variant_id == "default"
+            && self.parameters.as_ref().is_some_and(|parameters| {
+                parameters.len() == expected.len()
+                    && expected.iter().all(|(key, value)| {
+                        parameters.get(*key).is_some_and(|actual| actual == value)
+                    })
+            })
+    }
+
     pub fn is_valid(&self) -> bool {
         let nonempty = |value: &str| !value.trim().is_empty() && value.len() <= 256;
         self.schema_version == Self::SCHEMA_VERSION
@@ -1765,7 +1920,11 @@ impl StructureAttribution {
                 context
                     .structure_pattern_geometry
                     .as_ref()
-                    .is_none_or(|geometry| geometry.detector_id == self.detector_id)
+                    .is_none_or(|geometry| {
+                        geometry.detector_id == self.detector_id
+                            && geometry.harmonic_geometry.is_some()
+                                == (self.detector_id == "HARM-ABCD:v1")
+                    })
                     && context.cup_geometry.is_some() == (self.detector_id == "CLASS-CUP:v1")
             })
             && (self.detector_id != "CLASS-CUP:v1"
@@ -1773,9 +1932,17 @@ impl StructureAttribution {
                     .context
                     .as_ref()
                     .is_some_and(|context| context.cup_geometry.is_some()))
+            && (self.detector_id != "HARM-ABCD:v1"
+                || self.context.as_ref().is_some_and(|context| {
+                    context
+                        .structure_pattern_geometry
+                        .as_ref()
+                        .is_some_and(|geometry| geometry.harmonic_geometry.is_some())
+                }))
             && self.canonical_triangle_contract()
             && self.canonical_wedge_contract()
             && self.canonical_triple_contract()
+            && self.canonical_harmonic_contract()
     }
 
     pub fn has_verified_parameters(&self) -> bool {
@@ -1877,6 +2044,82 @@ mod structure_attribution_tests {
         }
     }
 
+    fn harmonic_attribution(bullish: bool) -> StructureAttribution {
+        let parameters = BTreeMap::from([
+            ("confirmed_pivots".into(), 4.0),
+            ("bc_ab_min".into(), 0.382),
+            ("bc_ab_max".into(), 0.886),
+            ("cd_ab_target".into(), 1.0),
+            ("cd_ab_tolerance".into(), 0.10),
+            ("completion_zone_width_atr".into(), 0.50),
+            ("expiry_bars_after_completion".into(), 10.0),
+            ("pivot_left".into(), 2.0),
+            ("pivot_right".into(), 2.0),
+        ]);
+        let pivots = if bullish {
+            vec![(100, 100.0), (200, 90.0), (300, 95.0), (400, 85.0)]
+        } else {
+            vec![(100, 90.0), (200, 100.0), (300, 95.0), (400, 105.0)]
+        };
+        let (zone_lower, zone_upper, invalidation) = if bullish {
+            (84.5, 85.5, 84.5)
+        } else {
+            (104.5, 105.5, 105.5)
+        };
+        let direction = if bullish { "bullish" } else { "bearish" };
+        let geometry = crate::StructurePatternGeometry {
+            detector_id: "HARM-ABCD:v1".into(),
+            observed_at_ms: Some(600),
+            pivots: Some(pivots),
+            pivot_detection_at_ms: Some(vec![110, 210, 310, 410]),
+            pivot_confirmation_at_ms: Some(vec![120, 220, 320, 420]),
+            invalidation_anchor_index: Some(3),
+            invalidation_level: Some(invalidation),
+            target_level: Some(95.0),
+            occurred_at_ms: Some(100),
+            detected_at_ms: Some(410),
+            confirmed_at_ms: Some(500),
+            expiry_at_ms: Some(1_100),
+            harmonic_geometry: Some(crate::StructureHarmonicGeometry {
+                measured_ratios: BTreeMap::from([
+                    ("bc_ab".into(), 0.5),
+                    ("cd_ab".into(), 1.0),
+                    ("cd_bc".into(), 2.0),
+                ]),
+                ratio_residuals: BTreeMap::from([
+                    ("cd_ab_to_equal_leg".into(), 0.0),
+                    ("cd_bc_to_reciprocal_bc_ab".into(), 0.0),
+                ]),
+                completion_zone_lower: Some(zone_lower),
+                completion_zone_upper: Some(zone_upper),
+                completion_zone_atr: Some(2.0),
+            }),
+            ..Default::default()
+        };
+        StructureAttribution {
+            schema_version: StructureAttribution::SCHEMA_VERSION.into(),
+            catalogue_id: "HARM-ABCD".into(),
+            detector_id: "HARM-ABCD:v1".into(),
+            detector_version: "HARM-ABCD:v1".into(),
+            variant_id: "default".into(),
+            parameters_sha256: StructureAttribution::parameters_sha256_for(&parameters),
+            parameters: Some(parameters),
+            opportunity_cluster_id: "op1-0123456789abcdef0123456789abcdef".into(),
+            arm_role: "context".into(),
+            context: Some(StructureAttributionContext {
+                direction: Some(direction.into()),
+                level: Some(invalidation),
+                target_level: Some(95.0),
+                occurred_at_ms: Some(100),
+                detected_at_ms: Some(410),
+                confirmed_at_ms: Some(500),
+                expiry_at_ms: Some(1_100),
+                structure_pattern_geometry: Some(geometry),
+                ..Default::default()
+            }),
+        }
+    }
+
     #[test]
     fn structure_attribution_is_versioned_and_validates_identity() {
         let valid = attribution();
@@ -1934,6 +2177,96 @@ mod structure_attribution_tests {
                 .unwrap()
                 .is_valid()
         );
+    }
+
+    #[test]
+    fn harm_abcd_attribution_retains_mirrored_canonical_geometry_and_rejects_mismatch() {
+        for bullish in [true, false] {
+            let source = harmonic_attribution(bullish);
+            assert!(source.is_valid());
+            assert!(source.has_verified_parameters());
+            let encoded = serde_json::to_value(&source).unwrap();
+            let decoded: StructureAttribution = serde_json::from_value(encoded.clone()).unwrap();
+            assert_eq!(decoded, source);
+            assert!(
+                decoded
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .structure_pattern_geometry
+                    .as_ref()
+                    .unwrap()
+                    .harmonic_geometry
+                    .is_some()
+            );
+            assert!(
+                decoded
+                    .context
+                    .as_ref()
+                    .unwrap()
+                    .policy_scope()
+                    .structure_pattern_geometry
+                    .is_none()
+            );
+
+            let mut missing = source.clone();
+            missing
+                .context
+                .as_mut()
+                .unwrap()
+                .structure_pattern_geometry
+                .as_mut()
+                .unwrap()
+                .harmonic_geometry = None;
+            assert!(!missing.is_valid());
+
+            let mut mismatched_ratio = source.clone();
+            mismatched_ratio
+                .context
+                .as_mut()
+                .unwrap()
+                .structure_pattern_geometry
+                .as_mut()
+                .unwrap()
+                .harmonic_geometry
+                .as_mut()
+                .unwrap()
+                .measured_ratios
+                .insert("cd_ab".into(), 1.05);
+            assert!(!mismatched_ratio.is_valid());
+
+            let mut extra_ratio = source.clone();
+            extra_ratio
+                .context
+                .as_mut()
+                .unwrap()
+                .structure_pattern_geometry
+                .as_mut()
+                .unwrap()
+                .harmonic_geometry
+                .as_mut()
+                .unwrap()
+                .ratio_residuals
+                .insert("unregistered".into(), 0.0);
+            assert!(!extra_ratio.is_valid());
+
+            let mut future_pivot = source.clone();
+            future_pivot
+                .context
+                .as_mut()
+                .unwrap()
+                .structure_pattern_geometry
+                .as_mut()
+                .unwrap()
+                .pivot_confirmation_at_ms
+                .as_mut()
+                .unwrap()[3] = 700;
+            assert!(!future_pivot.is_valid());
+        }
+
+        let mut wrong_variant = harmonic_attribution(true);
+        wrong_variant.variant_id = "extended".into();
+        assert!(!wrong_variant.is_valid());
     }
 
     #[test]
@@ -2065,6 +2398,65 @@ mod structure_attribution_tests {
         }
     }
 
+    fn pattern_boundary_policy_identity(pattern_id: &str) -> StructurePolicyIdentity {
+        let parameters = match pattern_id {
+            "CLASS-ASCENDING-TRIANGLE"
+            | "CLASS-DESCENDING-TRIANGLE"
+            | "CLASS-SYMMETRIC-TRIANGLE" => {
+                let shape = match pattern_id {
+                    "CLASS-ASCENDING-TRIANGLE" => 1.0,
+                    "CLASS-DESCENDING-TRIANGLE" => 2.0,
+                    _ => 3.0,
+                };
+                BTreeMap::from([
+                    ("confirmed_shared_high_low_trendlines".into(), 1.0),
+                    ("confirmed_pivots".into(), 4.0),
+                    ("triangle_shape".into(), shape),
+                    ("maximum_flat_boundary_slope_atr".into(), 0.25),
+                    ("minimum_converging_boundary_slope_atr".into(), 0.25),
+                    ("minimum_initial_width_atr".into(), 0.5),
+                    ("maximum_initial_width_atr".into(), 8.0),
+                    ("minimum_width_reduction_fraction".into(), 0.10),
+                    ("strict_closed_bar_breakout".into(), 1.0),
+                    ("expiry_bars_after_line_confirmation".into(), 10.0),
+                    ("expiry_bars_after_breakout".into(), 10.0),
+                    ("pivot_left".into(), 2.0),
+                    ("pivot_right".into(), 2.0),
+                ])
+            }
+            "CLASS-RISING-WEDGE" | "CLASS-FALLING-WEDGE" => {
+                let shape = if pattern_id == "CLASS-RISING-WEDGE" {
+                    1.0
+                } else {
+                    2.0
+                };
+                BTreeMap::from([
+                    ("confirmed_pivots".into(), 4.0),
+                    ("wedge_shape".into(), shape),
+                    ("minimum_converging_boundary_slope_atr".into(), 0.25),
+                    ("minimum_initial_width_atr".into(), 0.5),
+                    ("maximum_initial_width_atr".into(), 8.0),
+                    ("minimum_width_reduction_fraction".into(), 0.10),
+                    ("expiry_bars_after_line_confirmation".into(), 10.0),
+                    ("expiry_bars_after_breakout".into(), 10.0),
+                    ("pivot_left".into(), 2.0),
+                    ("pivot_right".into(), 2.0),
+                ])
+            }
+            _ => panic!("unsupported boundary test identity"),
+        };
+        StructurePolicyIdentity {
+            schema_version: StructurePolicyIdentity::SCHEMA_VERSION.into(),
+            catalogue_id: pattern_id.into(),
+            detector_id: format!("{pattern_id}:v1"),
+            detector_version: format!("{pattern_id}:v1"),
+            variant_id: "default".into(),
+            parameters_sha256: StructureAttribution::parameters_sha256_for(&parameters),
+            parameters: Some(parameters),
+            context: None,
+        }
+    }
+
     #[test]
     fn structure_policy_action_rejects_unsupported_or_unbounded_choices() {
         let action = StructurePolicyAction {
@@ -2180,6 +2572,57 @@ mod structure_attribution_tests {
     }
 
     #[test]
+    fn pattern_boundary_selector_accepts_only_exact_triangle_and_wedge_contracts() {
+        for pattern_id in [
+            "CLASS-ASCENDING-TRIANGLE",
+            "CLASS-DESCENDING-TRIANGLE",
+            "CLASS-SYMMETRIC-TRIANGLE",
+            "CLASS-RISING-WEDGE",
+            "CLASS-FALLING-WEDGE",
+        ] {
+            let action = StructurePolicyAction {
+                schema_version: 1,
+                entry_timing: "confirmation_close".into(),
+                entry_buffer_atr: None,
+                stop_anchor: "pattern_invalidation".into(),
+                stop_buffer_atr: 0.0,
+                target_anchor: "pattern_target".into(),
+                pattern_boundary: Some(StructurePatternBoundarySelector {
+                    pattern_id: pattern_id.into(),
+                    stop_anchor: "pattern_invalidation".into(),
+                    target_anchor: "pattern_target".into(),
+                }),
+                trailing_activation_percent: None,
+                trailing_distance_percent: None,
+            };
+            let identity = pattern_boundary_policy_identity(pattern_id);
+            assert!(action.is_valid(), "{pattern_id}");
+            assert!(identity.is_valid(), "{pattern_id}");
+            assert!(action.matches_identity(&identity), "{pattern_id}");
+
+            let mut altered = identity;
+            altered.parameters.as_mut().unwrap().insert(
+                if pattern_id.contains("TRIANGLE") {
+                    "triangle_shape".into()
+                } else {
+                    "wedge_shape".into()
+                },
+                99.0,
+            );
+            altered.parameters_sha256 =
+                StructureAttribution::parameters_sha256_for(altered.parameters.as_ref().unwrap());
+            assert!(!action.matches_identity(&altered), "{pattern_id}");
+        }
+
+        let unsupported = StructurePatternBoundarySelector {
+            pattern_id: "HARM-ABCD".into(),
+            stop_anchor: "pattern_invalidation".into(),
+            target_anchor: "pattern_target".into(),
+        };
+        assert!(!unsupported.is_valid());
+    }
+
+    #[test]
     fn legacy_structure_policy_action_anchors_match_only_rev_sfp_and_rev123_identity() {
         let mut action = StructurePolicyAction {
             schema_version: 1,
@@ -2262,6 +2705,7 @@ mod structure_attribution_tests {
             target_level: Some(95.0),
             structure_geometry: None,
             structure_pattern_geometry: None,
+            cup_geometry: None,
             atr_at_sweep: Some(2.0),
             atr_at_structure: None,
             penetration_atr: Some(0.2),
@@ -3022,9 +3466,9 @@ pub struct StructurePolicyAction {
     pub trailing_distance_percent: Option<f64>,
 }
 
-/// Typed selectors for authoritative pattern-provided boundaries. This
-/// intentionally supports only the currently contracted CLASS-RECTANGLE
-/// geometry; unknown patterns remain non-executable.
+/// Typed selectors for authoritative pattern-provided boundaries. This is an
+/// exact allowlist: patterns without a typed source geometry and canonical
+/// identity contract remain non-executable.
 #[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
 pub struct StructurePatternBoundarySelector {
     pub pattern_id: String,
@@ -3034,8 +3478,15 @@ pub struct StructurePatternBoundarySelector {
 
 impl StructurePatternBoundarySelector {
     pub fn is_valid(&self) -> bool {
-        self.pattern_id == "CLASS-RECTANGLE"
-            && self.stop_anchor == "pattern_invalidation"
+        matches!(
+            self.pattern_id.as_str(),
+            "CLASS-RECTANGLE"
+                | "CLASS-ASCENDING-TRIANGLE"
+                | "CLASS-DESCENDING-TRIANGLE"
+                | "CLASS-SYMMETRIC-TRIANGLE"
+                | "CLASS-RISING-WEDGE"
+                | "CLASS-FALLING-WEDGE"
+        ) && self.stop_anchor == "pattern_invalidation"
             && self.target_anchor == "pattern_target"
     }
 }
@@ -3108,13 +3559,81 @@ impl StructurePolicyAction {
             }
             Some(selector) => {
                 selector.is_valid()
-                    && identity.catalogue_id == "CLASS-RECTANGLE"
-                    && identity.detector_id == "CLASS-RECTANGLE:v1"
-                    && identity.detector_version == "CLASS-RECTANGLE:v1"
                     && identity.variant_id == "default"
-                    && Self::canonical_rectangle_parameters(identity)
+                    && identity.catalogue_id == selector.pattern_id
+                    && identity.detector_id == format!("{}:v1", selector.pattern_id)
+                    && identity.detector_version == identity.detector_id
+                    && Self::canonical_pattern_boundary_parameters(identity)
             }
         }
+    }
+
+    fn canonical_pattern_boundary_parameters(identity: &StructurePolicyIdentity) -> bool {
+        match identity.catalogue_id.as_str() {
+            "CLASS-RECTANGLE" => Self::canonical_rectangle_parameters(identity),
+            "CLASS-ASCENDING-TRIANGLE"
+            | "CLASS-DESCENDING-TRIANGLE"
+            | "CLASS-SYMMETRIC-TRIANGLE" => {
+                let shape = match identity.catalogue_id.as_str() {
+                    "CLASS-ASCENDING-TRIANGLE" => 1.0,
+                    "CLASS-DESCENDING-TRIANGLE" => 2.0,
+                    _ => 3.0,
+                };
+                Self::canonical_parameter_map(
+                    identity,
+                    BTreeMap::from([
+                        ("confirmed_shared_high_low_trendlines", 1.0),
+                        ("confirmed_pivots", 4.0),
+                        ("triangle_shape", shape),
+                        ("maximum_flat_boundary_slope_atr", 0.25),
+                        ("minimum_converging_boundary_slope_atr", 0.25),
+                        ("minimum_initial_width_atr", 0.5),
+                        ("maximum_initial_width_atr", 8.0),
+                        ("minimum_width_reduction_fraction", 0.10),
+                        ("strict_closed_bar_breakout", 1.0),
+                        ("expiry_bars_after_line_confirmation", 10.0),
+                        ("expiry_bars_after_breakout", 10.0),
+                        ("pivot_left", 2.0),
+                        ("pivot_right", 2.0),
+                    ]),
+                )
+            }
+            "CLASS-RISING-WEDGE" | "CLASS-FALLING-WEDGE" => {
+                let shape = if identity.catalogue_id == "CLASS-RISING-WEDGE" {
+                    1.0
+                } else {
+                    2.0
+                };
+                Self::canonical_parameter_map(
+                    identity,
+                    BTreeMap::from([
+                        ("confirmed_pivots", 4.0),
+                        ("wedge_shape", shape),
+                        ("minimum_converging_boundary_slope_atr", 0.25),
+                        ("minimum_initial_width_atr", 0.5),
+                        ("maximum_initial_width_atr", 8.0),
+                        ("minimum_width_reduction_fraction", 0.10),
+                        ("expiry_bars_after_line_confirmation", 10.0),
+                        ("expiry_bars_after_breakout", 10.0),
+                        ("pivot_left", 2.0),
+                        ("pivot_right", 2.0),
+                    ]),
+                )
+            }
+            _ => false,
+        }
+    }
+
+    fn canonical_parameter_map(
+        identity: &StructurePolicyIdentity,
+        expected: BTreeMap<&str, f64>,
+    ) -> bool {
+        identity.parameters.as_ref().is_some_and(|parameters| {
+            parameters.len() == expected.len()
+                && expected
+                    .iter()
+                    .all(|(key, value)| parameters.get(*key).is_some_and(|actual| actual == value))
+        })
     }
 
     fn canonical_rectangle_parameters(identity: &StructurePolicyIdentity) -> bool {

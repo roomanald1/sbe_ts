@@ -227,6 +227,11 @@ export type PositionStructureOverlay = {
   timeframe?: string;
   attribution?: StructureAttribution;
   policyReference?: StructurePolicyReference;
+  harmonicEvidence?: {
+    measuredRatios: Array<{ name: string; value: number }>;
+    ratioResiduals: Array<{ name: string; value: number }>;
+    completionZone?: { lower: number; upper: number; atr?: number };
+  };
   points: Array<{ timestamp: number; price: number; role: string }>;
   decisionAtMs?: number;
   occurrenceTimeMs?: number;
@@ -426,6 +431,50 @@ export function projectPositionStructureOverlay(
     (Number.isFinite(invalidatedAtMs) && invalidatedAtMs! <= decisionAtMs) ||
     (Number.isFinite(expiredAtMs) && expiredAtMs! <= decisionAtMs);
   if (staleAtDecision) points.length = 0;
+  const harmonicGeometry = patternGeometry?.harmonic_geometry;
+  const harmonicSourceConfirmedByDecision =
+    completeIdentity &&
+    attribution?.detectorId === 'HARM-ABCD:v1' &&
+    patternGeometry?.detector_id === 'HARM-ABCD:v1' &&
+    Number.isFinite(patternGeometry.confirmed_at_ms) &&
+    patternGeometry.confirmed_at_ms! <= decisionAtMs &&
+    formationConfirmedByDecision &&
+    !staleAtDecision;
+  const harmonicEvidence = harmonicSourceConfirmedByDecision
+    ? (() => {
+        const entries = (values: Record<string, number> | undefined) =>
+          Object.entries(values ?? {})
+            .filter(
+              ([name, value]) =>
+                name.length > 0 && finiteNumber(value) && value >= 0,
+            )
+            .sort(([left], [right]) => left.localeCompare(right))
+            .map(([name, value]) => ({ name, value }));
+        const lower = harmonicGeometry?.completion_zone_lower;
+        const upper = harmonicGeometry?.completion_zone_upper;
+        const atr = harmonicGeometry?.completion_zone_atr;
+        const completionZone =
+          finiteNumber(lower) &&
+          lower > 0 &&
+          finiteNumber(upper) &&
+          upper > lower
+            ? {
+                lower,
+                upper,
+                ...(finiteNumber(atr) && atr > 0 ? { atr } : {}),
+              }
+            : undefined;
+        const measuredRatios = entries(harmonicGeometry?.measured_ratios);
+        const ratioResiduals = entries(harmonicGeometry?.ratio_residuals);
+        return measuredRatios.length || ratioResiduals.length || completionZone
+          ? {
+              measuredRatios,
+              ratioResiduals,
+              ...(completionZone ? { completionZone } : {}),
+            }
+          : undefined;
+      })()
+    : undefined;
   return {
     status: staleAtDecision
       ? 'stale'
@@ -453,6 +502,7 @@ export function projectPositionStructureOverlay(
     ...(position.structurePolicyReference
       ? { policyReference: position.structurePolicyReference }
       : {}),
+    ...(harmonicEvidence ? { harmonicEvidence } : {}),
     points,
     decisionAtMs,
     ...(typeof time === 'number' && Number.isFinite(time)

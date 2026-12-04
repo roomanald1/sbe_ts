@@ -27,7 +27,7 @@ const BOOK_MESSAGE_LENGTH: usize = 272;
 const TICKER_MESSAGE_LENGTH: usize = 64;
 const MAX_MARKET_BOOK_SUBSCRIPTIONS: usize = 256;
 const MAX_TICKER_HISTORY_SYMBOLS: usize = 128;
-const MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL: Duration = Duration::from_secs(4);
+const MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
 const MAX_MARK_EVIDENCE_PER_SYMBOL: usize =
     (TICKER_HISTORY_RETENTION.as_secs() / MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL.as_secs()) as usize;
 const MAX_MARK_EVIDENCE_RECORDS: usize = MAX_TICKER_HISTORY_SYMBOLS * MAX_MARK_EVIDENCE_PER_SYMBOL;
@@ -2196,7 +2196,13 @@ mod tests {
             "BTC-USDT",
             &due
         ));
-        assert!(MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL < MARKET_MARK_FRESHNESS);
+        assert_eq!(TICKER_HISTORY_RETENTION, Duration::from_secs(30 * 60));
+        assert_eq!(
+            MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL,
+            Duration::from_secs(10)
+        );
+        assert_eq!(MAX_MARK_EVIDENCE_PER_SYMBOL, 180);
+        assert_eq!(MAX_MARK_EVIDENCE_RECORDS, 128 * 180);
     }
 
     #[test]
@@ -2242,7 +2248,7 @@ mod tests {
     #[tokio::test]
     async fn executable_mark_exposes_only_the_latest_durable_source_sample() {
         let data = Arc::new(empty_data());
-        let start = now_ms().unwrap().saturating_sub(6_000);
+        let start = now_ms().unwrap().saturating_sub(20_000);
         let subscription = Arc::new(BookSubscriptionState::new());
         subscription.0.store(SUBSCRIPTION_ACTIVE, Ordering::Release);
         data.subscriptions
@@ -2252,7 +2258,7 @@ mod tests {
         let mut history_sampled = Vec::new();
 
         let mut persisted_at = Vec::new();
-        for offset in 0..7_u64 {
+        for offset in 0..21_u64 {
             let timestamp_ms = start + offset * EXECUTABLE_PATH_SAMPLE_INTERVAL.as_millis() as u64;
             let source_cursor = offset + 1;
             let mut book = BookSnapshot {
@@ -2303,18 +2309,22 @@ mod tests {
         }
 
         assert_eq!(
-            history_sampled,
-            vec![true, false, false, false, false, false, false]
+            history_sampled
+                .iter()
+                .enumerate()
+                .filter_map(|(offset, accepted)| accepted.then_some(offset))
+                .collect::<Vec<_>>(),
+            vec![0, 10, 20]
         );
-        assert_eq!(persisted_at, vec![start, start + 4_000]);
+        assert_eq!(persisted_at, vec![start, start + 10_000, start + 20_000]);
         let sampled_mark = data.latest_executable_book("BTC-USDT").await.unwrap();
-        assert_eq!(sampled_mark.source_cursor, Some(5));
-        assert_eq!(sampled_mark.updated_at_ms, start + 4_000);
+        assert_eq!(sampled_mark.source_cursor, Some(21));
+        assert_eq!(sampled_mark.updated_at_ms, start + 20_000);
         assert_eq!(sampled_mark.bids[0].size, 1.0);
         assert_eq!(sampled_mark.asks[0].size, 1.0);
         assert_eq!(
             sampled_mark.source_record_id.as_deref(),
-            Some("paper-book:v1:paper-exchange-market-data:v1:test:BTC-USDT:5")
+            Some("paper-book:v1:paper-exchange-market-data:v1:test:BTC-USDT:21")
         );
         let response = get_market_mark(
             State(Arc::clone(&data)),
@@ -2325,9 +2335,9 @@ mod tests {
         .await
         .unwrap()
         .0;
-        assert_eq!(response.bid, Some(103.0));
-        assert_eq!(response.ask, Some(105.0));
-        assert_eq!(response.source_cursor, Some(5));
+        assert_eq!(response.bid, Some(119.0));
+        assert_eq!(response.ask, Some(121.0));
+        assert_eq!(response.source_cursor, Some(21));
         let mut newer_unpersisted = BookSnapshot {
             bids: vec![BookLevel {
                 price: 103.0,
@@ -2337,7 +2347,7 @@ mod tests {
                 price: 105.0,
                 size: 1.0,
             }],
-            updated_at_ms: start + 6_500,
+            updated_at_ms: start + 20_500,
             source_epoch: None,
             source_cursor: None,
             source_record_id: None,
@@ -2346,7 +2356,7 @@ mod tests {
             &mut newer_unpersisted,
             "BTC-USDT",
             Some("paper-exchange-market-data:v1:test"),
-            4,
+            22,
         );
         assert!(
             !data
@@ -2359,8 +2369,8 @@ mod tests {
             .unwrap()
             .insert("BTC-USDT".to_owned(), Arc::new(newer_unpersisted));
         let sampled_mark_after_update = data.latest_executable_book("BTC-USDT").await.unwrap();
-        assert_eq!(sampled_mark_after_update.source_cursor, Some(5));
-        assert_eq!(sampled_mark_after_update.updated_at_ms, start + 4_000);
+        assert_eq!(sampled_mark_after_update.source_cursor, Some(21));
+        assert_eq!(sampled_mark_after_update.updated_at_ms, start + 20_000);
         let response_after_unsampled_book = get_market_mark(
             State(Arc::clone(&data)),
             Query(SymbolQuery {
@@ -2370,8 +2380,8 @@ mod tests {
         .await
         .unwrap()
         .0;
-        assert_eq!(response_after_unsampled_book.bid, Some(103.0));
-        assert_eq!(response_after_unsampled_book.source_cursor, Some(5));
+        assert_eq!(response_after_unsampled_book.bid, Some(119.0));
+        assert_eq!(response_after_unsampled_book.source_cursor, Some(21));
         remove_test_database(&data.mark_evidence_path);
     }
 

@@ -1,5 +1,5 @@
-use anyhow::{Context, bail};
-use futures_util::{Stream, StreamExt, stream};
+use anyhow::{bail, Context};
+use futures_util::{stream, Stream, StreamExt};
 use rsocket_rust::{prelude::*, utils::EchoRSocket};
 use rsocket_rust_transport_websocket::{WebsocketClientTransport, WebsocketServerTransport};
 use std::{
@@ -14,11 +14,11 @@ use tokio::{
     task::JoinSet,
 };
 
-use crate::worker_metrics::{WorkerMetrics, serve_metrics};
+use crate::worker_metrics::{serve_metrics, WorkerMetrics};
 use crate::{
-    LIVE_EVALUATION_CONTRACT_VERSION, LiveEvaluationError, LiveEvaluationErrorCode,
-    LiveEvaluationInput, LiveEvaluationRequest, LiveEvaluationResponse, LiveStrategyDecision,
-    Strategy, StrategyDecision, StrategyInput,
+    LiveEvaluationError, LiveEvaluationErrorCode, LiveEvaluationInput, LiveEvaluationRequest,
+    LiveEvaluationResponse, LiveStrategyDecision, Strategy, StrategyDecision, StrategyInput,
+    LIVE_EVALUATION_CONTRACT_VERSION,
 };
 
 fn live_worker_now_ms() -> u64 {
@@ -116,6 +116,97 @@ fn apply_identity_to_report(
     report.event_identity_version = identity.schema_version;
     report.episode_id = identity.episode_id.clone();
     apply_identity_to_signal(&mut report.signal, identity);
+}
+
+/// Echo only the exact policy binding carried by the typed Entry request. This
+/// additive, versioned signal metadata lets AutoTrader compare an outstanding
+/// policy-dependent order with the latest worker evaluation without treating
+/// diagnostic structure observations as executable identity.
+fn apply_structure_policy_binding_to_signal(
+    signal: &mut crate::StrategyMarketSignal,
+    strategy: Strategy,
+    profile: &crate::LiveStrategyProfile,
+    binding: Option<(
+        &crate::StructurePolicyReference,
+        &crate::StructureAttribution,
+    )>,
+) {
+    let (status, reference, opportunity) = match binding {
+        None => ("unbound", None, None),
+        Some((reference, opportunity)) => {
+            let profile_is_exact = reference.matches_profile(&profile.profile_id, profile.version)
+                && profile.profile_id
+                    == crate::profile_id(
+                        &profile.profile_symbol,
+                        strategy.as_str(),
+                        &profile.parameters,
+                    );
+            let hash_is_valid =
+                reference
+                    .policy_hash
+                    .strip_prefix("sha256:")
+                    .is_some_and(|digest| {
+                        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+                    });
+            let source_is_current = !signal.stale
+                && opportunity.context.as_ref().is_some_and(|context| {
+                    context
+                        .confirmed_at_ms
+                        .is_some_and(|at| at <= signal.timestamp)
+                        && context.expiry_at_ms.is_some_and(|at| at > signal.timestamp)
+                        && context.direction.as_deref() == Some(signal.direction.as_str())
+                })
+                && signal.candle_reversals.iter().any(|projection| {
+                    projection
+                        .observed_at_ms
+                        .is_some_and(|at| at <= signal.timestamp)
+                        && projection
+                            .confirmed_at_ms
+                            .is_some_and(|at| at <= signal.timestamp)
+                        && projection
+                            .expiry_at_ms
+                            .is_some_and(|at| at > signal.timestamp)
+                        && projection
+                            .invalidated_at_ms
+                            .is_none_or(|at| at > signal.timestamp)
+                        && projection
+                            .expired_at_ms
+                            .is_none_or(|at| at > signal.timestamp)
+                        && projection
+                            .source_attribution(signal.market_regime.as_deref(), None)
+                            .as_ref()
+                            == Some(opportunity)
+                });
+            if profile_is_exact
+                && hash_is_valid
+                && reference.policy_version > 0
+                && !reference.policy_id.trim().is_empty()
+                && opportunity.is_valid()
+                && opportunity.has_verified_parameters()
+                && source_is_current
+            {
+                ("bound", Some(reference), Some(opportunity))
+            } else {
+                ("invalid", Some(reference), Some(opportunity))
+            }
+        }
+    };
+
+    let mut metadata = signal
+        .strategy_decision
+        .take()
+        .and_then(|value| value.as_object().cloned())
+        .unwrap_or_default();
+    metadata.insert(
+        "live_worker_structure_policy_binding".into(),
+        serde_json::json!({
+            "schema_version": 1,
+            "status": status,
+            "policy_reference": reference,
+            "opportunity": opportunity,
+        }),
+    );
+    signal.strategy_decision = Some(serde_json::Value::Object(metadata));
 }
 
 fn route_live_profiles(
@@ -730,10 +821,10 @@ impl LiveWorker {
                     walk_forward_evidence,
                     structure_policy_reference: structure_policy_binding
                         .as_ref()
-                        .map(|(reference, _)| reference.clone()),
+                        .map(|(reference, _, _)| reference.clone()),
                     structure_policy_opportunity: structure_policy_binding
                         .as_ref()
-                        .map(|(_, attribution)| attribution.clone()),
+                        .map(|(_, attribution, _)| attribution.clone()),
                 },
             };
             // Learning evidence arrives with the pushed profile set. The live
@@ -972,6 +1063,18 @@ impl LiveWorker {
                 dated_carry_settlement: None,
             };
             let mut report = report;
+            apply_structure_policy_binding_to_signal(
+                &mut report.signal,
+                self.config.strategy,
+                &evaluation_profile,
+                if has_open_position {
+                    None
+                } else {
+                    structure_policy_binding
+                        .as_ref()
+                        .map(|(reference, opportunity, _)| (reference, opportunity))
+                },
+            );
             apply_identity_to_report(&mut report, &identity);
             let callback_stage = if priority_callback {
                 "AutoTrader entry/position callback"
@@ -1415,10 +1518,10 @@ impl LiveWorker {
                         walk_forward_evidence: walk_forward_evidence.clone(),
                         structure_policy_reference: structure_policy_binding
                             .as_ref()
-                            .map(|(reference, _)| reference.clone()),
+                            .map(|(reference, _, _)| reference.clone()),
                         structure_policy_opportunity: structure_policy_binding
                             .as_ref()
-                            .map(|(_, attribution)| attribution.clone()),
+                            .map(|(_, attribution, _)| attribution.clone()),
                     }
                 };
                 let request = crate::LiveEvaluationRequest {
@@ -1481,6 +1584,23 @@ impl LiveWorker {
                     dated_carry_candidate: None,
                     dated_carry_settlement: None,
                 };
+                if let LiveEvaluationInput::Entry {
+                    signal: _,
+                    structure_policy_reference,
+                    structure_policy_opportunity,
+                    ..
+                } = &request.input
+                {
+                    let binding = structure_policy_reference
+                        .as_ref()
+                        .zip(structure_policy_opportunity.as_ref());
+                    apply_structure_policy_binding_to_signal(
+                        &mut report.signal,
+                        self.config.strategy,
+                        &profile,
+                        binding,
+                    );
+                }
                 apply_identity_to_report(&mut report, &identity);
                 let report_time_ms = report.event_time_ms;
                 match self.report_decision(report).await {
@@ -1666,7 +1786,11 @@ fn live_structure_policy_bindings(
     profile: &crate::LiveStrategyProfile,
     strategy: Strategy,
     signal: &crate::StrategyMarketSignal,
-) -> Vec<(crate::StructurePolicyReference, crate::StructureAttribution)> {
+) -> Vec<(
+    crate::StructurePolicyReference,
+    crate::StructureAttribution,
+    crate::StructurePolicyAction,
+)> {
     live_structure_policy_bindings_at(policies, profile, strategy, signal, live_now_ms())
 }
 
@@ -1676,7 +1800,11 @@ fn live_structure_policy_bindings_at(
     strategy: Strategy,
     signal: &crate::StrategyMarketSignal,
     now_ms: u64,
-) -> Vec<(crate::StructurePolicyReference, crate::StructureAttribution)> {
+) -> Vec<(
+    crate::StructurePolicyReference,
+    crate::StructureAttribution,
+    crate::StructurePolicyAction,
+)> {
     let mut bindings = Vec::new();
     for policy in policies {
         let event_age_valid = policy.as_of_ms
@@ -1780,6 +1908,7 @@ fn live_structure_policy_bindings_at(
                     profile_version: policy.profile_version,
                 },
                 attribution,
+                action.clone(),
             ));
         }
     }
@@ -1791,28 +1920,40 @@ fn live_structure_policy_binding(
     profile: &crate::LiveStrategyProfile,
     strategy: Strategy,
     signal: &crate::StrategyMarketSignal,
-) -> Option<(crate::StructurePolicyReference, crate::StructureAttribution)> {
+) -> Option<(
+    crate::StructurePolicyReference,
+    crate::StructureAttribution,
+    crate::StructurePolicyAction,
+)> {
     let matches = live_structure_policy_bindings(policies, profile, strategy, signal);
     (matches.len() == 1)
         .then(|| matches.into_iter().next())
         .flatten()
 }
 
-fn live_structure_policy_request_is_valid(
+fn live_structure_policy_request_input(
     policies: &[crate::LearnedStructurePolicy],
     profile: &crate::LiveStrategyProfile,
     strategy: Strategy,
     signal: &crate::StrategyMarketSignal,
     reference: Option<&crate::StructurePolicyReference>,
     opportunity: Option<&crate::StructureAttribution>,
-) -> bool {
+) -> Result<Option<crate::input::ValidatedStructurePolicyInput>, ()> {
     let matches = live_structure_policy_bindings(policies, profile, strategy, signal);
     match (reference, opportunity, matches.as_slice()) {
-        (None, None, []) => true,
-        (Some(reference), Some(opportunity), [(expected_reference, expected_opportunity)]) => {
-            reference == expected_reference && opportunity == expected_opportunity
+        (None, None, []) => Ok(None),
+        (
+            Some(reference),
+            Some(opportunity),
+            [(expected_reference, expected_opportunity, action)],
+        ) if reference == expected_reference && opportunity == expected_opportunity => {
+            Ok(Some(crate::input::ValidatedStructurePolicyInput {
+                reference: expected_reference.clone(),
+                action: action.clone(),
+                opportunity: expected_opportunity.clone(),
+            }))
         }
-        _ => false,
+        _ => Err(()),
     }
 }
 
@@ -1911,22 +2052,24 @@ fn evaluate_request(
                     "signal strategy does not match request strategy",
                 ));
             }
-            if !live_structure_policy_request_is_valid(
+            let structure_policy = live_structure_policy_request_input(
                 active_structure_policies,
                 &request.profile,
                 request.strategy,
                 signal,
                 structure_policy_reference.as_ref(),
                 structure_policy_opportunity.as_ref(),
-            ) {
-                return Err(invalid(
+            )
+            .map_err(|()| {
+                invalid(
                     LiveEvaluationErrorCode::InvalidRequest,
                     "structure policy reference does not match a publishable current opportunity",
-                ));
-            }
+                )
+            })?;
             let mut input = StrategyInput::entry(signal, parameters);
             input.daily_features = *daily_features;
             input.walk_forward_evidence = walk_forward_evidence.clone();
+            input.structure_policy = structure_policy;
             input
         }
         LiveEvaluationInput::OpenPosition { position } => {
@@ -2865,7 +3008,8 @@ mod tests {
         assert_eq!(reports.len(), 1, "only one profile should be evaluated");
         assert_eq!(reports[0].profile_id, selected_profile_id);
         assert_eq!(
-            reports[0].signal.strategy_decision.as_ref().unwrap()["live_worker_episode_reset_generation"],
+            reports[0].signal.strategy_decision.as_ref().unwrap()
+                ["live_worker_episode_reset_generation"],
             7
         );
         let expected_identity = crate::LiveStrategyEventIdentity::for_thesis_with_reset_generation(
@@ -3377,6 +3521,14 @@ mod tests {
         let mut req = request();
         req.profile.version = 1;
         req.symbol = signal.symbol.clone();
+        let mut signal = signal;
+        signal.strategy_decision = Some(serde_json::json!({
+            "strategy": req.strategy.as_str(),
+            "strategy_parameters": req.profile.parameters,
+            "learning_profile_id": req.profile.profile_id,
+            "learning_profile_symbol": req.profile.profile_symbol,
+            "learning_profile_version": req.profile.version,
+        }));
         req.input = LiveEvaluationInput::Entry {
             signal,
             daily_features: None,
@@ -3385,6 +3537,65 @@ mod tests {
             structure_policy_opportunity: None,
         };
         req
+    }
+
+    #[test]
+    fn decision_signal_serializes_only_exact_typed_structure_policy_binding() {
+        let mut profile = request().profile;
+        // Published policy references require a nonzero profile version.
+        profile.version = 1;
+        let signal = policy_signal();
+        let opportunity = signal.candle_reversals[0]
+            .source_attribution(signal.market_regime.as_deref(), None)
+            .expect("fixture source must produce verified attribution");
+        let reference = crate::StructurePolicyReference {
+            policy_id: "policy-rev-sfp-1".into(),
+            policy_version: 2,
+            policy_hash: format!("sha256:{}", "a".repeat(64)),
+            profile_id: profile.profile_id.clone(),
+            profile_version: profile.version,
+        };
+        let mut bound_signal = signal.clone();
+        apply_structure_policy_binding_to_signal(
+            &mut bound_signal,
+            Strategy::LiveMomentum,
+            &profile,
+            Some((&reference, &opportunity)),
+        );
+        let wire = serde_json::to_vec(&bound_signal).unwrap();
+        let decoded: crate::StrategyMarketSignal = serde_json::from_slice(&wire).unwrap();
+        let envelope = decoded.strategy_decision.as_ref().unwrap()
+            ["live_worker_structure_policy_binding"]
+            .clone();
+        assert_eq!(envelope["schema_version"], 1);
+        assert_eq!(envelope["status"], "bound");
+        assert_eq!(
+            serde_json::from_value::<crate::StructurePolicyReference>(
+                envelope["policy_reference"].clone()
+            )
+            .unwrap(),
+            reference
+        );
+        assert_eq!(
+            serde_json::from_value::<crate::StructureAttribution>(envelope["opportunity"].clone())
+                .unwrap(),
+            opportunity
+        );
+
+        let mut unbound_signal = signal;
+        apply_structure_policy_binding_to_signal(
+            &mut unbound_signal,
+            Strategy::LiveMomentum,
+            &profile,
+            None,
+        );
+        let unbound = unbound_signal.strategy_decision.unwrap()
+            ["live_worker_structure_policy_binding"]
+            .clone();
+        assert_eq!(unbound["schema_version"], 1);
+        assert_eq!(unbound["status"], "unbound");
+        assert!(unbound["policy_reference"].is_null());
+        assert!(unbound["opportunity"].is_null());
     }
 
     #[test]
@@ -3456,7 +3667,7 @@ mod tests {
         *structure_policy_opportunity = Some(binding.1.clone());
         let wire = serde_json::to_vec(&req).unwrap();
         let decoded: LiveEvaluationRequest = serde_json::from_slice(&wire).unwrap();
-        assert!(live_structure_policy_request_is_valid(
+        assert!(live_structure_policy_request_input(
             std::slice::from_ref(&policy),
             &decoded.profile,
             decoded.strategy,
@@ -3478,7 +3689,8 @@ mod tests {
                 } => structure_policy_opportunity.as_ref(),
                 _ => unreachable!(),
             },
-        ));
+        )
+        .is_ok());
         let with_policy = evaluate_request(&decoded, Strategy::LiveMomentum, &[policy.clone()])
             .expect("validated reference is accepted");
         let profile_set = crate::LiveStrategyProfileSet {
@@ -3511,15 +3723,13 @@ mod tests {
         stale.as_of_ms = signal
             .timestamp
             .saturating_sub(LIVE_STRUCTURE_POLICY_MAX_AGE_MS + 1);
-        assert!(
-            live_structure_policy_binding(
-                &[stale.clone()],
-                &decoded.profile,
-                decoded.strategy,
-                &signal,
-            )
-            .is_none()
-        );
+        assert!(live_structure_policy_binding(
+            &[stale.clone()],
+            &decoded.profile,
+            decoded.strategy,
+            &signal,
+        )
+        .is_none());
         assert_eq!(
             evaluate_request(&decoded, Strategy::LiveMomentum, &[stale])
                 .unwrap_err()
@@ -3529,48 +3739,40 @@ mod tests {
 
         let mut synthetic = policy.clone();
         synthetic.synthetic_evidence = true;
-        assert!(
-            live_structure_policy_binding(
-                &[synthetic],
-                &decoded.profile,
-                decoded.strategy,
-                &signal,
-            )
-            .is_none()
-        );
+        assert!(live_structure_policy_binding(
+            &[synthetic],
+            &decoded.profile,
+            decoded.strategy,
+            &signal,
+        )
+        .is_none());
         let mut test_only = policy.clone();
         test_only.test_only_token = Some("isolated-test-capability".into());
-        assert!(
-            live_structure_policy_binding(
-                &[test_only],
-                &decoded.profile,
-                decoded.strategy,
-                &signal,
-            )
-            .is_none()
-        );
+        assert!(live_structure_policy_binding(
+            &[test_only],
+            &decoded.profile,
+            decoded.strategy,
+            &signal,
+        )
+        .is_none());
         let mut wrong_profile = policy.clone();
         wrong_profile.profile_version += 1;
-        assert!(
-            live_structure_policy_binding(
-                &[wrong_profile],
-                &decoded.profile,
-                decoded.strategy,
-                &signal,
-            )
-            .is_none()
-        );
+        assert!(live_structure_policy_binding(
+            &[wrong_profile],
+            &decoded.profile,
+            decoded.strategy,
+            &signal,
+        )
+        .is_none());
         let mut wrong_detector = policy.clone();
         wrong_detector.identity.detector_id = "REV-UNSUPPORTED:v1".into();
-        assert!(
-            live_structure_policy_binding(
-                &[wrong_detector],
-                &decoded.profile,
-                decoded.strategy,
-                &signal,
-            )
-            .is_none()
-        );
+        assert!(live_structure_policy_binding(
+            &[wrong_detector],
+            &decoded.profile,
+            decoded.strategy,
+            &signal,
+        )
+        .is_none());
 
         let mut horizon_scoped = policy.clone();
         horizon_scoped.horizon_seconds = Some(60);

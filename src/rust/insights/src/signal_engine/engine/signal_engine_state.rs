@@ -259,6 +259,17 @@ fn occurrence_parameters(detector: &str) -> BTreeMap<String, f64> {
                 add("pivot_left", 2.0);
                 add("pivot_right", 2.0);
             }
+            "HARM-ABCD:v1" => {
+                add("confirmed_pivots", 4.0);
+                add("bc_ab_min", 0.382);
+                add("bc_ab_max", 0.886);
+                add("cd_ab_target", 1.0);
+                add("cd_ab_tolerance", 0.10);
+                add("completion_zone_width_atr", 0.50);
+                add("expiry_bars_after_completion", 10.0);
+                add("pivot_left", 2.0);
+                add("pivot_right", 2.0);
+            }
             "REV-2BAR:v1" | "REV-OUTSIDE:v1" => add("bars_required", 2.0),
             "REV-3BAR:v1" => {
                 add("bars_required", 3.0);
@@ -338,6 +349,7 @@ fn catalogue_id_for_detector(detector: &str) -> Option<&'static str> {
         "CLASS-SYMMETRIC-TRIANGLE:v1" => Some("CLASS-SYMMETRIC-TRIANGLE"),
         "CLASS-RISING-WEDGE:v1" => Some("CLASS-RISING-WEDGE"),
         "CLASS-FALLING-WEDGE:v1" => Some("CLASS-FALLING-WEDGE"),
+        "HARM-ABCD:v1" => Some("HARM-ABCD"),
         "REV-SFP:v1" => Some("REV-SFP"),
         "CONT-IB:v1" => Some("CONT-IB"),
         "CONT-BP:v1" => Some("CONT-BP"),
@@ -1102,6 +1114,15 @@ impl SignalEngine {
                         invalidated_at_ms: assessment.invalidated_at_ms,
                         expired_at_ms: assessment.expired_at_ms,
                         expiry_at_ms: assessment.expiry_at_ms,
+                        harmonic_geometry: assessment.harmonic_geometry.as_ref().map(|geometry| {
+                            crate::signals::StructureHarmonicGeometry {
+                                measured_ratios: geometry.measured_ratios.clone(),
+                                ratio_residuals: geometry.ratio_residuals.clone(),
+                                completion_zone_lower: geometry.completion_zone_lower,
+                                completion_zone_upper: geometry.completion_zone_upper,
+                                completion_zone_atr: geometry.completion_zone_atr,
+                            }
+                        }),
                     }
                 }),
                 opportunity_cluster_id: None,
@@ -2347,6 +2368,22 @@ mod live_bar_tests {
             Some(&1.0)
         );
         assert_eq!(rectangle.parameters_sha256.len(), 64);
+        let harmonic = mint_structure_occurrence_identity("HARM-ABCD:v1")
+            .expect("HARM-ABCD has a source-backed exact identity");
+        assert_eq!(harmonic.catalogue_id, "HARM-ABCD");
+        assert_eq!(harmonic.detector_version, "HARM-ABCD:v1");
+        assert_eq!(harmonic.variant_id, "default");
+        assert_eq!(harmonic.parameters.len(), 9);
+        assert_eq!(harmonic.parameters.get("confirmed_pivots"), Some(&4.0));
+        assert_eq!(harmonic.parameters.get("bc_ab_min"), Some(&0.382));
+        assert_eq!(harmonic.parameters.get("bc_ab_max"), Some(&0.886));
+        assert_eq!(harmonic.parameters.get("cd_ab_target"), Some(&1.0));
+        assert_eq!(harmonic.parameters.get("cd_ab_tolerance"), Some(&0.10));
+        assert_eq!(
+            harmonic.parameters.get("completion_zone_width_atr"),
+            Some(&0.50)
+        );
+        assert_eq!(harmonic.parameters_sha256.len(), 64);
         for (detector, catalogue_id, shape) in [
             (
                 "CLASS-ASCENDING-TRIANGLE:v1",
@@ -2793,13 +2830,13 @@ mod live_bar_tests {
                 .all(|assessment| assessment.observed_at_ms == Some(59_999))
         );
         let signal = engine.snapshot("BTC-USDT", 60_000).unwrap();
-        assert_eq!(signal.candle_reversals.len(), 20);
+        assert_eq!(signal.candle_reversals.len(), 21);
         let detector_ids = signal
             .candle_reversals
             .iter()
             .map(|assessment| assessment.detector_id.as_str())
             .collect::<std::collections::BTreeSet<_>>();
-        assert_eq!(detector_ids.len(), 20, "detector projections remain unique");
+        assert_eq!(detector_ids.len(), 21, "detector projections remain unique");
         let classical_ids = detector_ids
             .iter()
             .copied()
@@ -2822,6 +2859,7 @@ mod live_bar_tests {
             .into_iter()
             .collect()
         );
+        assert!(detector_ids.contains("HARM-ABCD:v1"));
         assert!(
             signal
                 .continuations
@@ -3510,17 +3548,31 @@ mod live_bar_tests {
                         | "CLASS-RECTANGLE:v1"
                         | "CLASS-RISING-WEDGE:v1"
                         | "CLASS-FALLING-WEDGE:v1"
+                        | "HARM-ABCD:v1"
                 );
-                (!expected_warming_detector || assessment.availability != "warming_up").then_some((
-                    assessment.detector_id.as_str(),
-                    assessment.result.as_str(),
-                    assessment.availability.as_str(),
-                ))
+                let expected_harmonic_missing_data = assessment.detector_id == "HARM-ABCD:v1"
+                    && assessment.availability == "missing_required_data";
+                (!(expected_warming_detector && assessment.availability == "warming_up")
+                    && !expected_harmonic_missing_data)
+                    .then_some((
+                        assessment.detector_id.as_str(),
+                        assessment.result.as_str(),
+                        assessment.availability.as_str(),
+                    ))
             })
             .collect::<Vec<_>>();
         assert!(
             unexpected_unavailable.is_empty(),
             "unexpected unavailable structure assessments after recovery: {unexpected_unavailable:?}"
+        );
+        let harmonic = after_recovery
+            .iter()
+            .find(|assessment| assessment.detector_id == "HARM-ABCD:v1")
+            .expect("HARM-ABCD remains represented during recovery");
+        assert_eq!(harmonic.result, "unavailable");
+        assert_eq!(
+            harmonic.availability, "missing_required_data",
+            "recovery must not invent confirmed alternating pivots for HARM-ABCD"
         );
         for detector in [
             "CLASS-ASCENDING-TRIANGLE:v1",

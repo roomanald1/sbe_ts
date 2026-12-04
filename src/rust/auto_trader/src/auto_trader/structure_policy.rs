@@ -13,7 +13,14 @@ fn valid_structure_policy(policy: &strategy::LearnedStructurePolicy, now_ms: u64
         && Strategy::from_name(&policy.strategy).is_some_and(|kind| !kind.is_legacy_composite())
         && matches!(
             policy.identity.catalogue_id.as_str(),
-            "REV-SFP" | "REV-123" | "CLASS-RECTANGLE"
+            "REV-SFP"
+                | "REV-123"
+                | "CLASS-RECTANGLE"
+                | "CLASS-ASCENDING-TRIANGLE"
+                | "CLASS-DESCENDING-TRIANGLE"
+                | "CLASS-SYMMETRIC-TRIANGLE"
+                | "CLASS-RISING-WEDGE"
+                | "CLASS-FALLING-WEDGE"
         )
         && policy_identity_action_supported(policy)
         && policy.is_publishable()
@@ -53,6 +60,28 @@ fn policy_identity_action_supported(policy: &strategy::LearnedStructurePolicy) -
                     .pattern_boundary
                     .as_ref()
                     .is_some_and(|selector| selector.is_valid())
+                && action.trailing_activation_percent.is_none()
+                && action.trailing_distance_percent.is_none()
+        }
+        "CLASS-ASCENDING-TRIANGLE"
+        | "CLASS-DESCENDING-TRIANGLE"
+        | "CLASS-SYMMETRIC-TRIANGLE"
+        | "CLASS-RISING-WEDGE"
+        | "CLASS-FALLING-WEDGE" => {
+            let expected_detector = format!("{}:v1", policy.identity.catalogue_id);
+            policy.identity.detector_id == expected_detector
+                && policy.identity.detector_version == expected_detector
+                && policy.identity.variant_id == "default"
+                && policy.identity.has_verified_parameters()
+                && action.entry_timing == "confirmation_close"
+                && action.entry_buffer_atr.is_none_or(|buffer| buffer == 0.0)
+                && action.stop_anchor == "pattern_invalidation"
+                && action.stop_buffer_atr == 0.0
+                && action.target_anchor == "pattern_target"
+                && action.pattern_boundary.as_ref().is_some_and(|selector| {
+                    selector.pattern_id == policy.identity.catalogue_id && selector.is_valid()
+                })
+                && action.matches_identity(&policy.identity)
                 && action.trailing_activation_percent.is_none()
                 && action.trailing_distance_percent.is_none()
         }
@@ -238,7 +267,14 @@ pub(super) fn valid_test_only_structure_policy(
         && Strategy::from_name(&policy.strategy).is_some_and(|kind| !kind.is_legacy_composite())
         && matches!(
             policy.identity.catalogue_id.as_str(),
-            "REV-SFP" | "REV-123" | "CLASS-RECTANGLE"
+            "REV-SFP"
+                | "REV-123"
+                | "CLASS-RECTANGLE"
+                | "CLASS-ASCENDING-TRIANGLE"
+                | "CLASS-DESCENDING-TRIANGLE"
+                | "CLASS-SYMMETRIC-TRIANGLE"
+                | "CLASS-RISING-WEDGE"
+                | "CLASS-FALLING-WEDGE"
         )
         && policy_identity_action_supported(policy)
         && policy.has_valid_contract()

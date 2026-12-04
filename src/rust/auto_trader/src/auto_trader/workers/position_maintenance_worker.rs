@@ -379,6 +379,173 @@ fn is_post_only_entry_order(order_type: &str) -> bool {
     order_type.starts_with("PostOnlyLimit")
 }
 
+fn persisted_resting_structure_binding(
+    order: &TraderOrder,
+) -> Result<
+    Option<(
+        strategy::StructurePolicyReference,
+        strategy::StructureAttribution,
+    )>,
+    String,
+> {
+    let Some(snapshot) = order.revalidation_snapshot.as_ref() else {
+        return Ok(None);
+    };
+    let Some(request) = snapshot.submission_request.as_ref() else {
+        return Ok(None);
+    };
+    let Some(lifecycle) = request.body.get("lifecycle") else {
+        return Ok(None);
+    };
+    let Some(reference_value) = lifecycle
+        .get("structure_policy_reference")
+        .filter(|value| !value.is_null())
+    else {
+        // Structure-attributed baseline entries without a policy reference
+        // retain their pre-policy revalidation behavior.
+        return Ok(None);
+    };
+    let reference: strategy::StructurePolicyReference =
+        serde_json::from_value(reference_value.clone())
+            .map_err(|_| "persisted structure policy reference is invalid".to_owned())?;
+    let attribution: strategy::StructureAttribution = lifecycle
+        .get("structure_attribution")
+        .filter(|value| !value.is_null())
+        .cloned()
+        .ok_or_else(|| "policy-dependent order has no persisted structure attribution".to_owned())
+        .and_then(|value| {
+            serde_json::from_value(value)
+                .map_err(|_| "persisted structure attribution is invalid".to_owned())
+        })?;
+    if !attribution.is_valid()
+        || !attribution.has_verified_parameters()
+        || reference.policy_id.trim().is_empty()
+        || reference.policy_version == 0
+        || reference
+            .policy_hash
+            .strip_prefix("sha256:")
+            .is_none_or(|digest| {
+                digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        || snapshot.profile_id.as_deref() != Some(reference.profile_id.as_str())
+        || snapshot.profile_version != Some(reference.profile_version)
+    {
+        return Err("persisted structure policy/source binding is invalid".to_owned());
+    }
+    Ok(Some((reference, attribution)))
+}
+
+fn fresh_report_structure_binding(
+    report: &strategy::LiveStrategyDecisionReport,
+) -> Result<
+    (
+        strategy::StructurePolicyReference,
+        strategy::StructureAttribution,
+    ),
+    String,
+> {
+    let envelope = report
+        .signal
+        .strategy_decision
+        .as_ref()
+        .and_then(|value| value.get("live_worker_structure_policy_binding"))
+        .ok_or_else(|| "fresh worker report omitted structure policy binding".to_owned())?;
+    if envelope["schema_version"].as_u64() != Some(1)
+        || envelope["status"].as_str() != Some("bound")
+    {
+        return Err("fresh worker report has no current bound structure policy".to_owned());
+    }
+    let reference: strategy::StructurePolicyReference =
+        serde_json::from_value(envelope["policy_reference"].clone())
+            .map_err(|_| "fresh worker structure policy reference is invalid".to_owned())?;
+    let opportunity: strategy::StructureAttribution =
+        serde_json::from_value(envelope["opportunity"].clone())
+            .map_err(|_| "fresh worker structure opportunity is invalid".to_owned())?;
+    let current_source_matches = !report.signal.stale
+        && opportunity.context.as_ref().is_some_and(|context| {
+            context
+                .confirmed_at_ms
+                .is_some_and(|at| at <= report.signal.timestamp)
+                && context
+                    .expiry_at_ms
+                    .is_some_and(|at| at > report.signal.timestamp)
+                && context.direction.as_deref() == Some(report.signal.direction.as_str())
+        })
+        && report.signal.candle_reversals.iter().any(|projection| {
+            projection.result == "match"
+                && projection.availability == "available"
+                && projection
+                    .observed_at_ms
+                    .is_some_and(|at| at <= report.signal.timestamp)
+                && projection
+                    .confirmed_at_ms
+                    .is_some_and(|at| at <= report.signal.timestamp)
+                && projection
+                    .expiry_at_ms
+                    .is_some_and(|at| at > report.signal.timestamp)
+                && projection
+                    .invalidated_at_ms
+                    .is_none_or(|at| at > report.signal.timestamp)
+                && projection
+                    .expired_at_ms
+                    .is_none_or(|at| at > report.signal.timestamp)
+                && projection
+                    .source_attribution(report.signal.market_regime.as_deref(), None)
+                    .as_ref()
+                    == Some(&opportunity)
+        });
+    if !current_source_matches
+        || !opportunity.is_valid()
+        || !opportunity.has_verified_parameters()
+        || reference.policy_id.trim().is_empty()
+        || reference.policy_version == 0
+        || reference
+            .policy_hash
+            .strip_prefix("sha256:")
+            .is_none_or(|digest| {
+                digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit())
+            })
+        || !reference.matches_profile(&report.profile_id, report.profile_version)
+    {
+        return Err("fresh worker structure policy/source/profile binding is invalid".to_owned());
+    }
+    Ok((reference, opportunity))
+}
+
+fn resting_order_structure_policy_invalidation_reason(
+    order: &TraderOrder,
+    report: &strategy::LiveStrategyDecisionReport,
+    now_ms: u64,
+) -> Option<String> {
+    let (persisted_reference, persisted_opportunity) =
+        match persisted_resting_structure_binding(order) {
+            Ok(Some(binding)) => binding,
+            Ok(None) => return None,
+            Err(reason) => return Some(reason),
+        };
+    if persisted_opportunity
+        .context
+        .as_ref()
+        .and_then(|context| context.expiry_at_ms)
+        .is_none_or(|expiry| expiry <= now_ms || expiry <= report.signal.timestamp)
+    {
+        return Some("persisted structure policy opportunity is expired".to_owned());
+    }
+    let (current_reference, current_opportunity) = match fresh_report_structure_binding(report) {
+        Ok(binding) => binding,
+        Err(reason) => return Some(reason),
+    };
+    if current_reference != persisted_reference {
+        return Some("fresh worker report changed the bound structure policy reference".to_owned());
+    }
+    if current_opportunity != persisted_opportunity {
+        return Some(
+            "fresh worker report changed the bound detector/opportunity/context".to_owned(),
+        );
+    }
+    None
+}
+
 fn resting_order_invalidation_reason(
     order: &TraderOrder,
     report: &strategy::LiveStrategyDecisionReport,
@@ -416,6 +583,10 @@ fn resting_order_invalidation_reason(
         || !worker_identity_is_fresh
     {
         return None;
+    }
+    if let Some(reason) = resting_order_structure_policy_invalidation_reason(order, report, now_ms)
+    {
+        return Some(reason);
     }
     if let Some(reason) = passive_retest_terminal_invalidation_reason(order, report, now_ms) {
         return Some(reason);
@@ -461,8 +632,8 @@ fn passive_retest_terminal_invalidation_reason(
     }
     let snapshot = order.revalidation_snapshot.as_ref()?;
     let body = &snapshot.submission_request.as_ref()?.body;
-    let expected_cluster = body["scout_passive_entry_revalidation"]["opportunity_cluster_id"]
-        .as_str()?;
+    let expected_cluster =
+        body["scout_passive_entry_revalidation"]["opportunity_cluster_id"].as_str()?;
     report
         .signal
         .candle_reversals
@@ -496,7 +667,10 @@ fn passive_retest_terminal_invalidation_reason(
                 TerminalStructureReason::Expired => ("terminal_expired", "expired"),
             };
             (projection.result == expected_result).then(|| {
-                format!("REV-SFP source cluster {expected_cluster} {label} at {}", terminal.source_time_ms)
+                format!(
+                    "REV-SFP source cluster {expected_cluster} {label} at {}",
+                    terminal.source_time_ms
+                )
             })
         })
 }
@@ -663,11 +837,9 @@ async fn sync_auto_positions(state: &AutoTraderState) -> Result<(), (StatusCode,
                         position,
                     )
                 });
-            let closed_out =
-                prior_quantity.abs() > 1e-12 && quantity.abs() <= 1e-12;
+            let closed_out = prior_quantity.abs() > 1e-12 && quantity.abs() <= 1e-12;
             if (position.quantity - quantity).abs() > 1e-12
-                || (position.average_entry_price - average_entry_price).abs()
-                    > 1e-12
+                || (position.average_entry_price - average_entry_price).abs() > 1e-12
                 || (position.entry_fees - entry_fees.abs()).abs() > 1e-12
                 || (position.realized_pnl - realized_pnl).abs() > 1e-12
             {
@@ -1115,8 +1287,14 @@ mod inactive_execution_order_tests {
         })).unwrap()
     }
 
-    fn terminal_report(reason: &str, cluster: &str, gaps: u64) -> strategy::LiveStrategyDecisionReport {
-        let mut value = serde_json::to_value(report(strategy::LiveStrategyDecision::Enter, 4_500, 4_400)).unwrap();
+    fn terminal_report(
+        reason: &str,
+        cluster: &str,
+        gaps: u64,
+    ) -> strategy::LiveStrategyDecisionReport {
+        let mut value =
+            serde_json::to_value(report(strategy::LiveStrategyDecision::Enter, 4_500, 4_400))
+                .unwrap();
         value["signal"]["candle_reversals"] = json!([{
             "detector_id":"REV-SFP", "result":format!("terminal_{reason}"),
             "availability":"available", "market_stream_status":"no_trade_data",
@@ -1125,6 +1303,125 @@ mod inactive_execution_order_tests {
                 "opportunityClusterId":cluster, "sourceTimeMs":3_000, "eventEpoch":4, "cursor":8}
         }]);
         serde_json::from_value(value).unwrap()
+    }
+
+    fn structure_projection(timestamp: u64) -> strategy::StructureReversalProjection {
+        let parameters = std::collections::BTreeMap::from([
+            ("lookback_bars".to_owned(), 20.0),
+            ("penetration_atr_max".to_owned(), 0.25),
+        ]);
+        let parameters_sha256 = strategy::StructureAttribution::parameters_sha256_for(&parameters)
+            .strip_prefix("sha256:")
+            .unwrap()
+            .to_owned();
+        serde_json::from_value(json!({
+            "detector_id":"REV-SFP:v1", "result":"match", "direction":"bullish",
+            "timeframe_ms":60_000, "availability":"available",
+            "market_stream_status":"continuous", "volume_status":"available",
+            "gap_count":0, "rejected_out_of_order":0, "restart_generation":0,
+            "observed_at_ms":timestamp - 100, "level":100.0, "sweep_extreme":99.0,
+            "target_level":102.0, "atr_at_sweep":2.0, "penetration_atr":0.2,
+            "occurred_at_ms":timestamp - 200, "detected_at_ms":timestamp - 150,
+            "confirmed_at_ms":timestamp - 100, "expiry_at_ms":timestamp + 1000,
+            "confirmation_bars":1,
+            "opportunity_cluster_id":"op1-0123456789abcdef0123456789abcdef",
+            "catalogue_id":"REV-SFP", "opportunity_identity_version":1,
+            "detector_version":"REV-SFP:v1", "variant_id":"default",
+            "parameters_sha256":parameters_sha256, "parameters":parameters
+        }))
+        .unwrap()
+    }
+
+    fn structure_policy_order(
+        reference: &strategy::StructurePolicyReference,
+        opportunity: &strategy::StructureAttribution,
+    ) -> super::TraderOrder {
+        let mut value = serde_json::to_value(passive_order()).unwrap();
+        value["revalidation_snapshot"]["submission_request"]["body"]["lifecycle"]
+            ["structure_policy_reference"] = serde_json::to_value(reference).unwrap();
+        value["revalidation_snapshot"]["submission_request"]["body"]["lifecycle"]
+            ["structure_attribution"] = serde_json::to_value(opportunity).unwrap();
+        serde_json::from_value(value).unwrap()
+    }
+
+    fn bound_structure_report(
+        reference: &strategy::StructurePolicyReference,
+        opportunity: &strategy::StructureAttribution,
+    ) -> strategy::LiveStrategyDecisionReport {
+        let mut value =
+            serde_json::to_value(report(strategy::LiveStrategyDecision::Enter, 4_500, 4_400))
+                .unwrap();
+        let projection = structure_projection(4_400);
+        value["signal"]["market_regime"] = json!("trend");
+        value["signal"]["candle_reversals"] = json!([projection]);
+        value["signal"]["strategy_decision"] = json!({
+            "live_worker_structure_policy_binding": {
+                "schema_version":1, "status":"bound",
+                "policy_reference":reference, "opportunity":opportunity
+            }
+        });
+        serde_json::from_value(value).unwrap()
+    }
+
+    #[test]
+    fn policy_dependent_resting_order_requires_exact_fresh_bound_source() {
+        let projection = structure_projection(4_400);
+        let opportunity = projection
+            .source_attribution(Some("trend"), None)
+            .expect("fixture must produce exact source attribution");
+        let reference = strategy::StructurePolicyReference {
+            policy_id: "policy-rev-sfp-1".into(),
+            policy_version: 2,
+            policy_hash: format!("sha256:{}", "a".repeat(64)),
+            profile_id: "profile-a".into(),
+            profile_version: 3,
+        };
+        let candidate = structure_policy_order(&reference, &opportunity);
+        assert!(
+            resting_order_invalidation_reason(
+                &candidate,
+                &bound_structure_report(&reference, &opportunity),
+                5_000,
+            )
+            .is_none(),
+            "an exact current policy/source binding keeps the order active"
+        );
+
+        let mut missing_binding = bound_structure_report(&reference, &opportunity);
+        missing_binding.signal.strategy_decision = Some(json!({
+            "live_worker_structure_policy_binding": {
+                "schema_version":1, "status":"unbound",
+                "policy_reference":null, "opportunity":null
+            }
+        }));
+        assert!(resting_order_invalidation_reason(&candidate, &missing_binding, 5_000).is_some());
+
+        let mut changed_policy = reference.clone();
+        changed_policy.policy_version += 1;
+        assert!(
+            resting_order_invalidation_reason(
+                &candidate,
+                &bound_structure_report(&changed_policy, &opportunity),
+                5_000,
+            )
+            .is_some(),
+            "fresh policy revision must invalidate an outstanding policy-bound order"
+        );
+
+        let mut source_mismatch = bound_structure_report(&reference, &opportunity);
+        source_mismatch.signal.candle_reversals[0].opportunity_cluster_id =
+            Some("op1-fedcba9876543210fedcba9876543210".into());
+        assert!(resting_order_invalidation_reason(&candidate, &source_mismatch, 5_000).is_some());
+
+        assert!(
+            resting_order_invalidation_reason(
+                &candidate,
+                &bound_structure_report(&reference, &opportunity),
+                10_000,
+            )
+            .is_some(),
+            "expired persisted opportunities cannot remain outstanding"
+        );
     }
 
     #[test]
@@ -1176,30 +1473,24 @@ mod inactive_execution_order_tests {
             resting_order_invalidation_reason(&candidate, &reset_report, now).as_deref(),
             Some("fresh worker report belongs to a new trading thesis episode")
         );
-        assert!(
-            resting_order_invalidation_reason(
-                &candidate,
-                &report(strategy::LiveStrategyDecision::Enter, 4_500, 4_400),
-                now
-            )
-            .is_none()
-        );
-        assert!(
-            resting_order_invalidation_reason(
-                &candidate,
-                &report(strategy::LiveStrategyDecision::Reject, 4_500, 4_400),
-                20_000
-            )
-            .is_none()
-        );
-        assert!(
-            resting_order_invalidation_reason(
-                &order(false, 0.0),
-                &report(strategy::LiveStrategyDecision::Reject, 4_500, 4_400),
-                now
-            )
-            .is_none()
-        );
+        assert!(resting_order_invalidation_reason(
+            &candidate,
+            &report(strategy::LiveStrategyDecision::Enter, 4_500, 4_400),
+            now
+        )
+        .is_none());
+        assert!(resting_order_invalidation_reason(
+            &candidate,
+            &report(strategy::LiveStrategyDecision::Reject, 4_500, 4_400),
+            20_000
+        )
+        .is_none());
+        assert!(resting_order_invalidation_reason(
+            &order(false, 0.0),
+            &report(strategy::LiveStrategyDecision::Reject, 4_500, 4_400),
+            now
+        )
+        .is_none());
         let mut stale_report = report(strategy::LiveStrategyDecision::Reject, 4_500, 4_400);
         stale_report.signal.stale = true;
         assert!(resting_order_invalidation_reason(&candidate, &stale_report, now).is_none());
@@ -1220,14 +1511,12 @@ mod inactive_execution_order_tests {
         let candidate = order(true, 0.25);
         assert_eq!(candidate.filled_quantity, 0.25);
         assert_eq!(candidate.status, "partially_filled");
-        assert!(
-            resting_order_invalidation_reason(
-                &candidate,
-                &report(strategy::LiveStrategyDecision::Reject, 4_500, 4_400),
-                5_000
-            )
-            .is_some()
-        );
+        assert!(resting_order_invalidation_reason(
+            &candidate,
+            &report(strategy::LiveStrategyDecision::Reject, 4_500, 4_400),
+            5_000
+        )
+        .is_some());
     }
 
     #[test]
@@ -1276,7 +1565,7 @@ mod inactive_execution_order_tests {
 
 #[cfg(test)]
 mod submitting_entry_recovery_contract_tests {
-    use super::{PersistedEntryRequest, persisted_recovery_parts};
+    use super::{persisted_recovery_parts, PersistedEntryRequest};
     use serde_json::json;
 
     fn request(path: &str) -> PersistedEntryRequest {

@@ -153,7 +153,7 @@ FeedHandlers owns exchange market acquisition; Insights owns derived features an
 
 **Acceptance:** positive/negative/boundary/mirrored fixtures for each supported family; geometry/tolerance boundaries; developing/confirmed and causal-pivot availability; no lookahead/repaint; incremental/replay parity; higher-timeframe availability; overlap deduplication; stale/missing/duplicate/out-of-order/gap/restart cases; bounded cache/subscription/lifecycle. Detection alone is not implementation completion: every catalogue ID and selected composition must have Scout/Learning lifecycle coverage or explicit evidence-gap/rejection disposition and downstream consumption status. Baseline strategy behaviour is unchanged when features are disabled. Measure actual coverage and event age; no invented history.
 
-## 3. [ ] Autonomous Learning and validation (P0 / HIGH)
+## 3. [x] Autonomous Learning and validation (P0 / HIGH)
 
 **Outcome:** Qualified evidence changes actual subsequent trading decisions safely.
 

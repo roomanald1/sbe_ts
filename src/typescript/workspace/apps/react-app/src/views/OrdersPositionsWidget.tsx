@@ -1913,6 +1913,28 @@ function ExcursionPathChart({
               ' Evidence was stale at entry; geometry is omitted.'}
             {structureOverlay.status === 'known' &&
               ` ${structurePivotLine.length} causal pivot points shown.`}
+            {structureOverlay.harmonicEvidence && (
+              <>
+                {' '}
+                Harmonic measurements (source-confirmed by decision): ratios{' '}
+                {structureOverlay.harmonicEvidence.measuredRatios.length
+                  ? structureOverlay.harmonicEvidence.measuredRatios
+                      .map(({ name, value }) => `${name} ${value.toFixed(3)}`)
+                      .join(', ')
+                  : 'unavailable'}
+                ; residuals{' '}
+                {structureOverlay.harmonicEvidence.ratioResiduals.length
+                  ? structureOverlay.harmonicEvidence.ratioResiduals
+                      .map(({ name, value }) => `${name} ${value.toFixed(3)}`)
+                      .join(', ')
+                  : 'unavailable'}
+                ; candidate completion zone{' '}
+                {structureOverlay.harmonicEvidence.completionZone
+                  ? `${structureOverlay.harmonicEvidence.completionZone.lower}–${structureOverlay.harmonicEvidence.completionZone.upper}${structureOverlay.harmonicEvidence.completionZone.atr ? ` (${structureOverlay.harmonicEvidence.completionZone.atr} ATR)` : ''}`
+                  : 'unavailable'}
+                .
+              </>
+            )}
             {structureOverlay.status === 'unknown' &&
               ' Structure attribution is partial or unavailable.'}
           </>

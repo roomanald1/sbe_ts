@@ -1,4 +1,134 @@
 const PRICE_PATH_SAMPLING_INTERVAL: Duration = Duration::from_secs(1);
+const EXECUTABLE_QUOTE_PATH_SOURCE_SYSTEM: &str = "feed_handlers.book_stream";
+const EXECUTABLE_QUOTE_PATH_SAMPLE_INTERVAL_MS: u64 = 1_000;
+const EXECUTABLE_QUOTE_PATH_FRESHNESS_MAX_AGE_MS: u64 = 5_000;
+
+#[derive(Clone, Debug, PartialEq)]
+struct ExecutableQuotePathSample {
+    timestamp_ms: u64,
+    bid: f64,
+    ask: f64,
+    source_cursor: u64,
+    source_record_id: String,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct ValidatedExecutableQuotePath {
+    source_system: String,
+    source_epoch: String,
+    samples: Vec<ExecutableQuotePathSample>,
+}
+
+fn parse_executable_quote_path(
+    value: &serde_json::Value,
+    symbol: &str,
+    since_ms: u64,
+    observed_at_ms: u64,
+) -> Option<ValidatedExecutableQuotePath> {
+    let source_system = value["source_system"].as_str()?;
+    let source_epoch = value["source_epoch"].as_str()?;
+    let captured_at_ms = value["captured_at_ms"].as_u64()?;
+    let latest_sample_age_ms = value["latest_sample_age_ms"].as_u64()?;
+    let samples = value["samples"].as_array()?;
+    if value["schema_version"].as_u64() != Some(1)
+        || value["symbol"].as_str() != Some(symbol)
+        || source_system != EXECUTABLE_QUOTE_PATH_SOURCE_SYSTEM
+        || value["persistence_status"].as_str() != Some("volatile_process_epoch")
+        || source_epoch.trim().is_empty()
+        || value["sample_interval_ms"].as_u64() != Some(EXECUTABLE_QUOTE_PATH_SAMPLE_INTERVAL_MS)
+        || value["truncated"].as_bool() != Some(false)
+        || captured_at_ms == 0
+        || captured_at_ms > observed_at_ms
+        || observed_at_ms.saturating_sub(captured_at_ms)
+            > EXECUTABLE_QUOTE_PATH_FRESHNESS_MAX_AGE_MS
+        || samples.is_empty()
+    {
+        return None;
+    }
+    let mut parsed = Vec::with_capacity(samples.len());
+    let mut previous_timestamp = None;
+    let mut previous_cursor = None;
+    for row in samples {
+        let timestamp_ms = row["timestamp_ms"].as_u64()?;
+        let bid = row["bid"].as_f64()?;
+        let ask = row["ask"].as_f64()?;
+        let source_cursor = row["source_cursor"].as_u64()?;
+        let source_record_id = row["source_record_id"].as_str()?;
+        if timestamp_ms == 0
+            || timestamp_ms > captured_at_ms
+            || !bid.is_finite()
+            || bid <= 0.0
+            || !ask.is_finite()
+            || ask < bid
+            || source_cursor == 0
+            || source_record_id != format!("paper-book:v1:{source_epoch}:{symbol}:{source_cursor}")
+            || previous_timestamp.is_some_and(|previous| timestamp_ms <= previous)
+            || previous_cursor.is_some_and(|previous| source_cursor <= previous)
+        {
+            return None;
+        }
+        previous_timestamp = Some(timestamp_ms);
+        previous_cursor = Some(source_cursor);
+        parsed.push(ExecutableQuotePathSample {
+            timestamp_ms,
+            bid,
+            ask,
+            source_cursor,
+            source_record_id: source_record_id.to_owned(),
+        });
+    }
+    let first = parsed.first()?;
+    let latest = parsed.last()?;
+    let latest_age = captured_at_ms.saturating_sub(latest.timestamp_ms);
+    let observed_latest_age = observed_at_ms.saturating_sub(latest.timestamp_ms);
+    let actual_maximum_gap_ms = parsed
+        .windows(2)
+        .map(|pair| pair[1].timestamp_ms.saturating_sub(pair[0].timestamp_ms))
+        .max()
+        .unwrap_or_default();
+    if first.timestamp_ms < since_ms
+        || value["coverage_start_ms"].as_u64() != Some(first.timestamp_ms)
+        || value["coverage_end_ms"].as_u64() != Some(latest.timestamp_ms)
+        || value["maximum_observed_gap_ms"].as_u64() != Some(actual_maximum_gap_ms)
+        || latest_sample_age_ms != latest_age
+        || latest_age > EXECUTABLE_QUOTE_PATH_FRESHNESS_MAX_AGE_MS
+        || observed_latest_age > EXECUTABLE_QUOTE_PATH_FRESHNESS_MAX_AGE_MS
+        || actual_maximum_gap_ms
+            > EXECUTABLE_QUOTE_PATH_SAMPLE_INTERVAL_MS + EXECUTABLE_QUOTE_PATH_FRESHNESS_MAX_AGE_MS
+    {
+        return None;
+    }
+    Some(ValidatedExecutableQuotePath {
+        source_system: source_system.to_owned(),
+        source_epoch: source_epoch.to_owned(),
+        samples: parsed,
+    })
+}
+
+fn is_exact_entry_quote_sample(
+    position: &TraderPosition,
+    symbol: &str,
+    source_epoch: &str,
+    sample: &ExecutableQuotePathSample,
+) -> bool {
+    let Some(mark) = position
+        .executable_entry_context
+        .as_ref()
+        .and_then(|context| context.get("decision_mark"))
+        .cloned()
+        .and_then(|value| serde_json::from_value::<strategy::ExecutionMarketMark>(value).ok())
+    else {
+        return false;
+    };
+    mark.source_system == "paper_exchange.market_data_cache"
+        && mark.symbol == symbol
+        && mark.source_epoch == source_epoch
+        && mark.source_cursor == sample.source_cursor
+        && mark.source_record_id == sample.source_record_id
+        && mark.quote_timestamp_ms == sample.timestamp_ms
+        && mark.bid == sample.bid
+        && mark.ask == sample.ask
+}
 
 fn price_path_quote_timestamp_ms(
     observed_at_ms: u64,
@@ -266,20 +396,49 @@ async fn run_trade_price_path_sampling(
         return Ok(());
     }
 
-    let mut symbols = positions
-        .iter()
-        .map(|(symbol, _, _)| symbol.clone())
-        .collect::<BTreeSet<_>>();
+    let mut path_since_by_symbol = BTreeMap::<String, u64>::new();
+    for (symbol, _, position) in &positions {
+        let since_ms = position
+            .price_path
+            .last()
+            .and_then(|sample| sample.source_updated_at_ms)
+            .unwrap_or(position.entry_timestamp_ms);
+        path_since_by_symbol
+            .entry(symbol.clone())
+            .and_modify(|current| *current = (*current).min(since_ms))
+            .or_insert(since_ms);
+    }
     let fx_symbols = positions
         .iter()
         .filter_map(|(symbol, _, _)| symbol.rsplit_once('-').map(|(_, quote)| quote))
         .filter(|quote| *quote != "USD")
         .map(|quote| format!("{quote}-USD"))
         .collect::<BTreeSet<_>>();
-    symbols.extend(fx_symbols);
     let mut input_tasks = JoinSet::new();
-    for symbol in symbols {
+    for (symbol, since_ms) in path_since_by_symbol {
         input_tasks.spawn(async move {
+            let result = crate::service_rpc::execution_get(&format!(
+                "/internal/market-quote-path?symbol={symbol}&since_ms={since_ms}&limit=600"
+            ))
+            .await;
+            (symbol, since_ms, result)
+        });
+    }
+    let mut quote_paths = BTreeMap::new();
+    while let Some(result) = input_tasks.join_next().await {
+        let (symbol, since_ms, quote_path) = result.map_err(|error| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("Price-path executable quote task failed: {error}"),
+            )
+        })?;
+        if let Ok(quote_path) = quote_path {
+            quote_paths.insert(symbol, (since_ms, quote_path));
+        }
+    }
+    let mut fx_tasks = JoinSet::new();
+    for symbol in fx_symbols {
+        fx_tasks.spawn(async move {
             let result = crate::service_rpc::execution_get(&format!(
                 "/internal/market-mark?symbol={symbol}"
             ))
@@ -287,81 +446,66 @@ async fn run_trade_price_path_sampling(
             (symbol, result)
         });
     }
-    let mut marks = BTreeMap::new();
-    while let Some(result) = input_tasks.join_next().await {
+    let mut fx_marks = BTreeMap::new();
+    while let Some(result) = fx_tasks.join_next().await {
         let (symbol, mark) = result.map_err(|error| {
             (
                 StatusCode::INTERNAL_SERVER_ERROR,
-                format!("Price-path market task failed: {error}"),
+                format!("Price-path FX market task failed: {error}"),
             )
         })?;
         if let Ok(mark) = mark {
-            marks.insert(symbol, mark);
+            fx_marks.insert(symbol, mark);
         }
     }
 
     let mut fee_schedule_cache = BTreeMap::<(String, u64), Option<serde_json::Value>>::new();
     for (symbol, strategy_key, position) in positions {
-        let Some(mark) = marks.get(&symbol) else {
-            mark_price_path_source_incomplete(state, &symbol, &strategy_key, &position).await?;
-            continue;
-        };
-        let bid = mark["bid"].as_f64();
-        let ask = mark["ask"].as_f64();
-        let Some((bid, ask)) = bid
-            .zip(ask)
-            .filter(|(bid, ask)| bid.is_finite() && ask.is_finite() && *bid > 0.0 && *ask >= *bid)
-        else {
-            mark_price_path_source_incomplete(state, &symbol, &strategy_key, &position).await?;
-            continue;
-        };
-
         let observed_at_ms = current_time_ms();
-        let source_updated_at_ms = mark["updated_at_ms"].as_u64();
-        // Path timestamps describe when the executable quote existed, not
-        // when AutoTrader happened to poll the mark endpoint. If the source
-        // timestamp is absent or impossible, mark coverage incomplete and do
-        // not save a poll-time value as though it were a market observation.
-        let Some(quote_timestamp_ms) =
-            price_path_quote_timestamp_ms(observed_at_ms, source_updated_at_ms)
-        else {
+        let Some(path) = quote_paths.get(&symbol).and_then(|(since_ms, value)| {
+            parse_executable_quote_path(value, &symbol, *since_ms, observed_at_ms)
+        }) else {
             mark_price_path_source_incomplete(state, &symbol, &strategy_key, &position).await?;
             continue;
         };
-        let quote_currency_fx = symbol
-            .rsplit_once('-')
-            .and_then(|(_, quote)| {
-                if quote == "USD" {
-                    quote_currency_fx_reference_from_mark(&serde_json::Value::Null, quote, quote_timestamp_ms)
-                } else {
-                    marks
-                        .get(&format!("{quote}-USD"))
-                        .and_then(|fx_mark| quote_currency_fx_reference_from_mark(fx_mark, quote, quote_timestamp_ms))
-                }
-            });
-        let freshness_contract_version = mark["symbol_freshness"]["contract_version"]
-            .as_u64()
-            .and_then(|version| u16::try_from(version).ok());
-        let freshness_max_age_ms = mark["symbol_freshness"]["max_age_ms"].as_u64();
-        let quote_source_system = mark["source_system"].as_str().map(str::to_owned);
-        let quote_source_epoch = mark["source_epoch"].as_str().map(str::to_owned);
-        let quote_source_cursor = mark["source_cursor"].as_u64();
-        let quote_source_record_id = mark["source_record_id"].as_str().map(str::to_owned);
-        let source_fresh = match (
-            freshness_contract_version,
-            mark["symbol_freshness"]["state"].as_str(),
-            mark["symbol"].as_str(),
-            source_updated_at_ms,
-            freshness_max_age_ms,
-        ) {
-            (Some(1), Some("fresh"), Some(mark_symbol), Some(updated_at), Some(max_age)) => Some(
-                mark_symbol == symbol.as_str()
-                    && updated_at <= observed_at_ms
-                    && observed_at_ms - updated_at <= max_age,
-            ),
-            (Some(1), _, _, _, _) => Some(false),
-            _ => None,
+        let Some(quote) = path.samples.last() else {
+            mark_price_path_source_incomplete(state, &symbol, &strategy_key, &position).await?;
+            continue;
         };
+        if quote.timestamp_ms <= position.entry_timestamp_ms
+            || is_exact_entry_quote_sample(&position, &symbol, &path.source_epoch, quote)
+        {
+            mark_price_path_source_incomplete(state, &symbol, &strategy_key, &position).await?;
+            continue;
+        }
+        let bid = quote.bid;
+        let ask = quote.ask;
+        let quote_timestamp_ms = quote.timestamp_ms;
+        let source_updated_at_ms = Some(quote.timestamp_ms);
+        let quote_currency_fx = symbol.rsplit_once('-').and_then(|(_, quote)| {
+            if quote == "USD" {
+                quote_currency_fx_reference_from_mark(
+                    &serde_json::Value::Null,
+                    quote,
+                    quote_timestamp_ms,
+                )
+            } else {
+                fx_marks.get(&format!("{quote}-USD")).and_then(|fx_mark| {
+                    quote_currency_fx_reference_from_mark(fx_mark, quote, quote_timestamp_ms)
+                })
+            }
+        });
+        let freshness_contract_version = Some(1);
+        let freshness_max_age_ms = Some(EXECUTABLE_QUOTE_PATH_FRESHNESS_MAX_AGE_MS);
+        let quote_source_system = Some(path.source_system.clone());
+        let quote_source_epoch = Some(path.source_epoch.clone());
+        let quote_source_cursor = Some(quote.source_cursor);
+        let quote_source_record_id = Some(quote.source_record_id.clone());
+        let source_fresh = Some(
+            quote_timestamp_ms <= observed_at_ms
+                && observed_at_ms.saturating_sub(quote_timestamp_ms)
+                    <= EXECUTABLE_QUOTE_PATH_FRESHNESS_MAX_AGE_MS,
+        );
 
         let quote_identity = quote_source_event_identity(
             quote_source_system.as_deref(),
@@ -572,6 +716,141 @@ async fn mark_price_path_source_incomplete(
 mod price_path_sampling_identity_tests {
     use super::*;
 
+    fn executable_quote_path_fixture() -> serde_json::Value {
+        let epoch = "source-epoch-1";
+        let symbol = "BTC-USDT";
+        serde_json::json!({
+            "schema_version":1,
+            "symbol":symbol,
+            "source_system":"feed_handlers.book_stream",
+            "persistence_status":"volatile_process_epoch",
+            "captured_at_ms":12_000,
+            "latest_sample_age_ms":0,
+            "source_epoch":epoch,
+            "sample_interval_ms":1_000,
+            "retention_ms":600_000,
+            "coverage_start_ms":10_000,
+            "coverage_end_ms":12_000,
+            "maximum_observed_gap_ms":1_000,
+            "truncated":false,
+            "samples":[
+                {"timestamp_ms":10_000,"bid":100.0,"ask":100.1,"source_cursor":10,
+                 "source_record_id":format!("paper-book:v1:{epoch}:{symbol}:10")},
+                {"timestamp_ms":11_000,"bid":100.1,"ask":100.2,"source_cursor":11,
+                 "source_record_id":format!("paper-book:v1:{epoch}:{symbol}:11")},
+                {"timestamp_ms":12_000,"bid":100.2,"ask":100.3,"source_cursor":12,
+                 "source_record_id":format!("paper-book:v1:{epoch}:{symbol}:12")}
+            ]
+        })
+    }
+
+    #[test]
+    fn executable_quote_path_requires_exact_ordered_source_and_fresh_volatile_contract() {
+        let valid = executable_quote_path_fixture();
+        let parsed = parse_executable_quote_path(&valid, "BTC-USDT", 10_000, 12_000)
+            .expect("fresh exact one-second source path is accepted");
+        assert_eq!(parsed.source_system, EXECUTABLE_QUOTE_PATH_SOURCE_SYSTEM);
+        assert_eq!(parsed.source_epoch, "source-epoch-1");
+        assert_eq!(parsed.samples.len(), 3);
+        assert_eq!(parsed.samples[0].source_cursor, 10);
+        assert_eq!(
+            parsed.samples[2].source_record_id,
+            "paper-book:v1:source-epoch-1:BTC-USDT:12"
+        );
+
+        let mut wrong_symbol = valid.clone();
+        wrong_symbol["symbol"] = serde_json::json!("ETH-USDT");
+        assert!(parse_executable_quote_path(&wrong_symbol, "BTC-USDT", 10_000, 12_000).is_none());
+
+        let mut wrong_epoch = valid.clone();
+        wrong_epoch["samples"][1]["source_record_id"] =
+            serde_json::json!("paper-book:v1:other-epoch:BTC-USDT:11");
+        assert!(parse_executable_quote_path(&wrong_epoch, "BTC-USDT", 10_000, 12_000).is_none());
+
+        let mut out_of_order_cursor = valid.clone();
+        out_of_order_cursor["samples"][2]["source_cursor"] = serde_json::json!(9);
+        out_of_order_cursor["samples"][2]["source_record_id"] =
+            serde_json::json!("paper-book:v1:source-epoch-1:BTC-USDT:9");
+        assert!(
+            parse_executable_quote_path(&out_of_order_cursor, "BTC-USDT", 10_000, 12_000).is_none()
+        );
+
+        let mut wrong_record_id = valid.clone();
+        wrong_record_id["samples"][1]["source_record_id"] = serde_json::json!("book-row-11");
+        assert!(
+            parse_executable_quote_path(&wrong_record_id, "BTC-USDT", 10_000, 12_000).is_none()
+        );
+
+        let mut unsupported_source = valid.clone();
+        unsupported_source["source_system"] = serde_json::json!("paper_exchange.market_data_cache");
+        assert!(
+            parse_executable_quote_path(&unsupported_source, "BTC-USDT", 10_000, 12_000).is_none()
+        );
+
+        let mut truncated = valid.clone();
+        truncated["truncated"] = serde_json::json!(true);
+        assert!(parse_executable_quote_path(&truncated, "BTC-USDT", 10_000, 12_000).is_none());
+
+        let mut stale = valid.clone();
+        stale["captured_at_ms"] = serde_json::json!(20_000);
+        stale["latest_sample_age_ms"] = serde_json::json!(8_000);
+        stale["coverage_start_ms"] = serde_json::json!(10_000);
+        stale["coverage_end_ms"] = serde_json::json!(12_000);
+        assert!(parse_executable_quote_path(&stale, "BTC-USDT", 10_000, 20_000).is_none());
+
+        let mut gap = valid;
+        gap["maximum_observed_gap_ms"] = serde_json::json!(7_000);
+        assert!(parse_executable_quote_path(&gap, "BTC-USDT", 10_000, 12_000).is_none());
+
+        let mut before_cursor = executable_quote_path_fixture();
+        before_cursor["samples"][0]["timestamp_ms"] = serde_json::json!(9_000);
+        before_cursor["samples"][0]["source_record_id"] =
+            serde_json::json!("paper-book:v1:source-epoch-1:BTC-USDT:9");
+        before_cursor["samples"][0]["source_cursor"] = serde_json::json!(9);
+        before_cursor["coverage_start_ms"] = serde_json::json!(9_000);
+        before_cursor["maximum_observed_gap_ms"] = serde_json::json!(2_000);
+        assert!(parse_executable_quote_path(&before_cursor, "BTC-USDT", 10_000, 12_000).is_none());
+    }
+
+    #[test]
+    fn exact_entry_cursor_is_initial_lineage_not_a_new_path_observation() {
+        let epoch = "entry-epoch";
+        let symbol = "BTC-USDT";
+        let sample = ExecutableQuotePathSample {
+            timestamp_ms: 10_000,
+            bid: 100.0,
+            ask: 100.1,
+            source_cursor: 25,
+            source_record_id: format!("paper-book:v1:{epoch}:{symbol}:25"),
+        };
+        let mut position = TraderPosition::default();
+        position.executable_entry_context = Some(serde_json::json!({
+            "decision_mark": {
+                "symbol":symbol,
+                "quote_timestamp_ms":10_000,
+                "bid":100.0,
+                "ask":100.1,
+                "source_system":"paper_exchange.market_data_cache",
+                "source_epoch":epoch,
+                "source_cursor":25,
+                "source_record_id":sample.source_record_id
+            }
+        }));
+        assert!(is_exact_entry_quote_sample(
+            &position, symbol, epoch, &sample
+        ));
+
+        let mut mismatched = sample.clone();
+        mismatched.source_cursor = 26;
+        mismatched.source_record_id = format!("paper-book:v1:{epoch}:{symbol}:26");
+        assert!(!is_exact_entry_quote_sample(
+            &position,
+            symbol,
+            epoch,
+            &mismatched
+        ));
+    }
+
     fn lifecycle_identity(trade_id: &str) -> CanonicalLifecycleIdentity {
         CanonicalLifecycleIdentity {
             schema_version: 1,
@@ -627,8 +906,8 @@ mod price_path_sampling_identity_tests {
         assert!(quote_currency_fx_reference_from_mark(&mark, "USDT", 2_001).is_none());
         assert!(quote_currency_fx_reference_from_mark(&mark, "USDC", 1_750).is_none());
         assert_eq!(
-            quote_currency_fx_reference_from_mark(&serde_json::Value::Null, "USD", 1_750)
-                .unwrap()["status"],
+            quote_currency_fx_reference_from_mark(&serde_json::Value::Null, "USD", 1_750).unwrap()
+                ["status"],
             "not_required"
         );
     }
@@ -677,13 +956,10 @@ mod price_path_sampling_identity_tests {
             fee_schedule_reference_from_snapshot(&snapshot, "BTC-USDT", timestamp, "taker")
                 .is_none()
         );
-        assert!(fee_schedule_reference_from_snapshot(
-            &snapshot,
-            "AVAX-USDT",
-            timestamp,
-            "unsupported"
-        )
-        .is_none());
+        assert!(
+            fee_schedule_reference_from_snapshot(&snapshot, "AVAX-USDT", timestamp, "unsupported")
+                .is_none()
+        );
 
         let mut expired = snapshot.clone();
         expired["schedules"][0]["effective_to_utc_ms"] = serde_json::json!(timestamp);
@@ -694,13 +970,10 @@ mod price_path_sampling_identity_tests {
 
         let mut wrong_source = snapshot.clone();
         wrong_source["schedules"][0]["source_record_id"] = serde_json::json!("other-fee-schedule");
-        assert!(fee_schedule_reference_from_snapshot(
-            &wrong_source,
-            "AVAX-USDT",
-            timestamp,
-            "taker"
-        )
-        .is_none());
+        assert!(
+            fee_schedule_reference_from_snapshot(&wrong_source, "AVAX-USDT", timestamp, "taker")
+                .is_none()
+        );
 
         let mut ambiguous = snapshot;
         let duplicate = ambiguous["schedules"][0].clone();

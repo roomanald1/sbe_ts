@@ -565,6 +565,15 @@ fn strategy_signal_from_snapshot(
                         invalidated_at_ms: geometry.invalidated_at_ms,
                         expired_at_ms: geometry.expired_at_ms,
                         expiry_at_ms: geometry.expiry_at_ms,
+                        harmonic_geometry: geometry.harmonic_geometry.as_ref().map(|harmonic| {
+                            strategy::StructureHarmonicGeometry {
+                                measured_ratios: harmonic.measured_ratios.clone(),
+                                ratio_residuals: harmonic.ratio_residuals.clone(),
+                                completion_zone_lower: harmonic.completion_zone_lower,
+                                completion_zone_upper: harmonic.completion_zone_upper,
+                                completion_zone_atr: harmonic.completion_zone_atr,
+                            }
+                        }),
                     }
                 }),
                 opportunity_cluster_id: value.opportunity_cluster_id.clone(),
@@ -1527,6 +1536,22 @@ mod signal_ingestion_tests {
                 .strip_prefix("sha256:")
                 .unwrap()
                 .to_owned();
+        let harmonic_parameters = std::collections::BTreeMap::from([
+            ("confirmed_pivots".into(), 4.0),
+            ("bc_ab_min".into(), 0.382),
+            ("bc_ab_max".into(), 0.886),
+            ("cd_ab_target".into(), 1.0),
+            ("cd_ab_tolerance".into(), 0.10),
+            ("completion_zone_width_atr".into(), 0.50),
+            ("expiry_bars_after_completion".into(), 10.0),
+            ("pivot_left".into(), 2.0),
+            ("pivot_right".into(), 2.0),
+        ]);
+        let harmonic_parameters_sha256 =
+            strategy::StructureAttribution::parameters_sha256_for(&harmonic_parameters)
+                .strip_prefix("sha256:")
+                .unwrap()
+                .to_owned();
         let snapshot = SignalSnapshot {
             symbol: "BTC-USDT".into(),
             timestamp: 1_800_000_000_000,
@@ -1635,6 +1660,7 @@ mod signal_ingestion_tests {
                         detected_at_ms: Some(1_800_000_240_000),
                         confirmed_at_ms: Some(1_800_000_359_000),
                         expiry_at_ms: Some(1_800_001_440_240),
+                        harmonic_geometry: None,
                         ..Default::default()
                     }),
                     opportunity_cluster_id: Some("op1-0123456789abcdef0123456789abcdef".into()),
@@ -1692,6 +1718,7 @@ mod signal_ingestion_tests {
                         detected_at_ms: Some(1_800_000_360_000),
                         confirmed_at_ms: Some(1_800_000_420_000),
                         expiry_at_ms: Some(1_800_001_620_000),
+                        harmonic_geometry: None,
                         ..Default::default()
                     }),
                     opportunity_cluster_id: Some("op1-1123456789abcdef0123456789abcdef".into()),
@@ -1701,6 +1728,72 @@ mod signal_ingestion_tests {
                     variant_id: Some("default".into()),
                     parameters_sha256: Some(class_triple_parameters_sha256),
                     parameters: Some(class_triple_parameters),
+                    ..Default::default()
+                },
+                insights::signals::StructureReversalProjection {
+                    detector_id: "HARM-ABCD:v1".into(),
+                    result: "match".into(),
+                    direction: Some("bullish".into()),
+                    timeframe_ms: 60_000,
+                    availability: "available".into(),
+                    market_stream_status: "continuous".into(),
+                    volume_status: "complete".into(),
+                    observed_at_ms: Some(1_800_000_359_999),
+                    occurred_at_ms: Some(1_800_000_000_000),
+                    detected_at_ms: Some(1_800_000_240_000),
+                    confirmed_at_ms: Some(1_800_000_359_999),
+                    expiry_at_ms: Some(1_800_000_840_000),
+                    pattern_geometry: Some(insights::signals::StructurePatternGeometry {
+                        detector_id: "HARM-ABCD:v1".into(),
+                        observed_at_ms: Some(1_800_000_359_999),
+                        pivots: Some(vec![
+                            (1_800_000_000_000, 100.0),
+                            (1_800_000_060_000, 90.0),
+                            (1_800_000_120_000, 95.0),
+                            (1_800_000_180_000, 85.0),
+                        ]),
+                        pivot_detection_at_ms: Some(vec![
+                            1_800_000_060_000,
+                            1_800_000_120_000,
+                            1_800_000_180_000,
+                            1_800_000_240_000,
+                        ]),
+                        pivot_confirmation_at_ms: Some(vec![
+                            1_800_000_060_000,
+                            1_800_000_120_000,
+                            1_800_000_180_000,
+                            1_800_000_240_000,
+                        ]),
+                        invalidation_anchor_index: Some(3),
+                        invalidation_level: Some(84.5),
+                        target_level: Some(95.0),
+                        occurred_at_ms: Some(1_800_000_000_000),
+                        detected_at_ms: Some(1_800_000_240_000),
+                        confirmed_at_ms: Some(1_800_000_359_999),
+                        expiry_at_ms: Some(1_800_000_840_000),
+                        harmonic_geometry: Some(insights::signals::StructureHarmonicGeometry {
+                            measured_ratios: std::collections::BTreeMap::from([
+                                ("bc_ab".into(), 0.5),
+                                ("cd_ab".into(), 1.0),
+                                ("cd_bc".into(), 2.0),
+                            ]),
+                            ratio_residuals: std::collections::BTreeMap::from([
+                                ("cd_ab_to_equal_leg".into(), 0.0),
+                                ("cd_bc_to_reciprocal_bc_ab".into(), 0.0),
+                            ]),
+                            completion_zone_lower: Some(84.5),
+                            completion_zone_upper: Some(85.5),
+                            completion_zone_atr: Some(2.0),
+                        }),
+                        ..Default::default()
+                    }),
+                    opportunity_cluster_id: Some("op1-2123456789abcdef0123456789abcdef".into()),
+                    catalogue_id: Some("HARM-ABCD".into()),
+                    opportunity_identity_version: Some(1),
+                    detector_version: Some("HARM-ABCD:v1".into()),
+                    variant_id: Some("default".into()),
+                    parameters_sha256: Some(harmonic_parameters_sha256),
+                    parameters: Some(harmonic_parameters),
                     ..Default::default()
                 },
             ],
@@ -1883,7 +1976,7 @@ mod signal_ingestion_tests {
 
         let signal = strategy_signal_from_snapshot(&snapshot, &identity);
 
-        assert_eq!(signal.candle_reversals.len(), 3);
+        assert_eq!(signal.candle_reversals.len(), 4);
         assert_eq!(signal.candle_reversals[0].detector_id, "REV-SFP:v1");
         assert_eq!(
             signal.candle_reversals[0].direction.as_deref(),
@@ -1931,6 +2024,35 @@ mod signal_ingestion_tests {
         assert_eq!(triple_attribution.variant_id, "default");
         assert!(triple_attribution.has_verified_parameters());
         assert!(triple_attribution.is_valid());
+        let harmonic = signal
+            .candle_reversals
+            .iter()
+            .find(|projection| projection.detector_id == "HARM-ABCD:v1")
+            .expect("HARM geometry and exact source identity survive projection");
+        assert_eq!(harmonic.catalogue_id.as_deref(), Some("HARM-ABCD"));
+        assert_eq!(harmonic.variant_id.as_deref(), Some("default"));
+        let harmonic_geometry = harmonic.pattern_geometry.as_ref().unwrap();
+        let harmonic_measurements = harmonic_geometry.harmonic_geometry.as_ref().unwrap();
+        assert_eq!(
+            harmonic_measurements.measured_ratios.get("bc_ab"),
+            Some(&0.5)
+        );
+        assert_eq!(
+            harmonic_measurements.measured_ratios.get("cd_ab"),
+            Some(&1.0)
+        );
+        assert_eq!(harmonic_measurements.completion_zone_lower, Some(84.5));
+        assert_eq!(harmonic_measurements.completion_zone_upper, Some(85.5));
+        let harmonic_attribution = harmonic
+            .source_attribution(None, None)
+            .expect("HARM source contract validates without reconstructing its geometry");
+        assert_eq!(harmonic_attribution.detector_version, "HARM-ABCD:v1");
+        assert_eq!(
+            harmonic_attribution.opportunity_cluster_id,
+            "op1-2123456789abcdef0123456789abcdef"
+        );
+        assert!(harmonic_attribution.has_verified_parameters());
+        assert!(harmonic_attribution.is_valid());
         assert_eq!(signal.candle_reversals[0].timeframe_ms, 60_000);
         assert_eq!(signal.candle_reversals[0].availability, "available");
         assert_eq!(

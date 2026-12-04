@@ -3230,7 +3230,7 @@ async fn create_scout_plan(
     }
     if request.request_id.is_empty()
         || request.request_id.len() > 240
-        || request.candidates.len() > 512
+        || request.candidates.len() > MAX_SCOUT_PLAN_CANDIDATES
         || request.legacy_cooldowns.len() > 100_000
         || request
             .legacy_cooldowns
@@ -7386,6 +7386,7 @@ mod scout_markout_instance_tests {
                 scout_arm_evidence: None,
                 structure_geometry: None,
                 structure_pattern_geometry: None,
+                cup_geometry: None,
             }),
         };
         let instance = serde_json::json!({

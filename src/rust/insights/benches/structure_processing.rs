@@ -4,11 +4,13 @@ mod support;
 use std::hint::black_box;
 
 use insights::market_structure::{Candle, Config, MarketStructureModel};
-use insights::signals::SignalEngine;
+use insights::signals::{RestorableStructureCheckpoint, SignalEngine};
 
 const MODEL_COUNT: usize = 64;
 const STRUCTURE_HISTORY_CAP: u64 = 512;
 const SNAPSHOT_EVERY_UPDATES: u64 = 14;
+const STRUCTURE_MODEL_CHECKPOINT_INTERVAL: u64 = 64;
+const MAX_STRUCTURE_CHECKPOINT_TAIL: u64 = STRUCTURE_MODEL_CHECKPOINT_INTERVAL - 1;
 
 struct StructureState {
     models: Vec<MarketStructureModel>,
@@ -144,6 +146,70 @@ fn setup_checkpointed_production_engine() -> SaturatedProductionEngine {
     }
 }
 
+/// Build the exact public restore payload at the maximum allowed model-checkpoint
+/// tail: the last full model checkpoint plus 63 contiguous closed candles.
+/// This remains setup work, outside the timed operation; only production restore
+/// validation, model decode and causal candle replay are measured.
+fn setup_maximum_tail_restore() -> RestorableStructureCheckpoint {
+    const SYMBOL: &str = "BENCH-USDT";
+    let mut engine = SignalEngine::default();
+    engine.restore_structure_identity_checkpoint(SYMBOL, None);
+    let target_cursor = 10 * STRUCTURE_MODEL_CHECKPOINT_INTERVAL + MAX_STRUCTURE_CHECKPOINT_TAIL;
+    let mut model_checkpoint = None;
+    let mut candles_after_checkpoint = Vec::new();
+
+    // The first trade opens the initial bar, so trade index N results in N
+    // completed one-minute bars by the end of the loop.
+    for index in 0..=target_cursor {
+        let timestamp = 1_000_u64.saturating_add(index.saturating_mul(60_000));
+        let phase = (index % 40) as i32 - 20;
+        let price = 100.0 + phase as f64 * 0.025;
+        engine.on_trade(
+            timestamp,
+            price,
+            1.0,
+            index % 2 == 0,
+            Some(&format!("restore-warmup-{index}")),
+        );
+        if let Some(candle) = engine.take_structure_closed_candle_checkpoint(SYMBOL) {
+            if let Some(checkpoint) = engine.structure_model_checkpoint(SYMBOL) {
+                model_checkpoint = Some(checkpoint);
+                candles_after_checkpoint.clear();
+            } else {
+                candles_after_checkpoint.push(candle);
+            }
+        }
+    }
+
+    let checkpoint = RestorableStructureCheckpoint {
+        identity: Some(engine.structure_identity_checkpoint(SYMBOL)),
+        model: model_checkpoint,
+        candles: candles_after_checkpoint,
+    };
+    assert_eq!(
+        checkpoint.candles.len(),
+        MAX_STRUCTURE_CHECKPOINT_TAIL as usize,
+        "benchmark setup must retain the maximum bounded contiguous replay tail"
+    );
+    let mut verifier = SignalEngine::default();
+    assert!(
+        verifier.restore_structure_checkpoint(SYMBOL, checkpoint.clone()),
+        "benchmark setup must produce a valid production checkpoint and replay tail"
+    );
+    checkpoint
+}
+
+fn restore_full_model_with_maximum_tail(
+    checkpoint: &mut RestorableStructureCheckpoint,
+    iterations: usize,
+) {
+    for _ in 0..iterations {
+        let mut engine = SignalEngine::default();
+        let restored = engine.restore_structure_checkpoint("BENCH-USDT", checkpoint.clone());
+        black_box(restored);
+    }
+}
+
 fn saturated_production_trade_ingress(state: &mut SaturatedProductionEngine, iterations: usize) {
     for _ in 0..iterations {
         let index = state.next_index;
@@ -221,6 +287,7 @@ fn production_trade_ingress(engine: &mut SignalEngine, iterations: usize) {
 
 fn main() {
     const ITERATIONS: usize = 14_000;
+    const RESTORE_ITERATIONS: usize = 128;
     let checkpoint_sample = setup_checkpointed_production_engine()
         .engine
         .structure_model_checkpoint("BENCH-USDT")
@@ -262,5 +329,11 @@ fn main() {
         ITERATIONS,
         setup_checkpointed_production_engine,
         production_trade_ingress_with_periodic_checkpoints,
+    );
+    support::measure(
+        "production full-model checkpoint restore with maximum 63-candle replay tail",
+        RESTORE_ITERATIONS,
+        setup_maximum_tail_restore,
+        restore_full_model_with_maximum_tail,
     );
 }

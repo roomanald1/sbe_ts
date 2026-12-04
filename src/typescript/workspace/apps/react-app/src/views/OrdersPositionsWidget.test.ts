@@ -173,6 +173,48 @@ describe('OrdersPositionsPanel compact operator redesign', () => {
     assert.match(html, /decision 1970-01-01T00:00:01.000Z/);
   });
 
+  it('renders source-measured harmonic metrics as decision-time provenance, not chart geometry', () => {
+    const html = renderToStaticMarkup(
+      createElement(ClosedExcursionPath, {
+        path: {
+          entryPrice: 100,
+          entryTimestampMs: 1_000,
+          direction: 1,
+          quotes: [
+            { timestamp: 1_000, bid: 100, ask: 100.1 },
+            { timestamp: 2_000, bid: 101, ask: 101.1 },
+          ],
+        },
+        structureOverlay: {
+          status: 'known',
+          lifecycle: 'confirmed',
+          hindsight: 'not_provided',
+          basis: 'decision_time',
+          policyReferenceStatus: 'known',
+          geometryStatus: 'complete',
+          attribution: {
+            detectorId: 'HARM-ABCD:v1',
+            catalogueId: 'HARM-ABCD',
+          },
+          points: [],
+          harmonicEvidence: {
+            measuredRatios: [{ name: 'cd_ab', value: 1.02 }],
+            ratioResiduals: [{ name: 'cd_ab_to_equal_leg', value: 0.02 }],
+            completionZone: { lower: 84.5, upper: 86.25, atr: 0.35 },
+          },
+        },
+      }),
+    );
+    assert.match(
+      html,
+      /Harmonic measurements \(source-confirmed by decision\)/,
+    );
+    assert.match(html, /ratios cd_ab 1\.020/);
+    assert.match(html, /residuals cd_ab_to_equal_leg 0\.020/);
+    assert.match(html, /candidate completion zone 84\.5–86\.25 \(0\.35 ATR\)/);
+    assert.doesNotMatch(html, /harmonic.*pivot line/i);
+  });
+
   it('renders missing structure provenance as unavailable without drawing geometry', () => {
     const html = renderToStaticMarkup(
       createElement(ClosedExcursionPath, {
