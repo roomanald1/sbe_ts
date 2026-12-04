@@ -826,8 +826,19 @@ fn adjust_auto_trader_funnel_summary(
     )?;
     adjust_auto_trader_funnel_opportunity_membership(transaction, event, -1)?;
     transaction.execute(
-        "DELETE FROM auto_trader_funnel_minute_summary WHERE record_count = 0",
-        [],
+        "DELETE FROM auto_trader_funnel_minute_summary
+         WHERE minute_start_ms = ?1 AND stage_family = ?2 AND symbol = ?3
+           AND symbol_available = ?4 AND strategy = ?5 AND strategy_available = ?6
+           AND reason_code = ?7 AND record_count = 0",
+        params![
+            event.dimensions.minute_start_ms,
+            event.dimensions.stage_family,
+            event.dimensions.symbol,
+            event.dimensions.symbol_available,
+            event.dimensions.strategy,
+            event.dimensions.strategy_available,
+            event.dimensions.reason_code,
+        ],
     )?;
     Ok(())
 }
@@ -889,8 +900,22 @@ fn adjust_auto_trader_funnel_opportunity_membership(
         ],
     )?;
     transaction.execute(
-        "DELETE FROM auto_trader_funnel_opportunity_minute WHERE source_event_count = 0",
-        [],
+        "DELETE FROM auto_trader_funnel_opportunity_minute
+         WHERE minute_start_ms = ?1 AND stage_family = ?2 AND symbol = ?3
+           AND symbol_available = ?4 AND strategy = ?5 AND strategy_available = ?6
+           AND reason_code = ?7 AND opportunity_id = ?8
+           AND opportunity_identity_version = ?9 AND source_event_count = 0",
+        params![
+            event.dimensions.minute_start_ms,
+            event.dimensions.stage_family,
+            event.dimensions.symbol,
+            event.dimensions.symbol_available,
+            event.dimensions.strategy,
+            event.dimensions.strategy_available,
+            event.dimensions.reason_code,
+            opportunity_id,
+            identity_version,
+        ],
     )?;
     Ok(())
 }
@@ -3888,6 +3913,266 @@ mod auto_trader_funnel_tests {
         assert_eq!(raw_count, 1);
         assert_eq!(summary, (1, 1, "strength_floor".into()));
         assert_eq!(detail_count, 1);
+        drop(connection);
+        remove_database(&path);
+    }
+
+    #[tokio::test]
+    async fn audit_transaction_failure_preserves_prior_state_and_retry_is_idempotent() {
+        async fn submit(
+            writer: &mpsc::Sender<WriteRequest>,
+            decision_id: &str,
+            payload: &serde_json::Value,
+        ) -> std::result::Result<(), String> {
+            let stage = payload["stage"].as_str().unwrap();
+            let timestamp = payload["timestamp"].as_i64().unwrap();
+            let symbol = payload["symbol"].as_str().unwrap_or_default();
+            let (ack, response) = oneshot::channel();
+            writer
+                .send(WriteRequest {
+                    operation: WriteOperation::Audit {
+                        decision_id: decision_id.to_owned(),
+                        stage: stage.to_owned(),
+                        timestamp,
+                        symbol: symbol.to_owned(),
+                        payload: serde_json::to_vec(payload).unwrap(),
+                    },
+                    ack,
+                })
+                .await
+                .map_err(|error| error.to_string())?;
+            response.await.map_err(|error| error.to_string())?
+        }
+
+        let path = unique_path("audit-writer-failure-recovery");
+        let timestamp_ms = current_window_end() - 1;
+        set_complete_from(
+            &path,
+            timestamp_ms.saturating_sub(AUTOTRADER_FUNNEL_DETAIL_RETENTION_MS),
+        )
+        .unwrap();
+        let mut original = rejection_payload(timestamp_ms, "BTC-USDT");
+        original["strategy_decision"] = serde_json::json!({
+            "live_worker_event_identity_version": 1,
+            "live_worker_event_id": "strategy-insight:v1:before-failure"
+        });
+        let mut replacement = rejection_payload(timestamp_ms, "ETH-USDT");
+        replacement["strategy_decision"] = serde_json::json!({
+            "live_worker_event_identity_version": 1,
+            "live_worker_event_id": "strategy-insight:v1:after-recovery"
+        });
+
+        let connection = SignalStore::open_audit_database_at(&path).unwrap();
+        let (writer, receiver) = mpsc::channel(4);
+        let writer_task =
+            tokio::task::spawn_blocking(move || run_database_writer(connection, receiver));
+        submit(&writer, "stable-decision-id", &original)
+            .await
+            .expect("initial durable audit write succeeds");
+
+        let failpoint = Connection::open(&path).unwrap();
+        failpoint
+            .execute_batch(
+                "CREATE TRIGGER fail_audit_funnel_insert
+                 BEFORE INSERT ON auto_trader_funnel_minute_summary
+                 BEGIN SELECT RAISE(ABORT, 'injected audit store failure'); END;",
+            )
+            .unwrap();
+
+        let failure = submit(&writer, "stable-decision-id", &replacement).await;
+        let error_count = if failure.is_err() { 1 } else { 0 };
+        assert_eq!(error_count, 1, "one request receives one error");
+        assert!(
+            failure
+                .unwrap_err()
+                .contains("injected audit store failure")
+        );
+
+        let raw_payload: Vec<u8> = failpoint
+            .query_row(
+                "SELECT payload FROM auto_trader_audit
+                 WHERE decision_id = 'stable-decision-id' AND stage = 'strategy_rejection'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            decode_auto_trader_audit_payload(&raw_payload).unwrap(),
+            original
+        );
+        let mut summary_statement = failpoint
+            .prepare("SELECT symbol FROM auto_trader_funnel_minute_summary ORDER BY symbol")
+            .unwrap();
+        let persisted_symbols: Vec<String> = summary_statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(persisted_symbols, vec!["BTC-USDT".to_owned()]);
+        drop(summary_statement);
+        let event_detail_count: i64 = failpoint
+            .query_row(
+                "SELECT COUNT(*) FROM auto_trader_funnel_event_detail
+                 WHERE decision_id = 'stable-decision-id'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let opportunity_count: i64 = failpoint
+            .query_row(
+                "SELECT COUNT(*) FROM auto_trader_funnel_opportunity_minute
+                 WHERE opportunity_id = 'strategy-insight:v1:before-failure'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(event_detail_count, 1);
+        assert_eq!(opportunity_count, 1);
+
+        failpoint
+            .execute_batch("DROP TRIGGER fail_audit_funnel_insert")
+            .unwrap();
+        submit(&writer, "stable-decision-id", &replacement)
+            .await
+            .expect("retry succeeds after storage recovery");
+        submit(&writer, "stable-decision-id", &replacement)
+            .await
+            .expect("duplicate replay is acknowledged idempotently");
+
+        let raw_count: i64 = failpoint
+            .query_row("SELECT COUNT(*) FROM auto_trader_audit", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        let current_payload: Vec<u8> = failpoint
+            .query_row(
+                "SELECT payload FROM auto_trader_audit
+                 WHERE decision_id = 'stable-decision-id' AND stage = 'strategy_rejection'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let mut summary_statement = failpoint
+            .prepare("SELECT symbol FROM auto_trader_funnel_minute_summary ORDER BY symbol")
+            .unwrap();
+        let persisted_symbols: Vec<String> = summary_statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        drop(summary_statement);
+        let detail_count: i64 = failpoint
+            .query_row(
+                "SELECT COUNT(*) FROM auto_trader_funnel_event_detail
+                 WHERE decision_id = 'stable-decision-id'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let opportunity_count: i64 = failpoint
+            .query_row(
+                "SELECT COUNT(*) FROM auto_trader_funnel_opportunity_minute
+                 WHERE opportunity_id = 'strategy-insight:v1:after-recovery'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(raw_count, 1);
+        assert_eq!(
+            decode_auto_trader_audit_payload(&current_payload).unwrap(),
+            replacement
+        );
+        assert_eq!(persisted_symbols, vec!["ETH-USDT".to_owned()]);
+        assert_eq!(detail_count, 1);
+        assert_eq!(opportunity_count, 1);
+
+        drop(failpoint);
+        drop(writer);
+        writer_task.await.unwrap();
+        remove_database(&path);
+    }
+
+    #[test]
+    fn replacing_audit_event_reconciles_only_its_exact_funnel_dimensions() {
+        let path = unique_path("audit-replacement-exact-cleanup");
+        let timestamp_ms = current_window_end() - 1;
+        set_complete_from(
+            &path,
+            timestamp_ms.saturating_sub(AUTOTRADER_FUNNEL_DETAIL_RETENTION_MS),
+        )
+        .unwrap();
+
+        let mut replaced = rejection_payload(timestamp_ms, "BTC-USDT");
+        replaced["strategy_decision"] = serde_json::json!({
+            "live_worker_event_identity_version": 1,
+            "live_worker_event_id": "strategy-insight:v1:replaced"
+        });
+        let mut retained = rejection_payload(timestamp_ms, "ETH-USDT");
+        retained["strategy_decision"] = serde_json::json!({
+            "live_worker_event_identity_version": 1,
+            "live_worker_event_id": "strategy-insight:v1:retained"
+        });
+        let mut replacement = rejection_payload(timestamp_ms, "SOL-USDT");
+        replacement["strategy_decision"] = serde_json::json!({
+            "live_worker_event_identity_version": 1,
+            "live_worker_event_id": "strategy-insight:v1:replacement"
+        });
+
+        write_funnel_source_row(&path, "replace-this-event", &replaced).unwrap();
+        write_funnel_source_row(&path, "keep-this-event", &retained).unwrap();
+        write_funnel_source_row(&path, "replace-this-event", &replacement).unwrap();
+
+        let connection = SignalStore::open_audit_database_at(&path).unwrap();
+        let mut summary_statement = connection
+            .prepare(
+                "SELECT symbol, record_count FROM auto_trader_funnel_minute_summary
+                 ORDER BY symbol",
+            )
+            .unwrap();
+        let summary_rows = summary_statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            summary_rows,
+            vec![("ETH-USDT".to_owned(), 1), ("SOL-USDT".to_owned(), 1)]
+        );
+
+        let mut opportunity_statement = connection
+            .prepare(
+                "SELECT opportunity_id, source_event_count
+                 FROM auto_trader_funnel_opportunity_minute ORDER BY opportunity_id",
+            )
+            .unwrap();
+        let opportunity_rows = opportunity_statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        drop(opportunity_statement);
+        drop(summary_statement);
+        assert_eq!(
+            opportunity_rows,
+            vec![
+                ("strategy-insight:v1:replacement".to_owned(), 1),
+                ("strategy-insight:v1:retained".to_owned(), 1),
+            ]
+        );
+
+        let raw_count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM auto_trader_audit", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            raw_count, 2,
+            "replacement remains idempotent by decision/stage"
+        );
         drop(connection);
         remove_database(&path);
     }

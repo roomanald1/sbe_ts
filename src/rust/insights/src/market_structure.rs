@@ -674,6 +674,17 @@ pub enum ContinuationDirection {
     Bearish,
 }
 
+/// Source lifecycle for a causal false-break (fakey) occurrence. Unavailable
+/// input remains represented by `ContinuationResult::Unavailable`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum FakeyLifecycle {
+    NoMatch,
+    Developing,
+    Confirmed,
+    Invalidated,
+    Expired,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ContinuationAssessment {
     #[serde(serialize_with = "static_detector_id_serde::serialize")]
@@ -696,6 +707,9 @@ pub struct ContinuationAssessment {
     pub trend_swing_confirmation_at_ms: Option<[u64; 4]>,
     /// Latest closed countertrend bar separating this trigger from the prior attempt.
     pub countertrend_close_at_ms: Option<u64>,
+    /// Present only for `CONT-FAKEY:v1`; lifecycle is derived from completed
+    /// source bars, not inferred from projection timestamps.
+    pub lifecycle_state: Option<FakeyLifecycle>,
 }
 
 #[derive(Deserialize)]
@@ -715,6 +729,7 @@ struct ContinuationAssessmentOwned {
     trend_swing_occurrence_at_ms: Option<[u64; 4]>,
     trend_swing_confirmation_at_ms: Option<[u64; 4]>,
     countertrend_close_at_ms: Option<u64>,
+    lifecycle_state: Option<FakeyLifecycle>,
 }
 
 impl TryFrom<ContinuationAssessmentOwned> for ContinuationAssessment {
@@ -737,6 +752,7 @@ impl TryFrom<ContinuationAssessmentOwned> for ContinuationAssessment {
             trend_swing_occurrence_at_ms: value.trend_swing_occurrence_at_ms,
             trend_swing_confirmation_at_ms: value.trend_swing_confirmation_at_ms,
             countertrend_close_at_ms: value.countertrend_close_at_ms,
+            lifecycle_state: value.lifecycle_state,
         })
     }
 }
@@ -842,6 +858,7 @@ mod static_detector_id_serde {
             "CLASS-RISING-WEDGE:v1" => Some("CLASS-RISING-WEDGE:v1"),
             "CLASS-FALLING-WEDGE:v1" => Some("CLASS-FALLING-WEDGE:v1"),
             "CONT-IB:v1" => Some("CONT-IB:v1"),
+            super::FAKEY_DETECTOR_ID => Some(super::FAKEY_DETECTOR_ID),
             "CONT-NR4:v1" => Some("CONT-NR4:v1"),
             "NR7:v1" => Some("NR7:v1"),
             "CONT-SQUEEZE:v1" => Some("CONT-SQUEEZE:v1"),
@@ -904,6 +921,30 @@ mod checkpoint_detector_id_tests {
         assert_eq!(decoded, assessment);
         let unknown = encoded.replace("REV-2BAR:v1", "REV-UNREGISTERED:v1");
         assert!(serde_json::from_str::<CandleReversalAssessment>(&unknown).is_err());
+
+        let fakey = ContinuationAssessment {
+            detector_id: FAKEY_DETECTOR_ID,
+            result: ContinuationResult::Match,
+            direction: Some(ContinuationDirection::Bearish),
+            observed_at_ms: Some(239_999),
+            bars_required: FAKEY_BARS_REQUIRED,
+            boundary_level: Some(102.0),
+            breakout_at_ms: Some(179_999),
+            retest_at_ms: Some(239_999),
+            atr_at_breakout: None,
+            retest_tolerance_atr: None,
+            expiry_at_ms: Some(480_000),
+            attempt_number: None,
+            trend_swing_occurrence_at_ms: None,
+            trend_swing_confirmation_at_ms: None,
+            countertrend_close_at_ms: None,
+            lifecycle_state: Some(FakeyLifecycle::Confirmed),
+        };
+        let encoded = serde_json::to_string(&fakey).unwrap();
+        let decoded: ContinuationAssessment = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded, fakey);
+        let unknown = encoded.replace(FAKEY_DETECTOR_ID, "CONT-FAKEY:unknown");
+        assert!(serde_json::from_str::<ContinuationAssessment>(&unknown).is_err());
     }
 }
 
@@ -933,6 +974,12 @@ const BREAKOUT_PULLBACK_MAX_RETEST_BARS: usize = 10;
 const BREAKOUT_PULLBACK_BARS_REQUIRED: usize = BREAKOUT_PULLBACK_LOOKBACK_BARS + 2;
 const BREAKOUT_PULLBACK_CLEARANCE_ATR: f64 = 0.05;
 const BREAKOUT_PULLBACK_RETEST_TOLERANCE_ATR: f64 = 0.25;
+// CONT-FAKEY is based on an exact completed inside bar, a later completed
+// close strictly beyond one of its boundaries, and a subsequent completed
+// close back within the same range. The re-entry window is five bars.
+const FAKEY_DETECTOR_ID: &str = "CONT-FAKEY:v1";
+const FAKEY_MAX_REENTRY_BARS: usize = 5;
+const FAKEY_BARS_REQUIRED: usize = 3;
 // CONT-H1H2-L1L2:v1 requires the latest four confirmed alternating pivots to
 // classify as HL/HH/HL/HH (bull) or LH/LL/LH/LL (bear). After the fourth
 // confirmation, a closed countertrend-color bar arms an attempt; a later
@@ -946,8 +993,9 @@ const H1H2_L1L2_DETECTOR_ID: &str = "CONT-H1H2-L1L2:v1";
 const H1H2_L1L2_BARS_REQUIRED: usize = 6;
 const H1H2_L1L2_RECENT_WINDOW_BARS: usize = 12;
 const H1H2_L1L2_MAX_ATTEMPTS: u8 = 2;
-const ALL_CONTINUATION_DETECTORS: [(&str, usize); 6] = [
+const ALL_CONTINUATION_DETECTORS: [(&str, usize); 7] = [
     ("CONT-IB:v1", 3),
+    (FAKEY_DETECTOR_ID, FAKEY_BARS_REQUIRED),
     ("CONT-NR4:v1", 16),
     ("NR7:v1", 16),
     (SQUEEZE_DETECTOR_ID, SQUEEZE_BARS_REQUIRED),
@@ -3416,6 +3464,8 @@ impl MarketStructureModel {
         ALL_CONTINUATION_DETECTORS
             .iter()
             .map(|(detector_id, bars_required)| {
+                let fakey = (*detector_id == FAKEY_DETECTOR_ID)
+                    .then(|| fakey_assessment(&bars, self.config.interval_ms));
                 let breakout_pullback = (*detector_id == BREAKOUT_PULLBACK_DETECTOR_ID)
                     .then(|| breakout_pullback_match(&bars))
                     .flatten();
@@ -3450,6 +3500,14 @@ impl MarketStructureModel {
                     } else {
                         ContinuationResult::NoMatch
                     }
+                } else if *detector_id == FAKEY_DETECTOR_ID {
+                    if fakey
+                        .is_some_and(|assessment| assessment.lifecycle == FakeyLifecycle::Confirmed)
+                    {
+                        ContinuationResult::Match
+                    } else {
+                        ContinuationResult::NoMatch
+                    }
                 } else if *detector_id == H1H2_L1L2_DETECTOR_ID {
                     if h1h2_l1l2.is_some() {
                         ContinuationResult::Match
@@ -3471,6 +3529,7 @@ impl MarketStructureModel {
                     matched_geometry
                         .map(|matched| matched.direction)
                         .or_else(|| matched_h1h2.map(|matched| matched.direction))
+                        .or_else(|| fakey.and_then(|matched| matched.direction))
                         .or_else(|| continuation_direction(detector_id, &bars))
                 } else {
                     None
@@ -3483,18 +3542,23 @@ impl MarketStructureModel {
                     bars_required: *bars_required,
                     boundary_level: matched_geometry
                         .map(|matched| matched.boundary_level)
-                        .or_else(|| matched_h1h2.map(|matched| matched.boundary_level)),
+                        .or_else(|| matched_h1h2.map(|matched| matched.boundary_level))
+                        .or_else(|| fakey.and_then(|matched| matched.boundary_level)),
                     breakout_at_ms: matched_geometry
                         .map(|matched| matched.breakout_at_ms)
-                        .or_else(|| matched_h1h2.map(|matched| matched.signal_at_ms)),
-                    retest_at_ms: matched_geometry.map(|matched| matched.retest_at_ms),
+                        .or_else(|| matched_h1h2.map(|matched| matched.signal_at_ms))
+                        .or_else(|| fakey.and_then(|matched| matched.breakout_at_ms)),
+                    retest_at_ms: matched_geometry
+                        .map(|matched| matched.retest_at_ms)
+                        .or_else(|| fakey.and_then(|matched| matched.retest_at_ms)),
                     atr_at_breakout: matched_geometry.map(|matched| matched.atr_at_breakout),
                     retest_tolerance_atr: (*detector_id == BREAKOUT_PULLBACK_DETECTOR_ID)
                         .then_some(BREAKOUT_PULLBACK_RETEST_TOLERANCE_ATR)
                         .filter(|_| matched_geometry.is_some()),
                     expiry_at_ms: matched_geometry
                         .map(|matched| matched.expiry_at_ms)
-                        .or_else(|| matched_h1h2.map(|matched| matched.expiry_at_ms)),
+                        .or_else(|| matched_h1h2.map(|matched| matched.expiry_at_ms))
+                        .or_else(|| fakey.and_then(|matched| matched.expiry_at_ms)),
                     attempt_number: matched_h1h2.map(|matched| matched.attempt_number),
                     trend_swing_occurrence_at_ms: matched_h1h2
                         .map(|matched| matched.trend_swing_occurrence_at_ms),
@@ -3502,6 +3566,7 @@ impl MarketStructureModel {
                         .map(|matched| matched.trend_swing_confirmation_at_ms),
                     countertrend_close_at_ms: matched_h1h2
                         .map(|matched| matched.countertrend_close_at_ms),
+                    lifecycle_state: fakey.map(|matched| matched.lifecycle),
                 }
             })
             .collect()
@@ -4287,6 +4352,120 @@ fn continuation_match(id: &str, bars: &[Candle]) -> bool {
         "NR7:v1" => narrow_range_match(bars, 7),
         _ => false,
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct FakeyAssessment {
+    lifecycle: FakeyLifecycle,
+    direction: Option<ContinuationDirection>,
+    boundary_level: Option<f64>,
+    breakout_at_ms: Option<u64>,
+    retest_at_ms: Option<u64>,
+    expiry_at_ms: Option<u64>,
+}
+
+impl Default for FakeyAssessment {
+    fn default() -> Self {
+        Self {
+            lifecycle: FakeyLifecycle::NoMatch,
+            direction: None,
+            boundary_level: None,
+            breakout_at_ms: None,
+            retest_at_ms: None,
+            expiry_at_ms: None,
+        }
+    }
+}
+
+/// Find the oldest still-relevant false break so repeated snapshots retain one
+/// source occurrence until it confirms, invalidates, or expires. IDs are
+/// issued separately by the signal engine and are never derived from this
+/// geometry or its timestamps.
+fn fakey_assessment(bars: &[Candle], interval_ms: u64) -> FakeyAssessment {
+    let Some(latest_index) = bars.len().checked_sub(1) else {
+        return FakeyAssessment::default();
+    };
+    if interval_ms == 0 || latest_index < 2 {
+        return FakeyAssessment::default();
+    }
+    let first_candidate = latest_index
+        .saturating_sub(FAKEY_MAX_REENTRY_BARS + 1)
+        .max(2);
+    for breakout_index in first_candidate..=latest_index {
+        let parent = bars[breakout_index - 2];
+        let inside = bars[breakout_index - 1];
+        let breakout = bars[breakout_index];
+        if !parent.closed
+            || !inside.closed
+            || !breakout.closed
+            || inside.high > parent.high
+            || inside.low < parent.low
+            || inside.high <= inside.low
+        {
+            continue;
+        }
+        let upper_breach = breakout.high > inside.high;
+        let lower_breach = breakout.low < inside.low;
+        let (breakout_side, boundary_level, failed_break_extreme, direction) =
+            if breakout.close > inside.high && upper_breach && !lower_breach {
+                (
+                    1_i8,
+                    inside.high,
+                    breakout.high,
+                    ContinuationDirection::Bearish,
+                )
+            } else if breakout.close < inside.low && lower_breach && !upper_breach {
+                (
+                    -1_i8,
+                    inside.low,
+                    breakout.low,
+                    ContinuationDirection::Bullish,
+                )
+            } else {
+                continue;
+            };
+        // `close_time_ms` is the final millisecond of its bar. One extra
+        // millisecond keeps the fifth permitted re-entry close strictly
+        // before expiry, while the sixth subsequent bar is expired.
+        let expiry_at_ms = breakout
+            .close_time_ms
+            .saturating_add(interval_ms.saturating_mul(FAKEY_MAX_REENTRY_BARS as u64))
+            .saturating_add(1);
+        let mut lifecycle = FakeyLifecycle::Developing;
+        let mut retest_at_ms = None;
+        for (later_index, later) in bars.iter().enumerate().skip(breakout_index + 1) {
+            let bar_age = later_index - breakout_index;
+            if bar_age > FAKEY_MAX_REENTRY_BARS || later.close_time_ms > expiry_at_ms {
+                lifecycle = FakeyLifecycle::Expired;
+                break;
+            }
+            if (breakout_side > 0 && later.close > failed_break_extreme)
+                || (breakout_side < 0 && later.close < failed_break_extreme)
+            {
+                lifecycle = FakeyLifecycle::Invalidated;
+                break;
+            }
+            if later.close >= inside.low && later.close <= inside.high {
+                lifecycle = FakeyLifecycle::Confirmed;
+                retest_at_ms = Some(later.close_time_ms);
+                break;
+            }
+        }
+        if lifecycle == FakeyLifecycle::Developing
+            && latest_index - breakout_index > FAKEY_MAX_REENTRY_BARS
+        {
+            lifecycle = FakeyLifecycle::Expired;
+        }
+        return FakeyAssessment {
+            lifecycle,
+            direction: (lifecycle == FakeyLifecycle::Confirmed).then_some(direction),
+            boundary_level: Some(boundary_level),
+            breakout_at_ms: Some(breakout.close_time_ms),
+            retest_at_ms,
+            expiry_at_ms: Some(expiry_at_ms),
+        };
+    }
+    FakeyAssessment::default()
 }
 
 fn continuation_direction(id: &str, bars: &[Candle]) -> Option<ContinuationDirection> {
@@ -6607,6 +6786,276 @@ mod tests {
         assert_eq!(
             continuation_at(&developing.snapshot_at(forming.close_time_ms), "CONT-IB:v1").result,
             ContinuationResult::Unavailable(Availability::DevelopingOnly)
+        );
+    }
+
+    fn fakey_seed(upper_break: bool) -> (Candle, Candle, Candle) {
+        let parent = candle_ohlc(0, 100.0, 103.0, 97.0, 100.0, true);
+        let inside = candle_ohlc(1, 100.0, 102.0, 98.0, 100.0, true);
+        let breakout = if upper_break {
+            candle_ohlc(2, 101.0, 104.0, 100.0, 103.0, true)
+        } else {
+            candle_ohlc(2, 99.0, 100.0, 96.0, 97.0, true)
+        };
+        (parent, inside, breakout)
+    }
+
+    fn fakey_model(upper_break: bool) -> MarketStructureModel {
+        let mut market = model();
+        let (parent, inside, breakout) = fakey_seed(upper_break);
+        market.update(parent);
+        market.update(inside);
+        market.update(breakout);
+        market
+    }
+
+    #[test]
+    fn fakey_requires_single_strict_break_then_completed_close_back_inside() {
+        for (upper_break, expected_direction, reentry_close) in [
+            (true, ContinuationDirection::Bearish, 102.0),
+            (false, ContinuationDirection::Bullish, 98.0),
+        ] {
+            let (parent, inside, breakout) = fakey_seed(upper_break);
+            let mut market = model();
+            market.update(parent);
+            market.update(inside);
+            market.update(breakout);
+            let breakout_snapshot = market.snapshot_at(breakout.close_time_ms);
+            let developing = continuation_at(&breakout_snapshot, FAKEY_DETECTOR_ID);
+            assert_eq!(developing.result, ContinuationResult::NoMatch);
+            assert_eq!(developing.lifecycle_state, Some(FakeyLifecycle::Developing));
+            assert_eq!(developing.direction, None);
+            assert_eq!(
+                developing.boundary_level,
+                Some(if upper_break { 102.0 } else { 98.0 })
+            );
+            assert_eq!(developing.breakout_at_ms, Some(breakout.close_time_ms));
+            assert_eq!(developing.retest_at_ms, None);
+
+            let reentry = candle_ohlc(
+                3,
+                reentry_close,
+                reentry_close,
+                reentry_close,
+                reentry_close,
+                true,
+            );
+            market.update(reentry);
+            let reentry_snapshot = market.snapshot_at(reentry.close_time_ms);
+            let assessment = continuation_at(&reentry_snapshot, FAKEY_DETECTOR_ID);
+            assert_eq!(assessment.result, ContinuationResult::Match);
+            assert_eq!(assessment.direction, Some(expected_direction));
+            assert_eq!(assessment.lifecycle_state, Some(FakeyLifecycle::Confirmed));
+            assert_eq!(assessment.retest_at_ms, Some(reentry.close_time_ms));
+            assert_eq!(
+                assessment.expiry_at_ms,
+                Some(breakout.close_time_ms + 5 * 60_000 + 1)
+            );
+            assert!(assessment.observed_at_ms.unwrap() < assessment.expiry_at_ms.unwrap());
+        }
+    }
+
+    #[test]
+    fn fakey_rejects_boundary_wick_dual_break_and_malformed_inside_bar() {
+        for upper_break in [true, false] {
+            let (parent, inside, breakout) = fakey_seed(upper_break);
+            let boundary = if upper_break { inside.high } else { inside.low };
+            let mut boundary_touch = model();
+            boundary_touch.update(parent);
+            boundary_touch.update(inside);
+            let bar = if upper_break {
+                candle_ohlc(2, 101.0, 104.0, 100.0, boundary, true)
+            } else {
+                candle_ohlc(2, 99.0, 100.0, 96.0, boundary, true)
+            };
+            boundary_touch.update(bar);
+            let boundary_snapshot = boundary_touch.snapshot_at(bar.close_time_ms);
+            let assessment = continuation_at(&boundary_snapshot, FAKEY_DETECTOR_ID);
+            assert_eq!(assessment.result, ContinuationResult::NoMatch);
+            assert_eq!(assessment.lifecycle_state, Some(FakeyLifecycle::NoMatch));
+
+            let mut wick_only = model();
+            wick_only.update(parent);
+            wick_only.update(inside);
+            let bar = if upper_break {
+                candle_ohlc(2, 101.0, 103.0, 100.0, 101.0, true)
+            } else {
+                candle_ohlc(2, 99.0, 100.0, 97.0, 99.0, true)
+            };
+            wick_only.update(bar);
+            let wick_snapshot = wick_only.snapshot_at(bar.close_time_ms);
+            assert_eq!(
+                continuation_at(&wick_snapshot, FAKEY_DETECTOR_ID).lifecycle_state,
+                Some(FakeyLifecycle::NoMatch)
+            );
+
+            let mut dual_break = model();
+            dual_break.update(parent);
+            dual_break.update(inside);
+            let bar = candle_ohlc(
+                2,
+                100.0,
+                104.0,
+                96.0,
+                if upper_break { 103.0 } else { 97.0 },
+                true,
+            );
+            dual_break.update(bar);
+            let dual_break_snapshot = dual_break.snapshot_at(bar.close_time_ms);
+            assert_eq!(
+                continuation_at(&dual_break_snapshot, FAKEY_DETECTOR_ID).lifecycle_state,
+                Some(FakeyLifecycle::NoMatch)
+            );
+
+            let mut malformed_inside = model();
+            malformed_inside.update(parent);
+            let outside_inside = candle_ohlc(1, 100.0, 104.0, 98.0, 101.0, true);
+            malformed_inside.update(outside_inside);
+            malformed_inside.update(breakout);
+            let malformed_snapshot = malformed_inside.snapshot_at(breakout.close_time_ms);
+            assert_eq!(
+                continuation_at(&malformed_snapshot, FAKEY_DETECTOR_ID).lifecycle_state,
+                Some(FakeyLifecycle::NoMatch)
+            );
+        }
+    }
+
+    #[test]
+    fn fakey_invalidation_expiry_and_source_unavailability_are_explicit() {
+        for upper_break in [true, false] {
+            let (parent, inside, breakout) = fakey_seed(upper_break);
+            let mut invalidated = model();
+            invalidated.update(parent);
+            invalidated.update(inside);
+            invalidated.update(breakout);
+            let (open, close) = if upper_break {
+                (105.0, 105.0)
+            } else {
+                (95.0, 95.0)
+            };
+            let invalidation = candle_ohlc(3, open, open.max(close), open.min(close), close, true);
+            invalidated.update(invalidation);
+            let invalidated_snapshot = invalidated.snapshot_at(invalidation.close_time_ms);
+            let invalidated_assessment = continuation_at(&invalidated_snapshot, FAKEY_DETECTOR_ID);
+            assert_eq!(invalidated_assessment.result, ContinuationResult::NoMatch);
+            assert_eq!(
+                invalidated_assessment.lifecycle_state,
+                Some(FakeyLifecycle::Invalidated)
+            );
+            assert_eq!(invalidated_assessment.direction, None);
+
+            let mut expired = model();
+            expired.update(parent);
+            expired.update(inside);
+            expired.update(breakout);
+            for index in 3..=8 {
+                let close = if upper_break { 102.5 } else { 97.5 };
+                expired.update(candle_ohlc(index, close, close, close, close, true));
+            }
+            let expired_at = 9 * 60_000 - 1;
+            let expired_snapshot = expired.snapshot_at(expired_at);
+            let expired_assessment = continuation_at(&expired_snapshot, FAKEY_DETECTOR_ID);
+            assert_eq!(expired_assessment.result, ContinuationResult::NoMatch);
+            assert_eq!(
+                expired_assessment.lifecycle_state,
+                Some(FakeyLifecycle::Expired)
+            );
+        }
+
+        let (parent, inside, breakout) = fakey_seed(true);
+        let mut incomplete_inside = model();
+        incomplete_inside.update(parent);
+        let mut forming_inside = inside;
+        forming_inside.closed = false;
+        incomplete_inside.update(forming_inside);
+        let incomplete_inside_snapshot = incomplete_inside.current_snapshot();
+        let incomplete_inside_assessment =
+            continuation_at(&incomplete_inside_snapshot, FAKEY_DETECTOR_ID);
+        assert_eq!(
+            incomplete_inside_assessment.result,
+            ContinuationResult::Unavailable(Availability::DevelopingOnly)
+        );
+        assert_eq!(
+            incomplete_inside_assessment.lifecycle_state,
+            Some(FakeyLifecycle::NoMatch)
+        );
+
+        let mut incomplete_breakout = model();
+        incomplete_breakout.update(parent);
+        incomplete_breakout.update(inside);
+        let mut forming_breakout = breakout;
+        forming_breakout.closed = false;
+        incomplete_breakout.update(forming_breakout);
+        let incomplete_breakout_snapshot = incomplete_breakout.current_snapshot();
+        assert_eq!(
+            continuation_at(&incomplete_breakout_snapshot, FAKEY_DETECTOR_ID).result,
+            ContinuationResult::Unavailable(Availability::DevelopingOnly)
+        );
+
+        let mut stale = model();
+        stale.update(parent);
+        stale.update(inside);
+        stale.update(breakout);
+        let stale_snapshot = stale.snapshot_at(breakout.close_time_ms + 120_001);
+        assert_eq!(
+            continuation_at(&stale_snapshot, FAKEY_DETECTOR_ID).result,
+            ContinuationResult::Unavailable(Availability::Stale)
+        );
+
+        let mut out_of_order = model();
+        out_of_order.update(parent);
+        out_of_order.update(inside);
+        out_of_order.update(breakout);
+        out_of_order.update(inside);
+        let out_of_order_snapshot = out_of_order.current_snapshot();
+        assert_eq!(
+            continuation_at(&out_of_order_snapshot, FAKEY_DETECTOR_ID).result,
+            ContinuationResult::Unavailable(Availability::OutOfOrder)
+        );
+
+        let mut gap = model();
+        gap.update(parent);
+        gap.update(inside);
+        gap.update(breakout);
+        let after_gap = candle_ohlc(7, 100.0, 101.0, 99.0, 100.0, true);
+        gap.update(after_gap);
+        let gap_snapshot = gap.snapshot_at(after_gap.close_time_ms);
+        assert_eq!(
+            continuation_at(&gap_snapshot, FAKEY_DETECTOR_ID).result,
+            ContinuationResult::Unavailable(Availability::Gap)
+        );
+
+        let restarted = model();
+        let restarted_snapshot = restarted.current_snapshot();
+        assert_eq!(
+            continuation_at(&restarted_snapshot, FAKEY_DETECTOR_ID).result,
+            ContinuationResult::Unavailable(Availability::Restarted)
+        );
+    }
+
+    #[test]
+    fn fakey_as_of_projection_is_replay_stable_and_future_reentry_does_not_repaint() {
+        let mut market = fakey_model(true);
+        let (_, _, breakout) = fakey_seed(true);
+        let before_reentry = market.snapshot_at(breakout.close_time_ms);
+        assert_eq!(
+            continuation_at(&before_reentry, FAKEY_DETECTOR_ID).lifecycle_state,
+            Some(FakeyLifecycle::Developing)
+        );
+        let reentry = candle_ohlc(3, 101.0, 101.0, 101.0, 101.0, true);
+        market.update(reentry);
+        let confirmed = market.snapshot_at(reentry.close_time_ms);
+        let serialized = serde_json::to_vec(&confirmed).expect("snapshot serializes");
+        let replayed: StructureSnapshot =
+            serde_json::from_slice(&serialized).expect("snapshot deserializes on restart");
+        assert_eq!(
+            continuation_at(&confirmed, FAKEY_DETECTOR_ID),
+            continuation_at(&replayed, FAKEY_DETECTOR_ID)
+        );
+        assert_eq!(
+            continuation_at(&before_reentry, FAKEY_DETECTOR_ID).lifecycle_state,
+            Some(FakeyLifecycle::Developing),
+            "future re-entry must not repaint the historical false-break observation"
         );
     }
 

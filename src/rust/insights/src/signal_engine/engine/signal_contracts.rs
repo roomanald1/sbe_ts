@@ -85,13 +85,96 @@ pub struct StructureOccurrenceIdentity {
     pub variant_id: String,
     pub parameters_sha256: String,
     pub parameters: std::collections::BTreeMap<String, f64>,
+    /// Detector-local lifecycle identity. Unlike opportunity_cluster_id, this
+    /// remains unique when a trusted producer associates multiple detectors
+    /// with one canonical source opportunity.
+    #[serde(default)]
+    pub detector_occurrence_id: String,
     pub opportunity_cluster_id: String,
+    /// Exact source events supplied by the opportunity producer. None means
+    /// no cross-detector association is asserted.
+    #[serde(default)]
+    pub source_event_ids: Option<Vec<String>>,
+    /// Direction asserted by the detector while this occurrence was a match.
+    /// Persisted so a later directionless NoMatch invalidation never infers
+    /// which side of the original pattern was active.
+    #[serde(default)]
+    pub structure_direction: Option<String>,
     #[serde(default)]
     pub sfp_direction: Option<String>,
     #[serde(default)]
     pub sfp_sweep_extreme: Option<f64>,
     #[serde(default)]
     pub sfp_expiry_at_ms: Option<u64>,
+}
+
+/// Explicit producer-owned association between detector occurrences and one
+/// causal setup. Insights never derives this link from matching timestamps,
+/// direction, geometry, or a shared candle. The source event IDs are retained
+/// with each occurrence in the durable identity checkpoint.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StructureOpportunityAssociation {
+    pub version: u16,
+    pub opportunity_cluster_id: String,
+    pub source_event_ids: Vec<String>,
+    pub occurrences: Vec<StructureOpportunityOccurrenceRef>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct StructureOpportunityOccurrenceRef {
+    pub detector_version: String,
+    pub detector_occurrence_id: String,
+}
+
+impl StructureOpportunityAssociation {
+    pub fn is_valid_shape(&self) -> bool {
+        fn valid_op1_id(value: &str) -> bool {
+            value.len() == 36
+                && value.starts_with("op1-")
+                && value[4..]
+                    .bytes()
+                    .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        }
+        fn valid_source_event_id(value: &str) -> bool {
+            value
+                .strip_prefix("insights-event:v1:sha256:")
+                .is_some_and(|digest| {
+                    digest.len() == 64
+                        && digest
+                            .bytes()
+                            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+                })
+        }
+
+        if self.version != 1
+            || !valid_op1_id(&self.opportunity_cluster_id)
+            || !(1..=64).contains(&self.source_event_ids.len())
+            || !(2..=16).contains(&self.occurrences.len())
+        {
+            return false;
+        }
+        let mut source_events = std::collections::BTreeSet::new();
+        if !self
+            .source_event_ids
+            .iter()
+            .all(|event_id| valid_source_event_id(event_id) && source_events.insert(event_id))
+        {
+            return false;
+        }
+        let mut detectors = std::collections::BTreeSet::new();
+        let mut occurrence_ids = std::collections::BTreeSet::new();
+        self.occurrences.iter().all(|reference| {
+            !reference.detector_version.is_empty()
+                && reference.detector_version.len() <= 64
+                && catalogue_id_for_detector(&reference.detector_version).is_some()
+                && valid_op1_id(&reference.detector_occurrence_id)
+                && reference.detector_occurrence_id != self.opportunity_cluster_id
+                && detectors.insert(reference.detector_version.as_str())
+                && occurrence_ids.insert(reference.detector_occurrence_id.as_str())
+        })
+    }
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -370,6 +453,43 @@ mod structure_identity_contract_tests {
                 .is_none()
         );
         assert!(snapshot.candle_reversals[0].catalogue_id.is_none());
+    }
+
+    #[test]
+    fn producer_association_requires_distinct_detector_occurrences_and_exact_source_refs() {
+        let association = StructureOpportunityAssociation {
+            version: 1,
+            opportunity_cluster_id: "op1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
+            source_event_ids: vec![
+                format!("insights-event:v1:sha256:{}", "1".repeat(64)),
+                format!("insights-event:v1:sha256:{}", "2".repeat(64)),
+            ],
+            occurrences: vec![
+                StructureOpportunityOccurrenceRef {
+                    detector_version: "REV-SFP:v1".into(),
+                    detector_occurrence_id: "op1-bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+                },
+                StructureOpportunityOccurrenceRef {
+                    detector_version: "CLASS-CUP:v1".into(),
+                    detector_occurrence_id: "op1-cccccccccccccccccccccccccccccccc".into(),
+                },
+            ],
+        };
+        assert!(association.is_valid_shape());
+
+        let mut same_occurrence = association.clone();
+        same_occurrence.occurrences[1].detector_occurrence_id = same_occurrence.occurrences[0]
+            .detector_occurrence_id
+            .clone();
+        assert!(!same_occurrence.is_valid_shape());
+
+        let mut ambiguous_sources = association.clone();
+        ambiguous_sources.source_event_ids[1] = ambiguous_sources.source_event_ids[0].clone();
+        assert!(!ambiguous_sources.is_valid_shape());
+
+        let mut missing_source_identity = association;
+        missing_source_identity.source_event_ids.clear();
+        assert!(!missing_source_identity.is_valid_shape());
     }
 }
 

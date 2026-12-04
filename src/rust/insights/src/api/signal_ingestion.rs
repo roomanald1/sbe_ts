@@ -52,6 +52,243 @@ fn stable_signal_source_event_id(symbol: &str, event: &SignalFeedEvent) -> Strin
     format!("insights-event:v1:sha256:{:x}", hasher.finalize())
 }
 
+/// Deterministic test evidence for one exact raw feed event. The eligibility
+/// field means the production live-snapshot cadence admitted this event to
+/// snapshot computation; it does not claim downstream AutoTrader eligibility.
+#[cfg(test)]
+#[derive(Clone, Debug, serde::Serialize)]
+struct RawMarketIngressObservation {
+    source_event_id: String,
+    symbol: String,
+    event_kind: &'static str,
+    event_timestamp_ms: u64,
+    raw_ingress_ms: Option<f64>,
+    raw_market_to_signal_ms: Option<f64>,
+    queue_wait_ms: Option<f64>,
+    handler_processing_ms: f64,
+    engine_lock_wait_ms: f64,
+    engine_work_ms: f64,
+    snapshot_compute_ms: f64,
+    live_snapshot_eligible: bool,
+    snapshot_generated: bool,
+    strategy_update_encoding_ms: Option<f64>,
+    strategy_update_published: bool,
+    ingest_succeeded: bool,
+}
+
+#[cfg(test)]
+fn raw_market_ingress_observers() -> &'static std::sync::Mutex<
+    std::collections::HashMap<String, tokio::sync::oneshot::Sender<RawMarketIngressObservation>>,
+> {
+    static OBSERVERS: std::sync::OnceLock<
+        std::sync::Mutex<
+            std::collections::HashMap<
+                String,
+                tokio::sync::oneshot::Sender<RawMarketIngressObservation>,
+            >,
+        >,
+    > = std::sync::OnceLock::new();
+    OBSERVERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+#[cfg(test)]
+fn observe_raw_market_ingress_once(
+    source_event_id: String,
+) -> tokio::sync::oneshot::Receiver<RawMarketIngressObservation> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let previous = raw_market_ingress_observers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(source_event_id, sender);
+    assert!(previous.is_none(), "duplicate raw-ingress observation key");
+    receiver
+}
+
+#[cfg(test)]
+fn publish_raw_market_ingress_observation(observation: RawMarketIngressObservation) {
+    if let Some(sender) = raw_market_ingress_observers()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&observation.source_event_id)
+    {
+        let _ = sender.send(observation);
+    }
+}
+
+#[cfg(test)]
+struct RawMarketIngressCapture {
+    source_event_id: String,
+    symbol: String,
+    event_kind: &'static str,
+    event_timestamp_ms: u64,
+    raw_ingress_started_at: Instant,
+    queued_at: Option<Instant>,
+    engine_lock_wait_ms: f64,
+    engine_work_ms: f64,
+    snapshot_compute_ms: f64,
+    live_snapshot_eligible: bool,
+    strategy_update_encoding_ms: Option<f64>,
+    strategy_update_published: bool,
+}
+
+#[cfg(not(test))]
+struct RawMarketIngressCapture;
+
+#[cfg(test)]
+impl RawMarketIngressCapture {
+    fn new(request: &SignalEventRequest) -> Self {
+        let event_timestamp_ms = match &request.event {
+            SignalFeedEvent::Price { timestamp, .. }
+            | SignalFeedEvent::Trade { timestamp, .. }
+            | SignalFeedEvent::Book { timestamp, .. } => *timestamp,
+        };
+        let event_kind = match &request.event {
+            SignalFeedEvent::Price { .. } => "price",
+            SignalFeedEvent::Trade { .. } => "trade",
+            SignalFeedEvent::Book { .. } => "book",
+        };
+        Self {
+            source_event_id: stable_signal_source_event_id(&request.symbol, &request.event),
+            symbol: request.symbol.clone(),
+            event_kind,
+            event_timestamp_ms,
+            raw_ingress_started_at: Instant::now(),
+            queued_at: request.queued_at,
+            engine_lock_wait_ms: 0.0,
+            engine_work_ms: 0.0,
+            snapshot_compute_ms: 0.0,
+            live_snapshot_eligible: false,
+            strategy_update_encoding_ms: None,
+            strategy_update_published: false,
+        }
+    }
+
+    fn engine_work_started(&self) -> Option<Instant> {
+        Some(Instant::now())
+    }
+
+    fn record_engine_lock_wait(&mut self, elapsed: Duration) {
+        self.engine_lock_wait_ms = elapsed.as_secs_f64() * 1_000.0;
+    }
+
+    fn record_engine_work(&mut self, started_at: Option<Instant>) {
+        self.engine_work_ms = started_at
+            .map(|started_at| started_at.elapsed().as_secs_f64() * 1_000.0)
+            .unwrap_or_default();
+    }
+
+    fn record_snapshot_eligibility(&mut self, eligible: bool) {
+        self.live_snapshot_eligible = eligible;
+    }
+
+    fn record_snapshot_compute(&mut self, elapsed: Duration) {
+        self.snapshot_compute_ms = elapsed.as_secs_f64() * 1_000.0;
+    }
+
+    fn record_strategy_update_encoding(&mut self, elapsed: Duration) {
+        self.strategy_update_encoding_ms = Some(elapsed.as_secs_f64() * 1_000.0);
+    }
+
+    fn record_strategy_update_published(&mut self) {
+        self.strategy_update_published = true;
+    }
+
+    fn finish_rejected(self) {
+        let queue_wait_ms = self.queued_at.map(|queued_at| {
+            self.raw_ingress_started_at
+                .saturating_duration_since(queued_at)
+                .as_secs_f64()
+                * 1_000.0
+        });
+        publish_raw_market_ingress_observation(RawMarketIngressObservation {
+            source_event_id: self.source_event_id,
+            symbol: self.symbol,
+            event_kind: self.event_kind,
+            event_timestamp_ms: self.event_timestamp_ms,
+            raw_ingress_ms: self
+                .queued_at
+                .map(|queued_at| queued_at.elapsed().as_secs_f64() * 1_000.0),
+            raw_market_to_signal_ms: None,
+            queue_wait_ms,
+            handler_processing_ms: self.raw_ingress_started_at.elapsed().as_secs_f64() * 1_000.0,
+            engine_lock_wait_ms: 0.0,
+            engine_work_ms: 0.0,
+            snapshot_compute_ms: 0.0,
+            live_snapshot_eligible: false,
+            snapshot_generated: false,
+            strategy_update_encoding_ms: None,
+            strategy_update_published: false,
+            ingest_succeeded: false,
+        });
+    }
+
+    fn finish_success(self, handler_processing: Duration, snapshot_generated: bool) {
+        let queue_wait_ms = self.queued_at.map(|queued_at| {
+            self.raw_ingress_started_at
+                .saturating_duration_since(queued_at)
+                .as_secs_f64()
+                * 1_000.0
+        });
+        publish_raw_market_ingress_observation(RawMarketIngressObservation {
+            source_event_id: self.source_event_id,
+            symbol: self.symbol,
+            event_kind: self.event_kind,
+            event_timestamp_ms: self.event_timestamp_ms,
+            raw_ingress_ms: self
+                .queued_at
+                .map(|queued_at| queued_at.elapsed().as_secs_f64() * 1_000.0),
+            raw_market_to_signal_ms: None,
+            queue_wait_ms,
+            handler_processing_ms: handler_processing.as_secs_f64() * 1_000.0,
+            engine_lock_wait_ms: self.engine_lock_wait_ms,
+            engine_work_ms: self.engine_work_ms,
+            snapshot_compute_ms: self.snapshot_compute_ms,
+            live_snapshot_eligible: self.live_snapshot_eligible,
+            snapshot_generated,
+            strategy_update_encoding_ms: self.strategy_update_encoding_ms,
+            strategy_update_published: self.strategy_update_published,
+            ingest_succeeded: true,
+        });
+    }
+}
+
+#[cfg(not(test))]
+impl RawMarketIngressCapture {
+    #[inline]
+    fn new(_: &SignalEventRequest) -> Self {
+        Self
+    }
+
+    #[inline]
+    fn engine_work_started(&self) -> Option<Instant> {
+        None
+    }
+
+    #[inline]
+    fn record_engine_lock_wait(&mut self, _: Duration) {}
+
+    #[inline]
+    fn record_engine_work(&mut self, _: Option<Instant>) {}
+
+    #[inline]
+    fn record_snapshot_eligibility(&mut self, _: bool) {}
+
+    #[inline]
+    fn record_snapshot_compute(&mut self, _: Duration) {}
+
+    #[inline]
+    fn record_strategy_update_encoding(&mut self, _: Duration) {}
+
+    #[inline]
+    fn record_strategy_update_published(&mut self) {}
+
+    #[inline]
+    fn finish_rejected(self) {}
+
+    #[inline]
+    fn finish_success(self, _: Duration, _: bool) {}
+}
+
 fn compress_live_strategy_update(bytes: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::fast());
     encoder.write_all(bytes)?;
@@ -683,30 +920,34 @@ async fn ingest_signal_event(
     axum::extract::State(runtime): axum::extract::State<Arc<SignalRuntime>>,
     Json(request): Json<SignalEventRequest>,
 ) -> Result<Json<Option<SignalSnapshot>>, (StatusCode, String)> {
+    let mut raw_ingress_capture = RawMarketIngressCapture::new(&request);
     let received_at_ms = now_ms();
-    let event_queue_wait_ms = request
-        .queued_at
-        .as_ref()
-        .map(|queued_at| queued_at.elapsed().as_millis() as u64);
-    if request.symbol.is_empty() || !request.symbol.is_ascii() || request.symbol.len() > 32 {
-        return Err((StatusCode::BAD_REQUEST, "Invalid signal symbol".to_owned()));
-    }
-    admit_runtime_symbol(&runtime, &request.symbol)
-        .await
-        .map_err(|()| {
-            (
-                StatusCode::TOO_MANY_REQUESTS,
-                "Insights active-symbol capacity reached".to_owned(),
-            )
-        })?;
-    let source_event_id = stable_signal_source_event_id(&request.symbol, &request.event);
-    let event_identity =
-        strategy::LiveStrategyEventIdentity::from_source_event_id(&source_event_id);
     let event_kind = match &request.event {
         SignalFeedEvent::Price { .. } => "price",
         SignalFeedEvent::Trade { .. } => "trade",
         SignalFeedEvent::Book { .. } => "book",
     };
+    let event_queue_wait_ms = request
+        .queued_at
+        .as_ref()
+        .map(|queued_at| queued_at.elapsed().as_millis() as u64);
+    if request.symbol.is_empty() || !request.symbol.is_ascii() || request.symbol.len() > 32 {
+        raw_ingress_capture.finish_rejected();
+        return Err((StatusCode::BAD_REQUEST, "Invalid signal symbol".to_owned()));
+    }
+    if admit_runtime_symbol(&runtime, &request.symbol)
+        .await
+        .is_err()
+    {
+        raw_ingress_capture.finish_rejected();
+        return Err((
+            StatusCode::TOO_MANY_REQUESTS,
+            "Insights active-symbol capacity reached".to_owned(),
+        ));
+    }
+    let source_event_id = stable_signal_source_event_id(&request.symbol, &request.event);
+    let event_identity =
+        strategy::LiveStrategyEventIdentity::from_source_event_id(&source_event_id);
     let event_processing_started = Instant::now();
     // Nonblocking snapshot read: market feed handling never waits on RSS/model work.
     let current_news = Arc::clone(&runtime.news.borrow());
@@ -736,7 +977,9 @@ async fn ingest_signal_event(
             .clone();
         let engine_wait_started = Instant::now();
         let mut engine = engine.lock().await;
-        crate::latency::record_engine_lock_wait(engine_wait_started.elapsed());
+        let engine_lock_wait = engine_wait_started.elapsed();
+        raw_ingress_capture.record_engine_lock_wait(engine_lock_wait);
+        crate::latency::record_engine_lock_wait(engine_lock_wait);
         if !runtime
             .structure_identity_checkpoint_loaded
             .contains_key(&request.symbol)
@@ -767,6 +1010,7 @@ async fn ingest_signal_event(
                 .insert(request.symbol.clone(), ());
         }
         let mut records = Vec::new();
+        let engine_work_started = raw_ingress_capture.engine_work_started();
         let snapshot = match request.event {
             SignalFeedEvent::Price { timestamp, price } => {
                 let (volatility_1m, volatility_5m) = runtime
@@ -854,6 +1098,7 @@ async fn ingest_signal_event(
                     records.push(StoredSignalRecord::Evaluation(outcome.evaluation));
                 }
                 let should_compute_snapshot = accepted && engine.live_snapshot_due(timestamp);
+                raw_ingress_capture.record_snapshot_eligibility(should_compute_snapshot);
                 let should_capture_research = accepted && engine.research_sample_is_due(timestamp);
                 let snapshot_started = Instant::now();
                 let mut snapshot = should_compute_snapshot
@@ -866,7 +1111,9 @@ async fn ingest_signal_event(
                     })
                     .flatten();
                 if should_compute_snapshot {
-                    crate::latency::record_snapshot_compute(snapshot_started.elapsed());
+                    let snapshot_elapsed = snapshot_started.elapsed();
+                    raw_ingress_capture.record_snapshot_compute(snapshot_elapsed);
+                    crate::latency::record_snapshot_compute(snapshot_elapsed);
                 }
                 if should_compute_snapshot
                     && snapshot.is_none()
@@ -1073,6 +1320,7 @@ async fn ingest_signal_event(
                 None
             }
         };
+        raw_ingress_capture.record_engine_work(engine_work_started);
         let identity_checkpoint = engine.structure_identity_checkpoint(&request.symbol);
         let closed_candle_checkpoint =
             engine.take_structure_closed_candle_checkpoint(&request.symbol);
@@ -1242,6 +1490,7 @@ async fn ingest_signal_event(
             publish_scout_markouts(scout_markouts).await;
         });
     }
+    let snapshot_generated = snapshot.is_some();
     if let Some(snapshot) = snapshot.as_ref() {
         let market_value = runtime
             .market_cache
@@ -1262,7 +1511,7 @@ async fn ingest_signal_event(
         let signal_encoding_started = Instant::now();
         let update = strategy::StrategyInsightUpdate {
             contract_version: strategy::STRATEGY_INSIGHT_UPDATE_VERSION,
-            event_id: source_event_id,
+            event_id: source_event_id.clone(),
             event_time_ms: snapshot.timestamp,
             signal: Some(strategy_signal_from_snapshot(snapshot, &event_identity)),
             market: market_value,
@@ -1274,8 +1523,10 @@ async fn ingest_signal_event(
         };
         if let Ok(encoded) = serde_json::to_vec(&update) {
             let compressed = compress_live_strategy_update(&encoded);
+            let encoding_elapsed = signal_encoding_started.elapsed();
+            raw_ingress_capture.record_strategy_update_encoding(encoding_elapsed);
             crate::latency::record_strategy_update_encoding(
-                signal_encoding_started.elapsed(),
+                encoding_elapsed,
                 encoded.len(),
                 compressed.as_ref().map_or(0, Vec::len),
             );
@@ -1285,6 +1536,7 @@ async fn ingest_signal_event(
                 .insert(snapshot.symbol.clone(), encoded.clone());
             let _ = runtime.strategy_signal_events.send(encoded.clone());
             let _ = runtime.legacy_strategy_signal_events.send(encoded);
+            raw_ingress_capture.record_strategy_update_published();
             match compressed {
                 Ok(compressed) => {
                     let compressed = Bytes::from(compressed);
@@ -1300,7 +1552,9 @@ async fn ingest_signal_event(
             }
         }
     }
-    crate::latency::record_event_processing(event_kind, event_processing_started.elapsed());
+    let handler_processing = event_processing_started.elapsed();
+    crate::latency::record_event_processing(event_kind, handler_processing);
+    raw_ingress_capture.finish_success(handler_processing, snapshot_generated);
     Ok(Json(snapshot))
 }
 
@@ -1447,6 +1701,22 @@ mod signal_ingestion_tests {
     const INGEST_BENCHMARK_WARMUP_EVENTS: usize = 40;
     const INGEST_BENCHMARK_START_MS: u64 = 1_800_000_000_000;
     const INGEST_BENCHMARK_STEP_MS: u64 = 2_000;
+
+    async fn ingest_with_raw_observation(
+        runtime: Arc<SignalRuntime>,
+        request: SignalEventRequest,
+    ) -> (
+        Result<Json<Option<SignalSnapshot>>, (StatusCode, String)>,
+        RawMarketIngressObservation,
+    ) {
+        let source_event_id = stable_signal_source_event_id(&request.symbol, &request.event);
+        let observed = observe_raw_market_ingress_once(source_event_id);
+        let result = ingest_signal_event(axum::extract::State(runtime), Json(request)).await;
+        let observation = observed
+            .await
+            .expect("raw ingest boundary publishes the matching source-event observation");
+        (result, observation)
+    }
 
     #[test]
     fn strategy_signal_conversion_forwards_causal_structure_projection() {
@@ -2713,6 +2983,32 @@ mod signal_ingestion_tests {
         sorted_ns[rank.saturating_sub(1)]
     }
 
+    fn timing_distribution_ms(samples: &[f64]) -> serde_json::Value {
+        assert!(!samples.is_empty(), "timing distribution needs samples");
+        assert!(
+            samples
+                .iter()
+                .all(|sample| sample.is_finite() && *sample >= 0.0)
+        );
+        let mut sorted = samples.to_vec();
+        sorted.sort_by(f64::total_cmp);
+        let percentile = |basis_points: usize| {
+            let rank = sorted
+                .len()
+                .saturating_mul(basis_points)
+                .div_ceil(10_000)
+                .max(1);
+            sorted[rank.saturating_sub(1)]
+        };
+        serde_json::json!({
+            "sample_count": sorted.len(),
+            "p50_ms": percentile(5_000),
+            "p95_ms": percentile(9_500),
+            "p99_ms": percentile(9_900),
+            "p999_ms": percentile(9_990),
+        })
+    }
+
     fn sample() -> ScoutScoutRegistration {
         serde_json::from_value(serde_json::json!({
             "decision_id":"decision-1", "symbol":"BTC-USDT", "timestamp":1000,
@@ -2761,6 +3057,7 @@ mod signal_ingestion_tests {
         let (runtime, _research_records) = benchmark_runtime();
         let mut published = runtime.strategy_signal_events.subscribe();
         let mut elapsed_ns = Vec::with_capacity(INGEST_BENCHMARK_SAMPLES);
+        let mut raw_observations = Vec::with_capacity(INGEST_BENCHMARK_SAMPLES);
         let input_hash = benchmark_input_hash();
 
         // The directional feature requires a 60-second return window. Prime
@@ -2790,7 +3087,9 @@ mod signal_ingestion_tests {
             let ingress_started = Instant::now();
             let mut request = decode_signal_event(&raw_event)
                 .expect("deterministic raw market event decodes through production codec");
-            request.queued_at = Some(ingress_started);
+            let source_event_id = stable_signal_source_event_id(&request.symbol, &request.event);
+            let observation_receiver = observe_raw_market_ingress_once(source_event_id.clone());
+            request.queued_at = Some(Instant::now());
             let result =
                 ingest_signal_event(axum::extract::State(Arc::clone(&runtime)), Json(request))
                     .await;
@@ -2798,6 +3097,28 @@ mod signal_ingestion_tests {
                 result.is_ok(),
                 "production market ingress should accept fixture event"
             );
+            let raw_market_to_signal_ms = ingress_started.elapsed().as_secs_f64() * 1_000.0;
+            let mut observation = observation_receiver
+                .await
+                .expect("production raw-ingress boundary reports matching source event");
+            assert_eq!(observation.source_event_id, source_event_id);
+            assert_eq!(observation.event_kind, "price");
+            assert_eq!(observation.event_timestamp_ms, timestamp);
+            assert!(observation.ingest_succeeded);
+            assert!(observation.live_snapshot_eligible);
+            assert!(observation.snapshot_generated);
+            assert!(observation.strategy_update_published);
+            assert!(
+                observation
+                    .strategy_update_encoding_ms
+                    .is_some_and(|elapsed| elapsed.is_finite() && elapsed >= 0.0)
+            );
+            assert!(
+                observation
+                    .raw_ingress_ms
+                    .is_some_and(|elapsed| elapsed.is_finite() && elapsed >= 0.0)
+            );
+            assert!(observation.handler_processing_ms.is_finite());
             let update = published.recv();
             let update = tokio::time::timeout(Duration::from_secs(1), update)
                 .await
@@ -2810,6 +3131,7 @@ mod signal_ingestion_tests {
                     .is_some_and(|event_id| event_id.starts_with("insights-event:v1:sha256:"))
             );
             let source_event_id = value["event_id"].as_str().unwrap();
+            assert_eq!(source_event_id, observation.source_event_id);
             let worker_identity =
                 strategy::LiveStrategyEventIdentity::from_source_event_id(source_event_id);
             assert_eq!(
@@ -2823,25 +3145,79 @@ mod signal_ingestion_tests {
             assert!(value["signal"]["strategy_decision"]["live_worker_episode_id"].is_null());
             assert_eq!(value["signal"]["timestamp"], timestamp);
             assert!(!value["signal"].is_null());
-            elapsed_ns.push(ingress_started.elapsed().as_nanos());
+            observation.raw_market_to_signal_ms = Some(raw_market_to_signal_ms);
+            elapsed_ns.push((raw_market_to_signal_ms * 1_000_000.0) as u128);
+            raw_observations.push(observation);
         }
 
         let workload_elapsed = workload_started.elapsed();
         elapsed_ns.sort_unstable();
         let signals_per_second = elapsed_ns.len() as f64 / workload_elapsed.as_secs_f64();
+        let raw_ingress_ms = raw_observations
+            .iter()
+            .map(|observation| observation.raw_ingress_ms.unwrap())
+            .collect::<Vec<_>>();
+        let raw_market_to_signal_ms = raw_observations
+            .iter()
+            .map(|observation| observation.raw_market_to_signal_ms.unwrap())
+            .collect::<Vec<_>>();
+        let engine_lock_wait_ms = raw_observations
+            .iter()
+            .map(|observation| observation.engine_lock_wait_ms)
+            .collect::<Vec<_>>();
+        let engine_work_ms = raw_observations
+            .iter()
+            .map(|observation| observation.engine_work_ms)
+            .collect::<Vec<_>>();
+        let snapshot_compute_ms = raw_observations
+            .iter()
+            .map(|observation| observation.snapshot_compute_ms)
+            .collect::<Vec<_>>();
+        let strategy_update_encoding_ms = raw_observations
+            .iter()
+            .map(|observation| observation.strategy_update_encoding_ms.unwrap())
+            .collect::<Vec<_>>();
+        let eligibility_count = raw_observations
+            .iter()
+            .filter(|observation| observation.live_snapshot_eligible)
+            .count();
+        let successful_ingress_count = raw_observations
+            .iter()
+            .filter(|observation| observation.ingest_succeeded)
+            .count();
+        let published_signal_count = raw_observations
+            .iter()
+            .filter(|observation| observation.strategy_update_published)
+            .count();
+        let stage_distributions = serde_json::json!({
+            "raw_market_ingress": timing_distribution_ms(&raw_market_to_signal_ms),
+            "queued_handler_ingress": timing_distribution_ms(&raw_ingress_ms),
+            "engine_lock_wait": timing_distribution_ms(&engine_lock_wait_ms),
+            "engine_work": timing_distribution_ms(&engine_work_ms),
+            "snapshot_compute": timing_distribution_ms(&snapshot_compute_ms),
+            "strategy_update_encode_compress": timing_distribution_ms(&strategy_update_encoding_ms),
+        });
         println!(
-            "INSIGHTS_RAW_INGRESS_BENCHMARK {{\"input_config_hash\":\"{input_hash}\",\"warmup_event_count\":{},\"event_count\":{},\"published_signal_count\":{},\"elapsed_ms\":{},\"signals_per_second\":{},\"p50_ns\":{},\"p95_ns\":{},\"p99_ns\":{},\"p99_9_ns\":{},\"scope\":\"raw market decode + feature evaluation + local StrategyMarketSignal update publication\",\"excludes\":\"downstream AutoTrader risk/order-ready, exchange submission, acknowledgement and fills\"}}",
+            "INSIGHTS_RAW_INGRESS_BENCHMARK {{\"input_config_hash\":\"{input_hash}\",\"warmup_event_count\":{},\"event_count\":{},\"successful_ingress_count\":{},\"eligible_event_count\":{},\"published_signal_count\":{},\"elapsed_ms\":{},\"signals_per_second\":{},\"p50_ns\":{},\"p95_ns\":{},\"p99_ns\":{},\"p99_9_ns\":{},\"stage_distributions_ms\":{},\"stage_distribution_semantics\":\"engine_work contains snapshot_compute; raw_market_ingress spans decode through publish; queued_handler_ingress starts after decode\",\"raw_event_observations\":{},\"scope\":\"raw market decode + feature evaluation + local StrategyMarketSignal update publication; raw percentiles use source-event-ID-bound elapsed through handler return\",\"excludes\":\"downstream AutoTrader risk/order-ready, exchange submission, acknowledgement and fills\"}}",
             INGEST_BENCHMARK_WARMUP_EVENTS,
-            INGEST_BENCHMARK_SAMPLES,
-            elapsed_ns.len(),
+            raw_observations.len(),
+            successful_ingress_count,
+            eligibility_count,
+            published_signal_count,
             workload_elapsed.as_secs_f64() * 1_000.0,
             signals_per_second,
             exact_percentile(&elapsed_ns, 5_000),
             exact_percentile(&elapsed_ns, 9_500),
             exact_percentile(&elapsed_ns, 9_900),
             exact_percentile(&elapsed_ns, 9_990),
+            stage_distributions,
+            serde_json::to_string(&raw_observations)
+                .expect("raw ingress benchmark observations serialize"),
         );
         assert_eq!(elapsed_ns.len(), INGEST_BENCHMARK_SAMPLES);
+        assert_eq!(successful_ingress_count, INGEST_BENCHMARK_SAMPLES);
+        assert_eq!(eligibility_count, INGEST_BENCHMARK_SAMPLES);
+        assert_eq!(published_signal_count, INGEST_BENCHMARK_SAMPLES);
         assert_eq!(benchmark_input_hash(), input_hash);
     }
 
@@ -3206,6 +3582,7 @@ mod signal_ingestion_tests {
             )
             .await?;
         let mut samples = Vec::with_capacity(symbols.len());
+        let mut all_raw_observations = Vec::with_capacity(symbols.len() * 4);
         for symbol in symbols {
             // Keep raw events monotonic with enough separation for Insights'
             // feature publication cadence, while making the final event
@@ -3233,14 +3610,15 @@ mod signal_ingestion_tests {
             let expected_price_event_id =
                 stable_signal_source_event_id(&request.symbol, &request.event);
             let mut measured_event_ids = vec![expected_price_event_id.clone()];
+            let mut raw_observations = Vec::with_capacity(4);
             request.queued_at = Some(Instant::now());
-            let result =
-                ingest_signal_event(axum::extract::State(Arc::clone(&runtime)), Json(request))
-                    .await;
+            let (result, observation) =
+                ingest_with_raw_observation(Arc::clone(&runtime), request).await;
             assert!(
                 result.is_ok(),
                 "production measured price ingress should accept"
             );
+            raw_observations.push(observation);
             let trade_timestamp = source_timestamp_base.saturating_add(EVENT_STEP_MS);
             let trade_event = raw_trade_event_for_symbol(symbol, trade_timestamp, mid, 10.0, true);
             let mut request = decode_signal_event(&trade_event)
@@ -3250,13 +3628,13 @@ mod signal_ingestion_tests {
                 &request.event,
             ));
             request.queued_at = Some(Instant::now());
-            let result =
-                ingest_signal_event(axum::extract::State(Arc::clone(&runtime)), Json(request))
-                    .await;
+            let (result, observation) =
+                ingest_with_raw_observation(Arc::clone(&runtime), request).await;
             assert!(
                 result.is_ok(),
                 "production measured trade ingress should accept"
             );
+            raw_observations.push(observation);
 
             let book_timestamp = source_timestamp_base.saturating_add(EVENT_STEP_MS * 2);
             assert!(book_timestamp >= latest_warmup_timestamp);
@@ -3267,13 +3645,13 @@ mod signal_ingestion_tests {
                 stable_signal_source_event_id(&request.symbol, &request.event);
             measured_event_ids.push(expected_book_event_id);
             request.queued_at = Some(Instant::now());
-            let result =
-                ingest_signal_event(axum::extract::State(Arc::clone(&runtime)), Json(request))
-                    .await;
+            let (result, observation) =
+                ingest_with_raw_observation(Arc::clone(&runtime), request).await;
             assert!(
                 result.is_ok(),
                 "production measured book ingress should accept"
             );
+            raw_observations.push(observation);
             let final_price_timestamp = source_timestamp_base.saturating_add(EVENT_STEP_MS * 3);
             let final_price_event = raw_price_event_for_symbol(symbol, final_price_timestamp, mid);
             let mut request = decode_signal_event(&final_price_event)
@@ -3283,13 +3661,50 @@ mod signal_ingestion_tests {
                 &request.event,
             ));
             request.queued_at = Some(Instant::now());
-            let result =
-                ingest_signal_event(axum::extract::State(Arc::clone(&runtime)), Json(request))
-                    .await;
+            let (result, observation) =
+                ingest_with_raw_observation(Arc::clone(&runtime), request).await;
             assert!(
                 result.is_ok(),
                 "final production price ingress should accept"
             );
+            raw_observations.push(observation);
+            assert_eq!(raw_observations.len(), measured_event_ids.len());
+            for ((observation, expected_id), (expected_kind, expected_timestamp)) in
+                raw_observations.iter().zip(&measured_event_ids).zip([
+                    ("price", timestamp),
+                    ("trade", trade_timestamp),
+                    ("book", book_timestamp),
+                    ("price", final_price_timestamp),
+                ])
+            {
+                assert_eq!(&observation.source_event_id, expected_id);
+                assert_eq!(observation.symbol, symbol);
+                assert_eq!(observation.event_kind, expected_kind);
+                assert_eq!(observation.event_timestamp_ms, expected_timestamp);
+                assert!(
+                    observation.ingest_succeeded
+                        && observation.raw_ingress_ms.is_some_and(f64::is_finite)
+                        && observation.queue_wait_ms.is_some_and(f64::is_finite)
+                        && observation.handler_processing_ms.is_finite()
+                        && observation.engine_lock_wait_ms.is_finite()
+                        && observation.engine_work_ms.is_finite()
+                        && observation.snapshot_compute_ms.is_finite(),
+                    "raw event observation must retain actual finite stage measurements: {observation:?}"
+                );
+                if observation.strategy_update_published {
+                    assert!(observation.snapshot_generated);
+                    assert!(
+                        observation
+                            .strategy_update_encoding_ms
+                            .is_some_and(f64::is_finite)
+                    );
+                }
+            }
+            assert!(raw_observations.iter().any(|observation| {
+                observation.live_snapshot_eligible
+                    && observation.snapshot_generated
+                    && observation.strategy_update_published
+            }));
             let value =
                 wait_for_qualifying_cached_strategy_update(&runtime, symbol, &measured_event_ids)
                     .await?;
@@ -3317,9 +3732,13 @@ mod signal_ingestion_tests {
                 signal.timestamp,
             );
             let market = executable_book_market(book_timestamp, mid);
-            let sample = session
+            let mut sample = session
                 .process_signal(signal, market, raw_ingress_started)
                 .await?;
+            sample.raw_market_ingress_observations = raw_observations
+                .iter()
+                .map(serde_json::to_value)
+                .collect::<Result<Vec<_>, _>>()?;
             assert!(!sample.source_event_id.is_empty());
             assert_ne!(sample.cycle_status, "cycle_error", "{sample:?}");
             if sample.order_ready_ms.is_some() {
@@ -3332,13 +3751,80 @@ mod signal_ingestion_tests {
                 assert!(sample.failure.is_none());
             }
             samples.push(sample);
+            all_raw_observations.extend(raw_observations);
         }
+        let raw_ingress_ms = all_raw_observations
+            .iter()
+            .filter_map(|observation| observation.raw_ingress_ms)
+            .collect::<Vec<_>>();
+        let queue_wait_ms = all_raw_observations
+            .iter()
+            .filter_map(|observation| observation.queue_wait_ms)
+            .collect::<Vec<_>>();
+        let handler_processing_ms = all_raw_observations
+            .iter()
+            .map(|observation| observation.handler_processing_ms)
+            .collect::<Vec<_>>();
+        let engine_lock_wait_ms = all_raw_observations
+            .iter()
+            .map(|observation| observation.engine_lock_wait_ms)
+            .collect::<Vec<_>>();
+        let engine_work_ms = all_raw_observations
+            .iter()
+            .map(|observation| observation.engine_work_ms)
+            .collect::<Vec<_>>();
+        let snapshot_compute_ms = all_raw_observations
+            .iter()
+            .map(|observation| observation.snapshot_compute_ms)
+            .collect::<Vec<_>>();
+        let update_encode_ms = all_raw_observations
+            .iter()
+            .filter_map(|observation| observation.strategy_update_encoding_ms)
+            .collect::<Vec<_>>();
+        let raw_stage_distributions = serde_json::json!({
+            "raw_market_ingress": timing_distribution_ms(&raw_ingress_ms),
+            "queue_wait": timing_distribution_ms(&queue_wait_ms),
+            "handler_processing": timing_distribution_ms(&handler_processing_ms),
+            "engine_lock_wait": timing_distribution_ms(&engine_lock_wait_ms),
+            "engine_work": timing_distribution_ms(&engine_work_ms),
+            "snapshot_compute": timing_distribution_ms(&snapshot_compute_ms),
+            "strategy_update_encode_compress": timing_distribution_ms(&update_encode_ms),
+        });
+        let raw_eligible_count = all_raw_observations
+            .iter()
+            .filter(|observation| observation.live_snapshot_eligible)
+            .count();
+        let raw_success_count = all_raw_observations
+            .iter()
+            .filter(|observation| observation.ingest_succeeded)
+            .count();
+        let raw_published_count = all_raw_observations
+            .iter()
+            .filter(|observation| observation.strategy_update_published)
+            .count();
         println!(
-            "CORRELATED_RAW_MARKET_TO_ORDER_READY {{\"fixture_version\":1,\"sample_count\":{},\"records\":{}}}",
+            "CORRELATED_RAW_MARKET_TO_ORDER_READY {{\"fixture_version\":1,\"sample_count\":{},\"raw_ingress_sample_count\":{},\"raw_ingress_eligible_count\":{},\"raw_ingress_success_count\":{},\"raw_ingress_published_count\":{},\"raw_stage_distributions_ms\":{},\"raw_stage_distribution_semantics\":\"queue_wait and handler_processing are nested in queued raw_market_ingress; engine_work contains snapshot_compute; strategy_update_encode_compress applies to published updates\",\"raw_event_observations\":{},\"records\":{}}}",
             samples.len(),
+            raw_ingress_ms.len(),
+            raw_eligible_count,
+            raw_success_count,
+            raw_published_count,
+            raw_stage_distributions,
+            serde_json::to_string(&all_raw_observations)?,
             serde_json::to_string(&samples)?
         );
         assert_eq!(samples.len(), symbols.len());
+        assert_eq!(all_raw_observations.len(), symbols.len() * 4);
+        assert_eq!(raw_success_count, all_raw_observations.len());
+        assert_eq!(raw_ingress_ms.len(), all_raw_observations.len());
+        assert_eq!(queue_wait_ms.len(), all_raw_observations.len());
+        assert_eq!(handler_processing_ms.len(), all_raw_observations.len());
+        assert_eq!(engine_lock_wait_ms.len(), all_raw_observations.len());
+        assert_eq!(engine_work_ms.len(), all_raw_observations.len());
+        assert_eq!(snapshot_compute_ms.len(), all_raw_observations.len());
+        assert_eq!(update_encode_ms.len(), raw_published_count);
+        assert!(raw_eligible_count > 0);
+        assert!(raw_published_count <= raw_eligible_count);
         assert!(
             samples.iter().any(|sample| sample.order_ready_ms.is_some()),
             "fixture must exercise a real durable order-ready path: {samples:?}"
