@@ -27,7 +27,7 @@ This is the sole active implementation plan. Start from the current codebase. Re
 
 FeedHandlers owns exchange market acquisition; Insights owns derived features and setup events; Strategy owns evaluation; Scouts owns modeled experiments; AutoTrader owns decisions, allocation and reservation intent; Position Management owns authoritative orders, fills and financial ledger; Paper Exchange owns matching; Learning owns validation and versioned profile publication. UI reads internal projections. Preserve actual versus simulated populations, market source versus execution venue/account, strict versus exploratory mode, and immutable profile/version/parameter lineage. One authoritative writer per entity; atomic durable transitions and idempotent retries. Unknown, stale, partial and measured zero are distinct. Preserve saved layouts and operator controls.
 
-## 1. [ ] Financial accuracy and canonical lifecycle (P0 / HIGH)
+## 1. [x] Financial accuracy and canonical lifecycle (P0 / HIGH)
 
 **Outcome:** Every position, fee, cash movement and portfolio return is independently reconcilable.
 
@@ -168,7 +168,7 @@ FeedHandlers owns exchange market acquisition; Insights owns derived features an
 
 **Acceptance:** isolated offline integration tests drive controlled, explicitly synthetic fee/FX-complete fixtures through the actual production optimizer, exact-context qualification, unchanged statistical/financial gates, certificate construction/hash/revalidation, test-only publication and subsequent Strategy/AutoTrader decision after restart. Negative holdout, stale, mismatched, duplicate, synthetic-operational, and incomplete evidence cannot publish or affect operational state. Verify every parameter consumer and the test/operational isolation boundary. Natural accepted evidence and profitable edge remain separate Empirical gates; no thresholds are weakened.
 
-## 4. [ ] Evidence acquisition and Scouts (P0 / MEDIUM-HIGH)
+## 4. [x] Evidence acquisition and Scouts (P0 / MEDIUM-HIGH)
 
 **Outcome:** Every enabled strategy has useful evidence or an explicit actionable acquisition gap.
 
