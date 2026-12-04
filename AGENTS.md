@@ -234,6 +234,9 @@ Review context growth, repeated reads, overlapping searches, oversized outputs, 
 - Delegate bounded tasks with explicit scope, source locations, acceptance criteria and relevant evidence references.
 - Provide specialists with the relevant work-package requirements rather than the entire master plan when possible.
 - Avoid overlapping implementation ownership across agents.
+- Maintain two productive specialist assignments whenever independent critical-path work and runtime resources permit.
+- Immediately replenish unused specialist capacity after completion, failure, termination or handoff. Restore parallel assignments after compaction or restart.
+- Check specialist utilisation at natural execution boundaries, before repeated debugging sequences and approximately every 10 minutes during sustained development. Record genuine blockers to parallel work; do not manufacture unnecessary tasks or repeatedly poll agents.
 - Use one build owner for expensive shared Rust builds.
 - Treat waiting as a last resort, not the default coordination activity.
 - While specialists execute, perform independent critical-path implementation, regression testing, evidence review or integration work within disjoint ownership boundaries.
