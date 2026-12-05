@@ -8,14 +8,19 @@ from pathlib import Path
 from common import api, collect, compact, emit, save, now
 
 MARK_EVIDENCE_RETENTION_MS = 30 * 60 * 1_000
-MARK_EVIDENCE_SAMPLE_INTERVAL_MS = 10_000
+MARK_EVIDENCE_SAMPLE_INTERVAL_MS = 1_000
 MARK_EVIDENCE_FRESHNESS_MS = 5_000
 MARK_EVIDENCE_MAX_SYMBOLS = 256
 MARK_EVIDENCE_MAX_PER_SYMBOL = MARK_EVIDENCE_RETENTION_MS // MARK_EVIDENCE_SAMPLE_INTERVAL_MS
 MARK_EVIDENCE_MAX_RECORDS = 128 * MARK_EVIDENCE_MAX_PER_SYMBOL
-# Leave room for pretty-printed evidence envelopes under financial.py's 64 MB
-# source-file cap; this bound applies to the normalized compact mark body.
+# Keep the collector's existing compact-body diagnostic cap. The 64 MB
+# reconciliation source-file cap remains separate; exceeding either bound
+# fails closed rather than truncating source history or claiming completeness.
 MARK_EVIDENCE_MAX_BYTES = 16_000_000
+MARK_EVIDENCE_PAGE_SIZE = 500
+MARK_EVIDENCE_MAX_PAGES_PER_SYMBOL = (
+    MARK_EVIDENCE_MAX_PER_SYMBOL + MARK_EVIDENCE_PAGE_SIZE - 1
+) // MARK_EVIDENCE_PAGE_SIZE
 PORTFOLIO_INTERVAL_PAGE_SIZE = 500
 PORTFOLIO_INTERVAL_MAX_PAGES = 200
 PORTFOLIO_INTERVAL_MAX_ROWS = PORTFOLIO_INTERVAL_PAGE_SIZE * PORTFOLIO_INTERVAL_MAX_PAGES
@@ -111,54 +116,82 @@ def collect_market_mark_history(position_intervals):
     sampled_source_ids = set()
     cumulative_row_bytes = 0
     for symbol in sorted(symbols):
-        response = api(
-            "paper_exchange",
-            "market-mark-evidence",
-            params={"symbol": symbol, "after_cursor": 0, "limit": 500},
-            max_bytes=1_000_000,
-        )
-        path = save(response, "paper_exchange-market-mark-evidence-page")
-        pages.append({
-            "symbol": symbol,
-            "evidence": path,
-            "bytes": response.get("bytes"),
-            "route": response.get("route"),
-        })
-        page = response.get("body")
-        if (
-            not isinstance(page, dict)
-            or type(page.get("contract_version")) is not int
-            or page.get("contract_version") != 1
-            or type(page.get("retention_ms")) is not int
-            or page.get("retention_ms") != MARK_EVIDENCE_RETENTION_MS
-            or type(page.get("sample_interval_ms")) is not int
-            or page.get("sample_interval_ms") != MARK_EVIDENCE_SAMPLE_INTERVAL_MS
-            or type(page.get("freshness_max_age_ms")) is not int
-            or page.get("freshness_max_age_ms") != MARK_EVIDENCE_FRESHNESS_MS
-            or not isinstance(page.get("evidence"), list)
-            or page.get("has_more") is not False
-            or page.get("next_cursor") is not None
-            or len(page["evidence"]) > MARK_EVIDENCE_MAX_PER_SYMBOL
-        ):
-            raise ValueError(f"Paper Exchange market mark page contract is incomplete for {symbol}")
+        cursor = 0
         previous_evidence_cursor = 0
-        for row in page["evidence"]:
-            _validate_market_mark_row(row, symbol)
-            if row["evidence_cursor"] <= previous_evidence_cursor:
-                raise ValueError(f"Paper Exchange market mark evidence cursor is inconsistent for {symbol}")
-            previous_evidence_cursor = row["evidence_cursor"]
-            identity = (row["source_epoch"], row["source_cursor"], row["source_record_id"])
-            if identity in sampled_source_ids:
-                raise ValueError("Paper Exchange market mark history contains duplicate identities")
-            sampled_source_ids.add(identity)
-            marks.append(row)
-            cumulative_row_bytes += len(
-                json.dumps(row, separators=(",", ":"), allow_nan=False).encode()
+        symbol_mark_count = 0
+        symbol_page_count = 0
+        while True:
+            symbol_page_count += 1
+            if symbol_page_count > MARK_EVIDENCE_MAX_PAGES_PER_SYMBOL:
+                raise ValueError(f"Paper Exchange market mark snapshot is incomplete: page cap exceeded for {symbol}")
+            response = api(
+                "paper_exchange",
+                "market-mark-evidence",
+                params={"symbol": symbol, "after_cursor": cursor, "limit": MARK_EVIDENCE_PAGE_SIZE},
+                max_bytes=1_000_000,
             )
-            if len(marks) > MARK_EVIDENCE_MAX_RECORDS:
-                raise ValueError("Paper Exchange market mark history exceeded its bounded record cap")
-        if cumulative_row_bytes > MARK_EVIDENCE_MAX_BYTES:
-            raise ValueError("Paper Exchange market mark history exceeded its bounded byte cap")
+            path = save(response, "paper_exchange-market-mark-evidence-page")
+            pages.append({
+                "symbol": symbol,
+                "evidence": path,
+                "bytes": response.get("bytes"),
+                "route": response.get("route"),
+            })
+            page = response.get("body")
+            if (
+                not isinstance(page, dict)
+                or type(page.get("contract_version")) is not int
+                or page.get("contract_version") != 1
+                or type(page.get("retention_ms")) is not int
+                or page.get("retention_ms") != MARK_EVIDENCE_RETENTION_MS
+                or type(page.get("sample_interval_ms")) is not int
+                or page.get("sample_interval_ms") != MARK_EVIDENCE_SAMPLE_INTERVAL_MS
+                or type(page.get("freshness_max_age_ms")) is not int
+                or page.get("freshness_max_age_ms") != MARK_EVIDENCE_FRESHNESS_MS
+                or not isinstance(page.get("evidence"), list)
+                or len(page["evidence"]) > MARK_EVIDENCE_PAGE_SIZE
+                or not all(isinstance(row, dict) for row in page["evidence"])
+                or type(page.get("has_more")) is not bool
+            ):
+                raise ValueError(f"Paper Exchange market mark page contract is incomplete for {symbol}")
+            page_marks = page["evidence"]
+            has_more = page["has_more"]
+            next_cursor = page.get("next_cursor")
+            if has_more:
+                if (
+                    not page_marks
+                    or type(next_cursor) is not int
+                    or next_cursor != page_marks[-1].get("evidence_cursor")
+                ):
+                    raise ValueError(f"Paper Exchange market mark page cursor is incomplete for {symbol}")
+            elif next_cursor is not None:
+                raise ValueError(f"Paper Exchange market mark terminal cursor is inconsistent for {symbol}")
+
+            for row in page_marks:
+                _validate_market_mark_row(row, symbol)
+                if row["evidence_cursor"] <= previous_evidence_cursor:
+                    raise ValueError(f"Paper Exchange market mark evidence cursor is inconsistent for {symbol}")
+                previous_evidence_cursor = row["evidence_cursor"]
+                identity = (row["source_epoch"], row["source_cursor"], row["source_record_id"])
+                if identity in sampled_source_ids:
+                    raise ValueError("Paper Exchange market mark history contains duplicate identities")
+                sampled_source_ids.add(identity)
+                marks.append(row)
+                symbol_mark_count += 1
+                cumulative_row_bytes += len(
+                    json.dumps(row, separators=(",", ":"), allow_nan=False).encode()
+                )
+                if len(marks) > MARK_EVIDENCE_MAX_RECORDS:
+                    raise ValueError("Paper Exchange market mark snapshot is incomplete: bounded global record cap exceeded")
+            if symbol_mark_count > MARK_EVIDENCE_MAX_PER_SYMBOL:
+                raise ValueError(f"Paper Exchange market mark snapshot is incomplete: per-symbol record cap exceeded for {symbol}")
+            if cumulative_row_bytes > MARK_EVIDENCE_MAX_BYTES:
+                raise ValueError(f"Paper Exchange market mark snapshot is incomplete: normalized rows exceeded the {MARK_EVIDENCE_MAX_BYTES}-byte compact payload cap")
+            if not has_more:
+                break
+            if symbol_page_count >= MARK_EVIDENCE_MAX_PAGES_PER_SYMBOL:
+                raise ValueError(f"Paper Exchange market mark snapshot is incomplete: per-symbol record cap exceeded for {symbol}")
+            cursor = next_cursor
 
     body = {
         "schema_version": 1,
@@ -174,7 +207,7 @@ def collect_market_mark_history(position_intervals):
     }
     encoded = json.dumps(body, separators=(",", ":"), allow_nan=False).encode()
     if len(encoded) > MARK_EVIDENCE_MAX_BYTES:
-        raise ValueError("Paper Exchange market mark history exceeded its bounded bundle size")
+        raise ValueError(f"Paper Exchange market mark snapshot is incomplete: encoded bundle exceeded the {MARK_EVIDENCE_MAX_BYTES}-byte compact payload cap")
     aggregate = {
         "service": "paper_exchange",
         "route": "/internal/market-mark-evidence",

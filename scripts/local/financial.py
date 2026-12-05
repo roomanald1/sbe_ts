@@ -9,6 +9,14 @@ from decimal import Decimal
 from datetime import datetime, timezone
 
 from common import emit, save, now
+from financial_snapshot import (
+    MARK_EVIDENCE_FRESHNESS_MS,
+    MARK_EVIDENCE_MAX_PER_SYMBOL,
+    MARK_EVIDENCE_MAX_RECORDS,
+    MARK_EVIDENCE_MAX_SYMBOLS,
+    MARK_EVIDENCE_RETENTION_MS,
+    MARK_EVIDENCE_SAMPLE_INTERVAL_MS,
+)
 from evidence_analysis import latest, body, age
 
 ZERO = Decimal("0")
@@ -1380,11 +1388,11 @@ def reconcile_interval_position_marks(
             or market_history.get("source_system") != "paper_exchange.market_data_cache"
             or market_history.get("complete") is not True
             or type(market_history.get("retention_ms")) is not int
-            or market_history.get("retention_ms") != 1_800_000
+            or market_history.get("retention_ms") != MARK_EVIDENCE_RETENTION_MS
             or type(market_history.get("sample_interval_ms")) is not int
-            or market_history.get("sample_interval_ms") != 10_000
+            or market_history.get("sample_interval_ms") != MARK_EVIDENCE_SAMPLE_INTERVAL_MS
             or type(market_history.get("freshness_max_age_ms")) is not int
-            or market_history.get("freshness_max_age_ms") != 5_000
+            or market_history.get("freshness_max_age_ms") != MARK_EVIDENCE_FRESHNESS_MS
             or not isinstance(market_history.get("marks"), list)):
         result["status"] = "VALIDATED_PENDING_INDEPENDENT_MARK_HISTORY"
         result["blockers"].append(
@@ -1395,9 +1403,9 @@ def reconcile_interval_position_marks(
     complete_symbols = market_history.get("complete_symbols")
     if (
         not isinstance(queried_symbols, list)
-        or len(queried_symbols) > 256
+        or len(queried_symbols) > MARK_EVIDENCE_MAX_SYMBOLS
         or not isinstance(complete_symbols, list)
-        or len(market_history["marks"]) > 57_600
+        or len(market_history["marks"]) > MARK_EVIDENCE_MAX_RECORDS
     ):
         result["status"] = "MISMATCH"
         result["blockers"].append("Independent market mark history symbol or resource coverage is invalid")
@@ -1465,7 +1473,7 @@ def reconcile_interval_position_marks(
         evidence_cursors_by_symbol[symbol].add(row["evidence_cursor"])
         last_evidence_cursor_by_symbol[symbol] = row["evidence_cursor"]
         rows_per_symbol[symbol] += 1
-        if rows_per_symbol[symbol] > 450:
+        if rows_per_symbol[symbol] > MARK_EVIDENCE_MAX_PER_SYMBOL:
             result["status"] = "MISMATCH"
             result["blockers"].append("Independent market mark history exceeded its per-symbol retention bound")
             return result

@@ -2562,7 +2562,6 @@ fn project_trade_scoped_operational_position(
     bool,
     Option<f64>,
 ) {
-    const MAX_MARK_AGE_MS: u64 = 5_000;
     let position = active_trade.position;
     let identity = active_trade.identity;
     let quote = position.symbol.split_once('-').map(|(_, quote)| quote);
@@ -2578,26 +2577,9 @@ fn project_trade_scoped_operational_position(
             mark.ask
         }
     });
-    let mark_age_ms = mark.map(|mark| captured_at_ms.saturating_sub(mark.updated_at_ms));
+    let mark_age_ms = mark.and_then(|mark| executable_mark_age_ms(mark, captured_at_ms));
     let mark_is_valid = mark.zip(close_mark).is_some_and(|(mark, price)| {
-        price.is_finite()
-            && price > 0.0
-            && mark.updated_at_ms > 0
-            && mark.bid.is_some_and(|bid| bid.is_finite() && bid > 0.0)
-            && mark.ask.is_some_and(|ask| ask.is_finite() && ask > 0.0)
-            && mark.bid.zip(mark.ask).is_some_and(|(bid, ask)| ask >= bid)
-            && mark.updated_at_ms <= captured_at_ms
-            && captured_at_ms.saturating_sub(mark.updated_at_ms) <= MAX_MARK_AGE_MS
-            && mark.source_system.as_deref() == Some("paper_exchange.market_data_cache")
-            && mark
-                .source_epoch
-                .as_deref()
-                .is_some_and(|value| !value.is_empty())
-            && mark.source_cursor.is_some_and(|cursor| cursor > 0)
-            && mark
-                .source_record_id
-                .as_deref()
-                .is_some_and(|value| !value.is_empty())
+        operational_executable_mark_is_valid(mark, &position.symbol, price, captured_at_ms)
     });
     let valid_quantity = position.quantity.is_finite() && position.quantity.abs() > EPSILON;
     let entry_value_quote = (valid_quantity
@@ -2805,6 +2787,47 @@ fn project_trade_scoped_operational_position(
     )
 }
 
+const OPERATIONAL_MARK_MAX_AGE_MS: u64 = 5_000;
+
+fn executable_mark_age_ms(mark: &MarketMark, captured_at_ms: u64) -> Option<u64> {
+    (mark.updated_at_ms > 0)
+        .then(|| captured_at_ms.checked_sub(mark.updated_at_ms))
+        .flatten()
+}
+
+fn operational_executable_mark_is_valid(
+    mark: &MarketMark,
+    symbol: &str,
+    close_mark: f64,
+    captured_at_ms: u64,
+) -> bool {
+    let Some(mark_age_ms) = executable_mark_age_ms(mark, captured_at_ms) else {
+        return false;
+    };
+    let (Some(source_epoch), Some(source_cursor), Some(source_record_id)) = (
+        mark.source_epoch.as_deref(),
+        mark.source_cursor,
+        mark.source_record_id.as_deref(),
+    ) else {
+        return false;
+    };
+    let expected_record_id = format!("paper-book:v1:{source_epoch}:{symbol}:{source_cursor}");
+    close_mark.is_finite()
+        && close_mark > 0.0
+        && mark.symbol.as_deref() == Some(symbol)
+        && mark.updated_at_ms > 0
+        && mark_age_ms <= OPERATIONAL_MARK_MAX_AGE_MS
+        && mark.bid.is_some_and(|bid| bid.is_finite() && bid > 0.0)
+        && mark.ask.is_some_and(|ask| ask.is_finite() && ask > 0.0)
+        && mark.bid.zip(mark.ask).is_some_and(|(bid, ask)| ask >= bid)
+        && mark.source_system.as_deref() == Some("paper_exchange.market_data_cache")
+        && !source_epoch.is_empty()
+        && source_cursor > 0
+        && source_record_id == expected_record_id.as_str()
+        && mark.source_evidence_checked
+        && mark.source_evidence_verified
+}
+
 #[derive(Clone, Serialize)]
 struct OperationalProtectionMarker {
     barrier_id: String,
@@ -2843,10 +2866,6 @@ async fn get_operational_positions(
             "Position source must be manual or auto".into(),
         ));
     }
-    let captured_at_ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map_err(internal_error)?
-        .as_millis() as u64;
     let (summary, trades, barrier_ledger) = {
         let ledger = store.ledger.lock().await;
         (
@@ -2862,6 +2881,13 @@ async fn get_operational_positions(
         get_usd_rates().await.ok().map(|response| response.0)
     };
     let marks = store.market_marks_snapshot();
+    // Mark the snapshot cut after cloning the mark map. A source quote captured
+    // during earlier async work may otherwise appear future-dated relative to
+    // the response's own captured_at_ms and be incorrectly rejected.
+    let captured_at_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_err(internal_error)?
+        .as_millis() as u64;
     let active_symbols = summary
         .positions
         .iter()
@@ -2895,7 +2921,6 @@ async fn get_operational_positions(
     )
     .await;
     let positions: Vec<OperationalPositionResponse> = summary.positions.into_iter().filter(|position| position.quantity.abs() > EPSILON).map(|position| {
-        const MAX_MARK_AGE_MS: u64 = 5_000;
         let mut reasons = Vec::new();
         let parsed_symbol = position.symbol.split_once('-');
         let quote = parsed_symbol.map(|(_, quote)| quote.to_owned());
@@ -2906,18 +2931,9 @@ async fn get_operational_positions(
         let mark = marks.get(&position.symbol);
         let close_side = if position.quantity > 0.0 { "bid" } else { "ask" };
         let close_mark = mark.and_then(|mark| if position.quantity > 0.0 { mark.bid } else { mark.ask });
-        let mark_age_ms = mark.map(|mark| captured_at_ms.saturating_sub(mark.updated_at_ms));
+        let mark_age_ms = mark.and_then(|mark| executable_mark_age_ms(mark, captured_at_ms));
         let mark_is_valid = mark.zip(close_mark).is_some_and(|(mark, price)| {
-            price.is_finite() && price > 0.0 && mark.updated_at_ms > 0
-                && mark.bid.is_some_and(|bid| bid.is_finite() && bid > 0.0)
-                && mark.ask.is_some_and(|ask| ask.is_finite() && ask > 0.0)
-                && mark.bid.zip(mark.ask).is_some_and(|(bid, ask)| ask >= bid)
-                && mark.updated_at_ms <= captured_at_ms
-                && captured_at_ms.saturating_sub(mark.updated_at_ms) <= MAX_MARK_AGE_MS
-                && mark.source_system.as_deref() == Some("paper_exchange.market_data_cache")
-                && mark.source_epoch.as_deref().is_some_and(|value| !value.is_empty())
-                && mark.source_cursor.is_some_and(|cursor| cursor > 0)
-                && mark.source_record_id.as_deref().is_some_and(|value| !value.is_empty())
+            operational_executable_mark_is_valid(mark, &position.symbol, price, captured_at_ms)
         });
         if !valid_quantity { reasons.push("position_quantity_invalid_or_flat"); }
         if entry_value_quote.is_none() { reasons.push("entry_value_unavailable"); }
@@ -4676,9 +4692,9 @@ mod financial_snapshot_tests {
                 source_system: Some("paper_exchange.market_data_cache".into()),
                 source_epoch: Some("pex-epoch".into()),
                 source_cursor: Some(9),
-                source_record_id: Some("pex-mark:9".into()),
-                source_evidence_checked: false,
-                source_evidence_verified: false,
+                source_record_id: Some("paper-book:v1:pex-epoch:BTC-USD:9".into()),
+                source_evidence_checked: true,
+                source_evidence_verified: true,
             },
         );
         let response = get_operational_positions(
@@ -4690,6 +4706,7 @@ mod financial_snapshot_tests {
         .await
         .unwrap()
         .0;
+        assert!(response.captured_at_ms >= mark_time);
         assert_eq!(response.schema_version, 1);
         assert_eq!(response.positions.len(), 1);
         assert_eq!(response.trade_positions.len(), 1);
@@ -4712,6 +4729,8 @@ mod financial_snapshot_tests {
         assert!(position_json.get("net_unrealized_usd").is_some());
         assert_eq!(position.executable_close_side.as_deref(), Some("bid"));
         assert_eq!(position.executable_mark, Some(104.0));
+        assert_eq!(position.mark_updated_at_ms, Some(mark_time));
+        assert!(position.mark_age_ms.is_some_and(|age| age <= 5_000));
         assert_eq!(position.entry_value_quote, Some(200.0));
         assert_eq!(position.gross_unrealized_quote, Some(8.0));
         assert_eq!(position.net_unrealized_quote, None);
@@ -4723,7 +4742,7 @@ mod financial_snapshot_tests {
         );
         assert_eq!(
             position.mark_source_record_id.as_deref(),
-            Some("pex-mark:9")
+            Some("paper-book:v1:pex-epoch:BTC-USD:9")
         );
         assert_eq!(position.canonical_trade_ids, vec!["trade-1"]);
         assert_eq!(position.protection_status, "unknown_no_exact_barrier_link");
@@ -4769,9 +4788,9 @@ mod financial_snapshot_tests {
                 source_system: Some("paper_exchange.market_data_cache".into()),
                 source_epoch: Some("pex-epoch".into()),
                 source_cursor: Some(10),
-                source_record_id: Some("pex-mark:10".into()),
-                source_evidence_checked: false,
-                source_evidence_verified: false,
+                source_record_id: Some("paper-book:v1:pex-epoch:BTC-USD:10".into()),
+                source_evidence_checked: true,
+                source_evidence_verified: true,
             },
         );
         let short_response = get_operational_positions(
@@ -4803,8 +4822,49 @@ mod financial_snapshot_tests {
             short_response.trade_positions[0]
                 .mark_source_record_id
                 .as_deref(),
-            Some("pex-mark:10")
+            Some("paper-book:v1:pex-epoch:BTC-USD:10")
         );
+    }
+
+    #[test]
+    fn operational_executable_mark_requires_exact_verified_source_and_ordered_fresh_timestamp() {
+        let mut mark = MarketMark {
+            symbol: Some("BTC-USD".to_owned()),
+            bid: Some(99.0),
+            ask: Some(100.0),
+            mid: Some(99.5),
+            worst_ask: None,
+            updated_at_ms: 1_000,
+            source_system: Some("paper_exchange.market_data_cache".to_owned()),
+            source_epoch: Some("epoch-1".to_owned()),
+            source_cursor: Some(7),
+            source_record_id: Some("paper-book:v1:epoch-1:BTC-USD:7".to_owned()),
+            source_evidence_checked: true,
+            source_evidence_verified: true,
+        };
+
+        assert!(operational_executable_mark_is_valid(
+            &mark, "BTC-USD", 99.0, 6_000
+        ));
+        assert!(!operational_executable_mark_is_valid(
+            &mark, "BTC-USD", 99.0, 6_001
+        ));
+        assert!(!operational_executable_mark_is_valid(
+            &mark, "BTC-USD", 99.0, 999
+        ));
+        assert!(!operational_executable_mark_is_valid(
+            &mark, "ETH-USD", 99.0, 6_000
+        ));
+
+        mark.source_evidence_verified = false;
+        assert!(!operational_executable_mark_is_valid(
+            &mark, "BTC-USD", 99.0, 6_000
+        ));
+        mark.source_evidence_verified = true;
+        mark.source_record_id = Some("unrelated-record".to_owned());
+        assert!(!operational_executable_mark_is_valid(
+            &mark, "BTC-USD", 99.0, 6_000
+        ));
     }
 
     fn complete_lifecycle_link() -> CanonicalLifecycleLink {

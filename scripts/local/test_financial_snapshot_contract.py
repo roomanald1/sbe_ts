@@ -1,5 +1,6 @@
 import unittest
 import copy
+import financial
 import hashlib
 import json
 import subprocess
@@ -23,8 +24,12 @@ from financial import (
     validate_pm_durable_ledger_epoch,
 )
 from financial_snapshot import (
+    MARK_EVIDENCE_FRESHNESS_MS,
+    MARK_EVIDENCE_MAX_BYTES,
     MARK_EVIDENCE_MAX_PER_SYMBOL,
+    MARK_EVIDENCE_MAX_PAGES_PER_SYMBOL,
     MARK_EVIDENCE_MAX_RECORDS,
+    MARK_EVIDENCE_PAGE_SIZE,
     MARK_EVIDENCE_RETENTION_MS,
     MARK_EVIDENCE_SAMPLE_INTERVAL_MS,
     collect_market_mark_history,
@@ -38,9 +43,16 @@ from common import api as diagnostic_api
 class FinancialSnapshotContractTests(unittest.TestCase):
     def test_market_mark_history_sampling_and_retention_bounds_match_contract(self):
         self.assertEqual(MARK_EVIDENCE_RETENTION_MS, 30 * 60 * 1_000)
-        self.assertEqual(MARK_EVIDENCE_SAMPLE_INTERVAL_MS, 10_000)
-        self.assertEqual(MARK_EVIDENCE_MAX_PER_SYMBOL, 180)
-        self.assertEqual(MARK_EVIDENCE_MAX_RECORDS, 128 * 180)
+        self.assertEqual(MARK_EVIDENCE_SAMPLE_INTERVAL_MS, 1_000)
+        self.assertEqual(MARK_EVIDENCE_FRESHNESS_MS, 5_000)
+        self.assertEqual(MARK_EVIDENCE_MAX_PER_SYMBOL, 1_800)
+        self.assertEqual(MARK_EVIDENCE_MAX_RECORDS, 128 * 1_800)
+        self.assertEqual(MARK_EVIDENCE_PAGE_SIZE, 500)
+        self.assertEqual(MARK_EVIDENCE_MAX_PAGES_PER_SYMBOL, 4)
+        self.assertEqual(MARK_EVIDENCE_MAX_BYTES, 16_000_000)
+        self.assertEqual(financial.MARK_EVIDENCE_SAMPLE_INTERVAL_MS, MARK_EVIDENCE_SAMPLE_INTERVAL_MS)
+        self.assertEqual(financial.MARK_EVIDENCE_MAX_PER_SYMBOL, MARK_EVIDENCE_MAX_PER_SYMBOL)
+        self.assertEqual(financial.MARK_EVIDENCE_MAX_RECORDS, MARK_EVIDENCE_MAX_RECORDS)
 
     def test_diagnostic_allowlist_permits_only_bounded_paper_market_marks(self):
         params = {"symbol": "BTC-USDT", "after_cursor": 0, "limit": 500}
@@ -1242,7 +1254,7 @@ class FinancialSnapshotContractTests(unittest.TestCase):
             "has_more": False,
             "contract_version": 1,
             "retention_ms": 1_800_000,
-            "sample_interval_ms": 10_000,
+            "sample_interval_ms": 1_000,
             "freshness_max_age_ms": 5_000,
         }
         response = {
@@ -1268,6 +1280,112 @@ class FinancialSnapshotContractTests(unittest.TestCase):
         self.assertEqual(collected["body"]["marks"], [mark])
         self.assertEqual(collected["body"]["page_evidence"][0]["evidence"], "/tmp/mark-page.json")
 
+    def test_market_mark_history_collector_follows_bounded_cursor_pages(self):
+        epoch = "paper-exchange-market-data:v1:1:2"
+
+        def mark(cursor):
+            return {
+                "evidence_cursor": cursor + 1,
+                "symbol": "BTC-USDT",
+                "quote_timestamp_ms": cursor * 1_000,
+                "bid": 99.0 + cursor,
+                "ask": 100.0 + cursor,
+                "source_epoch": epoch,
+                "source_cursor": cursor,
+                "source_record_id": f"paper-book:v1:{epoch}:BTC-USDT:{cursor}",
+            }
+
+        contract = {
+            "contract_version": 1,
+            "retention_ms": 1_800_000,
+            "sample_interval_ms": 1_000,
+            "freshness_max_age_ms": 5_000,
+        }
+        first = mark(7)
+        second = mark(8)
+        responses = [
+            {
+                "body": {
+                    **contract,
+                    "evidence": [first],
+                    "next_cursor": 8,
+                    "has_more": True,
+                },
+                "bytes": 100,
+                "route": "/internal/market-mark-evidence",
+            },
+            {
+                "body": {
+                    **contract,
+                    "evidence": [second],
+                    "next_cursor": None,
+                    "has_more": False,
+                },
+                "bytes": 100,
+                "route": "/internal/market-mark-evidence",
+            },
+        ]
+        with patch("financial_snapshot.MARK_EVIDENCE_PAGE_SIZE", 1), \
+                patch("financial_snapshot.api", side_effect=responses) as api_mock, \
+                patch("financial_snapshot.save", side_effect=[
+                    "/tmp/mark-page-1.json", "/tmp/mark-page-2.json", "/tmp/mark-bundle.json",
+                ]), \
+                patch("financial_snapshot.Path.stat", return_value=SimpleNamespace(st_size=1)):
+            collected = collect_market_mark_history([{
+                "position_valuations": [{"symbol": "BTC-USDT"}],
+            }])
+
+        self.assertEqual(
+            [call.kwargs["params"] for call in api_mock.call_args_list],
+            [
+                {"symbol": "BTC-USDT", "after_cursor": 0, "limit": 1},
+                {"symbol": "BTC-USDT", "after_cursor": 8, "limit": 1},
+            ],
+        )
+        self.assertEqual(collected["body"]["marks"], [first, second])
+        self.assertEqual(len(collected["page_evidence"]), 2)
+
+    def test_market_mark_history_collector_fails_closed_at_compact_payload_cap(self):
+        mark = {
+            "evidence_cursor": 8,
+            "symbol": "BTC-USDT",
+            "quote_timestamp_ms": 1_000,
+            "bid": 99.0,
+            "ask": 100.0,
+            "source_epoch": "paper-exchange-market-data:v1:1:2",
+            "source_cursor": 7,
+            "source_record_id": "paper-book:v1:paper-exchange-market-data:v1:1:2:BTC-USDT:7",
+        }
+        response = {
+            "body": {
+                "evidence": [mark],
+                "next_cursor": None,
+                "has_more": False,
+                "contract_version": 1,
+                "retention_ms": 1_800_000,
+                "sample_interval_ms": 1_000,
+                "freshness_max_age_ms": 5_000,
+            },
+            "bytes": 100,
+            "route": "/internal/market-mark-evidence",
+        }
+        intervals = [{"position_valuations": [{"symbol": "BTC-USDT"}]}]
+        with patch("financial_snapshot.MARK_EVIDENCE_MAX_BYTES", 1), \
+                patch("financial_snapshot.api", return_value=response), \
+                patch("financial_snapshot.save", return_value="/tmp/mark-page.json"):
+            with self.assertRaisesRegex(ValueError, "snapshot is incomplete.*compact payload cap"):
+                collect_market_mark_history(intervals)
+
+        row_bytes = len(json.dumps(mark, separators=(",", ":"), allow_nan=False).encode())
+        with patch("financial_snapshot.MARK_EVIDENCE_MAX_BYTES", row_bytes + 1), \
+                patch("financial_snapshot.api", return_value=response), \
+                patch("financial_snapshot.save", side_effect=[
+                    "/tmp/mark-page.json", "/tmp/mark-bundle.json",
+                ]), \
+                patch("financial_snapshot.Path.stat", return_value=SimpleNamespace(st_size=1)):
+            with self.assertRaisesRegex(ValueError, "snapshot is incomplete.*encoded bundle"):
+                collect_market_mark_history(intervals)
+
     def test_market_mark_history_collector_fails_closed_on_page_or_identity_gap(self):
         mark = {
             "evidence_cursor": 8,
@@ -1282,7 +1400,7 @@ class FinancialSnapshotContractTests(unittest.TestCase):
         page = {
             "evidence": [mark], "next_cursor": 8, "has_more": True,
             "contract_version": 1, "retention_ms": 1_800_000,
-            "sample_interval_ms": 10_000, "freshness_max_age_ms": 5_000,
+            "sample_interval_ms": 1_000, "freshness_max_age_ms": 5_000,
         }
         response = {"body": page, "bytes": 10, "route": "/internal/market-mark-evidence"}
         with patch("financial_snapshot.api", return_value=response), \
@@ -2152,7 +2270,7 @@ class FinancialSnapshotContractTests(unittest.TestCase):
                 "source_system": "paper_exchange.market_data_cache",
                 "complete": True,
                 "retention_ms": 1_800_000,
-                "sample_interval_ms": 10_000,
+                "sample_interval_ms": 1_000,
                 "freshness_max_age_ms": 5_000,
                 "queried_symbols": ["BTC-USDT", "ETH-USDT"],
                 "complete_symbols": ["BTC-USDT", "ETH-USDT"],
@@ -2177,6 +2295,34 @@ class FinancialSnapshotContractTests(unittest.TestCase):
         reconciled = reconcile_interval_position_marks([row], independent)
         self.assertEqual(reconciled["status"], "RECONCILED")
         self.assertTrue(reconciled["independent_market_mark_history_reconciled"])
+
+        legacy_cadence = copy.deepcopy(independent)
+        legacy_cadence["market_mark_history"]["sample_interval_ms"] = 10_000
+        rejected = reconcile_interval_position_marks([row], legacy_cadence)
+        self.assertEqual(rejected["status"], "VALIDATED_PENDING_INDEPENDENT_MARK_HISTORY")
+        self.assertIn("history is unavailable or incomplete", rejected["blockers"][0])
+
+        extra_btc_mark = {
+            "evidence_cursor": 12,
+            "symbol": "BTC-USDT",
+            "source_epoch": "book-epoch-1",
+            "source_cursor": 8,
+            "source_record_id": "paper-book:v1:book-epoch-1:BTC-USDT:8",
+            "quote_timestamp_ms": 9_600,
+            "bid": 99.0,
+            "ask": 100.0,
+        }
+        too_many_for_symbol = copy.deepcopy(independent)
+        too_many_for_symbol["market_mark_history"]["marks"].append(extra_btc_mark)
+        with patch("financial.MARK_EVIDENCE_MAX_PER_SYMBOL", 1):
+            rejected = reconcile_interval_position_marks([row], too_many_for_symbol)
+        self.assertEqual(rejected["status"], "MISMATCH")
+        self.assertIn("per-symbol retention bound", rejected["blockers"][0])
+
+        with patch("financial.MARK_EVIDENCE_MAX_RECORDS", 1):
+            rejected = reconcile_interval_position_marks([row], independent)
+        self.assertEqual(rejected["status"], "MISMATCH")
+        self.assertIn("resource coverage", rejected["blockers"][0])
 
         stale = copy.deepcopy(row)
         stale["position_valuations"][0]["mark_updated_at_utc_ms"] = 4_999
@@ -2450,7 +2596,7 @@ class FinancialSnapshotContractTests(unittest.TestCase):
                         "source_system": "paper_exchange.market_data_cache",
                         "complete": True,
                         "retention_ms": 1_800_000,
-                        "sample_interval_ms": 10_000,
+                        "sample_interval_ms": 1_000,
                         "freshness_max_age_ms": 5_000,
                         "queried_symbols": [],
                         "complete_symbols": [],
