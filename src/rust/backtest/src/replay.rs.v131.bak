@@ -1,0 +1,333 @@
+use anyhow::{ensure, Result};
+use insights::market_structure::{
+    Availability, Candle, Config, MarketStructureModel,
+};
+use serde_json::{json, Value};
+use std::collections::{BTreeMap, HashSet};
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+use std::time::Instant;
+
+const WARMUP_BARS: usize = 200;
+const RESEARCH_START_MS: u64 = 1546300800000;
+
+const GROUPS: [&str; 8] = [
+    "candle_reversals",
+    "continuations",
+    "swing_failures",
+    "reversal_123",
+    "reversal_3drive",
+    "reversal_qm",
+    "class_cup",
+    "classical_reversals",
+];
+
+#[derive(Default)]
+struct Counts {
+    matches: u64,
+    unique: u64,
+    duplicates: u64,
+    bullish: u64,
+    bearish: u64,
+    unavailable: u64,
+    rejected: u64,
+}
+
+fn assessments<'a>(
+    snapshot: &'a Value,
+    group: &str,
+) -> Vec<&'a Value> {
+    match snapshot.get(group) {
+        Some(Value::Array(items)) => items.iter().collect(),
+        Some(value @ Value::Object(_)) => vec![value],
+        _ => Vec::new(),
+    }
+}
+
+fn event_anchor(
+    assessment: &Value,
+    group: &str,
+) -> Option<u64> {
+    // Structural occurrences should retain their original identity.
+    // Simple candle patterns use their observation timestamp.
+    let fields: &[&str] = match group {
+        "candle_reversals" => &["observed_at_ms"],
+        "continuations" => &[
+            "retest_at_ms",
+            "breakout_at_ms",
+            "observed_at_ms",
+        ],
+        _ => &[
+            "occurred_at_ms",
+            "confirmed_at_ms",
+            "detected_at_ms",
+        ],
+    };
+
+    fields.iter()
+        .find_map(|field| assessment[*field].as_u64())
+}
+
+pub fn run(
+    bars: &[Candle],
+    timeframe: &str,
+    interval: u64,
+    output: &Path,
+) -> Result<()> {
+    let started = Instant::now();
+
+    let config = Config {
+        interval_ms: interval,
+        source_timeframe_ms: interval,
+        stale_after_ms: interval * 3,
+        ..Config::default()
+    };
+
+    let mut model = MarketStructureModel::new(config.clone());
+
+    let mut writer = BufWriter::new(File::create(output)?);
+    let mut counts: BTreeMap<String, Counts> = BTreeMap::new();
+    let mut seen = HashSet::new();
+
+    let mut previous_open = None;
+    let mut segment = 0_u64;
+    let mut segment_bars = 0_usize;
+    let mut eligible_bars = 0_u64;
+    let mut resets = 0_u64;
+    let mut exported = 0_u64;
+
+    println!("\nReplaying {timeframe}: {} candles", bars.len());
+
+    for (index, candle) in bars.iter().enumerate() {
+        if let Some(previous) = previous_open {
+            if candle.open_time_ms != previous + interval {
+                model = MarketStructureModel::new(config.clone());
+                segment += 1;
+                segment_bars = 0;
+                resets += 1;
+                seen.clear();
+            }
+        }
+
+        previous_open = Some(candle.open_time_ms);
+        segment_bars += 1;
+
+        let availability = model.update(*candle);
+
+        ensure!(
+            !matches!(
+                availability,
+                Availability::InvalidInput | Availability::OutOfOrder
+            ),
+            "Model rejected candle at {}: {:?}",
+            candle.open_time_ms,
+            availability
+        );
+
+        if index > 0 && index % 10_000 == 0 {
+            let elapsed = started.elapsed().as_secs_f64();
+
+            println!(
+                "  {}/{} bars | {} events | {:.0} bars/s",
+                index,
+                bars.len(),
+                exported,
+                index as f64 / elapsed
+            );
+        }
+
+        if segment_bars < WARMUP_BARS
+            || candle.close_time_ms < RESEARCH_START_MS
+            || availability != Availability::Available
+        {
+            continue;
+        }
+
+        eligible_bars += 1;
+
+        let snapshot = model.snapshot_at(candle.close_time_ms);
+
+        ensure!(
+            snapshot.status.observed_at_ms
+                == Some(candle.close_time_ms),
+            "Unexpected snapshot observation timestamp"
+        );
+
+        let snapshot = serde_json::to_value(snapshot)?;
+
+        for group in GROUPS {
+            for assessment in assessments(&snapshot, group) {
+                let Some(detector) =
+                    assessment["detector_id"].as_str()
+                else {
+                    continue;
+                };
+
+                let stats = counts.entry(detector.to_owned())
+                    .or_default();
+
+                let result = &assessment["result"];
+                let lifecycle = &assessment["lifecycle"];
+
+                if result.get("Unavailable").is_some()
+                    || lifecycle.get("Unavailable").is_some()
+                {
+                    stats.unavailable += 1;
+                    continue;
+                }
+
+                let matched =
+                    result.as_str() == Some("Match")
+                    || lifecycle.as_str() == Some("Confirmed");
+
+                if !matched {
+                    continue;
+                }
+
+                stats.matches += 1;
+
+                if let Some(state) =
+                    assessment["lifecycle_state"].as_str()
+                {
+                    if state != "Confirmed" {
+                        stats.rejected += 1;
+                        continue;
+                    }
+                }
+
+                let direction = assessment["direction"]
+                    .as_str()
+                    .unwrap_or_else(|| {
+                        if group == "class_cup" {
+                            "Bullish"
+                        } else {
+                            "Unknown"
+                        }
+                    });
+
+                if direction != "Bullish"
+                    && direction != "Bearish"
+                {
+                    stats.rejected += 1;
+                    continue;
+                }
+
+                let now = candle.close_time_ms;
+
+                let future_timestamp = [
+                    "observed_at_ms",
+                    "occurred_at_ms",
+                    "detected_at_ms",
+                    "confirmed_at_ms",
+                    "breakout_at_ms",
+                    "retest_at_ms",
+                ].iter().any(|field| {
+                    assessment[*field].as_u64()
+                        .is_some_and(|time| time > now)
+                });
+
+                ensure!(
+                    !future_timestamp,
+                    "Future timestamp in {detector} at {now}"
+                );
+
+                if assessment["invalidated_at_ms"].as_u64()
+                    .is_some_and(|time| time <= now)
+                    || assessment["expired_at_ms"].as_u64()
+                        .is_some_and(|time| time <= now)
+                    || assessment["expiry_at_ms"].as_u64()
+                        .is_some_and(|time| time <= now)
+                {
+                    stats.rejected += 1;
+                    continue;
+                }
+
+                let Some(anchor) =
+                    event_anchor(assessment, group)
+                else {
+                    stats.rejected += 1;
+                    continue;
+                };
+
+                let key = format!(
+                    "{segment}:{detector}:{direction}:{anchor}"
+                );
+
+                if !seen.insert(key.clone()) {
+                    stats.duplicates += 1;
+                    continue;
+                }
+
+                stats.unique += 1;
+
+                if direction == "Bullish" {
+                    stats.bullish += 1;
+                } else {
+                    stats.bearish += 1;
+                }
+
+                let event = json!({
+                    "event_id": format!("{timeframe}:{key}"),
+                    "symbol": "BTCUSDT",
+                    "timeframe": timeframe,
+                    "interval_ms": interval,
+                    "segment": segment,
+                    "detector_id": detector,
+                    "group": group,
+                    "direction": direction,
+                    "anchor_ms": anchor,
+                    "decision_time_ms": now + 1,
+                    "decision_close": candle.close,
+                    "decision_volume": candle.volume,
+                    "assessment": assessment,
+                });
+
+                serde_json::to_writer(&mut writer, &event)?;
+                writer.write_all(b"\n")?;
+
+                exported += 1;
+            }
+        }
+    }
+
+    writer.flush()?;
+
+    let eligible_days =
+        eligible_bars as f64 * interval as f64 / 86_400_000.0;
+
+    println!("\nTimeframe: {timeframe}");
+    println!("Gap resets: {resets}");
+    println!("Eligible bars: {eligible_bars}");
+    println!("Eligible days: {eligible_days:.2}");
+    println!("Unique events: {exported}");
+
+    println!(
+        "\n{:<38} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9}",
+        "Detector",
+        "Unique",
+        "Bullish",
+        "Bearish",
+        "Repeated",
+        "Rejected",
+        "Per day"
+    );
+
+    for (detector, stats) in &counts {
+        println!(
+            "{:<38} {:>9} {:>9} {:>9} {:>9} {:>9} {:>9.3}",
+            detector,
+            stats.unique,
+            stats.bullish,
+            stats.bearish,
+            stats.duplicates,
+            stats.rejected,
+            stats.unique as f64 / eligible_days.max(0.0001)
+        );
+    }
+
+    println!("\nElapsed: {:.2}s", started.elapsed().as_secs_f64());
+    println!("Output: {}", output.display());
+
+    Ok(())
+}

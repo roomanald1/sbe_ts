@@ -4,12 +4,13 @@ async fn run_hedge_evaluation(state: &AutoTraderState) -> Result<(), (StatusCode
 }
 
 async fn fresh_subscribed_market_book(
+    state: &AutoTraderState,
     symbol: &str,
 ) -> Option<serde_json::Value> {
     // The GET handler ensures the subscription itself, so a separate POST here
     // only adds a network round trip before the first book poll.
     for _ in 0..4 {
-        if let Ok(market) = crate::service_rpc::execution_get(&format!(
+        if let Ok(market) = state.paper_exchange_get(&format!(
             "/internal/market-book?symbol={symbol}"
         )).await
         {

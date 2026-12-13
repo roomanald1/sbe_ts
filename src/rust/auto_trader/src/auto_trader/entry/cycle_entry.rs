@@ -498,7 +498,7 @@ async fn submit_cycle_signal(
         mid,
         market_cache_lookup_ms,
         market_http_fetch_ms,
-    } = match load_signal_market_snapshot(dashboard, now, signal, false).await {
+    } = match load_signal_market_snapshot(state, dashboard, now, signal, false).await {
         Ok(snapshot) => snapshot,
         Err(result) => return Ok(result),
     };
@@ -781,6 +781,7 @@ fn daily_strategy_candidates<'a>(signals: &[&'a Signal], settings: &Settings) ->
 }
 
 async fn prefetch_daily_candidate_market_books(
+    state: &AutoTraderState,
     dashboard: &Dashboard,
     candidates: &[&Signal],
     now: u64,
@@ -810,8 +811,9 @@ async fn prefetch_daily_candidate_market_books(
     // candidate behind it.
     let mut tasks = JoinSet::new();
     for symbol in stale_symbols {
+        let state = state.clone();
         tasks.spawn(async move {
-            let market = fresh_subscribed_market_book(&symbol).await;
+            let market = fresh_subscribed_market_book(&state, &symbol).await;
             (symbol, market)
         });
     }
@@ -2069,7 +2071,7 @@ async fn run_cycle_inner(
             daily_batch_result = Some(skipped(&reason));
         } else {
             let candidate_dashboard =
-                prefetch_daily_candidate_market_books(&dashboard, &candidates, now).await;
+                prefetch_daily_candidate_market_books(state, &dashboard, &candidates, now).await;
             let mut submitted = 0;
             let mut last_order = None;
             let mut details = Vec::new();

@@ -1059,6 +1059,10 @@ struct PositionEntryFillLink {
     /// Authoritative Position Management fill timestamp; absent on legacy rows.
     #[serde(default)]
     timestamp_ms: Option<u64>,
+    /// Paper Exchange's authoritative source-recorded execution timestamp,
+    /// distinct from PM's handler/bookkeeping timestamp.
+    #[serde(default)]
+    paper_exchange_recorded_at_utc_ms: Option<u64>,
     /// Point-in-time PM execution-quality reference captured with this fill.
     #[serde(default)]
     decision_timestamp_ms: Option<u64>,
@@ -1109,6 +1113,10 @@ struct PositionEntryFillLink {
     /// after-cost quote-currency conversion checks.
     #[serde(default)]
     paper_exchange_fx_evidence: Option<serde_json::Value>,
+    /// Exact PM same-fill action cashflow FX snapshot, independently retained
+    /// from the Paper Exchange settlement receipt.
+    #[serde(default)]
+    action_fill_cashflow_evidence: Option<serde_json::Value>,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct TradePriceSample {

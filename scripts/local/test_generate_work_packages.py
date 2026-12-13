@@ -14,6 +14,11 @@ SPEC = importlib.util.spec_from_file_location(
 )
 GENERATOR = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(GENERATOR)
+VERIFY_SPEC = importlib.util.spec_from_file_location(
+    "bundle_verify", HERE / "bundle_verify.py"
+)
+VERIFY = importlib.util.module_from_spec(VERIFY_SPEC)
+VERIFY_SPEC.loader.exec_module(VERIFY)
 
 
 class WorkPackagePlanTests(unittest.TestCase):
@@ -40,6 +45,25 @@ class WorkPackagePlanTests(unittest.TestCase):
             self.assertIn(
                 "Acceptance", (bundle / "WP01" / "requirements.md").read_text()
             )
+
+    def test_verifier_counts_checked_and_unchecked_objectives(self):
+        headings = [
+            f"## {number}. [{ 'x' if number in (1, 3, 4) else ' ' }] Objective"
+            for number in range(1, 13)
+        ]
+        self.assertEqual(
+            VERIFY.objective_numbers("\n".join(headings)), list(range(1, 13))
+        )
+
+    def test_verifier_objective_sequence_detects_missing_or_duplicate_numbers(self):
+        self.assertNotEqual(
+            VERIFY.objective_numbers("## 1. [x] One\n## 3. [ ] Three"),
+            list(range(1, 13)),
+        )
+        self.assertNotEqual(
+            VERIFY.objective_numbers("## 1. [x] One\n## 1. [ ] Duplicate"),
+            list(range(1, 13)),
+        )
 
 
 if __name__ == "__main__":

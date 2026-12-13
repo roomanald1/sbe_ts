@@ -383,14 +383,19 @@ impl MarketData {
                                                     .await;
                                             }
                                         }
-                                        if !source_evidence_persisted {
-                                            clear_book_source_identity(&mut book);
-                                        }
                                         data.books
                                             .write()
                                             .unwrap_or_else(|p| p.into_inner())
                                             .insert(symbol.clone(), Arc::new(book.clone()));
-                                        data.publish_executable_mark(&symbol, &book);
+                                        let mut executable_mark = book.clone();
+                                        if !source_evidence_persisted {
+                                            // The live book's FeedHandlers identity remains valid
+                                            // for executable decisions even between durable mark
+                                            // samples. Keep mark-stream evidence fail-closed until
+                                            // its independent durable mark record is written.
+                                            clear_book_source_identity(&mut executable_mark);
+                                        }
+                                        data.publish_executable_mark(&symbol, &executable_mark);
                                         subscription
                                             .0
                                             .store(SUBSCRIPTION_ACTIVE, Ordering::Release);
@@ -1818,6 +1823,66 @@ mod tests {
             std::process::id(),
             now_ms().unwrap_or_default()
         ))
+    }
+
+    #[tokio::test]
+    async fn fresh_market_book_keeps_feed_identity_between_durable_mark_samples() {
+        let data = Arc::new(empty_data());
+        let subscription = Arc::new(BookSubscriptionState::new());
+        subscription.0.store(SUBSCRIPTION_ACTIVE, Ordering::Release);
+        data.subscriptions
+            .lock()
+            .await
+            .insert("BTC-USDT".to_owned(), subscription);
+        let timestamp_ms = now_ms().unwrap();
+        let mut book = BookSnapshot {
+            bids: vec![BookLevel {
+                price: 99.99,
+                size: 4.0,
+            }],
+            asks: vec![BookLevel {
+                price: 100.01,
+                size: 5.0,
+            }],
+            updated_at_ms: timestamp_ms,
+            source_epoch: None,
+            source_cursor: None,
+            source_record_id: None,
+        };
+        attach_book_source_identity(&mut book, "BTC-USDT", data.source_epoch.as_deref(), 17);
+        data.books
+            .write()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .insert("BTC-USDT".to_owned(), Arc::new(book));
+
+        let Json(market_book) = get_market_book(
+            State(Arc::clone(&data)),
+            Query(SymbolQuery {
+                symbol: "BTC-USDT".to_owned(),
+            }),
+        )
+        .await
+        .expect("fresh executable book is available without a new durable mark sample");
+        assert_eq!(
+            market_book.source_epoch.as_deref(),
+            data.source_epoch.as_deref()
+        );
+        assert_eq!(market_book.source_cursor, Some(17));
+        assert_eq!(
+            market_book.source_record_id.as_deref(),
+            Some("paper-book:v1:paper-exchange-market-data:v1:test:BTC-USDT:17")
+        );
+        assert!(data.latest_executable_book("BTC-USDT").await.is_none());
+        let unavailable_mark = get_market_mark(
+            State(data),
+            Query(SymbolQuery {
+                symbol: "BTC-USDT".to_owned(),
+            }),
+        )
+        .await
+        .err()
+        .expect("durable market-mark is unavailable until independently persisted");
+        assert_eq!(unavailable_mark.0, StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[cfg(feature = "test-support")]

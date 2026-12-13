@@ -1,0 +1,210 @@
+use anyhow::{ensure, Context, Result};
+use insights::market_structure::Candle;
+use std::path::Path;
+
+pub const BASE_MS: u64 = 900_000;
+
+pub const TIMEFRAMES: [(&str, u64); 7] = [
+    ("15m", 900_000),
+    ("30m", 1_800_000),
+    ("1h", 3_600_000),
+    ("2h", 7_200_000),
+    ("4h", 14_400_000),
+    ("12h", 43_200_000),
+    ("1d", 86_400_000),
+];
+
+pub fn load(path: &Path) -> Result<Vec<Candle>> {
+    let mut reader = csv::Reader::from_path(path)?;
+    let mut candles: Vec<Candle> = Vec::new();
+
+    for (index, record) in reader.records().enumerate() {
+        let row = record?;
+        let line = index + 2;
+
+        ensure!(row.len() == 6, "Invalid CSV row {line}");
+
+        let timestamp: u64 = row[0].parse()
+            .with_context(|| format!("Timestamp at row {line}"))?;
+
+        let mut values = [0.0_f64; 5];
+
+        for i in 0..5 {
+            values[i] = row[i + 1].parse()
+                .with_context(|| format!("Value at row {line}"))?;
+        }
+
+        let [open, high, low, close, volume] = values;
+
+        ensure!(
+            values.iter().all(|v| v.is_finite()),
+            "Non-finite value at row {line}"
+        );
+
+        ensure!(
+            low > 0.0
+                && high >= open.max(close)
+                && low <= open.min(close)
+                && high >= low
+                && volume >= 0.0,
+            "Invalid OHLCV at row {line}"
+        );
+
+        ensure!(
+            timestamp % BASE_MS == 0,
+            "Misaligned timestamp at row {line}"
+        );
+
+        if let Some(previous) = candles.last() {
+            ensure!(
+                timestamp > previous.open_time_ms,
+                "Duplicate or out-of-order candle at row {line}"
+            );
+        }
+
+        candles.push(Candle {
+            open_time_ms: timestamp,
+            close_time_ms: timestamp + BASE_MS - 1,
+            open,
+            high,
+            low,
+            close,
+            volume,
+            signed_flow: None,
+            closed: true,
+        });
+    }
+
+    ensure!(!candles.is_empty(), "Empty candle dataset");
+
+    Ok(candles)
+}
+
+pub fn aggregate(
+    source: &[Candle],
+    interval: u64,
+) -> Result<Vec<Candle>> {
+    ensure!(
+        interval >= BASE_MS && interval % BASE_MS == 0,
+        "Unsupported interval"
+    );
+
+    let expected = (interval / BASE_MS) as usize;
+    let mut output = Vec::new();
+
+    for group in source.chunk_by(|a, b| {
+        a.open_time_ms / interval == b.open_time_ms / interval
+    }) {
+        let first = group.first().unwrap();
+        let last = group.last().unwrap();
+        let start = first.open_time_ms / interval * interval;
+
+        // Reject incomplete or misaligned buckets.
+        if group.len() != expected
+            || first.open_time_ms != start
+            || last.close_time_ms != start + interval - 1
+        {
+            continue;
+        }
+
+        // Never aggregate across a missing candle.
+        if !group.windows(2).all(|pair| {
+            pair[1].open_time_ms - pair[0].open_time_ms == BASE_MS
+        }) {
+            continue;
+        }
+
+        output.push(Candle {
+            open_time_ms: start,
+            close_time_ms: start + interval - 1,
+            open: first.open,
+            high: group.iter()
+                .map(|c| c.high)
+                .fold(f64::NEG_INFINITY, f64::max),
+            low: group.iter()
+                .map(|c| c.low)
+                .fold(f64::INFINITY, f64::min),
+            close: last.close,
+            volume: group.iter().map(|c| c.volume).sum(),
+            signed_flow: None,
+            closed: true,
+        });
+    }
+
+    Ok(output)
+}
+
+pub fn gap_stats(
+    candles: &[Candle],
+    interval: u64,
+) -> (usize, u64) {
+    let mut gaps = 0;
+    let mut missing = 0;
+
+    for pair in candles.windows(2) {
+        let difference =
+            pair[1].open_time_ms - pair[0].open_time_ms;
+
+        if difference > interval {
+            gaps += 1;
+            missing += difference / interval - 1;
+        }
+    }
+
+    (gaps, missing)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn candle(index: u64) -> Candle {
+        Candle {
+            open_time_ms: index * BASE_MS,
+            close_time_ms: (index + 1) * BASE_MS - 1,
+            open: 100.0 + index as f64,
+            high: 102.0 + index as f64,
+            low: 99.0 + index as f64,
+            close: 101.0 + index as f64,
+            volume: 10.0,
+            signed_flow: None,
+            closed: true,
+        }
+    }
+
+    #[test]
+    fn aggregates_complete_hour() {
+        let source: Vec<_> = (0..4).map(candle).collect();
+        let result = aggregate(&source, 3_600_000).unwrap();
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].open, 100.0);
+        assert_eq!(result[0].high, 105.0);
+        assert_eq!(result[0].low, 99.0);
+        assert_eq!(result[0].close, 104.0);
+        assert_eq!(result[0].volume, 40.0);
+        assert_eq!(result[0].close_time_ms, 3_599_999);
+    }
+
+    #[test]
+    fn rejects_incomplete_hour() {
+        let source = vec![candle(0), candle(1), candle(3)];
+        let result = aggregate(&source, 3_600_000).unwrap();
+        assert!(result.is_empty());
+    }
+
+    #[test]
+    fn rejects_partial_boundary() {
+        let source: Vec<_> = (1..8).map(candle).collect();
+        let result = aggregate(&source, 3_600_000).unwrap();
+
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].open_time_ms, 3_600_000);
+    }
+
+    #[test]
+    fn detects_missing_candles() {
+        let source = vec![candle(0), candle(3), candle(4)];
+        assert_eq!(gap_stats(&source, BASE_MS), (1, 2));
+    }
+}

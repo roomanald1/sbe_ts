@@ -27,6 +27,16 @@ REQUIRED_FILES = {
     "agent-instructions.md"
 }
 
+
+def objective_numbers(plan_text):
+    """Return numbered V35.5 objectives regardless of acceptance checkbox."""
+    return [
+        int(number)
+        for number in re.findall(
+            r"(?m)^##\s+(\d+)\.\s+\[(?: |x|X)\]", plan_text
+        )
+    ]
+
 def sha(path):
     h = hashlib.sha256()
     with path.open("rb") as f:
@@ -121,10 +131,9 @@ def verify(manifest, max_age_hours):
     )
 
     plan_text = PLAN.read_text(encoding="utf-8-sig")
-    expected_count = len(re.findall(
-        r"(?m)^## \d+\. \[ \]", plan_text
-    ))
-    if expected_count != 12:
+    objectives = objective_numbers(plan_text)
+    expected_count = 12
+    if objectives != list(range(1, expected_count + 1)):
         blockers.append("Active plan does not contain twelve objectives")
     if len(package_dirs) != expected_count:
         blockers.append(

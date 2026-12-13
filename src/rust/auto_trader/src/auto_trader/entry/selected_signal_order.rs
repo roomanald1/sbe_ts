@@ -1389,7 +1389,7 @@ async fn submit_scout_execution_assignment(
         queue_wait_ms: None,
     };
     let now = now_ms / 1_000;
-    let snapshot = match load_signal_market_snapshot(&dashboard, now, &signal, true).await {
+    let snapshot = match load_signal_market_snapshot(state, &dashboard, now, &signal, true).await {
         Ok(snapshot) => snapshot,
         Err(result) => {
             let receipt = scout_assignment_no_order_receipt(
@@ -2084,6 +2084,10 @@ async fn submit_selected_signal(
     });
     let estimated_ioc_all_in_bps =
         deep_book.map(|assessment| assessment.impact_bps + configured_taker_fee_rate() * 10_000.0);
+    // Bound all outstanding durable entry reservations before exposing a
+    // submitting order in Settings. Acquire outside both cycle and settings
+    // locks so backpressure cannot block unrelated cycle work.
+    let durable_capacity_permit = acquire_durable_entry_reservation_capacity().await?;
     let cycle_guard = acquire_cycle_lock(state, "signal").await;
     let reservation_cycle_lock_started = Instant::now();
     let (quantity, lifecycle_identity, persisted_request) = {
@@ -2605,9 +2609,13 @@ async fn submit_selected_signal(
         );
         drop(cycle_guard);
         let settings_persist_started = Instant::now();
-        if let Err(error) =
-            persist_entry_reservation_durable(state, &decision_id, exploratory_event_key.as_deref())
-                .await
+        if let Err(error) = persist_entry_reservation_durable(
+            state,
+            &decision_id,
+            exploratory_event_key.as_deref(),
+            durable_capacity_permit,
+        )
+        .await
         {
             let mut settings = state.settings.lock().await;
             if let Some(order) = settings

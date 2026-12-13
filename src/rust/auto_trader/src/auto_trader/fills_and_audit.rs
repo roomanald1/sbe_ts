@@ -133,7 +133,8 @@ fn append_entry_fill_evidence(
         let paper_exchange_fx_evidence = fill
             .get("paper_exchange_fx_evidence")
             .filter(|value| value.is_object())
-            .cloned();
+            .cloned()
+            .or_else(|| action_fill_cashflow_fx_evidence(fill));
         let position_manager_row_id = fill["id"]
             .as_str()
             .filter(|value| !value.trim().is_empty())
@@ -189,6 +190,9 @@ fn append_entry_fill_evidence(
             timestamp_ms: fill["timestamp"]
                 .as_u64()
                 .filter(|timestamp| *timestamp > 0),
+            paper_exchange_recorded_at_utc_ms: fill["paper_exchange_recorded_at_utc_ms"]
+                .as_u64()
+                .filter(|timestamp| *timestamp > 0),
             decision_timestamp_ms: fill["decision_timestamp"]
                 .as_u64()
                 .filter(|timestamp| *timestamp > 0),
@@ -221,6 +225,10 @@ fn append_entry_fill_evidence(
             paper_exchange_fee_order_class,
             paper_exchange_fee_schedule_evidence,
             paper_exchange_fx_evidence,
+            action_fill_cashflow_evidence: fill
+                .get("action_fill_cashflow_evidence")
+                .filter(|value| value.is_object())
+                .cloned(),
         };
         if let Some(existing) = position
             .entry_fill_links
@@ -233,6 +241,8 @@ fn append_entry_fill_evidence(
                 || (existing.quantity - link.quantity).abs() > 1e-12
                 || (existing.execution_price - link.execution_price).abs() > 1e-9
                 || existing.timestamp_ms != link.timestamp_ms
+                || existing.paper_exchange_recorded_at_utc_ms
+                    != link.paper_exchange_recorded_at_utc_ms
                 || existing.decision_timestamp_ms != link.decision_timestamp_ms
                 || existing.decision_price != link.decision_price
                 || existing.decision_mid_price != link.decision_mid_price
@@ -258,6 +268,7 @@ fn append_entry_fill_evidence(
                 || existing.paper_exchange_fee_order_class != link.paper_exchange_fee_order_class
                 || existing.paper_exchange_fee_schedule_evidence
                     != link.paper_exchange_fee_schedule_evidence
+                || existing.action_fill_cashflow_evidence != link.action_fill_cashflow_evidence
             {
                 valid = false;
             }
@@ -525,6 +536,10 @@ fn executable_arm_evidence_from_position(
             row["fee_known"] = serde_json::json!(fill.fee_known);
             row["fee_currency"] = serde_json::json!(fill.fee_currency);
             row["paper_exchange_fx_evidence"] = serde_json::json!(fill.paper_exchange_fx_evidence);
+            row["action_fill_cashflow_evidence"] =
+                serde_json::json!(fill.action_fill_cashflow_evidence);
+            row["paper_exchange_recorded_at_utc_ms"] =
+                serde_json::json!(fill.paper_exchange_recorded_at_utc_ms);
             row["source_lineage"] = fill_source_lineage(
                 pm_fill_epoch(Some(&fill.fill_id)),
                 pm_fill_cursor(Some(&fill.fill_id)),
@@ -586,6 +601,10 @@ fn executable_arm_evidence_from_position(
                         });
                     }
                 }
+            }
+            if row["paper_exchange_fx_evidence"].is_null() {
+                row["paper_exchange_fx_evidence"] =
+                    action_fill_cashflow_fx_evidence(&row).unwrap_or(serde_json::Value::Null);
             }
             row["source_lineage"] = fill_source_lineage(
                 pm_fill_epoch(row["fill_id"].as_str())
@@ -956,6 +975,133 @@ fn has_source_lineage_for_auto_trader(value: &serde_json::Value) -> bool {
 }
 
 const EXECUTABLE_QUOTE_FX_MAX_AGE_MS: u64 = 5_000;
+// Matches Position Management's USD_RATE_STREAM_MAX_AGE for the separately
+// versioned same-fill action cashflow contract.
+const ACTION_FILL_FX_MAX_AGE_MS: u64 = 120_000;
+
+/// Convert the PM same-fill action cashflow record into AutoTrader's bounded
+/// per-fill FX evidence shape. This does not fall back to an unrelated mark:
+/// every currency required by the quote consideration and fee must have a
+/// non-synthetic source mark no later than the exact fill timestamp.
+fn action_fill_cashflow_fx_evidence(fill: &serde_json::Value) -> Option<serde_json::Value> {
+    let fill_id = fill["fill_id"].as_str()?.trim();
+    let fill_timestamp_ms = fill["paper_exchange_recorded_at_utc_ms"]
+        .as_u64()
+        .or_else(|| fill["timestamp_ms"].as_u64())
+        .or_else(|| fill["timestamp"].as_u64())?;
+    let symbol = fill["symbol"].as_str()?.trim();
+    let (base_currency, quote_currency) = symbol
+        .split_once('-')
+        .filter(|(base, quote)| !base.trim().is_empty() && !quote.trim().is_empty())?;
+    let quote_currency = quote_currency.to_ascii_uppercase();
+    let fee_currency = fill
+        .get("fee_currency")
+        .and_then(serde_json::Value::as_str)
+        .or_else(|| {
+            fill.get("paper_exchange_fee_currency")
+                .and_then(serde_json::Value::as_str)
+        })
+        .filter(|currency| !currency.trim().is_empty())
+        .map(str::to_ascii_uppercase);
+    let cashflow = &fill["action_fill_cashflow_evidence"];
+    if fill_id.is_empty()
+        || fill_timestamp_ms == 0
+        || cashflow["schema_version"].as_u64() != Some(1)
+        || cashflow["complete"] != true
+        || cashflow["synthetic"] != false
+        || cashflow["fill_id"].as_str() != Some(fill_id)
+        || cashflow["fill_timestamp_utc_ms"].as_u64() != Some(fill_timestamp_ms)
+        || cashflow["symbol"].as_str() != Some(symbol)
+        || cashflow["quote_currency"]
+            .as_str()
+            .is_none_or(|currency| !currency.eq_ignore_ascii_case(&quote_currency))
+        || fee_currency.as_deref().is_none_or(|currency| {
+            cashflow["fee_currency"]
+                .as_str()
+                .is_none_or(|value| !value.eq_ignore_ascii_case(currency))
+        })
+        || cashflow["blockers"]
+            .as_array()
+            .is_none_or(|blockers| !blockers.is_empty())
+    {
+        return None;
+    }
+
+    let mut required_currencies = vec![quote_currency.clone()];
+    if let Some(fee_currency) = fee_currency {
+        if !required_currencies
+            .iter()
+            .any(|currency| currency.eq_ignore_ascii_case(&fee_currency))
+        {
+            required_currencies.push(fee_currency);
+        }
+    }
+    let fx_marks = cashflow["fx_marks"].as_array()?;
+    let validated_marks = required_currencies
+        .iter()
+        .map(|currency| {
+            let mark = fx_marks.iter().find(|mark| {
+                mark["currency"]
+                    .as_str()
+                    .is_some_and(|value| value.eq_ignore_ascii_case(currency))
+            })?;
+            let rate_usd = mark["rate_usd"].as_f64()?;
+            let source_system = mark["source_system"].as_str()?.trim();
+            let source_epoch = mark["source_epoch"].as_str()?.trim();
+            let source_cursor = mark["source_cursor"].as_u64()?;
+            let source_record_id = mark["source_record_id"].as_str()?.trim();
+            let source_timestamp_ms = mark["source_timestamp_utc_ms"].as_u64()?;
+            let valid_record_id = if currency == "USD" {
+                source_system == "fixed-usd-parity"
+                    && source_epoch == "usd-parity:v1"
+                    && source_record_id == format!("usd-parity:v1:{fill_timestamp_ms}")
+                    && rate_usd == 1.0
+                    && source_timestamp_ms == fill_timestamp_ms
+            } else {
+                source_record_id == format!("{currency}-USD:{source_timestamp_ms}")
+            };
+            if mark["synthetic"] != false
+                || !rate_usd.is_finite()
+                || rate_usd <= 0.0
+                || source_system.is_empty()
+                || source_epoch.is_empty()
+                || source_cursor == 0
+                || source_record_id.is_empty()
+                || source_timestamp_ms == 0
+                || source_cursor != source_timestamp_ms
+                || !valid_record_id
+                || source_timestamp_ms > fill_timestamp_ms
+                || fill_timestamp_ms.saturating_sub(source_timestamp_ms) > ACTION_FILL_FX_MAX_AGE_MS
+            {
+                return None;
+            }
+            Some(serde_json::json!({
+                "currency":currency,
+                "rate_usd":rate_usd,
+                "source_timestamp_utc_ms":source_timestamp_ms,
+                "synthetic":false,
+                "source_lineage":{
+                    "source_system":source_system,
+                    "source_epoch":source_epoch,
+                    "source_cursor":source_cursor,
+                    "source_record_id":source_record_id,
+                }
+            }))
+        })
+        .collect::<Option<Vec<_>>>()?;
+    let source_lineage = validated_marks.first()?.get("source_lineage")?.clone();
+    Some(serde_json::json!({
+        "schema_version":1,
+        "status":"same_fill_source_mark",
+        "source_reference":"action_fill_cashflow_evidence.fx_marks",
+        "fill_id":fill_id,
+        "fill_timestamp_ms":fill_timestamp_ms,
+        "quote_currency":quote_currency,
+        "base_currency":base_currency.to_ascii_uppercase(),
+        "fx_marks":validated_marks,
+        "source_lineage":source_lineage,
+    }))
+}
 
 fn source_backed_quote_fx_timestamp_ms(
     fx: &serde_json::Value,
@@ -2787,6 +2933,120 @@ mod strategy_lot_pnl_tests {
             "source_cursor":7,
             "source_record_id":"paper-book:v1:fx-epoch-7:USDT-USD:7"
         })
+    }
+
+    fn action_fill_cashflow_fixture() -> serde_json::Value {
+        serde_json::json!({
+            "fill_id":"pm-fill:v1:ledger-1:2",
+            "timestamp_ms":200_005,
+            "paper_exchange_recorded_at_utc_ms":200_005,
+            "symbol":"BTC-USDT",
+            "fee_currency":"USDT",
+            "action_fill_cashflow_evidence":{
+                "schema_version":1,
+                "fill_id":"pm-fill:v1:ledger-1:2",
+                "fill_timestamp_utc_ms":200_005,
+                "symbol":"BTC-USDT",
+                "quote_currency":"USDT",
+                "fee_currency":"USDT",
+                "complete":true,
+                "synthetic":false,
+                "blockers":[],
+                "fx_marks":[{
+                    "currency":"USDT",
+                    "rate_usd":1.0001,
+                    "source_system":"feed_handlers.index_ticker_stream",
+                    "source_epoch":"fx-epoch-1",
+                    "source_cursor":195_000,
+                    "source_record_id":"USDT-USD:195000",
+                    "source_timestamp_utc_ms":195_000,
+                    "synthetic":false
+                }]
+            }
+        })
+    }
+
+    #[test]
+    fn same_fill_action_cashflow_fx_requires_exact_source_backed_prefill_mark() {
+        let fill = action_fill_cashflow_fixture();
+        let evidence = action_fill_cashflow_fx_evidence(&fill)
+            .expect("complete exact PM cashflow carries a valid same-fill FX mark");
+        assert_eq!(evidence["status"], "same_fill_source_mark");
+        assert_eq!(evidence["fill_id"], "pm-fill:v1:ledger-1:2");
+        assert_eq!(evidence["fill_timestamp_ms"], 200_005);
+        assert_eq!(evidence["fx_marks"][0]["currency"], "USDT");
+        assert_eq!(evidence["fx_marks"][0]["rate_usd"], 1.0001);
+        assert_eq!(
+            evidence["source_lineage"]["source_record_id"],
+            "USDT-USD:195000"
+        );
+
+        let mut usd_fee = action_fill_cashflow_fixture();
+        usd_fee["fee_currency"] = serde_json::json!("USD");
+        usd_fee["action_fill_cashflow_evidence"]["fee_currency"] = serde_json::json!("USD");
+        usd_fee["action_fill_cashflow_evidence"]["fx_marks"] = serde_json::json!([
+            {"currency":"USDT","rate_usd":1.0001,"source_system":"feed_handlers.index_ticker_stream","source_epoch":"fx-epoch-1","source_cursor":195_000,"source_record_id":"USDT-USD:195000","source_timestamp_utc_ms":195_000,"synthetic":false},
+            {"currency":"USD","rate_usd":1.0,"source_system":"fixed-usd-parity","source_epoch":"usd-parity:v1","source_cursor":200_005,"source_record_id":"usd-parity:v1:200005","source_timestamp_utc_ms":200_005,"synthetic":false}
+        ]);
+        let usd_evidence = action_fill_cashflow_fx_evidence(&usd_fee)
+            .expect("PM's exact non-synthetic USD parity mark is valid same-fill evidence");
+        assert_eq!(usd_evidence["fx_marks"][1]["rate_usd"], 1.0);
+        assert_eq!(
+            usd_evidence["fx_marks"][1]["source_lineage"]["source_record_id"],
+            "usd-parity:v1:200005"
+        );
+
+        let mut source_time = action_fill_cashflow_fixture();
+        source_time["timestamp_ms"] = serde_json::json!(200_004);
+        source_time["paper_exchange_recorded_at_utc_ms"] = serde_json::json!(200_005);
+        assert!(
+            action_fill_cashflow_fx_evidence(&source_time).is_some(),
+            "PM's source-recorded timestamp is authoritative when handler bookkeeping time differs"
+        );
+
+        let mut mismatched_id = fill.clone();
+        mismatched_id["action_fill_cashflow_evidence"]["fill_id"] =
+            serde_json::json!("pm-fill:v1:another-fill:2");
+        assert!(action_fill_cashflow_fx_evidence(&mismatched_id).is_none());
+
+        let mut mismatched_timestamp = fill.clone();
+        mismatched_timestamp["action_fill_cashflow_evidence"]["fill_timestamp_utc_ms"] =
+            serde_json::json!(200_004);
+        assert!(action_fill_cashflow_fx_evidence(&mismatched_timestamp).is_none());
+
+        let mut synthetic = fill.clone();
+        synthetic["action_fill_cashflow_evidence"]["synthetic"] = serde_json::json!(true);
+        assert!(action_fill_cashflow_fx_evidence(&synthetic).is_none());
+
+        let mut incomplete = fill.clone();
+        incomplete["action_fill_cashflow_evidence"]["complete"] = serde_json::json!(false);
+        assert!(action_fill_cashflow_fx_evidence(&incomplete).is_none());
+
+        let mut wrong_currency = fill.clone();
+        wrong_currency["action_fill_cashflow_evidence"]["fx_marks"][0]["currency"] =
+            serde_json::json!("EUR");
+        assert!(action_fill_cashflow_fx_evidence(&wrong_currency).is_none());
+
+        let mut missing_lineage = fill.clone();
+        missing_lineage["action_fill_cashflow_evidence"]["fx_marks"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("source_record_id");
+        assert!(action_fill_cashflow_fx_evidence(&missing_lineage).is_none());
+
+        let mut late_mark = fill;
+        late_mark["action_fill_cashflow_evidence"]["fx_marks"][0]["source_timestamp_utc_ms"] =
+            serde_json::json!(200_006);
+        assert!(action_fill_cashflow_fx_evidence(&late_mark).is_none());
+
+        let mut stale_mark = action_fill_cashflow_fixture();
+        stale_mark["action_fill_cashflow_evidence"]["fx_marks"][0]["source_timestamp_utc_ms"] =
+            serde_json::json!(80_004);
+        stale_mark["action_fill_cashflow_evidence"]["fx_marks"][0]["source_cursor"] =
+            serde_json::json!(80_004);
+        stale_mark["action_fill_cashflow_evidence"]["fx_marks"][0]["source_record_id"] =
+            serde_json::json!("USDT-USD:80004");
+        assert!(action_fill_cashflow_fx_evidence(&stale_mark).is_none());
     }
 
     fn position_with_fx_on_later_quote(

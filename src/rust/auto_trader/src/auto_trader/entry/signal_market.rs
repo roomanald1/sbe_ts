@@ -1,4 +1,5 @@
 async fn load_signal_market_snapshot(
+    state: &AutoTraderState,
     dashboard: &Dashboard,
     now: u64,
     signal: &Signal,
@@ -13,7 +14,7 @@ async fn load_signal_market_snapshot(
         now.saturating_mul(1000),
         signal.symbol.clone(),
         require_source_identity,
-        |symbol| async move { fresh_subscribed_market_book(&symbol).await },
+        |symbol| async move { fresh_subscribed_market_book(state, &symbol).await },
     )
     .await;
     let market_http_fetch_ms = if fetched {

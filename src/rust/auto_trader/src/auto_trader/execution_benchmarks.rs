@@ -69,6 +69,12 @@ pub fn observe_benchmark_order_ready(
 #[derive(Clone, Debug, serde::Serialize)]
 pub struct BenchmarkEntryIntentBatchTiming {
     pub decision_ids: Vec<String>,
+    /// Time from requesting queue capacity until an owned slot is granted.
+    pub decision_capacity_wait_ms: BTreeMap<String, f64>,
+    /// Per-decision time from durable-intent queue admission through the
+    /// shared transaction's completion, including queue-capacity backpressure.
+    /// SQLite stage timings remain batch-scoped.
+    pub decision_durable_wait_ms: BTreeMap<String, f64>,
     pub writer_lock_wait_ms: f64,
     pub stage_timings_ms: BTreeMap<String, f64>,
     pub committed: bool,
@@ -131,6 +137,8 @@ fn take_benchmark_entry_intent_batch_timings() -> Vec<BenchmarkEntryIntentBatchT
 pub struct BenchmarkEntryIntentDecisionCorrelation {
     pub decision_id: String,
     pub event_latency_ms: f64,
+    pub decision_capacity_wait_ms: f64,
+    pub decision_durable_wait_ms: f64,
     pub batch_decision_ids: Vec<String>,
     pub writer_lock_wait_ms: f64,
     pub batch_stage_timings_ms: BTreeMap<String, f64>,
@@ -1573,6 +1581,24 @@ where
             if !batch.committed {
                 continue;
             }
+            assert_eq!(
+                batch
+                    .decision_capacity_wait_ms
+                    .keys()
+                    .cloned()
+                    .collect::<BTreeSet<_>>(),
+                batch.decision_ids.iter().cloned().collect::<BTreeSet<_>>(),
+                "each committed batch decision must retain an exact capacity-wait sample"
+            );
+            assert_eq!(
+                batch
+                    .decision_durable_wait_ms
+                    .keys()
+                    .cloned()
+                    .collect::<BTreeSet<_>>(),
+                batch.decision_ids.iter().cloned().collect::<BTreeSet<_>>(),
+                "each committed batch decision must retain an exact per-decision durable-wait sample"
+            );
             for decision_id in &batch.decision_ids {
                 if let Some(event_latency_ms) = event_latency_by_decision.get(decision_id) {
                     assert!(
@@ -1582,6 +1608,14 @@ where
                     correlations.push(BenchmarkEntryIntentDecisionCorrelation {
                         decision_id: decision_id.clone(),
                         event_latency_ms: *event_latency_ms,
+                        decision_capacity_wait_ms: *batch
+                            .decision_capacity_wait_ms
+                            .get(decision_id)
+                            .expect("each committed decision has an exact capacity-wait sample"),
+                        decision_durable_wait_ms: *batch
+                            .decision_durable_wait_ms
+                            .get(decision_id)
+                            .expect("each committed decision has an exact durable-wait sample"),
                         batch_decision_ids: batch.decision_ids.clone(),
                         writer_lock_wait_ms: batch.writer_lock_wait_ms,
                         batch_stage_timings_ms: batch.stage_timings_ms.clone(),
@@ -1847,6 +1881,24 @@ async fn benchmark_durable_entry_ioc_waves(
             if !batch.committed {
                 continue;
             }
+            anyhow::ensure!(
+                batch
+                    .decision_capacity_wait_ms
+                    .keys()
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+                    == batch.decision_ids.iter().cloned().collect::<BTreeSet<_>>(),
+                "every repeated IOC batch decision must retain an exact capacity-wait sample"
+            );
+            anyhow::ensure!(
+                batch
+                    .decision_durable_wait_ms
+                    .keys()
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+                    == batch.decision_ids.iter().cloned().collect::<BTreeSet<_>>(),
+                "every repeated IOC batch decision must retain an exact durable-wait sample"
+            );
             for decision_id in &batch.decision_ids {
                 if let Some(event_latency_ms) = event_latency_by_decision.get(decision_id) {
                     anyhow::ensure!(
@@ -1856,6 +1908,16 @@ async fn benchmark_durable_entry_ioc_waves(
                     correlations.push(BenchmarkEntryIntentDecisionCorrelation {
                         decision_id: decision_id.clone(),
                         event_latency_ms: *event_latency_ms,
+                        decision_capacity_wait_ms: *batch
+                            .decision_capacity_wait_ms
+                            .get(decision_id)
+                            .expect(
+                                "each committed IOC decision has an exact capacity-wait sample",
+                            ),
+                        decision_durable_wait_ms: *batch
+                            .decision_durable_wait_ms
+                            .get(decision_id)
+                            .expect("each committed IOC decision has an exact durable-wait sample"),
                         batch_decision_ids: batch.decision_ids.clone(),
                         writer_lock_wait_ms: batch.writer_lock_wait_ms,
                         batch_stage_timings_ms: batch.stage_timings_ms.clone(),
@@ -3478,6 +3540,15 @@ mod benchmark_measurement_tests {
                             "shared_group_commit_batch_not_per_decision"
                         );
                         assert!(correlation.event_latency_ms.is_finite());
+                        assert!(correlation.decision_capacity_wait_ms.is_finite());
+                        assert!(correlation.decision_capacity_wait_ms >= 0.0);
+                        assert!(correlation.decision_durable_wait_ms.is_finite());
+                        assert!(correlation.decision_durable_wait_ms >= 0.0);
+                        assert!(
+                            correlation.decision_durable_wait_ms
+                                >= correlation.decision_capacity_wait_ms,
+                            "total durable wait includes the earlier capacity-backpressure interval"
+                        );
                         assert!(correlation.writer_lock_wait_ms.is_finite());
                         assert!(
                             correlation
