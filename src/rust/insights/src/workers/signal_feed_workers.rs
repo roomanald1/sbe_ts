@@ -3,7 +3,10 @@ fn is_raw_symbol_price(bytes: &[u8]) -> bool {
         && u16::from_le_bytes(bytes[0..2].try_into().unwrap_or_default()) == 48
         && u16::from_le_bytes(bytes[2..4].try_into().unwrap_or_default()) == 1
         && u16::from_le_bytes(bytes[4..6].try_into().unwrap_or_default()) == 1
-        && u16::from_le_bytes(bytes[6..8].try_into().unwrap_or_default()) == 9
+        && matches!(
+            u16::from_le_bytes(bytes[6..8].try_into().unwrap_or_default()),
+            9 | 10
+        )
 }
 
 fn decode_signal_event(bytes: &[u8]) -> Option<SignalEventRequest> {
@@ -57,18 +60,20 @@ fn decode_signal_event(bytes: &[u8]) -> Option<SignalEventRequest> {
                 ask_levels,
             }
         }
-        3 if bytes.len() >= 97 => SignalFeedEvent::Trade {
-            timestamp: u64::from_le_bytes(bytes.get(72..80)?.try_into().ok()?),
-            price: f64::from_le_bytes(bytes.get(80..88)?.try_into().ok()?),
-            size: f64::from_le_bytes(bytes.get(88..96)?.try_into().ok()?),
-            is_buy: bytes[96] == 1,
-            trade_id: Some(
-                std::str::from_utf8(bytes.get(40..72)?)
-                    .ok()?
-                    .trim_end_matches([' ', '\0'])
-                    .to_owned(),
-            ),
-        },
+        3 if bytes.len() >= 97 => {
+            let trade_id = std::str::from_utf8(bytes.get(40..72)?)
+                .ok()?
+                .trim_end_matches([' ', '\0'])
+                .to_owned();
+            SignalFeedEvent::Trade {
+                timestamp: u64::from_le_bytes(bytes.get(72..80)?.try_into().ok()?),
+                price: f64::from_le_bytes(bytes.get(80..88)?.try_into().ok()?),
+                size: f64::from_le_bytes(bytes.get(88..96)?.try_into().ok()?),
+                is_buy: bytes[96] == 1,
+                source_record: decode_trade_source_record(bytes, &symbol),
+                trade_id: Some(trade_id),
+            }
+        }
         _ => return None,
     };
     Some(SignalEventRequest {
@@ -77,6 +82,47 @@ fn decode_signal_event(bytes: &[u8]) -> Option<SignalEventRequest> {
         queued_at: None,
         event,
     })
+}
+
+fn decode_trade_source_record(
+    bytes: &[u8],
+    symbol: &str,
+) -> Option<insights::signals::SourceRecordIdentity> {
+    const OKX_PUBLIC_TRADES_PRODUCER_ID: u8 = 1;
+    const VERSION: u16 = 10;
+    const BLOCK_LENGTH: u16 = 114;
+    if u16::from_le_bytes(bytes.get(6..8)?.try_into().ok()?) < VERSION
+        || u16::from_le_bytes(bytes.get(0..2)?.try_into().ok()?) < BLOCK_LENGTH
+        || u16::from_le_bytes(bytes.get(4..6)?.try_into().ok()?) != 1
+        || bytes.len() < 122
+        || bytes[97] != OKX_PUBLIC_TRADES_PRODUCER_ID
+    {
+        return None;
+    }
+    let epoch_high = u64::from_le_bytes(bytes.get(98..106)?.try_into().ok()?);
+    let epoch_low = u64::from_le_bytes(bytes.get(106..114)?.try_into().ok()?);
+    let record_sequence = u64::from_le_bytes(bytes.get(114..122)?.try_into().ok()?);
+    if record_sequence == 0 || (epoch_high, epoch_low) == (0, 0) {
+        return None;
+    }
+    let source_epoch = format!("{epoch_high:016x}{epoch_low:016x}");
+    let identity = insights::signals::SourceRecordIdentity {
+        producer_namespace: format!("okx:trades:{symbol}"),
+        source_epoch,
+        record_id: format!("feed-record-{record_sequence:020}"),
+    };
+    (identity.is_valid()
+        && identity.producer_namespace == format!("okx:trades:{symbol}")
+        && valid_process_source_epoch(&identity.source_epoch)
+        && identity.record_id == format!("feed-record-{record_sequence:020}"))
+    .then_some(identity)
+}
+
+fn valid_process_source_epoch(epoch: &str) -> bool {
+    epoch.len() == 32
+        && epoch
+            .bytes()
+            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
 }
 
 fn decode_ticker_batch(bytes: &[u8]) -> Vec<SignalEventRequest> {
@@ -257,14 +303,22 @@ async fn run_feed_ticker_consumer(event_sender: tokio::sync::mpsc::Sender<Signal
     loop {
         match feed_client::ticker_events().await {
             Ok(mut events) => {
-                crate::service_log!("INFO", "Connected to FeedHandlers raw ticker RSocket stream");
+                crate::service_log!(
+                    "INFO",
+                    "Connected to FeedHandlers raw ticker RSocket stream"
+                );
                 let mut pending = std::collections::BTreeMap::<String, SignalEventRequest>::new();
-                let is_at_least_as_new = |current: &SignalEventRequest, incoming: &SignalEventRequest| {
-                    match (&current.event, &incoming.event) {
-                        (SignalFeedEvent::Price { timestamp: old, .. }, SignalFeedEvent::Price { timestamp: new, .. }) => new >= old,
+                let is_at_least_as_new =
+                    |current: &SignalEventRequest, incoming: &SignalEventRequest| match (
+                        &current.event,
+                        &incoming.event,
+                    ) {
+                        (
+                            SignalFeedEvent::Price { timestamp: old, .. },
+                            SignalFeedEvent::Price { timestamp: new, .. },
+                        ) => new >= old,
                         _ => true,
-                    }
-                };
+                    };
                 let mut flush = tokio::time::interval(PRICE_FLUSH_INTERVAL);
                 flush.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
                 flush.tick().await;
@@ -307,9 +361,17 @@ async fn run_feed_ticker_consumer(event_sender: tokio::sync::mpsc::Sender<Signal
                         }
                     }
                 }
-                crate::service_log!("WARN", "FeedHandlers raw ticker RSocket stream disconnected; reconnecting in {}s", retry_delay.as_secs());
+                crate::service_log!(
+                    "WARN",
+                    "FeedHandlers raw ticker RSocket stream disconnected; reconnecting in {}s",
+                    retry_delay.as_secs()
+                );
             }
-            Err(error) => crate::service_log!("WARN", "Could not connect to FeedHandlers raw ticker stream: {error:#}; retrying in {}s", retry_delay.as_secs()),
+            Err(error) => crate::service_log!(
+                "WARN",
+                "Could not connect to FeedHandlers raw ticker stream: {error:#}; retrying in {}s",
+                retry_delay.as_secs()
+            ),
         }
         tokio::time::sleep(retry_delay).await;
         retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
@@ -337,7 +399,13 @@ mod signal_feed_worker_tests {
         price[48..56].copy_from_slice(&123_u64.to_le_bytes());
         let decoded = decode_signal_event(&price).unwrap();
         assert_eq!(decoded.symbol, "BTC-USDT");
-        assert!(matches!(decoded.event, SignalFeedEvent::Price { timestamp: 123, price: 100.5 }));
+        assert!(matches!(
+            decoded.event,
+            SignalFeedEvent::Price {
+                timestamp: 123,
+                price: 100.5
+            }
+        ));
 
         let mut trade = base_event(3, 97);
         trade[40..48].copy_from_slice(b"trade-42");
@@ -345,7 +413,68 @@ mod signal_feed_worker_tests {
         trade[80..88].copy_from_slice(&101.0_f64.to_le_bytes());
         trade[88..96].copy_from_slice(&2.0_f64.to_le_bytes());
         trade[96] = 1;
-        assert!(matches!(decode_signal_event(&trade).unwrap().event, SignalFeedEvent::Trade { timestamp: 456, price: 101.0, size: 2.0, is_buy: true, trade_id: Some(id) } if id == "trade-42"));
+        assert!(
+            matches!(decode_signal_event(&trade).unwrap().event, SignalFeedEvent::Trade { timestamp: 456, price: 101.0, size: 2.0, is_buy: true, trade_id: Some(id), source_record: None } if id == "trade-42")
+        );
+
+        let epoch_high = 0x0123_4567_89ab_cdef_u64;
+        let epoch_low = 0xfedc_ba98_7654_3210_u64;
+        let expected_epoch = format!("{epoch_high:016x}{epoch_low:016x}");
+        let mut sourced_trade = vec![b' '; 122];
+        sourced_trade[..97].copy_from_slice(&trade);
+        sourced_trade[0..2].copy_from_slice(&114_u16.to_le_bytes());
+        sourced_trade[4..6].copy_from_slice(&1_u16.to_le_bytes());
+        sourced_trade[6..8].copy_from_slice(&10_u16.to_le_bytes());
+        sourced_trade[97] = 1; // OKX_PUBLIC_TRADES_PRODUCER_ID
+        sourced_trade[98..106].copy_from_slice(&epoch_high.to_le_bytes());
+        sourced_trade[106..114].copy_from_slice(&epoch_low.to_le_bytes());
+        sourced_trade[114..122].copy_from_slice(&7_u64.to_le_bytes());
+        assert!(matches!(
+            decode_signal_event(&sourced_trade).unwrap().event,
+            SignalFeedEvent::Trade {
+                source_record: Some(identity),
+                ..
+            } if identity.producer_namespace == "okx:trades:BTC-USDT"
+                && identity.source_epoch == expected_epoch
+                && identity.record_id == "feed-record-00000000000000000007"
+        ));
+
+        let decoded = decode_signal_event(&sourced_trade).unwrap();
+        let SignalFeedEvent::Trade {
+            timestamp,
+            price: trade_price,
+            size,
+            is_buy,
+            trade_id,
+            source_record: Some(source_record),
+        } = decoded.event
+        else {
+            panic!("versioned feed trade must retain producer lineage");
+        };
+        let mut engine = insights::signals::SignalEngine::default();
+        engine.restore_structure_identity_checkpoint("BTC-USDT", None);
+        engine.on_trade_with_source_record(
+            timestamp,
+            trade_price,
+            size,
+            is_buy,
+            trade_id.as_deref(),
+            Some(&source_record),
+        );
+        let bars = engine.live_bars();
+        assert_eq!(bars.len(), 1);
+        assert!(bars[0].source_lineage_complete);
+        assert_eq!(bars[0].source_records, vec![source_record]);
+
+        let mut malformed_trade = sourced_trade.clone();
+        malformed_trade[98..114].fill(0);
+        assert!(matches!(
+            decode_signal_event(&malformed_trade).unwrap().event,
+            SignalFeedEvent::Trade {
+                source_record: None,
+                ..
+            }
+        ));
 
         assert!(decode_signal_event(&price[..55]).is_none());
         assert!(decode_signal_event(&base_event(99, 100)).is_none());
@@ -376,10 +505,19 @@ mod signal_feed_worker_tests {
         assert_eq!(decoded.len(), 2);
         assert_eq!(decoded[0].symbol, "BTC-USDT");
         assert_eq!(decoded[1].symbol, "ETH-USDT");
-        assert!(matches!(decoded[0].event, SignalFeedEvent::Price { timestamp: 1, price: 100.0 }));
-        assert!(matches!(decoded[1].event, SignalFeedEvent::Price { timestamp: 2, price: 200.0 }));
+        assert!(matches!(
+            decoded[0].event,
+            SignalFeedEvent::Price {
+                timestamp: 1,
+                price: 100.0
+            }
+        ));
+        assert!(matches!(
+            decoded[1].event,
+            SignalFeedEvent::Price {
+                timestamp: 2,
+                price: 200.0
+            }
+        ));
     }
-
-
 }
-

@@ -216,6 +216,32 @@ impl RSocket for DeterministicBookFeed {
             .and_then(|bytes| std::str::from_utf8(bytes.as_ref()).ok())
             .unwrap_or_default()
             .to_owned();
+        if route == "usd-rates:*" {
+            let clock = Arc::clone(&self.clock);
+            return Box::pin(
+                futures_util::stream::once(async move {
+                    // This is the deterministic equivalent of a FeedHandlers
+                    // OKX index-ticker snapshot. Its producer source record ID,
+                    // currency timestamp, source system and non-synthetic
+                    // provenance match the production payload contract.
+                    let timestamp = clock
+                        .load(Ordering::Acquire)
+                        .saturating_sub(DETERMINISTIC_FEED_INTERVAL_MS);
+                    let snapshot = serde_json::json!({
+                        "rates":{"USD":1.0,"USDT":1.0},
+                        "updated_at":timestamp,
+                        "updated_at_by_currency":{"USD":0,"USDT":timestamp},
+                        "source_record_id_by_currency":{"USDT":format!("USDT-USD:{timestamp}")},
+                        "source_system":"OKX",
+                        "synthetic":false
+                    });
+                    Ok(Payload::builder()
+                        .set_data(serde_json::to_vec(&snapshot).expect("FX snapshot serializes"))
+                        .build())
+                })
+                .chain(futures_util::stream::pending()),
+            );
+        }
         let Some(symbol) = route
             .strip_prefix("book:")
             .filter(|symbol| matches!(*symbol, "BTC-USDT" | "USDT-USD"))
@@ -803,20 +829,23 @@ impl RSocket for LifecycleResponder {
             Ok::<_, anyhow::Error>(futures_util::stream::unfold(
                 receiver,
                 |mut receiver| async move {
-                    match receiver.recv().await {
-                        Ok(mark) => Some((
-                            serde_json::to_vec(&mark)
-                                .map(|bytes| Payload::builder().set_data(bytes).build())
-                                .map_err(anyhow::Error::from),
-                            receiver,
-                        )),
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(skipped)) => Some((
-                            Err(anyhow::anyhow!(
-                                "Paper Exchange market mark subscriber lagged by {skipped}"
-                            )),
-                            receiver,
-                        )),
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => None,
+                    loop {
+                        match receiver.recv().await {
+                            Ok(mark) => {
+                                return Some((
+                                    serde_json::to_vec(&mark)
+                                        .map(|bytes| Payload::builder().set_data(bytes).build())
+                                        .map_err(anyhow::Error::from),
+                                    receiver,
+                                ));
+                            }
+                            // Match the production Paper Exchange RSocket stream:
+                            // Tokio reports lag, but the receiver remains usable.
+                            // Ending the stream here disconnects PM ingestion for
+                            // a second and can miss an otherwise fresh crossing.
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        }
                     }
                 },
             ))
@@ -6747,12 +6776,8 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         std::env::set_var("PAPER_EXCHANGE_RSOCKET_URL", &exchange_endpoint);
     }
 
-    position_management::positions::set_test_usd_rates(std::collections::BTreeMap::from([
-        ("USD".to_owned(), 1.0),
-        ("USDT".to_owned(), 1.0),
-    ]));
     let (first_pm_server, first_barrier_worker, first_market_mark_poller) =
-        position_management::positions::start_test_rsocket_service_with_barrier_worker_and_market_mark_poller(
+        position_management::positions::start_test_rsocket_service_with_barrier_worker_market_mark_poller_and_fx_stream(
             pm_db_path.clone(),
             first_pm_address.to_string(),
             Arc::clone(&paper_clock),
@@ -6775,6 +6800,31 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     state.benchmark_clock = Some(Arc::new(move || autotrader_clock.load(Ordering::Acquire)));
     state.settings_path = unique_path("real-pm-auto-trader");
     state.dated_carry_path = unique_path("real-pm-carry");
+    let mut source_fx_ready = false;
+    for _ in 0..100 {
+        if let Ok(rates) = state.position_management_get("/positions/usd-rates").await {
+            let source_id = rates["source_record_id_by_currency"]["USDT"]
+                .as_str()
+                .unwrap_or_default();
+            let source_time = rates["updated_at_by_currency"]["USDT"]
+                .as_u64()
+                .unwrap_or_default();
+            if rates["source_system"] == "OKX"
+                && rates["synthetic"] == false
+                && source_id.starts_with("USDT-USD:")
+                && source_time > 0
+                && source_time <= paper_clock.load(Ordering::Acquire)
+            {
+                source_fx_ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        source_fx_ready,
+        "real PM service must ingest a non-synthetic FeedHandlers USDT-USD mark before entry"
+    );
     let sqlite_path = state.settings_path.clone();
     artifact_cleanup.add(sqlite_path.clone());
     artifact_cleanup.add(state.dated_carry_path.clone());
@@ -9020,6 +9070,31 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
             .await
             .expect("shared paired-arm Paper MarketData subscribes to required symbol");
     }
+    // `ensure_book_subscription` is asynchronous. Require the candidate's
+    // authoritative USDT-USD source mark to be present before either paired
+    // arm can fill, so later quote-path valuation can link a mark no later
+    // than the exact fill rather than relying on a post-fill observation.
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            let sourced_fx = candidate_paper.market.book("USDT-USD").is_some_and(|book| {
+                book.source_epoch
+                    .as_deref()
+                    .is_some_and(|value| !value.is_empty())
+                    && book.source_cursor.is_some_and(|cursor| cursor > 0)
+                    && book.source_record_id.as_deref().is_some_and(|value| {
+                        value.starts_with("paper-book:v1:") && value.contains(":USDT-USD:")
+                    })
+                    && book.updated_at_ms > 0
+                    && book.updated_at_ms <= candidate_clock.load(Ordering::Acquire)
+            });
+            if sourced_fx {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .expect("candidate Paper Exchange must ingest source-backed USDT-USD mark before fills");
 
     let mut candidate_paper_responder = LifecycleResponder::default();
     candidate_paper_responder.learning_router = Arc::clone(&responder.learning_router);
@@ -9043,10 +9118,6 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     let candidate_pm_db_path =
         unique_path("real-pm-revsfp-candidate-ledger").with_extension("sqlite");
     artifact_cleanup.add(candidate_pm_db_path.clone());
-    position_management::positions::set_test_usd_rates(BTreeMap::from([
-        ("USD".to_owned(), 1.0),
-        ("USDT".to_owned(), 1.0),
-    ]));
     let (candidate_pm_server, candidate_barrier_worker, candidate_market_mark_poller) =
         position_management::positions::start_test_rsocket_service_with_barrier_worker_and_market_mark_poller_at(
             candidate_pm_db_path.clone(),
@@ -9064,6 +9135,34 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     pair_state.set_paper_exchange_endpoint_for_test(candidate_paper_endpoint.clone());
     baseline_state.set_position_management_endpoint_for_test(baseline_pm_endpoint.clone());
     baseline_state.set_paper_exchange_endpoint_for_test(candidate_paper_endpoint.clone());
+    let mut paired_source_fx_ready = false;
+    for _ in 0..100 {
+        if let Ok(rates) = baseline_state
+            .position_management_get("/positions/usd-rates")
+            .await
+        {
+            let source_id = rates["source_record_id_by_currency"]["USDT"]
+                .as_str()
+                .unwrap_or_default();
+            let source_time = rates["updated_at_by_currency"]["USDT"]
+                .as_u64()
+                .unwrap_or_default();
+            if rates["source_system"] == "OKX"
+                && rates["synthetic"] == false
+                && source_id.starts_with("USDT-USD:")
+                && source_time > 0
+                && source_time <= candidate_clock.load(Ordering::Acquire)
+            {
+                paired_source_fx_ready = true;
+                break;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    assert!(
+        paired_source_fx_ready,
+        "paired-arm PM service must ingest its own non-synthetic FeedHandlers USDT-USD mark before entry"
+    );
     let pair_router = scout_assignment_router_for_test(pair_state.clone());
     let baseline_router = scout_assignment_router_for_test(baseline_state.clone());
     // Keep source quotes flowing at 10ms so the production one-second path
@@ -9634,10 +9733,6 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     let _ = candidate_barrier_worker.await;
     candidate_market_mark_poller.abort();
     let _ = candidate_market_mark_poller.await;
-    position_management::positions::set_test_usd_rates(BTreeMap::from([
-        ("USD".to_owned(), 1.0),
-        ("USDT".to_owned(), 1.0),
-    ]));
     let (restarted_pair_pm_server, restarted_pair_barrier_worker, restarted_pair_market_poller) =
         position_management::positions::start_test_rsocket_service_with_barrier_worker_and_market_mark_poller_at(
             candidate_pm_db_path.clone(),
@@ -9799,12 +9894,8 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     unsafe {
         std::env::set_var("POSITION_MANAGEMENT_RSOCKET_URL", &second_pm_endpoint);
     }
-    position_management::positions::set_test_usd_rates(BTreeMap::from([
-        ("USD".to_owned(), 1.0),
-        ("USDT".to_owned(), 1.0),
-    ]));
     let (restarted_pm_server, restarted_barrier_worker, restarted_market_mark_poller) =
-        position_management::positions::start_test_rsocket_service_with_barrier_worker_and_market_mark_poller(
+        position_management::positions::start_test_rsocket_service_with_barrier_worker_market_mark_poller_and_fx_stream(
             pm_db_path.clone(),
             second_pm_address.to_string(),
             Arc::clone(&paper_clock),

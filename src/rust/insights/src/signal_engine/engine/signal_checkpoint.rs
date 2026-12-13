@@ -1,4 +1,4 @@
-const STRUCTURE_MODEL_CHECKPOINT_VERSION: u16 = 1;
+const STRUCTURE_MODEL_CHECKPOINT_VERSION: u16 = 2;
 const STRUCTURE_MODEL_CHECKPOINT_EVERY_CLOSED_BARS: u64 = 64;
 const MAX_STRUCTURE_MODEL_CHECKPOINT_BYTES: usize = 256 * 1024;
 
@@ -19,6 +19,12 @@ pub struct StructureClosedCandleCheckpoint {
     pub closed_bar_epoch: u64,
     pub closed_bar_cursor: u64,
     pub candle: crate::market_structure::Candle,
+    /// Exact producer-owned source records for this candle; absent lineage is
+    /// explicit and legacy checkpoints deserialize as incomplete.
+    #[serde(default)]
+    pub source_lineage_complete: bool,
+    #[serde(default)]
+    pub source_records: Vec<SourceRecordIdentity>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -116,6 +122,12 @@ impl StructureClosedCandleCheckpoint {
             && self.candle.close.is_finite()
             && self.candle.volume.is_finite()
             && self.candle.signed_flow.is_none_or(f64::is_finite)
+            && self.source_records.len() <= LIVE_BAR_SOURCE_RECORD_LIMIT
+            && self
+                .source_records
+                .iter()
+                .all(SourceRecordIdentity::is_valid)
+            && (!self.source_lineage_complete || !self.source_records.is_empty())
     }
 }
 
@@ -130,6 +142,8 @@ impl SignalEngine {
             closed_bar_epoch: self.structure_closed_bar_epoch?,
             closed_bar_cursor: self.structure_closed_bar_cursor?,
             candle,
+            source_lineage_complete: self.structure_checkpoint_lineage_complete,
+            source_records: std::mem::take(&mut self.structure_checkpoint_source_records),
         };
         checkpoint.is_valid().then_some(checkpoint)
     }
@@ -239,7 +253,11 @@ impl SignalEngine {
                 self.restore_structure_identity_checkpoint(symbol, None);
                 return false;
             }
-            let availability = model.update(candle.candle);
+            let availability = model.update_with_source_lineage(
+                candle.candle,
+                candle.source_records.clone(),
+                candle.source_lineage_complete,
+            );
             if matches!(
                 availability,
                 crate::market_structure::Availability::InvalidInput

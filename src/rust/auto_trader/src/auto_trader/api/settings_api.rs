@@ -278,6 +278,9 @@ async fn update_settings(
         settings.paper_learning_exploration_until_ms =
             now_ms.saturating_add(LEARNING_RESET_PAPER_EXPLORATION_DURATION_MS);
     }
+    // Settings API updates can alter entry risk, policy, Learning, and
+    // execution gates. Advance before releasing the Settings guard.
+    settings.advance_entry_decision_revision();
     request_settings_persist(&state)?;
     notify_live_profile_updates(&state);
     let minimum_scout_parameter_samples = settings.minimum_live_scout_parameter_samples;

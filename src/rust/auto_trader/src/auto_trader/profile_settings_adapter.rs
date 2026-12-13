@@ -570,24 +570,26 @@ fn strategy_parameter_profile(
 /// path is used by live decision and execution code; local learning history is
 /// not re-scored inside AutoTrader.
 fn learned_strategy_parameter_profile(
-    settings: &Settings,
+    settings: &impl EntryDecisionSettings,
     symbol: &str,
     strategy: Strategy,
 ) -> StrategyParameterProfile {
+    let settings = settings.entry_settings();
     let profile_variants = settings
         .learned_scout_parameter_variants
         .iter()
         .filter(|variant| variant.symbol == symbol && variant.strategy == strategy.as_str())
         .collect::<Vec<_>>();
-    learned_strategy_parameter_profile_with_variants(settings, symbol, strategy, &profile_variants)
+    learned_strategy_parameter_profile_with_variants(&settings, symbol, strategy, &profile_variants)
 }
 
 fn learned_strategy_parameter_profile_with_variants(
-    settings: &Settings,
+    settings: &impl EntryDecisionSettings,
     symbol: &str,
     strategy: Strategy,
     profile_variants: &[&strategy::ScoutParameterVariant],
 ) -> StrategyParameterProfile {
+    let settings = settings.entry_settings();
     let specs = strategy.parameter_specs();
     let learned = settings
         .learned_profiles
@@ -610,7 +612,7 @@ fn learned_strategy_parameter_profile_with_variants(
                 })
                 .filter(|value| strategy_parameter_value_is_valid(*value, spec));
             let policy_value = active_exit_protection_policy(
-                settings,
+                &settings,
                 symbol,
                 strategy.as_str(),
                 learned.map(|profile| profile.profile_id.as_str()),

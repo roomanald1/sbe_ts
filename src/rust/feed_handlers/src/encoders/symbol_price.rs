@@ -47,7 +47,7 @@ mod tests {
         let payload = encode_symbol_price("1INCH-USDT", 1.25, 1234).unwrap();
         assert_eq!(u16::from_le_bytes(payload[0..2].try_into().unwrap()), 48);
         assert_eq!(u16::from_le_bytes(payload[2..4].try_into().unwrap()), 1);
-        assert_eq!(u16::from_le_bytes(payload[6..8].try_into().unwrap()), 9);
+        assert_eq!(u16::from_le_bytes(payload[6..8].try_into().unwrap()), 10);
         let mut expected_symbol = [b' '; 32];
         expected_symbol[..10].copy_from_slice(b"1INCH-USDT");
         assert_eq!(&payload[8..40], expected_symbol);

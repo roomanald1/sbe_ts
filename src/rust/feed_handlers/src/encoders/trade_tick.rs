@@ -1,8 +1,48 @@
 use anyhow::{Result, ensure};
 use bytes::Bytes;
 use sbe_schema::{WriteBuf, message_header_codec, trade_tick_codec};
+use std::{
+    fs::File,
+    io::Read,
+    sync::{
+        OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
+};
 
 use super::SYMBOL_LENGTH;
+
+const OKX_PUBLIC_TRADES_PRODUCER_ID: u8 = 1;
+
+fn process_source_epoch() -> Option<(u64, u64)> {
+    static PROCESS_SOURCE_EPOCH: OnceLock<Option<(u64, u64)>> = OnceLock::new();
+    PROCESS_SOURCE_EPOCH
+        .get_or_init(|| {
+            // Epoch is minted by FeedHandlers once per producer process. It is
+            // serialized into every tick, so recorded/replayed envelopes keep
+            // their original epoch rather than regenerating one on replay.
+            let mut bytes = [0u8; 16];
+            File::open("/dev/urandom")
+                .ok()?
+                .read_exact(&mut bytes)
+                .ok()?;
+            Some((
+                u64::from_be_bytes(bytes[..8].try_into().ok()?),
+                u64::from_be_bytes(bytes[8..].try_into().ok()?),
+            ))
+        })
+        .as_ref()
+        .copied()
+}
+
+fn next_source_record_sequence() -> Option<u64> {
+    static SOURCE_RECORD_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+    SOURCE_RECORD_SEQUENCE
+        .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |current| {
+            current.checked_add(1)
+        })
+        .ok()
+}
 
 pub(crate) fn encode_trade_tick(
     symbol: &str,
@@ -34,6 +74,14 @@ pub(crate) fn encode_trade_tick(
     symbol_bytes[..symbol.len()].copy_from_slice(symbol.as_bytes());
     let mut trade_id_bytes = [b' '; SYMBOL_LENGTH];
     trade_id_bytes[..trade_id.len()].copy_from_slice(trade_id.as_bytes());
+    let (source_epoch_high, source_epoch_low) = process_source_epoch()
+        .ok_or_else(|| anyhow::anyhow!("could not initialize trade source epoch"))?;
+    ensure!(
+        source_epoch_high != 0 || source_epoch_low != 0,
+        "trade source epoch must be nonzero"
+    );
+    let source_sequence = next_source_record_sequence()
+        .ok_or_else(|| anyhow::anyhow!("trade source record sequence exhausted"))?;
 
     let header_length = message_header_codec::ENCODED_LENGTH;
     let mut buffer = vec![0; header_length + trade_tick_codec::SBE_BLOCK_LENGTH as usize];
@@ -45,13 +93,17 @@ pub(crate) fn encode_trade_tick(
     encoder.price(price);
     encoder.size(size);
     encoder.side(side);
+    encoder.producer_id(OKX_PUBLIC_TRADES_PRODUCER_ID);
+    encoder.source_epoch_high(source_epoch_high);
+    encoder.source_epoch_low(source_epoch_low);
+    encoder.source_record_sequence(source_sequence);
     drop(encoder.header(0));
     Ok(Bytes::from(buffer))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::encode_trade_tick;
+    use super::{OKX_PUBLIC_TRADES_PRODUCER_ID, encode_trade_tick};
 
     #[test]
     fn encodes_trade_fields_and_buy_side() {
@@ -65,8 +117,10 @@ mod tests {
         )
         .unwrap();
 
-        assert_eq!(message.len(), 97);
+        assert_eq!(message.len(), 122);
+        assert_eq!(u16::from_le_bytes([message[0], message[1]]), 114);
         assert_eq!(u16::from_le_bytes([message[2], message[3]]), 3);
+        assert_eq!(u16::from_le_bytes([message[6], message[7]]), 10);
         assert_eq!(&message[8..16], b"BTC-USDT");
         assert_eq!(&message[40..48], b"trade-42");
         assert_eq!(
@@ -82,6 +136,23 @@ mod tests {
             0.25
         );
         assert_eq!(message[96], 1);
+        assert_eq!(message[97], OKX_PUBLIC_TRADES_PRODUCER_ID);
+        let epoch_high = u64::from_le_bytes(message[98..106].try_into().unwrap());
+        let epoch_low = u64::from_le_bytes(message[106..114].try_into().unwrap());
+        assert_ne!((epoch_high, epoch_low), (0, 0));
+        let sequence = u64::from_le_bytes(message[114..122].try_into().unwrap());
+        assert_ne!(sequence, 0);
+        let second = encode_trade_tick(
+            "BTC-USDT",
+            "trade-43",
+            1_700_000_000_001,
+            42_123.6,
+            0.25,
+            "buy",
+        )
+        .unwrap();
+        assert_eq!(&message[98..114], &second[98..114]);
+        assert!(u64::from_le_bytes(second[114..122].try_into().unwrap()) > sequence);
     }
 
     #[test]

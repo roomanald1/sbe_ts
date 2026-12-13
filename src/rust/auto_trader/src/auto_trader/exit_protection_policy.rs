@@ -207,12 +207,13 @@ fn exit_protection_policy_parameters(
 }
 
 fn active_exit_protection_policy<'a>(
-    settings: &'a Settings,
+    settings: &'a impl EntryDecisionSettings,
     symbol: &str,
     strategy: &str,
     profile_id: Option<&str>,
     profile_version: Option<u64>,
 ) -> Option<&'a strategy::LearnedExitProtectionPolicy> {
+    let settings = settings.entry_settings();
     let (Some(profile_id), Some(profile_version)) = (profile_id, profile_version) else {
         return None;
     };

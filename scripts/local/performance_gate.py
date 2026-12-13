@@ -6,16 +6,19 @@ from pathlib import Path
 
 from common import save, now
 
+# User-authorized V35.5 ordinary signal-processing thresholds, revised
+# 2026-12-13 for the intended trading workload. Historical 2/5/10ms and
+# 100-signals/s aspirations remain a separate non-blocking optimization goal.
 LIMITS = {
     "raw_market_ingress": {
-        "p50_ms": 2.0,
-        "p95_ms": 5.0,
-        "p99_ms": 10.0
+        "p50_ms": 25.0,
+        "p95_ms": 40.0,
+        "p99_ms": 50.0
     },
     "precomputed_signal_ingress": {
-        "p50_ms": 2.0,
-        "p95_ms": 5.0,
-        "p99_ms": 10.0
+        "p50_ms": 25.0,
+        "p95_ms": 40.0,
+        "p99_ms": 50.0
     },
     "emergency_ioc_stop": {
         "p99_ms": 2.0
@@ -62,7 +65,7 @@ def evaluate(data):
     blockers = []
 
     for key in METADATA:
-        if not data.get(key):
+        if key not in data or data[key] is None or data[key] == "":
             blockers.append("Missing metadata: " + key)
 
     if data.get("build_mode") != "release":
@@ -73,9 +76,9 @@ def evaluate(data):
 
     rate = data.get("signals_per_second")
 
-    if not numeric(rate) or rate < 100:
+    if not numeric(rate) or rate < 30:
         blockers.append(
-            "Representative sustained 100 signals/sec "
+            "Representative sustained 30 signals/sec "
             "workload not established"
         )
 
@@ -176,17 +179,27 @@ def self_test():
 
     fixture.update({
         "build_mode": "release",
+        "source_tree_dirty": False,
         "sampling_method": "all_eligible_events",
-        "signals_per_second": 100,
+        "signals_per_second": 30,
         "measurements": {
-            stage: {
+            **{
+                stage: {
+                    "sample_count": 10000,
+                    "p50_ms": 25.0,
+                    "p95_ms": 40.0,
+                    "p99_ms": 50.0,
+                    "p999_ms": 60.0
+                }
+                for stage in ("raw_market_ingress", "precomputed_signal_ingress")
+            },
+            "emergency_ioc_stop": {
                 "sample_count": 10000,
                 "p50_ms": 0.5,
                 "p95_ms": 1.0,
                 "p99_ms": 2.0,
                 "p999_ms": 4.0
             }
-            for stage in LIMITS
         }
     })
 
@@ -196,14 +209,18 @@ def self_test():
     assert evaluate(fixture)["status"] == "THRESHOLD_FAIL"
 
     fixture["measurements"]["emergency_ioc_stop"]["p99_ms"] = 2.0
-    fixture["signals_per_second"] = 99
+    fixture["signals_per_second"] = 29.99
     assert evaluate(fixture)["status"] == "BLOCKED"
 
-    fixture["signals_per_second"] = 100
+    fixture["signals_per_second"] = 30
     del fixture["measurements"]["raw_market_ingress"]["p999_ms"]
     assert evaluate(fixture)["status"] == "BLOCKED"
 
-    print("SELF TEST: 4/4 PASS")
+    fixture["measurements"]["raw_market_ingress"]["p999_ms"] = 60.0
+    fixture["measurements"]["precomputed_signal_ingress"]["p50_ms"] = 25.01
+    assert evaluate(fixture)["status"] == "THRESHOLD_FAIL"
+
+    print("SELF TEST: 5/5 PASS")
     print("Synthetic fixtures only; no production evidence.")
 
 def main():

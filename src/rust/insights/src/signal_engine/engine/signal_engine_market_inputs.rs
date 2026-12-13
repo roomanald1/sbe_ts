@@ -643,14 +643,40 @@ impl SignalEngine {
         is_buy: bool,
         trade_id: Option<&str>,
     ) {
+        self.on_trade_with_source_record(timestamp, price, size, is_buy, trade_id, None);
+    }
+
+    /// Ingest a trade with exact producer-owned lineage. Legacy callers remain
+    /// supported, but their bars are explicitly marked incomplete for lineage.
+    pub fn on_trade_with_source_record(
+        &mut self,
+        timestamp: u64,
+        price: f64,
+        size: f64,
+        is_buy: bool,
+        trade_id: Option<&str>,
+        source_record: Option<&SourceRecordIdentity>,
+    ) {
         if !price.is_finite() || price <= 0.0 || !size.is_finite() || size <= 0.0 {
             return;
         }
-        self.ingest_structure_trade(timestamp, price, size, is_buy, trade_id);
+        self.ingest_structure_trade_with_source(
+            timestamp,
+            price,
+            size,
+            is_buy,
+            trade_id,
+            source_record,
+        );
         // Fill short-term mark history from active trade streams when ticker
         // updates are sparse. The sampler handles cross-stream reordering.
         self.record_price_history_sample(timestamp, price);
-        self.record_bar_sample(timestamp, price, Some((size, is_buy, trade_id)));
+        self.record_bar_sample(
+            timestamp,
+            price,
+            Some((size, is_buy, trade_id)),
+            source_record,
+        );
         let aggressor_cost_bps = self
             .best_quote
             .filter(|(quote_time, bid, ask)| {
@@ -1780,10 +1806,12 @@ mod scout_tests {
 
         let outcomes = engine.on_price(2_000, 101.2, 0.0);
         assert!(outcomes.is_empty());
-        assert!(engine
-            .pending
-            .iter()
-            .any(|pending| pending.sample_id.as_deref() == Some("live-flow-target")));
+        assert!(
+            engine
+                .pending
+                .iter()
+                .any(|pending| pending.sample_id.as_deref() == Some("live-flow-target"))
+        );
     }
 
     #[test]

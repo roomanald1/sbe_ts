@@ -35,11 +35,18 @@ fn portfolio_reduction_quantity(settings: &Settings, symbol: &str, strategy: &st
 }
 
 struct SignalSettingsSnapshot {
-    settings: Settings,
+    decision: EntryDecisionContext,
     quote_rate: f64,
+    recent_exploratory_exit_fee_rate: Option<(f64, usize)>,
+    settings_persist_revision: u64,
     settings_lock_wait_ms: f64,
     ioc_fallback_for: Option<u64>,
     exploratory_event_key: Option<String>,
+}
+
+#[inline]
+fn decision_settings_revision_is_current(captured_revision: u64, current_revision: u64) -> bool {
+    captured_revision == current_revision
 }
 
 fn execution_decision_mark(
@@ -1651,6 +1658,7 @@ async fn snapshot_signal_settings(
     let signal_key = signal.symbol.as_str();
     let settings_lock_started = Instant::now();
     let mut settings = state.settings.lock().await;
+    let settings_lock_hold_started = Instant::now();
     let settings_lock_wait = settings_lock_started.elapsed().as_secs_f64() * 1_000.0;
     record_cycle_lock_scope(
         state,
@@ -1691,11 +1699,23 @@ async fn snapshot_signal_settings(
         let profile = learned_strategy_parameter_profile(&settings, signal_key, strategy);
         queue_strategy_profile_registration(&mut settings, signal_key, strategy, &profile);
     }
-    let snapshot = settings.clone();
+    let recent_exploratory_exit_fee_rate = signal.strategy.as_deref().and_then(|strategy| {
+        recent_exploratory_exit_fee_rate(&settings, signal_key, strategy, now_ms)
+    });
+    let settings_persist_revision = state.settings_persist_revision.load(Ordering::Acquire);
+    let decision_revision = settings.entry_decision_revision();
+    let decision = EntryDecisionContext::from_settings(&settings, decision_revision);
+    record_cycle_lock_scope(
+        state,
+        "signal_settings_lock_hold",
+        settings_lock_hold_started.elapsed(),
+    );
     drop(settings);
     Ok(SignalSettingsSnapshot {
-        settings: snapshot,
+        decision,
         quote_rate,
+        recent_exploratory_exit_fee_rate,
+        settings_persist_revision,
         settings_lock_wait_ms: settings_lock_wait,
         ioc_fallback_for,
         exploratory_event_key,
@@ -1704,6 +1724,13 @@ async fn snapshot_signal_settings(
 
 async fn submit_selected_signal(
     request: SelectedSignalOrderRequest<'_>,
+) -> Result<CycleResult, (StatusCode, String)> {
+    submit_selected_signal_attempt(request, true).await
+}
+
+async fn submit_selected_signal_attempt(
+    request: SelectedSignalOrderRequest<'_>,
+    retry_once_on_stale_decision: bool,
 ) -> Result<CycleResult, (StatusCode, String)> {
     if is_stablecoin_pair(&request.signal.symbol) {
         return Ok(skipped_for_signal(
@@ -1731,13 +1758,16 @@ async fn submit_selected_signal(
         market_cache_lookup_ms,
         market_http_fetch_ms,
     } = request;
-    // The settings mutex serializes the gate/profile update and snapshot below.
-    // Don't also hold the shared cycle lock while scanning and cloning Settings:
-    // order reservation rechecks the gate under the settings mutex before writing.
+    // The settings mutex serializes the gate/profile update and immutable
+    // decision-context capture below. Reservation rechecks live gates under
+    // the mutex before writing.
     let decision_id = signal_decision_id(signal);
+    let entry_decision_started = Instant::now();
     let SignalSettingsSnapshot {
-        settings: settings_snapshot,
+        decision,
         quote_rate,
+        recent_exploratory_exit_fee_rate: recent_exploratory_exit_fee,
+        settings_persist_revision,
         settings_lock_wait_ms,
         ioc_fallback_for,
         exploratory_event_key,
@@ -1745,14 +1775,7 @@ async fn submit_selected_signal(
         Ok(snapshot) => snapshot,
         Err(reason) => return Ok(skipped_for_signal(signal, &reason)),
     };
-    let recent_exploratory_exit_fee = signal.strategy.as_deref().and_then(|strategy| {
-        recent_exploratory_exit_fee_rate(
-            &settings_snapshot,
-            signal.symbol.as_str(),
-            strategy,
-            now_ms,
-        )
-    });
+    let decision_settings_revision = decision.settings_revision();
     let signal_key = signal.symbol.clone();
     let strategy_key = signal.strategy.as_deref().unwrap_or("unattributed");
     // The paired baseline and close-confirmation candidate use the existing
@@ -1771,7 +1794,7 @@ async fn submit_selected_signal(
     let execution_plan_started = Instant::now();
     let plan = match prepare_signal_execution_plan(
         state,
-        settings_snapshot,
+        decision,
         signal,
         dashboard,
         &market,
@@ -1791,6 +1814,16 @@ async fn submit_selected_signal(
         Err(reason) => return Ok(skipped_for_signal(signal, &reason)),
     };
     let execution_plan_ms = execution_plan_started.elapsed().as_secs_f64() * 1_000.0;
+    record_cycle_lock_scope(
+        state,
+        "signal_entry_decision_local",
+        entry_decision_started.elapsed(),
+    );
+    record_cycle_lock_scope(
+        state,
+        "signal_execution_plan_local",
+        std::time::Duration::from_secs_f64(execution_plan_ms / 1_000.0),
+    );
     let SignalExecutionPlan {
         exploratory: effective_exploratory,
         effective_stop_loss_percent,
@@ -2103,6 +2136,50 @@ async fn submit_selected_signal(
             reservation_lock_started.elapsed(),
         );
         let order_reservation_started = Instant::now();
+        let decision_revision_changed = !decision_settings_revision_is_current(
+            decision_settings_revision,
+            settings.entry_decision_revision(),
+        );
+        let fee_learning_changed = state.settings_persist_revision.load(Ordering::Acquire)
+            != settings_persist_revision
+            && signal.strategy.as_deref().and_then(|strategy| {
+                settings.recent_exploratory_exit_fee_rate(signal.symbol.as_str(), strategy, now_ms)
+            }) != recent_exploratory_exit_fee;
+        if decision_revision_changed || fee_learning_changed {
+            if retry_once_on_stale_decision {
+                drop(settings);
+                drop(cycle_guard);
+                drop(durable_capacity_permit);
+                return Box::pin(submit_selected_signal_attempt(
+                    SelectedSignalOrderRequest {
+                        state,
+                        dashboard,
+                        signal,
+                        exploratory,
+                        scout_assignment,
+                        counterfactual_stop_loss_percent,
+                        counterfactual_take_profit_percent,
+                        signal_selection_ms,
+                        context_threshold_refresh_ms,
+                        cycle_started_at,
+                        now,
+                        now_ms,
+                        market,
+                        bid,
+                        ask,
+                        mid,
+                        market_cache_lookup_ms,
+                        market_http_fetch_ms,
+                    },
+                    false,
+                ))
+                .await;
+            }
+            return Ok(skipped_for_signal(
+                signal,
+                "Settings changed while the entry decision was being prepared; retry with a fresh decision",
+            ));
+        }
         reset_daily_budget(&mut settings);
         if exploratory_event_key
             .as_deref()
@@ -2595,6 +2672,11 @@ async fn submit_selected_signal(
         }
         prune_canonical_lifecycle_links(&mut settings);
         request_settings_persist(state)?;
+        record_cycle_lock_scope(
+            state,
+            "signal_reservation_settings_lock_hold",
+            order_reservation_started.elapsed(),
+        );
         drop(settings);
         // The reservation and global portfolio-cap check are now committed in
         // shared memory while the Settings mutex kept portfolio cap checking
@@ -3005,23 +3087,27 @@ mod selected_signal_order_fee_tests {
         );
         assert!(order_body.get("fill_id").is_none());
         let mut crossing_body = serde_json::json!({"order_type":"ioc"});
-        assert!(apply_scout_passive_retest_request(
-            &mut crossing_body,
-            &assignment,
-            100.0,
-            1_500,
-            1_100,
-            &decision_mark,
-        )
-        .is_err());
-        assert!(scout_passive_retest_request_metadata(
-            &assignment,
-            100.0,
-            assignment.expires_at_ms + 1,
-            1_100,
-            &decision_mark,
-        )
-        .is_err());
+        assert!(
+            apply_scout_passive_retest_request(
+                &mut crossing_body,
+                &assignment,
+                100.0,
+                1_500,
+                1_100,
+                &decision_mark,
+            )
+            .is_err()
+        );
+        assert!(
+            scout_passive_retest_request_metadata(
+                &assignment,
+                100.0,
+                assignment.expires_at_ms + 1,
+                1_100,
+                &decision_mark,
+            )
+            .is_err()
+        );
 
         let mut invalid_source = assignment;
         invalid_source.attribution.context.as_mut().unwrap().level = None;
@@ -3215,9 +3301,11 @@ mod selected_signal_order_fee_tests {
             "scout-arm-no-order:v1:restart-abstention-request"
         );
         assert!(!recovered.execution_feedback_outbox[0].filled);
-        assert!(recovered.execution_feedback_outbox[0]
-            .execution_order_id
-            .is_none());
+        assert!(
+            recovered.execution_feedback_outbox[0]
+                .execution_order_id
+                .is_none()
+        );
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
@@ -3279,10 +3367,12 @@ mod selected_signal_order_fee_tests {
             strategy::ExecutableEvidenceDisposition::Incomplete
         );
         assert!(!evidence.is_source_lineage_complete());
-        assert!(evidence
-            .blockers
-            .iter()
-            .any(|blocker| blocker.starts_with("unsupported_action_no_order:")));
+        assert!(
+            evidence
+                .blockers
+                .iter()
+                .any(|blocker| blocker.starts_with("unsupported_action_no_order:"))
+        );
         assert!(!recovered.execution_feedback_outbox[0].filled);
         assert!(matches!(
             recovered.scout_execution_assignments["unsupported-retest-request"]
@@ -3425,8 +3515,10 @@ mod selected_signal_order_fee_tests {
             assignment.attribution
         );
         assert!(assignment.attribution.has_verified_parameters());
-        assert!(Strategy::from_name(&assignment.strategy)
-            .is_some_and(|strategy| strategy.is_live_insight()));
+        assert!(
+            Strategy::from_name(&assignment.strategy)
+                .is_some_and(|strategy| strategy.is_live_insight())
+        );
         assert!(strategy::core::feedback::valid_source_insight_event_id(
             &assignment.source_insight_event_id
         ));
@@ -3572,10 +3664,12 @@ mod selected_signal_order_fee_tests {
             evidence.disposition,
             strategy::ExecutableEvidenceDisposition::Incomplete
         );
-        assert!(evidence
-            .blockers
-            .iter()
-            .any(|blocker| blocker.starts_with("unsupported_action_no_order:")));
+        assert!(
+            evidence
+                .blockers
+                .iter()
+                .any(|blocker| blocker.starts_with("unsupported_action_no_order:"))
+        );
         assert!(!evidence.certification_eligible);
         assert!(matches!(
             receipt.action,
@@ -3706,8 +3800,8 @@ mod selected_signal_order_fee_tests {
         assert_eq!(expired.audit["baseline_preserved"], true);
 
         let mut mismatched_policy = signal;
-        mismatched_policy.strategy_decision.as_mut().unwrap()["structure_policy_reference"]
-            ["policy_hash"] = serde_json::json!(format!("sha256:{}", "d".repeat(64)));
+        mismatched_policy.strategy_decision.as_mut().unwrap()["structure_policy_reference"]["policy_hash"] =
+            serde_json::json!(format!("sha256:{}", "d".repeat(64)));
         let mismatched = resolve_rev_sfp_entry_policy(
             &settings,
             &mismatched_policy,
@@ -3821,35 +3915,41 @@ mod selected_signal_order_fee_tests {
         );
 
         let stale_decision = serde_json::json!({"live_worker_event_id":"invalid\nevent"});
-        assert!(structure_lineage_for_decision(
-            &signal,
-            Some(&stale_decision),
-            Some("profile-btc-v4"),
-            Some(4)
-        )
-        .0
-        .is_none());
+        assert!(
+            structure_lineage_for_decision(
+                &signal,
+                Some(&stale_decision),
+                Some("profile-btc-v4"),
+                Some(4)
+            )
+            .0
+            .is_none()
+        );
 
         signal.candle_reversals[0].detected_at_ms = Some(1_799_999_999_999);
-        assert!(structure_lineage_for_decision(
-            &signal,
-            Some(&decision),
-            Some("profile-btc-v4"),
-            Some(4)
-        )
-        .0
-        .is_none());
+        assert!(
+            structure_lineage_for_decision(
+                &signal,
+                Some(&decision),
+                Some("profile-btc-v4"),
+                Some(4)
+            )
+            .0
+            .is_none()
+        );
 
         signal.candle_reversals[0].detected_at_ms = Some(1_800_000_000_020);
         signal.candle_reversals[0].market_stream_status = "stale".into();
-        assert!(structure_lineage_for_decision(
-            &signal,
-            Some(&decision),
-            Some("profile-btc-v4"),
-            Some(4)
-        )
-        .0
-        .is_none());
+        assert!(
+            structure_lineage_for_decision(
+                &signal,
+                Some(&decision),
+                Some("profile-btc-v4"),
+                Some(4)
+            )
+            .0
+            .is_none()
+        );
     }
 
     #[test]
@@ -4070,10 +4170,12 @@ mod selected_signal_order_fee_tests {
             "live_worker_event_id": "event-2"
         });
         assert!(source_episode_id_for_decision(Some(&malformed)).is_err());
-        assert!(source_episode_id_for_decision(Some(&serde_json::json!({
-            "live_worker_event_identity_version": 65_536
-        })))
-        .is_err());
+        assert!(
+            source_episode_id_for_decision(Some(&serde_json::json!({
+                "live_worker_event_identity_version": 65_536
+            })))
+            .is_err()
+        );
         assert_eq!(source_episode_id_for_decision(None).unwrap(), None);
     }
 
@@ -4302,5 +4404,32 @@ mod selected_signal_order_fee_tests {
             recent_exploratory_exit_fee_rate(&settings, "BTC-USDT", "live-momentum", now).unwrap();
         assert_eq!(sample_count, 5);
         assert!((exit_fee_rate - (0.0128 / 13.0)).abs() < 1e-12);
+    }
+
+    #[tokio::test]
+    async fn concurrent_settings_revision_update_marks_decision_stale() {
+        let settings = std::sync::Arc::new(tokio::sync::Mutex::new(Settings::default()));
+        let captured_revision = settings.lock().await.entry_decision_revision();
+        let update_settings = std::sync::Arc::clone(&settings);
+        let (updated_tx, updated_rx) = tokio::sync::oneshot::channel();
+        let update = tokio::spawn(async move {
+            let mut settings = update_settings.lock().await;
+            settings.risk_appetite = 0.9;
+            settings.advance_entry_decision_revision();
+            updated_tx.send(()).unwrap();
+        });
+        updated_rx.await.unwrap();
+        let current_settings = settings.lock().await;
+        update.await.unwrap();
+
+        assert_eq!(current_settings.risk_appetite, 0.9);
+        assert!(!decision_settings_revision_is_current(
+            captured_revision,
+            current_settings.entry_decision_revision()
+        ));
+        assert!(decision_settings_revision_is_current(
+            current_settings.entry_decision_revision(),
+            current_settings.entry_decision_revision()
+        ));
     }
 }

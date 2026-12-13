@@ -6,7 +6,7 @@ pub use encoder::*;
 pub const SBE_BLOCK_LENGTH: u16 = 48;
 pub const SBE_TEMPLATE_ID: u16 = 1;
 pub const SBE_SCHEMA_ID: u16 = 1;
-pub const SBE_SCHEMA_VERSION: u16 = 9;
+pub const SBE_SCHEMA_VERSION: u16 = 10;
 
 pub mod encoder {
     use super::*;

@@ -93,16 +93,22 @@ fn age_adjusted_take_profit_percent(
 }
 
 fn adapt_exit_policy(settings: &mut Settings) {
-    settings.stop_loss_percent = settings
+    let stop_loss_percent = settings
         .stop_loss_percent
         .clamp(MIN_STOP_LOSS_PERCENT, MAX_STOP_LOSS_PERCENT);
-    let candidate =
-        risk_adjusted_take_profit_percent(settings.stop_loss_percent, settings.risk_appetite);
-    settings.take_profit_percent = confidence_adjusted_take_profit_percent(
+    let candidate = risk_adjusted_take_profit_percent(stop_loss_percent, settings.risk_appetite);
+    let take_profit_percent = confidence_adjusted_take_profit_percent(
         &closed_trade_learning_returns(settings),
         candidate,
-        settings.stop_loss_percent,
+        stop_loss_percent,
     );
+    if settings.stop_loss_percent != stop_loss_percent
+        || settings.take_profit_percent != take_profit_percent
+    {
+        settings.stop_loss_percent = stop_loss_percent;
+        settings.take_profit_percent = take_profit_percent;
+        settings.advance_entry_decision_revision();
+    }
 }
 
 #[cfg(test)]

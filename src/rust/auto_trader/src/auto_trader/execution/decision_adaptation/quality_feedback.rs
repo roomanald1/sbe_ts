@@ -797,9 +797,10 @@ impl ExplorationRiskAdjustment {
 
 fn contextual_exploration_risk_adjustment(
     signal: &Signal,
-    settings: &Settings,
+    settings: &impl EntryDecisionSettings,
     now_ms: u64,
 ) -> ExplorationRiskAdjustment {
+    let settings = settings.entry_settings();
     let Some(strategy) = signal
         .strategy
         .as_deref()
@@ -816,7 +817,7 @@ fn contextual_exploration_risk_adjustment(
     const WINDOW_MS: u64 = 6 * 60 * 60 * 1_000;
     let as_of_ms = now_ms.min(signal.timestamp);
     let mut samples = Vec::<(u64, f64, String)>::new();
-    for (key, returns) in &settings.recent_profile_context_returns {
+    for (key, returns) in settings.recent_profile_context_returns {
         let Some((_, context)) = key.split_once('|') else {
             continue;
         };
@@ -1320,7 +1321,12 @@ mod execution_outcome_feedback_tests {
     }
 }
 
-fn has_recent_profile_loss_cluster(signal: &Signal, settings: &Settings, now_ms: u64) -> bool {
+fn has_recent_profile_loss_cluster(
+    signal: &Signal,
+    settings: &impl EntryDecisionSettings,
+    now_ms: u64,
+) -> bool {
+    let settings = settings.entry_settings();
     let Some(strategy) = signal.strategy.as_deref().and_then(Strategy::from_name) else {
         return false;
     };

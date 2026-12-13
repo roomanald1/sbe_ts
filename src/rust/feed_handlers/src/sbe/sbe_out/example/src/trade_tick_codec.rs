@@ -1,12 +1,12 @@
 use crate::*;
 
-pub use decoder::*;
 pub use encoder::*;
+pub use decoder::*;
 
-pub const SBE_BLOCK_LENGTH: u16 = 89;
+pub const SBE_BLOCK_LENGTH: u16 = 114;
 pub const SBE_TEMPLATE_ID: u16 = 3;
 pub const SBE_SCHEMA_ID: u16 = 1;
-pub const SBE_SCHEMA_VERSION: u16 = 9;
+pub const SBE_SCHEMA_VERSION: u16 = 10;
 
 pub mod encoder {
     use super::*;
@@ -211,7 +211,65 @@ pub mod encoder {
             let offset = self.offset + 88;
             self.get_buf_mut().put_u8_at(offset, value);
         }
+
+        /// primitive field 'producerId'
+        /// - min value: 0
+        /// - max value: 254
+        /// - null value: 255
+        /// - characterEncoding: null
+        /// - semanticType: null
+        /// - encodedOffset: 89
+        /// - encodedLength: 1
+        #[inline]
+        pub fn producer_id(&mut self, value: u8) {
+            let offset = self.offset + 89;
+            self.get_buf_mut().put_u8_at(offset, value);
+        }
+
+        /// primitive field 'sourceEpochHigh'
+        /// - min value: 0
+        /// - max value: -2
+        /// - null value: -1
+        /// - characterEncoding: null
+        /// - semanticType: null
+        /// - encodedOffset: 90
+        /// - encodedLength: 8
+        #[inline]
+        pub fn source_epoch_high(&mut self, value: u64) {
+            let offset = self.offset + 90;
+            self.get_buf_mut().put_u64_at(offset, value);
+        }
+
+        /// primitive field 'sourceEpochLow'
+        /// - min value: 0
+        /// - max value: -2
+        /// - null value: -1
+        /// - characterEncoding: null
+        /// - semanticType: null
+        /// - encodedOffset: 98
+        /// - encodedLength: 8
+        #[inline]
+        pub fn source_epoch_low(&mut self, value: u64) {
+            let offset = self.offset + 98;
+            self.get_buf_mut().put_u64_at(offset, value);
+        }
+
+        /// primitive field 'sourceRecordSequence'
+        /// - min value: 0
+        /// - max value: -2
+        /// - null value: -1
+        /// - characterEncoding: null
+        /// - semanticType: null
+        /// - encodedOffset: 106
+        /// - encodedLength: 8
+        #[inline]
+        pub fn source_record_sequence(&mut self, value: u64) {
+            let offset = self.offset + 106;
+            self.get_buf_mut().put_u64_at(offset, value);
+        }
+
     }
+
 } // end encoder
 
 pub mod decoder {
@@ -383,5 +441,47 @@ pub mod decoder {
         pub fn side(&self) -> u8 {
             self.get_buf().get_u8_at(self.offset + 88)
         }
+
+        /// primitive field - 'REQUIRED'
+        #[inline]
+        pub fn producer_id(&self) -> u8 {
+            if self.acting_version < 10 {
+                return 0xff_u8;
+            }
+
+            self.get_buf().get_u8_at(self.offset + 89)
+        }
+
+        /// primitive field - 'REQUIRED'
+        #[inline]
+        pub fn source_epoch_high(&self) -> u64 {
+            if self.acting_version < 10 {
+                return 0xffffffffffffffff_u64;
+            }
+
+            self.get_buf().get_u64_at(self.offset + 90)
+        }
+
+        /// primitive field - 'REQUIRED'
+        #[inline]
+        pub fn source_epoch_low(&self) -> u64 {
+            if self.acting_version < 10 {
+                return 0xffffffffffffffff_u64;
+            }
+
+            self.get_buf().get_u64_at(self.offset + 98)
+        }
+
+        /// primitive field - 'REQUIRED'
+        #[inline]
+        pub fn source_record_sequence(&self) -> u64 {
+            if self.acting_version < 10 {
+                return 0xffffffffffffffff_u64;
+            }
+
+            self.get_buf().get_u64_at(self.offset + 106)
+        }
+
     }
+
 } // end decoder

@@ -32,7 +32,6 @@ pub async fn router() -> anyhow::Result<Router> {
         store.ensure_market_mark_polling(&symbol);
     }
     let barrier_store = Arc::clone(&store);
-    let fx_evidence_store = Arc::clone(&store);
     tokio::spawn(async move {
         barrier_order_loop(barrier_store).await;
     });
@@ -40,6 +39,32 @@ pub async fn router() -> anyhow::Result<Router> {
     tokio::spawn(async move {
         expire_orders_loop(expiry_store).await;
     });
+    spawn_feedhandlers_fx_consumer(Arc::clone(&store));
+    // Keep the REST fallback cache warm so order capacity checks do not need
+    // to wait on an OKX request when the USD-rate feed is temporarily stale.
+    tokio::spawn(async move {
+        loop {
+            if let Err((status, error)) = get_usd_rates().await {
+                crate::service_log!(
+                    "WARN",
+                    "Could not refresh USD conversion rates ({status}): {error}"
+                );
+            }
+            tokio::time::sleep(Duration::from_secs(10)).await;
+        }
+    });
+    let router = position_router(Arc::clone(&store));
+    let port =
+        std::env::var("POSITION_MANAGEMENT_RSOCKET_PORT").unwrap_or_else(|_| "10005".to_owned());
+    start_position_rsocket(
+        router.clone(),
+        Arc::clone(&store),
+        format!("0.0.0.0:{port}"),
+    );
+    Ok(router)
+}
+
+fn spawn_feedhandlers_fx_consumer(store: Arc<PositionStore>) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
         loop {
             match crate::feed_client::stream("usd-rates:*".to_owned()).await {
@@ -55,8 +80,7 @@ pub async fn router() -> anyhow::Result<Router> {
                                     .values()
                                     .any(|rate| rate.is_finite() && *rate > 0.0) =>
                             {
-                                persist_feedhandlers_fx_evidence(&snapshot, &fx_evidence_store)
-                                    .await;
+                                persist_feedhandlers_fx_evidence(&snapshot, &store).await;
                                 let cache =
                                     USD_RATE_STREAM_CACHE.get_or_init(|| StdRwLock::new(None));
                                 if let Ok(mut current) = cache.write() {
@@ -82,29 +106,7 @@ pub async fn router() -> anyhow::Result<Router> {
             }
             tokio::time::sleep(Duration::from_secs(1)).await;
         }
-    });
-    // Keep the REST fallback cache warm so order capacity checks do not need
-    // to wait on an OKX request when the USD-rate feed is temporarily stale.
-    tokio::spawn(async move {
-        loop {
-            if let Err((status, error)) = get_usd_rates().await {
-                crate::service_log!(
-                    "WARN",
-                    "Could not refresh USD conversion rates ({status}): {error}"
-                );
-            }
-            tokio::time::sleep(Duration::from_secs(10)).await;
-        }
-    });
-    let router = position_router(Arc::clone(&store));
-    let port =
-        std::env::var("POSITION_MANAGEMENT_RSOCKET_PORT").unwrap_or_else(|_| "10005".to_owned());
-    start_position_rsocket(
-        router.clone(),
-        Arc::clone(&store),
-        format!("0.0.0.0:{port}"),
-    );
-    Ok(router)
+    })
 }
 
 async fn persist_feedhandlers_fx_evidence(snapshot: &UsdRatesResponse, store: &PositionStore) {
@@ -310,6 +312,33 @@ pub async fn start_test_rsocket_service_with_barrier_worker_and_market_mark_poll
     Ok((server, barrier_worker, market_mark_poller))
 }
 
+/// Start the isolated PM test service with its real FeedHandlers USD-rate
+/// stream consumer enabled, using the same payload parser and FX persistence
+/// path as production startup.
+#[cfg(feature = "test-support")]
+pub async fn start_test_rsocket_service_with_barrier_worker_market_mark_poller_and_fx_stream(
+    path: PathBuf,
+    address: String,
+    clock: Arc<std::sync::atomic::AtomicU64>,
+    symbol: &str,
+) -> anyhow::Result<(
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+    tokio::task::JoinHandle<()>,
+)> {
+    crate::positions::paper_exchange_client::clear_paper_exchange_client_for_tests();
+    let mut store = PositionStore::load_from_path_without_writer(path).await?;
+    store.test_clock = Some(clock);
+    let store = Arc::new(store);
+    let _ = POSITION_STORE_FOR_QUEUE_METRICS.set(Arc::clone(&store));
+    spawn_feedhandlers_fx_consumer(Arc::clone(&store));
+    let market_mark_poller = store.start_test_market_mark_poller(symbol).await?;
+    let router = position_router(Arc::clone(&store));
+    let barrier_worker = tokio::spawn(barrier_order_loop(Arc::clone(&store)));
+    let server = start_position_rsocket(router, store, address);
+    Ok((server, barrier_worker, market_mark_poller))
+}
+
 /// Start an isolated test PM service whose market-source client is bound to
 /// the supplied per-arm Paper Exchange endpoint and durable ledger path.
 /// Production startup continues to use its process-level endpoint setting.
@@ -330,6 +359,7 @@ pub async fn start_test_rsocket_service_with_barrier_worker_and_market_mark_poll
     store.test_paper_exchange_endpoint = Some(paper_exchange_endpoint);
     let store = Arc::new(store);
     let _ = POSITION_STORE_FOR_QUEUE_METRICS.set(Arc::clone(&store));
+    spawn_feedhandlers_fx_consumer(Arc::clone(&store));
     let market_mark_poller = store.start_test_market_mark_poller(symbol).await?;
     let router = position_router(Arc::clone(&store));
     let barrier_worker = tokio::spawn(barrier_order_loop(Arc::clone(&store)));

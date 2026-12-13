@@ -16,7 +16,8 @@ use insights::{
     signals::{
         ExternalMarketFeatures, NewsAttribution, NewsHeadlineAttribution,
         RestorableStructureCheckpoint, ScoutPathSample, SignalEngine, SignalEvaluation,
-        SignalSnapshot, SignalStore, StoredSignalRecord, StructureIdentityCheckpoint,
+        SignalSnapshot, SignalStore, SourceRecordIdentity, StoredSignalRecord,
+        StructureIdentityCheckpoint,
     },
 };
 use rsocket_rust::prelude::*;
@@ -50,6 +51,8 @@ enum SignalFeedEvent {
         is_buy: bool,
         #[serde(default)]
         trade_id: Option<String>,
+        #[serde(default)]
+        source_record: Option<SourceRecordIdentity>,
     },
     Book {
         timestamp: u64,

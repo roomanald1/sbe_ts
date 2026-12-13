@@ -57,9 +57,10 @@ fn learned_strategy_size_multiplier(outcomes: &LearningStats) -> f64 {
 /// evidence earns a larger multiplier only while it remains fresh.
 fn progressive_exploration_size_multiplier(
     signal: &Signal,
-    settings: &Settings,
+    settings: &impl EntryDecisionSettings,
     now_ms: u64,
 ) -> f64 {
+    let settings = settings.entry_settings();
     let baseline = MIN_SIGNAL_STRENGTH_SIZE_MULTIPLIER;
     let Some(strategy) = signal.strategy.as_deref().and_then(Strategy::from_name) else {
         return baseline;
@@ -158,7 +159,7 @@ fn progressive_exploration_size_multiplier(
         let freshness = returns_freshness(
             signal,
             signal.timestamp,
-            returns_latest_timestamp(settings, &context_key, signal.timestamp),
+            returns_latest_timestamp(&settings, &context_key, signal.timestamp),
         );
         let edge_scale = if uncertainty_adjusted_edge > 0.0 {
             baseline
@@ -170,7 +171,7 @@ fn progressive_exploration_size_multiplier(
             // decay a losing profile back into a larger cold-start allocation.
             baseline * (1.0 + uncertainty_adjusted_edge / risk_scale).clamp(0.0, 1.0)
         };
-        return apply_execution_quality(edge_scale, signal, settings);
+        return apply_execution_quality(edge_scale, signal, &settings);
     }
 
     // A source-backed exact-profile Learning row can support a continuous
@@ -182,12 +183,12 @@ fn progressive_exploration_size_multiplier(
         .as_ref()
         .and_then(|decision| decision.get("strategy_walk_forward"))
     else {
-        return apply_execution_quality(baseline, signal, settings);
+        return apply_execution_quality(baseline, signal, &settings);
     };
     let Ok(evidence) =
         serde_json::from_value::<strategy::StrategyWalkForwardEvidence>(evidence_value.clone())
     else {
-        return apply_execution_quality(baseline, signal, settings);
+        return apply_execution_quality(baseline, signal, &settings);
     };
     if !matches!(
         evidence.evidence_scope,
@@ -202,7 +203,7 @@ fn progressive_exploration_size_multiplier(
         || evidence.last_sample_timestamp_ms >= signal.timestamp
         || evidence.last_sample_timestamp_ms > now_ms
     {
-        return apply_execution_quality(baseline, signal, settings);
+        return apply_execution_quality(baseline, signal, &settings);
     }
     if let Some(lineage) = evidence.validation_lineage.as_ref() {
         let direction = if signal.direction == "bullish" {
@@ -220,7 +221,7 @@ fn progressive_exploration_size_multiplier(
             || lineage.market_regime != signal.market_regime
             || lineage.direction.as_deref() != Some(direction)
         {
-            return apply_execution_quality(baseline, signal, settings);
+            return apply_execution_quality(baseline, signal, &settings);
         }
     }
     let (Some(net_edge), Some(effective_n), Some(positive_rate)) = (
@@ -228,7 +229,7 @@ fn progressive_exploration_size_multiplier(
         evidence.effective_sample_size,
         evidence.positive_net_rate,
     ) else {
-        return apply_execution_quality(baseline, signal, settings);
+        return apply_execution_quality(baseline, signal, &settings);
     };
     if !net_edge.is_finite()
         || !effective_n.is_finite()
@@ -237,14 +238,14 @@ fn progressive_exploration_size_multiplier(
         || !positive_rate.is_finite()
         || !(0.0..=1.0).contains(&positive_rate)
     {
-        return apply_execution_quality(baseline, signal, settings);
+        return apply_execution_quality(baseline, signal, &settings);
     }
     let interval_width = match (
         evidence.expectancy_ci_low_percent,
         evidence.expectancy_ci_high_percent,
     ) {
         (Some(low), Some(high)) if low.is_finite() && high.is_finite() && low <= high => high - low,
-        _ => return apply_execution_quality(baseline, signal, settings),
+        _ => return apply_execution_quality(baseline, signal, &settings),
     };
     let downside = evidence
         .downside_loss_percent
@@ -265,10 +266,15 @@ fn progressive_exploration_size_multiplier(
     } else {
         baseline * (1.0 + net_edge / risk_scale).clamp(0.0, 1.0)
     };
-    apply_execution_quality(multiplier, signal, settings)
+    apply_execution_quality(multiplier, signal, &settings)
 }
 
-fn returns_latest_timestamp(settings: &Settings, context_key: &str, as_of_ms: u64) -> u64 {
+fn returns_latest_timestamp(
+    settings: &impl EntryDecisionSettings,
+    context_key: &str,
+    as_of_ms: u64,
+) -> u64 {
+    let settings = settings.entry_settings();
     settings
         .recent_profile_context_returns
         .get(context_key)
@@ -305,7 +311,12 @@ fn returns_freshness(signal: &Signal, as_of_ms: u64, latest_ms: u64) -> f64 {
     0.5_f64.powf(age_ms as f64 / maximum_age_ms as f64)
 }
 
-fn apply_execution_quality(multiplier: f64, signal: &Signal, settings: &Settings) -> f64 {
+fn apply_execution_quality(
+    multiplier: f64,
+    signal: &Signal,
+    settings: &impl EntryDecisionSettings,
+) -> f64 {
+    let settings = settings.entry_settings();
     let prefix = format!("{}:exec:", market_context(signal));
     let (samples, fills) = settings
         .learned_execution_stats
@@ -400,9 +411,10 @@ fn directional_budget_confidence(signal: &Signal) -> f64 {
 }
 
 fn strategy_learning_stats_across_symbols(
-    settings: &Settings,
+    settings: &impl EntryDecisionSettings,
     strategy: Strategy,
 ) -> LearningStats {
+    let settings = settings.entry_settings();
     settings
         .learned_profiles
         .values()
@@ -415,7 +427,8 @@ fn strategy_learning_stats_across_symbols(
         })
 }
 
-fn daily_shared_pool_ceiling(settings: &Settings, strategy: &str) -> f64 {
+fn daily_shared_pool_ceiling(settings: &impl EntryDecisionSettings, strategy: &str) -> f64 {
+    let settings = settings.entry_settings();
     let Some(kind) = Strategy::from_name(strategy)
         .filter(|kind| !kind.is_live_insight() && !kind.is_dated_carry())
     else {
@@ -432,15 +445,21 @@ fn daily_shared_pool_ceiling(settings: &Settings, strategy: &str) -> f64 {
             .unwrap_or(1.0)
 }
 
-fn paper_learning_exploration_active(settings: &Settings, now_ms: u64) -> bool {
+fn paper_learning_exploration_active(settings: &impl EntryDecisionSettings, now_ms: u64) -> bool {
+    let settings = settings.entry_settings();
     now_ms < settings.paper_learning_exploration_until_ms
 }
 
-fn intraday_strategy_size_multiplier(settings: &Settings, strategy: Strategy, now_ms: u64) -> f64 {
+fn intraday_strategy_size_multiplier(
+    settings: &impl EntryDecisionSettings,
+    strategy: Strategy,
+    now_ms: u64,
+) -> f64 {
+    let settings = settings.entry_settings();
     if strategy.is_live_insight() {
         // Live strategies use symbol/direction risk at the entry, while strict
         // promotion still requires validated Scout evidence.
-        return if paper_learning_exploration_active(settings, now_ms) {
+        return if paper_learning_exploration_active(&settings, now_ms) {
             0.20
         } else {
             1.0
@@ -454,11 +473,16 @@ fn intraday_strategy_size_multiplier(settings: &Settings, strategy: Strategy, no
         .min(1.0)
 }
 
-fn learned_strategy_entry_paused(settings: &Settings, strategy: Strategy, now_ms: u64) -> bool {
+fn learned_strategy_entry_paused(
+    settings: &impl EntryDecisionSettings,
+    strategy: Strategy,
+    now_ms: u64,
+) -> bool {
+    let settings = settings.entry_settings();
     if strategy.is_live_insight() {
         return false;
     }
-    if strategy.is_live_insight() && paper_learning_exploration_active(settings, now_ms) {
+    if strategy.is_live_insight() && paper_learning_exploration_active(&settings, now_ms) {
         return false;
     }
     settings
@@ -478,18 +502,19 @@ fn is_portfolio_rebalance_signal(signal: &Signal, strategy: Option<Strategy>) ->
 }
 
 fn learned_pause_block_reason(
-    settings: &Settings,
+    settings: &impl EntryDecisionSettings,
     strategy: Option<Strategy>,
     signal: &Signal,
     is_portfolio_rebalance: bool,
     direction: &str,
     now_ms: u64,
 ) -> Option<String> {
+    let settings = settings.entry_settings();
     if is_portfolio_rebalance && direction == "bearish" {
         return None;
     }
     let kind = strategy?;
-    if !learned_strategy_entry_paused(settings, kind, now_ms) {
+    if !learned_strategy_entry_paused(&settings, kind, now_ms) {
         return None;
     }
     validated_strategy_entry_edge_at(signal, kind, now_ms).err()
@@ -861,7 +886,7 @@ fn allow_bounded_strategy_exploration(
 }
 
 fn strategy_entry_walk_forward_gate(
-    settings: &Settings,
+    settings: &impl EntryDecisionSettings,
     signal: &Signal,
     strategy: Option<Strategy>,
     is_portfolio_rebalance: bool,
@@ -869,9 +894,10 @@ fn strategy_entry_walk_forward_gate(
     exploratory: bool,
     now_ms: u64,
 ) -> Result<(), String> {
+    let settings = settings.entry_settings();
     if !exploratory {
         if let Some(reason) = learned_pause_block_reason(
-            settings,
+            &settings,
             strategy,
             signal,
             is_portfolio_rebalance,
@@ -895,11 +921,13 @@ fn strategy_entry_walk_forward_gate(
     Ok(())
 }
 
-fn exploratory_notional_cap(settings: &Settings, risk_size_scale: f64) -> f64 {
+fn exploratory_notional_cap(settings: &impl EntryDecisionSettings, risk_size_scale: f64) -> f64 {
+    let settings = settings.entry_settings();
     settings.max_order_notional * (settings.exploration_percent / 100.0) * risk_size_scale
 }
 
-fn risk_fraction(settings: &Settings) -> f64 {
+fn risk_fraction(settings: &impl EntryDecisionSettings) -> f64 {
+    let settings = settings.entry_settings();
     if settings.risk_limited_sizing {
         0.25
     } else {
@@ -907,10 +935,11 @@ fn risk_fraction(settings: &Settings) -> f64 {
     }
 }
 
-fn risk_bounded_order_cap(settings: &Settings, initial_cap: f64) -> f64 {
+fn risk_bounded_order_cap(settings: &impl EntryDecisionSettings, initial_cap: f64) -> f64 {
+    let settings = settings.entry_settings();
     initial_cap
         .min(settings.max_order_notional)
-        .min(settings.max_order_notional * risk_fraction(settings))
+        .min(settings.max_order_notional * risk_fraction(&settings))
 }
 
 /// Bound notional against the risk allowance established before a profile exit
@@ -1007,14 +1036,15 @@ fn strategy_scout_entry_limits(
 }
 
 fn signal_weighted_strategy_budget(
-    settings: &Settings,
+    settings: &impl EntryDecisionSettings,
     dashboard: &Dashboard,
     strategy: Strategy,
     category: StrategyCategory,
     now_ms: u64,
 ) -> f64 {
+    let settings = settings.entry_settings();
     let _ = category;
-    shared_candidate_allocations(settings, dashboard, now_ms, None)
+    shared_candidate_allocations(&settings, dashboard, now_ms, None)
         .iter()
         .filter(|(key, _)| key.0 == strategy.as_str())
         .map(|(_, allocation)| allocation.effective_allocation)
@@ -1030,15 +1060,16 @@ fn allocation_horizon(strategy: Strategy) -> &'static str {
 
 fn signal_candidate_budget(
     state: &AutoTraderState,
-    settings: &Settings,
+    settings: &impl EntryDecisionSettings,
     dashboard: &Dashboard,
     strategy: Strategy,
     signal: &Signal,
     exploratory_authorized: bool,
     now_ms: u64,
 ) -> f64 {
+    let settings = settings.entry_settings();
     let candidates = shared_candidate_allocations(
-        settings,
+        &settings,
         dashboard,
         now_ms,
         Some((signal, exploratory_authorized)),
@@ -1058,7 +1089,12 @@ fn signal_candidate_budget(
         .unwrap_or(0.0)
 }
 
-fn allocation_equity_series(signal: &Signal, settings: &Settings, now_ms: u64) -> Vec<(u64, f64)> {
+fn allocation_equity_series(
+    signal: &Signal,
+    settings: &impl EntryDecisionSettings,
+    now_ms: u64,
+) -> Vec<(u64, f64)> {
+    let settings = settings.entry_settings();
     let Some(strategy) = signal.strategy.as_deref().and_then(Strategy::from_name) else {
         return Vec::new();
     };
@@ -1096,9 +1132,10 @@ fn allocation_equity_series(signal: &Signal, settings: &Settings, now_ms: u64) -
 fn shared_allocation_correlation_factor(
     weights: &BTreeMap<(String, String, String), (f64, bool)>,
     candidates: &BTreeMap<(String, String, String), &Signal>,
-    settings: &Settings,
+    settings: &impl EntryDecisionSettings,
     now_ms: u64,
 ) -> f64 {
+    let settings = settings.entry_settings();
     let active = weights
         .iter()
         .filter_map(|(key, (weight, _))| {
@@ -1112,7 +1149,7 @@ fn shared_allocation_correlation_factor(
     }
     let series = active
         .iter()
-        .map(|(_, signal)| allocation_equity_series(signal, settings, now_ms))
+        .map(|(_, signal)| allocation_equity_series(signal, &settings, now_ms))
         .collect::<Vec<_>>();
     let diagonal = active
         .iter()
@@ -1141,13 +1178,14 @@ fn shared_allocation_correlation_factor(
 }
 
 fn shared_candidate_allocations(
-    settings: &Settings,
+    settings: &impl EntryDecisionSettings,
     dashboard: &Dashboard,
     now_ms: u64,
     selected_candidate: Option<(&Signal, bool)>,
 ) -> BTreeMap<(String, String, String), CapitalAllocationCandidateSnapshot> {
+    let settings = settings.entry_settings();
     const MAX_CANDIDATES: usize = 256;
-    let available = (settings.daily_notional_limit - allocated_notional(settings)).max(0.0);
+    let available = (settings.daily_notional_limit - allocated_notional(&settings)).max(0.0);
     if available <= 0.0 {
         return BTreeMap::new();
     }
@@ -1158,7 +1196,7 @@ fn shared_candidate_allocations(
         .filter(|kind| !kind.is_legacy_composite() && !kind.is_dated_carry())
         .filter(|kind| {
             if kind.is_live_insight() {
-                intraday_strategy_size_multiplier(settings, *kind, now_ms) > 0.0
+                intraday_strategy_size_multiplier(&settings, *kind, now_ms) > 0.0
             } else {
                 settings
                     .learned_strategy_size_multipliers
@@ -1220,7 +1258,7 @@ fn shared_candidate_allocations(
         let setup_confidence = directional_budget_confidence(signal);
         let weight = if strict_eligible {
             let learning = if kind.is_live_insight() {
-                intraday_strategy_size_multiplier(settings, kind, now_ms)
+                intraday_strategy_size_multiplier(&settings, kind, now_ms)
             } else {
                 settings
                     .learned_strategy_size_multipliers
@@ -1236,9 +1274,9 @@ fn shared_candidate_allocations(
             .filter(|weight| weight.is_finite() && *weight > 0.0)
             .unwrap_or(0.0)
         } else if exploratory_eligible {
-            let learning = progressive_exploration_size_multiplier(signal, settings, now_ms);
+            let learning = progressive_exploration_size_multiplier(signal, &settings, now_ms);
             let regime_risk =
-                contextual_exploration_risk_adjustment(signal, settings, now_ms).scale;
+                contextual_exploration_risk_adjustment(signal, &settings, now_ms).scale;
             let score = setup_confidence * learning * regime_risk;
             maximum_exploratory_score = maximum_exploratory_score.max(score);
             score
@@ -1268,7 +1306,7 @@ fn shared_candidate_allocations(
         .map(|(weight, _)| *weight)
         .sum::<f64>();
     let correlation_factor =
-        shared_allocation_correlation_factor(&weights, &allocation_signals, settings, now_ms);
+        shared_allocation_correlation_factor(&weights, &allocation_signals, &settings, now_ms);
     let risk_adjusted_available = available * correlation_factor;
     let exploratory_pool = if exploratory_weight_total > 0.0 {
         risk_adjusted_available
@@ -1288,7 +1326,7 @@ fn shared_candidate_allocations(
         return BTreeMap::new();
     }
     for (key, (weight, strict_eligible)) in weights.into_iter().take(MAX_CANDIDATES) {
-        let committed = allocated_notional_for_candidate(settings, &key.0, &key.1);
+        let committed = allocated_notional_for_candidate(&settings, &key.0, &key.1);
         let allocation = if strict_eligible {
             if strict_weight_total > 0.0 {
                 strict_pool * weight / strict_weight_total
@@ -1323,14 +1361,19 @@ fn shared_candidate_allocations(
     result
 }
 
-fn intraday_shared_pool_ceiling(settings: &Settings, strategy: &str, now_ms: u64) -> f64 {
+fn intraday_shared_pool_ceiling(
+    settings: &impl EntryDecisionSettings,
+    strategy: &str,
+    now_ms: u64,
+) -> f64 {
+    let settings = settings.entry_settings();
     let Some(kind) = Strategy::from_name(strategy).filter(|kind| kind.is_live_insight()) else {
         return 0.0;
     };
     if !settings.strategies.contains(&kind) {
         return 0.0;
     }
-    settings.daily_notional_limit * intraday_strategy_size_multiplier(settings, kind, now_ms)
+    settings.daily_notional_limit * intraday_strategy_size_multiplier(&settings, kind, now_ms)
 }
 
 fn signal_strategy_order_size_multiplier(
@@ -1398,13 +1441,14 @@ struct SignalExecutionPlan {
 }
 
 fn exit_parameter_source(
-    settings: &Settings,
+    settings: &impl EntryDecisionSettings,
     signal: &Signal,
     strategy_profile: Option<&StrategyParameterProfile>,
     strategy: Option<Strategy>,
     parameter_key: &str,
     validated_policy_supplies_value: bool,
 ) -> &'static str {
+    let settings = settings.entry_settings();
     let Some(profile) = strategy_profile else {
         return "global_fallback";
     };
@@ -1437,7 +1481,7 @@ fn exit_parameter_source(
 }
 
 fn exit_parameter_provenance(
-    settings: &Settings,
+    settings: &impl EntryDecisionSettings,
     signal: &Signal,
     strategy_profile: Option<&StrategyParameterProfile>,
     strategy: Option<Strategy>,
@@ -1448,6 +1492,7 @@ fn exit_parameter_provenance(
     selected_take_profit_percent: f64,
     effective_take_profit_percent: f64,
 ) -> serde_json::Value {
+    let settings = settings.entry_settings();
     let stop_key = StrategyParameterKey::StopLossPercent.as_str();
     let target_key = StrategyParameterKey::TakeProfitPercent.as_str();
     let profile_values = strategy_profile
@@ -1484,7 +1529,7 @@ fn exit_parameter_provenance(
         "contextual_stop_overlay"
     } else {
         exit_parameter_source(
-            settings,
+            &settings,
             signal,
             strategy_profile,
             strategy,
@@ -1573,7 +1618,7 @@ fn exit_parameter_provenance(
         },
         "take_profit": {
             "source": exit_parameter_source(
-                settings, signal, strategy_profile, strategy, target_key,
+                &settings, signal, strategy_profile, strategy, target_key,
                 active_policy.is_some_and(|policy| policy.take_profit_percent.is_some()),
             ),
             "selected_percent": selected_take_profit_percent,
@@ -1585,7 +1630,7 @@ fn exit_parameter_provenance(
         },
         "trailing_protection": {
             "source": exit_parameter_source(
-                settings, signal, strategy_profile, strategy,
+                &settings, signal, strategy_profile, strategy,
                 StrategyParameterKey::TrailingActivationPercent.as_str(),
                 active_policy.is_some_and(|policy| policy.trailing_activation_percent.is_some()),
             ),
@@ -1602,7 +1647,7 @@ fn exit_parameter_provenance(
         },
         "profit_protection": {
             "source": exit_parameter_source(
-                settings, signal, strategy_profile, strategy,
+                &settings, signal, strategy_profile, strategy,
                 StrategyParameterKey::ProfitProtectionActivationPercent.as_str(),
                 active_policy.is_some(),
             ),
@@ -1621,7 +1666,7 @@ fn exit_parameter_provenance(
         },
         "breakeven_protection": {
             "source": exit_parameter_source(
-                settings, signal, strategy_profile, strategy,
+                &settings, signal, strategy_profile, strategy,
                 StrategyParameterKey::BreakevenActivationPercent.as_str(),
                 active_policy.is_some_and(|policy| policy.breakeven_activation_percent.is_some()),
             ),
@@ -2148,7 +2193,7 @@ fn rev_sfp_source_event_id(decision: Option<&serde_json::Value>) -> Option<&str>
 }
 
 fn resolve_rev_sfp_entry_policy(
-    settings: &Settings,
+    settings: &impl EntryDecisionSettings,
     signal: &Signal,
     strategy_profile: Option<&StrategyParameterProfile>,
     strategy: Option<Strategy>,
@@ -2160,6 +2205,7 @@ fn resolve_rev_sfp_entry_policy(
     has_validated_exit_policy: bool,
     has_contextual_stop: bool,
 ) -> RevSfpPolicyResolution {
+    let settings = settings.entry_settings();
     let decision = signal.strategy_decision.as_ref();
     let (attribution, reference) = structure_lineage_for_decision(
         signal,
@@ -2968,7 +3014,7 @@ fn execution_learning_decision(
 
 async fn prepare_signal_execution_plan(
     state: &AutoTraderState,
-    settings: Settings,
+    settings: impl EntryDecisionSettings,
     signal: &Signal,
     dashboard: &Dashboard,
     market: &serde_json::Value,
@@ -2982,6 +3028,7 @@ async fn prepare_signal_execution_plan(
     counterfactual_stop_loss_percent: f64,
     counterfactual_take_profit_percent: f64,
 ) -> Result<SignalExecutionPlan, String> {
+    let settings = settings.entry_settings();
     let strategy = signal.strategy.as_deref().and_then(Strategy::from_name);
     let paper_learning_exploration = paper_learning_exploration_active(&settings, now_ms)
         && strategy.is_some_and(|kind| kind.is_live_insight());
@@ -3660,7 +3707,18 @@ mod signal_execution_budget_tests {
             false,
             now_ms,
         );
+        let context = EntryDecisionContext::from_settings(&settings, 1);
+        let context_strict = strategy_entry_walk_forward_gate(
+            &context,
+            &strict_signal,
+            Some(Strategy::Donchian20Btc200),
+            false,
+            false,
+            false,
+            now_ms,
+        );
         assert!(strict.is_err());
+        assert_eq!(strict, context_strict);
         assert!(strict.unwrap_err().contains("walk_forward_missing"));
     }
 
@@ -6559,6 +6617,114 @@ pub(super) mod rev_sfp_entry_policy_consumer_tests {
         (signal, settings)
     }
 
+    fn assert_decision_plan_parity(
+        full_settings: &SignalExecutionPlan,
+        decision_context: &SignalExecutionPlan,
+    ) {
+        assert_eq!(full_settings.exploratory, decision_context.exploratory);
+        assert_eq!(
+            full_settings.effective_stop_loss_percent,
+            decision_context.effective_stop_loss_percent
+        );
+        assert_eq!(
+            full_settings.effective_take_profit_percent,
+            decision_context.effective_take_profit_percent
+        );
+        let normalize_selection_timestamp = |provenance: &serde_json::Value| {
+            let mut normalized = provenance.clone();
+            let selected_at_ms = normalized
+                .as_object_mut()
+                .and_then(|object| object.remove("selected_at_ms"))
+                .and_then(|timestamp| timestamp.as_u64())
+                .expect("exit provenance must retain a valid selection timestamp");
+            (normalized, selected_at_ms)
+        };
+        let (full_provenance, full_selected_at_ms) =
+            normalize_selection_timestamp(&full_settings.exit_parameter_provenance);
+        let (context_provenance, context_selected_at_ms) =
+            normalize_selection_timestamp(&decision_context.exit_parameter_provenance);
+        assert_eq!(
+            full_provenance, context_provenance,
+            "Settings and decision-context provenance must match apart from independently generated selection timestamps"
+        );
+        assert!(
+            full_selected_at_ms.abs_diff(context_selected_at_ms) <= 5_000,
+            "parity plans must have near-contemporaneous generated timestamps"
+        );
+        assert_eq!(
+            full_settings.horizon_take_profit_percent,
+            decision_context.horizon_take_profit_percent
+        );
+        assert_eq!(full_settings.notional, decision_context.notional);
+        assert_eq!(
+            full_settings.minimum_book_order,
+            decision_context.minimum_book_order
+        );
+        assert_eq!(
+            full_settings.stop_headroom_multiplier,
+            decision_context.stop_headroom_multiplier
+        );
+        let book = |assessment: Option<DeepBookAssessment>| {
+            assessment.map(|assessment| {
+                (
+                    assessment.available_within_band,
+                    assessment.notional_cap,
+                    assessment.impact_bps,
+                    assessment.bid_depth_10bps,
+                    assessment.ask_depth_10bps,
+                    assessment.depth_imbalance_10bps,
+                )
+            })
+        };
+        assert_eq!(
+            book(full_settings.deep_book),
+            book(decision_context.deep_book)
+        );
+        assert_eq!(full_settings.side, decision_context.side);
+        assert_eq!(
+            format!("{:?}", full_settings.order_type),
+            format!("{:?}", decision_context.order_type)
+        );
+        assert_eq!(full_settings.profile, decision_context.profile);
+        let execution_parameters = |parameters: ExecutionParameters| {
+            (
+                parameters.post_only_timeout_minutes,
+                parameters.vwap_duration_minutes,
+                parameters.vwap_participation_rate,
+                parameters.limit_offset_bps,
+                parameters.trigger_offset_bps,
+                parameters.trailing_distance_percent,
+            )
+        };
+        assert_eq!(
+            execution_parameters(full_settings.execution_params),
+            execution_parameters(decision_context.execution_params)
+        );
+        assert_eq!(
+            full_settings.learning_context,
+            decision_context.learning_context
+        );
+        assert_eq!(
+            full_settings.imported_execution_learning,
+            decision_context.imported_execution_learning
+        );
+        let risk_adjustment = |adjustment: ExplorationRiskAdjustment| {
+            (
+                adjustment.scale,
+                adjustment.sample_count,
+                adjustment.weighted_net_return_percent,
+                adjustment.weighted_net_return_lcb_percent,
+                adjustment.regime_scoped,
+            )
+        };
+        assert_eq!(
+            risk_adjustment(full_settings.exploration_risk_adjustment),
+            risk_adjustment(decision_context.exploration_risk_adjustment)
+        );
+        // These fields are elapsed-time measurements and are expected to differ
+        // between sequential parity executions; they do not affect the plan.
+    }
+
     #[test]
     fn learned_structure_stop_budget_rounds_up_without_understating_anchor_risk() {
         let stop_spec = Strategy::LiveMomentum
@@ -6628,6 +6794,39 @@ pub(super) mod rev_sfp_entry_policy_consumer_tests {
         {
             let (mut signal, mut settings) =
                 classical_pattern_case(now_ms, catalogue_id, direction);
+            settings.orders.push(
+                serde_json::from_value(serde_json::json!({
+                    "timestamp": now_ms - 1,
+                    "symbol": "ETH-USDT",
+                    "side": "buy",
+                    "order_type": "Ioc",
+                    "purpose": "signal",
+                    "strategy": "live-momentum",
+                    "quantity": 2.0,
+                    "filled_quantity": 0.0,
+                    "average_price": 100.0,
+                    "reserved_notional": 200.0,
+                    "status": "accepted",
+                    "realized_pnl": 0.0
+                }))
+                .expect("bounded active-order projection fixture is a valid persisted order"),
+            );
+            settings.orders.push(
+                serde_json::from_value(serde_json::json!({
+                    "timestamp": now_ms - 2,
+                    "symbol": "ETH-USDT",
+                    "side": "buy",
+                    "order_type": "Ioc",
+                    "purpose": "signal",
+                    "strategy": "live-momentum",
+                    "quantity": 2.0,
+                    "filled_quantity": 2.0,
+                    "average_price": 100.0,
+                    "status": "filled",
+                    "realized_pnl": 0.0
+                }))
+                .expect("historical-order exclusion fixture is a valid persisted order"),
+            );
             let bounded_scout_limits = Strategy::LiveMomentum
                 .parameter_specs()
                 .into_iter()
@@ -6642,6 +6841,32 @@ pub(super) mod rev_sfp_entry_policy_consumer_tests {
                 .collect::<BTreeMap<_, _>>();
             signal.strategy_decision.as_mut().unwrap()["strategy_parameters"] =
                 serde_json::json!(bounded_scout_limits);
+            let context = EntryDecisionContext::from_settings(&settings, 1);
+            assert_eq!(context.orders.len(), 1);
+            assert_eq!(
+                context.learned_structure_policies, settings.learned_structure_policies,
+                "decision context must retain exact validated structure policies"
+            );
+            assert_eq!(
+                context.test_only_structure_policy_token, settings.test_only_structure_policy_token,
+                "decision context must preserve the test-only structure-policy capability"
+            );
+            let policy_reference = signal
+                .strategy_decision
+                .as_ref()
+                .and_then(|decision| decision.get("structure_policy_reference"))
+                .expect("fixture carries an exact structure-policy reference");
+            let policy_key = format!(
+                "{}:v{}",
+                policy_reference["policy_id"].as_str().unwrap(),
+                policy_reference["policy_version"].as_u64().unwrap()
+            );
+            assert_eq!(
+                context.learned_structure_policies.get(&policy_key),
+                settings.learned_structure_policies.get(&policy_key),
+                "decision context must carry the referenced policy under its canonical key"
+            );
+            assert!(context.learned_structure_policies.contains_key(&policy_key));
             let state = benchmark_fixture_state(settings.clone(), "classical-pattern-entry", index);
             let dashboard = Dashboard {
                 best: vec![signal.clone()],
@@ -6669,6 +6894,25 @@ pub(super) mod rev_sfp_entry_policy_consumer_tests {
             )
             .await
             .unwrap_or_else(|error| panic!("{catalogue_id} {direction}: {error}"));
+            let context_plan = prepare_signal_execution_plan(
+                &state,
+                context,
+                &signal,
+                &dashboard,
+                &market,
+                100.0,
+                99.99,
+                100.01,
+                now_ms,
+                1.0,
+                true,
+                true,
+                settings.stop_loss_percent,
+                settings.take_profit_percent,
+            )
+            .await
+            .unwrap_or_else(|error| panic!("{catalogue_id} {direction} context: {error}"));
+            assert_decision_plan_parity(&plan, &context_plan);
             let application = &plan.exit_parameter_provenance["structure_policy_application"];
             assert_eq!(
                 application["status"], "applied",
@@ -6843,7 +7087,38 @@ pub(super) mod rev_sfp_entry_policy_consumer_tests {
                 queue_wait_ms: None,
             };
             let market = benchmark_local_market(now_ms);
-            let plan = prepare_signal_execution_plan(
+            let context = EntryDecisionContext::from_settings(&settings, 1);
+            assert_eq!(
+                context.learned_structure_policies, settings.learned_structure_policies,
+                "decision context must retain exact validated structure policies"
+            );
+            assert_eq!(
+                context.test_only_structure_policy_token, settings.test_only_structure_policy_token,
+                "decision context must preserve the test-only structure-policy capability"
+            );
+            if let Some(reference) = signal
+                .strategy_decision
+                .as_ref()
+                .and_then(|decision| decision.get("structure_policy_reference"))
+            {
+                let policy_key = format!(
+                    "{}:v{}",
+                    reference["policy_id"].as_str().unwrap(),
+                    reference["policy_version"].as_u64().unwrap()
+                );
+                assert_eq!(
+                    context.learned_structure_policies.get(&policy_key),
+                    settings.learned_structure_policies.get(&policy_key)
+                );
+                assert_eq!(
+                    context.learned_structure_policies.contains_key(&policy_key),
+                    settings
+                        .learned_structure_policies
+                        .contains_key(&policy_key),
+                    "decision context must preserve either exact policy presence or its fail-closed absence"
+                );
+            }
+            let full_settings_plan = prepare_signal_execution_plan(
                 &state,
                 settings.clone(),
                 signal,
@@ -6860,8 +7135,31 @@ pub(super) mod rev_sfp_entry_policy_consumer_tests {
                 settings.take_profit_percent,
             )
             .await;
+            let context_plan = prepare_signal_execution_plan(
+                &state,
+                context,
+                signal,
+                &dashboard,
+                &market,
+                100.0,
+                99.99,
+                100.01,
+                now_ms,
+                1.0,
+                true,
+                true,
+                settings.stop_loss_percent,
+                settings.take_profit_percent,
+            )
+            .await;
+            match (&full_settings_plan, &context_plan) {
+                (Ok(full), Ok(context)) => assert_decision_plan_parity(full, context),
+                (Err(full), Err(context)) => assert_eq!(full, context),
+                (Ok(_), Err(error)) => panic!("context unexpectedly rejected plan: {error}"),
+                (Err(error), Ok(_)) => panic!("context unexpectedly accepted plan: {error}"),
+            }
             cleanup_benchmark_fixture_files("rev123-entry-consumer", index + 1);
-            plan
+            full_settings_plan
         }
 
         let unavailable_reserve = match execute_plan(&signal, settings.clone(), now_ms, 0).await {

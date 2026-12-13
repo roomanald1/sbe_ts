@@ -74,6 +74,8 @@ impl Default for SignalEngine {
             structure_occurrence_armed: BTreeSet::new(),
             structure_current_bar: None,
             structure_checkpoint_candle: None,
+            structure_checkpoint_source_records: Vec::new(),
+            structure_checkpoint_lineage_complete: false,
             structure_last_trade_at: None,
             structure_last_completed_at: None,
             structure_last_closed_close: None,
@@ -379,7 +381,11 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                                 symbol,
                                 candle.closed_bar_epoch as i64,
                                 candle.closed_bar_cursor as i64,
-                                bincode::serialize(&candle.candle)?
+                                {
+                                    let mut payload = b"SCv2".to_vec();
+                                    payload.extend(bincode::serialize(&candle)?);
+                                    payload
+                                }
                             ],
                         )?;
                     }

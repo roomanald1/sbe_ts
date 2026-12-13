@@ -190,7 +190,7 @@ impl SignalStore {
             );
             let mut statement = transaction.prepare(
                 "SELECT closed_bar_epoch, closed_bar_cursor,
-                        CASE WHEN length(candle_bytes) <= 256
+                        CASE WHEN length(candle_bytes) <= 32 * 1024
                           THEN candle_bytes ELSE X'' END
                  FROM structure_closed_candle_tail WHERE symbol=?1
                  ORDER BY closed_bar_epoch, closed_bar_cursor",
@@ -205,19 +205,37 @@ impl SignalStore {
             let mut candles = Vec::new();
             for row in rows {
                 let (epoch, cursor, payload) = row?;
-                if payload.is_empty() || payload.len() > 256 || candles.len() >= 63 {
+                if payload.is_empty() || payload.len() > 32 * 1024 || candles.len() >= 63 {
                     return Ok(RestorableStructureCheckpoint::default());
                 }
-                let Ok(candle) = bincode::deserialize::<crate::market_structure::Candle>(&payload)
-                else {
+                // The legacy Candle bincode representation is fixed at 66
+                // bytes. Classify that exact shape before checking the v2
+                // magic: an old millisecond timestamp can legally begin with
+                // the same bytes as the new prefix.
+                const LEGACY_CANDLE_PAYLOAD_BYTES: usize = 66;
+                let mut checkpoint = if payload.len() == LEGACY_CANDLE_PAYLOAD_BYTES {
+                    match bincode::deserialize::<crate::market_structure::Candle>(&payload) {
+                        Ok(candle) => StructureClosedCandleCheckpoint {
+                            symbol: symbol.clone(),
+                            closed_bar_epoch: u64::try_from(epoch).unwrap_or_default(),
+                            closed_bar_cursor: u64::try_from(cursor).unwrap_or_default(),
+                            candle,
+                            source_lineage_complete: false,
+                            source_records: Vec::new(),
+                        },
+                        Err(_) => return Ok(RestorableStructureCheckpoint::default()),
+                    }
+                } else if let Some(payload) = payload.strip_prefix(b"SCv2") {
+                    match bincode::deserialize::<StructureClosedCandleCheckpoint>(payload) {
+                        Ok(checkpoint) => checkpoint,
+                        Err(_) => return Ok(RestorableStructureCheckpoint::default()),
+                    }
+                } else {
                     return Ok(RestorableStructureCheckpoint::default());
                 };
-                let checkpoint = StructureClosedCandleCheckpoint {
-                    symbol: symbol.clone(),
-                    closed_bar_epoch: u64::try_from(epoch).unwrap_or_default(),
-                    closed_bar_cursor: u64::try_from(cursor).unwrap_or_default(),
-                    candle,
-                };
+                checkpoint.symbol = symbol.clone();
+                checkpoint.closed_bar_epoch = u64::try_from(epoch).unwrap_or_default();
+                checkpoint.closed_bar_cursor = u64::try_from(cursor).unwrap_or_default();
                 if !checkpoint.is_valid() {
                     return Ok(RestorableStructureCheckpoint::default());
                 }
@@ -747,12 +765,10 @@ mod scout_path_persistence_tests {
             capture_complete: true,
         };
 
-        assert!(
-            store
-                .persist_scout_path_samples(vec![malformed])
-                .await
-                .is_err()
-        );
+        assert!(store
+            .persist_scout_path_samples(vec![malformed])
+            .await
+            .is_err());
         let (samples, _, capture_complete, _, _, _) = store
             .register_scout_path(
                 "identity-check".into(),
@@ -813,12 +829,10 @@ mod scout_path_persistence_tests {
             .unwrap();
         let mut conflicting = sample;
         conflicting.bid = 99.8;
-        assert!(
-            store
-                .persist_scout_path_samples(vec![conflicting])
-                .await
-                .is_err()
-        );
+        assert!(store
+            .persist_scout_path_samples(vec![conflicting])
+            .await
+            .is_err());
         let (_, _, capture_complete, _, _, _) = store
             .register_scout_path(
                 "duplicate-check".into(),
@@ -1000,12 +1014,64 @@ mod structure_identity_checkpoint_tests {
             decision_quality_cache: Arc::new(Mutex::new(None)),
             calibration_records_cache: Arc::new(Mutex::new(None)),
         };
-        assert!(
-            store
-                .persist_structure_identity_checkpoint(&checkpoint())
-                .await
-                .is_err()
-        );
+        assert!(store
+            .persist_structure_identity_checkpoint(&checkpoint())
+            .await
+            .is_err());
+    }
+
+    #[tokio::test]
+    async fn legacy_candle_payload_restores_with_unknown_source_lineage() {
+        use crate::market_structure::Candle;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("insights-legacy-candle-{unique}.sqlite"));
+        let store = test_store(path.clone());
+        let identity = StructureIdentityCheckpoint {
+            version: 1,
+            symbol: "BTC-USDT".into(),
+            watermark: 0,
+            closed_bar_epoch: Some(1),
+            closed_bar_cursor: Some(1),
+            occurrences: Vec::new(),
+        };
+        store
+            .persist_structure_checkpoint(&identity, None, None)
+            .await
+            .unwrap();
+        let legacy_magic_timestamp = u64::from_le_bytes(*b"SCv2\0\0\0\0");
+        let candle = Candle {
+            open_time_ms: legacy_magic_timestamp,
+            close_time_ms: legacy_magic_timestamp + 59_999,
+            open: 100.0,
+            high: 101.0,
+            low: 99.0,
+            close: 100.5,
+            volume: 1.0,
+            signed_flow: Some(0.5),
+            closed: true,
+        };
+        let legacy_payload = bincode::serialize(&candle).unwrap();
+        assert_eq!(legacy_payload.len(), 66);
+        assert_eq!(&legacy_payload[..4], b"SCv2");
+        Connection::open(&path)
+            .unwrap()
+            .execute(
+                "INSERT INTO structure_closed_candle_tail
+                    (symbol, closed_bar_epoch, closed_bar_cursor, candle_bytes)
+                 VALUES (?1, ?2, ?3, ?4)",
+                rusqlite::params!["BTC-USDT", 1_i64, 1_i64, legacy_payload],
+            )
+            .unwrap();
+
+        let restored = store.load_structure_checkpoint("BTC-USDT").await.unwrap();
+        assert_eq!(restored.candles.len(), 1);
+        assert_eq!(restored.candles[0].candle, candle);
+        assert!(!restored.candles[0].source_lineage_complete);
+        assert!(restored.candles[0].source_records.is_empty());
     }
 
     #[tokio::test]
@@ -1044,12 +1110,30 @@ mod structure_identity_checkpoint_tests {
                 closed_bar_cursor: Some(cursor),
                 occurrences: Vec::new(),
             };
+            let source_records = if cursor == 65 {
+                (0..64)
+                    .map(|index| SourceRecordIdentity {
+                        producer_namespace: "n".repeat(128),
+                        source_epoch: "e".repeat(128),
+                        record_id: format!("{index:04}{}", "r".repeat(124)),
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            };
             let candle_checkpoint = StructureClosedCandleCheckpoint {
                 symbol: "BTC-USDT".into(),
                 closed_bar_epoch: cursor,
                 closed_bar_cursor: cursor,
                 candle,
+                source_lineage_complete: cursor == 65,
+                source_records,
             };
+            if cursor == 65 {
+                let payload_bytes = bincode::serialize(&candle_checkpoint).unwrap().len();
+                assert!(payload_bytes > 256);
+                assert!(payload_bytes <= 32 * 1024);
+            }
             let model_checkpoint = if cursor % STRUCTURE_MODEL_CHECKPOINT_EVERY_CLOSED_BARS == 0 {
                 let raw_model = model.checkpoint_bytes().unwrap();
                 let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
@@ -1101,6 +1185,12 @@ mod structure_identity_checkpoint_tests {
         assert_eq!(restored.candles[0].closed_bar_cursor, 65);
         assert_eq!(restored.candles[0].closed_bar_epoch, 65);
         assert_eq!(restored.candles[0].symbol, "BTC-USDT");
+        assert!(restored.candles[0].source_lineage_complete);
+        assert_eq!(restored.candles[0].source_records.len(), 64);
+        assert!(restored.candles[0]
+            .source_records
+            .iter()
+            .all(SourceRecordIdentity::is_valid));
         assert_eq!(
             restored.model.as_ref().unwrap().close_time_ms,
             64 * 60_000 - 1

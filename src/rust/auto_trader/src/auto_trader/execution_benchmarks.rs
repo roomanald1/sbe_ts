@@ -71,11 +71,27 @@ pub struct BenchmarkEntryIntentBatchTiming {
     pub decision_ids: Vec<String>,
     /// Time from requesting queue capacity until an owned slot is granted.
     pub decision_capacity_wait_ms: BTreeMap<String, f64>,
+    /// Time from capacity admission until this persistence function is entered.
+    pub decision_preparation_ms: BTreeMap<String, f64>,
+    /// Time waiting to append to the bounded pending-intent batch queue.
+    pub decision_enqueue_lock_wait_ms: BTreeMap<String, f64>,
+    /// Batch-queue admission through batch dequeue, including the configured
+    /// group-commit delay and task wake-up scheduling.
+    pub decision_queue_wait_ms: BTreeMap<String, f64>,
     /// Per-decision time from durable-intent queue admission through the
     /// shared transaction's completion, including queue-capacity backpressure.
     /// SQLite stage timings remain batch-scoped.
     pub decision_durable_wait_ms: BTreeMap<String, f64>,
+    /// Writer holder performing this batch and the immediately prior holder
+    /// observed under the same serialized settings writer lock.
+    pub writer_holder_id: u64,
+    pub writer_holder_phase: String,
+    pub writer_predecessor_holder_id: Option<u64>,
+    pub writer_predecessor_phase: Option<String>,
+    pub writer_predecessor_hold_ms: Option<f64>,
     pub writer_lock_wait_ms: f64,
+    pub writer_lock_hold_ms: f64,
+    pub durable_write_ms: f64,
     pub stage_timings_ms: BTreeMap<String, f64>,
     pub committed: bool,
 }
@@ -100,6 +116,16 @@ fn benchmark_entry_intent_batch_timings()
 }
 
 #[cfg(feature = "benchmark-support")]
+const MAX_BENCHMARK_ENTRY_INTENT_BATCH_TIMINGS: usize = 512;
+
+#[cfg(feature = "benchmark-support")]
+fn benchmark_entry_intent_batch_timing_dropped() -> &'static std::sync::atomic::AtomicUsize {
+    static DROPPED: std::sync::OnceLock<std::sync::atomic::AtomicUsize> =
+        std::sync::OnceLock::new();
+    DROPPED.get_or_init(|| std::sync::atomic::AtomicUsize::new(0))
+}
+
+#[cfg(feature = "benchmark-support")]
 fn benchmark_entry_intent_batch_timing_enabled() -> &'static std::sync::atomic::AtomicBool {
     static ENABLED: std::sync::OnceLock<std::sync::atomic::AtomicBool> = std::sync::OnceLock::new();
     ENABLED.get_or_init(|| std::sync::atomic::AtomicBool::new(false))
@@ -108,6 +134,7 @@ fn benchmark_entry_intent_batch_timing_enabled() -> &'static std::sync::atomic::
 #[cfg(feature = "benchmark-support")]
 fn begin_benchmark_entry_intent_batch_timing_capture() {
     let _ = take_benchmark_entry_intent_batch_timings();
+    benchmark_entry_intent_batch_timing_dropped().store(0, Ordering::Release);
     benchmark_entry_intent_batch_timing_enabled().store(true, Ordering::Release);
 }
 
@@ -116,20 +143,29 @@ pub(super) fn record_benchmark_entry_intent_batch_timing(timing: BenchmarkEntryI
     if !benchmark_entry_intent_batch_timing_enabled().load(Ordering::Acquire) {
         return;
     }
-    benchmark_entry_intent_batch_timings()
+    let mut timings = benchmark_entry_intent_batch_timings()
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .push(timing);
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if !benchmark_entry_intent_batch_timing_enabled().load(Ordering::Acquire) {
+        return;
+    }
+    if timings.len() < MAX_BENCHMARK_ENTRY_INTENT_BATCH_TIMINGS {
+        timings.push(timing);
+    } else {
+        benchmark_entry_intent_batch_timing_dropped().fetch_add(1, Ordering::AcqRel);
+    }
 }
 
 #[cfg(feature = "benchmark-support")]
-fn take_benchmark_entry_intent_batch_timings() -> Vec<BenchmarkEntryIntentBatchTiming> {
+fn take_benchmark_entry_intent_batch_timings() -> (Vec<BenchmarkEntryIntentBatchTiming>, usize) {
     benchmark_entry_intent_batch_timing_enabled().store(false, Ordering::Release);
-    std::mem::take(
+    let timings = std::mem::take(
         &mut *benchmark_entry_intent_batch_timings()
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()),
-    )
+    );
+    let dropped = benchmark_entry_intent_batch_timing_dropped().swap(0, Ordering::AcqRel);
+    (timings, dropped)
 }
 
 #[cfg(feature = "benchmark-support")]
@@ -138,9 +174,21 @@ pub struct BenchmarkEntryIntentDecisionCorrelation {
     pub decision_id: String,
     pub event_latency_ms: f64,
     pub decision_capacity_wait_ms: f64,
+    pub decision_preparation_ms: f64,
+    pub decision_enqueue_lock_wait_ms: f64,
+    pub decision_queue_wait_ms: f64,
     pub decision_durable_wait_ms: f64,
     pub batch_decision_ids: Vec<String>,
+    pub writer_holder_id: u64,
+    pub writer_holder_phase: String,
+    pub writer_predecessor_holder_id: Option<u64>,
+    pub writer_predecessor_phase: Option<String>,
+    pub writer_predecessor_hold_ms: Option<f64>,
     pub writer_lock_wait_ms: f64,
+    pub writer_lock_hold_ms: f64,
+    pub durable_write_ms: f64,
+    pub position_management_request_prepare_ms: Option<f64>,
+    pub position_management_rsocket_ms: Option<f64>,
     pub batch_stage_timings_ms: BTreeMap<String, f64>,
     pub stage_scope: &'static str,
 }
@@ -891,6 +939,8 @@ pub struct ProductionPathBenchmarkMeasurements {
     pub entry_intent_decision_correlations: Vec<BenchmarkEntryIntentDecisionCorrelation>,
     #[cfg(feature = "benchmark-support")]
     pub submission_response_decision_correlations: Vec<BenchmarkSubmissionResponseCorrelation>,
+    #[cfg(feature = "benchmark-support")]
+    pub entry_intent_batch_observations_dropped: usize,
     pub dropped_telemetry_events: usize,
     pub concurrent_events: Option<usize>,
     pub distinct_symbols: Option<usize>,
@@ -1012,6 +1062,8 @@ where
         entry_intent_decision_correlations: Vec::new(),
         #[cfg(feature = "benchmark-support")]
         submission_response_decision_correlations: Vec::new(),
+        #[cfg(feature = "benchmark-support")]
+        entry_intent_batch_observations_dropped: 0,
         dropped_telemetry_events: 0,
         concurrent_events: None,
         distinct_symbols: None,
@@ -1275,6 +1327,8 @@ fn production_path_measurements(
         entry_intent_decision_correlations: Vec::new(),
         #[cfg(feature = "benchmark-support")]
         submission_response_decision_correlations: Vec::new(),
+        #[cfg(feature = "benchmark-support")]
+        entry_intent_batch_observations_dropped: 0,
         dropped_telemetry_events,
         concurrent_events,
         distinct_symbols,
@@ -1574,7 +1628,8 @@ where
             measurements.submitted_order_events,
             "each submitted event must carry one unique production decision ID"
         );
-        let batches = take_benchmark_entry_intent_batch_timings();
+        let (batches, dropped_batches) = take_benchmark_entry_intent_batch_timings();
+        measurements.entry_intent_batch_observations_dropped = dropped_batches;
         let mut correlations = Vec::with_capacity(event_latency_by_decision.len());
         let mut observed_decisions = BTreeSet::new();
         for batch in batches {
@@ -1599,6 +1654,33 @@ where
                 batch.decision_ids.iter().cloned().collect::<BTreeSet<_>>(),
                 "each committed batch decision must retain an exact per-decision durable-wait sample"
             );
+            assert_eq!(
+                batch
+                    .decision_preparation_ms
+                    .keys()
+                    .cloned()
+                    .collect::<BTreeSet<_>>(),
+                batch.decision_ids.iter().cloned().collect::<BTreeSet<_>>(),
+                "each committed batch decision must retain a preparation phase sample"
+            );
+            assert_eq!(
+                batch
+                    .decision_enqueue_lock_wait_ms
+                    .keys()
+                    .cloned()
+                    .collect::<BTreeSet<_>>(),
+                batch.decision_ids.iter().cloned().collect::<BTreeSet<_>>(),
+                "each committed batch decision must retain an enqueue-lock sample"
+            );
+            assert_eq!(
+                batch
+                    .decision_queue_wait_ms
+                    .keys()
+                    .cloned()
+                    .collect::<BTreeSet<_>>(),
+                batch.decision_ids.iter().cloned().collect::<BTreeSet<_>>(),
+                "each committed batch decision must retain a queue scheduling sample"
+            );
             for decision_id in &batch.decision_ids {
                 if let Some(event_latency_ms) = event_latency_by_decision.get(decision_id) {
                     assert!(
@@ -1612,12 +1694,33 @@ where
                             .decision_capacity_wait_ms
                             .get(decision_id)
                             .expect("each committed decision has an exact capacity-wait sample"),
+                        decision_preparation_ms: *batch
+                            .decision_preparation_ms
+                            .get(decision_id)
+                            .expect("each committed decision has an exact preparation sample"),
+                        decision_enqueue_lock_wait_ms: *batch
+                            .decision_enqueue_lock_wait_ms
+                            .get(decision_id)
+                            .expect("each committed decision has an exact enqueue-lock sample"),
+                        decision_queue_wait_ms: *batch
+                            .decision_queue_wait_ms
+                            .get(decision_id)
+                            .expect("each committed decision has an exact queue-wait sample"),
                         decision_durable_wait_ms: *batch
                             .decision_durable_wait_ms
                             .get(decision_id)
                             .expect("each committed decision has an exact durable-wait sample"),
                         batch_decision_ids: batch.decision_ids.clone(),
+                        writer_holder_id: batch.writer_holder_id,
+                        writer_holder_phase: batch.writer_holder_phase.clone(),
+                        writer_predecessor_holder_id: batch.writer_predecessor_holder_id,
+                        writer_predecessor_phase: batch.writer_predecessor_phase.clone(),
+                        writer_predecessor_hold_ms: batch.writer_predecessor_hold_ms,
                         writer_lock_wait_ms: batch.writer_lock_wait_ms,
+                        writer_lock_hold_ms: batch.writer_lock_hold_ms,
+                        durable_write_ms: batch.durable_write_ms,
+                        position_management_request_prepare_ms: None,
+                        position_management_rsocket_ms: None,
                         batch_stage_timings_ms: batch.stage_timings_ms.clone(),
                         stage_scope: "shared_group_commit_batch_not_per_decision",
                     });
@@ -1865,6 +1968,18 @@ async fn benchmark_durable_entry_ioc_waves(
             response_correlations.len() == submitted_order_events,
             "request/response timing population must equal successful submitted-order population"
         );
+        let response_by_decision = response_correlations
+            .iter()
+            .map(|response| {
+                (
+                    response.decision_id.clone(),
+                    (
+                        response.request_prepare_local_ms,
+                        response.rsocket_request_response_ms,
+                    ),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
         measurements.submit_ready_local = Some(BenchmarkLatencyDistribution::from_samples_ms(
             request_prepare_samples,
         ));
@@ -1874,7 +1989,8 @@ async fn benchmark_durable_entry_ioc_waves(
         measurements.response_timing_sample_count = response_correlations.len();
         measurements.submission_response_decision_correlations = response_correlations;
 
-        let batches = take_benchmark_entry_intent_batch_timings();
+        let (batches, dropped_batches) = take_benchmark_entry_intent_batch_timings();
+        measurements.entry_intent_batch_observations_dropped = dropped_batches;
         let mut correlations = Vec::with_capacity(event_latency_by_decision.len());
         let mut observed_decisions = BTreeSet::new();
         for batch in batches {
@@ -1899,6 +2015,33 @@ async fn benchmark_durable_entry_ioc_waves(
                     == batch.decision_ids.iter().cloned().collect::<BTreeSet<_>>(),
                 "every repeated IOC batch decision must retain an exact durable-wait sample"
             );
+            anyhow::ensure!(
+                batch
+                    .decision_preparation_ms
+                    .keys()
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+                    == batch.decision_ids.iter().cloned().collect::<BTreeSet<_>>(),
+                "every repeated IOC batch decision must retain a preparation phase sample"
+            );
+            anyhow::ensure!(
+                batch
+                    .decision_enqueue_lock_wait_ms
+                    .keys()
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+                    == batch.decision_ids.iter().cloned().collect::<BTreeSet<_>>(),
+                "every repeated IOC batch decision must retain an enqueue-lock sample"
+            );
+            anyhow::ensure!(
+                batch
+                    .decision_queue_wait_ms
+                    .keys()
+                    .cloned()
+                    .collect::<BTreeSet<_>>()
+                    == batch.decision_ids.iter().cloned().collect::<BTreeSet<_>>(),
+                "every repeated IOC batch decision must retain a queue scheduling sample"
+            );
             for decision_id in &batch.decision_ids {
                 if let Some(event_latency_ms) = event_latency_by_decision.get(decision_id) {
                     anyhow::ensure!(
@@ -1914,12 +2057,43 @@ async fn benchmark_durable_entry_ioc_waves(
                             .expect(
                                 "each committed IOC decision has an exact capacity-wait sample",
                             ),
+                        decision_preparation_ms: *batch
+                            .decision_preparation_ms
+                            .get(decision_id)
+                            .expect("each committed IOC decision has an exact preparation sample"),
+                        decision_enqueue_lock_wait_ms: *batch
+                            .decision_enqueue_lock_wait_ms
+                            .get(decision_id)
+                            .expect("each committed IOC decision has an exact enqueue-lock sample"),
+                        decision_queue_wait_ms: *batch
+                            .decision_queue_wait_ms
+                            .get(decision_id)
+                            .expect("each committed IOC decision has an exact queue-wait sample"),
                         decision_durable_wait_ms: *batch
                             .decision_durable_wait_ms
                             .get(decision_id)
                             .expect("each committed IOC decision has an exact durable-wait sample"),
                         batch_decision_ids: batch.decision_ids.clone(),
+                        writer_holder_id: batch.writer_holder_id,
+                        writer_holder_phase: batch.writer_holder_phase.clone(),
+                        writer_predecessor_holder_id: batch.writer_predecessor_holder_id,
+                        writer_predecessor_phase: batch.writer_predecessor_phase.clone(),
+                        writer_predecessor_hold_ms: batch.writer_predecessor_hold_ms,
                         writer_lock_wait_ms: batch.writer_lock_wait_ms,
+                        writer_lock_hold_ms: batch.writer_lock_hold_ms,
+                        durable_write_ms: batch.durable_write_ms,
+                        position_management_request_prepare_ms: Some(
+                            response_by_decision
+                                .get(decision_id.as_str())
+                                .expect("each submitted IOC decision has exact PM timings")
+                                .0,
+                        ),
+                        position_management_rsocket_ms: Some(
+                            response_by_decision
+                                .get(decision_id.as_str())
+                                .expect("each submitted IOC decision has exact PM timings")
+                                .1,
+                        ),
                         batch_stage_timings_ms: batch.stage_timings_ms.clone(),
                         stage_scope: "shared_group_commit_batch_not_per_decision",
                     });
@@ -2150,6 +2324,173 @@ async fn benchmark_emergency_ioc_exit_path(
     .await;
     collect_shared_state_timings(&state, &mut measurements);
     measurements
+}
+
+/// Measure the production emergency trigger/evaluate path while four ordinary
+/// entry cycles and a durable snapshot request contend on the same state. The
+/// local-stage sample is elapsed evaluate_position_exit time less the separately
+/// instrumented PM RSocket request/response interval. This conservatively
+/// includes any local post-response work and excludes PM/exchange transport.
+async fn benchmark_emergency_ioc_exit_under_entry_and_persistence_load(
+    event_count: usize,
+) -> (ProductionPathBenchmarkMeasurements, usize, usize) {
+    use std::time::Instant;
+
+    const ENTRY_EVENTS_PER_WAVE: usize = 4;
+    assert!(
+        event_count >= 100,
+        "emergency p99 requires at least 100 samples"
+    );
+    let entry_symbols = strategy::autotrader_allowed_symbols()
+        .into_iter()
+        .filter(|symbol| symbol != "BTC-USDT")
+        .collect::<Vec<_>>();
+    assert!(
+        entry_symbols.len() >= ENTRY_EVENTS_PER_WAVE,
+        "concurrent emergency fixture requires four distinct allowed entry symbols"
+    );
+    let mut local_samples = Vec::with_capacity(event_count);
+    let mut transport_samples = Vec::with_capacity(event_count);
+    let mut successful_entry_events = 0usize;
+    let mut persistence_successes = 0usize;
+    let started = Instant::now();
+
+    for index in 0..event_count {
+        let (mut fixture, symbol, strategy_key, position, market) =
+            benchmark_emergency_exit_fixture(index + 1);
+        // Keep each emergency order isolated while retaining the production
+        // persistence/RSocket paths. Every sample uses a fresh temp Settings DB.
+        fixture.settings_path = std::env::temp_dir().join(format!(
+            "auto-trader-bench-{}-emergency-concurrent-{index}.json",
+            std::process::id()
+        ));
+        fixture.dated_carry_path = fixture.settings_path.with_extension("dated-carry.json");
+        let state = Arc::new(fixture);
+        let emergency_state = Arc::clone(&state);
+        let entry_state = Arc::clone(&state);
+        let persistence_state = Arc::clone(&state);
+        let entry_symbols = entry_symbols.clone();
+        request_settings_persist(&state)
+            .expect("benchmark must request a real durable Settings revision");
+        let required_durable_revision = state.settings_persist_revision.load(Ordering::Acquire);
+        let emergency = async move {
+            let trigger_started = Instant::now();
+            let mut inputs = BTreeMap::from([(symbol.clone(), market)]);
+            let result = evaluate_position_exit(
+                &emergency_state,
+                symbol,
+                strategy_key,
+                position,
+                &mut inputs,
+            )
+            .await
+            .map_err(|error| error.1)?;
+            anyhow::ensure!(
+                matches!(result.status, "order_submitted" | "order_resting")
+                    && result.order_response.is_some(),
+                "emergency exit did not reach IOC output"
+            );
+            let (local_ms, transport_ms) = result
+                .order_response
+                .as_ref()
+                .and_then(response_timing_boundaries)
+                .ok_or_else(|| anyhow::anyhow!("emergency IOC timing boundaries unavailable"))?;
+            let trigger_to_response_ms = trigger_started.elapsed().as_secs_f64() * 1_000.0;
+            let conservative_local_stage_ms = trigger_to_response_ms - transport_ms;
+            anyhow::ensure!(
+                conservative_local_stage_ms.is_finite() && conservative_local_stage_ms >= 0.0,
+                "emergency local stage must be finite and at least the separately timed RSocket interval"
+            );
+            let _payload_ready_local_ms = local_ms;
+            Ok::<_, anyhow::Error>((conservative_local_stage_ms, transport_ms))
+        };
+        let entry_pressure = async move {
+            let mut tasks = JoinSet::new();
+            for entry_index in 0..ENTRY_EVENTS_PER_WAVE {
+                let state = Arc::clone(&entry_state);
+                let symbol = entry_symbols[(index + entry_index) % entry_symbols.len()].clone();
+                let dashboard = benchmark_precomputed_ingress_dashboard(
+                    event_count * ENTRY_EVENTS_PER_WAVE
+                        + index * ENTRY_EVENTS_PER_WAVE
+                        + entry_index,
+                    &symbol,
+                );
+                tasks.spawn(async move { run_cycle_inner(&state, dashboard).await.is_ok() });
+            }
+            let mut successful = 0;
+            while let Some(result) = tasks.join_next().await {
+                successful += usize::from(result.expect("entry pressure task must join"));
+            }
+            successful
+        };
+        let persistence_pressure = async move {
+            // The ordinary entries mutate the same Settings revision; this
+            // invokes the production durable snapshot waiter while they run.
+            tokio::time::sleep(std::time::Duration::from_micros(50)).await;
+            persist_settings_snapshot_durable(&persistence_state)
+                .await
+                .is_ok()
+                && persistence_state
+                    .settings_persist_durable_revision
+                    .load(Ordering::Acquire)
+                    >= required_durable_revision
+        };
+        let (emergency_result, entry_successes, persisted) =
+            tokio::join!(emergency, entry_pressure, persistence_pressure);
+        let (local_ms, transport_ms) =
+            emergency_result.expect("emergency local trigger-to-output stage must complete");
+        local_samples.push(local_ms);
+        transport_samples.push(transport_ms);
+        successful_entry_events += entry_successes;
+        persistence_successes += usize::from(persisted);
+    }
+    let elapsed = started.elapsed();
+    assert!(
+        successful_entry_events > 0,
+        "concurrent entry pressure must exercise production cycle handling"
+    );
+    assert_eq!(
+        persistence_successes, event_count,
+        "every wave must complete its durable snapshot request"
+    );
+    let local = BenchmarkLatencyDistribution::from_samples_ms(local_samples);
+    let transport = BenchmarkLatencyDistribution::from_samples_ms(transport_samples);
+    let submitted = local.sample_count;
+    let measurements = ProductionPathBenchmarkMeasurements {
+        event_latency: local.clone(),
+        submit_ready_local: Some(local),
+        position_management_rsocket: Some(transport),
+        event_count: submitted,
+        candidate_event_count: 0,
+        eligible_event_count: None,
+        eligible_candidate_count: None,
+        eligibility_diagnostics_observed_events: 0,
+        eligibility_diagnostics_missing_events: submitted,
+        successful_events: submitted,
+        submitted_order_events: submitted,
+        non_submitted_events: 0,
+        response_timing_sample_count: submitted,
+        queue_wait: None,
+        cycle_lock_wait: None,
+        auxiliary_timings: BTreeMap::new(),
+        #[cfg(feature = "benchmark-support")]
+        entry_intent_decision_correlations: Vec::new(),
+        #[cfg(feature = "benchmark-support")]
+        submission_response_decision_correlations: Vec::new(),
+        #[cfg(feature = "benchmark-support")]
+        entry_intent_batch_observations_dropped: 0,
+        dropped_telemetry_events: 0,
+        concurrent_events: Some(ENTRY_EVENTS_PER_WAVE + 1),
+        distinct_symbols: Some(ENTRY_EVENTS_PER_WAVE + 1),
+        max_in_flight: Some(ENTRY_EVENTS_PER_WAVE + 1),
+        dispatch_interval_ms: Some(0),
+        burst_throughput_events_per_second: Some(
+            submitted as f64 * 1_000.0 / elapsed.as_secs_f64().max(f64::EPSILON),
+        ),
+        elapsed_ms: elapsed.as_secs_f64() * 1_000.0,
+        events_per_second: submitted as f64 / elapsed.as_secs_f64().max(f64::EPSILON),
+    };
+    (measurements, successful_entry_events, persistence_successes)
 }
 
 fn benchmark_fixture_state(settings: Settings, workload: &str, index: usize) -> AutoTraderState {
@@ -2568,6 +2909,20 @@ pub async fn run_local_production_path_benchmarks(
         event_count,
     )
     .await;
+    let concurrent_emergency_event_count = event_count.max(128);
+    let (
+        concurrent_emergency,
+        concurrent_emergency_successful_entry_cycles,
+        concurrent_emergency_successful_snapshot_requests,
+    ) = benchmark_emergency_ioc_exit_under_entry_and_persistence_load(
+        concurrent_emergency_event_count,
+    )
+    .await;
+    anyhow::ensure!(
+        concurrent_emergency.event_latency.p99_ms <= 2.0,
+        "concurrent emergency local trigger-to-output p99 {:.3}ms exceeds 2ms",
+        concurrent_emergency.event_latency.p99_ms
+    );
     let burst_event_count = event_count.max(128);
     let burst = benchmark_precomputed_signal_ingress_burst(burst_event_count).await;
     let multithread = benchmark_precomputed_signal_ingress_multithread(burst_event_count).await;
@@ -2608,6 +2963,7 @@ pub async fn run_local_production_path_benchmarks(
     server.abort();
     cleanup_benchmark_fixture_files("ingress", 1);
     cleanup_benchmark_fixture_files("emergency", 1);
+    cleanup_benchmark_fixture_files("emergency-concurrent", concurrent_emergency_event_count);
     cleanup_benchmark_fixture_files("ingress-burst", 1);
     cleanup_benchmark_fixture_files("ingress-multithread-allowlist-burst", 1);
     cleanup_benchmark_fixture_files("ingress-multithread-sustained", 1);
@@ -2754,6 +3110,7 @@ pub async fn run_local_production_path_benchmarks(
         .filter(|request| request.method == "POST" && request.path == "/positions/orders")
         .count();
     let expected_market_orders = emergency.submitted_order_events
+        + concurrent_emergency.submitted_order_events
         + ingress.submitted_order_events
         + burst.submitted_order_events
         + multithread.submitted_order_events
@@ -2782,7 +3139,7 @@ pub async fn run_local_production_path_benchmarks(
                         == Some(true)
             })
             .count()
-            >= emergency.submitted_order_events,
+            >= emergency.submitted_order_events + concurrent_emergency.submitted_order_events,
         "local service double did not observe the emergency IOC reduce-only submissions"
     );
     drop(seen_requests);
@@ -2838,6 +3195,14 @@ pub async fn run_local_production_path_benchmarks(
             config_hash.clone(),
         ),
         AutoTraderPerformanceEvidence::from_production_measurements(
+            &format!("autotrader-emergency-ioc-exit-concurrent-local-{run_id}"),
+            &concurrent_emergency,
+            hardware.clone(),
+            git_head.clone(),
+            build_mode.clone(),
+            config_hash.clone(),
+        ),
+        AutoTraderPerformanceEvidence::from_production_measurements(
             &format!("autotrader-precomputed-ingress-burst-{run_id}"),
             &burst,
             hardware.clone(),
@@ -2870,6 +3235,21 @@ pub async fn run_local_production_path_benchmarks(
             config_hash,
         ),
     ];
+    if let Some(record) = records.get_mut(2) {
+        record.event_latency_boundary = "internal emergency trigger/evaluate through response, less separately timed Position Management RSocket request/response; exchange transmission/acknowledgement are excluded".into();
+        record.measurement_definition = format!(
+            "{}; each of {} emergency samples ran concurrently with four distinct allowlisted entry cycles and one durably committed Settings snapshot waiter on the same state; conservative internal trigger/evaluate p99 after subtracting separate PM RSocket interval={:.3}ms (threshold 2.000ms); PM RSocket p99={:.3}ms is diagnostic and excluded; test-only workload success totals: entry_cycles={}, durable_snapshot_requests={}",
+            record.measurement_definition,
+            concurrent_emergency.event_count,
+            concurrent_emergency.event_latency.p99_ms,
+            concurrent_emergency
+                .position_management_rsocket
+                .as_ref()
+                .map_or(f64::NAN, |d| d.p99_ms),
+            concurrent_emergency_successful_entry_cycles,
+            concurrent_emergency_successful_snapshot_requests,
+        );
+    }
     if let Some(record) = records.last_mut() {
         record.measurement_definition = format!(
             "{}; bounded repeated same-symbol entry waves use exact validated Scout baseline assignments and canonical decision-market fixtures only in temp benchmark state, invoke production selected-signal reservation and durable-before-submit path, receive successful zero-fill Position Management responses with exact order IDs, then production inactive-order reconciliation terminalizes absent orders; waits for terminal settings snapshot durability between waves; terminalization latency excluded from event boundary; not operational or empirical evidence",
@@ -3070,6 +3450,33 @@ mod benchmark_measurement_tests {
                 vec![0.6, 0.7, 0.8, 0.9],
             ),
             ("entry_intent_writer_lock_hold".to_owned(), vec![6.0, 7.0]),
+            ("durable_writer_lock_wait".to_owned(), vec![0.2, 0.4, 0.8]),
+            ("durable_writer_lock_hold".to_owned(), vec![1.0, 2.0, 3.0]),
+            (
+                "durable_snapshot_capture_lock_hold".to_owned(),
+                vec![0.1, 0.2, 0.3],
+            ),
+            (
+                "durable_snapshot_serialization".to_owned(),
+                vec![4.0, 5.0, 6.0],
+            ),
+            (
+                "durable_snapshot_serialization_bytes".to_owned(),
+                vec![100_000.0, 120_000.0, 140_000.0],
+            ),
+            ("durable_snapshot_prune".to_owned(), vec![0.3, 0.4, 0.5]),
+            (
+                "durable_snapshot_transaction".to_owned(),
+                vec![1.0, 2.0, 4.0],
+            ),
+            (
+                "durable_writer_lock_wait_after_settings_snapshot".to_owned(),
+                vec![0.15, 0.25, 0.35],
+            ),
+            (
+                "durable_writer_lock_wait_predecessor_holder_id".to_owned(),
+                vec![10.0, 11.0, 12.0],
+            ),
         ]);
         *state
             .settings_persist_timings_ms
@@ -3382,7 +3789,7 @@ mod benchmark_measurement_tests {
         )
         .await
         .expect("deterministic local fixture should run both production paths");
-        assert_eq!(records.len(), 6);
+        assert_eq!(records.len(), 7);
         for record in &mut records {
             record.source_tree_dirty = Some(source_tree_dirty);
         }
@@ -3577,6 +3984,34 @@ mod benchmark_measurement_tests {
                         .iter()
                         .find(|(name, _)| name.ends_with(&format!(".settings_persistence.{stage}")))
                         .unwrap_or_else(|| panic!("missing persistence timing stage {stage}"));
+                    assert!(distribution.1.sample_count > 0, "{stage}");
+                }
+            }
+            if record.workload_id.contains("durable-ioc") {
+                for stage in [
+                    "snapshot_writer_lock_wait",
+                    "snapshot_writer_lock_hold",
+                    "snapshot_writer_lock_wait_after_entry_intent_batch",
+                    "snapshot_writer_lock_wait_after_settings_snapshot",
+                    "snapshot_writer_lock_wait_predecessor_holder_id",
+                    "snapshot_serialization",
+                    "snapshot_serialization_bytes",
+                    "snapshot_write",
+                    "snapshot_lock_hold",
+                    "durable_snapshot_payload_bytes",
+                    "durable_snapshot_pruned_intents",
+                    "durable_snapshot_prune",
+                    "durable_snapshot_transaction",
+                    "entry_intent_writer_lock_wait_after_settings_snapshot_commit",
+                    "entry_intent_writer_lock_wait_predecessor_holder_id",
+                ] {
+                    let distribution = record
+                        .measurements
+                        .iter()
+                        .find(|(name, _)| name.ends_with(&format!(".settings_persistence.{stage}")))
+                        .unwrap_or_else(|| {
+                            panic!("missing durable IOC persistence timing stage {stage}")
+                        });
                     assert!(distribution.1.sample_count > 0, "{stage}");
                 }
             }
@@ -4073,5 +4508,85 @@ fn benchmark_snapshot_state(settings: Settings) -> AutoTraderState {
         dated_carry: Arc::new(Mutex::new(DatedCarryBook::default())),
         dated_carry_work_lock: Arc::new(Mutex::new(())),
         dated_carry_path: path.with_extension("dated_carry.json"),
+    }
+}
+
+#[cfg(test)]
+mod decision_context_capture_benchmark_tests {
+    use super::*;
+    use std::{hint::black_box, time::Instant};
+
+    #[test]
+    fn typed_decision_context_reduces_settings_lock_hold_vs_full_clone() {
+        const SAMPLES: usize = 80;
+        let mut settings = Settings::default();
+        settings.orders = (0..MAX_RETAINED_AUTO_TRADER_ORDERS)
+            .map(|index| {
+                serde_json::from_value(serde_json::json!({
+                    "timestamp": index,
+                    "symbol": format!("BENCH-{index}-USDT"),
+                    "side": "buy",
+                    "order_type": "Limit",
+                    "purpose": "signal",
+                    "strategy": "live-momentum",
+                    "quantity": 1.0,
+                    "filled_quantity": 1.0,
+                    "average_price": 100.0,
+                    "status": "filled",
+                    "decision_id": format!("benchmark-decision-{index}"),
+                    "processed_fill_trade_ids": [format!("benchmark-fill-{index}")],
+                    "realized_pnl": 0.0
+                }))
+                .expect("deserialize completed benchmark order")
+            })
+            .collect();
+        let settings = tokio::sync::Mutex::new(settings);
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("build focused measurement runtime");
+        let (full_clone_hold_ms, decision_context_hold_ms) = runtime.block_on(async {
+            let mut full_clone_hold_ms = Vec::with_capacity(SAMPLES);
+            let mut decision_context_hold_ms = Vec::with_capacity(SAMPLES);
+            for sample in 0..SAMPLES {
+                if sample % 2 == 0 {
+                    let guard = settings.lock().await;
+                    let started = Instant::now();
+                    black_box(guard.clone());
+                    full_clone_hold_ms.push(started.elapsed().as_secs_f64() * 1_000.0);
+                    drop(guard);
+
+                    let guard = settings.lock().await;
+                    let started = Instant::now();
+                    black_box(EntryDecisionContext::from_settings(&guard, 1));
+                    decision_context_hold_ms.push(started.elapsed().as_secs_f64() * 1_000.0);
+                } else {
+                    let guard = settings.lock().await;
+                    let started = Instant::now();
+                    black_box(EntryDecisionContext::from_settings(&guard, 1));
+                    decision_context_hold_ms.push(started.elapsed().as_secs_f64() * 1_000.0);
+                    drop(guard);
+
+                    let guard = settings.lock().await;
+                    let started = Instant::now();
+                    black_box(guard.clone());
+                    full_clone_hold_ms.push(started.elapsed().as_secs_f64() * 1_000.0);
+                }
+            }
+            (full_clone_hold_ms, decision_context_hold_ms)
+        });
+        let full = BenchmarkLatencyDistribution::from_samples_ms(full_clone_hold_ms);
+        let context = BenchmarkLatencyDistribution::from_samples_ms(decision_context_hold_ms);
+        eprintln!(
+            "SETTINGS_LOCK_HOLD_FOCUSED full_clone_ms={{p50:{:.4},p95:{:.4},p99:{:.4}}} typed_context_ms={{p50:{:.4},p95:{:.4},p99:{:.4}}}",
+            full.p50_ms, full.p95_ms, full.p99_ms, context.p50_ms, context.p95_ms, context.p99_ms
+        );
+        assert!(full.p50_ms > 0.0 && context.p50_ms > 0.0);
+        assert!(
+            context.p50_ms <= full.p50_ms * 0.75,
+            "typed decision context must materially reduce lock-held snapshot work: full p50={}ms, context p50={}ms",
+            full.p50_ms,
+            context.p50_ms
+        );
     }
 }

@@ -85,6 +85,7 @@ fn record_closed_trade_outcome(
         settings.closed_trade_fees_usd.drain(0..excess);
         settings.closed_trade_audit.drain(0..excess);
     }
+    settings.advance_entry_decision_revision();
 }
 
 fn closed_trade_audit_for_position(
@@ -152,29 +153,76 @@ pub(super) fn authoritative_outcome_lineage_blockers(
             .as_deref()
             .is_some_and(|value| !value.trim().is_empty())
     };
-    let mut check = |valid: bool, name| if !valid { blockers.push(name) };
+    let mut check = |valid: bool, name| {
+        if !valid {
+            blockers.push(name)
+        }
+    };
     check(lineage.outcome_event_id == event_id, "outcome_event_id");
-    check(nonempty(&lineage.source_event_id), "source_event_id_missing");
-    check(lineage.source_event_id != lineage.episode_id, "source_event_id_equals_episode_id");
+    check(
+        nonempty(&lineage.source_event_id),
+        "source_event_id_missing",
+    );
+    check(
+        lineage.source_event_id != lineage.episode_id,
+        "source_event_id_equals_episode_id",
+    );
     check(nonempty(&lineage.episode_id), "episode_id_missing");
-    check(lineage.episode_id.as_deref() == Some(identity.episode_id.as_str()), "episode_id_mismatch");
+    check(
+        lineage.episode_id.as_deref() == Some(identity.episode_id.as_str()),
+        "episode_id_mismatch",
+    );
     check(nonempty(&lineage.opportunity_id), "opportunity_id_missing");
-    check(lineage.opportunity_id.as_deref() == Some(identity.opportunity_id.as_str()), "opportunity_id_mismatch");
+    check(
+        lineage.opportunity_id.as_deref() == Some(identity.opportunity_id.as_str()),
+        "opportunity_id_mismatch",
+    );
     check(nonempty(&lineage.trade_id), "trade_id_missing");
-    check(lineage.trade_id.as_deref() == Some(identity.trade_id.as_str()), "trade_id_mismatch");
+    check(
+        lineage.trade_id.as_deref() == Some(identity.trade_id.as_str()),
+        "trade_id_mismatch",
+    );
     check(nonempty(&lineage.profile_hash), "profile_hash_missing");
-    check(lineage.profile_hash == identity.profile_hash, "profile_hash_mismatch");
-    check(lineage.profile_version == identity.profile_version && lineage.profile_version.is_some(), "profile_version_mismatch_or_missing");
+    check(
+        lineage.profile_hash == identity.profile_hash,
+        "profile_hash_mismatch",
+    );
+    check(
+        lineage.profile_version == identity.profile_version && lineage.profile_version.is_some(),
+        "profile_version_mismatch_or_missing",
+    );
     check(nonempty(&lineage.execution_mode), "execution_mode_missing");
-    check(lineage.execution_mode.as_deref() == Some(identity.execution_mode.as_str()), "execution_mode_mismatch");
+    check(
+        lineage.execution_mode.as_deref() == Some(identity.execution_mode.as_str()),
+        "execution_mode_mismatch",
+    );
     check(nonempty(&lineage.entry_policy), "entry_policy_missing");
-    check(lineage.entry_policy.as_deref() == Some(identity.entry_policy.as_str()), "entry_policy_mismatch");
+    check(
+        lineage.entry_policy.as_deref() == Some(identity.entry_policy.as_str()),
+        "entry_policy_mismatch",
+    );
     check(nonempty(&lineage.source), "lifecycle_source_missing");
-    check(lineage.source.as_deref() == Some(identity.source.as_str()), "lifecycle_source_mismatch");
+    check(
+        lineage.source.as_deref() == Some(identity.source.as_str()),
+        "lifecycle_source_mismatch",
+    );
     check(!lineage.entry_fill_ids.is_empty(), "entry_fill_ids_missing");
     check(!lineage.exit_fill_ids.is_empty(), "exit_fill_ids_missing");
-    check(lineage.entry_fill_ids.iter().chain(&lineage.exit_fill_ids).all(|id| !id.trim().is_empty()), "fill_id_empty");
-    check(lineage.entry_fill_ids.iter().all(|id| !lineage.exit_fill_ids.contains(id)), "entry_exit_fill_id_overlap");
+    check(
+        lineage
+            .entry_fill_ids
+            .iter()
+            .chain(&lineage.exit_fill_ids)
+            .all(|id| !id.trim().is_empty()),
+        "fill_id_empty",
+    );
+    check(
+        lineage
+            .entry_fill_ids
+            .iter()
+            .all(|id| !lineage.exit_fill_ids.contains(id)),
+        "entry_exit_fill_id_overlap",
+    );
     check(nonempty(&lineage.fee_currency), "fee_currency_missing");
     check(lineage.fees_complete, "fee_lineage_incomplete");
     blockers

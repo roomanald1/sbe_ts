@@ -156,8 +156,7 @@ struct Settings {
     /// Read-only exit candidate assessments are retained separately from
     /// validated policies and never drive an entry or position update.
     #[serde(default)]
-    learned_exit_policy_assessments:
-        BTreeMap<String, strategy::LearnedExitPolicyAssessment>,
+    learned_exit_policy_assessments: BTreeMap<String, strategy::LearnedExitPolicyAssessment>,
     #[serde(default)]
     learned_walk_forward_evidence: BTreeMap<String, strategy::StrategyWalkForwardEvidence>,
     #[cfg(test)]
@@ -222,6 +221,11 @@ struct Settings {
     last_risk_note: String,
     #[serde(default)]
     risk_limited_sizing: bool,
+    /// Process-local generation for entry-plan and gate inputs. Mutated only
+    /// while the Settings mutex is held; unlike the persistence revision, it
+    /// excludes order/position/reservation-only changes rechecked at reserve.
+    #[serde(skip)]
+    entry_decision_revision: u64,
     #[serde(default)]
     last_signal_at: BTreeMap<String, u64>,
     #[serde(default)]
@@ -233,6 +237,327 @@ struct Settings {
     // Persisted so a service restart cannot replay the same closed-candle signal.
     #[serde(default)]
     daily_strategy_signal_cursors: BTreeMap<String, u64>,
+}
+
+impl Settings {
+    pub(super) fn entry_decision_revision(&self) -> u64 {
+        self.entry_decision_revision
+    }
+
+    /// Advance after a decision-relevant mutation and before releasing the
+    /// Settings guard. Do not call for persistence-only or reservation-only
+    /// writes.
+    pub(super) fn advance_entry_decision_revision(&mut self) -> u64 {
+        self.entry_decision_revision = self.entry_decision_revision.saturating_add(1);
+        self.entry_decision_revision
+    }
+
+    /// Exact execution-learning fee input used by exploratory entry selection.
+    /// This deliberately remains derivable from the full order ledger rather
+    /// than copying historical orders into `EntryDecisionContext`; callers
+    /// that captured it before planning can recompute it under the reservation
+    /// lock only when the durable settings generation changed.
+    pub(super) fn recent_exploratory_exit_fee_rate(
+        &self,
+        symbol: &str,
+        strategy: &str,
+        now_ms: u64,
+    ) -> Option<(f64, usize)> {
+        const FEE_HISTORY_WINDOW_MS: u64 = 30 * 24 * 60 * 60 * 1_000;
+        const MIN_COMPLETED_TRADES: usize = 5;
+        let mut completed_trades = BTreeSet::new();
+        let mut total_notional = 0.0;
+        let mut weighted_fee = 0.0;
+        for order in &self.orders {
+            if !order.exploratory
+                || order.symbol != symbol
+                || order.strategy.as_deref() != Some(strategy)
+                || order.purpose == "signal"
+                || !matches!(
+                    order.status.as_str(),
+                    "filled" | "partially_filled_closed" | "expired_or_cancelled"
+                )
+                || order.timestamp > now_ms
+                || now_ms.saturating_sub(order.timestamp) > FEE_HISTORY_WINDOW_MS
+            {
+                continue;
+            }
+            let Some(decision_id) = order.decision_id.as_deref() else {
+                continue;
+            };
+            let Some(notional) = order
+                .average_price
+                .filter(|price| price.is_finite() && *price > 0.0)
+                .map(|price| order.filled_quantity * price)
+                .filter(|notional| notional.is_finite() && *notional > 0.0)
+            else {
+                continue;
+            };
+            let fee_rate = if order.order_type.starts_with("PostOnlyLimit")
+                || order.order_type.starts_with("Gtd")
+            {
+                configured_maker_fee_rate()
+            } else {
+                configured_taker_fee_rate()
+            };
+            completed_trades.insert(decision_id.to_owned());
+            total_notional += notional;
+            weighted_fee += notional * fee_rate;
+        }
+        if completed_trades.len() < MIN_COMPLETED_TRADES || total_notional <= 0.0 {
+            return None;
+        }
+        Some((weighted_fee / total_notional, completed_trades.len()))
+    }
+}
+
+/// Immutable point-in-time settings required by the signal entry decision.
+/// It deliberately excludes historical orders, audit/feedback queues, and
+/// unrelated operational state. Only still-active orders are retained because
+/// pending capital reservations are part of the allocation contract.
+#[derive(Clone)]
+struct EntryDecisionContext {
+    settings_revision: u64,
+    strategies: Vec<Strategy>,
+    max_order_notional: f64,
+    daily_notional_limit: f64,
+    dated_carry_reserved_usd: f64,
+    usd_rates: BTreeMap<String, f64>,
+    exploration_percent: f64,
+    risk_appetite: f64,
+    stop_loss_percent: f64,
+    take_profit_percent: f64,
+    vwap_duration_minutes: u64,
+    vwap_participation_percent: f64,
+    limit_offset_bps: f64,
+    trigger_offset_bps: f64,
+    trailing_distance_percent: f64,
+    positions: BTreeMap<String, TraderPosition>,
+    strategy_positions: BTreeMap<String, BTreeMap<String, TraderPosition>>,
+    closed_trade_returns_percent: Vec<f64>,
+    closed_trade_audit: Vec<ClosedTradeAuditRecord>,
+    orders: Vec<TraderOrder>,
+    learned_profiles: BTreeMap<String, strategy::StrategyProfile>,
+    learned_exit_protection_policies: BTreeMap<String, strategy::LearnedExitProtectionPolicy>,
+    learned_structure_policies: BTreeMap<String, strategy::LearnedStructurePolicy>,
+    learned_scout_parameter_variants: Vec<strategy::ScoutParameterVariant>,
+    strategy_parameter_overrides: BTreeMap<String, f64>,
+    learned_strategy_size_multipliers: BTreeMap<String, f64>,
+    paper_learning_exploration_until_ms: u64,
+    recent_profile_context_returns: BTreeMap<String, Vec<(u64, f64)>>,
+    contextual_stop_loss_percents: BTreeMap<String, f64>,
+    learned_execution_stats: BTreeMap<String, strategy::ExecutionLearningStat>,
+    execution_learning: BTreeMap<String, ExecutionLearningStats>,
+    risk_limited_sizing: bool,
+    #[cfg(test)]
+    test_only_structure_policy_token: Option<String>,
+    #[cfg(test)]
+    test_only_synthetic_walk_forward_token: Option<String>,
+}
+
+impl EntryDecisionContext {
+    fn from_settings(settings: &Settings, settings_revision: u64) -> Self {
+        let orders = settings
+            .orders
+            .iter()
+            .filter(|order| {
+                matches!(
+                    order.status.as_str(),
+                    "submitting" | "accepted" | "resting" | "partially_filled"
+                ) && order.quantity > order.filled_quantity + 1e-12
+            })
+            .cloned()
+            .collect();
+        Self {
+            settings_revision,
+            strategies: settings.strategies.clone(),
+            max_order_notional: settings.max_order_notional,
+            daily_notional_limit: settings.daily_notional_limit,
+            dated_carry_reserved_usd: settings.dated_carry_reserved_usd,
+            usd_rates: settings.usd_rates.clone(),
+            exploration_percent: settings.exploration_percent,
+            risk_appetite: settings.risk_appetite,
+            stop_loss_percent: settings.stop_loss_percent,
+            take_profit_percent: settings.take_profit_percent,
+            vwap_duration_minutes: settings.vwap_duration_minutes,
+            vwap_participation_percent: settings.vwap_participation_percent,
+            limit_offset_bps: settings.limit_offset_bps,
+            trigger_offset_bps: settings.trigger_offset_bps,
+            trailing_distance_percent: settings.trailing_distance_percent,
+            positions: settings.positions.clone(),
+            strategy_positions: settings.strategy_positions.clone(),
+            closed_trade_returns_percent: settings.closed_trade_returns_percent.clone(),
+            closed_trade_audit: settings.closed_trade_audit.clone(),
+            orders,
+            learned_profiles: settings.learned_profiles.clone(),
+            learned_exit_protection_policies: settings.learned_exit_protection_policies.clone(),
+            learned_structure_policies: settings.learned_structure_policies.clone(),
+            learned_scout_parameter_variants: settings.learned_scout_parameter_variants.clone(),
+            strategy_parameter_overrides: settings.strategy_parameter_overrides.clone(),
+            learned_strategy_size_multipliers: settings.learned_strategy_size_multipliers.clone(),
+            paper_learning_exploration_until_ms: settings.paper_learning_exploration_until_ms,
+            recent_profile_context_returns: settings.recent_profile_context_returns.clone(),
+            contextual_stop_loss_percents: settings.contextual_stop_loss_percents.clone(),
+            learned_execution_stats: settings.learned_execution_stats.clone(),
+            execution_learning: settings.execution_learning.clone(),
+            risk_limited_sizing: settings.risk_limited_sizing,
+            #[cfg(test)]
+            test_only_structure_policy_token: settings.test_only_structure_policy_token.clone(),
+            #[cfg(test)]
+            test_only_synthetic_walk_forward_token: settings
+                .test_only_synthetic_walk_forward_token
+                .clone(),
+        }
+    }
+
+    fn settings_revision(&self) -> u64 {
+        self.settings_revision
+    }
+}
+
+/// Read-only view shared by full Settings consumers and the smaller immutable
+/// entry context. Keeping helper algorithms generic avoids parallel logic.
+trait EntryDecisionSettings {
+    fn entry_settings(&self) -> EntryDecisionSettingsRef<'_>;
+}
+
+#[derive(Clone, Copy)]
+struct EntryDecisionSettingsRef<'a> {
+    strategies: &'a [Strategy],
+    max_order_notional: f64,
+    daily_notional_limit: f64,
+    dated_carry_reserved_usd: f64,
+    usd_rates: &'a BTreeMap<String, f64>,
+    exploration_percent: f64,
+    risk_appetite: f64,
+    stop_loss_percent: f64,
+    take_profit_percent: f64,
+    vwap_duration_minutes: u64,
+    vwap_participation_percent: f64,
+    limit_offset_bps: f64,
+    trigger_offset_bps: f64,
+    trailing_distance_percent: f64,
+    positions: &'a BTreeMap<String, TraderPosition>,
+    strategy_positions: &'a BTreeMap<String, BTreeMap<String, TraderPosition>>,
+    closed_trade_returns_percent: &'a [f64],
+    closed_trade_audit: &'a [ClosedTradeAuditRecord],
+    orders: &'a [TraderOrder],
+    learned_profiles: &'a BTreeMap<String, strategy::StrategyProfile>,
+    learned_exit_protection_policies: &'a BTreeMap<String, strategy::LearnedExitProtectionPolicy>,
+    learned_structure_policies: &'a BTreeMap<String, strategy::LearnedStructurePolicy>,
+    learned_scout_parameter_variants: &'a [strategy::ScoutParameterVariant],
+    strategy_parameter_overrides: &'a BTreeMap<String, f64>,
+    learned_strategy_size_multipliers: &'a BTreeMap<String, f64>,
+    paper_learning_exploration_until_ms: u64,
+    recent_profile_context_returns: &'a BTreeMap<String, Vec<(u64, f64)>>,
+    contextual_stop_loss_percents: &'a BTreeMap<String, f64>,
+    learned_execution_stats: &'a BTreeMap<String, strategy::ExecutionLearningStat>,
+    execution_learning: &'a BTreeMap<String, ExecutionLearningStats>,
+    risk_limited_sizing: bool,
+    #[cfg(test)]
+    test_only_structure_policy_token: Option<&'a str>,
+    #[cfg(test)]
+    test_only_synthetic_walk_forward_token: Option<&'a str>,
+}
+
+impl EntryDecisionSettings for EntryDecisionSettingsRef<'_> {
+    fn entry_settings(&self) -> EntryDecisionSettingsRef<'_> {
+        *self
+    }
+}
+
+impl EntryDecisionSettings for Settings {
+    fn entry_settings(&self) -> EntryDecisionSettingsRef<'_> {
+        EntryDecisionSettingsRef {
+            strategies: &self.strategies,
+            max_order_notional: self.max_order_notional,
+            daily_notional_limit: self.daily_notional_limit,
+            dated_carry_reserved_usd: self.dated_carry_reserved_usd,
+            usd_rates: &self.usd_rates,
+            exploration_percent: self.exploration_percent,
+            risk_appetite: self.risk_appetite,
+            stop_loss_percent: self.stop_loss_percent,
+            take_profit_percent: self.take_profit_percent,
+            vwap_duration_minutes: self.vwap_duration_minutes,
+            vwap_participation_percent: self.vwap_participation_percent,
+            limit_offset_bps: self.limit_offset_bps,
+            trigger_offset_bps: self.trigger_offset_bps,
+            trailing_distance_percent: self.trailing_distance_percent,
+            positions: &self.positions,
+            strategy_positions: &self.strategy_positions,
+            closed_trade_returns_percent: &self.closed_trade_returns_percent,
+            closed_trade_audit: &self.closed_trade_audit,
+            orders: &self.orders,
+            learned_profiles: &self.learned_profiles,
+            learned_exit_protection_policies: &self.learned_exit_protection_policies,
+            learned_structure_policies: &self.learned_structure_policies,
+            learned_scout_parameter_variants: &self.learned_scout_parameter_variants,
+            strategy_parameter_overrides: &self.strategy_parameter_overrides,
+            learned_strategy_size_multipliers: &self.learned_strategy_size_multipliers,
+            paper_learning_exploration_until_ms: self.paper_learning_exploration_until_ms,
+            recent_profile_context_returns: &self.recent_profile_context_returns,
+            contextual_stop_loss_percents: &self.contextual_stop_loss_percents,
+            learned_execution_stats: &self.learned_execution_stats,
+            execution_learning: &self.execution_learning,
+            risk_limited_sizing: self.risk_limited_sizing,
+            #[cfg(test)]
+            test_only_structure_policy_token: self.test_only_structure_policy_token.as_deref(),
+            #[cfg(test)]
+            test_only_synthetic_walk_forward_token: self
+                .test_only_synthetic_walk_forward_token
+                .as_deref(),
+        }
+    }
+}
+
+impl EntryDecisionSettings for tokio::sync::MutexGuard<'_, Settings> {
+    fn entry_settings(&self) -> EntryDecisionSettingsRef<'_> {
+        Settings::entry_settings(&**self)
+    }
+}
+
+impl EntryDecisionSettings for EntryDecisionContext {
+    fn entry_settings(&self) -> EntryDecisionSettingsRef<'_> {
+        EntryDecisionSettingsRef {
+            strategies: &self.strategies,
+            max_order_notional: self.max_order_notional,
+            daily_notional_limit: self.daily_notional_limit,
+            dated_carry_reserved_usd: self.dated_carry_reserved_usd,
+            usd_rates: &self.usd_rates,
+            exploration_percent: self.exploration_percent,
+            risk_appetite: self.risk_appetite,
+            stop_loss_percent: self.stop_loss_percent,
+            take_profit_percent: self.take_profit_percent,
+            vwap_duration_minutes: self.vwap_duration_minutes,
+            vwap_participation_percent: self.vwap_participation_percent,
+            limit_offset_bps: self.limit_offset_bps,
+            trigger_offset_bps: self.trigger_offset_bps,
+            trailing_distance_percent: self.trailing_distance_percent,
+            positions: &self.positions,
+            strategy_positions: &self.strategy_positions,
+            closed_trade_returns_percent: &self.closed_trade_returns_percent,
+            closed_trade_audit: &self.closed_trade_audit,
+            orders: &self.orders,
+            learned_profiles: &self.learned_profiles,
+            learned_exit_protection_policies: &self.learned_exit_protection_policies,
+            learned_structure_policies: &self.learned_structure_policies,
+            learned_scout_parameter_variants: &self.learned_scout_parameter_variants,
+            strategy_parameter_overrides: &self.strategy_parameter_overrides,
+            learned_strategy_size_multipliers: &self.learned_strategy_size_multipliers,
+            paper_learning_exploration_until_ms: self.paper_learning_exploration_until_ms,
+            recent_profile_context_returns: &self.recent_profile_context_returns,
+            contextual_stop_loss_percents: &self.contextual_stop_loss_percents,
+            learned_execution_stats: &self.learned_execution_stats,
+            execution_learning: &self.execution_learning,
+            risk_limited_sizing: self.risk_limited_sizing,
+            #[cfg(test)]
+            test_only_structure_policy_token: self.test_only_structure_policy_token.as_deref(),
+            #[cfg(test)]
+            test_only_synthetic_walk_forward_token: self
+                .test_only_synthetic_walk_forward_token
+                .as_deref(),
+        }
+    }
 }
 
 const UNATTRIBUTED_POSITION_MANAGER_CONTEXT: &str = "unattributed:position-manager-reconciliation";
@@ -516,6 +841,7 @@ impl Default for Settings {
             entry_diagnostic_history_checkpoint_requested_bytes: 0,
             last_risk_note: String::new(),
             risk_limited_sizing: false,
+            entry_decision_revision: 0,
             last_signal_at: BTreeMap::new(),
             last_signal_direction: BTreeMap::new(),
             last_signal_strength: BTreeMap::new(),
@@ -871,6 +1197,137 @@ mod strategy_settings_migration_tests {
                 Strategy::LiveAbsorptionPressure,
                 Strategy::LiveRangeMeanReversion,
             ]
+        );
+    }
+}
+
+#[cfg(test)]
+mod entry_decision_revision_tests {
+    use super::*;
+
+    #[test]
+    fn decision_revision_is_process_local_and_advances_for_plan_input_changes() {
+        let mut settings = Settings::default();
+        let initial_revision = settings.entry_decision_revision();
+        let decision = EntryDecisionContext::from_settings(&settings, initial_revision);
+
+        // Pending-order mutations are persisted separately and are
+        // authoritatively rechecked under the reservation lock.
+        settings.orders.push(
+            serde_json::from_value(serde_json::json!({
+                "timestamp": 10,
+                "symbol": "BTC-USDT",
+                "side": "buy",
+                "order_type": "Ioc",
+                "purpose": "signal",
+                "strategy": "live-momentum",
+                "quantity": 1.0,
+                "filled_quantity": 0.0,
+                "status": "accepted",
+                "realized_pnl": 0.0
+            }))
+            .unwrap(),
+        );
+        assert_eq!(settings.entry_decision_revision(), initial_revision);
+        assert_eq!(decision.settings_revision(), initial_revision);
+
+        settings.risk_appetite = 75.0;
+        let updated_revision = settings.advance_entry_decision_revision();
+        assert!(updated_revision > initial_revision);
+        assert_ne!(decision.settings_revision(), updated_revision);
+
+        let serialized = serde_json::to_value(&settings).unwrap();
+        assert!(serialized.get("entry_decision_revision").is_none());
+        let restored: Settings = serde_json::from_value(serialized).unwrap();
+        assert_eq!(restored.entry_decision_revision(), 0);
+    }
+
+    #[test]
+    fn exploratory_fee_history_ignores_reservations_but_tracks_completed_order_mix() {
+        let now_ms = 1_800_000_000_000_u64;
+        let mut settings = Settings::default();
+        for index in 0..5 {
+            let order_type = if index == 4 { "Ioc" } else { "PostOnlyLimit" };
+            settings.orders.push(
+                serde_json::from_value(serde_json::json!({
+                    "timestamp": now_ms - index,
+                    "symbol": "BTC-USDT",
+                    "side": "sell",
+                    "order_type": order_type,
+                    "purpose": "take-profit",
+                    "exploratory": true,
+                    "strategy": "live-momentum",
+                    "decision_id": format!("fee-history-{index}"),
+                    "quantity": 1.0,
+                    "filled_quantity": 1.0,
+                    "average_price": 100.0,
+                    "status": "filled",
+                    "realized_pnl": 0.0
+                }))
+                .unwrap(),
+            );
+        }
+        let mixed_rate = settings
+            .recent_exploratory_exit_fee_rate("BTC-USDT", "live-momentum", now_ms)
+            .unwrap();
+        let expected_mixed_rate =
+            (4.0 * configured_maker_fee_rate() + configured_taker_fee_rate()) / 5.0;
+        assert_eq!(mixed_rate.1, 5);
+        assert!(
+            (mixed_rate.0 - expected_mixed_rate).abs() < 1e-15,
+            "expected mixed fee rate {expected_mixed_rate}, got {}",
+            mixed_rate.0
+        );
+
+        settings.orders.push(
+            serde_json::from_value(serde_json::json!({
+                "timestamp": now_ms,
+                "symbol": "BTC-USDT",
+                "side": "buy",
+                "order_type": "Ioc",
+                "purpose": "signal",
+                "exploratory": true,
+                "strategy": "live-momentum",
+                "decision_id": "reservation-only",
+                "quantity": 1.0,
+                "filled_quantity": 0.0,
+                "status": "submitting",
+                "realized_pnl": 0.0
+            }))
+            .unwrap(),
+        );
+        assert_eq!(
+            settings.recent_exploratory_exit_fee_rate("BTC-USDT", "live-momentum", now_ms),
+            Some(mixed_rate),
+            "a reservation-only signal order cannot invalidate historical fee evidence"
+        );
+
+        settings.orders[4].order_type = "PostOnlyLimit".into();
+        assert_eq!(
+            settings.recent_exploratory_exit_fee_rate("BTC-USDT", "live-momentum", now_ms),
+            Some((configured_maker_fee_rate(), 5)),
+            "a completed history change that alters the fee mix must invalidate the captured scalar"
+        );
+    }
+
+    #[tokio::test]
+    async fn decision_inputs_and_revision_are_observed_under_the_same_mutex_guard() {
+        let settings = Arc::new(tokio::sync::Mutex::new(Settings::default()));
+        let writer_settings = Arc::clone(&settings);
+        tokio::spawn(async move {
+            let mut guard = writer_settings.lock().await;
+            guard.risk_appetite = 80.0;
+            guard.advance_entry_decision_revision();
+        })
+        .await
+        .unwrap();
+
+        let guard = settings.lock().await;
+        let decision = EntryDecisionContext::from_settings(&guard, guard.entry_decision_revision());
+        assert_eq!(decision.risk_appetite, 80.0);
+        assert_eq!(
+            decision.settings_revision(),
+            guard.entry_decision_revision()
         );
     }
 }

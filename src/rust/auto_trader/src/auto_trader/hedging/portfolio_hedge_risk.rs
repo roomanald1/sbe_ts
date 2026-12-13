@@ -33,7 +33,10 @@ fn calculate_risk_holdings(
     let mut fallback_marks = 0;
     for position in positions {
         let symbol = position["symbol"].as_str().unwrap_or_default();
-        let Some(quantity) = position["quantity"].as_f64().filter(|value| value.is_finite()) else {
+        let Some(quantity) = position["quantity"]
+            .as_f64()
+            .filter(|value| value.is_finite())
+        else {
             continue;
         };
         let live_price = position["market_mark_price"]
@@ -113,11 +116,15 @@ async fn update_risk_coverage_note(
     settings.last_risk_note = format!(
         "risk covers {position_count} open positions{mark_coverage}{invalid_positions}{correlation_coverage}"
     );
-    settings.risk_limited_sizing = fallback_marks > 0
+    let risk_limited_sizing = fallback_marks > 0
         || unknown_marks > 0
         || unknown_position_records > 0
         || unknown_correlation_pairs > 0
         || used_worst_case_correlation;
+    if settings.risk_limited_sizing != risk_limited_sizing {
+        settings.risk_limited_sizing = risk_limited_sizing;
+        settings.advance_entry_decision_revision();
+    }
 }
 
 fn calculate_portfolio_variance(
@@ -190,9 +197,7 @@ fn calculate_portfolio_variance(
     let mut variance = 0.0_f64;
     for i in 0..holdings.len() {
         for j in 0..holdings.len() {
-            variance += holdings[i].signed_usd
-                * correlation_matrix[i][j]
-                * holdings[j].signed_usd;
+            variance += holdings[i].signed_usd * correlation_matrix[i][j] * holdings[j].signed_usd;
         }
     }
     if !variance.is_finite() || variance < 0.0 {
@@ -218,8 +223,7 @@ fn correlation_matrix_is_positive_semidefinite(matrix: &[Vec<f64>]) -> bool {
     let mut lower = vec![vec![0.0_f64; size]; size];
     for i in 0..size {
         for j in 0..=i {
-            let residual = matrix[i][j]
-                - (0..j).map(|k| lower[i][k] * lower[j][k]).sum::<f64>();
+            let residual = matrix[i][j] - (0..j).map(|k| lower[i][k] * lower[j][k]).sum::<f64>();
             if !residual.is_finite() {
                 return false;
             }
@@ -325,8 +329,14 @@ mod portfolio_hedge_risk_tests {
         assert_eq!(stale.variance, missing.variance);
 
         let same_direction = vec![
-            RiskHolding { symbol: "BTC-USDT".into(), signed_usd: 10.0 },
-            RiskHolding { symbol: "ETH-USDT".into(), signed_usd: 5.0 },
+            RiskHolding {
+                symbol: "BTC-USDT".into(),
+                signed_usd: 10.0,
+            },
+            RiskHolding {
+                symbol: "ETH-USDT".into(),
+                signed_usd: 5.0,
+            },
         ];
         let same_direction_bound = calculate_portfolio_variance(&same_direction, &[], 1_000);
         assert_eq!(same_direction_bound.variance, 225.0);
@@ -344,9 +354,18 @@ mod portfolio_hedge_risk_tests {
     #[test]
     fn non_positive_semidefinite_pairwise_correlations_use_worst_case_bound() {
         let holdings = vec![
-            RiskHolding { symbol: "A-USD".into(), signed_usd: 10.0 },
-            RiskHolding { symbol: "B-USD".into(), signed_usd: 10.0 },
-            RiskHolding { symbol: "C-USD".into(), signed_usd: 10.0 },
+            RiskHolding {
+                symbol: "A-USD".into(),
+                signed_usd: 10.0,
+            },
+            RiskHolding {
+                symbol: "B-USD".into(),
+                signed_usd: 10.0,
+            },
+            RiskHolding {
+                symbol: "C-USD".into(),
+                signed_usd: 10.0,
+            },
         ];
         let pairs = [("A-USD", "B-USD"), ("A-USD", "C-USD"), ("B-USD", "C-USD")]
             .into_iter()
@@ -407,11 +426,8 @@ mod portfolio_hedge_risk_tests {
                 "average_entry_price": 100.0,
             }),
         ] {
-            let (holdings, fallback_marks, unknown_marks) = calculate_risk_holdings(
-                &[position],
-                &serde_json::json!({ "USDT": 1.0 }),
-                1_000,
-            );
+            let (holdings, fallback_marks, unknown_marks) =
+                calculate_risk_holdings(&[position], &serde_json::json!({ "USDT": 1.0 }), 1_000);
             assert!(holdings.is_empty());
             assert_eq!(fallback_marks, 0);
             assert_eq!(unknown_marks, 1);
@@ -478,9 +494,8 @@ fn select_portfolio_hedge_candidate(
                 .find(|row| row["symbol"].as_str() == Some(&holding.symbol));
             let price = row
                 .and_then(|row| {
-                    let freshness_limit = row["market_mark_freshness_limit_ms"]
-                        .as_u64()
-                        .unwrap_or(0);
+                    let freshness_limit =
+                        row["market_mark_freshness_limit_ms"].as_u64().unwrap_or(0);
                     (row["market_mark_fresh"].as_bool() == Some(true)
                         && history_is_fresh(
                             row["market_mark_updated_at_ms"].as_u64(),
@@ -578,9 +593,8 @@ fn select_portfolio_hedge_candidate(
                         })
                         .filter(|row| {
                             let sample_timestamp = row["sampled_at_ms"].as_u64();
-                            let freshness_limit = row["per_symbol_freshness_limit_ms"]
-                                .as_u64()
-                                .unwrap_or(0);
+                            let freshness_limit =
+                                row["per_symbol_freshness_limit_ms"].as_u64().unwrap_or(0);
                             row["fresh"].as_bool() == Some(true)
                                 && history_is_fresh(sample_timestamp, now_ms, freshness_limit)
                         })
@@ -639,4 +653,3 @@ fn select_portfolio_hedge_candidate(
     }
     best
 }
-

@@ -5,7 +5,12 @@
 //! observing facts that were confirmed later.
 
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, VecDeque};
+
+use crate::signals::SourceRecordIdentity;
+
+const STRUCTURE_EPISODE_LINEAGE_CANDLES: usize = 3;
 
 #[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Candle {
@@ -710,6 +715,29 @@ pub struct ContinuationAssessment {
     /// Present only for `CONT-FAKEY:v1`; lifecycle is derived from completed
     /// source bars, not inferred from projection timestamps.
     pub lifecycle_state: Option<FakeyLifecycle>,
+    /// Producer-owned exact inside-bar breakout episode. Present only when
+    /// complete source lineage backs all three role-labelled candles.
+    #[serde(default)]
+    pub producer_episode: Option<FakeyOpportunityEpisode>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FakeyOpportunityEpisode {
+    pub schema_version: u16,
+    pub lifecycle_family: String,
+    pub producer_namespace: String,
+    pub source_epoch: String,
+    pub causal_episode_id: String,
+    pub created_at_ms: u64,
+    pub source_records: Vec<SourceRecordIdentity>,
+    pub source_record_roles: Vec<FakeyEpisodeSourceRole>,
+    pub projection_occurrences: Vec<(String, String)>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FakeyEpisodeSourceRole {
+    pub role: String,
+    pub records: Vec<SourceRecordIdentity>,
 }
 
 #[derive(Deserialize)]
@@ -730,6 +758,8 @@ struct ContinuationAssessmentOwned {
     trend_swing_confirmation_at_ms: Option<[u64; 4]>,
     countertrend_close_at_ms: Option<u64>,
     lifecycle_state: Option<FakeyLifecycle>,
+    #[serde(default)]
+    producer_episode: Option<FakeyOpportunityEpisode>,
 }
 
 impl TryFrom<ContinuationAssessmentOwned> for ContinuationAssessment {
@@ -753,6 +783,7 @@ impl TryFrom<ContinuationAssessmentOwned> for ContinuationAssessment {
             trend_swing_confirmation_at_ms: value.trend_swing_confirmation_at_ms,
             countertrend_close_at_ms: value.countertrend_close_at_ms,
             lifecycle_state: value.lifecycle_state,
+            producer_episode: value.producer_episode,
         })
     }
 }
@@ -939,6 +970,7 @@ mod checkpoint_detector_id_tests {
             trend_swing_confirmation_at_ms: None,
             countertrend_close_at_ms: None,
             lifecycle_state: Some(FakeyLifecycle::Confirmed),
+            producer_episode: None,
         };
         let encoded = serde_json::to_string(&fakey).unwrap();
         let decoded: ContinuationAssessment = serde_json::from_str(&encoded).unwrap();
@@ -1063,6 +1095,9 @@ impl Default for Config {
 pub struct MarketStructureModel {
     config: Config,
     bars: VecDeque<Candle>,
+    /// Bounded producer lineage aligned exactly with `bars`; never reconstructed
+    /// from candle geometry or time.
+    source_lineage: VecDeque<CandleSourceLineage>,
     status: ModelStatus,
     swings: VecDeque<Swing>,
     zones: VecDeque<Zone>,
@@ -1078,6 +1113,12 @@ pub struct MarketStructureModel {
     pending_sweep: Option<(SwingKind, f64, u64)>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+struct CandleSourceLineage {
+    complete: bool,
+    records: Vec<SourceRecordIdentity>,
+}
+
 impl MarketStructureModel {
     /// `new` intentionally starts in Restarted: previous process continuity is unavailable.
     pub fn new(config: Config) -> Self {
@@ -1091,6 +1132,7 @@ impl MarketStructureModel {
         Self {
             config,
             bars: VecDeque::new(),
+            source_lineage: VecDeque::new(),
             status: ModelStatus {
                 availability: Availability::Restarted,
                 observed_at_ms: None,
@@ -1159,6 +1201,12 @@ impl MarketStructureModel {
             || config.session_start_utc_hour != 0
             || self.bars.is_empty()
             || self.bars.len() > config.max_bars
+            || self.source_lineage.len() != self.bars.len().min(STRUCTURE_EPISODE_LINEAGE_CANDLES)
+            || self.source_lineage.iter().any(|lineage| {
+                lineage.records.len() > crate::signals::LIVE_BAR_SOURCE_RECORD_LIMIT
+                    || lineage.records.iter().any(|record| !record.is_valid())
+                    || (lineage.complete && lineage.records.is_empty())
+            })
             || self.history.len() > config.max_bars
             || self.swings.len() > config.max_structures
             || self.zones.len() > config.max_structures
@@ -1204,6 +1252,14 @@ impl MarketStructureModel {
                     && snapshot.ranges.len() <= config.max_structures
                     && snapshot.events.len() <= config.max_structures
                     && snapshot.period_levels.len() <= config.max_structures
+                    && snapshot.continuations.iter().all(|assessment| {
+                        assessment.producer_episode.as_ref().is_none_or(|episode| {
+                            fakey_episode_is_valid(episode)
+                                && matches!(assessment.detector_id, "CONT-IB:v1" | "CONT-FAKEY:v1")
+                                && assessment.breakout_at_ms == Some(episode.created_at_ms)
+                                && assessment.observed_at_ms == Some(episode.created_at_ms)
+                        })
+                    })
             })
     }
 
@@ -1213,6 +1269,17 @@ impl MarketStructureModel {
 
     /// Ingest one FeedHandlers candle. A duplicate/out-of-order bar is rejected and visible.
     pub fn update(&mut self, candle: Candle) -> Availability {
+        self.update_with_source_lineage(candle, Vec::new(), false)
+    }
+
+    /// Ingest a candle with its exact producer-supplied source lineage. Incomplete
+    /// lineage still permits independent detector output, but never canonical episodes.
+    pub fn update_with_source_lineage(
+        &mut self,
+        candle: Candle,
+        source_records: Vec<SourceRecordIdentity>,
+        lineage_complete: bool,
+    ) -> Availability {
         if !valid(&candle) {
             self.status.availability = Availability::InvalidInput;
             return self.status.availability;
@@ -1236,6 +1303,7 @@ impl MarketStructureModel {
                 self.status.gap_count = self.status.gap_count.saturating_add(1);
                 self.status.availability = Availability::Gap;
                 self.bars.clear();
+                self.source_lineage.clear();
                 self.swings.clear();
                 self.zones.clear();
                 self.trendlines.clear();
@@ -1259,6 +1327,25 @@ impl MarketStructureModel {
         }
         if candle.closed {
             self.bars.push_back(candle);
+            let records_valid = source_records.len()
+                <= crate::signals::LIVE_BAR_SOURCE_RECORD_LIMIT
+                && source_records.iter().all(SourceRecordIdentity::is_valid)
+                && source_records
+                    .iter()
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .len()
+                    == source_records.len();
+            self.source_lineage.push_back(CandleSourceLineage {
+                complete: lineage_complete && records_valid && !source_records.is_empty(),
+                records: if records_valid {
+                    source_records
+                } else {
+                    Vec::new()
+                },
+            });
+            while self.source_lineage.len() > STRUCTURE_EPISODE_LINEAGE_CANDLES {
+                self.source_lineage.pop_front();
+            }
             while self.bars.len() > self.config.max_bars {
                 self.bars.pop_front();
             }
@@ -3466,6 +3553,47 @@ impl MarketStructureModel {
             .map(|(detector_id, bars_required)| {
                 let fakey = (*detector_id == FAKEY_DETECTOR_ID)
                     .then(|| fakey_assessment(&bars, self.config.interval_ms));
+                let producer_episode = if !developing_only
+                    && (*detector_id == FAKEY_DETECTOR_ID || *detector_id == "CONT-IB:v1")
+                {
+                    let candidate_index = if *detector_id == "CONT-IB:v1" {
+                        bars.len().checked_sub(1).filter(|index| *index >= 2)
+                    } else {
+                        fakey.and_then(|assessment| assessment.breakout_index)
+                    };
+                    candidate_index.and_then(|breakout_index| {
+                        // Membership is an episode-start event at breakout,
+                        // not something reconstructed when FAKEY confirms later.
+                        if breakout_index + 1 != bars.len() {
+                            return None;
+                        }
+                        let parent = bars.get(breakout_index.checked_sub(2)?)?;
+                        let inside = bars.get(breakout_index.checked_sub(1)?)?;
+                        let breakout = bars.get(breakout_index)?;
+                        let strict_one_sided_break = inside.high <= parent.high
+                            && inside.low >= parent.low
+                            && ((breakout.close > inside.high
+                                && breakout.high > inside.high
+                                && breakout.low >= inside.low)
+                                || (breakout.close < inside.low
+                                    && breakout.low < inside.low
+                                    && breakout.high <= inside.high));
+                        strict_one_sided_break
+                            .then(|| {
+                                inside_bar_episode(
+                                    &self.source_lineage,
+                                    bars.len().saturating_sub(self.source_lineage.len()),
+                                    breakout_index - 2,
+                                    breakout_index - 1,
+                                    breakout_index,
+                                    breakout.close_time_ms,
+                                )
+                            })
+                            .flatten()
+                    })
+                } else {
+                    None
+                };
                 let breakout_pullback = (*detector_id == BREAKOUT_PULLBACK_DETECTOR_ID)
                     .then(|| breakout_pullback_match(&bars))
                     .flatten();
@@ -3567,6 +3695,7 @@ impl MarketStructureModel {
                     countertrend_close_at_ms: matched_h1h2
                         .map(|matched| matched.countertrend_close_at_ms),
                     lifecycle_state: fakey.map(|matched| matched.lifecycle),
+                    producer_episode,
                 }
             })
             .collect()
@@ -4362,6 +4491,7 @@ struct FakeyAssessment {
     breakout_at_ms: Option<u64>,
     retest_at_ms: Option<u64>,
     expiry_at_ms: Option<u64>,
+    breakout_index: Option<usize>,
 }
 
 impl Default for FakeyAssessment {
@@ -4373,6 +4503,7 @@ impl Default for FakeyAssessment {
             breakout_at_ms: None,
             retest_at_ms: None,
             expiry_at_ms: None,
+            breakout_index: None,
         }
     }
 }
@@ -4463,9 +4594,180 @@ fn fakey_assessment(bars: &[Candle], interval_ms: u64) -> FakeyAssessment {
             breakout_at_ms: Some(breakout.close_time_ms),
             retest_at_ms,
             expiry_at_ms: Some(expiry_at_ms),
+            breakout_index: Some(breakout_index),
         };
     }
     FakeyAssessment::default()
+}
+
+fn inside_bar_episode(
+    lineage: &VecDeque<CandleSourceLineage>,
+    lineage_offset: usize,
+    parent_index: usize,
+    inside_index: usize,
+    breakout_index: usize,
+    created_at_ms: u64,
+) -> Option<FakeyOpportunityEpisode> {
+    let roles = [parent_index, inside_index, breakout_index];
+    let mut records = Vec::new();
+    let mut source_record_roles = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    let mut producer = None;
+    let mut epoch = None;
+    let mut digest = Sha256::new();
+    digest.update(b"insights.market_structure/inside-bar-attempt:v1\0");
+    for (role, index) in ["parent", "inside", "breakout"].into_iter().zip(roles) {
+        let source = lineage.get(index.checked_sub(lineage_offset)?)?;
+        if !source.complete || source.records.is_empty() {
+            return None;
+        }
+        digest.update((role.len() as u64).to_be_bytes());
+        digest.update(role.as_bytes());
+        digest.update((source.records.len() as u64).to_be_bytes());
+        let mut role_records = Vec::with_capacity(source.records.len());
+        for record in &source.records {
+            if !record.is_valid() || !seen.insert(record) {
+                return None;
+            }
+            if producer
+                .as_ref()
+                .is_some_and(|value| value != &record.producer_namespace)
+                || epoch
+                    .as_ref()
+                    .is_some_and(|value| value != &record.source_epoch)
+            {
+                return None;
+            }
+            producer.get_or_insert_with(|| record.producer_namespace.clone());
+            epoch.get_or_insert_with(|| record.source_epoch.clone());
+            for component in [
+                &record.producer_namespace,
+                &record.source_epoch,
+                &record.record_id,
+            ] {
+                digest.update((component.len() as u64).to_be_bytes());
+                digest.update(component.as_bytes());
+            }
+            records.push(record.clone());
+            role_records.push(record.clone());
+        }
+        source_record_roles.push(FakeyEpisodeSourceRole {
+            role: role.to_owned(),
+            records: role_records,
+        });
+    }
+    if records.len() > crate::signals::LIVE_BAR_SOURCE_RECORD_LIMIT {
+        return None;
+    }
+    let hex = digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    let root = format!("op1-{}", &hex[..32]);
+    let occurrence = |detector: &str| {
+        let hash = Sha256::digest(format!("{root}\0{detector}").as_bytes());
+        format!(
+            "op1-{}",
+            hash.iter()
+                .take(16)
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        )
+    };
+    Some(FakeyOpportunityEpisode {
+        schema_version: 1,
+        lifecycle_family: "inside_bar_breakout_attempt:v1".to_owned(),
+        producer_namespace: producer?,
+        source_epoch: epoch?,
+        causal_episode_id: format!("inside-bar-attempt:v1:{hex}"),
+        created_at_ms,
+        source_records: records,
+        source_record_roles,
+        projection_occurrences: ["CONT-IB:v1", "CONT-FAKEY:v1"]
+            .into_iter()
+            .map(|detector| (detector.to_owned(), occurrence(detector)))
+            .collect(),
+    })
+}
+
+fn fakey_episode_is_valid(episode: &FakeyOpportunityEpisode) -> bool {
+    if episode.schema_version != 1
+        || episode.lifecycle_family != "inside_bar_breakout_attempt:v1"
+        || episode.created_at_ms == 0
+        || episode.producer_namespace.is_empty()
+        || episode.source_epoch.is_empty()
+        || episode.causal_episode_id.len() != "inside-bar-attempt:v1:".len() + 64
+        || !(1..=crate::signals::LIVE_BAR_SOURCE_RECORD_LIMIT)
+            .contains(&episode.source_records.len())
+        || episode.source_record_roles.len() != 3
+        || episode.projection_occurrences.len() != 2
+    {
+        return false;
+    }
+    let mut digest = Sha256::new();
+    digest.update(b"insights.market_structure/inside-bar-attempt:v1\0");
+    let expected_roles = ["parent", "inside", "breakout"];
+    let mut records = Vec::new();
+    for (role, expected_role) in episode.source_record_roles.iter().zip(expected_roles) {
+        if role.role != expected_role || role.records.is_empty() {
+            return false;
+        }
+        digest.update((role.role.len() as u64).to_be_bytes());
+        digest.update(role.role.as_bytes());
+        digest.update((role.records.len() as u64).to_be_bytes());
+        for record in &role.records {
+            if !record.is_valid()
+                || record.producer_namespace != episode.producer_namespace
+                || record.source_epoch != episode.source_epoch
+                || records.contains(record)
+            {
+                return false;
+            }
+            for component in [
+                &record.producer_namespace,
+                &record.source_epoch,
+                &record.record_id,
+            ] {
+                digest.update((component.len() as u64).to_be_bytes());
+                digest.update(component.as_bytes());
+            }
+            records.push(record.clone());
+        }
+    }
+    if records.len() > crate::signals::LIVE_BAR_SOURCE_RECORD_LIMIT
+        || records != episode.source_records
+    {
+        return false;
+    }
+    let hex = digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    if episode.causal_episode_id != format!("inside-bar-attempt:v1:{hex}") {
+        return false;
+    }
+    let root = format!("op1-{}", &hex[..32]);
+    episode
+        .projection_occurrences
+        .iter()
+        .all(|(detector, occurrence_id)| {
+            matches!(detector.as_str(), "CONT-IB:v1" | "CONT-FAKEY:v1")
+                && occurrence_id.len() == 36
+                && occurrence_id.starts_with("op1-")
+                && occurrence_id
+                    == &format!(
+                        "op1-{}",
+                        Sha256::digest(format!("{root}\0{detector}").as_bytes())
+                            .iter()
+                            .take(16)
+                            .map(|byte| format!("{byte:02x}"))
+                            .collect::<String>()
+                    )
+        })
+        && episode.projection_occurrences[0].0 != episode.projection_occurrences[1].0
+        && episode.projection_occurrences[0].1 != episode.projection_occurrences[1].1
 }
 
 fn continuation_direction(id: &str, bars: &[Candle]) -> Option<ContinuationDirection> {
@@ -6786,6 +7088,102 @@ mod tests {
         assert_eq!(
             continuation_at(&developing.snapshot_at(forming.close_time_ms), "CONT-IB:v1").result,
             ContinuationResult::Unavailable(Availability::DevelopingOnly)
+        );
+    }
+
+    #[test]
+    fn producer_episode_requires_exact_complete_parent_inside_breakout_lineage_and_replays() {
+        let candles = [
+            candle_ohlc(0, 95.0, 100.0, 90.0, 95.0, true),
+            candle_ohlc(1, 95.0, 98.0, 92.0, 96.0, true),
+            candle_ohlc(2, 97.0, 102.0, 94.0, 101.0, true),
+        ];
+        let lineage = |index: usize| {
+            vec![SourceRecordIdentity {
+                producer_namespace: "feed.okx.trade".into(),
+                source_epoch: "session-17".into(),
+                record_id: format!("trade-{index}"),
+            }]
+        };
+        let mut model = MarketStructureModel::new(Config::default());
+        for (index, candle) in candles.into_iter().enumerate() {
+            model.update_with_source_lineage(candle, lineage(index), true);
+        }
+        let snapshot = model.snapshot_at(candles[2].close_time_ms);
+        let episode = continuation_at(&snapshot, "CONT-IB:v1")
+            .producer_episode
+            .clone()
+            .expect("strict breakout with complete producer lineage creates an episode");
+        assert_eq!(episode.lifecycle_family, "inside_bar_breakout_attempt:v1");
+        assert_eq!(episode.created_at_ms, candles[2].close_time_ms);
+        assert_eq!(episode.source_records.len(), 3);
+        assert_eq!(episode.projection_occurrences.len(), 2);
+        assert_ne!(
+            episode.projection_occurrences[0].1,
+            episode.projection_occurrences[1].1
+        );
+        assert_eq!(
+            continuation_at(&snapshot, "CONT-FAKEY:v1").lifecycle_state,
+            Some(FakeyLifecycle::Developing)
+        );
+
+        let replay =
+            MarketStructureModel::from_checkpoint_bytes(&model.checkpoint_bytes().unwrap())
+                .expect("producer lineage and episode source candles survive checkpoint recovery");
+        let replay_episode = continuation_at(
+            &replay.snapshot_at(candles[2].close_time_ms),
+            "CONT-FAKEY:v1",
+        )
+        .producer_episode
+        .clone()
+        .unwrap();
+        assert_eq!(episode, replay_episode);
+
+        model.update_with_source_lineage(
+            candle_ohlc(3, 100.0, 101.0, 95.0, 96.0, true),
+            lineage(3),
+            true,
+        );
+        let confirmed = model.snapshot_at(candles[2].close_time_ms + 60_000);
+        let later_fakey = continuation_at(&confirmed, "CONT-FAKEY:v1");
+        assert_eq!(later_fakey.result, ContinuationResult::Match);
+        assert_eq!(later_fakey.producer_episode, None);
+        assert_eq!(later_fakey.breakout_at_ms, Some(candles[2].close_time_ms));
+
+        let mut missing = MarketStructureModel::new(Config::default());
+        for (index, candle) in candles.into_iter().enumerate() {
+            missing.update_with_source_lineage(
+                candle,
+                if index == 1 {
+                    Vec::new()
+                } else {
+                    lineage(index)
+                },
+                index != 1,
+            );
+        }
+        assert!(
+            continuation_at(&missing.snapshot_at(candles[2].close_time_ms), "CONT-IB:v1")
+                .producer_episode
+                .is_none()
+        );
+
+        let repeated = SourceRecordIdentity {
+            producer_namespace: "feed.okx.trade".into(),
+            source_epoch: "session-17".into(),
+            record_id: "one-shared-record".into(),
+        };
+        let mut shared_only = MarketStructureModel::new(Config::default());
+        for candle in candles {
+            shared_only.update_with_source_lineage(candle, vec![repeated.clone()], true);
+        }
+        assert!(
+            continuation_at(
+                &shared_only.snapshot_at(candles[2].close_time_ms),
+                "CONT-IB:v1"
+            )
+            .producer_episode
+            .is_none()
         );
     }
 

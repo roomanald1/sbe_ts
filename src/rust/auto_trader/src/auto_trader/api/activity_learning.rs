@@ -14,7 +14,8 @@ struct ActivityLearningMetrics {
     parameter_profile_samples: [usize; 3],
 }
 
-fn closed_trade_learning_returns(settings: &Settings) -> Vec<f64> {
+fn closed_trade_learning_returns(settings: &impl EntryDecisionSettings) -> Vec<f64> {
+    let settings = settings.entry_settings();
     settings
         .closed_trade_returns_percent
         .iter()
@@ -22,9 +23,10 @@ fn closed_trade_learning_returns(settings: &Settings) -> Vec<f64> {
         .filter(|(index, value)| {
             value.is_finite()
                 && **value >= -100.0
-                && !settings.closed_trade_audit.get(*index).is_some_and(|audit| {
-                    audit.status == ClosedTradeAuditStatus::NeedsAudit
-                })
+                && !settings
+                    .closed_trade_audit
+                    .get(*index)
+                    .is_some_and(|audit| audit.status == ClosedTradeAuditStatus::NeedsAudit)
         })
         .map(|(_, value)| *value)
         .collect()
@@ -76,8 +78,7 @@ fn calculate_activity_learning_metrics(
         .iter()
         .enumerate()
         .filter(|(index, timestamp)| {
-            **timestamp >= today_start
-                && !closed_trade_needs_audit(settings, *index)
+            **timestamp >= today_start && !closed_trade_needs_audit(settings, *index)
         })
         .map(|(index, _)| index)
         .collect::<Vec<_>>();
@@ -127,32 +128,42 @@ fn calculate_activity_learning_metrics(
     // trade count so a trade is counted once, and its return (including fees)
     // determines whether it was positive.
     let learning_samples = exit_learning_samples;
-    let preferred_order_type = ALL_ORDER_TYPES.iter().filter_map(|kind| {
-        let quality_suffix = format!(":exec:{kind:?}");
-        let stats = settings.learned_execution_stats.iter()
-            .filter(|(key, _)| key.ends_with(&quality_suffix))
-            .fold((0usize, 0usize, 0.0, 0.0, 0.0), |mut total, (_, stats)| {
-                total.0 += stats.samples;
-                total.1 += stats.filled_samples;
-                total.2 += stats.fill_rate_total;
-                total.3 += stats.cost_notional;
-                total.4 += stats.all_in_cost_notional_bps;
-                total
-            });
-        (stats.0 >= MIN_EXECUTION_QUALITY_SAMPLES
-            && stats.1 >= MIN_EXECUTION_QUALITY_FILLS
-            && stats.3 > 0.0
-            && stats.2 / stats.0 as f64 >= 0.60)
-            .then_some((format!("{kind:?}"), stats.4 / stats.3))
-    }).min_by(|a, b| a.1.total_cmp(&b.1)).map(|(kind, _)| kind);
+    let preferred_order_type = ALL_ORDER_TYPES
+        .iter()
+        .filter_map(|kind| {
+            let quality_suffix = format!(":exec:{kind:?}");
+            let stats = settings
+                .learned_execution_stats
+                .iter()
+                .filter(|(key, _)| key.ends_with(&quality_suffix))
+                .fold((0usize, 0usize, 0.0, 0.0, 0.0), |mut total, (_, stats)| {
+                    total.0 += stats.samples;
+                    total.1 += stats.filled_samples;
+                    total.2 += stats.fill_rate_total;
+                    total.3 += stats.cost_notional;
+                    total.4 += stats.all_in_cost_notional_bps;
+                    total
+                });
+            (stats.0 >= MIN_EXECUTION_QUALITY_SAMPLES
+                && stats.1 >= MIN_EXECUTION_QUALITY_FILLS
+                && stats.3 > 0.0
+                && stats.2 / stats.0 as f64 >= 0.60)
+                .then_some((format!("{kind:?}"), stats.4 / stats.3))
+        })
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+        .map(|(kind, _)| kind);
     let parameter_profile_samples = std::array::from_fn(|profile| {
-        settings.learned_execution_stats.iter()
-            .filter(|(key, stats)| key.contains(&format!(":P{profile}:")) && stats.updated_at_ms >= today_start)
+        settings
+            .learned_execution_stats
+            .iter()
+            .filter(|(key, stats)| {
+                key.contains(&format!(":P{profile}:")) && stats.updated_at_ms >= today_start
+            })
             .map(|(_, stats)| stats.samples)
             .sum()
     });
-    let learning_win_rate = (learning_samples > 0)
-        .then_some(closed_trade_wins as f64 / learning_samples as f64);
+    let learning_win_rate =
+        (learning_samples > 0).then_some(closed_trade_wins as f64 / learning_samples as f64);
     ActivityLearningMetrics {
         exit_learning_samples,
         closed_trade_average_return_percent,

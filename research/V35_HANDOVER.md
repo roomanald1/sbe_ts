@@ -330,3 +330,12 @@ The emergency-stop note below is historical; v35 work has resumed. Verification 
 - Continue from current Beads notes and the active work packages; source edits remain uncommitted and must be preserved.
 
 ## Historical emergency-stop checkpoint — 2026-11-30 07:50 UTC
+
+
+## V35.5 final engineering continuation — 2026-12-13
+
+- User explicitly revised V35.5 ordinary AutoTrader targets to event p50/p95/p99 <=25/40/50ms and throughput >=30 signals/s. The retained identical 130-event, 1ms durable batch run is 22.767/35.448/39.619ms and 35.636/s, satisfying only those ordinary thresholds. Original 2/5/10ms and 100/s targets remain in Beads as non-blocking future high-frequency optimization.
+- Emergency IOC internal p99 <=2ms remains mandatory, as do representative concurrency, 5,000-Scout soak, storage growth, entry/exit/persistence/reconciliation, bounded queue/backpressure/recovery, multi-instrument burst/no-starvation, and all financial/source/freshness/durability constraints. Work is tracked in `sbe_ts-3h3n.5`; do not claim Objective 11 accepted before results are recorded.
+- PM production entry/exit/reconciliation/restart acceptance is retained as passed (1/1, `/home/ronnie/.cache/sbe-diagnostics/bounded-sv2o6_ls.log`); do not reopen without regression.
+- Canonical opportunity lifecycle remains open in `sbe_ts-ifb9.12.9`; only exact producer-owned episode membership can establish shared identity. The explicitly authorized minimal redesign must use a genuine lifecycle transition, durable checkpoint/replay and fail-closed conflict handling. No inferred grouping or synthetic membership is acceptable.
+- No deployment, live trading, policy publication, live DB modification or remote push authorized/performed.

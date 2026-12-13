@@ -25,10 +25,40 @@ pub struct SignalBar {
     pub closed: bool,
     pub gap_before_bars: u64,
     pub volume_idempotent: bool,
+    /// Exact producer-provided input lineage. `false` means at least one
+    /// contributing event lacked provenance or the bounded set overflowed.
+    #[serde(default)]
+    pub source_lineage_complete: bool,
+    #[serde(default)]
+    pub source_records: Vec<SourceRecordIdentity>,
     #[serde(skip)]
     open_timestamp_ms: u64,
     #[serde(skip)]
     close_timestamp_ms: u64,
+}
+
+/// Namespaced identity of one source record, supplied by its producer. This
+/// is deliberately not derivable from candle values or event timestamps.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SourceRecordIdentity {
+    pub producer_namespace: String,
+    pub source_epoch: String,
+    pub record_id: String,
+}
+
+impl SourceRecordIdentity {
+    pub fn is_valid(&self) -> bool {
+        fn component(value: &str) -> bool {
+            !value.is_empty()
+                && value.len() <= 128
+                && value.is_ascii()
+                && value.bytes().all(|b| b.is_ascii_graphic())
+        }
+        component(&self.producer_namespace)
+            && component(&self.source_epoch)
+            && component(&self.record_id)
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -92,6 +122,7 @@ const LIVE_BAR_INTERVALS: [(u16, u64, usize); 6] = [
     (3_600, 3_600_000, 24),
 ];
 const LIVE_BAR_TRADE_ID_LIMIT: usize = 1_024;
+pub(crate) const LIVE_BAR_SOURCE_RECORD_LIMIT: usize = 64;
 
 #[derive(Clone, Default)]
 struct BookInputProvenance {
@@ -217,6 +248,8 @@ pub struct SignalEngine {
     structure_occurrence_armed: BTreeSet<String>,
     structure_current_bar: Option<StructureTradeBar>,
     structure_checkpoint_candle: Option<crate::market_structure::Candle>,
+    structure_checkpoint_source_records: Vec<SourceRecordIdentity>,
+    structure_checkpoint_lineage_complete: bool,
     structure_last_trade_at: Option<u64>,
     structure_last_completed_at: Option<u64>,
     structure_last_closed_close: Option<f64>,
@@ -230,7 +263,7 @@ pub struct SignalEngine {
     completed_scout_order: VecDeque<String>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 struct StructureTradeBar {
     start_ms: u64,
     open: f64,
@@ -240,4 +273,6 @@ struct StructureTradeBar {
     volume: f64,
     signed_volume: f64,
     volume_complete: bool,
+    source_records: Vec<SourceRecordIdentity>,
+    lineage_complete: bool,
 }

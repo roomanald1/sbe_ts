@@ -2,16 +2,7 @@
 mod scout_plan_tests {
     use super::*;
 
-    fn service() -> ServiceState {
-        let path = std::env::temp_dir().join(format!(
-            "scouts-plan-{}-{}.json",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        let persisted = PersistedState::default();
+    fn service_with_state(path: std::path::PathBuf, persisted: PersistedState) -> ServiceState {
         let strategy_outcomes_by_profile = Arc::clone(&persisted.strategy_outcomes_by_profile);
         let portfolio_instances_by_group = Arc::clone(&persisted.portfolio_instances_by_group);
         ServiceState {
@@ -34,6 +25,18 @@ mod scout_plan_tests {
         }
     }
 
+    fn service() -> ServiceState {
+        let path = std::env::temp_dir().join(format!(
+            "scouts-plan-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        service_with_state(path, PersistedState::default())
+    }
+
     fn candidate(group: &str, profile: &str) -> ScoutPlanCandidate {
         ScoutPlanCandidate {
             generate_group_id: false,
@@ -52,6 +55,57 @@ mod scout_plan_tests {
             daily_policy: None,
             live_policy: None,
         }
+    }
+
+    fn soak_carry_payload(sample_id: &str, opened_at_ms: u64) -> ScoutSamplePayload {
+        let parameter_key = "carry_minimum_days_to_expiry";
+        let value = 6.0;
+        let spec = ParameterSpec {
+            key: parameter_key.into(),
+            label: "Minimum days".into(),
+            default: 7.0,
+            min: 2.0,
+            max: 30.0,
+            step: 1.0,
+            unit: "days".into(),
+            learning_direction: -1.0,
+        };
+        let spot_ask = 100.0;
+        let future_bid = 101.5;
+        let basis_percent = (future_bid / spot_ask - 1.0) * 100.0;
+        ScoutSamplePayload::DatedCarryProbe(DatedCarryProbe {
+            sample_id: sample_id.into(),
+            parameter_key: parameter_key.into(),
+            parameter_value: value,
+            comparison_role: None,
+            comparison_id: None,
+            comparison_ids: Vec::new(),
+            opened_at_ms,
+            candidate: strategies::DatedCarryEntryCandidate {
+                spot_symbol: "BTCUSDT".into(),
+                future_symbol: "BTCUSDT_20261231".into(),
+                expiry_ms: opened_at_ms + 10 * 86_400_000,
+                days_to_expiry: 10.0,
+                quantity: 1.0,
+                spot_ask,
+                future_bid,
+                spot_bid: 99.9,
+                future_ask: 101.6,
+                basis_percent,
+                net_after_budget_percent: basis_percent
+                    - strategies::DATED_CARRY_COST_BUDGET_PERCENT,
+                eligible: true,
+            },
+            strategy: "dated-carry".into(),
+            profile_symbol: "BTC-USDT".into(),
+            parameters: BTreeMap::from([
+                (parameter_key.into(), value),
+                ("carry_cost_gate_percent".into(), 0.5),
+            ]),
+            tested_parameters: BTreeMap::from([(parameter_key.into(), value)]),
+            parameter_specs: vec![spec],
+            would_enter: false,
+        })
     }
 
     #[tokio::test]
@@ -130,6 +184,201 @@ mod scout_plan_tests {
         .0;
         assert!(cooldown.selected_groups.is_empty());
         let _ = std::fs::remove_file(&service.scout.path);
+    }
+
+    #[tokio::test]
+    async fn production_plan_handler_soaks_five_thousand_durable_scout_instances() {
+        use std::time::Instant;
+
+        // This exercises the actual plan handler, SQLite persistence, bounded
+        // in-memory cache and restart loader. Candidate identifiers are
+        // deterministic test workload data; this is not market/alpha evidence.
+        const SCOUTS: usize = 5_000;
+        const BATCH: usize = 500; // Production API caps one request at 512.
+        let service = service();
+        let path = service.scout.path.clone();
+        set_scout_configuration(
+            State(service.clone()),
+            Json(ScoutConfiguration {
+                strategies: vec!["live-momentum".into()],
+                max_active_samples: SCOUTS,
+                max_active_positions: 10_000,
+                ..ScoutConfiguration::default()
+            }),
+        )
+        .await
+        .unwrap();
+
+        let started = Instant::now();
+        let mut tasks = tokio::task::JoinSet::new();
+        for batch_index in 0..(SCOUTS / BATCH) {
+            let now_ms = scout_now_ms();
+            let enqueued_at = Instant::now();
+            let service_for_task = service.clone();
+            let path_for_task = path.clone();
+            let candidates = (0..BATCH)
+                .map(|index| {
+                    let ordinal = batch_index * BATCH + index;
+                    let group = format!("soak-group-{ordinal:05}");
+                    let mut candidate = candidate(&group, &format!("BTC:soak:{ordinal:05}"));
+                    candidate.parameter_variant = true;
+                    candidate.sample_payload = Some(soak_carry_payload(&group, now_ms));
+                    candidate.audit_plans[0]["decision_id"] =
+                        serde_json::json!(format!("soak-decision-{ordinal:05}"));
+                    candidate
+                })
+                .collect();
+            tasks.spawn(async move {
+                let response = create_scout_plan(
+                    State(service_for_task),
+                    Json(ScoutPlanRequest {
+                        request_id: format!("soak-request-{batch_index:02}"),
+                        now_ms,
+                        max_active_batches: SCOUTS,
+                        max_active_variants_per_profile: 1,
+                        legacy_cooldowns: BTreeMap::new(),
+                        legacy_comparisons: Vec::new(),
+                        candidates,
+                    }),
+                )
+                .await
+                .unwrap()
+                .0;
+                let db_bytes = std::fs::metadata(&path_for_task)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0);
+                let wal_path = std::path::PathBuf::from(format!("{}-wal", path_for_task.display()));
+                let wal_bytes = std::fs::metadata(wal_path)
+                    .map(|metadata| metadata.len())
+                    .unwrap_or(0);
+                let db = rusqlite::Connection::open(&path_for_task).unwrap();
+                let instance_rows: usize = db
+                    .query_row(
+                        "SELECT COUNT(*) FROM scout_records WHERE collection='scout_instances'",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .unwrap();
+                let bytes_per_instance =
+                    (db_bytes + wal_bytes) as f64 / instance_rows.max(1) as f64;
+                (
+                    batch_index,
+                    response,
+                    enqueued_at.elapsed().as_secs_f64() * 1_000.0,
+                    instance_rows,
+                    db_bytes,
+                    wal_bytes,
+                    bytes_per_instance,
+                )
+            });
+        }
+        let mut selected_ids = BTreeSet::new();
+        let mut request_age_ms = Vec::new();
+        let mut storage_curve = Vec::new();
+        let mut selected_groups_by_batch = BTreeMap::new();
+        while let Some(result) = tasks.join_next().await {
+            let (
+                batch_index,
+                response,
+                age_ms,
+                instance_rows,
+                db_bytes,
+                wal_bytes,
+                bytes_per_instance,
+            ) = result.unwrap();
+            assert_eq!(response.selected_groups.len(), BATCH);
+            selected_groups_by_batch.insert(batch_index, response.selected_groups.clone());
+            selected_ids.extend(
+                response
+                    .audits
+                    .iter()
+                    .filter_map(|audit| audit["decision_id"].as_str().map(str::to_owned)),
+            );
+            request_age_ms.push(age_ms);
+
+            storage_curve.push((instance_rows, db_bytes, wal_bytes, bytes_per_instance));
+        }
+        storage_curve.sort_by_key(|point| point.0);
+        assert_eq!(selected_ids.len(), SCOUTS);
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
+
+        // Simulate process restart from the authoritative SQLite file and
+        // prove oldest and newest instances survive cache eviction/reload.
+        let recovered = load_scout_state(&path).unwrap();
+        assert!(recovered.scout_instances.len() <= 4_096);
+        assert_eq!(recovered.scout_pending_samples.len(), SCOUTS);
+        assert_eq!(recovered.scout_sample_active_scenarios.len(), SCOUTS);
+        let oldest_id = "soak-decision-00000";
+        let newest_id = "soak-decision-04999";
+        let oldest = load_scout_instance(&path, oldest_id).unwrap().unwrap();
+        let newest = load_scout_instance(&path, newest_id).unwrap().unwrap();
+        assert_eq!(oldest["decision_id"], oldest_id);
+        assert_eq!(newest["decision_id"], newest_id);
+        assert_eq!(selected_ids.len(), SCOUTS);
+
+        let before_retry = recovered.scout_instances.len();
+        let restarted_service = service_with_state(path.clone(), recovered);
+        let retry = create_scout_plan(
+            State(restarted_service.clone()),
+            Json(ScoutPlanRequest {
+                request_id: "soak-request-00".into(),
+                now_ms: scout_now_ms(),
+                max_active_batches: SCOUTS,
+                max_active_variants_per_profile: 1,
+                legacy_cooldowns: BTreeMap::new(),
+                legacy_comparisons: Vec::new(),
+                candidates: Vec::new(),
+            }),
+        )
+        .await
+        .unwrap()
+        .0;
+        assert_eq!(retry.selected_groups.len(), BATCH);
+        assert_eq!(retry.selected_groups, selected_groups_by_batch[&0]);
+        assert_eq!(
+            before_retry,
+            restarted_service
+                .scout
+                .data
+                .lock()
+                .await
+                .scout_instances
+                .len()
+        );
+
+        // Emit the measured curve for retained test logs. No absolute storage
+        // budget is asserted because the project defines none for this gate.
+        let max_request_age_ms = request_age_ms.iter().copied().fold(0.0, f64::max);
+        let db = rusqlite::Connection::open(&path).unwrap();
+        let persisted_instance_rows: usize = db
+            .query_row(
+                "SELECT COUNT(*) FROM scout_records WHERE collection='scout_instances'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(persisted_instance_rows, SCOUTS);
+        let wal_checkpoint = db
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .unwrap();
+        eprintln!(
+            "SCOUT_5000_SOAK elapsed_ms={elapsed_ms:.3} max_in_flight={} max_enqueue_to_response_age_ms={max_request_age_ms:.3} persisted_instance_rows={persisted_instance_rows} db_wal_growth_bytes_and_bytes_per_instance={storage_curve:?} cache_after_restart={} wal_after_restart_bytes={} wal_checkpoint_busy_log_checkpointed={wal_checkpoint:?}",
+            SCOUTS / BATCH,
+            before_retry,
+            std::fs::metadata(std::path::PathBuf::from(format!("{}-wal", path.display())))
+                .map(|metadata| metadata.len())
+                .unwrap_or(0)
+        );
+        drop(db);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(std::path::PathBuf::from(format!("{}-wal", path.display())));
+        let _ = std::fs::remove_file(std::path::PathBuf::from(format!("{}-shm", path.display())));
     }
 
     #[tokio::test]

@@ -77,6 +77,15 @@ pub struct StructureIdentityCheckpoint {
     pub occurrences: Vec<StructureOccurrenceIdentity>,
 }
 
+#[derive(Clone, Debug, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum CanonicalOpportunityDisposition {
+    #[default]
+    MissingProducerAssociation,
+    AmbiguousProducerAssociation,
+    Associated,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct StructureOccurrenceIdentity {
@@ -91,6 +100,22 @@ pub struct StructureOccurrenceIdentity {
     #[serde(default)]
     pub detector_occurrence_id: String,
     pub opportunity_cluster_id: String,
+    /// Present only when an upstream producer explicitly associates this
+    /// occurrence with a causal episode. Local detector IDs are not aliases.
+    #[serde(default)]
+    pub producer_opportunity: Option<ProducerOpportunityIdentity>,
+    #[serde(default)]
+    pub opportunity_association_schema: String,
+    #[serde(default)]
+    pub opportunity_family: String,
+    #[serde(default)]
+    pub opportunity_created_at_ms: Option<u64>,
+    #[serde(default)]
+    pub opportunity_schema_version: Option<u16>,
+    #[serde(default)]
+    pub canonical_opportunity_disposition: CanonicalOpportunityDisposition,
+    #[serde(default)]
+    pub source_records: Option<Vec<SourceRecordIdentity>>,
     /// Exact source events supplied by the opportunity producer. None means
     /// no cross-detector association is asserted.
     #[serde(default)]
@@ -108,16 +133,61 @@ pub struct StructureOccurrenceIdentity {
     pub sfp_expiry_at_ms: Option<u64>,
 }
 
+/// Producer-issued identity of one causal episode. The producer contract is
+/// that an episode ID is minted for one origin event/lifecycle, remains stable
+/// over replay, and is never reused for a distinct causal opportunity.
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct ProducerOpportunityIdentity {
+    pub producer_namespace: String,
+    pub source_epoch: String,
+    pub causal_episode_id: String,
+}
+
+impl ProducerOpportunityIdentity {
+    pub fn is_valid(&self) -> bool {
+        let valid = |value: &str| {
+            !value.is_empty()
+                && value.len() <= 128
+                && value.is_ascii()
+                && value.bytes().all(|byte| byte.is_ascii_graphic())
+        };
+        valid(&self.producer_namespace)
+            && valid(&self.source_epoch)
+            && valid(&self.causal_episode_id)
+    }
+
+    /// An unambiguous encoding of the exact producer-owned identity tuple.
+    pub fn canonical_root_id(&self) -> Option<String> {
+        self.is_valid().then(|| {
+            format!(
+                "producer-opportunity:v1:{}:{}:{}:{}:{}:{}",
+                self.producer_namespace.len(),
+                self.producer_namespace,
+                self.source_epoch.len(),
+                self.source_epoch,
+                self.causal_episode_id.len(),
+                self.causal_episode_id,
+            )
+        })
+    }
+}
+
 /// Explicit producer-owned association between detector occurrences and one
-/// causal setup. Insights never derives this link from matching timestamps,
-/// direction, geometry, or a shared candle. The source event IDs are retained
-/// with each occurrence in the durable identity checkpoint.
+/// causal episode. Two projections are the same opportunity only when this
+/// exact producer identity, association schema and opportunity family match.
+/// Shared source records alone are not an association. Insights never derives
+/// this link from timestamps, direction, geometry, or candle equality.
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase")]
 pub struct StructureOpportunityAssociation {
     pub version: u16,
-    pub opportunity_cluster_id: String,
-    pub source_event_ids: Vec<String>,
+    pub association_schema: String,
+    pub opportunity_family: String,
+    pub created_at_ms: u64,
+    pub episode_schema_version: u16,
+    pub producer_opportunity: ProducerOpportunityIdentity,
+    pub source_records: Vec<SourceRecordIdentity>,
     pub occurrences: Vec<StructureOpportunityOccurrenceRef>,
 }
 
@@ -137,30 +207,26 @@ impl StructureOpportunityAssociation {
                     .bytes()
                     .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
         }
-        fn valid_source_event_id(value: &str) -> bool {
-            value
-                .strip_prefix("insights-event:v1:sha256:")
-                .is_some_and(|digest| {
-                    digest.len() == 64
-                        && digest
-                            .bytes()
-                            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
-                })
-        }
-
         if self.version != 1
-            || !valid_op1_id(&self.opportunity_cluster_id)
-            || !(1..=64).contains(&self.source_event_ids.len())
+            || self.association_schema != "producer_episode:v1"
+            || self.opportunity_family.is_empty()
+            || self.opportunity_family.len() > 64
+            || self.created_at_ms == 0
+            || self.episode_schema_version == 0
+            || !self.opportunity_family.is_ascii()
+            || !self.producer_opportunity.is_valid()
+            || !(1..=LIVE_BAR_SOURCE_RECORD_LIMIT).contains(&self.source_records.len())
             || !(2..=16).contains(&self.occurrences.len())
         {
             return false;
         }
         let mut source_events = std::collections::BTreeSet::new();
-        if !self
-            .source_event_ids
-            .iter()
-            .all(|event_id| valid_source_event_id(event_id) && source_events.insert(event_id))
-        {
+        if !self.source_records.iter().all(|source| {
+            source.is_valid()
+                && source.producer_namespace == self.producer_opportunity.producer_namespace
+                && source.source_epoch == self.producer_opportunity.source_epoch
+                && source_events.insert(source)
+        }) {
             return false;
         }
         let mut detectors = std::collections::BTreeSet::new();
@@ -170,10 +236,78 @@ impl StructureOpportunityAssociation {
                 && reference.detector_version.len() <= 64
                 && catalogue_id_for_detector(&reference.detector_version).is_some()
                 && valid_op1_id(&reference.detector_occurrence_id)
-                && reference.detector_occurrence_id != self.opportunity_cluster_id
                 && detectors.insert(reference.detector_version.as_str())
                 && occurrence_ids.insert(reference.detector_occurrence_id.as_str())
         })
+    }
+
+    pub fn same_causal_opportunity(&self, other: &Self) -> bool {
+        self.is_valid_shape()
+            && other.is_valid_shape()
+            && self.association_schema == other.association_schema
+            && self.version == other.version
+            && self.opportunity_family == other.opportunity_family
+            && self.created_at_ms == other.created_at_ms
+            && self.episode_schema_version == other.episode_schema_version
+            && self.producer_opportunity == other.producer_opportunity
+            && self.source_records == other.source_records
+    }
+
+    /// Applies this explicit producer contract to exact active occurrence
+    /// identities. Missing, duplicate, or conflicting references fail closed.
+    pub fn apply_to_occurrences(
+        &self,
+        active: &[StructureOccurrenceIdentity],
+    ) -> Result<Vec<StructureOccurrenceIdentity>, CanonicalOpportunityDisposition> {
+        if !self.is_valid_shape() {
+            return Err(
+                if !self.producer_opportunity.is_valid() || self.source_records.is_empty() {
+                    CanonicalOpportunityDisposition::MissingProducerAssociation
+                } else {
+                    CanonicalOpportunityDisposition::AmbiguousProducerAssociation
+                },
+            );
+        }
+        let root_id = self
+            .producer_opportunity
+            .canonical_root_id()
+            .ok_or(CanonicalOpportunityDisposition::MissingProducerAssociation)?;
+        let mut projected = Vec::with_capacity(self.occurrences.len());
+        for reference in &self.occurrences {
+            let mut matching = active.iter().filter(|identity| {
+                identity.detector_version == reference.detector_version
+                    && identity.detector_occurrence_id == reference.detector_occurrence_id
+            });
+            let Some(first) = matching.next() else {
+                return Err(CanonicalOpportunityDisposition::MissingProducerAssociation);
+            };
+            let mut identity = first.clone();
+            if matching.next().is_some()
+                || identity
+                    .producer_opportunity
+                    .as_ref()
+                    .is_some_and(|existing| existing != &self.producer_opportunity)
+                || (identity.producer_opportunity.is_some()
+                    && (identity.opportunity_family != self.opportunity_family
+                        || identity.opportunity_created_at_ms != Some(self.created_at_ms)
+                        || identity.opportunity_schema_version
+                            != Some(self.episode_schema_version)
+                        || identity.source_records.as_ref() != Some(&self.source_records)))
+            {
+                return Err(CanonicalOpportunityDisposition::AmbiguousProducerAssociation);
+            }
+            identity.opportunity_cluster_id = root_id.clone();
+            identity.producer_opportunity = Some(self.producer_opportunity.clone());
+            identity.opportunity_association_schema = self.association_schema.clone();
+            identity.opportunity_family = self.opportunity_family.clone();
+            identity.opportunity_created_at_ms = Some(self.created_at_ms);
+            identity.opportunity_schema_version = Some(self.episode_schema_version);
+            identity.canonical_opportunity_disposition =
+                CanonicalOpportunityDisposition::Associated;
+            identity.source_records = Some(self.source_records.clone());
+            projected.push(identity);
+        }
+        Ok(projected)
     }
 }
 
@@ -189,6 +323,8 @@ pub enum TerminalStructureReason {
 pub struct TerminalStructureDisposition {
     pub detector_id: String,
     pub reason: TerminalStructureReason,
+    /// Empty when the occurrence has no producer-owned canonical association.
+    #[serde(default)]
     pub opportunity_cluster_id: String,
     pub source_time_ms: u64,
     pub event_epoch: u64,
@@ -456,13 +592,29 @@ mod structure_identity_contract_tests {
     }
 
     #[test]
-    fn producer_association_requires_distinct_detector_occurrences_and_exact_source_refs() {
+    fn producer_association_requires_explicit_causal_root_and_exact_source_refs() {
         let association = StructureOpportunityAssociation {
             version: 1,
-            opportunity_cluster_id: "op1-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".into(),
-            source_event_ids: vec![
-                format!("insights-event:v1:sha256:{}", "1".repeat(64)),
-                format!("insights-event:v1:sha256:{}", "2".repeat(64)),
+            association_schema: "producer_episode:v1".into(),
+            opportunity_family: "sweep_reclaim".into(),
+            created_at_ms: 100,
+            episode_schema_version: 1,
+            producer_opportunity: ProducerOpportunityIdentity {
+                producer_namespace: "feed-x".into(),
+                source_epoch: "session-7".into(),
+                causal_episode_id: "episode-91".into(),
+            },
+            source_records: vec![
+                SourceRecordIdentity {
+                    producer_namespace: "feed-x".into(),
+                    source_epoch: "session-7".into(),
+                    record_id: "record-1".into(),
+                },
+                SourceRecordIdentity {
+                    producer_namespace: "feed-x".into(),
+                    source_epoch: "session-7".into(),
+                    record_id: "record-2".into(),
+                },
             ],
             occurrences: vec![
                 StructureOpportunityOccurrenceRef {
@@ -484,12 +636,136 @@ mod structure_identity_contract_tests {
         assert!(!same_occurrence.is_valid_shape());
 
         let mut ambiguous_sources = association.clone();
-        ambiguous_sources.source_event_ids[1] = ambiguous_sources.source_event_ids[0].clone();
+        ambiguous_sources.source_records[1] = ambiguous_sources.source_records[0].clone();
         assert!(!ambiguous_sources.is_valid_shape());
 
-        let mut missing_source_identity = association;
-        missing_source_identity.source_event_ids.clear();
+        let mut missing_source_identity = association.clone();
+        missing_source_identity
+            .producer_opportunity
+            .causal_episode_id
+            .clear();
         assert!(!missing_source_identity.is_valid_shape());
+
+        let mut missing_source_identity = association.clone();
+        missing_source_identity.source_records.clear();
+        assert!(!missing_source_identity.is_valid_shape());
+
+        let mut unbounded_sources = association.clone();
+        unbounded_sources.source_records = (0..=LIVE_BAR_SOURCE_RECORD_LIMIT)
+            .map(|index| SourceRecordIdentity {
+                producer_namespace: "feed-x".into(),
+                source_epoch: "session-7".into(),
+                record_id: format!("record-{index}"),
+            })
+            .collect();
+        assert!(!unbounded_sources.is_valid_shape());
+
+        let same_root_other_projection = StructureOpportunityAssociation {
+            occurrences: vec![
+                StructureOpportunityOccurrenceRef {
+                    detector_version: "REV-SFP:v1".into(),
+                    detector_occurrence_id: "op1-dddddddddddddddddddddddddddddddd".into(),
+                },
+                StructureOpportunityOccurrenceRef {
+                    detector_version: "CLASS-CUP:v1".into(),
+                    detector_occurrence_id: "op1-eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee".into(),
+                },
+            ],
+            ..association.clone()
+        };
+        assert!(association.same_causal_opportunity(&same_root_other_projection));
+        assert_ne!(
+            association.occurrences[0].detector_occurrence_id,
+            same_root_other_projection.occurrences[0].detector_occurrence_id
+        );
+
+        // Overlapping source records do not associate distinct producer episodes.
+        let mut distinct_root = same_root_other_projection;
+        distinct_root.producer_opportunity.causal_episode_id = "episode-92".into();
+        assert!(!association.same_causal_opportunity(&distinct_root));
+        assert_eq!(association.source_records, distinct_root.source_records);
+
+        let mut incompatible_family = association.clone();
+        incompatible_family.opportunity_family = "different_family".into();
+        assert!(!association.same_causal_opportunity(&incompatible_family));
+
+        let encoded = serde_json::to_vec(&association).unwrap();
+        let decoded: StructureOpportunityAssociation = serde_json::from_slice(&encoded).unwrap();
+        assert_eq!(association, decoded);
+        assert_eq!(
+            association.producer_opportunity.canonical_root_id(),
+            decoded.producer_opportunity.canonical_root_id()
+        );
+
+        let mut first = mint_structure_occurrence_identity("REV-SFP:v1").unwrap();
+        let mut second = mint_structure_occurrence_identity("CLASS-CUP:v1").unwrap();
+        let mut explicit = association.clone();
+        explicit.occurrences[0].detector_occurrence_id = first.detector_occurrence_id.clone();
+        explicit.occurrences[1].detector_occurrence_id = second.detector_occurrence_id.clone();
+        let projected = explicit
+            .apply_to_occurrences(&[first.clone(), second.clone()])
+            .expect("exact active producer references associate");
+        first = projected[0].clone();
+        second = projected[1].clone();
+        assert_eq!(first.opportunity_cluster_id, second.opportunity_cluster_id);
+        assert_ne!(first.detector_occurrence_id, second.detector_occurrence_id);
+        assert_eq!(
+            first.producer_opportunity,
+            Some(explicit.producer_opportunity.clone())
+        );
+        assert_eq!(first.source_records, Some(explicit.source_records.clone()));
+        let identity_checkpoint = StructureIdentityCheckpoint {
+            version: 1,
+            symbol: "BTC-USDT".into(),
+            watermark: 2,
+            closed_bar_epoch: Some(1),
+            closed_bar_cursor: Some(1),
+            occurrences: projected,
+        };
+        assert!(valid_structure_identity_checkpoint(&identity_checkpoint));
+        let restored: StructureIdentityCheckpoint =
+            serde_json::from_slice(&serde_json::to_vec(&identity_checkpoint).unwrap()).unwrap();
+        assert_eq!(identity_checkpoint, restored);
+        assert_eq!(
+            explicit.apply_to_occurrences(&[]).unwrap_err(),
+            CanonicalOpportunityDisposition::MissingProducerAssociation
+        );
+
+        let mut ambiguous_active = vec![first.clone(), second.clone()];
+        ambiguous_active.push(first);
+        assert_eq!(
+            explicit
+                .apply_to_occurrences(&ambiguous_active)
+                .unwrap_err(),
+            CanonicalOpportunityDisposition::AmbiguousProducerAssociation
+        );
+
+        let mut engine = SignalEngine::default();
+        let first_active = mint_structure_occurrence_identity("REV-SFP:v1").unwrap();
+        let second_active = mint_structure_occurrence_identity("CLASS-CUP:v1").unwrap();
+        let mut engine_association = explicit.clone();
+        engine_association.occurrences[0].detector_occurrence_id =
+            first_active.detector_occurrence_id.clone();
+        engine_association.occurrences[1].detector_occurrence_id =
+            second_active.detector_occurrence_id.clone();
+        engine
+            .structure_occurrence_identities
+            .insert(first_active.detector_version.clone(), first_active);
+        engine
+            .structure_occurrence_identities
+            .insert(second_active.detector_version.clone(), second_active);
+        engine.structure_closed_bar_epoch = Some(1);
+        engine.structure_closed_bar_cursor = Some(1);
+        assert_eq!(
+            engine.apply_structure_opportunity_association(&engine_association),
+            CanonicalOpportunityDisposition::Associated
+        );
+        let persisted = engine.structure_identity_checkpoint("BTC-USDT");
+        assert!(valid_structure_identity_checkpoint(&persisted));
+        assert_eq!(
+            persisted.occurrences[0].opportunity_cluster_id,
+            persisted.occurrences[1].opportunity_cluster_id
+        );
     }
 }
 

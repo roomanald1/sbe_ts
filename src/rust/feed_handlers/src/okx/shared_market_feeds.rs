@@ -511,7 +511,7 @@ mod shared_market_feed_tests {
         )
         .unwrap();
         let trade = trades.recv().await.unwrap();
-        assert_eq!(trade.len(), 97);
+        assert_eq!(trade.len(), 122);
         assert!(
             process_shared_market_message(
                 MarketFeedKind::Trades,

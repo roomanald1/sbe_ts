@@ -2,6 +2,10 @@
 
 Audit baseline: started 2026-11-30 10:14 UTC; repository HEAD `665878e1259ecb366e1dba3480b5ca1876f3894e`. Source tree was already dirty at start, including `plan.md`, `research/V35_HANDOVER.md`, Rust trading/learning/strategy/Insights/PM/Paper files, financial scripts and React models/views. Development may continue during this read-only audit; every implementation observation below is a time-bounded snapshot, not a claim about concurrent edits. The initial audit snapshot was read-only; subsequent focused regression work and matrix reconciliation are recorded below. No runtime state, layouts or services were changed.
 
+## V35.5 final engineering checkpoint — 2026-12-13
+
+User-authorized ordinary AutoTrader acceptance is event p50 <=25ms, p95 <=40ms, p99 <=50ms and sustained throughput >=30 signals/s. The retained identical 130-event workload at the 1ms durable batch window measures 22.767/35.448/39.619ms and 35.636/s, so ordinary latency/throughput passes this revised V35.5 gate. Historical 2/5/10ms and 100/s aspirations remain traceable as non-blocking future optimization. Emergency IOC internal p99 <=2ms, financial/durable/source/freshness/admission/reconciliation safety, 5,000-Scout soak, storage growth, representative concurrency, queue/backpressure/recovery, burst backlog/starvation and production-path integration remain mandatory and are not waived. Dedicated Beads acceptance task: sbe_ts-3h3n.5. Do not mark Objective 11 complete until those gates pass.
+
 ## Coordinator audit checkpoint — 2026-12-01
 
 - Current checklist and matrix now contain **714 unique IDs each**, with no duplicates or orphans. Across all eight matrix gates (I/W/T/X/D/R/E/O), there are **668 PASS/PARTIAL gate entries** across **181 distinct requirements** with implementation, wiring or test evidence; **98 requirements** have cross-system, deployment or runtime evidence. These counts overlap by requirement. The Implementation column alone has 551 UNVERIFIED, 147 PARTIAL, 11 PASS, 4 DEFERRED and 1 NOT_APPLICABLE, so it is not a total-progress measure. FA-23 was added to the matrix after the audit found it in the checklist without a corresponding row.
@@ -515,8 +519,8 @@ The ranges intentionally cross-reference shared evidence once; they do not dupli
 - [ ] **LT-01 [EXPLICIT, I]** Measure ingress-to-validated/risk-approved/reserved-submit-ready latency including queue wait and feature evaluation; separate raw market and precomputed signal paths.
 - [ ] **LT-02 [EXPLICIT, I]** Report p50/p95/p99/p99.9, throughput, queue age, contention, CPU/memory and dropped telemetry, including rejected decisions.
 - [ ] **LT-03 [EXPLICIT, I]** Measure emergency stop trigger-to-output and separate exchange transmission, acknowledgement and fill timing.
-- [ ] **LT-04 [EXPLICIT, I]** Test sustained 100+ signals/sec, simultaneous cross-symbol bursts/reservations and configured Scout load on representative release hardware.
-- [ ] **LT-05 [EXPLICIT, I]** Enforce proposed stretch/acceptance limits: normal p50 0.5/2ms, p95 2/5ms, p99 5/10ms and emergency IOC p99 1/2ms; do not revise absent documented evidence/approval.
+- [ ] **LT-04 [EXPLICIT, I]** For V35.5, test sustained >=30 signals/sec on the representative ordinary workload plus simultaneous cross-symbol bursts/reservations and the mandatory 5,000-Scout soak; the prior >=100/s target is a non-blocking future capacity aspiration.
+- [ ] **LT-05 [EXPLICIT, I]** Apply the explicitly user-authorized V35.5 ordinary limits: event p50<=25ms, p95<=40ms, p99<=50ms and sustained throughput>=30 signals/s. Emergency IOC p99<=2ms remains unchanged and mandatory; former ordinary 2/5/10ms and 100/s limits remain traceable as future optimization only.
 - [ ] **LT-06 [EXPLICIT, I]** Bound queues, memory, retries, storage and background resources; telemetry/analytics/UI cannot block trading.
 - [ ] **LT-07 [EXPLICIT, I]** Give emergency protective exits priority; stale state/saturation/persistence failure suspends affected entries while preserving exits/reconciliation.
 - [ ] **LT-08 [EXPLICIT, I]** Load/soak tests cover DB/RSocket failures, snapshot concurrency, UI subscriptions, emergency stops, safe recovery and no authoritative event loss.

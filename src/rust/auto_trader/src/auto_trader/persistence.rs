@@ -135,6 +135,28 @@ struct SettingsSnapshotPersistenceMetrics {
     transaction_ms: f64,
 }
 
+fn record_settings_snapshot_metrics(
+    timings: &std::sync::Mutex<BTreeMap<String, Vec<f64>>>,
+    metrics: SettingsSnapshotPersistenceMetrics,
+) {
+    record_settings_persist_sample(
+        timings,
+        "settings_snapshot_payload_bytes",
+        metrics.payload_bytes as f64,
+    );
+    record_settings_persist_sample(
+        timings,
+        "settings_snapshot_pruned_intents",
+        metrics.pruned_intents as f64,
+    );
+    record_settings_persist_sample(timings, "settings_snapshot_prune", metrics.prune_ms);
+    record_settings_persist_sample(
+        timings,
+        "settings_snapshot_transaction",
+        metrics.transaction_ms,
+    );
+}
+
 fn persist_settings_snapshot(
     path: &PathBuf,
     settings: &Settings,
@@ -3235,8 +3257,8 @@ fn persist_settings_snapshot_with_metrics(
             .map_err(settings_persistence_error)?;
     }
     let prune_started = Instant::now();
-    let pruned_intents =
-        prune_durable_entry_reservations(&transaction, settings).map_err(settings_persistence_error)?;
+    let pruned_intents = prune_durable_entry_reservations(&transaction, settings)
+        .map_err(settings_persistence_error)?;
     let prune_ms = prune_started.elapsed().as_secs_f64() * 1_000.0;
     transaction
         .execute_batch(
@@ -4517,6 +4539,15 @@ fn persist_durable_settings_snapshot(
     path: &PathBuf,
     settings: &Settings,
 ) -> Result<DurableSnapshotPersistenceMetrics, (StatusCode, String)> {
+    let payload = serde_json::to_string(settings).map_err(settings_persistence_error)?;
+    persist_durable_settings_snapshot_with_payload(path, settings, &payload)
+}
+
+fn persist_durable_settings_snapshot_with_payload(
+    path: &PathBuf,
+    settings: &Settings,
+    payload: &str,
+) -> Result<DurableSnapshotPersistenceMetrics, (StatusCode, String)> {
     let _sqlite_write_guard = sqlite_write_guard();
     if let Some(parent) = path
         .parent()
@@ -4533,7 +4564,6 @@ fn persist_durable_settings_snapshot(
             "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS auto_trader_durable_snapshot (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL);",
         )
         .map_err(settings_persistence_error)?;
-    let payload = serde_json::to_string(settings).map_err(settings_persistence_error)?;
     let payload_bytes = payload.len();
     let transaction_started = Instant::now();
     let transaction = connection
@@ -4547,8 +4577,8 @@ fn persist_durable_settings_snapshot(
         )
         .map_err(settings_persistence_error)?;
     let prune_started = Instant::now();
-    let pruned_intents =
-        prune_durable_entry_reservations(&transaction, settings).map_err(settings_persistence_error)?;
+    let pruned_intents = prune_durable_entry_reservations(&transaction, settings)
+        .map_err(settings_persistence_error)?;
     let prune_ms = prune_started.elapsed().as_secs_f64() * 1_000.0;
     transaction.commit().map_err(settings_persistence_error)?;
     Ok(DurableSnapshotPersistenceMetrics {
@@ -4695,6 +4725,12 @@ fn persist_durable_entry_reservation_record(
 struct PendingDurableEntryReservation {
     reservation: DurableEntryReservation,
     capacity: DurableEntryReservationCapacity,
+    #[cfg(feature = "benchmark-support")]
+    persist_started_at: Instant,
+    #[cfg(feature = "benchmark-support")]
+    enqueued_at: Instant,
+    #[cfg(feature = "benchmark-support")]
+    enqueue_lock_wait_ms: f64,
     completion: tokio::sync::oneshot::Sender<Result<(), (StatusCode, String)>>,
 }
 
@@ -4779,6 +4815,8 @@ fn schedule_durable_entry_reservation_batch(state: &AutoTraderState) {
             .map(|item| item.reservation.clone())
             .collect::<Vec<_>>();
         #[cfg(feature = "benchmark-support")]
+        let batch_started_at = Instant::now();
+        #[cfg(feature = "benchmark-support")]
         let benchmark_decision_ids = reservations
             .iter()
             .map(|reservation| reservation.decision_id.clone())
@@ -4789,18 +4827,23 @@ fn schedule_durable_entry_reservation_batch(state: &AutoTraderState) {
             reservations.len() as f64,
         );
         let write_lock_started = Instant::now();
-        let _write_guard = state.settings_persist_write_lock.clone().lock_owned().await;
-        let _writer_lock_hold = SettingsPersistWriterLockTiming::new(
-            Arc::clone(&state.settings_persist_timings_ms),
-            "entry_intent_writer_lock_hold",
-        );
+        let write_lock = Arc::clone(&state.settings_persist_write_lock);
+        let _write_guard = Arc::clone(&write_lock).lock_owned().await;
         let writer_lock_wait_ms = write_lock_started.elapsed().as_secs_f64() * 1_000.0;
-        record_settings_writer_predecessor(
-            &state.settings_persist_write_lock,
+        let writer_trace = record_settings_writer_predecessor(
+            &write_lock,
             &state.settings_persist_timings_ms,
             "entry_intent_writer_lock_wait",
             writer_lock_wait_ms,
             "entry_intent_batch",
+        );
+        #[cfg(feature = "benchmark-support")]
+        let writer_lock_hold_started = Instant::now();
+        let _writer_lock_hold = SettingsPersistWriterLockTiming::new(
+            Arc::clone(&state.settings_persist_timings_ms),
+            "entry_intent_writer_lock_hold",
+            &write_lock,
+            writer_trace.holder_id,
         );
         record_settings_persist_sample(
             &state.settings_persist_timings_ms,
@@ -4832,6 +4875,18 @@ fn schedule_durable_entry_reservation_batch(state: &AutoTraderState) {
             }
             Err(error) => Err(error),
         };
+        if result.is_err() {
+            record_settings_persist_sample(
+                &state.settings_persist_timings_ms,
+                "entry_intent_commit_rejected",
+                1.0,
+            );
+            record_settings_persist_sample(
+                &state.settings_persist_timings_ms,
+                "entry_intent_commit_rejected_elapsed_ms",
+                write_started.elapsed().as_secs_f64() * 1_000.0,
+            );
+        }
         #[cfg(feature = "benchmark-support")]
         let decision_capacity_wait_ms = pending
             .iter()
@@ -4859,6 +4914,46 @@ fn schedule_durable_entry_reservation_batch(state: &AutoTraderState) {
                 )
             })
             .collect::<BTreeMap<_, _>>();
+        #[cfg(feature = "benchmark-support")]
+        let decision_preparation_ms = pending
+            .iter()
+            .map(|item| {
+                (
+                    item.reservation.decision_id.clone(),
+                    item.persist_started_at
+                        .saturating_duration_since(item.capacity.acquired_at)
+                        .as_secs_f64()
+                        * 1_000.0,
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        #[cfg(feature = "benchmark-support")]
+        let decision_enqueue_lock_wait_ms = pending
+            .iter()
+            .map(|item| {
+                (
+                    item.reservation.decision_id.clone(),
+                    item.enqueue_lock_wait_ms,
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        #[cfg(feature = "benchmark-support")]
+        let decision_queue_wait_ms = pending
+            .iter()
+            .map(|item| {
+                (
+                    item.reservation.decision_id.clone(),
+                    batch_started_at
+                        .saturating_duration_since(item.enqueued_at)
+                        .as_secs_f64()
+                        * 1_000.0,
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
+        #[cfg(feature = "benchmark-support")]
+        let writer_lock_hold_ms = writer_lock_hold_started.elapsed().as_secs_f64() * 1_000.0;
+        #[cfg(feature = "benchmark-support")]
+        let durable_write_ms = write_started.elapsed().as_secs_f64() * 1_000.0;
         record_settings_persist_sample(
             &state.settings_persist_timings_ms,
             "entry_intent_write",
@@ -4868,8 +4963,24 @@ fn schedule_durable_entry_reservation_batch(state: &AutoTraderState) {
         record_benchmark_entry_intent_batch_timing(BenchmarkEntryIntentBatchTiming {
             decision_ids: benchmark_decision_ids,
             decision_capacity_wait_ms,
+            decision_preparation_ms,
+            decision_enqueue_lock_wait_ms,
+            decision_queue_wait_ms,
             decision_durable_wait_ms,
+            writer_holder_id: writer_trace.holder_id,
+            writer_holder_phase: "entry_intent_batch".to_owned(),
+            writer_predecessor_holder_id: writer_trace
+                .predecessor
+                .map(|predecessor| predecessor.id),
+            writer_predecessor_phase: writer_trace
+                .predecessor
+                .map(|predecessor| predecessor.phase.to_owned()),
+            writer_predecessor_hold_ms: writer_trace
+                .predecessor
+                .and_then(|predecessor| predecessor.hold_ms),
             writer_lock_wait_ms,
+            writer_lock_hold_ms,
+            durable_write_ms,
             stage_timings_ms: benchmark_stage_timings_ms,
             committed: result.is_ok(),
         });
@@ -4885,6 +4996,8 @@ async fn persist_entry_reservation_durable(
     exploratory_event_key: Option<&str>,
     capacity: DurableEntryReservationCapacity,
 ) -> Result<(), (StatusCode, String)> {
+    #[cfg(feature = "benchmark-support")]
+    let persist_started_at = Instant::now();
     // The caller acquires backpressure capacity before adding the in-memory
     // Settings reservation. Retain that permit through transaction completion.
     let settings_guard = Arc::clone(&state.settings).lock_owned().await;
@@ -4940,15 +5053,28 @@ async fn persist_entry_reservation_durable(
     };
     drop(settings_guard);
     let (completion, result) = tokio::sync::oneshot::channel();
-    state
-        .durable_entry_reservation_batch
-        .lock()
-        .await
-        .push(PendingDurableEntryReservation {
-            reservation,
-            capacity,
-            completion,
-        });
+    let enqueue_lock_started = Instant::now();
+    let mut queue = state.durable_entry_reservation_batch.lock().await;
+    let enqueue_lock_wait_ms = enqueue_lock_started.elapsed().as_secs_f64() * 1_000.0;
+    record_settings_persist_sample(
+        &state.settings_persist_timings_ms,
+        "entry_intent_enqueue_lock_wait",
+        enqueue_lock_wait_ms,
+    );
+    #[cfg(feature = "benchmark-support")]
+    let enqueued_at = Instant::now();
+    queue.push(PendingDurableEntryReservation {
+        reservation,
+        capacity,
+        #[cfg(feature = "benchmark-support")]
+        persist_started_at,
+        #[cfg(feature = "benchmark-support")]
+        enqueued_at,
+        #[cfg(feature = "benchmark-support")]
+        enqueue_lock_wait_ms,
+        completion,
+    });
+    drop(queue);
     schedule_durable_entry_reservation_batch(state);
     result
         .await
@@ -5356,6 +5482,64 @@ mod sqlite_state_tests {
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
     }
 
+    #[tokio::test]
+    async fn failed_durable_snapshot_does_not_advance_committed_revision() {
+        let blocker = temporary_database_path();
+        std::fs::write(&blocker, b"parent path is a file").unwrap();
+        let mut state = benchmark_snapshot_state(Settings::default());
+        state.settings_path = blocker.join("auto_trader_state.json");
+        {
+            let mut settings = state.settings.lock().await;
+            settings.last_decision = "must remain uncommitted".to_owned();
+            request_settings_persist(&state).unwrap();
+        }
+
+        assert!(persist_settings_snapshot_durable(&state).await.is_err());
+        assert_eq!(
+            state
+                .settings_persist_durable_revision
+                .load(Ordering::Acquire),
+            0,
+            "failed SQLite durability must not publish the target revision"
+        );
+        let _ = std::fs::remove_file(blocker);
+    }
+
+    #[tokio::test]
+    async fn prepared_older_snapshot_cannot_overwrite_a_newer_durable_revision() {
+        let path = temporary_database_path();
+        let mut state = benchmark_snapshot_state(Settings::default());
+        state.settings_path = path.clone();
+
+        let mut newer = Settings::default();
+        newer.last_decision = "newer revision".to_owned();
+        persist_durable_settings_snapshot(&path, &newer).unwrap();
+        state
+            .settings_persist_durable_revision
+            .store(2, Ordering::Release);
+
+        let mut stale = Settings::default();
+        stale.last_decision = "stale revision".to_owned();
+        let payload = serde_json::to_string(&stale).unwrap();
+        commit_prepared_durable_snapshot(&state, 1, stale, payload)
+            .await
+            .unwrap();
+
+        let restored = read_settings_database(&path).unwrap().unwrap();
+        assert_eq!(restored.last_decision, "newer revision");
+        assert_eq!(
+            state
+                .settings_persist_durable_revision
+                .load(Ordering::Acquire),
+            2,
+            "a superseded prepared snapshot must not change the durable revision"
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
     #[test]
     fn migrates_legacy_settings_blob_on_read() {
         let path = temporary_database_path();
@@ -5510,10 +5694,17 @@ fn record_settings_persist_sample(
 struct PreviousSettingsWriter {
     id: u64,
     phase: &'static str,
+    hold_ms: Option<f64>,
 }
 
-fn settings_writer_predecessors(
-) -> &'static std::sync::Mutex<std::collections::HashMap<usize, PreviousSettingsWriter>> {
+#[derive(Clone, Copy)]
+struct SettingsWriterAcquisitionTrace {
+    holder_id: u64,
+    predecessor: Option<PreviousSettingsWriter>,
+}
+
+fn settings_writer_predecessors()
+-> &'static std::sync::Mutex<std::collections::HashMap<usize, PreviousSettingsWriter>> {
     static PREDECESSORS: std::sync::OnceLock<
         std::sync::Mutex<std::collections::HashMap<usize, PreviousSettingsWriter>>,
     > = std::sync::OnceLock::new();
@@ -5534,10 +5725,9 @@ fn record_settings_writer_predecessor(
     wait_phase: &str,
     wait_ms: f64,
     holder_phase: &'static str,
-) {
+) -> SettingsWriterAcquisitionTrace {
     let lock_key = Arc::as_ptr(lock) as usize;
-    let holder_id = next_settings_writer_id()
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let holder_id = next_settings_writer_id().fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let previous = {
         let mut predecessors = settings_writer_predecessors()
             .lock()
@@ -5547,6 +5737,7 @@ fn record_settings_writer_predecessor(
             PreviousSettingsWriter {
                 id: holder_id,
                 phase: holder_phase,
+                hold_ms: None,
             },
         );
         // AutoTrader states may be created repeatedly in tests or long-lived
@@ -5569,13 +5760,41 @@ fn record_settings_writer_predecessor(
             &format!("{wait_phase}_predecessor_holder_id"),
             previous.id as f64,
         );
+        if let Some(hold_ms) = previous.hold_ms {
+            record_settings_persist_sample(
+                timings,
+                &format!("{wait_phase}_predecessor_hold_ms"),
+                hold_ms,
+            );
+        }
     }
-    let _ = holder_id;
+    record_settings_persist_sample(
+        timings,
+        &format!("{wait_phase}_holder_id"),
+        holder_id as f64,
+    );
+    SettingsWriterAcquisitionTrace {
+        holder_id,
+        predecessor: previous,
+    }
+}
+
+fn record_settings_writer_holder_completion(lock_key: usize, holder_id: u64, hold_ms: f64) {
+    let mut predecessors = settings_writer_predecessors()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    if let Some(holder) = predecessors.get_mut(&lock_key)
+        && holder.id == holder_id
+    {
+        holder.hold_ms = Some(hold_ms);
+    }
 }
 
 struct SettingsPersistWriterLockTiming {
     timings: Arc<std::sync::Mutex<BTreeMap<String, Vec<f64>>>>,
     phase: &'static str,
+    lock_key: usize,
+    holder_id: u64,
     started_at: Instant,
 }
 
@@ -5583,10 +5802,14 @@ impl SettingsPersistWriterLockTiming {
     fn new(
         timings: Arc<std::sync::Mutex<BTreeMap<String, Vec<f64>>>>,
         phase: &'static str,
+        lock: &Arc<tokio::sync::Mutex<()>>,
+        holder_id: u64,
     ) -> Self {
         Self {
             timings,
             phase,
+            lock_key: Arc::as_ptr(lock) as usize,
+            holder_id,
             started_at: Instant::now(),
         }
     }
@@ -5594,11 +5817,9 @@ impl SettingsPersistWriterLockTiming {
 
 impl Drop for SettingsPersistWriterLockTiming {
     fn drop(&mut self) {
-        record_settings_persist_sample(
-            &self.timings,
-            self.phase,
-            self.started_at.elapsed().as_secs_f64() * 1_000.0,
-        );
+        let hold_ms = self.started_at.elapsed().as_secs_f64() * 1_000.0;
+        record_settings_persist_sample(&self.timings, self.phase, hold_ms);
+        record_settings_writer_holder_completion(self.lock_key, self.holder_id, hold_ms);
     }
 }
 
@@ -5784,7 +6005,7 @@ mod entry_diagnostic_history_persistence_tests {
     }
 }
 
-const SETTINGS_PERSIST_DURABLE_BATCH_WINDOW: Duration = Duration::from_micros(250);
+const SETTINGS_PERSIST_DURABLE_BATCH_WINDOW: Duration = Duration::from_millis(1);
 
 struct DurableSnapshotWaiter(Arc<AtomicU64>);
 
@@ -5814,29 +6035,35 @@ async fn persist_settings_snapshot_durable(
     } else {
         state.settings_persist_batch_notify.notify_one();
     }
+    let write_lock = Arc::clone(&state.settings_persist_write_lock);
     let write_lock_wait_started = Instant::now();
-    let _write_guard = Arc::clone(&state.settings_persist_write_lock)
-        .lock_owned()
-        .await;
-    let _writer_lock_hold = SettingsPersistWriterLockTiming::new(
-        Arc::clone(&state.settings_persist_timings_ms),
-        "durable_writer_lock_hold",
-    );
+    let write_guard = Arc::clone(&write_lock).lock_owned().await;
     let durable_lock_wait_ms = write_lock_wait_started.elapsed().as_secs_f64() * 1_000.0;
-    record_settings_writer_predecessor(
-        &state.settings_persist_write_lock,
+    let writer_trace = record_settings_writer_predecessor(
+        &write_lock,
         &state.settings_persist_timings_ms,
         "durable_writer_lock_wait",
         durable_lock_wait_ms,
         "durable_entry_snapshot",
+    );
+    let writer_lock_hold = SettingsPersistWriterLockTiming::new(
+        Arc::clone(&state.settings_persist_timings_ms),
+        "durable_snapshot_capture_lock_hold",
+        &write_lock,
+        writer_trace.holder_id,
     );
     record_settings_persist_sample(
         &state.settings_persist_timings_ms,
         "durable_writer_lock_wait",
         durable_lock_wait_ms,
     );
-    let snapshot_started = Instant::now();
+    let settings_lock_wait_started = Instant::now();
     let settings_guard = Arc::clone(&state.settings).lock_owned().await;
+    record_settings_persist_sample(
+        &state.settings_persist_timings_ms,
+        "durable_settings_mutex_wait",
+        settings_lock_wait_started.elapsed().as_secs_f64() * 1_000.0,
+    );
     let target_revision = state.settings_persist_revision.load(Ordering::Acquire);
     if target_revision
         <= state
@@ -5845,20 +6072,126 @@ async fn persist_settings_snapshot_durable(
     {
         return Ok(());
     }
-    let snapshot = tokio::task::spawn_blocking(move || settings_guard.clone())
-        .await
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    // Clone immediately on the acquiring runtime worker. Sending the owned
+    // guard to spawn_blocking can leave the shared Settings mutex held while
+    // waiting for blocking-pool scheduling, amplifying unrelated decision
+    // lock waits. The clone is pure and this short critical section contains
+    // no I/O or further awaits.
+    let snapshot_started = Instant::now();
+    let snapshot = settings_guard.clone();
+    record_settings_persist_sample(
+        &state.settings_persist_timings_ms,
+        "durable_settings_mutex_hold",
+        snapshot_started.elapsed().as_secs_f64() * 1_000.0,
+    );
+    drop(settings_guard);
     record_settings_persist_sample(
         &state.settings_persist_timings_ms,
         "durable_snapshot_copy",
         snapshot_started.elapsed().as_secs_f64() * 1_000.0,
     );
+    drop(writer_lock_hold);
+    drop(write_guard);
+
+    let serialization_started = Instant::now();
+    let (snapshot, payload) = tokio::task::spawn_blocking(move || {
+        serde_json::to_string(&snapshot)
+            .map(|payload| (snapshot, payload))
+            .map_err(settings_persistence_error)
+    })
+    .await
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))??;
+    record_settings_persist_sample(
+        &state.settings_persist_timings_ms,
+        "durable_snapshot_serialization",
+        serialization_started.elapsed().as_secs_f64() * 1_000.0,
+    );
+    record_settings_persist_sample(
+        &state.settings_persist_timings_ms,
+        "durable_snapshot_serialization_bytes",
+        payload.len() as f64,
+    );
+
+    commit_prepared_durable_snapshot(state, target_revision, snapshot, payload).await
+}
+
+/// Commit a previously copied and serialized snapshot only while its revision
+/// is still newer than the latest durable revision. Serialization is outside
+/// the writer lock; a competing newer commit therefore causes this stale
+/// snapshot to be discarded instead of overwriting recovered state.
+async fn commit_prepared_durable_snapshot(
+    state: &AutoTraderState,
+    target_revision: u64,
+    snapshot: Settings,
+    payload: String,
+) -> Result<(), (StatusCode, String)> {
+    let revision_attempt_started = Instant::now();
+    let write_lock = Arc::clone(&state.settings_persist_write_lock);
+    let write_lock_wait_started = Instant::now();
+    let write_guard = Arc::clone(&write_lock).lock_owned().await;
+    let durable_lock_wait_ms = write_lock_wait_started.elapsed().as_secs_f64() * 1_000.0;
+    let writer_trace = record_settings_writer_predecessor(
+        &write_lock,
+        &state.settings_persist_timings_ms,
+        "durable_writer_lock_wait",
+        durable_lock_wait_ms,
+        "durable_snapshot_commit",
+    );
+    let writer_lock_hold = SettingsPersistWriterLockTiming::new(
+        Arc::clone(&state.settings_persist_timings_ms),
+        "durable_writer_lock_hold",
+        &write_lock,
+        writer_trace.holder_id,
+    );
+    record_settings_persist_sample(
+        &state.settings_persist_timings_ms,
+        "durable_writer_lock_wait",
+        durable_lock_wait_ms,
+    );
+    if target_revision
+        <= state
+            .settings_persist_durable_revision
+            .load(Ordering::Acquire)
+    {
+        record_settings_persist_sample(
+            &state.settings_persist_timings_ms,
+            "durable_snapshot_preparation_superseded",
+            1.0,
+        );
+        record_settings_persist_sample(
+            &state.settings_persist_timings_ms,
+            "durable_snapshot_revision_rejected_age_ms",
+            revision_attempt_started.elapsed().as_secs_f64() * 1_000.0,
+        );
+        drop(writer_lock_hold);
+        drop(write_guard);
+        return Ok(());
+    }
     let path = state.settings_path.clone();
     let write_started = Instant::now();
-    let result =
-        tokio::task::spawn_blocking(move || persist_durable_settings_snapshot(&path, &snapshot))
-            .await
-            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    let result = tokio::task::spawn_blocking(move || {
+        persist_durable_settings_snapshot_with_payload(&path, &snapshot, &payload)
+    })
+    .await
+    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+    if result.is_err() {
+        record_settings_persist_sample(
+            &state.settings_persist_timings_ms,
+            "durable_snapshot_commit_rejected",
+            1.0,
+        );
+        record_settings_persist_sample(
+            &state.settings_persist_timings_ms,
+            "durable_snapshot_commit_rejected_age_ms",
+            revision_attempt_started.elapsed().as_secs_f64() * 1_000.0,
+        );
+    } else {
+        record_settings_persist_sample(
+            &state.settings_persist_timings_ms,
+            "durable_snapshot_commit_accepted_age_ms",
+            revision_attempt_started.elapsed().as_secs_f64() * 1_000.0,
+        );
+    }
     record_settings_persist_sample(
         &state.settings_persist_timings_ms,
         "durable_snapshot_write",
@@ -5870,6 +6203,8 @@ async fn persist_settings_snapshot_durable(
             .settings_persist_durable_revision
             .store(target_revision, Ordering::Release);
     }
+    drop(writer_lock_hold);
+    drop(write_guard);
     result.map(|_| ())
 }
 
@@ -5877,10 +6212,22 @@ fn record_durable_snapshot_metrics(
     timings: &std::sync::Mutex<BTreeMap<String, Vec<f64>>>,
     metrics: DurableSnapshotPersistenceMetrics,
 ) {
-    record_settings_persist_sample(timings, "durable_snapshot_payload_bytes", metrics.payload_bytes as f64);
-    record_settings_persist_sample(timings, "durable_snapshot_pruned_intents", metrics.pruned_intents as f64);
+    record_settings_persist_sample(
+        timings,
+        "durable_snapshot_payload_bytes",
+        metrics.payload_bytes as f64,
+    );
+    record_settings_persist_sample(
+        timings,
+        "durable_snapshot_pruned_intents",
+        metrics.pruned_intents as f64,
+    );
     record_settings_persist_sample(timings, "durable_snapshot_prune", metrics.prune_ms);
-    record_settings_persist_sample(timings, "durable_snapshot_transaction", metrics.transaction_ms);
+    record_settings_persist_sample(
+        timings,
+        "durable_snapshot_transaction",
+        metrics.transaction_ms,
+    );
 }
 
 // Coalesce 1-second path samples into the existing 5-second Settings snapshot
@@ -6005,10 +6352,11 @@ fn start_settings_persistence_worker(state: &AutoTraderState) {
         loop {
             notify.notified().await;
             tokio::time::sleep(SETTINGS_PERSIST_COALESCE_WINDOW).await;
+            let revision_attempt_started = Instant::now();
             let writer_lock_wait_started = Instant::now();
             let write_guard = Arc::clone(&write_lock).lock_owned().await;
             let writer_lock_wait_ms = writer_lock_wait_started.elapsed().as_secs_f64() * 1_000.0;
-            record_settings_writer_predecessor(
+            let writer_trace = record_settings_writer_predecessor(
                 &write_lock,
                 &timings,
                 "snapshot_writer_lock_wait",
@@ -6023,11 +6371,23 @@ fn start_settings_persistence_worker(state: &AutoTraderState) {
             let writer_lock_hold = SettingsPersistWriterLockTiming::new(
                 Arc::clone(&timings),
                 "snapshot_writer_lock_hold",
+                &write_lock,
+                writer_trace.holder_id,
             );
             let lock_wait_started = Instant::now();
             let settings_guard = Arc::clone(&settings).lock_owned().await;
             let target_revision = persist_revision.load(Ordering::Acquire);
             if target_revision <= durable_revision.load(Ordering::Acquire) {
+                record_settings_persist_sample(
+                    &timings,
+                    "settings_snapshot_revision_already_durable",
+                    1.0,
+                );
+                record_settings_persist_sample(
+                    &timings,
+                    "settings_snapshot_revision_check_age_ms",
+                    revision_attempt_started.elapsed().as_secs_f64() * 1_000.0,
+                );
                 drop(settings_guard);
                 drop(writer_lock_hold);
                 drop(write_guard);
@@ -6056,19 +6416,105 @@ fn start_settings_persistence_worker(state: &AutoTraderState) {
                 };
             record_settings_persist_sample(
                 &timings,
+                "snapshot_lock_hold",
+                copy_started.elapsed().as_secs_f64() * 1_000.0,
+            );
+            record_settings_persist_sample(
+                &timings,
                 "snapshot_copy",
                 copy_started.elapsed().as_secs_f64() * 1_000.0,
             );
+            drop(writer_lock_hold);
+            drop(write_guard);
+            let serialization_started = Instant::now();
+            let serialized = tokio::task::spawn_blocking(move || {
+                serde_json::to_string(&settings_snapshot)
+                    .map(|payload| (settings_snapshot, payload))
+                    .map_err(settings_persistence_error)
+            })
+            .await;
+            let (settings_snapshot, payload) = match serialized {
+                Ok(Ok(serialized)) => serialized,
+                Ok(Err((_, error))) => {
+                    crate::service_log!(
+                        "ERROR",
+                        "Auto Trader state snapshot serialization failed: {error}"
+                    );
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    notify.notify_one();
+                    continue;
+                }
+                Err(error) => {
+                    crate::service_log!(
+                        "ERROR",
+                        "Auto Trader state snapshot serializer task failed: {error}"
+                    );
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    notify.notify_one();
+                    continue;
+                }
+            };
+            record_settings_persist_sample(
+                &timings,
+                "snapshot_serialization",
+                serialization_started.elapsed().as_secs_f64() * 1_000.0,
+            );
+            record_settings_persist_sample(
+                &timings,
+                "snapshot_serialization_bytes",
+                payload.len() as f64,
+            );
+            let writer_lock_wait_started = Instant::now();
+            let write_guard = Arc::clone(&write_lock).lock_owned().await;
+            let writer_lock_wait_ms = writer_lock_wait_started.elapsed().as_secs_f64() * 1_000.0;
+            let writer_trace = record_settings_writer_predecessor(
+                &write_lock,
+                &timings,
+                "snapshot_writer_lock_wait",
+                writer_lock_wait_ms,
+                "settings_snapshot_commit",
+            );
+            record_settings_persist_sample(
+                &timings,
+                "snapshot_writer_lock_wait",
+                writer_lock_wait_ms,
+            );
+            let writer_lock_hold = SettingsPersistWriterLockTiming::new(
+                Arc::clone(&timings),
+                "snapshot_writer_lock_hold",
+                &write_lock,
+                writer_trace.holder_id,
+            );
+            if target_revision <= durable_revision.load(Ordering::Acquire) {
+                record_settings_persist_sample(&timings, "snapshot_preparation_superseded", 1.0);
+                record_settings_persist_sample(
+                    &timings,
+                    "settings_snapshot_revision_rejected_age_ms",
+                    revision_attempt_started.elapsed().as_secs_f64() * 1_000.0,
+                );
+                drop(writer_lock_hold);
+                drop(write_guard);
+                continue;
+            }
             let snapshot_path = path.clone();
             let write_started = Instant::now();
             match tokio::task::spawn_blocking(move || {
-                persist_durable_settings_snapshot(&snapshot_path, &settings_snapshot)
+                persist_durable_settings_snapshot_with_payload(
+                    &snapshot_path,
+                    &settings_snapshot,
+                    &payload,
+                )
             })
             .await
             {
                 Ok(Ok(metrics)) => {
                     record_durable_snapshot_metrics(&timings, metrics);
                     durable_revision.store(target_revision, Ordering::Release);
+                    record_settings_persist_sample(
+                        &timings,
+                        "settings_snapshot_commit_accepted_age_ms",
+                        revision_attempt_started.elapsed().as_secs_f64() * 1_000.0,
+                    );
                     record_settings_persist_sample(
                         &timings,
                         "snapshot_write",
@@ -6085,7 +6531,7 @@ fn start_settings_persistence_worker(state: &AutoTraderState) {
                             >= SETTINGS_NORMALIZED_PROJECTION_INTERVAL
                     {
                         if let Ok(projection_guard) = Arc::clone(&write_lock).try_lock_owned() {
-                            record_settings_writer_predecessor(
+                            let writer_trace = record_settings_writer_predecessor(
                                 &write_lock,
                                 &timings,
                                 "normalized_projection_writer_lock_wait",
@@ -6095,6 +6541,8 @@ fn start_settings_persistence_worker(state: &AutoTraderState) {
                             let projection_lock_hold = SettingsPersistWriterLockTiming::new(
                                 Arc::clone(&timings),
                                 "normalized_projection_writer_lock_hold",
+                                &write_lock,
+                                writer_trace.holder_id,
                             );
                             tokio::task::yield_now().await;
                             if durable_waiters.load(Ordering::Acquire) == 0
@@ -6121,11 +6569,12 @@ fn start_settings_persistence_worker(state: &AutoTraderState) {
                                 let path = path.clone();
                                 let projection_started = Instant::now();
                                 match tokio::task::spawn_blocking(move || {
-                                    persist_settings_snapshot(&path, &projection)
+                                    persist_settings_snapshot_with_metrics(&path, &projection)
                                 })
                                 .await
                                 {
-                                    Ok(Ok(())) => {
+                                    Ok(Ok(metrics)) => {
+                                        record_settings_snapshot_metrics(&timings, metrics);
                                         normalized_revision = target_revision;
                                         last_normalized_projection = Instant::now();
                                         record_settings_persist_sample(
@@ -6150,6 +6599,21 @@ fn start_settings_persistence_worker(state: &AutoTraderState) {
                     }
                 }
                 Ok(Err((_, error))) => {
+                    record_settings_persist_sample(
+                        &timings,
+                        "settings_snapshot_commit_rejected",
+                        1.0,
+                    );
+                    record_settings_persist_sample(
+                        &timings,
+                        "settings_snapshot_commit_rejected_age_ms",
+                        revision_attempt_started.elapsed().as_secs_f64() * 1_000.0,
+                    );
+                    record_settings_persist_sample(
+                        &timings,
+                        "settings_snapshot_retry_scheduled",
+                        1.0,
+                    );
                     drop(writer_lock_hold);
                     drop(write_guard);
                     crate::service_log!(
@@ -6160,6 +6624,21 @@ fn start_settings_persistence_worker(state: &AutoTraderState) {
                     notify.notify_one();
                 }
                 Err(error) => {
+                    record_settings_persist_sample(
+                        &timings,
+                        "settings_snapshot_commit_rejected",
+                        1.0,
+                    );
+                    record_settings_persist_sample(
+                        &timings,
+                        "settings_snapshot_commit_rejected_age_ms",
+                        revision_attempt_started.elapsed().as_secs_f64() * 1_000.0,
+                    );
+                    record_settings_persist_sample(
+                        &timings,
+                        "settings_snapshot_retry_scheduled",
+                        1.0,
+                    );
                     drop(writer_lock_hold);
                     drop(write_guard);
                     crate::service_log!(
@@ -6194,8 +6673,9 @@ fn scheduled_stop_headroom_multiplier(order_type: &str, strategy: Option<&str>) 
     }
 }
 
-fn allocated_notional(settings: &Settings) -> f64 {
-    allocated_notional_for_category(settings, None) + settings.dated_carry_reserved_usd.max(0.0)
+fn allocated_notional(settings: &impl EntryDecisionSettings) -> f64 {
+    let settings = settings.entry_settings();
+    allocated_notional_for_category(&settings, None) + settings.dated_carry_reserved_usd.max(0.0)
 }
 
 fn allocated_notional_for_symbol(settings: &Settings, symbol: &str) -> f64 {
@@ -6254,17 +6734,21 @@ fn allocated_notional_for_symbol(settings: &Settings, symbol: &str) -> f64 {
     open_exposure + pending_exposure
 }
 
-fn allocated_notional_for_category(settings: &Settings, category: Option<StrategyCategory>) -> f64 {
+fn allocated_notional_for_category(
+    settings: &impl EntryDecisionSettings,
+    category: Option<StrategyCategory>,
+) -> f64 {
+    let settings = settings.entry_settings();
     let open_positions = if let Some(category) = category {
         let mut lots_total = 0.0;
-        for (symbol, lots) in &settings.strategy_positions {
+        for (symbol, lots) in settings.strategy_positions {
             for (strategy, position) in lots {
                 if strategy_category(Some(strategy)) != category || position.scout_entry {
                     continue;
                 }
                 let value = position.quantity.abs()
                     * position.average_entry_price.max(0.0)
-                    * quote_usd_rate(settings, symbol);
+                    * quote_usd_rate(&settings, symbol);
                 lots_total += value
                     * scheduled_stop_headroom_multiplier(
                         &position.entry_order_type,
@@ -6283,7 +6767,7 @@ fn allocated_notional_for_category(settings: &Settings, category: Option<Strateg
                 .map(|(symbol, position)| {
                     position.quantity.abs()
                         * position.average_entry_price.max(0.0)
-                        * quote_usd_rate(settings, symbol)
+                        * quote_usd_rate(&settings, symbol)
                         * scheduled_stop_headroom_multiplier(
                             &position.entry_order_type,
                             position.strategy.as_deref(),
@@ -6303,7 +6787,7 @@ fn allocated_notional_for_category(settings: &Settings, category: Option<Strateg
                     .map(move |(strategy, position)| {
                         let value = position.quantity.abs()
                             * position.average_entry_price.max(0.0)
-                            * quote_usd_rate(settings, symbol);
+                            * quote_usd_rate(&settings, symbol);
                         value
                             * scheduled_stop_headroom_multiplier(
                                 &position.entry_order_type,
@@ -6320,7 +6804,7 @@ fn allocated_notional_for_category(settings: &Settings, category: Option<Strateg
             .map(|(symbol, position)| {
                 let value = position.quantity.abs()
                     * position.average_entry_price.max(0.0)
-                    * quote_usd_rate(settings, symbol);
+                    * quote_usd_rate(&settings, symbol);
                 value
                     * scheduled_stop_headroom_multiplier(
                         &position.entry_order_type,
@@ -6332,7 +6816,7 @@ fn allocated_notional_for_category(settings: &Settings, category: Option<Strateg
     let mut pending_exposure = 0.0;
     let mut pending_quantity = BTreeMap::<String, f64>::new();
     let mut pending_category_quantity = BTreeMap::<(String, String), f64>::new();
-    for order in &settings.orders {
+    for order in settings.orders {
         if matches!(order.purpose.as_str(), "stop-loss" | "scout")
             || !matches!(
                 order.status.as_str(),
@@ -6399,7 +6883,7 @@ fn allocated_notional_for_category(settings: &Settings, category: Option<Strateg
             } else {
                 order.average_price.unwrap_or(0.0)
                     * order.quantity
-                    * quote_usd_rate(settings, &order.symbol)
+                    * quote_usd_rate(&settings, &order.symbol)
             };
             pending_exposure += reference_notional * increase_quantity / order.quantity
                 * scheduled_stop_headroom_multiplier(&order.order_type, order.strategy.as_deref());
@@ -6478,12 +6962,22 @@ fn enabled_daily_strategy_count(settings: &Settings) -> usize {
         .max(1)
 }
 
-fn allocated_notional_for_candidate(settings: &Settings, strategy: &str, symbol: &str) -> f64 {
-    candidate_used_notional(settings, strategy, symbol)
-        + candidate_reserved_notional(settings, strategy, symbol)
+fn allocated_notional_for_candidate(
+    settings: &impl EntryDecisionSettings,
+    strategy: &str,
+    symbol: &str,
+) -> f64 {
+    let settings = settings.entry_settings();
+    candidate_used_notional(&settings, strategy, symbol)
+        + candidate_reserved_notional(&settings, strategy, symbol)
 }
 
-fn candidate_used_notional(settings: &Settings, strategy: &str, symbol: &str) -> f64 {
+fn candidate_used_notional(
+    settings: &impl EntryDecisionSettings,
+    strategy: &str,
+    symbol: &str,
+) -> f64 {
+    let settings = settings.entry_settings();
     let position = settings
         .strategy_positions
         .get(symbol)
@@ -6499,14 +6993,19 @@ fn candidate_used_notional(settings: &Settings, strategy: &str, symbol: &str) ->
         .map(|position| {
             position.quantity.abs()
                 * position.average_entry_price.max(0.0)
-                * quote_usd_rate(settings, symbol)
+                * quote_usd_rate(&settings, symbol)
                 * scheduled_stop_headroom_multiplier(&position.entry_order_type, Some(strategy))
         })
         .unwrap_or(0.0);
     open
 }
 
-fn candidate_reserved_notional(settings: &Settings, strategy: &str, symbol: &str) -> f64 {
+fn candidate_reserved_notional(
+    settings: &impl EntryDecisionSettings,
+    strategy: &str,
+    symbol: &str,
+) -> f64 {
+    let settings = settings.entry_settings();
     settings
         .orders
         .iter()
@@ -6529,7 +7028,7 @@ fn candidate_reserved_notional(settings: &Settings, strategy: &str, symbol: &str
             } else {
                 order.average_price.unwrap_or(0.0)
                     * order.quantity
-                    * quote_usd_rate(settings, symbol)
+                    * quote_usd_rate(&settings, symbol)
             };
             reference
                 * remaining_fraction
@@ -6621,8 +7120,9 @@ fn daily_strategy_position_limit(settings: &Settings) -> usize {
         .max(1)
 }
 
-fn quote_usd_rate(settings: &Settings, symbol: &str) -> f64 {
-    quote_usd_rate_for_map(&settings.usd_rates, symbol)
+fn quote_usd_rate(settings: &impl EntryDecisionSettings, symbol: &str) -> f64 {
+    let settings = settings.entry_settings();
+    quote_usd_rate_for_map(settings.usd_rates, symbol)
 }
 
 fn quote_usd_rate_for_map(rates: &BTreeMap<String, f64>, symbol: &str) -> f64 {
@@ -6658,8 +7158,11 @@ async fn refresh_usd_rates(state: &AutoTraderState) -> Result<(), (StatusCode, S
     parsed.insert("USD".into(), 1.0);
     {
         let mut settings = state.settings.lock().await;
-        settings.usd_rates = parsed;
-        settings.used_notional_today = allocated_notional(&settings);
+        if settings.usd_rates != parsed {
+            settings.usd_rates = parsed;
+            settings.advance_entry_decision_revision();
+            settings.used_notional_today = allocated_notional(&settings);
+        }
     }
     request_settings_persist(state)
 }

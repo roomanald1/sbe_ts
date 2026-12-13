@@ -203,18 +203,22 @@ async fn apply_learning_snapshot_inner(
         .collect::<Vec<_>>();
     let mut settings = state.settings.lock().await;
     let mut changed = false;
+    let mut decision_inputs_changed = false;
     changed |= sync_registered_profile_ids(&mut settings, snapshot.registered_profile_ids);
     if settings.learned_scout_parameter_variants != snapshot.scout_parameter_variants {
         settings.learned_scout_parameter_variants = snapshot.scout_parameter_variants;
         changed = true;
+        decision_inputs_changed = true;
     }
     if settings.learned_exit_protection_policies != exit_protection_policies {
         settings.learned_exit_protection_policies = exit_protection_policies;
         changed = true;
+        decision_inputs_changed = true;
     }
     if settings.learned_structure_policies != structure_policies {
         settings.learned_structure_policies = structure_policies;
         changed = true;
+        decision_inputs_changed = true;
     }
     if settings.learned_exit_policy_assessments != exit_policy_assessments {
         settings.learned_exit_policy_assessments = exit_policy_assessments;
@@ -228,6 +232,7 @@ async fn apply_learning_snapshot_inner(
         if should_apply_learned_profile_snapshot(settings.learned_profiles.get(&key), &profile) {
             settings.learned_profiles.insert(key, profile);
             changed = true;
+            decision_inputs_changed = true;
         }
     }
     let multipliers = preserve_paused_strategy_multipliers(
@@ -237,35 +242,46 @@ async fn apply_learning_snapshot_inner(
     if settings.learned_strategy_size_multipliers != multipliers {
         settings.learned_strategy_size_multipliers = multipliers;
         changed = true;
+        decision_inputs_changed = true;
     }
     if settings.recent_profile_context_returns != snapshot.recent_profile_context_returns {
         settings.recent_profile_context_returns = snapshot.recent_profile_context_returns;
         changed = true;
+        decision_inputs_changed = true;
     }
     if settings.contextual_stop_loss_percents != snapshot.contextual_stop_loss_percents {
         settings.contextual_stop_loss_percents = snapshot.contextual_stop_loss_percents;
         changed = true;
+        decision_inputs_changed = true;
     }
     if settings.learned_context_stats != snapshot.context_learning {
         settings.learned_context_stats = snapshot.context_learning;
         changed = true;
+        decision_inputs_changed = true;
     }
     if settings.learned_context_thresholds != snapshot.context_thresholds {
         settings.learned_context_thresholds = snapshot.context_thresholds;
         changed = true;
+        decision_inputs_changed = true;
     }
     if settings.learned_walk_forward_evidence != snapshot.walk_forward_evidence {
         settings.learned_walk_forward_evidence = snapshot.walk_forward_evidence;
         changed = true;
+        decision_inputs_changed = true;
     }
     if settings.learned_execution_stats != snapshot.execution_learning {
         settings.learned_execution_stats = snapshot.execution_learning;
         changed = true;
+        decision_inputs_changed = true;
     }
-    drop(settings);
-    *state.latest_missed_opportunity_bands.lock().await = Arc::new(bands);
+    if decision_inputs_changed {
+        settings.advance_entry_decision_revision();
+    }
+    // Publish both decision and persistence generations while the mutated
+    // Settings value is still locked. Otherwise a reservation could observe
+    // new Learning inputs with the pre-update generation and submit a stale
+    // prepared plan in the interval before this request.
     if changed && !test_only_synthetic_walk_forward {
-        notify_live_profile_updates(state);
         if let Err(error) = request_settings_persist(state) {
             crate::service_log!(
                 "WARN",
@@ -273,6 +289,11 @@ async fn apply_learning_snapshot_inner(
                 error.1
             );
         }
+    }
+    drop(settings);
+    *state.latest_missed_opportunity_bands.lock().await = Arc::new(bands);
+    if changed && !test_only_synthetic_walk_forward {
+        notify_live_profile_updates(state);
     }
 }
 

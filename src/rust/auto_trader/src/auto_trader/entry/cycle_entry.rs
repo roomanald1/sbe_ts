@@ -647,9 +647,8 @@ async fn attach_strategy_walk_forward_evidence(
 ) {
     let settings = state.settings.lock().await;
     let mut evidence_by_profile = settings.learned_walk_forward_evidence.clone();
-    evidence_by_profile.retain(|_, evidence| {
-        authorize_synthetic_walk_forward_for_test(&settings, evidence)
-    });
+    evidence_by_profile
+        .retain(|_, evidence| authorize_synthetic_walk_forward_for_test(&settings, evidence));
     drop(settings);
     for signal in signals {
         if !signal_is_fresh(signal, now) || live_worker_pre_evaluated(signal) {
@@ -696,27 +695,25 @@ async fn attach_strategy_walk_forward_evidence(
                                 .and_then(serde_json::Value::as_u64)
                         && lineage.market_regime.as_deref() == Some(regime)
                         && lineage.direction.as_deref() == Some(direction)
-                        && lineage.horizon_scope.as_deref()
-                            == Some("strategy_exit_unconditioned")
+                        && lineage.horizon_scope.as_deref() == Some("strategy_exit_unconditioned")
                         && lineage.horizon_seconds.is_none()
                 })
             })
-            .or_else(|| evidence_by_profile
-            .get(&format!(
-                "{profile_id}|regime:{}",
-                regime
-            ))
             .or_else(|| {
-                evidence_by_profile.get(&format!(
-                    "{profile_symbol}|{}|regime:{}",
-                    strategy.as_str(),
-                    regime
-                ))
-            })
-            .or_else(|| evidence_by_profile.get(&profile_id))
-            .or_else(|| {
-                evidence_by_profile.get(&format!("{profile_symbol}|{}", strategy.as_str()))
-            }));
+                evidence_by_profile
+                    .get(&format!("{profile_id}|regime:{}", regime))
+                    .or_else(|| {
+                        evidence_by_profile.get(&format!(
+                            "{profile_symbol}|{}|regime:{}",
+                            strategy.as_str(),
+                            regime
+                        ))
+                    })
+                    .or_else(|| evidence_by_profile.get(&profile_id))
+                    .or_else(|| {
+                        evidence_by_profile.get(&format!("{profile_symbol}|{}", strategy.as_str()))
+                    })
+            });
         let Some(evidence) = evidence else {
             continue;
         };
@@ -1421,7 +1418,10 @@ async fn run_cycle_inner(
     {
         let mut settings = state.settings.lock().await;
         settings.last_risk_note.clear();
-        settings.risk_limited_sizing = false;
+        if settings.risk_limited_sizing {
+            settings.risk_limited_sizing = false;
+            settings.advance_entry_decision_revision();
+        }
     }
     *state.latest_missed_opportunity_bands.lock().await =
         Arc::clone(&dashboard.missed_opportunity_bands);
