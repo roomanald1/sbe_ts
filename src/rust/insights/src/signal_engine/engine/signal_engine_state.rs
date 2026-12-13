@@ -620,6 +620,7 @@ impl SignalEngine {
                         .get_mut(&reference.detector_version)
                         .filter(|identity| {
                             identity.detector_occurrence_id == reference.detector_occurrence_id
+                                && identity.producer_opportunity.is_none()
                         })
                     {
                         identity.canonical_opportunity_disposition = disposition.clone();
@@ -963,9 +964,8 @@ impl SignalEngine {
                 && fakey_developing
                 && episode.is_some()
             {
-                if let Some(identity) = self.structure_occurrence_identities.get(detector) {
-                    set_projection_identity(identity_fields, identity);
-                }
+                // Keep producer membership durably, but do not publish an
+                // actionable canonical ID on a no-match Developing projection.
             } else if result == "no_match" {
                 self.structure_occurrence_identities.remove(detector);
                 self.structure_occurrence_armed.insert(detector.clone());
@@ -1045,10 +1045,11 @@ impl SignalEngine {
                     == CanonicalOpportunityDisposition::Associated
                 {
                     for projection in continuations.iter_mut().filter(|projection| {
-                        episode
-                            .projection_occurrences
-                            .iter()
-                            .any(|(detector, _)| detector == &projection.detector_id)
+                        projection.result == "match"
+                            && episode
+                                .projection_occurrences
+                                .iter()
+                                .any(|(detector, _)| detector == &projection.detector_id)
                     }) {
                         if let Some(identity) = self
                             .structure_occurrence_identities
@@ -4025,11 +4026,19 @@ mod live_bar_tests {
                 .atr_at_breakout
                 .is_some_and(|atr| atr > 0.0)
         );
+        assert!(breakout_pullback.opportunity_cluster_id.is_none());
+        let independent_occurrence = engine
+            .structure_occurrence_identities
+            .get("CONT-BP:v1")
+            .expect("unsupported cross-detector association retains its independent occurrence");
         assert!(
-            breakout_pullback
-                .opportunity_cluster_id
-                .as_deref()
-                .is_some_and(|cluster| cluster.starts_with("op1-") && cluster.len() == 36)
+            independent_occurrence
+                .detector_occurrence_id
+                .starts_with("op1-")
+        );
+        assert_eq!(
+            independent_occurrence.canonical_opportunity_disposition,
+            CanonicalOpportunityDisposition::MissingProducerAssociation
         );
         assert_eq!(breakout_pullback.catalogue_id.as_deref(), Some("CONT-BP"));
         assert_eq!(
@@ -4108,11 +4117,16 @@ mod live_bar_tests {
                     .unwrap();
                 assert_eq!(inside_bar.result, "match");
                 assert_eq!(inside_bar.breakout_at_ms, Some(close_time_ms));
+                assert!(inside_bar.opportunity_cluster_id.is_some());
                 assert_eq!(
                     inside_bar.opportunity_cluster_id,
-                    fakey.opportunity_cluster_id
+                    engine
+                        .structure_occurrence_identities
+                        .get("CONT-FAKEY:v1")
+                        .map(|identity| identity.opportunity_cluster_id.clone())
                 );
-                canonical_root = fakey.opportunity_cluster_id.clone();
+                assert!(fakey.opportunity_cluster_id.is_none());
+                canonical_root = inside_bar.opportunity_cluster_id.clone();
                 let ib_identity = engine
                     .structure_occurrence_identities
                     .get("CONT-IB:v1")
@@ -4304,8 +4318,8 @@ mod live_bar_tests {
             .unwrap();
         assert_eq!(ib.result, "match");
         assert_eq!(fakey.lifecycle_state.as_deref(), Some("developing"));
-        assert_eq!(ib.opportunity_cluster_id, fakey.opportunity_cluster_id);
-        assert!(fakey.opportunity_cluster_id.is_some());
+        assert!(ib.opportunity_cluster_id.is_some());
+        assert!(fakey.opportunity_cluster_id.is_none());
 
         let confirmed = confirmed_projection.expect("later bar rollover confirms FAKEY");
         let later = confirmed
@@ -4313,7 +4327,7 @@ mod live_bar_tests {
             .find(|p| p.detector_id == "CONT-FAKEY:v1")
             .unwrap();
         assert_eq!(later.result, "match");
-        assert_eq!(later.opportunity_cluster_id, fakey.opportunity_cluster_id);
+        assert_eq!(later.opportunity_cluster_id, ib.opportunity_cluster_id);
         assert_eq!(later.retest_at_ms, Some(239_999));
     }
 

@@ -46,22 +46,32 @@ async fn barrier_order_loop(store: Arc<PositionStore>) {
         if barriers.is_empty() {
             continue;
         }
-        let marks = store.execution_market_marks_snapshot();
+        let live_marks = store.execution_market_marks_snapshot();
+        let source_backed_marks = store.source_backed_execution_market_marks_snapshot();
         let Ok(now) = store.now_ms() else {
             continue;
         };
         for barrier in barriers {
-            let Some(mark) = marks.get(&barrier.symbol) else {
+            let source_bound_adjustment = barrier_requires_source_backed_mark(&barrier);
+            let mark = if source_bound_adjustment {
+                source_backed_marks.get(&barrier.symbol)
+            } else {
+                live_marks.get(&barrier.symbol)
+            };
+            let Some(mark) = mark else {
                 continue;
             };
+            let live_mark = live_marks.get(&barrier.symbol).unwrap_or(mark);
             if barrier
                 .retry_after
                 .is_some_and(|retry_after| now < retry_after)
                 || now.saturating_sub(mark.updated_at_ms) > 5_000
+                || now.saturating_sub(live_mark.updated_at_ms) > 5_000
+                || live_mark.updated_at_ms < mark.updated_at_ms
             {
                 continue;
             }
-            let current = executable_barrier_price(&barrier.side, mark);
+            let current = executable_barrier_price(&barrier.side, live_mark);
             let Some(current) = current.filter(|price| price.is_finite() && *price > 0.0) else {
                 continue;
             };
@@ -105,10 +115,16 @@ async fn barrier_order_loop(store: Arc<PositionStore>) {
                     }
                 }
             }
-            let triggered = match effective_barrier.trigger_direction {
-                BarrierDirection::Above => current >= effective_barrier.trigger_price,
-                BarrierDirection::Below => current <= effective_barrier.trigger_price,
-            };
+            let triggered = barrier_price_reached(
+                &effective_barrier,
+                effective_barrier.trigger_price,
+                live_mark,
+            ) && (!source_bound_adjustment
+                || barrier_price_reached(
+                    &effective_barrier,
+                    effective_barrier.trigger_price,
+                    mark,
+                ));
             if !triggered {
                 continue;
             }
@@ -127,17 +143,39 @@ async fn barrier_order_loop(store: Arc<PositionStore>) {
                 // authoritative current ledger value while holding the same
                 // mutex used by the adjustment route and matcher.
                 let current_barrier = &ledger.barrier_orders[index];
-                let Some(current_mark) = store.execution_market_mark(&barrier.symbol) else {
+                let current_mark = if barrier_requires_source_backed_mark(&current_barrier) {
+                    store.source_backed_execution_market_mark(&barrier.symbol)
+                } else {
+                    store.execution_market_mark(&barrier.symbol)
+                };
+                let Some(current_mark) = current_mark else {
                     continue;
                 };
                 if !same_mark_observation(mark, &current_mark) {
                     continue;
                 }
                 let current_threshold = supported_trigger_price(current_barrier, &current_mark);
-                let current_threshold_reached = match &current_barrier.trigger_direction {
-                    BarrierDirection::Above => current >= current_threshold,
-                    BarrierDirection::Below => current <= current_threshold,
+                let latest_live_mark = if barrier_requires_source_backed_mark(current_barrier) {
+                    let Some(live_mark) = store.execution_market_mark(&barrier.symbol) else {
+                        continue;
+                    };
+                    if now.saturating_sub(live_mark.updated_at_ms) > 5_000
+                        || live_mark.updated_at_ms < current_mark.updated_at_ms
+                    {
+                        continue;
+                    }
+                    live_mark
+                } else {
+                    current_mark.clone()
                 };
+                let current_threshold_reached =
+                    barrier_price_reached(current_barrier, current_threshold, &latest_live_mark)
+                        && (!barrier_requires_source_backed_mark(current_barrier)
+                            || barrier_price_reached(
+                                current_barrier,
+                                current_threshold,
+                                &current_mark,
+                            ));
                 if !current_threshold_reached {
                     continue;
                 }
@@ -295,10 +333,31 @@ fn same_mark_observation(left: &MarketMark, right: &MarketMark) -> bool {
         && left.ask == right.ask
 }
 
+fn barrier_requires_source_backed_mark(barrier: &BarrierOrder) -> bool {
+    barrier.trigger_adjustments.iter().any(|adjustment| {
+        adjustment.observed_source_epoch.is_some()
+            || adjustment.observed_source_cursor.is_some()
+            || adjustment.observed_source_record_id.is_some()
+            || adjustment.observed_source_timestamp_ms.is_some()
+    })
+}
+
 fn executable_barrier_price(side: &TradeSide, mark: &MarketMark) -> Option<f64> {
     match side {
         TradeSide::Buy => mark.ask,
         TradeSide::Sell => mark.bid,
+    }
+}
+
+fn barrier_price_reached(barrier: &BarrierOrder, trigger_price: f64, mark: &MarketMark) -> bool {
+    let Some(current) = executable_barrier_price(&barrier.side, mark)
+        .filter(|price| price.is_finite() && *price > 0.0)
+    else {
+        return false;
+    };
+    match barrier.trigger_direction {
+        BarrierDirection::Above => current >= trigger_price,
+        BarrierDirection::Below => current <= trigger_price,
     }
 }
 
@@ -412,6 +471,38 @@ mod barrier_lineage_tests {
     }
 
     #[test]
+    fn competing_adjustment_keeps_prior_protection_until_its_cursor_arrives() {
+        let mut barrier = barrier(adjustment("e1", 12, 100));
+        barrier.trigger_adjustments.push(
+            serde_json::from_value({
+                let mut next = adjustment("e1", 14, 102);
+                next["request_id"] = serde_json::json!("r-next");
+                next["expected_trigger_price"] = serde_json::json!(95.0);
+                next["new_trigger_price"] = serde_json::json!(96.0);
+                next
+            })
+            .unwrap(),
+        );
+        barrier.trigger_price = 96.0;
+
+        let mut before_next_adjustment = mark("e1", 13, 103);
+        before_next_adjustment.bid = Some(94.0);
+        let supported = supported_trigger_price(&barrier, &before_next_adjustment);
+        assert_eq!(supported, 95.0);
+        assert!(barrier_price_reached(
+            &barrier,
+            supported,
+            &before_next_adjustment
+        ));
+
+        let mut next_adjustment_arrived = mark("e1", 14, 104);
+        next_adjustment_arrived.bid = Some(94.0);
+        let supported = supported_trigger_price(&barrier, &next_adjustment_arrived);
+        assert_eq!(supported, 96.0);
+        assert!(barrier_price_reached(&barrier, supported, &next_adjustment_arrived));
+    }
+
+    #[test]
     fn claim_snapshot_comparison_rejects_changed_mark_identity_time_or_price() {
         let snapshot = mark("e1", 12, 100);
         assert!(same_mark_observation(&snapshot, &mark("e1", 12, 100)));
@@ -457,7 +548,13 @@ mod barrier_lineage_tests {
     #[test]
     fn streamed_exits_select_the_executable_side_for_each_barrier() {
         let quote = mark("e1", 2, 100);
-        assert_eq!(executable_barrier_price(&TradeSide::Sell, &quote), Some(89.0));
-        assert_eq!(executable_barrier_price(&TradeSide::Buy, &quote), Some(90.0));
+        assert_eq!(
+            executable_barrier_price(&TradeSide::Sell, &quote),
+            Some(89.0)
+        );
+        assert_eq!(
+            executable_barrier_price(&TradeSide::Buy, &quote),
+            Some(90.0)
+        );
     }
 }

@@ -256,8 +256,10 @@ mod scout_plan_tests {
                     .query_row(
                         "SELECT COUNT(*) FROM scout_records WHERE collection='scout_instances'",
                         [],
-                        |row| row.get(0),
+                        |row| row.get::<_, i64>(0),
                     )
+                    .map(usize::try_from)
+                    .unwrap()
                     .unwrap();
                 let bytes_per_instance =
                     (db_bytes + wal_bytes) as f64 / instance_rows.max(1) as f64;
@@ -354,8 +356,10 @@ mod scout_plan_tests {
             .query_row(
                 "SELECT COUNT(*) FROM scout_records WHERE collection='scout_instances'",
                 [],
-                |row| row.get(0),
+                |row| row.get::<_, i64>(0),
             )
+            .map(usize::try_from)
+            .unwrap()
             .unwrap();
         assert_eq!(persisted_instance_rows, SCOUTS);
         let wal_checkpoint = db

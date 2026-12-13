@@ -187,6 +187,7 @@ mod account_snapshot_tests {
             realized_pnl_cache: StdMutex::new(None),
             market_marks: StdRwLock::new(HashMap::new()),
             execution_market_marks: StdRwLock::new(HashMap::new()),
+            source_backed_execution_market_marks: StdRwLock::new(HashMap::new()),
             market_mark_pollers: StdMutex::new(HashSet::new()),
             vwap_runs: Mutex::new(HashMap::new()),
             #[cfg(feature = "test-support")]

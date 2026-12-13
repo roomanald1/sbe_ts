@@ -3339,6 +3339,7 @@ mod financial_snapshot_tests {
             realized_pnl_cache: StdMutex::new(None),
             market_marks: StdRwLock::new(HashMap::new()),
             execution_market_marks: StdRwLock::new(HashMap::new()),
+            source_backed_execution_market_marks: StdRwLock::new(HashMap::new()),
             market_mark_pollers: StdMutex::new(HashSet::new()),
             vwap_runs: Mutex::new(HashMap::new()),
             #[cfg(feature = "test-support")]
@@ -4261,7 +4262,7 @@ mod financial_snapshot_tests {
             source_system: Some("paper_exchange.market_data_cache".into()),
             source_epoch: Some("mark-epoch".into()),
             source_cursor: Some(42),
-            source_record_id: Some("mark-record-42".into()),
+            source_record_id: Some("paper-book:v1:mark-epoch:BTC-USDT:42".into()),
             source_evidence_checked: true,
             source_evidence_verified: true,
         };
@@ -4754,7 +4755,7 @@ mod financial_snapshot_tests {
         assert_eq!(trade_position.executable_close_side.as_deref(), Some("bid"));
         assert_eq!(
             trade_position.mark_source_record_id.as_deref(),
-            Some("pex-mark:9")
+            Some("paper-book:v1:pex-epoch:BTC-USD:9")
         );
 
         let short_store = Arc::new(test_store());

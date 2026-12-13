@@ -1277,7 +1277,7 @@ impl MarketStructureModel {
     pub fn update_with_source_lineage(
         &mut self,
         candle: Candle,
-        source_records: Vec<SourceRecordIdentity>,
+        mut source_records: Vec<SourceRecordIdentity>,
         lineage_complete: bool,
     ) -> Availability {
         if !valid(&candle) {
@@ -1335,6 +1335,9 @@ impl MarketStructureModel {
                     .collect::<std::collections::BTreeSet<_>>()
                     .len()
                     == source_records.len();
+            if records_valid {
+                source_records.sort();
+            }
             self.source_lineage.push_back(CandleSourceLineage {
                 complete: lineage_complete && records_valid && !source_records.is_empty(),
                 records: if records_valid {
@@ -1343,7 +1346,9 @@ impl MarketStructureModel {
                     Vec::new()
                 },
             });
-            while self.source_lineage.len() > STRUCTURE_EPISODE_LINEAGE_CANDLES {
+            while self.source_lineage.len()
+                > self.config.max_bars.min(STRUCTURE_EPISODE_LINEAGE_CANDLES)
+            {
                 self.source_lineage.pop_front();
             }
             while self.bars.len() > self.config.max_bars {
@@ -3675,7 +3680,12 @@ impl MarketStructureModel {
                     breakout_at_ms: matched_geometry
                         .map(|matched| matched.breakout_at_ms)
                         .or_else(|| matched_h1h2.map(|matched| matched.signal_at_ms))
-                        .or_else(|| fakey.and_then(|matched| matched.breakout_at_ms)),
+                        .or_else(|| fakey.and_then(|matched| matched.breakout_at_ms))
+                        .or_else(|| {
+                            producer_episode
+                                .as_ref()
+                                .map(|episode| episode.created_at_ms)
+                        }),
                     retest_at_ms: matched_geometry
                         .map(|matched| matched.retest_at_ms)
                         .or_else(|| fakey.and_then(|matched| matched.retest_at_ms)),
@@ -7125,6 +7135,33 @@ mod tests {
         assert_eq!(
             continuation_at(&snapshot, "CONT-FAKEY:v1").lifecycle_state,
             Some(FakeyLifecycle::Developing)
+        );
+
+        // A second instrument can make the same geometric transition in the
+        // same evaluation timestamp. Similarity/time do not merge it: distinct
+        // producer source lineage yields a distinct causal episode.
+        let mut independent = MarketStructureModel::new(Config::default());
+        for (index, candle) in candles.into_iter().enumerate() {
+            independent.update_with_source_lineage(
+                candle,
+                vec![SourceRecordIdentity {
+                    producer_namespace: "feed.okx.trade:ETH-USDT".into(),
+                    source_epoch: "session-17".into(),
+                    record_id: format!("trade-{index}"),
+                }],
+                true,
+            );
+        }
+        let independent_episode = continuation_at(
+            &independent.snapshot_at(candles[2].close_time_ms),
+            "CONT-IB:v1",
+        )
+        .producer_episode
+        .clone()
+        .expect("independent same-time lifecycle remains eligible as its own episode");
+        assert_ne!(
+            episode.causal_episode_id,
+            independent_episode.causal_episode_id
         );
 
         let replay =

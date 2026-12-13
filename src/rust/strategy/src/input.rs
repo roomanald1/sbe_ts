@@ -430,11 +430,7 @@ fn source_structure_attribution(
             != Some(crate::structure_catalogue::StructureCatalogueCapability::Supported)
         || crate::structure_catalogue::structure_catalogue_variant_for_detector(detector_version)
             .is_some_and(|canonical| canonical != variant_id)
-        || opportunity_cluster_id.len() != 36
-        || !opportunity_cluster_id.starts_with("op1-")
-        || !opportunity_cluster_id[4..]
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        || !StructureAttribution::is_valid_opportunity_cluster_id(opportunity_cluster_id)
         || variant_id.trim().is_empty()
         || variant_id.len() > 128
         || context.timeframe.as_deref().is_none_or(str::is_empty)
@@ -1749,6 +1745,23 @@ mod structure_projection_contract_tests {
         assert_eq!(context.expiry_at_ms, Some(480_000));
         assert_eq!(context.atr_at_structure, None);
         assert_eq!(context.retest_tolerance_atr, None);
+    }
+
+    #[test]
+    fn confirmed_fakey_consumes_exact_producer_owned_canonical_root() {
+        let mut projection = fakey_projection();
+        let causal_id = format!("inside-bar-attempt:v1:{}", "b".repeat(64));
+        projection.opportunity_cluster_id = Some(format!(
+            "producer-opportunity:v1:14:feed.okx.trade:10:session-17:{}:{causal_id}",
+            causal_id.len()
+        ));
+        let attribution = projection
+            .source_attribution(Some("trend"), Some(60))
+            .expect("confirmed FAKEY must preserve the exact producer-issued canonical root");
+        assert_eq!(
+            attribution.opportunity_cluster_id,
+            projection.opportunity_cluster_id.unwrap()
+        );
     }
 
     #[test]

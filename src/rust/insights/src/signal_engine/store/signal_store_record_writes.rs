@@ -765,10 +765,12 @@ mod scout_path_persistence_tests {
             capture_complete: true,
         };
 
-        assert!(store
-            .persist_scout_path_samples(vec![malformed])
-            .await
-            .is_err());
+        assert!(
+            store
+                .persist_scout_path_samples(vec![malformed])
+                .await
+                .is_err()
+        );
         let (samples, _, capture_complete, _, _, _) = store
             .register_scout_path(
                 "identity-check".into(),
@@ -829,10 +831,12 @@ mod scout_path_persistence_tests {
             .unwrap();
         let mut conflicting = sample;
         conflicting.bid = 99.8;
-        assert!(store
-            .persist_scout_path_samples(vec![conflicting])
-            .await
-            .is_err());
+        assert!(
+            store
+                .persist_scout_path_samples(vec![conflicting])
+                .await
+                .is_err()
+        );
         let (_, _, capture_complete, _, _, _) = store
             .register_scout_path(
                 "duplicate-check".into(),
@@ -1014,10 +1018,12 @@ mod structure_identity_checkpoint_tests {
             decision_quality_cache: Arc::new(Mutex::new(None)),
             calibration_records_cache: Arc::new(Mutex::new(None)),
         };
-        assert!(store
-            .persist_structure_identity_checkpoint(&checkpoint())
-            .await
-            .is_err());
+        assert!(
+            store
+                .persist_structure_identity_checkpoint(&checkpoint())
+                .await
+                .is_err()
+        );
     }
 
     #[tokio::test]
@@ -1086,21 +1092,78 @@ mod structure_identity_checkpoint_tests {
         let store = test_store(path.clone());
         let mut model = MarketStructureModel::new(Config::default());
         let mut latest_candle = None;
+        let mut expected_inside_bar_episode = None;
         for cursor in 1..=65_u64 {
             let phase = (cursor % 19) as f64;
             let open = 100.0 + phase * 0.1;
-            let candle = Candle {
-                open_time_ms: (cursor - 1) * 60_000,
-                close_time_ms: cursor * 60_000 - 1,
-                open,
-                high: open + 1.0,
-                low: open - 1.0,
-                close: open + if cursor % 2 == 0 { 0.2 } else { -0.2 },
-                volume: 10.0 + phase,
-                signed_flow: Some(if cursor % 2 == 0 { 0.3 } else { -0.3 }),
-                closed: true,
+            let candle = match cursor {
+                62 => Candle {
+                    open_time_ms: (cursor - 1) * 60_000,
+                    close_time_ms: cursor * 60_000 - 1,
+                    open: 95.0,
+                    high: 100.0,
+                    low: 90.0,
+                    close: 95.0,
+                    volume: 10.0,
+                    signed_flow: None,
+                    closed: true,
+                },
+                63 => Candle {
+                    open_time_ms: (cursor - 1) * 60_000,
+                    close_time_ms: cursor * 60_000 - 1,
+                    open: 95.0,
+                    high: 98.0,
+                    low: 92.0,
+                    close: 96.0,
+                    volume: 10.0,
+                    signed_flow: None,
+                    closed: true,
+                },
+                64 => Candle {
+                    open_time_ms: (cursor - 1) * 60_000,
+                    close_time_ms: cursor * 60_000 - 1,
+                    open: 97.0,
+                    high: 102.0,
+                    low: 94.0,
+                    close: 101.0,
+                    volume: 10.0,
+                    signed_flow: None,
+                    closed: true,
+                },
+                _ => Candle {
+                    open_time_ms: (cursor - 1) * 60_000,
+                    close_time_ms: cursor * 60_000 - 1,
+                    open,
+                    high: open + 1.0,
+                    low: open - 1.0,
+                    close: open + if cursor % 2 == 0 { 0.2 } else { -0.2 },
+                    volume: 10.0 + phase,
+                    signed_flow: Some(if cursor % 2 == 0 { 0.3 } else { -0.3 }),
+                    closed: true,
+                },
             };
-            model.update(candle);
+            if (62..=64).contains(&cursor) {
+                model.update_with_source_lineage(
+                    candle,
+                    vec![SourceRecordIdentity {
+                        producer_namespace: "feed.okx.trade".into(),
+                        source_epoch: "storage-restart-1".into(),
+                        record_id: format!("trade-episode-{cursor}"),
+                    }],
+                    true,
+                );
+            } else {
+                model.update(candle);
+            }
+            if cursor == 64 {
+                expected_inside_bar_episode = model
+                    .snapshot_at(candle.close_time_ms)
+                    .continuations
+                    .into_iter()
+                    .find(|assessment| assessment.detector_id == "CONT-IB:v1")
+                    .and_then(|assessment| assessment.producer_episode);
+                assert!(expected_inside_bar_episode.is_some());
+            }
             latest_candle = Some(candle);
             let identity = StructureIdentityCheckpoint {
                 version: 1,
@@ -1187,10 +1250,12 @@ mod structure_identity_checkpoint_tests {
         assert_eq!(restored.candles[0].symbol, "BTC-USDT");
         assert!(restored.candles[0].source_lineage_complete);
         assert_eq!(restored.candles[0].source_records.len(), 64);
-        assert!(restored.candles[0]
-            .source_records
-            .iter()
-            .all(SourceRecordIdentity::is_valid));
+        assert!(
+            restored.candles[0]
+                .source_records
+                .iter()
+                .all(SourceRecordIdentity::is_valid)
+        );
         assert_eq!(
             restored.model.as_ref().unwrap().close_time_ms,
             64 * 60_000 - 1
@@ -1203,5 +1268,13 @@ mod structure_identity_checkpoint_tests {
             restarted.structure_model.snapshot_at(close_time_ms),
             model.snapshot_at(close_time_ms)
         );
+        let restored_episode = restarted
+            .structure_model
+            .snapshot_at(64 * 60_000 - 1)
+            .continuations
+            .into_iter()
+            .find(|assessment| assessment.detector_id == "CONT-IB:v1")
+            .and_then(|assessment| assessment.producer_episode);
+        assert_eq!(restored_episode, expected_inside_bar_episode);
     }
 }

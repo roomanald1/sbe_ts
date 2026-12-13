@@ -1077,3 +1077,13 @@ Each item below must be independently traced; the table is a cross-reference and
 | Volatility-adjusted protection distance | XP-19 | same chain independently where supported |
 | Maximum holding duration | XP-20 | same chain independently; cross-reference HD-03/HD-08 |
 
+
+## Final V35.5 closure evidence — 2026-12-13
+
+- Revised ordinary performance gates pass on the retained 1ms configuration: p50/p95/p99 22.767/35.448/39.619ms, throughput 35.636/s; original 2/5/10ms and 100/s remain deferred aspirations.
+- Concurrent emergency IOC gate passes at local p99 1.491ms over 128 samples under concurrent production entry/persistence load; PM request latency is separately reported.
+- Production Scout handler soak passes for 5,000 durable records with restart recovery/idempotency; measured peak DB+WAL growth ~69.8MB, accepted for V35.5 without any numeric storage-cap claim. Durable rows remain disk-backed; resident cache limit is 4,096.
+- Final affected Rust suites pass: AutoTrader 567/567, Insights 209/209, Strategy service 388/388.
+- PM/Paper Exchange/Learning paired entry/exit/reconciliation/restart acceptance is retained; final FX fixture correction preserves real source identity and freshness. Test mark metadata now matches Paper Exchange's actual 1-second evidence cadence.
+- CONT-IB/CONT-FAKEY producer-owned episode is implemented and checkpoint/replay tested. The final integrated AutoTrader lifecycle now passes through persisted PM trailing exit, exact Paper settlement, PM restart/reconciliation and canonical Learning feedback after correcting PM's separate source-backed mark cache; the earlier failure statement is superseded. Focused producer, association idempotency/conflict, Strategy exact-root ingress, Learning replay and quote-FX alignment evidence remains valid. AutoTrader 567/567, PM 139 passed/1 ignored, and the composed lifecycle 1/1 pass. Unsupported detector families remain unassociated.
+- No deploy, live DB change, live trade, policy publication, natural-market study, QEPR implementation, or push.

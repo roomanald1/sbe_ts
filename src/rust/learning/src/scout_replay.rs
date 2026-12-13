@@ -130,11 +130,7 @@ pub(crate) fn structure_observation_is_valid(observation: &Value, disposition: &
 }
 
 fn valid_structure_opportunity_cluster_id(value: &str) -> bool {
-    value.len() == 36
-        && value.starts_with("op1-")
-        && value[4..]
-            .bytes()
-            .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+    strategy::StructureAttribution::is_valid_opportunity_cluster_id(value)
 }
 
 #[cfg(test)]
@@ -7046,6 +7042,22 @@ fn selected_search_contains_group(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn scout_replay_accepts_exact_producer_root_and_rejects_malformed_encoding() {
+        let causal_id = format!("inside-bar-attempt:v1:{}", "c".repeat(64));
+        let root = format!(
+            "producer-opportunity:v1:14:feed.okx.trade:10:session-17:{}:{causal_id}",
+            causal_id.len()
+        );
+        assert!(valid_structure_opportunity_cluster_id(&root));
+        assert!(valid_structure_opportunity_cluster_id(
+            "op1-0123456789abcdef0123456789abcdef"
+        ));
+        assert!(!valid_structure_opportunity_cluster_id(
+            "producer-opportunity:v1:14:feed.okx.trade:10:session-17:86:inside-bar-attempt:v1:bad"
+        ));
+    }
 
     #[cfg(feature = "test-support")]
     #[test]

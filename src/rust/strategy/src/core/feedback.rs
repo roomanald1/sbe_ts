@@ -1762,6 +1762,59 @@ impl StructurePolicyIdentity {
 impl StructureAttribution {
     pub const SCHEMA_VERSION: &'static str = "structure_attribution:v1";
 
+    /// Validate either a legacy detector occurrence ID or the exact
+    /// length-delimited producer-owned canonical root emitted by Insights.
+    /// The producer root is preserved verbatim; it is not reduced to an alias.
+    pub fn is_valid_opportunity_cluster_id(value: &str) -> bool {
+        if value.len() > 256 {
+            return false;
+        }
+        fn valid_component(value: &str) -> bool {
+            !value.is_empty()
+                && value.len() <= 128
+                && value.is_ascii()
+                && value.bytes().all(|byte| byte.is_ascii_graphic())
+        }
+
+        if value.len() == 36
+            && value.starts_with("op1-")
+            && value[4..]
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return true;
+        }
+
+        let Some(mut remaining) = value.strip_prefix("producer-opportunity:v1:") else {
+            return false;
+        };
+        for index in 0..3 {
+            let Some((encoded_length, after_length)) = remaining.split_once(':') else {
+                return false;
+            };
+            let Ok(length) = encoded_length.parse::<usize>() else {
+                return false;
+            };
+            if length == 0 || length > 128 || encoded_length != length.to_string() {
+                return false;
+            }
+            let Some(component) = after_length.get(..length) else {
+                return false;
+            };
+            if !valid_component(component) {
+                return false;
+            }
+            remaining = &after_length[length..];
+            if index < 2 {
+                let Some(after_separator) = remaining.strip_prefix(':') else {
+                    return false;
+                };
+                remaining = after_separator;
+            }
+        }
+        remaining.is_empty()
+    }
+
     /// Hashes the bounded numeric detector parameters using canonical
     /// BTreeMap JSON encoding, shared by producers and ingress validation.
     pub fn parameters_sha256_for(parameters: &BTreeMap<String, f64>) -> String {
@@ -1957,10 +2010,14 @@ impl StructureAttribution {
                 self.detector_id.as_str(),
                 self.detector_version.as_str(),
                 self.variant_id.as_str(),
-                self.opportunity_cluster_id.as_str(),
             ]
             .into_iter()
             .all(nonempty)
+            // Persisted detector-specific attributions historically accepted
+            // bounded opaque occurrence IDs. Keep that contract unchanged;
+            // the stricter producer-root validator is applied at live
+            // producer-projection ingress instead.
+            && nonempty(&self.opportunity_cluster_id)
             && self.parameters_sha256.starts_with("sha256:")
             && self.parameters_sha256.len() == 71
             && self.parameters_sha256[7..]
@@ -2038,6 +2095,42 @@ impl StructurePolicyReference {
 #[cfg(test)]
 mod structure_attribution_tests {
     use super::*;
+
+    #[test]
+    fn accepts_exact_producer_owned_root_without_aliasing_and_rejects_malformed_roots() {
+        let causal_id = format!("inside-bar-attempt:v1:{}", "a".repeat(64));
+        let root = format!(
+            "producer-opportunity:v1:14:feed.okx.trade:10:session-17:{}:{causal_id}",
+            causal_id.len()
+        );
+        assert!(StructureAttribution::is_valid_opportunity_cluster_id(
+            "op1-0123456789abcdef0123456789abcdef"
+        ));
+        assert!(StructureAttribution::is_valid_opportunity_cluster_id(&root));
+
+        let mut attributed = attribution();
+        attributed.opportunity_cluster_id = root.clone();
+        assert!(attributed.is_valid());
+        assert_eq!(attributed.opportunity_cluster_id, root);
+
+        assert!(!StructureAttribution::is_valid_opportunity_cluster_id(
+            "producer-opportunity:v1:014:feed.okx.trade:10:session-17:86:inside-bar-attempt:v1:root"
+        ));
+        assert!(!StructureAttribution::is_valid_opportunity_cluster_id(
+            "producer-opportunity:v1:14:feed.okx.trade:10:session-17:86:inside-bar-attempt:v1:root:extra"
+        ));
+        assert!(!StructureAttribution::is_valid_opportunity_cluster_id(
+            "producer-opportunity:v1:4:feed space:10:session-17:86:inside-bar-attempt:v1:root"
+        ));
+        let oversized_causal_id = format!("episode:{}", "d".repeat(128));
+        let oversized_root = format!(
+            "producer-opportunity:v1:14:feed.okx.trade:10:session-17:{}:{oversized_causal_id}",
+            oversized_causal_id.len()
+        );
+        assert!(!StructureAttribution::is_valid_opportunity_cluster_id(
+            &oversized_root
+        ));
+    }
 
     fn attribution() -> StructureAttribution {
         let parameters = BTreeMap::from([("penetration_atr".into(), 0.1)]);

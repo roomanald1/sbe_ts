@@ -2343,7 +2343,7 @@ async fn benchmark_emergency_ioc_exit_under_entry_and_persistence_load(
     );
     let entry_symbols = strategy::autotrader_allowed_symbols()
         .into_iter()
-        .filter(|symbol| symbol != "BTC-USDT")
+        .filter(|symbol| **symbol != "BTC-USDT")
         .collect::<Vec<_>>();
     assert!(
         entry_symbols.len() >= ENTRY_EVENTS_PER_WAVE,
@@ -2384,7 +2384,8 @@ async fn benchmark_emergency_ioc_exit_under_entry_and_persistence_load(
                 &mut inputs,
             )
             .await
-            .map_err(|error| error.1)?;
+            .map_err(|error| anyhow::anyhow!(error.1))?
+            .ok_or_else(|| anyhow::anyhow!("emergency exit produced no cycle result"))?;
             anyhow::ensure!(
                 matches!(result.status, "order_submitted" | "order_resting")
                     && result.order_response.is_some(),
@@ -3911,7 +3912,22 @@ mod benchmark_measurement_tests {
                 assert_eq!(record.submitted_order_events, expected_events);
                 assert_eq!(record.response_timing_sample_count, expected_events);
             }
-            let burst = record.concurrent_events.is_some();
+            let emergency_concurrent = record
+                .workload_id
+                .contains("emergency-ioc-exit-concurrent-local");
+            if emergency_concurrent {
+                assert_eq!(record.event_count, EVENT_COUNT);
+                assert_eq!(record.concurrent_events, Some(5));
+                assert_eq!(record.distinct_symbols, Some(5));
+                assert_eq!(record.submitted_order_events, EVENT_COUNT);
+                assert_eq!(record.response_timing_sample_count, EVENT_COUNT);
+                let event_latency = record
+                    .measurements
+                    .get(&format!("{}.event_latency", record.workload_id))
+                    .expect("concurrent emergency evidence must include event latency");
+                assert!(event_latency.p99_ms <= 2.0);
+            }
+            let burst = record.concurrent_events.is_some() && !emergency_concurrent;
             for (name, distribution) in &record.measurements {
                 if name.ends_with(".event_latency") || name.ends_with(".queue_wait") {
                     assert_eq!(distribution.sample_count, expected_events);

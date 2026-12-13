@@ -87,7 +87,9 @@ impl LifecycleResponder {
             }],
             "contract_version":1,
             "retention_ms":1_800_000,
-            "sample_interval_ms":10_000,
+            // Match Paper Exchange's durable source-evidence contract; PM
+            // rejects evidence pages whose declared sampling cadence differs.
+            "sample_interval_ms":1_000,
             "freshness_max_age_ms":5_000
         });
         let mut retained = self
@@ -155,10 +157,12 @@ impl DeterministicBookFeed {
         bytes[8..40].fill(b' ');
         bytes[8..8 + symbol_bytes.len()].copy_from_slice(symbol_bytes);
         let timestamp = self.clock.load(Ordering::Acquire);
-        // Keep the independently published quote-currency mark causally no
-        // newer than the BTC-USDT decision/exit quote it will convert.
+        // Model a continuously available source FX mark with a deterministic
+        // one-second publication lag. The mark is therefore available before
+        // the corresponding fill, while remaining inside the existing five-
+        // second freshness contract through the paired entry and exit.
         let timestamp = if symbol == "USDT-USD" {
-            timestamp.saturating_sub(DETERMINISTIC_FEED_INTERVAL_MS / 2)
+            self.clock.load(Ordering::Acquire).saturating_sub(1_000)
         } else {
             timestamp
         };
@@ -218,15 +222,22 @@ impl RSocket for DeterministicBookFeed {
             .to_owned();
         if route == "usd-rates:*" {
             let clock = Arc::clone(&self.clock);
+            let source_timestamp_ms = self
+                .initial_timestamp_ms
+                .saturating_sub(DETERMINISTIC_FEED_INTERVAL_MS);
             return Box::pin(
                 futures_util::stream::once(async move {
                     // This is the deterministic equivalent of a FeedHandlers
                     // OKX index-ticker snapshot. Its producer source record ID,
                     // currency timestamp, source system and non-synthetic
                     // provenance match the production payload contract.
-                    let timestamp = clock
-                        .load(Ordering::Acquire)
-                        .saturating_sub(DETERMINISTIC_FEED_INTERVAL_MS);
+                    // The source-backed FX snapshot is available during PM
+                    // startup, before the fixture submits any fills. Anchor
+                    // its market timestamp to the fixture's initial source
+                    // epoch rather than the later virtual clock: otherwise a
+                    // delayed subscription can label startup FX newer than
+                    // the first executable fill it is intended to value.
+                    let timestamp = source_timestamp_ms.min(clock.load(Ordering::Acquire));
                     let snapshot = serde_json::json!({
                         "rates":{"USD":1.0,"USDT":1.0},
                         "updated_at":timestamp,
@@ -9151,7 +9162,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
                 && rates["synthetic"] == false
                 && source_id.starts_with("USDT-USD:")
                 && source_time > 0
-                && source_time <= candidate_clock.load(Ordering::Acquire)
+                && source_time <= pair_decision_time_ms
             {
                 paired_source_fx_ready = true;
                 break;

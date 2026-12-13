@@ -766,6 +766,19 @@ mod structure_identity_contract_tests {
             persisted.occurrences[0].opportunity_cluster_id,
             persisted.occurrences[1].opportunity_cluster_id
         );
+        assert_eq!(
+            engine.apply_structure_opportunity_association(&engine_association),
+            CanonicalOpportunityDisposition::Associated,
+            "duplicate delivery of the exact producer association is idempotent"
+        );
+        assert_eq!(engine.structure_identity_checkpoint("BTC-USDT"), persisted);
+        let mut conflicting = engine_association.clone();
+        conflicting.opportunity_family = "conflicting_family".into();
+        assert_eq!(
+            engine.apply_structure_opportunity_association(&conflicting),
+            CanonicalOpportunityDisposition::AmbiguousProducerAssociation
+        );
+        assert_eq!(engine.structure_identity_checkpoint("BTC-USDT"), persisted);
     }
 }
 

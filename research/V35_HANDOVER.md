@@ -339,3 +339,26 @@ The emergency-stop note below is historical; v35 work has resumed. Verification 
 - PM production entry/exit/reconciliation/restart acceptance is retained as passed (1/1, `/home/ronnie/.cache/sbe-diagnostics/bounded-sv2o6_ls.log`); do not reopen without regression.
 - Canonical opportunity lifecycle remains open in `sbe_ts-ifb9.12.9`; only exact producer-owned episode membership can establish shared identity. The explicitly authorized minimal redesign must use a genuine lifecycle transition, durable checkpoint/replay and fail-closed conflict handling. No inferred grouping or synthetic membership is acceptable.
 - No deployment, live trading, policy publication, live DB modification or remote push authorized/performed.
+
+## Final closure checkpoint — 2026-12-13
+
+Verified in this final pass: ordinary retained performance meets the revised 25/40/50ms and 30/s criteria at the retained 1ms configuration; emergency IOC local p99 is 1.491ms under its concurrent acceptance workload; the 5,000-Scout durable soak/restart/idempotency test passes with accepted ~69.8MB DB+WAL growth; PM production lifecycle tests pass with source-backed FX and the correct evidence cadence; cumulative suites pass AutoTrader 567/567, Insights 209/209, Strategy service 388/388. Evidence paths and exact measurements are recorded in the latest closure section of `V35_ACCEPTANCE_MATRIX.md`.
+
+The producer-owned CONT-IB/CONT-FAKEY lifecycle and SQLite checkpoint/replay are implemented. The acceptance issue remains open: integrated downstream proof is still required for independent same-cycle occurrences, duplicate/missing/conflicting membership, and exact producer root treatment through AutoTrader, Scout, PM and Learning. Do not freeze V35.5 as engineering-complete or resume QEPR Step 19 until that mandatory canonical gate is accepted. No further performance/storage optimization is authorized or needed. No deployment, live trading, live database changes, policy publication, natural-market validation or push occurred.
+
+## Canonical close attempt — 2026-12-13 (latest)
+
+- Scope remained limited to `sbe_ts-ifb9.12.9`; performance and prior accepted packages were not reopened.
+- Focused passes: quote FX alignment 2/2; Insights producer association/idempotency, episode/replay, production ingestion/recovery and projection replay 4/4; Strategy exact producer-root ingress/validation 2/2; Strategy Scout regression slice 70/70; Learning exact producer-root replay 1/1; AutoTrader canonical lifecycle identity join 1/1.
+- The AutoTrader production entry/exit/restart integration was rerun after the deterministic FX fixture change. Entry progressed, but PM's trailing barrier remained `armed` after Paper Exchange exposed the fresh persisted crossing (last adjustment cursor 645, adjusted trigger 100.66987987987989); timeout occurred before exit fill and FX reconciliation. This is a real failed mandatory test invocation, although it does not demonstrate an FX-gate or production FX defect. Do not count exit FX as accepted based on quote-alignment unit tests.
+- FX quote alignment focused tests prove an attributed mark 250ms before fill is accepted and later-than-fill, stale, or unattributed marks are rejected. The fixture emits source-backed USDT-USD marks 1s before BTC marks, within the existing 5s limit. Production entry/exit fill source marks still need a passing integrated run.
+- Beads `sbe_ts-ifb9.12.9` remains open. Next action is to resolve the PM barrier fixture/integration failure without weakening trigger, source, freshness or financial assertions, then rerun the production lifecycle and dependent AutoTrader/Scout/PM/Learning acceptance. If that requires scope expansion or an architectural decision, stop and request it.
+- No deployment, push, QEPR, performance optimization or additional detector family work occurred.
+
+## V35.5 PM trailing-barrier closure — 2026-12-13
+
+- Root cause was PM overwriting the last exact persisted Paper Exchange mark with the later source-cleared live mark in a single cache slot. The fixture bridge already handled broadcast lag; this was production cache behavior exposed by the fixture.
+- PM retains a separate exact-lineage monotonic source-backed mark for source-bound barrier validation; latest live quote remains authoritative for matching and must corroborate the crossing. Claim rechecks source/live observations and current adjustment under the shared ledger lock. Five-second freshness, financial/source checks, durable adjustment history and durable-before-submit remain unchanged.
+- Deterministic OKX `USDT-USD` fixture mark has exact source ID, currency, non-synthetic source and timestamp before fills; the existing quote-path and Learning FX gates pass. Production entry → structural exit → Paper settlement → PM restart/reconciliation → Learning feedback integration passes 1/1.
+- Final affected validation: PM 140 passed/1 ignored on final retained source; AutoTrader 567/567; focused barrier lineage 6/6; source-mark stream 2/2. Evidence and source paths are in the final PM barrier closure entry of `V35_ACCEPTANCE_MATRIX.md`; plan, checklist and matrix supersede the earlier failure notes.
+- No performance/storage work reopened. No deployment, QEPR, push, live DB change or policy publication. V35.5 workstreams are stopped after closure; await further instruction.

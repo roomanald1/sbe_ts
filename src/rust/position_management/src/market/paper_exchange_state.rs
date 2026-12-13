@@ -313,6 +313,10 @@ struct PositionStore {
     realized_pnl_cache: StdMutex<Option<RealizedPnlLedgerSnapshot>>,
     market_marks: StdRwLock<HashMap<String, MarketMark>>,
     execution_market_marks: StdRwLock<HashMap<String, MarketMark>>,
+    /// Last fully source-identified executable observation. Identity-cleared
+    /// live updates remain in `execution_market_marks` for matching, but do
+    /// not erase the observation required by source-bound barrier decisions.
+    source_backed_execution_market_marks: StdRwLock<HashMap<String, MarketMark>>,
     market_mark_pollers: StdMutex<HashSet<String>>,
     vwap_runs: Mutex<HashMap<String, VwapRunEntry>>,
     #[cfg(feature = "test-support")]
@@ -332,6 +336,21 @@ impl PositionStore {
 
     fn execution_market_marks_snapshot(&self) -> HashMap<String, MarketMark> {
         self.execution_market_marks
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    fn source_backed_execution_market_mark(&self, symbol: &str) -> Option<MarketMark> {
+        self.source_backed_execution_market_marks
+            .read()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .get(&symbol.to_ascii_uppercase())
+            .cloned()
+    }
+
+    fn source_backed_execution_market_marks_snapshot(&self) -> HashMap<String, MarketMark> {
+        self.source_backed_execution_market_marks
             .read()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clone()

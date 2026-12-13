@@ -203,6 +203,18 @@ fn ingest_execution_market_mark(
     );
     mark.source_evidence_checked = false;
     mark.source_evidence_verified = false;
+    let has_source_identity = execution_mark_has_source_identity(&mark, &symbol);
+    let mut source_backed_marks = store
+        .source_backed_execution_market_marks
+        .write()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    if has_source_identity
+        && source_backed_marks
+            .get(&symbol)
+            .is_some_and(|previous| !source_backed_mark_advances(previous, &mark))
+    {
+        return Ok(false);
+    }
     let mut marks = store
         .execution_market_marks
         .write()
@@ -215,10 +227,37 @@ fn ingest_execution_market_mark(
             return Ok(false);
         }
     }
-    marks.insert(symbol, mark);
+    marks.insert(symbol.clone(), mark.clone());
     drop(marks);
+    if has_source_identity {
+        source_backed_marks.insert(symbol, mark);
+    }
+    drop(source_backed_marks);
     let _ = store.state_updates.send(());
     Ok(true)
+}
+
+fn source_backed_mark_advances(previous: &MarketMark, candidate: &MarketMark) -> bool {
+    if previous.source_epoch == candidate.source_epoch {
+        candidate.updated_at_ms >= previous.updated_at_ms
+            && candidate.source_cursor > previous.source_cursor
+    } else {
+        candidate.updated_at_ms > previous.updated_at_ms
+    }
+}
+
+fn execution_mark_has_source_identity(mark: &MarketMark, symbol: &str) -> bool {
+    let (Some(epoch), Some(cursor), Some(record_id)) = (
+        mark.source_epoch.as_deref(),
+        mark.source_cursor,
+        mark.source_record_id.as_deref(),
+    ) else {
+        return false;
+    };
+    !epoch.trim().is_empty()
+        && cursor > 0
+        && mark.source_system.as_deref() == Some("paper_exchange.market_data_cache")
+        && record_id == format!("paper-book:v1:{epoch}:{symbol}:{cursor}")
 }
 
 #[cfg(all(test, feature = "test-support"))]
@@ -240,6 +279,7 @@ mod executable_mark_stream_tests {
             realized_pnl_cache: StdMutex::new(None),
             market_marks: StdRwLock::new(HashMap::new()),
             execution_market_marks: StdRwLock::new(HashMap::new()),
+            source_backed_execution_market_marks: StdRwLock::new(HashMap::new()),
             market_mark_pollers: StdMutex::new(HashSet::new()),
             vwap_runs: Mutex::new(HashMap::new()),
             test_clock: Some(Arc::new(AtomicU64::new(now_ms))),
@@ -261,6 +301,107 @@ mod executable_mark_stream_tests {
             "source_record_id":format!("paper-book:v1:epoch-1:BTC-USDT:{cursor}")
         }))
         .unwrap()
+    }
+
+    #[test]
+    fn source_cleared_live_update_does_not_erase_crossing_for_adjusted_barrier() {
+        let now_ms = 1_000_000;
+        let store = store(now_ms + 2);
+        let crossing = stream_mark(now_ms, 10, 100.5, 100.52);
+        assert!(ingest_execution_market_mark(&store, "BTC-USDT", &crossing).unwrap());
+
+        let barrier: BarrierOrder = serde_json::from_value(serde_json::json!({
+            "id":"barrier-1", "symbol":"BTC-USDT", "side":"sell", "quantity":1.0,
+            "remaining_quantity":1.0, "filled_quantity":0.0, "trigger_price":100.67,
+            "trigger_direction":"below", "created_at":now_ms, "status":"armed",
+            "trigger_adjustments":[{
+                "request_id":"adjustment-1", "barrier_id":"barrier-1", "symbol":"BTC-USDT",
+                "side":"sell", "quantity":1.0, "parent_order_id":"auto-stop-BTC-USDT",
+                "lifecycle_trade_id":"trade-1", "profile_id":"profile-1", "profile_version":1,
+                "policy_source":"learned_strategy_profile", "reason":"trailing-stop",
+                "target_net_return_percent":0.4, "expected_trigger_price":98.8,
+                "new_trigger_price":100.67, "observed_source_epoch":"epoch-1",
+                "observed_source_cursor":9,
+                "observed_source_record_id":"paper-book:v1:epoch-1:BTC-USDT:9",
+                "observed_source_timestamp_ms":now_ms - 1
+            }]
+        }))
+        .unwrap();
+
+        let mut live_update: serde_json::Value =
+            serde_json::from_slice(&stream_mark(now_ms + 1, 11, 100.5, 100.52)).unwrap();
+        for key in ["source_epoch", "source_cursor", "source_record_id"] {
+            live_update.as_object_mut().unwrap().remove(key);
+        }
+        assert!(
+            ingest_execution_market_mark(
+                &store,
+                "BTC-USDT",
+                &serde_json::to_vec(&live_update).unwrap()
+            )
+            .unwrap()
+        );
+
+        let latest_live = store.execution_market_mark("BTC-USDT").unwrap();
+        assert_eq!(latest_live.bid, Some(100.5));
+        assert_eq!(latest_live.source_cursor, None);
+        let selected_for_barrier = if barrier_requires_source_backed_mark(&barrier) {
+            store.source_backed_execution_market_mark("BTC-USDT")
+        } else {
+            Some(latest_live.clone())
+        }
+        .expect("the persisted crossing remains available to the source-bound barrier");
+        assert_eq!(selected_for_barrier.source_cursor, Some(10));
+        let active_trigger = supported_trigger_price(&barrier, &selected_for_barrier);
+        assert_eq!(active_trigger, 100.67);
+        assert!(selected_for_barrier.bid.unwrap() <= active_trigger);
+        assert!(barrier_price_reached(
+            &barrier,
+            active_trigger,
+            &latest_live
+        ));
+
+        let mut recovered_quote: serde_json::Value =
+            serde_json::from_slice(&stream_mark(now_ms + 2, 12, 100.8, 100.82)).unwrap();
+        for key in ["source_epoch", "source_cursor", "source_record_id"] {
+            recovered_quote.as_object_mut().unwrap().remove(key);
+        }
+        assert!(
+            ingest_execution_market_mark(
+                &store,
+                "BTC-USDT",
+                &serde_json::to_vec(&recovered_quote).unwrap()
+            )
+            .unwrap()
+        );
+        let recovered_live = store.execution_market_mark("BTC-USDT").unwrap();
+        assert!(!barrier_price_reached(
+            &barrier,
+            active_trigger,
+            &recovered_live
+        ));
+
+        store
+            .test_clock
+            .as_ref()
+            .unwrap()
+            .store(now_ms + 3, std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            !ingest_execution_market_mark(
+                &store,
+                "BTC-USDT",
+                &stream_mark(now_ms + 3, 9, 100.5, 100.52)
+            )
+            .unwrap()
+        );
+        assert_eq!(
+            store
+                .source_backed_execution_market_mark("BTC-USDT")
+                .unwrap()
+                .source_cursor,
+            Some(10),
+            "a later timestamp cannot regress the source cursor within one epoch"
+        );
     }
 
     #[test]
