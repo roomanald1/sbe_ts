@@ -1,0 +1,54 @@
+{
+  "schema": "qepr.global-inference-protocol.v1",
+  "status": "frozen_before_inferential_results; calibration_and_artifact_gates_pending",
+  "claim_scope": {
+    "include_all": true,
+    "family_unit": "canonical strategy-return stream; deduplicate exact base/all-context identity only",
+    "include_rejected_and_ineligible_dispositions": true,
+    "simulations_are_hypotheses": false,
+    "individual_confirmatory_claims": false,
+    "primary_chronological_hypothesis": "pre-frozen nested training-only selection procedure and resulting portfolio"
+  },
+  "test": {
+    "global_method": "Hansen SPA only if independent implementation calibration and input assumptions pass",
+    "primary_spa_p_value": "p_upper",
+    "report_sensitivities": ["p_lower", "p_consistent"],
+    "alpha": 0.05,
+    "confidence_level": 0.95,
+    "reused_matched_control_uplift": "descriptive_only"
+  },
+  "resampling": {
+    "primary_expected_block_days": 14,
+    "sensitivity_expected_block_days": [7, 30],
+    "diagnostic_draws": 2000,
+    "formal_draws_exact": 10000,
+    "formal_draw_stopping": "one fixed batch; no interim peeking or result-dependent extension",
+    "shared_calendar_indices_across_candidates": true,
+    "never_cross_outer_fold_or_missing_coverage_boundary": true,
+    "diagnostics_pooled_into_formal": false
+  },
+  "monte_carlo_precision": {
+    "spa_exceedance_estimator": "(k+1)/(B+1)",
+    "interval": "two-sided 95% Hoeffding bound for k/B, clipped to [0,1]",
+    "radius": "sqrt(log(40)/(2*10000))",
+    "radius_decimal": 0.013581015157406196,
+    "decision": "if the MC interval includes alpha, label Monte-Carlo-inconclusive; do not extend draws or claim significance",
+    "percentile_interval_endpoint_precision": "report the empirical endpoint uncertainty using q +/- the same Hoeffding rank epsilon, separately from the inferential CI"
+  },
+  "reproducibility": {
+    "rng": "numpy.random.default_rng",
+    "numpy_version": "2.5.5",
+    "bootstrap_reference": "/home/ronnie/qepr/scripts/qepr_c3.py",
+    "bootstrap_reference_sha256": "96335be457f8490f2d8a75be6c57967b5579d98d6b2c71885ef01eb1ff5253b9",
+    "seed_primary": "first 128 bits big-endian of SHA256(ASCII(final_run_manifest_sha256) || 0x00 || UTF8(QEPR-C-SPA-14d-formal-v1))",
+    "seed_sensitivity": "replace 14d with 7d or 30d",
+    "seed_diagnostic": "separate diagnostic suffix namespace"
+  },
+  "gates": [
+    "accept immutable combined base-plus-delta manifest, output fingerprints and dependency registry",
+    "reconcile all base and context-conditioned hypothesis identities without survivor filtering",
+    "verify complete aligned daily benchmark-relative matrix and missing-coverage treatment",
+    "independently calibrate SPA null recentering, stationarity, shared draw implementation and finite-sample behavior before formal results"
+  ],
+  "evidence_classification": "exploratory_historical_retrospective; no production equivalence or individual significance"
+}

@@ -52,6 +52,14 @@ rebuild-changed-services:
 rebuild-all:
     ./rebuild-all.sh
 
+# Start system services and infrastructure.
+start-all:
+    ./start-all.sh
+
+# Stop system services and infrastructure.
+stop-all:
+    ./stop-all.sh
+
 # Format a Rust crate, for example: just fmt strategy.
 fmt crate:
     cargo fmt --manifest-path src/rust/{{crate}}/Cargo.toml

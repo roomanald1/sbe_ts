@@ -1,0 +1,15 @@
+{
+  "availability_never_after_decision": true,
+  "closed_bar_comparisons": 359,
+  "continuation_matches_observed": 5,
+  "evidence_class": "E0_deterministic_production-input_fixture",
+  "fixture_sha256": "8917fc5e50b1f8e5e389ea114e6f71fcca03038783f8864d7e28918ae26ae76b",
+  "historical_replay_equivalence": "not tested; aggregate historical OHLCV cannot establish producer lineage or historical production-input identity",
+  "last_decision_timestamp_ms": 1700021521000,
+  "producer_identity": "unassociated; fixture trade IDs are synthetic",
+  "production_equivalence_scope": "trade-to-closed-candle ingestion and projected detector result/direction/availability on identical synthetic inputs",
+  "reference_boundary": "MarketStructureModel::update with fixture-derived closed OHLCV candles",
+  "reversal_matches_observed": 170,
+  "schema": "qepr.step19.production-fixture.v1",
+  "source_boundary": "insights::signals::SignalEngine::on_trade"
+}
