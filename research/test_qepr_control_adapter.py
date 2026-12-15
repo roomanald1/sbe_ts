@@ -1,14 +1,21 @@
 """E0 tests for stable-ID QEPR matched-control assignment mechanics."""
 import unittest
 
-from qepr_control_adapter import EligibleOpportunity, assign_controls
+from qepr_control_adapter import EligibleOpportunity, TemporalEligibility, assign_controls
 
 
 H = "a" * 64
 PROTOCOL = "b" * 64
 
 
-def opportunity(i: int, *, segment: str = "seg-1", available: int = 100) -> EligibleOpportunity:
+def opportunity(
+    i: int,
+    *,
+    segment: str = "seg-1",
+    available: int = 100,
+    outcome_status: str | None = None,
+    outcome_available: int | None = None,
+) -> EligibleOpportunity:
     return EligibleOpportunity(
         opportunity_id=f"opp-{i:03d}",
         event_id=f"event-{i:03d}",
@@ -19,6 +26,8 @@ def opportunity(i: int, *, segment: str = "seg-1", available: int = 100) -> Elig
         decision_time_ms=available,
         max_feature_available_time_ms=available,
         source_fingerprints={"dataset": H},
+        outcome_status=outcome_status,
+        outcome_available_time_ms=outcome_available,
     )
 
 
@@ -83,6 +92,83 @@ class ControlAssignmentTests(unittest.TestCase):
             self.draw([opportunity(1, segment="seg-other")])
         with self.assertRaisesRegex(ValueError, "future"):
             self.draw([opportunity(2, available=201)])
+
+    def test_retrospective_evaluation_allows_future_candidates_but_checks_own_causality(self):
+        actual = opportunity(0, available=200)
+        future_control = opportunity(1, available=300)
+        scope = TemporalEligibility("retrospective_evaluation", 100, 500)
+        result = assign_controls(
+            actual, [future_control], matching_protocol_hash=PROTOCOL,
+            seed=23, draw_index=0, requested_count=1,
+            temporal_eligibility=scope,
+        )
+        self.assertEqual(result.assigned_count, 1)
+        self.assertEqual(result.temporal_scope, "retrospective_evaluation")
+        self.assertGreater(future_control.decision_time_ms, actual.decision_time_ms)
+        with self.assertRaisesRegex(ValueError, "outside the declared temporal interval"):
+            assign_controls(
+                actual, [opportunity(2, available=500)], matching_protocol_hash=PROTOCOL,
+                seed=23, draw_index=0, requested_count=1,
+                temporal_eligibility=scope,
+            )
+        with self.assertRaisesRegex(ValueError, "feature unavailable"):
+            assign_controls(
+                actual, [EligibleOpportunity(**{**future_control.__dict__, "max_feature_available_time_ms": 301})],
+                matching_protocol_hash=PROTOCOL, seed=23, draw_index=0,
+                requested_count=1, temporal_eligibility=scope,
+            )
+
+    def test_evaluation_assignment_identity_ignores_outcomes_but_binds_scope(self):
+        actual = opportunity(0, available=200)
+        controls = [opportunity(1, available=300)]
+        scope = TemporalEligibility("retrospective_evaluation", 100, 500)
+        first = assign_controls(
+            actual, controls, matching_protocol_hash=PROTOCOL, seed=23,
+            draw_index=0, requested_count=1, temporal_eligibility=scope,
+        )
+        changed_outcome = [EligibleOpportunity(**{
+            **controls[0].__dict__, "outcome_status": "unresolved_gap",
+            "outcome_available_time_ms": None,
+        })]
+        second = assign_controls(
+            actual, changed_outcome, matching_protocol_hash=PROTOCOL, seed=23,
+            draw_index=0, requested_count=1, temporal_eligibility=scope,
+        )
+        other_scope = assign_controls(
+            actual, controls, matching_protocol_hash=PROTOCOL, seed=23,
+            draw_index=0, requested_count=1,
+            temporal_eligibility=TemporalEligibility("retrospective_evaluation", 100, 600),
+        )
+        self.assertEqual(first.assignments, second.assignments)
+        self.assertNotEqual(first.temporal_policy_hash, other_scope.temporal_policy_hash)
+        self.assertNotEqual(first.eligible_pool_hash, other_scope.eligible_pool_hash)
+
+    def test_training_controls_require_resolved_outcomes_strictly_before_cutoff(self):
+        scope = TemporalEligibility("training", 100, 450, 500)
+        actual = opportunity(0, available=200, outcome_status="resolved", outcome_available=490)
+        control = opportunity(1, available=300, outcome_status="resolved", outcome_available=499)
+        result = assign_controls(
+            actual, [control], matching_protocol_hash=PROTOCOL, seed=23,
+            draw_index=0, requested_count=1, temporal_eligibility=scope,
+        )
+        self.assertEqual(result.assigned_count, 1)
+        for bad_control, message in (
+            (opportunity(2, available=300, outcome_status="resolved", outcome_available=500), "strictly before"),
+            (opportunity(3, available=300, outcome_status="unresolved_gap"), "must be resolved"),
+        ):
+            with self.assertRaisesRegex(ValueError, message):
+                assign_controls(
+                    actual, [bad_control], matching_protocol_hash=PROTOCOL,
+                    seed=23, draw_index=0, requested_count=1,
+                    temporal_eligibility=scope,
+                )
+        late_actual = opportunity(0, available=200, outcome_status="resolved", outcome_available=500)
+        with self.assertRaisesRegex(ValueError, "actual training outcome"):
+            assign_controls(
+                late_actual, [control], matching_protocol_hash=PROTOCOL,
+                seed=23, draw_index=0, requested_count=1,
+                temporal_eligibility=scope,
+            )
 
     def test_duplicate_and_actual_identity_are_rejected(self):
         with self.assertRaisesRegex(ValueError, "duplicate"):

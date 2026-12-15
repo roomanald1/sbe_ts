@@ -11,10 +11,12 @@ import hashlib
 import json
 import math
 import unicodedata
-from typing import Mapping, Sequence
+from typing import Literal, Mapping, Sequence
 
 
-ALGORITHM_VERSION = "qepr-stable-control-rank-v1"
+ALGORITHM_VERSION = "qepr-stable-control-rank-v2"
+TEMPORAL_POLICY_VERSION = "qepr-control-temporal-eligibility-v1"
+TemporalScope = Literal["asof_actual", "retrospective_evaluation", "training"]
 _HEX = frozenset("0123456789abcdef")
 
 
@@ -49,6 +51,54 @@ def _require_hash(value: str, name: str) -> None:
 
 
 @dataclass(frozen=True)
+class TemporalEligibility:
+    """Frozen temporal scope for constructing a matched-control pool.
+
+    ``asof_actual`` is the conservative contemporaneous/live policy.
+    Retrospective evaluation may sample any candidate in the declared
+    evaluation interval; feature availability is checked at each candidate's
+    own decision time. Training pools additionally require resolved outcomes
+    strictly before the purged cutoff. Evaluation outcome fields never affect
+    pool membership or assignment ranking.
+    """
+
+    scope: TemporalScope = "asof_actual"
+    interval_start_ms: int | None = None
+    interval_end_ms: int | None = None
+    purged_cutoff_ms: int | None = None
+
+    def validate(self) -> None:
+        if self.scope not in ("asof_actual", "retrospective_evaluation", "training"):
+            raise ValueError("unsupported temporal eligibility scope")
+        if self.scope == "asof_actual":
+            if any(v is not None for v in (self.interval_start_ms, self.interval_end_ms, self.purged_cutoff_ms)):
+                raise ValueError("asof_actual scope does not accept interval/cutoff bounds")
+            return
+        if not isinstance(self.interval_start_ms, int) or not isinstance(self.interval_end_ms, int):
+            raise ValueError("scoped eligibility requires interval start and end")
+        if self.interval_start_ms < 0 or self.interval_end_ms <= self.interval_start_ms:
+            raise ValueError("eligibility interval must be a non-empty UTC millisecond range")
+        if self.scope == "retrospective_evaluation":
+            if self.purged_cutoff_ms is not None:
+                raise ValueError("retrospective evaluation scope does not use a training cutoff")
+            return
+        if not isinstance(self.purged_cutoff_ms, int) or self.purged_cutoff_ms < 0:
+            raise ValueError("training scope requires a purged cutoff")
+        if self.purged_cutoff_ms <= self.interval_start_ms:
+            raise ValueError("training purge cutoff must follow interval start")
+
+    def fingerprint_payload(self) -> dict[str, object]:
+        self.validate()
+        return {
+            "policy_version": TEMPORAL_POLICY_VERSION,
+            "scope": self.scope,
+            "interval_start_ms": self.interval_start_ms,
+            "interval_end_ms": self.interval_end_ms,
+            "purged_cutoff_ms": self.purged_cutoff_ms,
+        }
+
+
+@dataclass(frozen=True)
 class EligibleOpportunity:
     """Causally observed opportunity accepted by an upstream frozen matcher."""
 
@@ -61,6 +111,8 @@ class EligibleOpportunity:
     decision_time_ms: int
     max_feature_available_time_ms: int
     source_fingerprints: Mapping[str, str]
+    outcome_status: str | None = None
+    outcome_available_time_ms: int | None = None
 
     @classmethod
     def from_trial_record(
@@ -105,6 +157,11 @@ class EligibleOpportunity:
             decision_time_ms=decision,
             max_feature_available_time_ms=available,
             source_fingerprints=fingerprints,
+            outcome_status=(str(row["outcome_status"]) if row.get("outcome_status") is not None else None),
+            outcome_available_time_ms=(
+                row["outcome_available_time_ms"]
+                if isinstance(row.get("outcome_available_time_ms"), int) else None
+            ),
         )
         result.validate()
         return result
@@ -120,6 +177,10 @@ class EligibleOpportunity:
             raise ValueError("timestamps must be non-negative UTC epoch milliseconds")
         if self.max_feature_available_time_ms > self.decision_time_ms:
             raise ValueError("feature unavailable at opportunity decision")
+        if self.outcome_status is not None and not self.outcome_status:
+            raise ValueError("outcome_status must be non-empty when present")
+        if self.outcome_available_time_ms is not None and self.outcome_available_time_ms < 0:
+            raise ValueError("outcome availability timestamp must be non-negative")
         if not self.source_fingerprints:
             raise ValueError("source fingerprints are required")
         for name, fingerprint in self.source_fingerprints.items():
@@ -147,6 +208,8 @@ class ControlDraw:
     algorithm_version: str
     actual_opportunity_id: str
     matching_protocol_hash: str
+    temporal_scope: str
+    temporal_policy_hash: str
     eligible_pool_hash: str
     segment_id: str
     seed: int
@@ -164,6 +227,7 @@ def assign_controls(
     seed: int,
     draw_index: int,
     requested_count: int,
+    temporal_eligibility: TemporalEligibility | None = None,
 ) -> ControlDraw:
     """Return a deterministic nested draw from a prefiltered causal pool.
 
@@ -172,6 +236,8 @@ def assign_controls(
     ``shortfall``; it never falls back to another segment or stratum.
     """
     actual.validate()
+    temporal = temporal_eligibility or TemporalEligibility()
+    temporal.validate()
     _require_hash(matching_protocol_hash, "matching_protocol_hash")
     if seed < 0 or draw_index < 0 or requested_count <= 0:
         raise ValueError("seed/draw index must be non-negative; draw size must be positive")
@@ -191,19 +257,39 @@ def assign_controls(
             raise ValueError("control pool must match actual segment")
         if candidate.matching_stratum_id != actual.matching_stratum_id:
             raise ValueError("control pool must match the frozen matching stratum")
-        if candidate.decision_time_ms > actual.decision_time_ms:
-            raise ValueError("future control opportunity is unavailable at actual decision")
-        if candidate.max_feature_available_time_ms > actual.decision_time_ms:
-            raise ValueError("control features unavailable at actual decision")
+        if temporal.scope == "asof_actual":
+            if candidate.decision_time_ms > actual.decision_time_ms:
+                raise ValueError("future control opportunity is unavailable at actual decision")
+        else:
+            start, end = temporal.interval_start_ms, temporal.interval_end_ms
+            if not (start <= candidate.decision_time_ms < end):
+                raise ValueError("control decision is outside the declared temporal interval")
+            if not (start <= actual.decision_time_ms < end):
+                raise ValueError("actual decision is outside the declared temporal interval")
+            if temporal.scope == "training":
+                cutoff = temporal.purged_cutoff_ms
+                for opportunity, label in ((actual, "actual"), (candidate, "control")):
+                    if opportunity.decision_time_ms >= cutoff:
+                        raise ValueError(f"{label} training decision must precede purge cutoff")
+                    if opportunity.outcome_status != "resolved" or opportunity.outcome_available_time_ms is None:
+                        raise ValueError(f"{label} training outcome must be resolved and available before purge cutoff")
+                    if opportunity.outcome_available_time_ms >= cutoff:
+                        raise ValueError(f"{label} training outcome must resolve strictly before purge cutoff")
 
+    temporal_hash = _sha({"domain": "qepr.control_temporal_eligibility.v1", **temporal.fingerprint_payload()})
     pool_payload = [row.fingerprint_payload() for row in sorted(candidates, key=lambda x: x.opportunity_id)]
-    pool_hash = _sha({"domain": "qepr.control_pool.v1", "opportunities": pool_payload})
+    pool_hash = _sha({
+        "domain": "qepr.control_pool.v1",
+        "temporal_policy_hash": temporal_hash,
+        "opportunities": pool_payload,
+    })
 
     def rank(candidate: EligibleOpportunity) -> tuple[str, str]:
         key = _sha({
             "domain": "qepr.control_draw.v1",
             "algorithm_version": ALGORITHM_VERSION,
             "matching_protocol_hash": matching_protocol_hash,
+            "temporal_policy_hash": temporal_hash,
             "eligible_pool_hash": pool_hash,
             "actual_opportunity_id": actual.opportunity_id,
             "segment_id": actual.segment_id,
@@ -219,6 +305,8 @@ def assign_controls(
         payload = {
             "actual_opportunity_id": actual.opportunity_id,
             "matching_protocol_hash": matching_protocol_hash,
+            "temporal_scope": temporal.scope,
+            "temporal_policy_hash": temporal_hash,
             "eligible_pool_hash": pool_hash,
             "segment_id": actual.segment_id,
             "seed": seed,
@@ -241,6 +329,8 @@ def assign_controls(
         algorithm_version=ALGORITHM_VERSION,
         actual_opportunity_id=actual.opportunity_id,
         matching_protocol_hash=matching_protocol_hash,
+        temporal_scope=temporal.scope,
+        temporal_policy_hash=temporal_hash,
         eligible_pool_hash=pool_hash,
         segment_id=actual.segment_id,
         seed=seed,

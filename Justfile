@@ -8,7 +8,7 @@ rebuild +services:
     export SOURCE_BUILT_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
     compose_args=(-p sbe-system -f system/compose.yml --profile scout-workers)
     services=({{services}})
-    compose_json="$(docker compose "${compose_args[@]}" config --format json)"
+    compose_json="$(docker compose "${compose_args[@]}" config --format json)" 
     build_output="$(printf '%s' "$compose_json" | python3 rebuild-service-fingerprints.py build-once - "${services[@]}")"
     build_services=()
     if [[ -n "$build_output" ]]; then mapfile -t build_services <<< "$build_output"; fi

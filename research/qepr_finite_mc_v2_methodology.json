@@ -1,0 +1,64 @@
+{
+  "schema": "qepr-finite-mc-methodology-v2",
+  "method_id": "qepr-wrc-finite-budget-v2",
+  "status": "approved_for_development_not_statistically_accepted",
+  "estimand": "conditional stationary-bootstrap tail probability q=K/B for the WRC max statistic",
+  "reported_diagnostic": "plus_one=(K+1)/(B+1), never used for v2 decision",
+  "alpha": 0.05,
+  "confidence_level": 0.95,
+  "blocks_mean_days": [7, 14, 30],
+  "inner_mc": {
+    "confidence_sequence": "two-sided Hoeffding with summable look spending",
+    "delta_per_block_look": "0.05/(3*j*(j+1))",
+    "draw_looks_per_block_per_replicate": [10000, 20000, 40000, 80000, 160000, 320000, 640000, 1000000],
+    "maximum_draws_per_block_per_replicate": 1000000,
+    "below_alpha": "upper_bound < 0.05",
+    "above_alpha": "lower_bound > 0.05",
+    "touching_or_crossing_alpha": "unresolved",
+    "at_cap": "unresolved remains inconclusive; never converted to pass or rejection"
+  },
+  "iut": {
+    "reject": "all three block components resolve below alpha",
+    "non_reject": "any evaluated block component resolves above alpha",
+    "otherwise": "inconclusive",
+    "early_decision": "stop evaluating later blocks after a component resolves above alpha; fixed order 7,14,30",
+    "component_multiplicity": "inner delta spending across all three blocks and all looks"
+  },
+  "outer_null_calibration": {
+    "family_size": 10,
+    "sequential_looks": [500, 1000, 2000, 4000, 8000, 10000],
+    "two_sided_delta_per_cell_look": "0.05/(10*l*(l+1))",
+    "size_controlled": "simultaneous upper bound <= 0.05",
+    "size_failure": "simultaneous lower bound > 0.05",
+    "at_10000_if_neither": "inconclusive",
+    "size_estimator": "definite IUT rejections / outer replicates; non-reject and inconclusive reported separately",
+    "empirical_acceptance": "all ten null-cell upper bounds must satisfy the frozen size rule; no pooling across failing cells"
+  },
+  "power": {
+    "positive_candidate_counts": [1, 5],
+    "mean_shift_innovation_sd": [0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9, 1.0],
+    "outer_replicates_per_diagnostic_cell": 500,
+    "interval": "pointwise Wilson 95% for rejection and inconclusive rates",
+    "use": "descriptive power only; no threshold or method selection"
+  },
+  "randomness": {
+    "generator": "NumPy default_rng; vectorized independent restart and block-start primitives",
+    "seed_derivation": "first 8 bytes SHA256(namespace|purpose|cell|replicate|block|look), big-endian",
+    "common_random_numbers": "null/power alternatives at the same cell and replicate share data and bootstrap seeds",
+    "compatibility": "same stationary-bootstrap distribution, distinct seeded path stream from frozen v1; never resume v1 checkpoints"
+  },
+  "compiled_statistic": {
+    "algorithm": "aggregate circular stationary-bootstrap segments with prefix sums in a compiled serial kernel",
+    "rounding_protection": "derived forward-error envelope; threshold-adjacent paths recomputed by direct gather/mean before K is counted",
+    "index_stream": "distribution-equivalent but not bit-identical to frozen v1; distinct version and seed namespace"
+  },
+  "source_dependencies": {
+    "frozen_null_spec": "/home/ronnie/qepr/agent2-validation/v1/research-infra/stats/wrc-robust-block-iut-v1.json",
+    "frozen_null_spec_sha256": "f3529b00a19d86e17d0400e844b8ed4ea9df37d4cd8f1cce174d227fd61d426d"
+  },
+  "scope_limits": [
+    "Synthetic calibration only; no historical strategy returns or selection",
+    "Passing these cells would be calibration evidence for this finite procedure under tested DGPs, not universal bootstrap validity",
+    "Full 727931-configuration ragged-panel inference remains a separate unvalidated dependency"
+  ]
+}
