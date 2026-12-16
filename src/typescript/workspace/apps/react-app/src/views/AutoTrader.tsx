@@ -38,7 +38,7 @@ export function AutoTrader() {
   const { settingsOpen, parametersOpen } = page;
   const decisionFreshness = decisionStatusFreshness(
     state.enabled,
-    state.lastDecisionAt,
+    state.latestDurableDecisionAtMs,
     state.autoTraderStatusLastSuccessAtMs,
     state.autoTraderStatusRefreshError,
     mountedAt,
@@ -137,7 +137,6 @@ export function AutoTrader() {
               {state.auditFailureLatched
                 ? 'Restore Insights audit storage, then restart Auto Trader to clear the latched queue overflow.'
                 : 'Auto Trader will resume entries after queued audit writes recover.'}{' '}
-              Position protection remains active.
             </span>
           </div>
         )}
@@ -156,8 +155,9 @@ export function AutoTrader() {
           <div className="auto-trader-audit-alert" role="alert">
             <strong>AutoTrader decision status unavailable</strong>
             <span>
-              The last decision timestamp is {decisionFreshness.ageMinutes}{' '}
-              minutes old, but current decision processing cannot be verified.{' '}
+              The latest durable decision audit is{' '}
+              {decisionFreshness.ageMinutes} minutes old, but current decision
+              processing cannot be verified.{' '}
               {decisionFreshness.detail ?? 'AutoTrader status is unavailable'}
             </span>
           </div>

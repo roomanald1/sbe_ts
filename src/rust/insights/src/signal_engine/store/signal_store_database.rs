@@ -18,29 +18,34 @@ impl SignalStore {
         let audit_writer = Arc::new(audit_writer);
         let maintenance_writer = Arc::downgrade(&audit_writer);
         tokio::spawn(async move {
-            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            let mut interval = tokio::time::interval(Duration::from_secs(30));
             interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             interval.tick().await;
+            let mut maintenance_ticks = 0_u64;
             loop {
                 interval.tick().await;
                 let Some(maintenance_writer) = maintenance_writer.upgrade() else {
                     break;
                 };
-                let (ack, result) = oneshot::channel();
-                if maintenance_writer
-                    .send(WriteRequest {
-                        operation: WriteOperation::AuditMaintenance,
-                        ack,
-                    })
-                    .await
-                    .is_err()
-                {
-                    break;
+                let mut operations = vec![WriteOperation::StrategyRejectionRetention];
+                if maintenance_ticks % 2 == 1 {
+                    operations.push(WriteOperation::AuditMaintenance);
                 }
-                match result.await {
-                    Ok(Ok(())) => {}
-                    Ok(Err(error)) => eprintln!("Insights audit maintenance failed: {error}"),
-                    Err(_) => break,
+                maintenance_ticks = maintenance_ticks.wrapping_add(1);
+                for operation in operations {
+                    let (ack, result) = oneshot::channel();
+                    if maintenance_writer
+                        .send(WriteRequest { operation, ack })
+                        .await
+                        .is_err()
+                    {
+                        return;
+                    }
+                    match result.await {
+                        Ok(Ok(())) => {}
+                        Ok(Err(error)) => eprintln!("Insights audit maintenance failed: {error}"),
+                        Err(_) => return,
+                    }
                 }
             }
         });
@@ -53,6 +58,8 @@ impl SignalStore {
             execution_quality_cache: Arc::new(Mutex::new(None)),
             decision_quality_cache: Arc::new(Mutex::new(None)),
             calibration_records_cache: Arc::new(Mutex::new(None)),
+            historical_audit_reads: Arc::new(HistoricalAuditReadControl::default()),
+            ui_snapshot_cache: Arc::new(tokio::sync::Mutex::new(None)),
         })
     }
 
@@ -226,15 +233,32 @@ impl SignalStore {
     }
 
     async fn send_audit_write(&self, operation: WriteOperation) -> Result<()> {
+        let event_count = match &operation {
+            WriteOperation::AuditBatch(records) => Some(records.len()),
+            WriteOperation::Audit { .. } => Some(1),
+            _ => None,
+        };
+        let started = Instant::now();
         let (ack, result) = oneshot::channel();
         self.audit_writer
             .send(WriteRequest { operation, ack })
             .await
             .map_err(|_| anyhow::anyhow!("audit database writer stopped"))?;
-        result
+        if let Some(events) = event_count {
+            self.historical_audit_reads.audit_batch_enqueued(events);
+        }
+        let result = result
             .await
             .map_err(|_| anyhow::anyhow!("audit database writer dropped acknowledgement"))?
-            .map_err(|error| anyhow::anyhow!(error))
+            .map_err(|error| anyhow::anyhow!(error));
+        if let Some(events) = event_count {
+            self.historical_audit_reads.audit_batch_acknowledged(
+                events,
+                started.elapsed(),
+                result.is_ok(),
+            );
+        }
+        result
     }
 
     fn open_database_path(path: &PathBuf) -> Result<Connection> {

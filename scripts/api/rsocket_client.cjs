@@ -51,6 +51,7 @@ const allowedRoutes = {
   ],
   "insights": [
     "/internal/strategy-snapshot-history",
+    "/internal/diagnostics/historical-audit-reads",
     "/signals/auto-trader-decision-quality",
     "/signals/auto-trader-execution-quality",
     "/signals/auto-trader-audit",
@@ -77,6 +78,7 @@ const allowedRoutes = {
     "/internal/financial/settled-executions",
     "/internal/market-mark",
     "/internal/market-mark-evidence",
+        "/internal/market-histories",
     "/internal/orders/match/ledger"
   ]
 };
@@ -131,7 +133,7 @@ async function main() {
               (service === 'autotrader' && routePath === '/positions/auto-trader/dated-carry/path') ||
               (service === 'positions' && ['/positions/trades', '/positions/portfolio-evidence/intervals', '/positions/operational'].includes(routePath)) ||
               (service === 'insights' && ['/internal/strategy-snapshot-history', '/signals/auto-trader-audit', '/signals/auto-trader-funnel-details'].includes(routePath)) ||
-              (service === 'paper_exchange' && ['/internal/financial/evidence', '/internal/financial/fee-schedules', '/internal/financial/settled-executions', '/internal/market-mark', '/internal/market-mark-evidence', '/internal/orders/match/ledger'].includes(routePath))) ||
+              (service === 'paper_exchange' && ['/internal/financial/evidence', '/internal/financial/fee-schedules', '/internal/financial/settled-executions', '/internal/market-mark', '/internal/market-mark-evidence', '/internal/market-histories', '/internal/orders/match/ledger'].includes(routePath))) ||
             input.params === null || typeof input.params !== 'object' ||
             Array.isArray(input.params)) {
             throw new Error('Query parameters unsupported for this route');
@@ -159,6 +161,8 @@ async function main() {
             : service === 'paper_exchange'
             ? routePath === '/internal/market-mark'
                 ? new Set(['symbol'])
+                : routePath === '/internal/market-histories'
+                    ? new Set(['held_symbols'])
                 : routePath === '/internal/market-mark-evidence'
                     ? new Set(['symbol', 'after_cursor', 'limit', 'source_epoch', 'source_cursor', 'source_record_id'])
                 : routePath === '/internal/orders/match/ledger'
@@ -178,6 +182,13 @@ async function main() {
             if (key === 'symbol') {
                 if (typeof value !== 'string' || !/^[A-Za-z0-9._-]{1,64}$/.test(value)) {
                     throw new Error('Invalid symbol');
+                }
+            } else if (key === 'held_symbols') {
+                if (service !== 'paper_exchange' || routePath !== '/internal/market-histories' ||
+                    typeof value !== 'string' || Buffer.byteLength(value, 'utf8') > 2048 ||
+                    value.split(',').length > 64 ||
+                    value.split(',').some(symbol => !/^[A-Za-z0-9._-]{1,64}$/.test(symbol.trim()))) {
+                    throw new Error('Invalid bounded Paper Exchange held-symbol query');
                 }
             } else if (key === 'trade_id') {
                 if (service !== 'autotrader' || routePath !== '/positions/auto-trader/trade-price-path' || typeof value !== 'string' || value.trim().length < 1 || value.length > 256 || /[\u0000-\u001f\u007f]/.test(value)) {

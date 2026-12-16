@@ -4,6 +4,7 @@ import {
   AutoTraderModel,
   decisionStatusFreshness,
   hasCompleteActivityClosedOutcomeCounts,
+  latestDurableDecisionTimestamp,
   parseAuditQueueLossWatermark,
   projectStrategyDiagnostics,
   projectWorkerDecisionStatus,
@@ -46,7 +47,7 @@ describe('AutoTraderModel', () => {
     );
     const noInitialStatus = decisionStatusFreshness(
       true,
-      0,
+      null,
       null,
       null,
       now - 10 * 60_000,
@@ -54,6 +55,58 @@ describe('AutoTraderModel', () => {
     );
     assert.equal(noInitialStatus.statusUnavailable, true);
     assert.equal(noInitialStatus.stalled, true);
+  });
+
+  it('uses only durable decision audit rows, not evaluation or rejection timestamps', () => {
+    const completedAt = 1_899_999_000_000;
+    const evaluationAt = 1_900_000_000_000;
+    assert.equal(
+      latestDurableDecisionTimestamp({
+        decision_audit: {
+          items: [
+            {
+              decision_id: 'reject-1',
+              stage: 'strategy_rejection',
+              timestamp: evaluationAt,
+            },
+            { decision_id: '', stage: 'decision', timestamp: evaluationAt },
+            { decision_id: 'invalid', stage: 'decision', timestamp: 'now' },
+            {
+              decision_id: 'decision-1',
+              stage: 'decision',
+              timestamp: completedAt,
+            },
+          ],
+        },
+      }),
+      completedAt,
+    );
+    assert.equal(
+      latestDurableDecisionTimestamp({
+        decision_audit: {
+          items: [
+            {
+              decision_id: 'reject-2',
+              stage: 'strategy_rejection',
+              timestamp: evaluationAt,
+            },
+          ],
+        },
+      }),
+      null,
+    );
+    assert.equal(
+      decisionStatusFreshness(
+        true,
+        completedAt,
+        evaluationAt,
+        null,
+        evaluationAt - 60_000,
+        evaluationAt,
+      ).stalled,
+      true,
+      'a fresh evaluation/status timestamp cannot clear a stale durable decision alert',
+    );
   });
 
   it('returns to authoritative freshness state after status polling recovers', () => {
@@ -65,13 +118,14 @@ describe('AutoTraderModel', () => {
       ...model.state$.value,
       enabled: true,
       lastDecisionAt: firstDecisionAt,
+      latestDurableDecisionAtMs: firstDecisionAt,
       autoTraderStatusLastSuccessAtMs: now - 30_000,
       autoTraderStatusRefreshError: 'AutoTrader status request timed out',
     });
     assert.equal(
       decisionStatusFreshness(
         model.state$.value.enabled,
-        model.state$.value.lastDecisionAt,
+        model.state$.value.latestDurableDecisionAtMs,
         model.state$.value.autoTraderStatusLastSuccessAtMs,
         model.state$.value.autoTraderStatusRefreshError,
         now - 10 * 60_000,
@@ -85,13 +139,14 @@ describe('AutoTraderModel', () => {
     model.state$.next({
       ...model.state$.value,
       ...(recovered ?? {}),
+      latestDurableDecisionAtMs: recoveredDecisionAt,
       autoTraderStatusLastSuccessAtMs: now,
       autoTraderStatusRefreshError: null,
     });
     assert.deepEqual(
       decisionStatusFreshness(
         model.state$.value.enabled,
-        model.state$.value.lastDecisionAt,
+        model.state$.value.latestDurableDecisionAtMs,
         model.state$.value.autoTraderStatusLastSuccessAtMs,
         model.state$.value.autoTraderStatusRefreshError,
         now - 10 * 60_000,

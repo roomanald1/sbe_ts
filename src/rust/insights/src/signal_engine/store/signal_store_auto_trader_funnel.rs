@@ -4075,6 +4075,82 @@ mod auto_trader_funnel_tests {
     }
 
     #[tokio::test]
+    async fn strategy_rejection_retention_runs_on_serialized_audit_writer() {
+        let path = unique_path("strategy-rejection-retention");
+        let now = current_window_end();
+        let cutoff = now - STRATEGY_REJECTION_AUDIT_RETENTION_MS as i64;
+        let connection = SignalStore::open_audit_database_at(&path).unwrap();
+        for (decision_id, timestamp) in [
+            ("stale-rejection", cutoff - 1),
+            ("fresh-rejection", cutoff + 60_000),
+            ("old-decision", cutoff - 1),
+        ] {
+            let payload = rejection_payload(timestamp, "BTC-USDT");
+            connection
+                .execute(
+                    "INSERT INTO auto_trader_audit(decision_id, stage, timestamp, symbol, payload)
+                     VALUES (?1, ?2, ?3, 'BTC-USDT', ?4)",
+                    params![
+                        decision_id,
+                        if decision_id == "old-decision" {
+                            "decision"
+                        } else {
+                            "strategy_rejection"
+                        },
+                        timestamp,
+                        serde_json::to_vec(&payload).unwrap(),
+                    ],
+                )
+                .unwrap();
+        }
+        drop(connection);
+
+        let connection = SignalStore::open_audit_database_at(&path).unwrap();
+        let (writer, receiver) = mpsc::channel(2);
+        let writer_task =
+            tokio::task::spawn_blocking(move || run_database_writer(connection, receiver));
+        let (ack, response) = oneshot::channel();
+        writer
+            .send(WriteRequest {
+                operation: WriteOperation::StrategyRejectionRetention,
+                ack,
+            })
+            .await
+            .unwrap();
+        response.await.unwrap().unwrap();
+        drop(writer);
+        writer_task.await.unwrap();
+
+        let connection = SignalStore::open_audit_database_at(&path).unwrap();
+        let stale_rejections: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM auto_trader_audit WHERE decision_id='stale-rejection'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let fresh_rejections: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM auto_trader_audit WHERE decision_id='fresh-rejection'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let old_decisions: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM auto_trader_audit WHERE decision_id='old-decision'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stale_rejections, 0);
+        assert_eq!(fresh_rejections, 1);
+        assert_eq!(old_decisions, 1);
+        drop(connection);
+        remove_database(&path);
+    }
+
+    #[tokio::test]
     async fn concurrent_audit_burst_is_bounded_acknowledged_and_lossless() {
         const EVENTS: usize = 512;
         const PRODUCERS: usize = 16;

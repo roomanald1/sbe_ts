@@ -5670,20 +5670,20 @@ fn persist_scout_state(
     }
     let mut connection = rusqlite::Connection::open(path)
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
-    let has_scout_records: bool = connection
-        .query_row(
+    let has_scout_records: bool = crate::worker_metrics::measure_scout_sql(
+        "scout.sql.ed5f9a73f20d5db3bfc9",
+        || Ok((connection.query_row(
             "SELECT COUNT(*) > 0 FROM sqlite_master WHERE type='table' AND name='scout_records'",
-            [],
-            |row| row.get(0),
-        )
-        .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+            [], |row| row.get(0),
+        )?, 1)),
+    ).map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     let untracked_legacy_records: i64 = if has_scout_records {
-        connection
-            .query_row(
+        crate::worker_metrics::measure_scout_sql("scout.sql.2b0afc44fdef6a62f592", || Ok((
+            connection.query_row(
                 "SELECT COUNT(*) FROM scout_records WHERE collection IN ('outcomes','scout_search_ledger')",
                 [],
                 |row| row.get(0),
-            )
+            )?, 1)))
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?
     } else {
         0
@@ -6270,18 +6270,22 @@ const MAX_CACHED_SCOUT_SEARCH_LEDGER: usize = 32;
 fn load_recent_scout_outcomes(
     connection: &rusqlite::Connection,
 ) -> anyhow::Result<BTreeMap<String, ScoutOutcomeRequest>> {
-    let mut statement = connection.prepare(
-        "SELECT record_key, payload FROM scout_records WHERE collection='outcomes' ORDER BY CAST(json_extract(payload, '$.evaluated_timestamp_ms') AS INTEGER) DESC, record_key DESC LIMIT ?1",
-    )?;
-    let rows = statement.query_map([MAX_CACHED_SCOUT_OUTCOMES as i64], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    let mut values = BTreeMap::new();
-    for row in rows {
-        let (key, payload) = row?;
-        values.insert(key, serde_json::from_str(&payload)?);
-    }
-    Ok(values)
+    crate::worker_metrics::measure_scout_sql("scout.sql.287d4865a3bd5e1f11b8", || {
+        let mut statement = connection.prepare(
+            "SELECT record_key, payload FROM scout_records WHERE collection='outcomes' ORDER BY CAST(json_extract(payload, '$.evaluated_timestamp_ms') AS INTEGER) DESC, record_key DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map([MAX_CACHED_SCOUT_OUTCOMES as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut values = BTreeMap::new();
+        let mut count = 0;
+        for row in rows {
+            let (key, payload) = row?;
+            values.insert(key, serde_json::from_str(&payload)?);
+            count += 1;
+        }
+        Ok((values, count))
+    })
 }
 
 fn load_recent_scout_map<T>(
@@ -6307,18 +6311,22 @@ fn load_recent_scout_map<T>(
 fn load_recent_active_audits(
     connection: &rusqlite::Connection,
 ) -> anyhow::Result<BTreeMap<String, Vec<serde_json::Value>>> {
-    let mut statement = connection.prepare(
-        "SELECT record_key, payload FROM scout_records WHERE collection='scout_active_audits' ORDER BY (SELECT MAX(CAST(json_extract(audit.value, '$.timestamp') AS INTEGER)) FROM json_each(scout_records.payload) AS audit) DESC, record_key DESC LIMIT ?1",
-    )?;
-    let rows = statement.query_map([MAX_ACTIVE_SCOUT_AUDIT_GROUPS as i64], |row| {
-        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-    })?;
-    let mut values = BTreeMap::new();
-    for row in rows {
-        let (key, payload) = row?;
-        values.insert(key, serde_json::from_str(&payload)?);
-    }
-    Ok(values)
+    crate::worker_metrics::measure_scout_sql("scout.sql.261427321291d333ed69", || {
+        let mut statement = connection.prepare(
+            "SELECT record_key, payload FROM scout_records WHERE collection='scout_active_audits' ORDER BY (SELECT MAX(CAST(json_extract(audit.value, '$.timestamp') AS INTEGER)) FROM json_each(scout_records.payload) AS audit) DESC, record_key DESC LIMIT ?1",
+        )?;
+        let rows = statement.query_map([MAX_ACTIVE_SCOUT_AUDIT_GROUPS as i64], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        let mut values = BTreeMap::new();
+        let mut count = 0;
+        for row in rows {
+            let (key, payload) = row?;
+            values.insert(key, serde_json::from_str(&payload)?);
+            count += 1;
+        }
+        Ok((values, count))
+    })
 }
 
 fn load_scout_record<T: serde::de::DeserializeOwned>(

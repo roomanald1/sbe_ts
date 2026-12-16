@@ -16,6 +16,7 @@ ROUTINE_ENDPOINTS = {
     "learning": {"summary", "profiles"},
     "autotrader": {"status", "feedback-queues", "open-position-counts"},
     "insights": {
+        "historical-audit-reads",
         "decision-quality", "execution-quality", "auto-trader-audit",
         "auto-trader-funnel", "auto-trader-funnel-details",
     },

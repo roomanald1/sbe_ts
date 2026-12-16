@@ -6,17 +6,144 @@ use std::sync::{
 };
 use std::{
     path::PathBuf,
+    sync::OnceLock,
     time::{Duration, Instant},
 };
 
+const SCOUT_SQL_OPERATION_IDS: [&str; 8] = [
+    "scout.sql.26fa31c2a5bbc2469637",
+    "scout.sql.51ce94a47aa4b64adcd2",
+    "scout.sql.ed5f9a73f20d5db3bfc9",
+    "scout.sql.287d4865a3bd5e1f11b8",
+    "scout.sql.261427321291d333ed69",
+    "scout.sql.2b0afc44fdef6a62f592",
+    "scout.sql.66dca74f4c735233486e",
+    "scout.sql.7938c53132e30348defc",
+];
+
+#[derive(Clone, Copy, Default)]
+struct ScoutSqlStats {
+    calls: u64,
+    elapsed_ns: u64,
+    rows: u64,
+    errors: u64,
+}
+
+fn scout_sql_stats() -> &'static Mutex<[ScoutSqlStats; 8]> {
+    static STATS: OnceLock<Mutex<[ScoutSqlStats; 8]>> = OnceLock::new();
+    STATS.get_or_init(|| Mutex::new([ScoutSqlStats::default(); 8]))
+}
+
+pub(crate) struct ScoutSqlTimer {
+    index: usize,
+    started: Instant,
+    rows: u64,
+    failed: bool,
+}
+
+impl ScoutSqlTimer {
+    pub(crate) fn begin(operation_id: &'static str) -> Self {
+        let index = SCOUT_SQL_OPERATION_IDS
+            .iter()
+            .position(|id| *id == operation_id)
+            .expect("Scout SQL operation ID must be in the bounded registry");
+        Self {
+            index,
+            started: Instant::now(),
+            rows: 0,
+            failed: false,
+        }
+    }
+    pub(crate) fn rows(&mut self, rows: u64) {
+        self.rows = rows;
+    }
+    pub(crate) fn failed(&mut self) {
+        self.failed = true;
+    }
+}
+
+pub(crate) fn measure_scout_sql<T>(
+    operation_id: &'static str,
+    query: impl FnOnce() -> anyhow::Result<(T, u64)>,
+) -> anyhow::Result<T> {
+    let mut timer = ScoutSqlTimer::begin(operation_id);
+    match query() {
+        Ok((value, rows)) => {
+            timer.rows(rows);
+            Ok(value)
+        }
+        Err(error) => {
+            timer.failed();
+            Err(error)
+        }
+    }
+}
+
+impl Drop for ScoutSqlTimer {
+    fn drop(&mut self) {
+        let mut stats = scout_sql_stats().lock().unwrap_or_else(|e| e.into_inner());
+        let entry = &mut stats[self.index];
+        entry.calls = entry.calls.saturating_add(1);
+        entry.elapsed_ns = entry
+            .elapsed_ns
+            .saturating_add(self.started.elapsed().as_nanos().min(u64::MAX as u128) as u64);
+        entry.rows = entry.rows.saturating_add(self.rows);
+        entry.errors = entry.errors.saturating_add(u64::from(self.failed));
+    }
+}
+
+fn scout_sql_snapshot() -> serde_json::Value {
+    let stats = scout_sql_stats().lock().unwrap_or_else(|e| e.into_inner());
+    static PROCESS_EPOCH: OnceLock<(Instant, String)> = OnceLock::new();
+    let (started, epoch) = PROCESS_EPOCH.get_or_init(|| {
+        (
+            Instant::now(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+                .to_string(),
+        )
+    });
+    let operations: serde_json::Map<String, serde_json::Value> = SCOUT_SQL_OPERATION_IDS.iter().enumerate().map(|(i, id)| {
+        let s = stats[i];
+        ((*id).to_owned(), serde_json::json!({"calls":s.calls,"elapsed_ns":s.elapsed_ns,"rows":s.rows,"vm_steps":null,"errors":s.errors}))
+    }).collect();
+    serde_json::json!({"schema":"sbe.sql.metrics.v1","workers":{
+        std::env::var("HOSTNAME").unwrap_or_else(|_| format!("strategy-{}", std::process::id())): {
+            "identity":format!("pid-{}", std::process::id()),
+            "epoch":epoch,
+            "build_id":option_env!("BUILD_ID").or(option_env!("GIT_SHA")).unwrap_or(env!("CARGO_PKG_VERSION")),
+            "monotonic_ns":started.elapsed().as_nanos(),
+            "operations":operations
+        }
+    }})
+}
+
 const LATENCY_BUCKETS_SECONDS: [f64; 8] = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.5, 1.0];
 const SCOUT_OUTCOME_TTL_MS: u64 = 7 * 86_400_000;
-const SCOUT_COUNTS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+// These dashboard-only aggregates scan large historical Scout databases. V10
+// measured 10–22s per query on affected workers; avoid repeating both scans
+// every minute. No trading, audit, or persistence path consumes this cache.
+const SCOUT_COUNTS_REFRESH_INTERVAL: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Debug, Default)]
 struct ScoutCountsCache {
     last_refresh_attempt: Option<Instant>,
     value: Option<(Instant, u64, u64, u64)>,
+}
+
+impl ScoutCountsCache {
+    fn mark_refresh_due(&mut self, now: Instant) -> bool {
+        if self
+            .last_refresh_attempt
+            .is_some_and(|attempted| now.duration_since(attempted) < SCOUT_COUNTS_REFRESH_INTERVAL)
+        {
+            return false;
+        }
+        self.last_refresh_attempt = Some(now);
+        true
+    }
 }
 
 #[derive(Debug)]
@@ -420,19 +547,11 @@ impl WorkerMetrics {
         {
             return;
         }
-        let refresh_due =
-            self.scout_counts_cache
-                .try_lock()
-                .map(|mut cache| {
-                    if cache.last_refresh_attempt.is_some_and(|attempted| {
-                        attempted.elapsed() < SCOUT_COUNTS_REFRESH_INTERVAL
-                    }) {
-                        return false;
-                    }
-                    cache.last_refresh_attempt = Some(Instant::now());
-                    true
-                })
-                .unwrap_or(false);
+        let refresh_due = self
+            .scout_counts_cache
+            .try_lock()
+            .map(|mut cache| cache.mark_refresh_due(Instant::now()))
+            .unwrap_or(false);
         if !refresh_due {
             self.scout_counts_refreshing.store(false, Ordering::Release);
             return;
@@ -466,8 +585,7 @@ fn read_scout_instance_counts(path: &std::path::Path) -> Option<(u64, u64, u64)>
         .as_millis()
         .min(u64::MAX as u128) as u64;
     let open_since_ms = now_ms.saturating_sub(SCOUT_OUTCOME_TTL_MS);
-    let (open, closed, unavailable): (i64, i64, i64) = connection
-        .query_row(
+    let (open, closed, unavailable): (i64, i64, i64) = crate::worker_metrics::measure_scout_sql("scout.sql.66dca74f4c735233486e", || Ok((connection.query_row(
             "SELECT
                 COALESCE(SUM(CASE WHEN json_extract(payload, '$.scout_net_return_percent') IS NULL
                     AND COALESCE(CAST(json_extract(payload, '$.timestamp') AS INTEGER), CAST(json_extract(payload, '$.signal_timestamp') AS INTEGER), 0) >= ?1
@@ -486,20 +604,24 @@ fn read_scout_instance_counts(path: &std::path::Path) -> Option<(u64, u64, u64)>
                AND COALESCE(json_extract(payload, '$.direction'), 'unknown') IN ('bullish', 'bearish', 'unknown')",
             [open_since_ms as i64],
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .ok()?;
-    let orphaned_outcomes: i64 = connection
-        .query_row(
-            "SELECT COUNT(*) FROM scout_records AS outcome
+        )?, 1))).ok()?;
+    let orphaned_outcomes: i64 =
+        crate::worker_metrics::measure_scout_sql("scout.sql.7938c53132e30348defc", || {
+            Ok((
+                connection.query_row(
+                    "SELECT COUNT(*) FROM scout_records AS outcome
              WHERE outcome.collection='outcomes'
                AND NOT EXISTS (
                    SELECT 1 FROM scout_records AS instance
                    WHERE instance.collection='scout_instances'
                      AND instance.record_key=json_extract(outcome.payload, '$.decision_id')
                )",
-            [],
-            |row| row.get(0),
-        )
+                    [],
+                    |row| row.get(0),
+                )?,
+                1,
+            ))
+        })
         .ok()?;
     let completed = closed.max(0).saturating_add(orphaned_outcomes.max(0));
     Some((
@@ -548,11 +670,16 @@ async fn metrics_handler(State(metrics): State<Arc<WorkerMetrics>>) -> String {
     metrics.render()
 }
 
+async fn sql_metrics_handler() -> axum::Json<serde_json::Value> {
+    axum::Json(scout_sql_snapshot())
+}
+
 pub(crate) async fn serve_metrics(addr: String, metrics: Arc<WorkerMetrics>) -> anyhow::Result<()> {
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     let app = Router::new()
         .route("/health", get(health))
         .route("/metrics", get(metrics_handler))
+        .route("/diagnostics/sql", get(sql_metrics_handler))
         .with_state(metrics);
     axum::serve(listener, app).await?;
     Ok(())
@@ -562,6 +689,68 @@ pub(crate) async fn serve_metrics(addr: String, metrics: Arc<WorkerMetrics>) -> 
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn dashboard_scout_aggregate_refresh_is_throttled_to_five_minutes() {
+        let started = Instant::now();
+        let mut cache = ScoutCountsCache {
+            last_refresh_attempt: Some(started),
+            value: None,
+        };
+        assert!(
+            !cache
+                .mark_refresh_due(started + SCOUT_COUNTS_REFRESH_INTERVAL - Duration::from_secs(1))
+        );
+        assert!(cache.mark_refresh_due(started + SCOUT_COUNTS_REFRESH_INTERVAL));
+        assert_eq!(
+            cache.last_refresh_attempt,
+            Some(started + SCOUT_COUNTS_REFRESH_INTERVAL)
+        );
+    }
+
+    #[test]
+    fn scout_sql_metrics_are_bounded_cumulative_and_use_v10_contract() {
+        let id = "scout.sql.287d4865a3bd5e1f11b8";
+        let before = scout_sql_snapshot()["workers"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap()["operations"][id]["calls"]
+            .as_u64()
+            .unwrap();
+        let result = measure_scout_sql(id, || Ok(("equivalent-result", 3))).unwrap();
+        let snapshot = scout_sql_snapshot();
+        assert_eq!(result, "equivalent-result");
+        let worker = snapshot["workers"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(worker["operations"][id]["calls"], before + 1);
+        assert_eq!(worker["operations"][id]["rows"], 3);
+        assert!(worker["operations"][id]["elapsed_ns"].as_u64().is_some());
+        assert!(worker["operations"][id]["vm_steps"].is_null());
+        assert_eq!(snapshot["schema"], "sbe.sql.metrics.v1");
+        assert_eq!(
+            worker["operations"].as_object().unwrap().len(),
+            SCOUT_SQL_OPERATION_IDS.len()
+        );
+        let errors_before = worker["operations"][id]["errors"].as_u64().unwrap();
+        let failure = measure_scout_sql(id, || -> anyhow::Result<((), u64)> {
+            Err(anyhow::anyhow!("expected test error"))
+        });
+        assert!(failure.is_err());
+        let after_error = scout_sql_snapshot();
+        let worker = after_error["workers"]
+            .as_object()
+            .unwrap()
+            .values()
+            .next()
+            .unwrap();
+        assert_eq!(worker["operations"][id]["errors"], errors_before + 1);
+    }
 
     #[tokio::test(flavor = "current_thread")]
     async fn metrics_route_returns_without_waiting_for_a_pending_scout_count_refresh() {

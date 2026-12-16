@@ -10,30 +10,46 @@ impl SignalStore {
         let auto_trader_funnel_detail_store = self.clone();
         let audit_store = self.clone();
         let execution_audit_store = self.clone();
+        let historical_audit_metrics_store = self.clone();
         Router::new()
             .route(
-                "/internal/strategy-snapshot-history",
-                get(move |axum::extract::Query(query): axum::extract::Query<StrategySnapshotHistoryQuery>| {
-                    let store = bounded_strategy_snapshot_history_store.clone();
-                    async move {
-                        match store.strategy_snapshot_history(query).await {
-                            Ok(page) => Ok(Json(page)),
-                            Err(error) => Err((StatusCode::BAD_REQUEST, error.to_string())),
-                        }
-                    }
+                "/internal/diagnostics/historical-audit-reads",
+                get(move || {
+                    let store = historical_audit_metrics_store.clone();
+                    async move { Json(store.historical_audit_reads.snapshot()) }
                 }),
             )
             .route(
-                "/internal/research-features/history",
-                get(move |axum::extract::Query(query): axum::extract::Query<ResearchFeatureHistoryQuery>| {
-                    let store = bounded_research_history_store.clone();
-                    async move {
-                        match store.research_feature_history(query).await {
-                            Ok(page) => Ok(Json(page)),
-                            Err(error) => Err((StatusCode::BAD_REQUEST, error.to_string())),
+                "/internal/strategy-snapshot-history",
+                get(
+                    move |axum::extract::Query(query): axum::extract::Query<
+                        StrategySnapshotHistoryQuery,
+                    >| {
+                        let store = bounded_strategy_snapshot_history_store.clone();
+                        async move {
+                            match store.strategy_snapshot_history(query).await {
+                                Ok(page) => Ok(Json(page)),
+                                Err(error) => Err((StatusCode::BAD_REQUEST, error.to_string())),
+                            }
                         }
-                    }
-                }),
+                    },
+                ),
+            )
+            .route(
+                "/internal/research-features/history",
+                get(
+                    move |axum::extract::Query(query): axum::extract::Query<
+                        ResearchFeatureHistoryQuery,
+                    >| {
+                        let store = bounded_research_history_store.clone();
+                        async move {
+                            match store.research_feature_history(query).await {
+                                Ok(page) => Ok(Json(page)),
+                                Err(error) => Err((StatusCode::BAD_REQUEST, error.to_string())),
+                            }
+                        }
+                    },
+                ),
             )
             .route(
                 "/signals/auto-trader-dashboard",
@@ -73,10 +89,9 @@ impl SignalStore {
                     async move {
                         match store.load_auto_trader_funnel_snapshot().await {
                             Ok(snapshot) => Ok(Json(snapshot)),
-                            Err(error) => Err((
-                                StatusCode::INTERNAL_SERVER_ERROR,
-                                error.to_string(),
-                            )),
+                            Err(error) => {
+                                Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+                            }
                         }
                     }
                 }),
@@ -85,7 +100,9 @@ impl SignalStore {
                 "/signals/auto-trader-funnel-details",
                 get({
                     let store = auto_trader_funnel_detail_store.clone();
-                    move |axum::extract::Query(query): axum::extract::Query<AutoTraderFunnelDetailQuery>| {
+                    move |axum::extract::Query(query): axum::extract::Query<
+                        AutoTraderFunnelDetailQuery,
+                    >| {
                         let store = store.clone();
                         async move {
                             match store.load_auto_trader_funnel_details(query).await {
@@ -115,40 +132,40 @@ impl SignalStore {
             )
             .route(
                 "/signals/auto-trader-execution-audit",
-                get(move |axum::extract::Query(query): axum::extract::Query<EvaluationQuery>| {
-                    let store = execution_audit_store.clone();
-                    async move {
-                        if let Some(decision_ids) = query.decision_ids {
-                            match store
-                                .load_auto_trader_entry_audits(
-                                    decision_ids.split(',').map(str::to_owned).collect(),
-                                )
-                                .await
-                            {
-                                Ok(items) => Ok(Json(serde_json::json!({ "items": items }))),
-                                Err(error) => Err((
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    error.to_string(),
-                                )),
-                            }
-                        } else {
-                            match store
-                                .load_auto_trader_execution_audit_page(
-                                    query.cursor,
-                                    query.since,
-                                    query.limit.unwrap_or(500),
-                                )
-                                .await
-                            {
-                                Ok(items) => Ok(Json(serde_json::json!(items))),
-                                Err(error) => Err((
-                                    StatusCode::INTERNAL_SERVER_ERROR,
-                                    error.to_string(),
-                                )),
+                get(
+                    move |axum::extract::Query(query): axum::extract::Query<EvaluationQuery>| {
+                        let store = execution_audit_store.clone();
+                        async move {
+                            if let Some(decision_ids) = query.decision_ids {
+                                match store
+                                    .load_auto_trader_entry_audits(
+                                        decision_ids.split(',').map(str::to_owned).collect(),
+                                    )
+                                    .await
+                                {
+                                    Ok(items) => Ok(Json(serde_json::json!({ "items": items }))),
+                                    Err(error) => {
+                                        Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+                                    }
+                                }
+                            } else {
+                                match store
+                                    .load_auto_trader_execution_audit_page(
+                                        query.cursor,
+                                        query.since,
+                                        query.limit.unwrap_or(500),
+                                    )
+                                    .await
+                                {
+                                    Ok(items) => Ok(Json(serde_json::json!(items))),
+                                    Err(error) => {
+                                        Err((StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))
+                                    }
+                                }
                             }
                         }
-                    }
-                }),
+                    },
+                ),
             )
             .route(
                 "/signals/auto-trader-audit",
@@ -158,7 +175,12 @@ impl SignalStore {
                         let store = store.clone();
                         async move {
                             match store
-                                .load_auto_trader_audit_page(query.since, query.cursor, query.limit.unwrap_or(10_000), query.stage)
+                                .load_auto_trader_audit_page(
+                                    query.since,
+                                    query.cursor,
+                                    query.limit.unwrap_or(10_000),
+                                    query.stage,
+                                )
                                 .await
                             {
                                 Ok(items) => Ok(Json(items)),
@@ -267,6 +289,13 @@ impl SignalStore {
 }
 
 async fn signal_ui_snapshot(store: &SignalStore) -> serde_json::Value {
+    let mut cached = store.ui_snapshot_cache.lock().await;
+    if let Some((created_at, value)) = cached.as_ref() {
+        if created_at.elapsed() < std::time::Duration::from_secs(15) {
+            store.historical_audit_reads.snapshot_cache_hit();
+            return value.clone();
+        }
+    }
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
@@ -289,13 +318,16 @@ async fn signal_ui_snapshot(store: &SignalStore) -> serde_json::Value {
     };
     let execution_quality = store.auto_trader_execution_quality(since).await.ok();
     let decision_quality = store.auto_trader_decision_quality(since).await.ok();
-    serde_json::json!({
+    let value = serde_json::json!({
         "auto_trader_dashboard": auto_trader_dashboard,
         "execution_audit": execution_audit,
         "decision_audit": decision_audit,
         "execution_quality": execution_quality,
         "decision_quality": decision_quality,
-    })
+        "historical_audit_reads": store.historical_audit_reads.snapshot(),
+    });
+    *cached = Some((std::time::Instant::now(), value.clone()));
+    value
 }
 
 #[cfg(test)]
@@ -329,6 +361,8 @@ mod auto_trader_funnel_route_tests {
                 execution_quality_cache: Arc::new(Mutex::new(None)),
                 decision_quality_cache: Arc::new(Mutex::new(None)),
                 calibration_records_cache: Arc::new(Mutex::new(None)),
+                historical_audit_reads: Arc::new(HistoricalAuditReadControl::default()),
+                ui_snapshot_cache: Arc::new(tokio::sync::Mutex::new(None)),
             },
             path,
         )
@@ -395,6 +429,26 @@ mod auto_trader_funnel_route_tests {
             .await
             .unwrap();
         assert_eq!(wrong_method.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[tokio::test]
+    async fn ui_snapshot_reuses_the_shared_fifteen_second_snapshot() {
+        let (store, path) = test_store();
+        let first = signal_ui_snapshot(&store).await;
+        let hits_before = store.historical_audit_reads.snapshot()["snapshot_cache_hits"]
+            .as_u64()
+            .unwrap_or_default();
+        let second = signal_ui_snapshot(&store).await;
+        let metrics = store.historical_audit_reads.snapshot();
+
+        assert_eq!(first, second);
+        assert_eq!(
+            metrics["snapshot_cache_hits"].as_u64(),
+            Some(hits_before + 1)
+        );
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));

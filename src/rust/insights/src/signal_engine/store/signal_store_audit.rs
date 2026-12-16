@@ -1,8 +1,27 @@
+fn decode_historical_audit_payloads(
+    rows: impl Iterator<Item = rusqlite::Result<Vec<u8>>>,
+) -> Result<HistoricalAuditReadOutput<Vec<serde_json::Value>>> {
+    let mut result = Vec::new();
+    let mut row_count = 0usize;
+    let mut payload_bytes = 0usize;
+    let mut json = Vec::new();
+    for row in rows {
+        let compressed = row?;
+        row_count += 1;
+        payload_bytes = payload_bytes.saturating_add(compressed.len());
+        json.clear();
+        MultiGzDecoder::new(compressed.as_slice()).read_to_end(&mut json)?;
+        result.push(serde_json::from_slice(&json)?);
+    }
+    Ok(HistoricalAuditReadOutput {
+        value: result,
+        rows: row_count,
+        payload_bytes,
+    })
+}
+
 impl SignalStore {
-    pub async fn save_auto_trader_audit_batch(
-        &self,
-        events: Vec<serde_json::Value>,
-    ) -> Result<()> {
+    pub async fn save_auto_trader_audit_batch(&self, events: Vec<serde_json::Value>) -> Result<()> {
         const MAX_EVENTS: usize = 32;
         const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
         if events.is_empty() || events.len() > MAX_EVENTS {
@@ -49,22 +68,30 @@ impl SignalStore {
         since: u64,
     ) -> Result<Vec<serde_json::Value>> {
         let path = self.audit_path.clone();
-        tokio::task::spawn_blocking(move || {
-            Self::load_auto_trader_decision_audit_window_sync(&path, since)
-        })
-        .await
-        .map_err(|error| anyhow::anyhow!("decision audit window read task failed: {error}"))?
+        self.historical_audit_reads
+            .run("decision_window", move || {
+                Self::load_auto_trader_decision_audit_window_with_metrics(&path, since)
+            })
+            .await
     }
 
     fn load_auto_trader_decision_audit_window_sync(
         path: &PathBuf,
         since: u64,
     ) -> Result<Vec<serde_json::Value>> {
+        Ok(Self::load_auto_trader_decision_audit_window_with_metrics(path, since)?.value)
+    }
+
+    fn load_auto_trader_decision_audit_window_with_metrics(
+        path: &PathBuf,
+        since: u64,
+    ) -> Result<HistoricalAuditReadOutput<Vec<serde_json::Value>>> {
         const PAGE_SIZE: usize = 5_000;
         const MAX_ROWS: usize = 100_000;
         let connection = Self::open_database_path(path)?;
         let mut before_id = None;
         let mut scanned = 0;
+        let mut payload_bytes = 0usize;
         let mut corrupt_rows = 0;
         let mut result = Vec::new();
         loop {
@@ -74,17 +101,17 @@ impl SignalStore {
                  WHERE stage = 'decision' AND timestamp >= ?1 \
                  AND (?2 IS NULL OR rowid < ?2) ORDER BY rowid DESC LIMIT ?3",
             )?;
+            let mut page_rows = 0usize;
+            let mut last_row_id = None;
             let rows = statement
                 .query_map(params![since as i64, before_id, limit as i64], |row| {
                     Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-                })?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            if rows.is_empty() {
-                break;
-            }
-            before_id = rows.last().map(|(id, _)| *id);
-            scanned += rows.len();
-            for (_, compressed) in &rows {
+                })?;
+            for row in rows {
+                let (row_id, compressed) = row?;
+                page_rows += 1;
+                last_row_id = Some(row_id);
+                payload_bytes = payload_bytes.saturating_add(compressed.len());
                 let decoded = (|| -> Result<serde_json::Value> {
                     let mut decoder = MultiGzDecoder::new(compressed.as_slice());
                     let mut json = Vec::new();
@@ -96,11 +123,25 @@ impl SignalStore {
                     Err(_) => corrupt_rows += 1,
                 }
             }
-            if rows.len() < limit {
+            if page_rows == 0 {
+                break;
+            }
+            before_id = last_row_id;
+            scanned += page_rows;
+            if page_rows < limit {
                 break;
             }
             if scanned >= MAX_ROWS {
-                eprintln!("Missed opportunity decision audit scan reached its {MAX_ROWS}-row cap");
+                let has_more: bool = connection.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM auto_trader_audit WHERE stage = 'decision' AND timestamp >= ?1 AND (?2 IS NULL OR rowid < ?2))",
+                    params![since as i64, before_id],
+                    |row| row.get(0),
+                )?;
+                if has_more {
+                    anyhow::bail!(
+                        "decision audit window exceeds the {MAX_ROWS}-row completeness limit"
+                    );
+                }
                 break;
             }
         }
@@ -109,7 +150,11 @@ impl SignalStore {
                 "Skipped {corrupt_rows} corrupt decision audit rows during missed opportunity scan"
             );
         }
-        Ok(result)
+        Ok(HistoricalAuditReadOutput {
+            value: result,
+            rows: scanned,
+            payload_bytes,
+        })
     }
 
     pub async fn load_auto_trader_execution_audit_page(
@@ -263,11 +308,11 @@ impl SignalStore {
             let include_final_outcome = stage.as_deref() == Some("decision");
             let connection = Self::open_database_path(&path)?;
             let sql = match (since.is_some(), before_id.is_some(), stage.is_some()) {
-                (true, _, true) => "SELECT rowid, payload FROM auto_trader_audit WHERE stage = ?1 AND timestamp >= ?2 AND (?3 IS NULL OR rowid < ?3) ORDER BY timestamp DESC, rowid DESC LIMIT ?4",
-                (_, true, true) => "SELECT rowid, payload FROM auto_trader_audit WHERE stage = ?1 AND rowid < ?2 ORDER BY rowid DESC LIMIT ?3",
+                (true, _, true) => "SELECT a.rowid, a.payload FROM (SELECT rowid, timestamp FROM auto_trader_audit WHERE stage = ?1 AND timestamp >= ?2 AND (?3 IS NULL OR rowid < ?3) ORDER BY timestamp DESC, rowid DESC LIMIT ?4) AS page JOIN auto_trader_audit AS a ON a.rowid = page.rowid ORDER BY page.timestamp DESC, page.rowid DESC",
+                (_, true, true) => "SELECT a.rowid, a.payload FROM (SELECT rowid, timestamp FROM auto_trader_audit WHERE stage = ?1 AND rowid < ?2 ORDER BY rowid DESC LIMIT ?3) AS page JOIN auto_trader_audit AS a ON a.rowid = page.rowid ORDER BY page.rowid DESC",
                 (true, false, false) => "SELECT rowid, payload FROM auto_trader_audit WHERE timestamp >= ?1 ORDER BY rowid DESC LIMIT ?2",
                 (false, true, false) => "SELECT rowid, payload FROM auto_trader_audit WHERE rowid < ?1 ORDER BY rowid DESC LIMIT ?2",
-                (false, false, true) => "SELECT rowid, payload FROM auto_trader_audit WHERE stage = ?1 ORDER BY rowid DESC LIMIT ?2",
+                (false, false, true) => "SELECT a.rowid, a.payload FROM (SELECT rowid, timestamp FROM auto_trader_audit WHERE stage = ?1 ORDER BY rowid DESC LIMIT ?2) AS page JOIN auto_trader_audit AS a ON a.rowid = page.rowid ORDER BY page.rowid DESC",
                 _ => "SELECT rowid, payload FROM auto_trader_audit ORDER BY rowid DESC LIMIT ?1",
             };
             let mut statement = connection.prepare(sql)?;
@@ -325,11 +370,11 @@ impl SignalStore {
         limit: usize,
     ) -> Result<Vec<serde_json::Value>> {
         let path = self.audit_path.clone();
-        tokio::task::spawn_blocking(move || {
-            Self::load_auto_trader_execution_audit_sync(&path, since, limit)
-        })
-        .await
-        .map_err(|error| anyhow::anyhow!("execution audit read task failed: {error}"))?
+        self.historical_audit_reads
+            .run("execution_quality", move || {
+                Self::load_auto_trader_execution_audit_with_metrics(&path, since, limit)
+            })
+            .await
     }
 
     // Decision quality needs cumulative entry-fill snapshots to reconstruct the
@@ -342,11 +387,11 @@ impl SignalStore {
         limit: usize,
     ) -> Result<Vec<serde_json::Value>> {
         let path = self.audit_path.clone();
-        tokio::task::spawn_blocking(move || {
-            Self::load_auto_trader_decision_quality_audit_sync(&path, since, limit)
-        })
-        .await
-        .map_err(|error| anyhow::anyhow!("decision quality audit read task failed: {error}"))?
+        self.historical_audit_reads
+            .run("decision_quality", move || {
+                Self::load_auto_trader_decision_quality_audit_with_metrics(&path, since, limit)
+            })
+            .await
     }
 
     fn load_auto_trader_decision_quality_audit_sync(
@@ -354,6 +399,14 @@ impl SignalStore {
         since: Option<u64>,
         limit: usize,
     ) -> Result<Vec<serde_json::Value>> {
+        Ok(Self::load_auto_trader_decision_quality_audit_with_metrics(path, since, limit)?.value)
+    }
+
+    fn load_auto_trader_decision_quality_audit_with_metrics(
+        path: &PathBuf,
+        since: Option<u64>,
+        limit: usize,
+    ) -> Result<HistoricalAuditReadOutput<Vec<serde_json::Value>>> {
         let connection = Self::open_database_path(path)?;
         let sql = if since.is_some() {
             "SELECT payload FROM auto_trader_audit WHERE (stage = 'entry' OR stage = 'entry_fill' OR stage LIKE 'exit%') AND timestamp >= ?1 ORDER BY timestamp DESC, rowid DESC LIMIT ?2"
@@ -362,23 +415,21 @@ impl SignalStore {
         };
         let mut statement = connection.prepare(sql)?;
         let row_limit = limit.clamp(1, 50_000) as i64;
-        let rows = if let Some(since) = since {
-            statement.query_map(params![since as i64, row_limit], |row| row.get::<_, Vec<u8>>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
+        let mut output = if let Some(since) = since {
+            decode_historical_audit_payloads(
+                statement.query_map(params![since as i64, row_limit], |row| {
+                    row.get::<_, Vec<u8>>(0)
+                })?,
+            )?
         } else {
-            statement.query_map(params![row_limit], |row| row.get::<_, Vec<u8>>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
+            decode_historical_audit_payloads(
+                statement.query_map(params![row_limit], |row| row.get::<_, Vec<u8>>(0))?,
+            )?
         };
         drop(statement);
         drop(connection);
-        let mut result = rows.into_iter().map(|compressed| {
-            let mut decoder = MultiGzDecoder::new(compressed.as_slice());
-            let mut json = Vec::new();
-            decoder.read_to_end(&mut json)?;
-            Ok(serde_json::from_slice(&json)?)
-        }).collect::<Result<Vec<_>>>()?;
-        result.reverse();
-        Ok(result)
+        output.value.reverse();
+        Ok(output)
     }
 
     fn load_auto_trader_execution_audit_sync(
@@ -386,6 +437,14 @@ impl SignalStore {
         since: Option<u64>,
         limit: usize,
     ) -> Result<Vec<serde_json::Value>> {
+        Ok(Self::load_auto_trader_execution_audit_with_metrics(path, since, limit)?.value)
+    }
+
+    fn load_auto_trader_execution_audit_with_metrics(
+        path: &PathBuf,
+        since: Option<u64>,
+        limit: usize,
+    ) -> Result<HistoricalAuditReadOutput<Vec<serde_json::Value>>> {
         let connection = Self::open_database_path(path)?;
         let sql = if since.is_some() {
             "SELECT payload FROM auto_trader_audit WHERE (stage = 'entry' OR stage = 'entry_fill' OR stage LIKE 'exit%') AND timestamp >= ?1 ORDER BY timestamp DESC, rowid DESC LIMIT ?2"
@@ -394,26 +453,21 @@ impl SignalStore {
         };
         let mut statement = connection.prepare(sql)?;
         let row_limit = limit.clamp(1, 50_000) as i64;
-        let compressed_rows = if let Some(since) = since {
-            statement.query_map(params![since as i64, row_limit], |row| row.get::<_, Vec<u8>>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
+        let mut output = if let Some(since) = since {
+            decode_historical_audit_payloads(
+                statement.query_map(params![since as i64, row_limit], |row| {
+                    row.get::<_, Vec<u8>>(0)
+                })?,
+            )?
         } else {
-            statement.query_map(params![row_limit], |row| row.get::<_, Vec<u8>>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?
+            decode_historical_audit_payloads(
+                statement.query_map(params![row_limit], |row| row.get::<_, Vec<u8>>(0))?,
+            )?
         };
         drop(statement);
         drop(connection);
-        let mut result = compressed_rows
-            .into_iter()
-            .map(|compressed| {
-                let mut decoder = MultiGzDecoder::new(compressed.as_slice());
-                let mut json = Vec::new();
-                decoder.read_to_end(&mut json)?;
-                Ok(serde_json::from_slice(&json)?)
-            })
-            .collect::<Result<Vec<_>>>()?;
-        result.reverse();
-        Ok(result)
+        output.value.reverse();
+        Ok(output)
     }
 
     async fn count_auto_trader_decisions(&self, since: Option<u64>) -> Result<usize> {
@@ -497,7 +551,8 @@ fn attach_final_decision_outcomes(
             .and_then(serde_json::Value::as_str)
         {
             let mut rows = statement.query(params![decision_id])?;
-            let entry = rows.next()?
+            let entry = rows
+                .next()?
                 .map(|row| row.get::<_, Vec<u8>>(0))
                 .transpose()?
                 .map(|compressed| -> Result<serde_json::Value> {
@@ -512,14 +567,17 @@ fn attach_final_decision_outcomes(
             } else {
                 let strategy = decision
                     .get("strategy")
-                    .or_else(|| decision.get("strategy_decision").and_then(|value| value.get("strategy")))
+                    .or_else(|| {
+                        decision
+                            .get("strategy_decision")
+                            .and_then(|value| value.get("strategy"))
+                    })
                     .and_then(serde_json::Value::as_str);
                 if let Some(strategy) = strategy {
-                    let ranges = ["final_entry", "daily_execution", "async_submission"]
-                        .map(|phase| {
-                            let prefix = format!(
-                                "{decision_id}|strategy:{strategy}|phase:{phase}|audit:"
-                            );
+                    let ranges =
+                        ["final_entry", "daily_execution", "async_submission"].map(|phase| {
+                            let prefix =
+                                format!("{decision_id}|strategy:{strategy}|phase:{phase}|audit:");
                             let mut upper_bound = prefix.as_bytes().to_vec();
                             *upper_bound.last_mut().expect("audit prefix is nonempty") += 1;
                             let upper_bound = String::from_utf8(upper_bound)
@@ -555,7 +613,9 @@ fn attach_final_decision_outcomes(
         };
 
         if let (Some(decision_id), Some(entry)) = (
-            decision.get("decision_id").and_then(serde_json::Value::as_str),
+            decision
+                .get("decision_id")
+                .and_then(serde_json::Value::as_str),
             entry.as_mut(),
         ) {
             let mut rows = entry_status_statement.query(params![decision_id])?;
@@ -592,11 +652,17 @@ fn attach_final_decision_outcomes(
                 {
                     execution_response.insert(
                         "status".into(),
-                        status.get("status").cloned().unwrap_or(serde_json::Value::Null),
+                        status
+                            .get("status")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null),
                     );
                     execution_response.insert(
                         "failure_reason".into(),
-                        status.get("reason").cloned().unwrap_or(serde_json::Value::Null),
+                        status
+                            .get("reason")
+                            .cloned()
+                            .unwrap_or(serde_json::Value::Null),
                     );
                 }
             }
@@ -827,6 +893,8 @@ mod decision_audit_window_tests {
             execution_quality_cache: Arc::new(Mutex::new(None)),
             decision_quality_cache: Arc::new(Mutex::new(None)),
             calibration_records_cache: Arc::new(Mutex::new(None)),
+            historical_audit_reads: Arc::new(HistoricalAuditReadControl::default()),
+            ui_snapshot_cache: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -910,19 +978,13 @@ mod decision_audit_window_tests {
         });
         let mut expired_payload = payload.clone();
         expired_payload["decision_id"] = serde_json::json!("expired-rejection");
-        expired_payload["timestamp"] = serde_json::json!(
-            timestamp.saturating_sub(2 * 60 * 60 * 1_000)
-        );
+        expired_payload["timestamp"] =
+            serde_json::json!(timestamp.saturating_sub(2 * 60 * 60 * 1_000));
         store.save_auto_trader_audit(expired_payload).await.unwrap();
         store.save_auto_trader_audit(payload.clone()).await.unwrap();
 
         let page = store
-            .load_auto_trader_audit_page(
-                Some(0),
-                None,
-                100,
-                Some("strategy_rejection".to_owned()),
-            )
+            .load_auto_trader_audit_page(Some(0), None, 100, Some("strategy_rejection".to_owned()))
             .await
             .unwrap();
 
@@ -966,6 +1028,14 @@ mod decision_audit_window_tests {
             .save_auto_trader_audit_batch(events.clone())
             .await
             .unwrap();
+        let audit_metrics = store.historical_audit_reads.snapshot();
+        assert_eq!(audit_metrics["audit_write"]["events_enqueued"], 2);
+        assert_eq!(audit_metrics["audit_write"]["events_acknowledged"], 2);
+        assert_eq!(audit_metrics["audit_write"]["failed_attempts"], 0);
+        assert!(audit_metrics["audit_write"]["ack_latency_total_ns"]
+            .as_u64()
+            .unwrap_or_default()
+            > 0);
 
         let page = store
             .load_auto_trader_audit_page(None, None, 10, Some("decision".to_owned()))
@@ -981,7 +1051,9 @@ mod decision_audit_window_tests {
         );
         let connection = Connection::open(&store.audit_path).unwrap();
         let stored: i64 = connection
-            .query_row("SELECT COUNT(*) FROM auto_trader_audit", [], |row| row.get(0))
+            .query_row("SELECT COUNT(*) FROM auto_trader_audit", [], |row| {
+                row.get(0)
+            })
             .unwrap();
         assert_eq!(stored, 2);
         drop(connection);
@@ -992,12 +1064,7 @@ mod decision_audit_window_tests {
         let _ = std::fs::remove_file(audit_path);
     }
 
-    fn insert_compressed_audit(
-        connection: &Connection,
-        stage: &str,
-        timestamp: u64,
-        id: &str,
-    ) {
+    fn insert_compressed_audit(connection: &Connection, stage: &str, timestamp: u64, id: &str) {
         let payload = serde_json::json!({
             "stage": stage,
             "timestamp": timestamp,
@@ -1008,18 +1075,24 @@ mod decision_audit_window_tests {
             "fees": if id == "partial" { 0.1 } else { 0.3 }
         });
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(&serde_json::to_vec(&payload).unwrap()).unwrap();
-        connection.execute(
-            "INSERT INTO auto_trader_audit (stage, timestamp, payload) VALUES (?1, ?2, ?3)",
-            params![stage, timestamp as i64, encoder.finish().unwrap()],
-        ).unwrap();
+        encoder
+            .write_all(&serde_json::to_vec(&payload).unwrap())
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO auto_trader_audit (stage, timestamp, payload) VALUES (?1, ?2, ?3)",
+                params![stage, timestamp as i64, encoder.finish().unwrap()],
+            )
+            .unwrap();
     }
 
     fn insert_audit_payload(connection: &Connection, payload: serde_json::Value) {
         let stage = payload["stage"].as_str().unwrap();
         let timestamp = payload["timestamp"].as_u64().unwrap();
         let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-        encoder.write_all(&serde_json::to_vec(&payload).unwrap()).unwrap();
+        encoder
+            .write_all(&serde_json::to_vec(&payload).unwrap())
+            .unwrap();
         connection.execute(
             "INSERT INTO auto_trader_audit (decision_id, stage, timestamp, symbol, payload) VALUES (?1, ?2, ?3, ?4, ?5)",
             params![payload["decision_id"].as_str().unwrap(), stage, timestamp as i64,
@@ -1038,10 +1111,12 @@ mod decision_audit_window_tests {
             std::process::id()
         ));
         let connection = Connection::open(&path).unwrap();
-        connection.execute(
-            "CREATE TABLE auto_trader_audit (stage TEXT, timestamp INTEGER, payload BLOB)",
-            [],
-        ).unwrap();
+        connection
+            .execute(
+                "CREATE TABLE auto_trader_audit (stage TEXT, timestamp INTEGER, payload BLOB)",
+                [],
+            )
+            .unwrap();
         insert_compressed_audit(&connection, "entry", 100, "entry");
         insert_compressed_audit(&connection, "entry_fill", 110, "partial");
         insert_compressed_audit(&connection, "entry_fill", 120, "complete");
@@ -1131,9 +1206,7 @@ mod decision_audit_window_tests {
         assert!(
             (summary.average_fee_bps.unwrap() - (0.2 / (2.0 * 102.0)) * 10_000.0).abs() < 1e-12
         );
-        assert!(
-            (summary.average_implementation_shortfall_bps.unwrap() + 200.0).abs() < 1e-9
-        );
+        assert!((summary.average_implementation_shortfall_bps.unwrap() + 200.0).abs() < 1e-9);
 
         let audit_path = store.audit_path.clone();
         drop(store);
@@ -1163,9 +1236,22 @@ mod decision_audit_window_tests {
         insert_compressed_audit(&connection, "entry_fill", 110, "second");
         drop(connection);
 
-        let records = SignalStore::load_auto_trader_decision_quality_audit_sync(&path, Some(110), 100).unwrap();
-        assert_eq!(records.iter().map(|row| row["record_id"].as_str().unwrap()).collect::<Vec<_>>(),
-            vec!["first", "second"]);
+        let output = SignalStore::load_auto_trader_decision_quality_audit_with_metrics(
+            &path,
+            Some(110),
+            100,
+        )
+        .unwrap();
+        assert_eq!(output.rows, 2);
+        assert!(output.payload_bytes > 0);
+        let records = output.value;
+        assert_eq!(
+            records
+                .iter()
+                .map(|row| row["record_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["first", "second"]
+        );
         std::fs::remove_file(path).unwrap();
     }
 
@@ -1182,26 +1268,41 @@ mod decision_audit_window_tests {
         let store = test_store(path.clone());
         let audit_path = store.audit_path.clone();
         let connection = Connection::open(&audit_path).unwrap();
-        insert_audit_payload(&connection, serde_json::json!({
-            "decision_id":"decision-1", "trade_id":"trade-1", "stage":"decision", "timestamp":100,
-            "symbol":"BTC-USDT"
-        }));
-        insert_audit_payload(&connection, serde_json::json!({
-            "decision_id":"decision-1", "trade_id":"trade-1", "stage":"entry", "timestamp":101,
-            "symbol":"BTC-USDT", "strategy":"fixture", "side":"buy", "filled_quantity":0.0,
-            "average_price":100.0, "fees":0.0, "quote_currency":"USDT", "direction":"long"
-        }));
-        insert_audit_payload(&connection, serde_json::json!({
-            "decision_id":"decision-1", "trade_id":"trade-1", "stage":"entry_fill", "timestamp":103,
-            "symbol":"BTC-USDT", "filled_quantity":2.0, "average_price":101.0, "fees":0.2
-        }));
-        insert_audit_payload(&connection, serde_json::json!({
-            "decision_id":"decision-1", "trade_id":"trade-1", "stage":"exit_fill", "timestamp":104,
-            "symbol":"BTC-USDT", "exit_filled_quantity":2.0, "realized_pnl":4.0, "trade_closed":true
-        }));
+        insert_audit_payload(
+            &connection,
+            serde_json::json!({
+                "decision_id":"decision-1", "trade_id":"trade-1", "stage":"decision", "timestamp":100,
+                "symbol":"BTC-USDT"
+            }),
+        );
+        insert_audit_payload(
+            &connection,
+            serde_json::json!({
+                "decision_id":"decision-1", "trade_id":"trade-1", "stage":"entry", "timestamp":101,
+                "symbol":"BTC-USDT", "strategy":"fixture", "side":"buy", "filled_quantity":0.0,
+                "average_price":100.0, "fees":0.0, "quote_currency":"USDT", "direction":"long"
+            }),
+        );
+        insert_audit_payload(
+            &connection,
+            serde_json::json!({
+                "decision_id":"decision-1", "trade_id":"trade-1", "stage":"entry_fill", "timestamp":103,
+                "symbol":"BTC-USDT", "filled_quantity":2.0, "average_price":101.0, "fees":0.2
+            }),
+        );
+        insert_audit_payload(
+            &connection,
+            serde_json::json!({
+                "decision_id":"decision-1", "trade_id":"trade-1", "stage":"exit_fill", "timestamp":104,
+                "symbol":"BTC-USDT", "exit_filled_quantity":2.0, "realized_pnl":4.0, "trade_closed":true
+            }),
+        );
         drop(connection);
 
-        let summary = store.compute_auto_trader_decision_quality(None).await.unwrap();
+        let summary = store
+            .compute_auto_trader_decision_quality(None)
+            .await
+            .unwrap();
         assert_eq!(summary.decision_samples, 1);
         assert_eq!(summary.filled_entry_samples, 1);
         assert_eq!(summary.completed_trade_samples, 1);
@@ -1215,5 +1316,55 @@ mod decision_audit_window_tests {
         tokio::time::sleep(Duration::from_millis(10)).await;
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_file(audit_path);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn historical_audit_reads_bound_blocking_work_after_request_cancellation() {
+        let control = Arc::new(HistoricalAuditReadControl::default());
+        let mut requests = Vec::new();
+        for _ in 0..8 {
+            let control = control.clone();
+            requests.push(tokio::spawn(async move {
+                control
+                    .run("test", || {
+                        std::thread::sleep(Duration::from_millis(75));
+                        Ok(HistoricalAuditReadOutput {
+                            value: (),
+                            rows: 1,
+                            payload_bytes: 16,
+                        })
+                    })
+                    .await
+            }));
+        }
+
+        tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if control.snapshot()["active"].as_u64().unwrap_or_default() == 2 {
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+        })
+        .await
+        .expect("two query permits should be occupied");
+        for request in &requests {
+            request.abort();
+        }
+        for request in requests {
+            let _ = request.await;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let metrics = control.snapshot();
+        assert_eq!(metrics["active"], 0);
+        assert_eq!(metrics["peak_active"], 2);
+        assert!(
+            metrics["operations"]["test"]["cancelled_requests"]
+                .as_u64()
+                .unwrap_or_default()
+                > 0
+        );
+        assert_eq!(metrics["operations"]["test"]["rows"], 2);
     }
 }

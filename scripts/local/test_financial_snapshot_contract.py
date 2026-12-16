@@ -80,6 +80,29 @@ class FinancialSnapshotContractTests(unittest.TestCase):
                 diagnostic_api("paper_exchange", "market-mark-evidence-all")
             run_mock.assert_not_called()
 
+    def test_market_histories_route_is_bounded_and_read_only(self):
+        api_dir = Path(__file__).resolve().parents[1] / "api"
+        catalogue = json.loads((api_dir / "catalogue.json").read_text())
+        self.assertEqual(
+            catalogue["paper_exchange"]["market-histories"],
+            "/internal/market-histories",
+        )
+
+        client = api_dir / "rsocket_client.cjs"
+        invalid = subprocess.run(
+            ["node", str(client)],
+            input=json.dumps({
+                "service": "paper_exchange",
+                "route": "/internal/market-histories",
+                "params": {"held_symbols": ",".join(["BTC-USDT"] * 65)},
+            }),
+            capture_output=True,
+            text=True,
+            timeout=10,
+        )
+        self.assertNotEqual(invalid.returncode, 0)
+        self.assertIn("Invalid bounded Paper Exchange held-symbol query", invalid.stderr)
+
     def test_diagnostic_allowlist_permits_bounded_match_ledger_paging(self):
         params = {"after_cursor": 500, "limit": 500}
         response = {

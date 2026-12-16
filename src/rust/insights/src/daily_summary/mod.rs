@@ -12,6 +12,7 @@ use std::{
 const DAY_MS: i64 = 86_400_000;
 const RAW_RETENTION_DAYS: i64 = 1;
 const DETAIL_RETENTION_DAYS: i64 = 90;
+#[cfg(test)]
 const STRATEGY_REJECTION_RETENTION_MS: i64 = 60 * 60 * 1_000;
 const MAINTENANCE_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(30);
 
@@ -117,25 +118,11 @@ pub async fn run_maintenance_service() -> anyhow::Result<()> {
             .await;
             status.heartbeat_at_ms = now_ms();
             persist_maintenance_status(&status_path, &status);
-            if let Err(error) =
-                prune_expired_strategy_rejection_audits(status.heartbeat_at_ms).await
-            {
-                eprintln!("Could not prune expired strategy rejection audits: {error:#}");
-            }
         }
     }
 }
 
-async fn prune_expired_strategy_rejection_audits(now: i64) -> anyhow::Result<i64> {
-    let path = audit_database_path();
-    tokio::task::spawn_blocking(move || {
-        let connection = open_audit_database(&path)?;
-        prune_expired_strategy_rejection_audits_from(&connection, now)
-    })
-    .await
-    .map_err(|error| anyhow::anyhow!("strategy rejection audit retention task failed: {error}"))?
-}
-
+#[cfg(test)]
 fn prune_expired_strategy_rejection_audits_from(
     connection: &Connection,
     now: i64,

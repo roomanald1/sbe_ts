@@ -11,7 +11,10 @@ import {
   waitForAutoTraderSnapshot,
   type AutoTraderUiSnapshot,
 } from '../auto_trader_stream';
-import { subscribeInsightsStream } from '../insights_stream';
+import {
+  subscribeInsightsStream,
+  type InsightsUiSnapshot,
+} from '../insights_stream';
 import { autoTraderFetch, autoTraderRpc } from '../auto_trader_rsocket';
 import { learningRpc } from '../learning_rsocket';
 import { sharedGet } from '../shared_get';
@@ -26,10 +29,10 @@ export type DecisionStatusFreshness = {
   detail?: string;
 };
 
-/** Do not claim decisions have stalled when the authoritative status poll is unavailable. */
+/** Keep durable-decision staleness independent from AutoTrader status transport. */
 export function decisionStatusFreshness(
   enabled: boolean,
-  lastDecisionAt: number,
+  latestDurableDecisionAtMs: number | null,
   statusLastSuccessAtMs: number | null,
   statusRefreshError: string | null,
   mountedAt: number,
@@ -38,7 +41,9 @@ export function decisionStatusFreshness(
   if (!enabled) {
     return { stalled: false, statusUnavailable: false, ageMinutes: 0 };
   }
-  const decisionReferenceAt = lastDecisionAt || mountedAt;
+  // /positions/auto-trader.last_decision_at advances for evaluations and
+  // rejections. Only Insights' durable `decision` audit row proves completion.
+  const decisionReferenceAt = latestDurableDecisionAtMs ?? mountedAt;
   const ageMinutes = Math.floor(
     Math.max(0, now - decisionReferenceAt) / 60_000,
   );
@@ -57,6 +62,30 @@ export function decisionStatusFreshness(
         }
       : {}),
   };
+}
+
+/** Latest completed decision represented in the durable Insights audit page. */
+export function latestDurableDecisionTimestamp(
+  snapshot: InsightsUiSnapshot,
+): number | null {
+  const items = snapshot.decision_audit?.items;
+  if (!Array.isArray(items)) return null;
+  let latest: number | null = null;
+  for (const item of items) {
+    const timestamp = item.timestamp;
+    if (
+      item.stage === 'decision' &&
+      typeof item.decision_id === 'string' &&
+      item.decision_id.trim().length > 0 &&
+      typeof timestamp === 'number' &&
+      Number.isSafeInteger(timestamp) &&
+      timestamp >= 0 &&
+      (latest === null || timestamp > latest)
+    ) {
+      latest = timestamp;
+    }
+  }
+  return latest;
 }
 
 export type AutoTraderOrder = {
@@ -624,6 +653,7 @@ export type AutoTraderState = {
   minimumScoutParameterSamples: string;
   lastDecision: string;
   lastDecisionAt: number;
+  latestDurableDecisionAtMs: number | null;
   decisionsSinceTrade: number;
   gapReasons: Array<{ reason: string; count: number }>;
   gateHits: Array<{ gate: string; count: number }>;
@@ -948,6 +978,7 @@ export class AutoTraderModel {
     serverExplorationPercent: 10,
     lastDecision: '',
     lastDecisionAt: 0,
+    latestDurableDecisionAtMs: null,
     decisionsSinceTrade: 0,
     gapReasons: [],
     gateHits: [],
@@ -1078,8 +1109,17 @@ export class AutoTraderModel {
       this.scheduleStreamRefresh();
     });
     this.stopInsightsStream = subscribeInsightsStream((snapshot) => {
+      const durableDecisionAt = latestDurableDecisionTimestamp(snapshot);
+      const currentDurableDecisionAt =
+        this.state$.value.latestDurableDecisionAtMs;
       this.state$.next({
         ...this.state$.value,
+        latestDurableDecisionAtMs:
+          durableDecisionAt !== null &&
+          (currentDurableDecisionAt === null ||
+            durableDecisionAt > currentDurableDecisionAt)
+            ? durableDecisionAt
+            : currentDurableDecisionAt,
         executionQuality:
           (snapshot.execution_quality as AutoTraderExecutionQuality) ??
           this.state$.value.executionQuality,

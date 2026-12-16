@@ -8,7 +8,8 @@ use std::{collections::HashMap, pin::Pin, sync::Arc, time::Duration};
 use tokio::sync::watch;
 
 use super::{
-    AutoTraderFunnelDetailQuery, SignalStore, StrategySnapshotHistoryQuery, signal_ui_snapshot,
+    AutoTraderFunnelDetailQuery, HistoricalAuditReadControl, SignalStore,
+    StrategySnapshotHistoryQuery, signal_ui_snapshot,
 };
 
 #[derive(Deserialize)]
@@ -177,6 +178,9 @@ impl InsightsBrowserResponder {
                 };
                 serde_json::to_value(self.store.strategy_snapshot_history(query).await?)?
             }
+            ("GET", "/internal/diagnostics/historical-audit-reads") => {
+                self.store.historical_audit_reads.snapshot()
+            }
             _ => bail!("unsupported Insights browser request: {method} {path}"),
         };
         Ok(BrowserResponse {
@@ -215,7 +219,22 @@ impl RSocket for InsightsBrowserResponder {
         let data = req.data().context("Insights browser request is empty")?;
         let request: BrowserRequest =
             serde_json::from_slice(data).context("invalid Insights browser request")?;
-        let response = self.respond(request).await?;
+        let method = request.method.clone();
+        let path = request
+            .path
+            .split('?')
+            .next()
+            .unwrap_or(&request.path)
+            .to_owned();
+        let response = match self.respond(request).await {
+            Ok(response) => response,
+            Err(error) => {
+                eprintln!(
+                    "Insights browser RSocket request failed: method={method} path={path} error={error:#}"
+                );
+                return Err(error);
+            }
+        };
         Ok(Some(
             Payload::builder()
                 .set_data(serde_json::to_vec(&response)?)
@@ -461,6 +480,8 @@ mod auto_trader_funnel_browser_tests {
             execution_quality_cache: Arc::new(tokio::sync::Mutex::new(None)),
             decision_quality_cache: Arc::new(tokio::sync::Mutex::new(None)),
             calibration_records_cache: Arc::new(tokio::sync::Mutex::new(None)),
+            historical_audit_reads: Arc::new(HistoricalAuditReadControl::default()),
+            ui_snapshot_cache: Arc::new(tokio::sync::Mutex::new(None)),
         };
         let (_, news) = watch::channel(Arc::new(Value::Null));
         (InsightsBrowserResponder { store, news }, path)
@@ -493,6 +514,17 @@ mod auto_trader_funnel_browser_tests {
         assert_eq!(details.body["window"], "24h");
         assert_eq!(details.body["returnedCount"], 0);
         assert_eq!(details.body["truncated"], false);
+
+        let metrics = responder
+            .respond(BrowserRequest {
+                method: "GET".into(),
+                path: "/internal/diagnostics/historical-audit-reads".into(),
+                body: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(metrics.status, 200);
+        assert_eq!(metrics.body["concurrency_limit"], 2);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));

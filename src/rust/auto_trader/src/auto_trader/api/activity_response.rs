@@ -47,6 +47,44 @@ const ACTIVITY_SNAPSHOT_REFRESH_INTERVAL: Duration = Duration::from_secs(5);
 const ACTIVITY_SNAPSHOT_REFRESH_TIMEOUT: Duration = Duration::from_secs(10);
 const ACTIVITY_SNAPSHOT_STALE_AFTER_MS: u64 = 15_000;
 
+#[derive(Serialize)]
+struct ActivitySnapshotMetadata {
+    snapshot_state: &'static str,
+    snapshot_generated_at_ms: u64,
+    snapshot_age_ms: Option<u64>,
+    snapshot_last_attempt_at_ms: u64,
+    snapshot_last_failure_at_ms: u64,
+    snapshot_failure_count: u64,
+    snapshot_last_error: Option<String>,
+    price_path_sampler_last_attempt_at_ms: u64,
+    price_path_sampler_last_success_at_ms: u64,
+    price_path_sampler_last_failure_at_ms: u64,
+    price_path_sampler_failure_count: u64,
+    price_path_sampler_last_error: Option<String>,
+}
+
+fn cached_activity_response_body(
+    cached: axum::body::Bytes,
+    metadata: ActivitySnapshotMetadata,
+) -> Result<axum::body::Body, String> {
+    if cached.last() != Some(&b'}') {
+        return Err("cached AutoTrader activity snapshot is not a JSON object".into());
+    }
+    let metadata = serde_json::to_vec(&metadata)
+        .map_err(|error| format!("activity snapshot metadata serialization failed: {error}"))?;
+    if metadata.len() < 2 || metadata.first() != Some(&b'{') || metadata.last() != Some(&b'}') {
+        return Err("activity snapshot metadata did not serialize as a JSON object".into());
+    }
+    let metadata = axum::body::Bytes::from(metadata);
+    let chunks = futures_util::stream::iter([
+        Ok::<_, std::convert::Infallible>(cached.slice(..cached.len() - 1)),
+        Ok(axum::body::Bytes::from_static(b",")),
+        Ok(metadata.slice(1..metadata.len() - 1)),
+        Ok(axum::body::Bytes::from_static(b"}")),
+    ]);
+    Ok(axum::body::Body::from_stream(chunks))
+}
+
 fn activity_snapshot_freshness_state(generated_at_ms: u64, now_ms: u64) -> &'static str {
     if generated_at_ms == 0 || generated_at_ms > now_ms {
         "unknown"
@@ -170,60 +208,43 @@ async fn get_activity(State(state): State<AutoTraderState>) -> axum::response::R
     let now_ms = current_time_ms();
     let last_error = state.activity_snapshot_last_error.lock().await.clone();
     let snapshot_state = activity_snapshot_freshness_state(generated_at_ms, now_ms);
-    let mut body: serde_json::Value = match serde_json::from_slice(&cached) {
+    let metadata = ActivitySnapshotMetadata {
+        snapshot_state,
+        snapshot_generated_at_ms: generated_at_ms,
+        snapshot_age_ms: now_ms.checked_sub(generated_at_ms),
+        snapshot_last_attempt_at_ms: state
+            .activity_snapshot_last_attempt_at_ms
+            .load(Ordering::Acquire),
+        snapshot_last_failure_at_ms: state
+            .activity_snapshot_last_failure_at_ms
+            .load(Ordering::Acquire),
+        snapshot_failure_count: state
+            .activity_snapshot_failure_count
+            .load(Ordering::Relaxed),
+        snapshot_last_error: last_error,
+        price_path_sampler_last_attempt_at_ms: state
+            .price_path_sampler_last_attempt_at_ms
+            .load(Ordering::Acquire),
+        price_path_sampler_last_success_at_ms: state
+            .price_path_sampler_last_success_at_ms
+            .load(Ordering::Acquire),
+        price_path_sampler_last_failure_at_ms: state
+            .price_path_sampler_last_failure_at_ms
+            .load(Ordering::Acquire),
+        price_path_sampler_failure_count: state
+            .price_path_sampler_failure_count
+            .load(Ordering::Relaxed),
+        price_path_sampler_last_error: state.price_path_sampler_last_error.lock().await.clone(),
+    };
+    let body = match cached_activity_response_body(cached, metadata) {
         Ok(body) => body,
         Err(error) => {
-            let mut response = axum::response::Response::new(axum::body::Body::from(format!(
-                "AutoTrader activity snapshot decode failed: {error}"
-            )));
+            let mut response = axum::response::Response::new(axum::body::Body::from(error));
             *response.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
             return response;
         }
     };
-    body["snapshot_state"] = serde_json::json!(snapshot_state);
-    body["snapshot_generated_at_ms"] = serde_json::json!(generated_at_ms);
-    body["snapshot_age_ms"] = serde_json::json!(now_ms.checked_sub(generated_at_ms));
-    body["snapshot_last_attempt_at_ms"] = serde_json::json!(
-        state
-            .activity_snapshot_last_attempt_at_ms
-            .load(Ordering::Acquire)
-    );
-    body["snapshot_last_failure_at_ms"] = serde_json::json!(
-        state
-            .activity_snapshot_last_failure_at_ms
-            .load(Ordering::Acquire)
-    );
-    body["snapshot_failure_count"] = serde_json::json!(
-        state
-            .activity_snapshot_failure_count
-            .load(Ordering::Relaxed)
-    );
-    body["snapshot_last_error"] = serde_json::json!(last_error);
-    body["price_path_sampler_last_attempt_at_ms"] = serde_json::json!(
-        state
-            .price_path_sampler_last_attempt_at_ms
-            .load(Ordering::Acquire)
-    );
-    body["price_path_sampler_last_success_at_ms"] = serde_json::json!(
-        state
-            .price_path_sampler_last_success_at_ms
-            .load(Ordering::Acquire)
-    );
-    body["price_path_sampler_last_failure_at_ms"] = serde_json::json!(
-        state
-            .price_path_sampler_last_failure_at_ms
-            .load(Ordering::Acquire)
-    );
-    body["price_path_sampler_failure_count"] = serde_json::json!(
-        state
-            .price_path_sampler_failure_count
-            .load(Ordering::Relaxed)
-    );
-    body["price_path_sampler_last_error"] =
-        serde_json::json!(state.price_path_sampler_last_error.lock().await.clone());
-    let mut response = axum::response::Response::new(axum::body::Body::from(
-        serde_json::to_vec(&body).unwrap_or_default(),
-    ));
+    let mut response = axum::response::Response::new(body);
     response.headers_mut().insert(
         axum::http::header::CONTENT_TYPE,
         axum::http::HeaderValue::from_static("application/json"),
@@ -789,6 +810,66 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
 #[cfg(test)]
 mod activity_barrier_contract_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cached_activity_body_preserves_payload_and_appends_live_metadata() {
+        use http_body_util::BodyExt;
+
+        let cached = axum::body::Bytes::from_static(
+            br#"{"orders":[{"id":"order-1"}],"closed_ledger_rows":[{"trade_id":"trade-1","excursion":{"mfe":1.25}}]}"#,
+        );
+        let body = cached_activity_response_body(
+            cached,
+            ActivitySnapshotMetadata {
+                snapshot_state: "fresh",
+                snapshot_generated_at_ms: 20_000,
+                snapshot_age_ms: Some(5),
+                snapshot_last_attempt_at_ms: 20_001,
+                snapshot_last_failure_at_ms: 0,
+                snapshot_failure_count: 0,
+                snapshot_last_error: None,
+                price_path_sampler_last_attempt_at_ms: 19_999,
+                price_path_sampler_last_success_at_ms: 19_998,
+                price_path_sampler_last_failure_at_ms: 0,
+                price_path_sampler_failure_count: 0,
+                price_path_sampler_last_error: None,
+            },
+        )
+        .unwrap();
+        let bytes = body.collect().await.unwrap().to_bytes();
+        let response: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+
+        assert_eq!(response["orders"][0]["id"], "order-1");
+        assert_eq!(response["closed_ledger_rows"][0]["trade_id"], "trade-1");
+        assert_eq!(response["closed_ledger_rows"][0]["excursion"]["mfe"], 1.25);
+        assert_eq!(response["snapshot_state"], "fresh");
+        assert_eq!(response["snapshot_generated_at_ms"], 20_000);
+        assert_eq!(response["snapshot_age_ms"], 5);
+        assert_eq!(response["price_path_sampler_last_success_at_ms"], 19_998);
+    }
+
+    #[test]
+    fn cached_activity_body_rejects_non_object_cache_bytes() {
+        let metadata = ActivitySnapshotMetadata {
+            snapshot_state: "fresh",
+            snapshot_generated_at_ms: 20_000,
+            snapshot_age_ms: Some(0),
+            snapshot_last_attempt_at_ms: 20_000,
+            snapshot_last_failure_at_ms: 0,
+            snapshot_failure_count: 0,
+            snapshot_last_error: None,
+            price_path_sampler_last_attempt_at_ms: 20_000,
+            price_path_sampler_last_success_at_ms: 20_000,
+            price_path_sampler_last_failure_at_ms: 0,
+            price_path_sampler_failure_count: 0,
+            price_path_sampler_last_error: None,
+        };
+        assert!(cached_activity_response_body(
+            axum::body::Bytes::from_static(b"[]"),
+            metadata,
+        )
+        .is_err());
+    }
 
     #[test]
     fn cached_activity_freshness_is_explicit_and_bounded() {

@@ -15,7 +15,7 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::PathBuf,
     sync::{
-        Arc, Mutex as StdMutex, RwLock,
+        Arc, Mutex as StdMutex, OnceLock, RwLock,
         atomic::{AtomicU8, AtomicU64, Ordering},
     },
     time::{Duration, SystemTime, UNIX_EPOCH},
@@ -37,6 +37,7 @@ const BOOK_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const TICKER_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 const TICKER_HISTORY_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
 const TICKER_HISTORY_RETENTION: Duration = Duration::from_secs(30 * 60);
+const MARK_EVIDENCE_RETENTION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
 const EXECUTABLE_PATH_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const EXECUTABLE_PATH_RETENTION: Duration = Duration::from_secs(10 * 60);
 const MAX_EXECUTABLE_PATH_SYMBOLS: usize = MAX_MARKET_BOOK_SUBSCRIPTIONS;
@@ -79,6 +80,13 @@ struct ExecutablePathHistory {
     source_epoch: String,
     samples: VecDeque<ExecutableQuoteSample>,
     persisted_source_cursor: Option<u64>,
+}
+
+#[derive(Clone, Default)]
+struct MarkEvidenceLedgerState {
+    last_sweep_ms: u64,
+    row_count: usize,
+    rows_by_symbol: HashMap<String, usize>,
 }
 
 #[derive(Clone, Copy)]
@@ -1527,10 +1535,15 @@ fn mark_evidence_db(path: &PathBuf) -> anyhow::Result<Connection> {
     {
         std::fs::create_dir_all(parent)?;
     }
+    let mut state = MARK_EVIDENCE_DB_STATE
+        .get_or_init(|| StdMutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let connection = Connection::open(path)?;
     connection.busy_timeout(Duration::from_secs(5))?;
-    connection.execute_batch(
-        "PRAGMA journal_mode=WAL;
+    if !state.contains_key(path) {
+        connection.execute_batch(
+            "PRAGMA journal_mode=WAL;
          CREATE TABLE IF NOT EXISTS executable_market_mark_evidence (
              evidence_cursor INTEGER PRIMARY KEY AUTOINCREMENT,
              symbol TEXT NOT NULL,
@@ -1546,8 +1559,135 @@ fn mark_evidence_db(path: &PathBuf) -> anyhow::Result<Connection> {
              ON executable_market_mark_evidence(symbol, evidence_cursor);
          CREATE INDEX IF NOT EXISTS executable_market_mark_timestamp
              ON executable_market_mark_evidence(quote_timestamp_ms);",
-    )?;
+        )?;
+        let mut statement = connection.prepare(
+            "SELECT symbol, COUNT(*) FROM executable_market_mark_evidence GROUP BY symbol",
+        )?;
+        let rows_by_symbol = statement
+            .query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+            })?
+            .collect::<rusqlite::Result<HashMap<_, _>>>()?;
+        let row_count = rows_by_symbol.values().sum();
+        // Schema setup and initial row-count recovery happen once per ledger
+        // path, not on every sampled quote. Zero forces a first-write sweep.
+        state.insert(
+            path.clone(),
+            MarkEvidenceLedgerState {
+                last_sweep_ms: 0,
+                row_count,
+                rows_by_symbol,
+            },
+        );
+    }
     Ok(connection)
+}
+
+static MARK_EVIDENCE_DB_STATE: OnceLock<StdMutex<HashMap<PathBuf, MarkEvidenceLedgerState>>> =
+    OnceLock::new();
+
+fn mark_evidence_retention_sweep_due(last_sweep_ms: u64, now_ms: u64) -> bool {
+    last_sweep_ms == 0
+        || now_ms.saturating_sub(last_sweep_ms)
+            >= MARK_EVIDENCE_RETENTION_SWEEP_INTERVAL.as_millis() as u64
+}
+
+fn mark_evidence_retention_sweep_due_for_path(path: &PathBuf, now_ms: u64) -> bool {
+    MARK_EVIDENCE_DB_STATE
+        .get_or_init(|| StdMutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(path)
+        .is_some_and(|state| mark_evidence_retention_sweep_due(state.last_sweep_ms, now_ms))
+}
+
+fn oldest_mark_evidence_rows(
+    transaction: &rusqlite::Transaction<'_>,
+    symbol: Option<&str>,
+    limit: usize,
+) -> anyhow::Result<Vec<(i64, String)>> {
+    let limit = limit.min(i64::MAX as usize) as i64;
+    let mut statement = if symbol.is_some() {
+        transaction.prepare(
+            "SELECT evidence_cursor, symbol FROM executable_market_mark_evidence
+             WHERE symbol = ?1 ORDER BY evidence_cursor ASC LIMIT ?2",
+        )?
+    } else {
+        transaction.prepare(
+            "SELECT evidence_cursor, symbol FROM executable_market_mark_evidence
+             ORDER BY evidence_cursor ASC LIMIT ?1",
+        )?
+    };
+    if let Some(symbol) = symbol {
+        Ok(statement
+            .query_map(params![symbol, limit], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    } else {
+        Ok(statement
+            .query_map([limit], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+}
+
+fn mark_evidence_counts(
+    transaction: &rusqlite::Transaction<'_>,
+) -> anyhow::Result<HashMap<String, usize>> {
+    let mut statement = transaction
+        .prepare("SELECT symbol, COUNT(*) FROM executable_market_mark_evidence GROUP BY symbol")?;
+    Ok(statement
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as usize))
+        })?
+        .collect::<rusqlite::Result<HashMap<_, _>>>()?)
+}
+
+fn delete_mark_evidence_rows(
+    transaction: &rusqlite::Transaction<'_>,
+    rows: &[(i64, String)],
+) -> anyhow::Result<()> {
+    for (cursor, _) in rows {
+        transaction.execute(
+            "DELETE FROM executable_market_mark_evidence WHERE evidence_cursor = ?1",
+            [cursor],
+        )?;
+    }
+    Ok(())
+}
+
+fn mark_evidence_state_snapshot(path: &PathBuf) -> anyhow::Result<MarkEvidenceLedgerState> {
+    MARK_EVIDENCE_DB_STATE
+        .get_or_init(|| StdMutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(path)
+        .cloned()
+        .ok_or_else(|| anyhow::anyhow!("mark evidence ledger state was not initialized"))
+}
+
+fn mark_evidence_state_committed(
+    path: &PathBuf,
+    last_sweep_ms: Option<u64>,
+    row_count: usize,
+    rows_by_symbol: Option<HashMap<String, usize>>,
+) {
+    if let Some(state) = MARK_EVIDENCE_DB_STATE
+        .get_or_init(|| StdMutex::new(HashMap::new()))
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get_mut(path)
+    {
+        state.row_count = row_count;
+        if let Some(last_sweep_ms) = last_sweep_ms {
+            state.last_sweep_ms = last_sweep_ms;
+        }
+        if let Some(rows_by_symbol) = rows_by_symbol {
+            state.rows_by_symbol = rows_by_symbol;
+        }
+    }
 }
 
 fn mark_evidence_retention_cutoff() -> anyhow::Result<i64> {
@@ -1594,7 +1734,7 @@ fn persist_mark_evidence_sync(path: &PathBuf, evidence: &MarketMarkEvidence) -> 
     );
     let mut connection = mark_evidence_db(path)?;
     let transaction = connection.transaction()?;
-    transaction.execute(
+    let inserted = transaction.execute(
         "INSERT OR IGNORE INTO executable_market_mark_evidence
          (symbol, quote_timestamp_ms, bid, ask, source_epoch, source_cursor, source_record_id)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
@@ -1607,7 +1747,7 @@ fn persist_mark_evidence_sync(path: &PathBuf, evidence: &MarketMarkEvidence) -> 
             evidence.source_cursor as i64,
             evidence.source_record_id,
         ],
-    )?;
+    )? > 0;
     let stored: (String, i64, f64, f64, String) = transaction.query_row(
         "SELECT symbol, quote_timestamp_ms, bid, ask, source_record_id
          FROM executable_market_mark_evidence
@@ -1635,26 +1775,84 @@ fn persist_mark_evidence_sync(path: &PathBuf, evidence: &MarketMarkEvidence) -> 
             && stored.4 == evidence.source_record_id,
         "source identity was reused for different market mark evidence"
     );
-    let cutoff = mark_evidence_retention_cutoff()? as u64;
-    transaction.execute(
-        "DELETE FROM executable_market_mark_evidence WHERE quote_timestamp_ms < ?1",
-        [cutoff as i64],
-    )?;
-    transaction.execute(
-        "DELETE FROM executable_market_mark_evidence WHERE evidence_cursor IN (
-             SELECT evidence_cursor FROM executable_market_mark_evidence
-             WHERE symbol = ?1 ORDER BY evidence_cursor DESC LIMIT -1 OFFSET ?2
-         )",
-        params![evidence.symbol, MAX_MARK_EVIDENCE_PER_SYMBOL as i64],
-    )?;
-    transaction.execute(
-        "DELETE FROM executable_market_mark_evidence WHERE evidence_cursor IN (
-             SELECT evidence_cursor FROM executable_market_mark_evidence
-             ORDER BY evidence_cursor DESC LIMIT -1 OFFSET ?1
-         )",
-        [MAX_MARK_EVIDENCE_RECORDS as i64],
-    )?;
+    let sweep_now_ms = now_ms()?;
+    let state = mark_evidence_state_snapshot(path)?;
+    let retention_sweep_due = mark_evidence_retention_sweep_due_for_path(path, sweep_now_ms);
+    let mut row_count = state.row_count + usize::from(inserted);
+    let mut rows_by_symbol = None;
+    if retention_sweep_due {
+        let cutoff = mark_evidence_retention_cutoff()? as u64;
+        transaction.execute(
+            "DELETE FROM executable_market_mark_evidence WHERE quote_timestamp_ms < ?1",
+            [cutoff as i64],
+        )?;
+        transaction.execute(
+            "DELETE FROM executable_market_mark_evidence WHERE evidence_cursor IN (
+                 SELECT evidence_cursor FROM executable_market_mark_evidence
+                 WHERE symbol = ?1 ORDER BY evidence_cursor DESC LIMIT -1 OFFSET ?2
+             )",
+            params![evidence.symbol, MAX_MARK_EVIDENCE_PER_SYMBOL as i64],
+        )?;
+        transaction.execute(
+            "DELETE FROM executable_market_mark_evidence WHERE evidence_cursor IN (
+                 SELECT evidence_cursor FROM executable_market_mark_evidence
+                 ORDER BY evidence_cursor DESC LIMIT -1 OFFSET ?1
+             )",
+            [MAX_MARK_EVIDENCE_RECORDS as i64],
+        )?;
+        let counts = mark_evidence_counts(&transaction)?;
+        row_count = counts.values().sum();
+        rows_by_symbol = Some(counts);
+    } else if inserted {
+        let mut counts = state.rows_by_symbol.clone();
+        *counts.entry(evidence.symbol.clone()).or_default() += 1;
+        let symbol_count = state
+            .rows_by_symbol
+            .get(&evidence.symbol)
+            .copied()
+            .unwrap_or(0)
+            + 1;
+        if symbol_count > MAX_MARK_EVIDENCE_PER_SYMBOL {
+            let stale = oldest_mark_evidence_rows(
+                &transaction,
+                Some(&evidence.symbol),
+                symbol_count - MAX_MARK_EVIDENCE_PER_SYMBOL,
+            )?;
+            delete_mark_evidence_rows(&transaction, &stale)?;
+            row_count = row_count.saturating_sub(stale.len());
+            if let Some(count) = counts.get_mut(&evidence.symbol) {
+                *count = count.saturating_sub(stale.len());
+                if *count == 0 {
+                    counts.remove(&evidence.symbol);
+                }
+            }
+        }
+        if row_count > MAX_MARK_EVIDENCE_RECORDS {
+            let stale = oldest_mark_evidence_rows(
+                &transaction,
+                None,
+                row_count - MAX_MARK_EVIDENCE_RECORDS,
+            )?;
+            delete_mark_evidence_rows(&transaction, &stale)?;
+            row_count = row_count.saturating_sub(stale.len());
+            for (_, symbol) in stale {
+                if let Some(count) = counts.get_mut(&symbol) {
+                    *count = count.saturating_sub(1);
+                    if *count == 0 {
+                        counts.remove(&symbol);
+                    }
+                }
+            }
+        }
+        rows_by_symbol = Some(counts);
+    }
     transaction.commit()?;
+    mark_evidence_state_committed(
+        path,
+        retention_sweep_due.then_some(sweep_now_ms),
+        row_count,
+        rows_by_symbol,
+    );
     Ok(())
 }
 
@@ -1861,6 +2059,18 @@ mod tests {
             std::process::id(),
             now_ms().unwrap_or_default()
         ))
+    }
+
+    #[test]
+    fn mark_evidence_retention_sweep_is_bounded_to_one_per_minute() {
+        let interval = MARK_EVIDENCE_RETENTION_SWEEP_INTERVAL.as_millis() as u64;
+        assert!(mark_evidence_retention_sweep_due(0, 1_000));
+        assert!(!mark_evidence_retention_sweep_due(
+            1_000,
+            1_000 + interval - 1
+        ));
+        assert!(mark_evidence_retention_sweep_due(1_000, 1_000 + interval));
+        assert!(!mark_evidence_retention_sweep_due(2_000, 1_000));
     }
 
     #[test]

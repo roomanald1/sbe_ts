@@ -640,6 +640,8 @@ mod scout_path_persistence_tests {
             execution_quality_cache: Arc::new(Mutex::new(None)),
             decision_quality_cache: Arc::new(Mutex::new(None)),
             calibration_records_cache: Arc::new(Mutex::new(None)),
+            historical_audit_reads: Arc::new(HistoricalAuditReadControl::default()),
+            ui_snapshot_cache: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -960,6 +962,8 @@ mod structure_identity_checkpoint_tests {
             execution_quality_cache: Arc::new(Mutex::new(None)),
             decision_quality_cache: Arc::new(Mutex::new(None)),
             calibration_records_cache: Arc::new(Mutex::new(None)),
+            historical_audit_reads: Arc::new(HistoricalAuditReadControl::default()),
+            ui_snapshot_cache: Arc::new(tokio::sync::Mutex::new(None)),
         }
     }
 
@@ -1038,6 +1042,8 @@ mod structure_identity_checkpoint_tests {
             execution_quality_cache: Arc::new(Mutex::new(None)),
             decision_quality_cache: Arc::new(Mutex::new(None)),
             calibration_records_cache: Arc::new(Mutex::new(None)),
+            historical_audit_reads: Arc::new(HistoricalAuditReadControl::default()),
+            ui_snapshot_cache: Arc::new(tokio::sync::Mutex::new(None)),
         };
         assert!(
             store

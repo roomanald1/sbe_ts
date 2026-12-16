@@ -125,3 +125,7 @@ agent-index:
 agent-efficiency hours="4":
     python3 scripts/agent/rollout_index.py --hours 24 --files 1000
     python3 scripts/agent/efficiency/development_report.py --hours {{hours}}
+
+# Unified SBE diagnostics
+diagnose *args:
+    python3 -u scripts/diagnostics/diagnose.py {{args}}

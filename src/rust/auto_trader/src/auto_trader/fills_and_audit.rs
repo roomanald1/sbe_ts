@@ -1004,11 +1004,23 @@ fn action_fill_cashflow_fx_evidence(fill: &serde_json::Value) -> Option<serde_js
         .filter(|currency| !currency.trim().is_empty())
         .map(str::to_ascii_uppercase);
     let cashflow = &fill["action_fill_cashflow_evidence"];
+    let blockers = cashflow["blockers"].as_array()?;
+    let complete_source_cashflow =
+        cashflow["complete"] == true && cashflow["synthetic"] == false && blockers.is_empty();
+    // A controlled synthetic action arm may make the aggregate cashflow
+    // ineligible for certification without invalidating its independently
+    // source-backed fill-time FX observations. Accept that one exact blocker
+    // here; the enclosing executable evidence remains synthetic and
+    // non-certifiable, while every FX mark below still passes fill identity,
+    // timestamp, freshness and source-lineage checks.
+    let synthetic_action_lineage_only = cashflow["complete"] == false
+        && cashflow["synthetic"] == true
+        && blockers.len() == 1
+        && blockers[0].as_str() == Some("synthetic_action_arm_lineage_ineligible");
     if fill_id.is_empty()
         || fill_timestamp_ms == 0
         || cashflow["schema_version"].as_u64() != Some(1)
-        || cashflow["complete"] != true
-        || cashflow["synthetic"] != false
+        || !(complete_source_cashflow || synthetic_action_lineage_only)
         || cashflow["fill_id"].as_str() != Some(fill_id)
         || cashflow["fill_timestamp_utc_ms"].as_u64() != Some(fill_timestamp_ms)
         || cashflow["symbol"].as_str() != Some(symbol)
@@ -1020,9 +1032,6 @@ fn action_fill_cashflow_fx_evidence(fill: &serde_json::Value) -> Option<serde_js
                 .as_str()
                 .is_none_or(|value| !value.eq_ignore_ascii_case(currency))
         })
-        || cashflow["blockers"]
-            .as_array()
-            .is_none_or(|blockers| !blockers.is_empty())
     {
         return None;
     }
@@ -3070,6 +3079,39 @@ mod strategy_lot_pnl_tests {
         let mut incomplete = fill.clone();
         incomplete["action_fill_cashflow_evidence"]["complete"] = serde_json::json!(false);
         assert!(action_fill_cashflow_fx_evidence(&incomplete).is_none());
+
+        let mut synthetic_action_lineage = action_fill_cashflow_fixture();
+        synthetic_action_lineage["action_fill_cashflow_evidence"]["complete"] =
+            serde_json::json!(false);
+        synthetic_action_lineage["action_fill_cashflow_evidence"]["synthetic"] =
+            serde_json::json!(true);
+        synthetic_action_lineage["action_fill_cashflow_evidence"]["blockers"] =
+            serde_json::json!(["synthetic_action_arm_lineage_ineligible"]);
+        let evidence = action_fill_cashflow_fx_evidence(&synthetic_action_lineage)
+            .expect("synthetic action lineage does not invalidate an exact source-backed FX mark");
+        assert_eq!(evidence["fill_id"], synthetic_action_lineage["fill_id"]);
+        assert_eq!(evidence["fill_timestamp_ms"], 200_005);
+        assert_eq!(evidence["fx_marks"][0]["synthetic"], false);
+        assert_eq!(
+            evidence["fx_marks"][0]["source_lineage"]["source_record_id"],
+            "USDT-USD:195000"
+        );
+
+        synthetic_action_lineage["action_fill_cashflow_evidence"]["blockers"] =
+            serde_json::json!([
+                "synthetic_action_arm_lineage_ineligible",
+                "action_fill_cash_source_fx_mark_missing:EUR"
+            ]);
+        assert!(action_fill_cashflow_fx_evidence(&synthetic_action_lineage).is_none());
+
+        let mut synthetic_fx = action_fill_cashflow_fixture();
+        synthetic_fx["action_fill_cashflow_evidence"]["synthetic"] = serde_json::json!(true);
+        synthetic_fx["action_fill_cashflow_evidence"]["complete"] = serde_json::json!(false);
+        synthetic_fx["action_fill_cashflow_evidence"]["blockers"] =
+            serde_json::json!(["synthetic_action_arm_lineage_ineligible"]);
+        synthetic_fx["action_fill_cashflow_evidence"]["fx_marks"][0]["synthetic"] =
+            serde_json::json!(true);
+        assert!(action_fill_cashflow_fx_evidence(&synthetic_fx).is_none());
 
         let mut wrong_currency = fill.clone();
         wrong_currency["action_fill_cashflow_evidence"]["fx_marks"][0]["currency"] =

@@ -239,6 +239,205 @@ pub struct SignalStore {
     decision_quality_cache:
         Arc<Mutex<Option<(Option<u64>, Instant, AutoTraderDecisionQualitySummary)>>>,
     calibration_records_cache: Arc<Mutex<Option<(Instant, Arc<Vec<StoredSignalRecord>>)>>>,
+    historical_audit_reads: Arc<HistoricalAuditReadControl>,
+    ui_snapshot_cache: Arc<tokio::sync::Mutex<Option<(Instant, serde_json::Value)>>>,
+}
+
+#[derive(Default)]
+struct HistoricalAuditOperationStats {
+    queries: u64,
+    failures: u64,
+    cancellations: u64,
+    rows: u64,
+    payload_bytes: u64,
+    duration_ms: u64,
+}
+
+#[derive(Default)]
+struct HistoricalAuditStats {
+    active: usize,
+    peak_active: usize,
+    snapshot_cache_hits: u64,
+    audit_batches_enqueued: u64,
+    audit_events_enqueued: u64,
+    audit_batches_acknowledged: u64,
+    audit_events_acknowledged: u64,
+    audit_write_failures: u64,
+    audit_ack_latency_total_ns: u64,
+    audit_ack_latency_max_ns: u64,
+    operations: std::collections::BTreeMap<&'static str, HistoricalAuditOperationStats>,
+}
+
+pub struct HistoricalAuditReadControl {
+    permits: Arc<tokio::sync::Semaphore>,
+    stats: std::sync::Mutex<HistoricalAuditStats>,
+}
+
+impl Default for HistoricalAuditReadControl {
+    fn default() -> Self {
+        Self {
+            permits: Arc::new(tokio::sync::Semaphore::new(2)),
+            stats: std::sync::Mutex::new(HistoricalAuditStats::default()),
+        }
+    }
+}
+
+pub(super) struct HistoricalAuditReadOutput<T> {
+    pub value: T,
+    pub rows: usize,
+    pub payload_bytes: usize,
+}
+
+struct HistoricalAuditRequestGuard {
+    control: Arc<HistoricalAuditReadControl>,
+    operation: &'static str,
+    complete: bool,
+}
+
+impl Drop for HistoricalAuditRequestGuard {
+    fn drop(&mut self) {
+        if !self.complete {
+            self.control.cancelled(self.operation);
+        }
+    }
+}
+
+impl HistoricalAuditReadControl {
+    pub(super) fn begin(&self, operation: &'static str) {
+        let mut stats = self.stats.lock().unwrap_or_else(|error| error.into_inner());
+        stats.active += 1;
+        stats.peak_active = stats.peak_active.max(stats.active);
+        stats.operations.entry(operation).or_default().queries += 1;
+    }
+
+    pub(super) fn finish(
+        &self,
+        operation: &'static str,
+        elapsed: std::time::Duration,
+        rows: usize,
+        bytes: usize,
+        failed: bool,
+    ) {
+        let mut stats = self.stats.lock().unwrap_or_else(|error| error.into_inner());
+        stats.active = stats.active.saturating_sub(1);
+        let operation = stats.operations.entry(operation).or_default();
+        operation.failures += u64::from(failed);
+        operation.rows += rows as u64;
+        operation.payload_bytes += bytes as u64;
+        operation.duration_ms += elapsed.as_millis().min(u64::MAX as u128) as u64;
+    }
+
+    pub(super) fn cancelled(&self, operation: &'static str) {
+        self.stats
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .operations
+            .entry(operation)
+            .or_default()
+            .cancellations += 1;
+    }
+
+    pub(super) fn snapshot_cache_hit(&self) {
+        self.stats
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .snapshot_cache_hits += 1;
+    }
+
+    pub(super) fn audit_batch_enqueued(&self, events: usize) {
+        let mut stats = self.stats.lock().unwrap_or_else(|error| error.into_inner());
+        stats.audit_batches_enqueued += 1;
+        stats.audit_events_enqueued += events as u64;
+    }
+
+    pub(super) fn audit_batch_acknowledged(
+        &self,
+        events: usize,
+        elapsed: std::time::Duration,
+        succeeded: bool,
+    ) {
+        let mut stats = self.stats.lock().unwrap_or_else(|error| error.into_inner());
+        if succeeded {
+            stats.audit_batches_acknowledged += 1;
+            stats.audit_events_acknowledged += events as u64;
+        } else {
+            stats.audit_write_failures += 1;
+        }
+        let elapsed_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
+        stats.audit_ack_latency_total_ns = stats.audit_ack_latency_total_ns.saturating_add(elapsed_ns);
+        stats.audit_ack_latency_max_ns = stats.audit_ack_latency_max_ns.max(elapsed_ns);
+    }
+
+    pub fn snapshot(&self) -> serde_json::Value {
+        let stats = self.stats.lock().unwrap_or_else(|error| error.into_inner());
+        let operations = stats
+            .operations
+            .iter()
+            .map(|(name, value)| {
+                (
+                    (*name).to_owned(),
+                    serde_json::json!({
+                        "queries": value.queries,
+                        "failures": value.failures,
+                        "cancelled_requests": value.cancellations,
+                        "rows": value.rows,
+                        "payload_bytes": value.payload_bytes,
+                        "duration_ms": value.duration_ms,
+                    }),
+                )
+            })
+            .collect::<serde_json::Map<_, _>>();
+        serde_json::json!({
+            "active": stats.active,
+            "peak_active": stats.peak_active,
+            "snapshot_cache_hits": stats.snapshot_cache_hits,
+            "audit_write": {
+                "batches_enqueued": stats.audit_batches_enqueued,
+                "events_enqueued": stats.audit_events_enqueued,
+                "batches_acknowledged": stats.audit_batches_acknowledged,
+                "events_acknowledged": stats.audit_events_acknowledged,
+                "failed_attempts": stats.audit_write_failures,
+                "ack_latency_total_ns": stats.audit_ack_latency_total_ns,
+                "ack_latency_max_ns": stats.audit_ack_latency_max_ns,
+            },
+            "concurrency_limit": self.permits.available_permits() + stats.active,
+            "operations": operations,
+        })
+    }
+
+    pub(super) async fn run<T, F>(
+        self: &Arc<Self>,
+        operation: &'static str,
+        read: F,
+    ) -> anyhow::Result<T>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> anyhow::Result<HistoricalAuditReadOutput<T>> + Send + 'static,
+    {
+        let permit = self.permits.clone().acquire_owned().await?;
+        let mut request = HistoricalAuditRequestGuard {
+            control: self.clone(),
+            operation,
+            complete: false,
+        };
+        self.begin(operation);
+        let control = self.clone();
+        let result = tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            let started = std::time::Instant::now();
+            let result = read();
+            let (rows, bytes) = result
+                .as_ref()
+                .map(|output| (output.rows, output.payload_bytes))
+                .unwrap_or_default();
+            control.finish(operation, started.elapsed(), rows, bytes, result.is_err());
+            result.map(|output| output.value)
+        })
+        .await
+        .map_err(|error| anyhow::anyhow!("historical audit read task failed: {error}"))?;
+        request.complete = true;
+        result
+    }
 }
 
 struct WriteRequest {
@@ -277,6 +476,7 @@ enum WriteOperation {
     ScoutPathFailure(Vec<String>),
     ScoutPathComplete(String),
     AuditMaintenance,
+    StrategyRejectionRetention,
     Audit {
         decision_id: String,
         stage: String,

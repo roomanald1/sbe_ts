@@ -208,6 +208,12 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
             let audit_maintenance_requested = batch
                 .iter()
                 .any(|request| matches!(&request.operation, WriteOperation::AuditMaintenance));
+            let strategy_rejection_retention_requested = batch.iter().any(|request| {
+                matches!(
+                    &request.operation,
+                    WriteOperation::StrategyRejectionRetention
+                )
+            });
             for request in &batch {
                 match &request.operation {
                     WriteOperation::Records(records) => {
@@ -311,7 +317,7 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                             ));
                         }
                     }
-                    WriteOperation::AuditMaintenance => {}
+                    WriteOperation::AuditMaintenance | WriteOperation::StrategyRejectionRetention => {}
                     WriteOperation::ScoutRegistration { decision_id, symbol, signal_timestamp, direction, entry_price, entry_bid, entry_ask, entry_quote_timestamp } => {
                         scout_registrations.push((decision_id, symbol, signal_timestamp, direction, entry_price, entry_bid, entry_ask, entry_quote_timestamp));
                     }
@@ -523,6 +529,18 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                     .as_millis()
                     .min(i64::MAX as u128) as i64;
                 prune_auto_trader_funnel_storage(&transaction, as_of_ms)?;
+            }
+            if strategy_rejection_retention_requested {
+                let as_of_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_millis()
+                    .min(i64::MAX as u128) as i64;
+                transaction.execute(
+                    "DELETE FROM auto_trader_audit
+                     WHERE stage = 'strategy_rejection' AND timestamp < ?1",
+                    [as_of_ms.saturating_sub(STRATEGY_REJECTION_AUDIT_RETENTION_MS as i64)],
+                )?;
             }
             if !scout_registrations.is_empty() {
                 let mut insert = transaction.prepare(

@@ -52,6 +52,7 @@ Review repository drift, affected work packages, diagnostic impact, contract can
 - Do not recreate existing diagnostic capabilities in temporary scripts.
 - Do not run every available diagnostic by default. Select tools according to the task and its acceptance requirements.
 - Do not extend diagnostic tooling during implementation unless a demonstrated blocker requires it.
+- Mandatory diagnostic-first workflow: run `just diagnose capabilities`, then `just diagnose MODE --help`; use the narrowest applicable mode and read its compact repair brief/investigation packet before manual source or runtime inspection. The central capability index is `scripts/diagnostics/CAPABILITIES.md`. Reuse valid reports and extend existing diagnostic capabilities for missing reusable evidence; do not create competing tools.
 
 ### Tool Selection
 
