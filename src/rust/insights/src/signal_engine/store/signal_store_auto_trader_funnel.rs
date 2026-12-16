@@ -3918,6 +3918,222 @@ mod auto_trader_funnel_tests {
     }
 
     #[tokio::test]
+    async fn audit_batch_commit_and_lost_ack_retry_keep_raw_and_funnel_counts_idempotent() {
+        let path = unique_path("batch-writer");
+        let connection = SignalStore::open_audit_database_at(&path).unwrap();
+        let (writer, receiver) = mpsc::channel(4);
+        let writer_task =
+            tokio::task::spawn_blocking(move || run_database_writer(connection, receiver));
+        let timestamp_ms = current_window_end() - 1;
+        let records = ["BTC-USDT", "ETH-USDT"]
+            .into_iter()
+            .enumerate()
+            .map(|(index, symbol)| {
+                let decision_id = format!("batch-event-{index}");
+                let mut payload = rejection_payload(timestamp_ms, symbol);
+                payload["decision_id"] = serde_json::json!(decision_id);
+                AuditWriteRecord {
+                    decision_id,
+                    stage: "strategy_rejection".into(),
+                    timestamp: timestamp_ms,
+                    symbol: symbol.into(),
+                    payload: serde_json::to_vec(&payload).unwrap(),
+                }
+            })
+            .collect::<Vec<_>>();
+        for _ in 0..2 {
+            let (ack, response) = oneshot::channel();
+            writer
+                .send(WriteRequest {
+                    operation: WriteOperation::AuditBatch(records.clone()),
+                    ack,
+                })
+                .await
+                .unwrap();
+            response.await.unwrap().unwrap();
+        }
+        drop(writer);
+        writer_task.await.unwrap();
+
+        let connection = SignalStore::open_audit_database_at(&path).unwrap();
+        let raw_count: i64 = connection
+            .query_row("SELECT COUNT(*) FROM auto_trader_audit", [], |row| row.get(0))
+            .unwrap();
+        let (summary_count, detail_count): (i64, i64) = connection
+            .query_row(
+                "SELECT COALESCE(SUM(record_count), 0),
+                        COALESCE(SUM(detail_available_count), 0)
+                 FROM auto_trader_funnel_minute_summary",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let stored_details: i64 = connection
+            .query_row("SELECT COUNT(*) FROM auto_trader_funnel_event_detail", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(raw_count, 2);
+        assert_eq!((summary_count, detail_count, stored_details), (2, 2, 2));
+        drop(connection);
+        remove_database(&path);
+    }
+
+    #[tokio::test]
+    async fn funnel_retention_runs_on_maintenance_not_each_write_batch() {
+        let path = unique_path("audit-maintenance");
+        let now = current_window_end();
+        let stale_timestamp = now - AUTOTRADER_FUNNEL_DETAIL_RETENTION_MS - 1;
+        write_funnel_source_row(
+            &path,
+            "stale-rejection",
+            &rejection_payload(stale_timestamp, "BTC-USDT"),
+        )
+        .unwrap();
+        // Do not use open_audit_database_at here: its startup maintenance is
+        // intentionally allowed to prune before the periodic writer starts.
+        let connection = Connection::open(&path).unwrap();
+        let (writer, receiver) = mpsc::channel(4);
+        let writer_task =
+            tokio::task::spawn_blocking(move || run_database_writer(connection, receiver));
+
+        let timestamp_ms = now - 1;
+        let payload = rejection_payload(timestamp_ms, "BTC-USDT");
+        let (ack, response) = oneshot::channel();
+        writer
+            .send(WriteRequest {
+                operation: WriteOperation::Audit {
+                    decision_id: "fresh-rejection".into(),
+                    stage: "strategy_rejection".into(),
+                    timestamp: timestamp_ms,
+                    symbol: "BTC-USDT".into(),
+                    payload: serde_json::to_vec(&payload).unwrap(),
+                },
+                ack,
+            })
+            .await
+            .unwrap();
+        response.await.unwrap().unwrap();
+
+        let check_path = path.clone();
+        let stale_before_maintenance = tokio::task::spawn_blocking(move || {
+            let connection = Connection::open(check_path).unwrap();
+            connection
+                .query_row(
+                    "SELECT COUNT(*) FROM auto_trader_audit WHERE decision_id='stale-rejection'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap()
+        })
+        .await
+        .unwrap();
+        assert_eq!(stale_before_maintenance, 1);
+
+        let (ack, response) = oneshot::channel();
+        writer
+            .send(WriteRequest {
+                operation: WriteOperation::AuditMaintenance,
+                ack,
+            })
+            .await
+            .unwrap();
+        response.await.unwrap().unwrap();
+        drop(writer);
+        writer_task.await.unwrap();
+
+        let connection = Connection::open(&path).unwrap();
+        let stale_raw_after_maintenance: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM auto_trader_audit WHERE decision_id='stale-rejection'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let fresh_after_maintenance: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM auto_trader_audit WHERE decision_id='fresh-rejection'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let stale_details: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM auto_trader_funnel_event_detail WHERE decision_id='stale-rejection'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            stale_raw_after_maintenance, 1,
+            "funnel maintenance must not own strategy rejection raw retention"
+        );
+        assert_eq!(fresh_after_maintenance, 1);
+        assert_eq!(stale_details, 0);
+        drop(connection);
+        remove_database(&path);
+    }
+
+    #[tokio::test]
+    async fn concurrent_audit_burst_is_bounded_acknowledged_and_lossless() {
+        const EVENTS: usize = 512;
+        const PRODUCERS: usize = 16;
+        let path = unique_path("audit-concurrent-burst");
+        let connection = SignalStore::open_audit_database_at(&path).unwrap();
+        let (writer, receiver) = mpsc::channel(32);
+        let writer_task =
+            tokio::task::spawn_blocking(move || run_database_writer(connection, receiver));
+        let timestamp_ms = current_window_end() - 1;
+        let started = std::time::Instant::now();
+        let mut producers = tokio::task::JoinSet::new();
+        for producer in 0..PRODUCERS {
+            let writer = writer.clone();
+            producers.spawn(async move {
+                let mut acknowledged = 0;
+                for index in (producer..EVENTS).step_by(PRODUCERS) {
+                    let decision_id = format!("burst-{index}");
+                    let payload = rejection_payload(timestamp_ms, "BTC-USDT");
+                    let (ack, response) = oneshot::channel();
+                    writer
+                        .send(WriteRequest {
+                            operation: WriteOperation::Audit {
+                                decision_id,
+                                stage: "strategy_rejection".to_owned(),
+                                timestamp: timestamp_ms,
+                                symbol: "BTC-USDT".to_owned(),
+                                payload: serde_json::to_vec(&payload).unwrap(),
+                            },
+                            ack,
+                        })
+                        .await
+                        .unwrap();
+                    response.await.unwrap().unwrap();
+                    acknowledged += 1;
+                }
+                acknowledged
+            });
+        }
+        let mut acknowledged = 0;
+        while let Some(result) = producers.join_next().await {
+            acknowledged += result.unwrap();
+        }
+        drop(writer);
+        writer_task.await.unwrap();
+        let elapsed_ms = started.elapsed().as_secs_f64() * 1_000.0;
+        let connection = Connection::open(&path).unwrap();
+        let stored: i64 = connection
+            .query_row("SELECT COUNT(*) FROM auto_trader_audit", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(acknowledged, EVENTS);
+        assert_eq!(stored, EVENTS as i64);
+        eprintln!(
+            "INSIGHTS_AUDIT_BURST producers={PRODUCERS} events={EVENTS} queue_capacity=32 acknowledged={acknowledged} persisted={stored} dropped=0 elapsed_ms={elapsed_ms:.3}"
+        );
+        drop(connection);
+        remove_database(&path);
+    }
+
+    #[tokio::test]
     async fn audit_transaction_failure_preserves_prior_state_and_retry_is_idempotent() {
         async fn submit(
             writer: &mpsc::Sender<WriteRequest>,

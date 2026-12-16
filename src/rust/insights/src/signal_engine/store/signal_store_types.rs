@@ -232,7 +232,7 @@ pub struct SignalStore {
     path: PathBuf,
     audit_path: PathBuf,
     writer: mpsc::Sender<WriteRequest>,
-    audit_writer: mpsc::Sender<WriteRequest>,
+    audit_writer: Arc<mpsc::Sender<WriteRequest>>,
     best_cache: Arc<Mutex<Option<(Instant, Vec<SignalSnapshot>)>>>,
     execution_quality_cache:
         Arc<Mutex<Option<(Option<u64>, Instant, AutoTraderExecutionQualitySummary)>>>,
@@ -244,6 +244,15 @@ pub struct SignalStore {
 struct WriteRequest {
     operation: WriteOperation,
     ack: oneshot::Sender<std::result::Result<(), String>>,
+}
+
+#[derive(Clone)]
+struct AuditWriteRecord {
+    decision_id: String,
+    stage: String,
+    timestamp: i64,
+    symbol: String,
+    payload: Vec<u8>,
 }
 
 enum WriteOperation {
@@ -267,6 +276,7 @@ enum WriteOperation {
     ScoutPathSamples(Vec<ScoutPathSample>),
     ScoutPathFailure(Vec<String>),
     ScoutPathComplete(String),
+    AuditMaintenance,
     Audit {
         decision_id: String,
         stage: String,
@@ -274,6 +284,7 @@ enum WriteOperation {
         symbol: String,
         payload: Vec<u8>,
     },
+    AuditBatch(Vec<AuditWriteRecord>),
 }
 
 #[derive(Serialize, Deserialize)]

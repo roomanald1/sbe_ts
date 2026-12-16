@@ -462,6 +462,8 @@ fn status(state: &AutoTraderState, settings: &Settings) -> StatusResponse {
         paper_learning_exploration_until_ms: settings.paper_learning_exploration_until_ms,
         decision_audit_queue_depth: state.audit_tx.depth(),
         execution_audit_queue_depth: state.execution_audit_tx.depth(),
+        decision_audit_in_flight_events: state.audit_tx.in_flight_depth(),
+        execution_audit_in_flight_events: state.execution_audit_tx.in_flight_depth(),
         decision_audit_queue_estimated_bytes: state.audit_tx.estimated_bytes(),
         execution_audit_queue_estimated_bytes: state.execution_audit_tx.estimated_bytes(),
         audit_coalesced_decisions: state.audit_tx.coalesced.load(Ordering::Relaxed),

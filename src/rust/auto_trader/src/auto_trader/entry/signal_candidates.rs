@@ -256,8 +256,8 @@ fn is_fallback_signal_candidate(signal: &Signal) -> bool {
     !is_daily_strategy_signal(signal)
 }
 
-fn live_strategy_source_signals(signals: &[Signal]) -> Vec<Signal> {
-    signals.iter().filter(|signal| !is_daily_strategy_signal(signal)).cloned().collect()
+fn live_strategy_source_signals<'a>(signals: &'a [Signal]) -> impl Iterator<Item = &'a Signal> + 'a {
+    signals.iter().filter(|signal| !is_daily_strategy_signal(signal))
 }
 
 fn live_worker_pre_evaluated(signal: &Signal) -> bool {
@@ -976,10 +976,15 @@ mod parallel_daily_candidate_tests {
         let daily = signal("trend-50-200", "bullish");
         let mut live_source = signal("unattributed", "bullish");
         live_source.strategy_candidate = false;
+        let second_live_source = signal("another-live-source", "bearish");
+        let inputs = [daily, live_source, second_live_source];
 
-        let sources = live_strategy_source_signals(&[daily, live_source.clone()]);
-        assert_eq!(sources.len(), 1);
+        let sources = live_strategy_source_signals(&inputs).collect::<Vec<_>>();
+        assert_eq!(sources.len(), 2);
+        assert!(std::ptr::eq(sources[0], &inputs[1]));
+        assert!(std::ptr::eq(sources[1], &inputs[2]));
         assert_eq!(sources[0].strategy.as_deref(), Some("unattributed"));
+        assert_eq!(sources[1].direction, "bearish");
     }
 
     #[test]

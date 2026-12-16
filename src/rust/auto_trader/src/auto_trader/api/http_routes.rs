@@ -1054,6 +1054,9 @@ fn spawn_decision_audit_worker(
     decision_health: Arc<AtomicU64>,
 ) -> tokio::task::JoinHandle<()> {
     tokio::spawn(async move {
+        const MAX_BATCH_EVENTS: usize = 32;
+        const MAX_BATCH_BYTES: usize = 2 * 1024 * 1024;
+        const MAX_BATCH_WAIT: Duration = Duration::from_millis(2);
         const WATERMARK_INTERVAL: Duration = Duration::from_secs(5 * 60);
         let mut watermark_interval = tokio::time::interval_at(
             tokio::time::Instant::now() + WATERMARK_INTERVAL,
@@ -1062,8 +1065,18 @@ fn spawn_decision_audit_worker(
         let watermark_in_flight = Arc::new(AtomicBool::new(false));
         loop {
             tokio::select! {
-                payload = decision_queue.recv() => {
-                    store_execution_audit_until_saved(&payload, &decision_health, 1).await;
+                first = decision_queue.recv() => {
+                    let payloads = decision_queue.collect_batch(
+                        first,
+                        MAX_BATCH_EVENTS,
+                        MAX_BATCH_BYTES,
+                        MAX_BATCH_WAIT,
+                    ).await;
+                    let estimated_bytes = payloads.iter().fold(0usize, |total, payload| {
+                        total.saturating_add(estimate_json_value_bytes(payload))
+                    });
+                    store_auto_trader_audit_batch_until_saved(&payloads, &decision_health, 1).await;
+                    decision_queue.acknowledge_in_flight(payloads.len(), estimated_bytes);
                     if decision_queue.depth() == 0 {
                         decision_health.fetch_or(1, Ordering::Relaxed);
                     }
@@ -1222,7 +1235,9 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
     tokio::spawn(async move {
         loop {
             let payload = execution_queue.recv().await;
+            let estimated_bytes = estimate_json_value_bytes(&payload);
             store_execution_audit_until_saved(&payload, &execution_health, 2).await;
+            execution_queue.acknowledge_in_flight(1, estimated_bytes);
             if execution_queue.depth() == 0 {
                 execution_health.fetch_or(2, Ordering::Relaxed);
             }
@@ -3868,6 +3883,11 @@ mod decision_audit_worker_tests {
         release_retry: Arc<Notify>,
     }
 
+    #[derive(Clone)]
+    struct RecordingBatchInsights {
+        requests: Arc<Mutex<Vec<crate::service_rpc::RpcRequest>>>,
+    }
+
     #[rsocket_rust::async_trait]
     impl RSocket for FailingThenRecoveringInsights {
         async fn metadata_push(&self, _request: Payload) -> rsocket_rust::Result<()> {
@@ -3920,6 +3940,47 @@ mod decision_audit_worker_tests {
         }
     }
 
+    #[rsocket_rust::async_trait]
+    impl RSocket for RecordingBatchInsights {
+        async fn metadata_push(&self, _request: Payload) -> rsocket_rust::Result<()> {
+            anyhow::bail!("unsupported")
+        }
+
+        async fn fire_and_forget(&self, _request: Payload) -> rsocket_rust::Result<()> {
+            anyhow::bail!("unsupported")
+        }
+
+        async fn request_response(
+            &self,
+            payload: Payload,
+        ) -> rsocket_rust::Result<Option<Payload>> {
+            let request: crate::service_rpc::RpcRequest =
+                serde_json::from_slice(payload.data().unwrap())?;
+            self.requests.lock().unwrap().push(request);
+            let response = crate::service_rpc::RpcResponse {
+                status: 204,
+                body: serde_json::Value::Null,
+                headers: Default::default(),
+            };
+            Ok(Some(
+                Payload::builder()
+                    .set_data(serde_json::to_vec(&response).unwrap())
+                    .build(),
+            ))
+        }
+
+        fn request_stream(&self, _request: Payload) -> Flux<rsocket_rust::Result<Payload>> {
+            Box::pin(futures_util::stream::empty())
+        }
+
+        fn request_channel(
+            &self,
+            _requests: Flux<rsocket_rust::Result<Payload>>,
+        ) -> Flux<rsocket_rust::Result<Payload>> {
+            Box::pin(futures_util::stream::empty())
+        }
+    }
+
     #[tokio::test]
     async fn decision_queue_recovers_health_only_after_retry_is_durable_and_drained() {
         let _environment = service_endpoint_environment_lock();
@@ -3948,20 +4009,27 @@ mod decision_audit_worker_tests {
             DECISION_AUDIT_QUEUE_MAX_BYTES,
         );
         let health = Arc::new(AtomicU64::new(3));
-        let payload = serde_json::json!({
-            "decision_id": "decision:v1:worker-retry-once",
-            "stage": "decision",
-            "timestamp": 1_800_000_000_000_u64,
-            "symbol": "BTC-USDT",
-            "decision": {"status": "held"}
-        });
-        assert_eq!(queue.enqueue(payload), AuditEnqueueResult::Queued);
+        let payloads = (0..3)
+            .map(|index| {
+                serde_json::json!({
+                    "decision_id": format!("decision:v1:worker-retry-{index}"),
+                    "stage": "decision",
+                    "timestamp": 1_800_000_000_000_u64 + index as u64,
+                    "symbol": format!("S{index}-USDT"),
+                    "decision": {"status": "held"}
+                })
+            })
+            .collect::<Vec<_>>();
+        for payload in &payloads {
+            assert_eq!(queue.enqueue(payload.clone()), AuditEnqueueResult::Queued);
+        }
         let worker = spawn_decision_audit_worker(queue.clone(), Arc::clone(&health));
 
         tokio::time::timeout(Duration::from_secs(3), retry_seen.notified())
             .await
             .expect("failed first request reaches the controlled retry");
         assert_eq!(queue.depth(), 0, "event is in flight during retry");
+        assert_eq!(queue.in_flight_depth(), payloads.len());
         assert_eq!(queue.dropped.load(Ordering::Relaxed), 0);
         assert_eq!(health.load(Ordering::Relaxed) & 1, 0);
         assert_eq!(health.load(Ordering::Relaxed) & 2, 2);
@@ -3975,6 +4043,7 @@ mod decision_audit_worker_tests {
         .await
         .expect("health recovers after the successful retry and empty queue");
         assert_eq!(queue.depth(), 0);
+        assert_eq!(queue.in_flight_depth(), 0);
         assert_eq!(queue.dropped.load(Ordering::Relaxed), 0);
 
         let attempts = requests.lock().unwrap().clone();
@@ -3988,10 +4057,103 @@ mod decision_audit_worker_tests {
             "retry keeps the exact decision identity"
         );
         assert_eq!(attempts[0].method, "POST");
-        assert_eq!(attempts[0].path, "/signals/auto-trader-audit");
-        assert_eq!(
-            attempts[0].body.as_ref().unwrap()["decision_id"],
-            "decision:v1:worker-retry-once"
+        assert_eq!(attempts[0].path, "/signals/auto-trader-audit/batch");
+        assert_eq!(attempts[0].body.as_ref().unwrap().as_array().unwrap(), &payloads);
+
+        worker.abort();
+        server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn decision_worker_batches_512_queued_events_without_loss_or_duplicate_identity() {
+        const EVENT_COUNT: usize = 512;
+        const MAX_EXPECTED_BATCHES: usize = 16;
+
+        let _environment = service_endpoint_environment_lock();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let responder = RecordingBatchInsights {
+            requests: Arc::clone(&requests),
+        };
+        let server = RSocketFactory::receive()
+            .transport(WebsocketServerTransport::from(address.to_string()))
+            .acceptor(Box::new(move |_, _| Ok(Box::new(responder.clone()))))
+            .serve();
+        let server_task = tokio::spawn(server);
+        let _endpoint = InsightsEndpointGuard::set(format!("ws://{address}"));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let queue = AuditQueue::new(
+            DECISION_AUDIT_QUEUE_CAPACITY,
+            DECISION_AUDIT_QUEUE_MAX_BYTES,
+        );
+        let health = Arc::new(AtomicU64::new(3));
+        let payloads = (0..EVENT_COUNT)
+            .map(|index| {
+                serde_json::json!({
+                    "decision_id": format!("decision:v1:burst-{index}"),
+                    "stage": "decision",
+                    "timestamp": 1_800_000_000_000_u64 + index as u64,
+                    "symbol": format!("S{index}-USDT"),
+                    "decision": {"status": "held"}
+                })
+            })
+            .collect::<Vec<_>>();
+        for payload in &payloads {
+            assert_eq!(queue.enqueue(payload.clone()), AuditEnqueueResult::Queued);
+        }
+        assert_eq!(queue.depth(), EVENT_COUNT);
+
+        let expected_ids = payloads
+            .iter()
+            .map(|payload| payload["decision_id"].as_str().unwrap().to_owned())
+            .collect::<std::collections::HashSet<_>>();
+        let started_at = std::time::Instant::now();
+        let worker = spawn_decision_audit_worker(queue.clone(), Arc::clone(&health));
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while queue.depth() != 0 || queue.in_flight_depth() != 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("all queued and in-flight decisions drain after durable acknowledgements");
+        let elapsed = started_at.elapsed();
+
+        assert_eq!(queue.dropped.load(Ordering::Relaxed), 0);
+        assert_eq!(queue.coalesced.load(Ordering::Relaxed), 0);
+        assert_eq!(health.load(Ordering::Relaxed) & 1, 1);
+        assert_eq!(queue.estimated_bytes(), 0);
+
+        let requests = requests.lock().unwrap().clone();
+        assert!(
+            requests.len() <= MAX_EXPECTED_BATCHES,
+            "512 decisions should require at most 16 batched RPCs; got {}",
+            requests.len()
+        );
+        let mut actual_ids = Vec::with_capacity(EVENT_COUNT);
+        for request in &requests {
+            assert_eq!(request.method, "POST");
+            assert_eq!(request.path, "/signals/auto-trader-audit/batch");
+            let events = request.body.as_ref().unwrap().as_array().unwrap();
+            assert!(!events.is_empty());
+            assert!(events.len() <= 32);
+            actual_ids.extend(
+                events
+                    .iter()
+                    .map(|event| event["decision_id"].as_str().unwrap().to_owned()),
+            );
+        }
+        assert_eq!(actual_ids.len(), EVENT_COUNT);
+        let unique_ids = actual_ids.iter().cloned().collect::<std::collections::HashSet<_>>();
+        assert_eq!(unique_ids.len(), EVENT_COUNT, "no decision identity is sent twice");
+        assert_eq!(unique_ids, expected_ids, "every queued identity is sent once");
+        println!(
+            "decision audit burst: events={EVENT_COUNT}, requests={}, serial_baseline={EVENT_COUNT}, elapsed_ms={}",
+            requests.len(),
+            elapsed.as_millis()
         );
 
         worker.abort();

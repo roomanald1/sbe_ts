@@ -13,6 +13,7 @@ import { projectLearningEvidenceWidget } from '../models/LearningEvidenceWidgetM
 
 let viteServer: ViteDevServer;
 let LearningEvidenceView: typeof import('./LearningEvidenceWidget').LearningEvidenceView;
+let TradeCandleInspector: typeof import('./TradeCandleInspector').TradeCandleInspector;
 
 before(async () => {
   viteServer = await createServer({
@@ -25,6 +26,11 @@ before(async () => {
   );
   LearningEvidenceView =
     module.LearningEvidenceView as typeof LearningEvidenceView;
+  const candleInspector = await viteServer.ssrLoadModule(
+    '/src/views/TradeCandleInspector.tsx',
+  );
+  TradeCandleInspector =
+    candleInspector.TradeCandleInspector as typeof TradeCandleInspector;
 });
 
 after(async () => {
@@ -142,6 +148,35 @@ function populatedEvidenceView(duplicateCohort = false) {
 }
 
 describe('LearningEvidenceView', () => {
+  it('keeps opportunity candle inspection unavailable when the source has no exact event timestamp', () => {
+    const markup = renderToStaticMarkup(
+      createElement(TradeCandleInspector, {
+        sourceLabel: 'Opportunity decision',
+        outcome: {
+          rowId: 'cycle-1:decision-1',
+          decisionId: 'decision-1',
+          symbol: 'BTC-USDT',
+        },
+      }),
+    );
+    assert.match(markup, /Decision-time candles unavailable/);
+    assert.match(markup, /cycle-1:decision-1/);
+    assert.match(markup, /decision-1/);
+    assert.doesNotMatch(markup, /<svg/);
+  });
+
+  it('offers sample-time candles for timestamped Learning cohorts without changing aggregate claims', () => {
+    const markup = renderToStaticMarkup(
+      createElement(LearningEvidenceView, {
+        view: populatedEvidenceView(),
+        tab: 'evidence',
+      }),
+    );
+    assert.match(markup, /Inspect sample-time candles/);
+    assert.match(markup, /<th>Last sample<\/th>/);
+    assert.doesNotMatch(markup, /<svg/);
+  });
+
   it('renders authoritative request state totals alongside bounded details', () => {
     const view = populatedEvidenceView();
     view.requestTotal = 105;

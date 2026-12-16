@@ -121,6 +121,19 @@ impl InsightsBrowserResponder {
                     body: Value::Null,
                 });
             }
+            ("POST", "/signals/auto-trader-audit/batch") => {
+                let events = request
+                    .body
+                    .context("audit batch request body is required")?
+                    .as_array()
+                    .context("audit batch body must be an array")?
+                    .clone();
+                self.store.save_auto_trader_audit_batch(events).await?;
+                return Ok(BrowserResponse {
+                    status: 204,
+                    body: Value::Null,
+                });
+            }
             ("GET", "/signals/book-snapshots") => serde_json::to_value(
                 self.store
                     .book_snapshots(
@@ -443,7 +456,7 @@ mod auto_trader_funnel_browser_tests {
             path: path.clone(),
             audit_path: path.clone(),
             writer,
-            audit_writer,
+            audit_writer: audit_writer.into(),
             best_cache: Arc::new(tokio::sync::Mutex::new(None)),
             execution_quality_cache: Arc::new(tokio::sync::Mutex::new(None)),
             decision_quality_cache: Arc::new(tokio::sync::Mutex::new(None)),

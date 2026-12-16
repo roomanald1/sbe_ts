@@ -32,7 +32,15 @@ import {
 
 type CandlestickWidgetProps = {
   widget: DashboardWidget;
-  connection: Connection;
+  connection?: Connection;
+  inspection?: boolean;
+  maxCandleCloseTimeMs?: number;
+  inspectionMarkers?: Array<{
+    id: string;
+    label: string;
+    timestampMs: number;
+    sourceId: string;
+  }>;
   analyses: CandlestickAnalysis[];
   onWidgetConfigChange: (
     widgetId: string,
@@ -227,6 +235,9 @@ function dateTimeInput(ms: number): string {
 export function CandlestickChartWidget({
   widget,
   connection,
+  inspection = false,
+  maxCandleCloseTimeMs,
+  inspectionMarkers = [],
   analyses,
   onWidgetConfigChange,
   onAnalysesChange,
@@ -241,6 +252,7 @@ export function CandlestickChartWidget({
       new CandlestickChartModel({
         widgetId,
         connection,
+        maxCandleCloseTimeMs,
         config,
         analyses,
         onConfigChange: (next) => onWidgetConfigChange(widgetId, next),
@@ -250,6 +262,7 @@ export function CandlestickChartWidget({
   );
   const state = useBehaviorSnapshot(model.state$);
   const candles = state.candles;
+  const historyFetchedAtMs = state.historyFetchedAtMs;
   const viewport = state.viewport;
   const width = state.chartSize.width;
   const height = state.chartSize.height;
@@ -501,7 +514,9 @@ export function CandlestickChartWidget({
 
   return (
     <section className="candlestick-widget" aria-label="Candlestick chart">
-      <div className="candlestick-controls">
+      <div
+        className={`candlestick-controls${inspection ? ' is-inspection' : ''}`}
+      >
         <label>
           Exchange
           <select
@@ -647,10 +662,44 @@ export function CandlestickChartWidget({
           {state.loading
             ? 'Loading candles…'
             : (state.error ??
-              (state.liveConnected ? 'Live' : 'Live disconnected'))}
+              (inspection
+                ? candles.length
+                  ? `${candles.length} history candles loaded`
+                  : 'No candle rows returned for this time range'
+                : state.liveConnected
+                  ? 'Live'
+                  : 'Live disconnected'))}
+          {inspection && !state.loading && !state.error && (
+            <>
+              {' '}
+              · Coverage: partial (candle history has no completeness guarantee)
+            </>
+          )}
         </span>
+        {inspection && (
+          <>
+            <span>
+              Source: {state.historySource ?? 'unavailable'} · fetched{' '}
+              {historyFetchedAtMs !== undefined &&
+              Number.isFinite(historyFetchedAtMs) &&
+              historyFetchedAtMs > 0
+                ? new Date(historyFetchedAtMs).toISOString()
+                : 'timestamp unavailable'}
+            </span>
+            <button
+              type="button"
+              aria-label="Reset chart zoom"
+              onClick={() => model.setViewport()}
+            >
+              Reset zoom
+            </button>
+          </>
+        )}
       </div>
-      <div className="candlestick-drawing-toolbar" aria-label="Drawing tools">
+      <div
+        className={`candlestick-drawing-toolbar${inspection ? ' is-inspection' : ''}`}
+        aria-label="Drawing tools"
+      >
         {TOOLS.map(({ type, label }) => (
           <button
             key={type}
@@ -877,6 +926,44 @@ export function CandlestickChartWidget({
                     </g>
                   );
                 })}
+              {inspection &&
+                inspectionMarkers
+                  .filter(
+                    (marker) =>
+                      marker.timestampMs <=
+                        (maxCandleCloseTimeMs ?? Number.POSITIVE_INFINITY) &&
+                      marker.timestampMs >= viewport.startTimeMs &&
+                      marker.timestampMs <= viewport.endTimeMs,
+                  )
+                  .map((marker, index) => {
+                    const x = scales.x(marker.timestampMs);
+                    return (
+                      <g
+                        key={marker.id}
+                        data-inspection-event={marker.id}
+                        pointerEvents="none"
+                      >
+                        <title>{`${marker.label} · ${new Date(marker.timestampMs).toISOString()} · source ${marker.sourceId}`}</title>
+                        <line
+                          x1={x}
+                          x2={x}
+                          y1={PLOT.top}
+                          y2={PLOT.top + scales.plot.height}
+                          stroke="var(--ink)"
+                          strokeDasharray="4 3"
+                          strokeWidth="1"
+                        />
+                        <text
+                          x={x + 3}
+                          y={PLOT.top + 11 + index * 12}
+                          fill="var(--ink)"
+                          fontSize="10"
+                        >
+                          {marker.label}
+                        </text>
+                      </g>
+                    );
+                  })}
               {state.structureOccurrences
                 .slice(0, 64)
                 .map((occurrence, index) => (

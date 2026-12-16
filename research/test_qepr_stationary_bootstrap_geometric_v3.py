@@ -15,7 +15,7 @@ class GeometricStationaryBootstrapV3Tests(unittest.TestCase):
         n, mean_block, draws = 8, 4, 100_000
         prefix = np.zeros((n + 1, 1), dtype=np.float64)
         mu = np.zeros(1, dtype=np.float64)
-        _, paths = _segment_stats(prefix, mu, draws, mean_block, 923741)
+        _, paths = _segment_stats(prefix, mu, draws, mean_block, np.uint64(923741))
         counts = np.zeros((n, n), dtype=np.int64)
         for t in range(n - 1):
             np.add.at(counts, (paths[:, t], paths[:, t + 1]), 1)
@@ -36,6 +36,15 @@ class GeometricStationaryBootstrapV3Tests(unittest.TestCase):
         self.assertGreaterEqual(a[0], 0)
         self.assertLessEqual(a[0], 256)
         self.assertTrue(math.isfinite(a[1]))
+
+    def test_exact_threshold_paths_take_direct_fallback(self):
+        x = np.zeros((32, 5), dtype=np.float64)
+        k, observed, fallbacks = stationary_bootstrap_exceedances_geometric(
+            x, 64, 14, 771, batch_size=32
+        )
+        self.assertEqual(observed, 0.0)
+        self.assertEqual(k, 64)
+        self.assertEqual(fallbacks, 64)
 
     def test_rejects_invalid_inputs(self):
         with self.assertRaises(ValueError):

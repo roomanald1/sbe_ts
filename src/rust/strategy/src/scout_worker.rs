@@ -2149,9 +2149,13 @@ async fn run_learning_scout_subscription(worker: Arc<StrategyWorker>) -> anyhow:
 async fn run_scout_insights_subscription(worker: Arc<StrategyWorker>) -> anyhow::Result<()> {
     let mut retry_delay = std::time::Duration::from_millis(500);
     loop {
-        match connect_scout_insights_stream(
-            &worker.config.insights_stream_url,
-            worker.config.strategy,
+        match crate::live_worker::bounded_insights_stream_connect(
+            "Insights Scout stream",
+            crate::live_worker::INSIGHTS_STRATEGY_STREAM_CONNECT_TIMEOUT,
+            connect_scout_insights_stream(
+                &worker.config.insights_stream_url,
+                worker.config.strategy,
+            ),
         )
         .await
         {
@@ -2292,6 +2296,30 @@ mod tests {
     use crate::{StrategyMarketSignal, StrategyReplayPoint};
     use serde_json::json;
     use std::collections::BTreeMap;
+
+    #[tokio::test]
+    async fn scout_insights_connect_timeout_returns_to_retry_and_next_attempt_can_connect() {
+        let timeout = std::time::Duration::from_millis(5);
+        let timed_out = crate::live_worker::bounded_insights_stream_connect(
+            "Insights Scout stream",
+            timeout,
+            std::future::pending::<anyhow::Result<()>>(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{timed_out:#}").contains("Insights Scout stream connection timed out")
+        );
+
+        let recovered = crate::live_worker::bounded_insights_stream_connect(
+            "Insights Scout stream",
+            timeout,
+            async { Ok::<_, anyhow::Error>("connected") },
+        )
+        .await
+        .unwrap();
+        assert_eq!(recovered, "connected");
+    }
 
     #[test]
     fn live_momentum_is_the_single_learning_evaluate_ingress_owner() {

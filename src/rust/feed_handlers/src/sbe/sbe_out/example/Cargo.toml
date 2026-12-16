@@ -8,3 +8,11 @@ edition = "2018"
 [lib]
 name = "example"
 path = "src/lib.rs"
+
+[profile.dev]
+incremental = false
+debug = 1
+
+[profile.test]
+incremental = false
+debug = 1

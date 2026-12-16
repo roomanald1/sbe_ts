@@ -50,3 +50,31 @@ src/rust/position_management/auto_trader_state.sqlite
 .beads-credential-key
 .beads/proxieddb/
 *.gate.lock*
+
+
+# Rust build output
+**/target/
+
+# SQLite databases
+*.sqlite
+*.sqlite3
+*.db
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+*.db-wal
+*.db-shm
+
+# Python generated files
+**/__pycache__/
+**/.venv/
+
+# Node generated files
+**/node_modules/
+
+# Runtime output
+*.log
+*.profraw
+*.profdata
+*.core

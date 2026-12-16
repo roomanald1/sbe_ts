@@ -35,3 +35,11 @@ name = "strategy_evaluation"
 harness = false
 [patch.crates-io]
 rsocket_rust = { path = "../vendor/rsocket_rust" }
+
+[profile.dev]
+incremental = false
+debug = 1
+
+[profile.test]
+incremental = false
+debug = 1

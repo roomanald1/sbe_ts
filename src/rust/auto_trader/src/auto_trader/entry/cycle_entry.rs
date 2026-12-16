@@ -1571,18 +1571,19 @@ async fn run_cycle_inner(
             );
         }
     }
-    let all_live_source_signals = live_strategy_source_signals(&dashboard.best);
-    let mut stale_live_source_signals = all_live_source_signals
-        .iter()
-        .filter(|signal| !signal_is_fresh(signal, now))
-        .cloned()
-        .collect::<Vec<_>>();
-    let has_live_source_signals = !all_live_source_signals.is_empty();
-    let mut live_source_signals = all_live_source_signals
-        .iter()
-        .filter(|signal| signal_is_fresh(signal, now))
-        .cloned()
-        .collect::<Vec<_>>();
+    let mut stale_live_source_signals = Vec::new();
+    let mut live_source_signals = Vec::new();
+    let mut has_live_source_signals = false;
+    let mut first_live_source_symbol = None;
+    for signal in live_strategy_source_signals(&dashboard.best) {
+        has_live_source_signals = true;
+        first_live_source_symbol.get_or_insert_with(|| signal.symbol.clone());
+        if signal_is_fresh(signal, now) {
+            live_source_signals.push(Signal::clone(signal));
+        } else {
+            stale_live_source_signals.push(Signal::clone(signal));
+        }
+    }
     for signal in &mut live_source_signals {
         inject_learned_parameters(&strategy_settings, signal);
     }
@@ -1606,10 +1607,7 @@ async fn run_cycle_inner(
     }
     let has_live_signal_strategies = !live_strategies.is_empty() && has_live_source_signals;
     if !live_strategies.is_empty() && live_source_signals.is_empty() {
-        let symbol = all_live_source_signals
-            .first()
-            .map(|signal| signal.symbol.as_str())
-            .unwrap_or("MARKET");
+        let symbol = first_live_source_symbol.as_deref().unwrap_or("MARKET");
         let reason = if stale_live_source_signals.is_empty() {
             "No live insight signal is available"
         } else {

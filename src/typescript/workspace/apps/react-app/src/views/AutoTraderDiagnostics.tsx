@@ -23,6 +23,7 @@ import {
   useBehaviorSnapshot,
 } from '@workspace/ui-platform';
 import { FeedToolbar } from './FeedToolbar';
+import { TradeCandleInspector } from './TradeCandleInspector';
 import {
   AutoTraderDiagnosticsModel,
   candidateBlockerLabel,
@@ -48,6 +49,7 @@ import {
   type PersistedAutoTraderFunnelGroupCount,
   type PersistedAutoTraderFunnelState,
   type PersistedAutoTraderFunnelDetailSelection,
+  type FunnelCandidate,
   type LearningEvidenceGainState,
   type PersistedDecisionAuditLossWatermarkState,
   filterFunnelCycles,
@@ -2185,7 +2187,8 @@ function DecisionFunnelPanelContent({
           ],
         ]
       : [];
-  const candidateDetails = funnelCycle?.candidateDetails ?? [];
+  const candidateDetails: FunnelCandidate[] =
+    funnelCycle?.candidateDetails ?? [];
   const coverageIsComplete =
     funnelCycle?.candidateCoverage?.state === 'complete' &&
     funnelCycle.candidateCoverage.truncated === false &&
@@ -3130,6 +3133,17 @@ function DecisionFunnelPanelContent({
                                   )}
                                 </pre>
                               </details>
+                              <details>
+                                <summary>Candlestick context</summary>
+                                <TradeCandleInspector
+                                  sourceLabel="Opportunity decision"
+                                  outcome={{
+                                    rowId: `${cycleId}:${candidate.decisionId}`,
+                                    decisionId: candidate.decisionId,
+                                    symbol: candidate.symbol,
+                                  }}
+                                />
+                              </details>
                             </li>
                           ),
                         )}
@@ -3708,6 +3722,17 @@ function StrategyRejectionAuditDialog({
               Exact stored audit ID:{' '}
               <code>{selectedRecord.decisionId ?? 'Unavailable'}</code>
             </p>
+            <TradeCandleInspector
+              sourceLabel="Decision rejection audit"
+              timestampLabel="Stored audit timestamp"
+              timeViewLabel="Audit-time"
+              outcome={{
+                rowId: selectedRecord.recordKey,
+                decisionId: selectedRecord.decisionId,
+                symbol: selectedRecord.symbol ?? '',
+                decisionAt: selectedRecord.timestampMs,
+              }}
+            />
             <h3>Observed, required and checks</h3>
             {selectedRecord.entryGate ? (
               <pre>{JSON.stringify(selectedRecord.entryGate, null, 2)}</pre>

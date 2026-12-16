@@ -50,6 +50,50 @@ function priceMessage(price: number, timestamp: number): Uint8Array {
 }
 
 describe('CandlestickChartModel', () => {
+  it('keeps decision-time candle history at or before its authoritative cutoff and retains source metadata', async () => {
+    const later = {
+      ...candle,
+      open_time_ms: candle.close_time_ms + 1,
+      close_time_ms: candle.close_time_ms + 60_000,
+      open: 105,
+      high: 120,
+      low: 100,
+      close: 115,
+    };
+    let requestedEndMs = Number.POSITIVE_INFINITY;
+    const model = new CandlestickChartModel({
+      widgetId: 'decision-time-cutoff',
+      config: {
+        instrument: 'BTC-USDT',
+        interval: '1m',
+        rangePreset: 'custom',
+        rangeStartMs: candle.open_time_ms,
+        rangeEndMs: later.close_time_ms,
+      },
+      maxCandleCloseTimeMs: candle.close_time_ms,
+      loadCandles: async (request) => {
+        requestedEndMs = request.endTimeMs;
+        return {
+          ...response,
+          interval: request.interval,
+          candles: { BTCUSDT: [candle, later] },
+        };
+      },
+    });
+    model.start();
+    await new Promise((resolve) => setImmediate(resolve));
+
+    const state = model.getSnapshot();
+    assert.deepEqual(
+      state.candles.map((item) => item.close_time_ms),
+      [candle.close_time_ms],
+    );
+    assert.equal(state.historySource, response.source);
+    assert.equal(state.historyFetchedAtMs, response.fetched_at_ms);
+    assert.ok(requestedEndMs <= candle.close_time_ms);
+    model.stop();
+  });
+
   it('restricts selection to FeedHandlers allowlisted pairs and exposes short history ranges', async () => {
     const requests: Array<{
       symbol: string;

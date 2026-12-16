@@ -183,6 +183,21 @@ impl SignalStore {
                 }),
             )
             .route(
+                "/signals/auto-trader-audit/batch",
+                post({
+                    let store = audit_store.clone();
+                    move |Json(events): Json<Vec<serde_json::Value>>| {
+                        let store = store.clone();
+                        async move {
+                            match store.save_auto_trader_audit_batch(events).await {
+                                Ok(()) => Ok(StatusCode::NO_CONTENT),
+                                Err(error) => Err((StatusCode::BAD_REQUEST, error.to_string())),
+                            }
+                        }
+                    }
+                }),
+            )
+            .route(
                 "/signals/book-snapshots",
                 get(
                     move |axum::extract::Query(query): axum::extract::Query<EvaluationQuery>| {
@@ -309,7 +324,7 @@ mod auto_trader_funnel_route_tests {
                 path: path.clone(),
                 audit_path: path.clone(),
                 writer,
-                audit_writer,
+                audit_writer: audit_writer.into(),
                 best_cache: Arc::new(Mutex::new(None)),
                 execution_quality_cache: Arc::new(Mutex::new(None)),
                 decision_quality_cache: Arc::new(Mutex::new(None)),

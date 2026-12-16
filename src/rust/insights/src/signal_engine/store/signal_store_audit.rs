@@ -1,4 +1,49 @@
 impl SignalStore {
+    pub async fn save_auto_trader_audit_batch(
+        &self,
+        events: Vec<serde_json::Value>,
+    ) -> Result<()> {
+        const MAX_EVENTS: usize = 32;
+        const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
+        if events.is_empty() || events.len() > MAX_EVENTS {
+            anyhow::bail!("audit batch must contain 1 to {MAX_EVENTS} events");
+        }
+        let mut total_bytes = 0usize;
+        let mut records = Vec::with_capacity(events.len());
+        for payload in events {
+            let decision_id = payload
+                .get("decision_id")
+                .and_then(|value| value.as_str())
+                .ok_or_else(|| anyhow::anyhow!("audit record is missing decision_id"))?;
+            let stage = payload
+                .get("stage")
+                .and_then(|value| value.as_str())
+                .ok_or_else(|| anyhow::anyhow!("audit record is missing stage"))?;
+            let timestamp = payload
+                .get("timestamp")
+                .and_then(|value| value.as_u64())
+                .ok_or_else(|| anyhow::anyhow!("audit record is missing timestamp"))?;
+            let symbol = payload
+                .get("symbol")
+                .and_then(|value| value.as_str())
+                .unwrap_or("");
+            let json = serde_json::to_vec(&payload)?;
+            total_bytes = total_bytes.saturating_add(json.len());
+            if total_bytes > MAX_BATCH_BYTES {
+                anyhow::bail!("audit batch exceeds {MAX_BATCH_BYTES} bytes");
+            }
+            records.push(AuditWriteRecord {
+                decision_id: decision_id.to_owned(),
+                stage: stage.to_owned(),
+                timestamp: timestamp as i64,
+                symbol: symbol.to_owned(),
+                payload: json,
+            });
+        }
+        self.send_audit_write(WriteOperation::AuditBatch(records))
+            .await
+    }
+
     async fn load_auto_trader_decision_audit_window(
         &self,
         since: u64,
@@ -777,7 +822,7 @@ mod decision_audit_window_tests {
             path,
             audit_path,
             writer,
-            audit_writer,
+            audit_writer: audit_writer.into(),
             best_cache: Arc::new(Mutex::new(None)),
             execution_quality_cache: Arc::new(Mutex::new(None)),
             decision_quality_cache: Arc::new(Mutex::new(None)),
@@ -882,6 +927,64 @@ mod decision_audit_window_tests {
             .unwrap();
 
         assert_eq!(page.items, vec![payload]);
+        let audit_path = store.audit_path.clone();
+        drop(store);
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        let _ = std::fs::remove_file(path);
+        let _ = std::fs::remove_file(audit_path);
+    }
+
+    #[tokio::test]
+    async fn audit_batch_validates_all_records_before_one_durable_write() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "insights-audit-batch-{}-{unique}.sqlite",
+            std::process::id()
+        ));
+        let store = test_store(path.clone());
+        let timestamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u64;
+        let event = |decision_id: &str| {
+            serde_json::json!({
+                "decision_id": decision_id,
+                "stage": "decision",
+                "timestamp": timestamp,
+                "symbol": "BTC-USDT",
+                "status": "selected"
+            })
+        };
+        let events = vec![event("batch-1"), event("batch-2")];
+        let mut invalid = events.clone();
+        invalid.push(serde_json::json!({"stage":"decision"}));
+        assert!(store.save_auto_trader_audit_batch(invalid).await.is_err());
+        store
+            .save_auto_trader_audit_batch(events.clone())
+            .await
+            .unwrap();
+
+        let page = store
+            .load_auto_trader_audit_page(None, None, 10, Some("decision".to_owned()))
+            .await
+            .unwrap();
+        assert_eq!(page.items.len(), events.len());
+        assert_eq!(
+            page.items
+                .iter()
+                .map(|item| item["decision_id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["batch-1", "batch-2"]
+        );
+        let connection = Connection::open(&store.audit_path).unwrap();
+        let stored: i64 = connection
+            .query_row("SELECT COUNT(*) FROM auto_trader_audit", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(stored, 2);
+        drop(connection);
         let audit_path = store.audit_path.clone();
         drop(store);
         tokio::time::sleep(Duration::from_millis(10)).await;

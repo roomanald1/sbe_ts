@@ -18,6 +18,7 @@ import {
 } from '../models/AutoTraderExcursionsModel';
 import { AutoTraderOutcomesModel } from '../models/AutoTraderOutcomesModel';
 import { ClosedExcursionPath } from './OrdersPositionsWidget';
+import { TradeCandleInspector } from './TradeCandleInspector';
 
 const outcomes = new AutoTraderOutcomesModel();
 const tabs: { id: ExcursionView; label: string }[] = [
@@ -1130,6 +1131,14 @@ export function AutoTraderExcursionsPanel({
               </>
             )}
           </section>
+        )}
+        {state.view === 'replay' && selected && (
+          <TradeCandleInspector
+            outcome={selected.trade}
+            sourceLabel={
+              selected.trade.scout ? 'Scout outcome' : 'Trade replay'
+            }
+          />
         )}
         {state.error && <div role="status">Source error: {state.error}</div>}
         <p className="muted">

@@ -2520,6 +2520,55 @@ async fn store_auto_trader_audit(payload: &serde_json::Value) -> bool {
     }
 }
 
+async fn store_auto_trader_audit_batch(payloads: &[serde_json::Value]) -> bool {
+    const MAX_BATCH_BYTES: usize = 8 * 1024 * 1024;
+    if payloads.len() == 1 && serialized_json_value_bytes(&payloads[0]) > MAX_BATCH_BYTES {
+        // Preserve the pre-batch route for a single event that cannot fit the
+        // bounded batch envelope; never split or reject an audit identity.
+        return store_auto_trader_audit(&payloads[0]).await;
+    }
+    let payload = serde_json::Value::Array(payloads.to_vec());
+    match crate::service_rpc::insights_browser_request(
+        "POST",
+        "/signals/auto-trader-audit/batch",
+        Some(payload),
+    )
+    .await
+    {
+        Ok(response) if (200..300).contains(&response.status) => true,
+        Ok(response) => {
+            crate::service_log!(
+                "ERROR",
+                "Auto-trader audit batch write failed with status {}",
+                response.status
+            );
+            false
+        }
+        Err(error) => {
+            crate::service_log!("ERROR", "Auto-trader audit batch write failed: {error}");
+            false
+        }
+    }
+}
+
+async fn store_auto_trader_audit_batch_until_saved(
+    payloads: &[serde_json::Value],
+    audit_health: &AtomicU64,
+    healthy_bit: u64,
+) {
+    let mut retry_delay = Duration::from_secs(1);
+    while !store_auto_trader_audit_batch(payloads).await {
+        if audit_health.fetch_and(!healthy_bit, Ordering::Relaxed) & healthy_bit != 0 {
+            crate::service_log!(
+                "ERROR",
+                "Auto-trader audit persistence unavailable; new signal entries are paused while queued batches retry"
+            );
+        }
+        tokio::time::sleep(retry_delay).await;
+        retry_delay = (retry_delay * 2).min(Duration::from_secs(30));
+    }
+}
+
 async fn store_execution_audit_until_saved(
     payload: &serde_json::Value,
     audit_health: &AtomicU64,
@@ -3782,7 +3831,18 @@ mod audit_retry_tests {
         assert_eq!(saturated.one_hour.dropped_events, OVERFLOW_EVENTS);
         assert!(saturated.one_hour.complete);
 
+        let first_bytes = estimate_json_value_bytes(&first);
         assert_eq!(queue.recv().await, first);
+        assert_eq!(queue.in_flight_depth(), 1);
+        assert_eq!(
+            queue.enqueue_at(
+                event("execution:bounded:after-drain", now_ms),
+                now_ms,
+            ),
+            AuditEnqueueResult::Dropped,
+            "in-flight critical evidence remains inside the queue budget"
+        );
+        queue.acknowledge_in_flight(1, first_bytes);
         let recovered = event("execution:bounded:after-drain", now_ms);
         assert_eq!(
             queue.enqueue_at(recovered.clone(), now_ms),
@@ -3791,13 +3851,17 @@ mod audit_retry_tests {
         );
         assert_eq!(queue.depth(), QUEUE_CAPACITY);
         assert!(queue.estimated_bytes() <= QUEUE_MAX_BYTES);
+        let second_bytes = estimate_json_value_bytes(&second);
         assert_eq!(queue.recv().await, second);
+        queue.acknowledge_in_flight(1, second_bytes);
+        let recovered_bytes = estimate_json_value_bytes(&recovered);
         assert_eq!(queue.recv().await, recovered);
+        queue.acknowledge_in_flight(1, recovered_bytes);
         assert_eq!(queue.depth(), 0);
 
         let recovered_watermark = queue.loss_watermark(now_ms);
         assert_eq!(
-            recovered_watermark.one_hour.dropped_events, OVERFLOW_EVENTS,
+            recovered_watermark.one_hour.dropped_events, OVERFLOW_EVENTS + 1,
             "successful drain/re-admission must not erase explicit loss history"
         );
         assert!(recovered_watermark.one_hour.complete);

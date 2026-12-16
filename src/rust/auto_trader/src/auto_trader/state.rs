@@ -232,6 +232,8 @@ struct QueuedAudit {
 struct AuditQueueContents {
     messages: std::collections::VecDeque<QueuedAudit>,
     estimated_bytes: usize,
+    in_flight_events: usize,
+    in_flight_bytes: usize,
     losses: std::collections::VecDeque<AuditLossEvent>,
     history_truncated_through_ms: Option<u64>,
 }
@@ -286,7 +288,10 @@ impl AuditQueue {
         timestamp_ms: Option<u64>,
     ) -> AuditEnqueueResult {
         let replaceable = is_replaceable_audit(&payload);
-        let symbol = payload.get("symbol").and_then(serde_json::Value::as_str);
+        let replaceable_identity = replaceable
+            .then(|| payload.get("decision_id").and_then(serde_json::Value::as_str))
+            .flatten()
+            .filter(|identity| !identity.is_empty());
         let estimated_bytes = estimate_json_value_bytes(&payload);
         let mut messages = self
             .messages
@@ -300,21 +305,21 @@ impl AuditQueue {
         }
 
         if replaceable {
-            if let Some(symbol) = symbol {
+            if let Some(identity) = replaceable_identity {
                 if let Some(index) = messages.messages.iter().position(|existing| {
                     is_replaceable_audit(&existing.payload)
                         && existing
                             .payload
-                            .get("symbol")
+                            .get("decision_id")
                             .and_then(serde_json::Value::as_str)
-                            == Some(symbol)
+                            == Some(identity)
                 }) {
                     let existing_bytes = messages.messages[index].estimated_bytes;
                     if audit_timestamp(&payload)
                         >= audit_timestamp(&messages.messages[index].payload)
                     {
                         let projected = messages.estimated_bytes - existing_bytes + estimated_bytes;
-                        if projected <= self.max_bytes {
+                        if projected.saturating_add(messages.in_flight_bytes) <= self.max_bytes {
                             messages.messages[index] = QueuedAudit {
                                 payload,
                                 estimated_bytes,
@@ -335,8 +340,12 @@ impl AuditQueue {
         }
 
         let mut result = AuditEnqueueResult::Queued;
-        while messages.messages.len() >= self.capacity
-            || messages.estimated_bytes.saturating_add(estimated_bytes) > self.max_bytes
+        while messages.messages.len().saturating_add(messages.in_flight_events) >= self.capacity
+            || messages
+                .estimated_bytes
+                .saturating_add(messages.in_flight_bytes)
+                .saturating_add(estimated_bytes)
+                > self.max_bytes
         {
             if let Some(index) = messages
                 .messages
@@ -425,6 +434,10 @@ impl AuditQueue {
                     contents.estimated_bytes = contents
                         .estimated_bytes
                         .saturating_sub(queued.estimated_bytes);
+                    contents.in_flight_events = contents.in_flight_events.saturating_add(1);
+                    contents.in_flight_bytes = contents
+                        .in_flight_bytes
+                        .saturating_add(queued.estimated_bytes);
                 }
                 queued
             };
@@ -433,6 +446,60 @@ impl AuditQueue {
             }
             notified.await;
         }
+    }
+
+    async fn collect_batch(
+        &self,
+        first: serde_json::Value,
+        max_events: usize,
+        max_bytes: usize,
+        max_wait: std::time::Duration,
+    ) -> Vec<serde_json::Value> {
+        let mut bytes = serialized_json_value_bytes(&first);
+        let mut batch = vec![first];
+        // A single event may exceed the aggregation target, but remains atomic;
+        // the sender falls back to the existing single-event endpoint above
+        // the batch endpoint's independent hard payload limit.
+        tokio::time::sleep(max_wait).await;
+        while batch.len() < max_events {
+            let queued = {
+                let mut contents = self
+                    .messages
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                let Some(front) = contents.messages.front() else {
+                    break;
+                };
+                let encoded_bytes = serialized_json_value_bytes(&front.payload);
+                if bytes.saturating_add(encoded_bytes) > max_bytes {
+                    break;
+                }
+                let queued = contents.messages.pop_front().expect("front was present");
+                contents.estimated_bytes = contents
+                    .estimated_bytes
+                    .saturating_sub(queued.estimated_bytes);
+                contents.in_flight_events = contents.in_flight_events.saturating_add(1);
+                contents.in_flight_bytes = contents
+                    .in_flight_bytes
+                    .saturating_add(queued.estimated_bytes);
+                bytes = bytes.saturating_add(encoded_bytes);
+                Some(queued.payload)
+            };
+            match queued {
+                Some(payload) => batch.push(payload),
+                None => break,
+            }
+        }
+        batch
+    }
+
+    fn acknowledge_in_flight(&self, event_count: usize, estimated_bytes: usize) {
+        let mut contents = self
+            .messages
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        contents.in_flight_events = contents.in_flight_events.saturating_sub(event_count);
+        contents.in_flight_bytes = contents.in_flight_bytes.saturating_sub(estimated_bytes);
     }
 
     fn depth(&self) -> usize {
@@ -444,10 +511,18 @@ impl AuditQueue {
     }
 
     fn estimated_bytes(&self) -> usize {
+        let contents = self
+            .messages
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        contents.estimated_bytes.saturating_add(contents.in_flight_bytes)
+    }
+
+    fn in_flight_depth(&self) -> usize {
         self.messages
             .lock()
             .unwrap_or_else(|error| error.into_inner())
-            .estimated_bytes
+            .in_flight_events
     }
 }
 
@@ -515,6 +590,28 @@ fn estimate_json_value_bytes(value: &serde_json::Value) -> usize {
     }
 }
 
+fn serialized_json_value_bytes(value: &serde_json::Value) -> usize {
+    #[derive(Default)]
+    struct Counter(usize);
+    impl std::io::Write for Counter {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(bytes.len());
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let mut counter = Counter::default();
+    if serde_json::to_writer(&mut counter, value).is_ok() {
+        counter.0
+    } else {
+        usize::MAX
+    }
+}
+
 fn audit_timestamp(payload: &serde_json::Value) -> u64 {
     payload
         .get("timestamp")
@@ -542,6 +639,7 @@ mod audit_queue_tests {
         detail: &str,
     ) -> serde_json::Value {
         serde_json::json!({
+            "decision_id": format!("{symbol}:{timestamp}"),
             "stage": stage,
             "status": status,
             "symbol": symbol,
@@ -552,23 +650,81 @@ mod audit_queue_tests {
     }
 
     #[test]
-    fn decision_queue_coalesces_by_symbol_and_accounts_for_replaced_bytes() {
-        let queue = AuditQueue::new(8, 512);
+    fn decision_queue_coalesces_only_same_identity_and_accounts_for_replaced_bytes() {
+        let queue = AuditQueue::new(8, 4_096);
+        let mut previous = audit("decision", "rejected", "BTC", 1, "old");
+        previous["decision_id"] = serde_json::json!("decision:profile-a:opportunity-1");
         assert_eq!(
-            queue.enqueue(audit("decision", "rejected", "BTC", 1, "old")),
+            queue.enqueue(previous),
             AuditEnqueueResult::Queued
         );
         let bytes_before = queue.estimated_bytes();
+        let mut replacement = audit("decision", "rejected", "BTC", 2, "newer");
+        replacement["decision_id"] = serde_json::json!("decision:profile-a:opportunity-1");
 
         assert_eq!(
-            queue.enqueue(audit("decision", "rejected", "BTC", 2, "newer")),
+            queue.enqueue(replacement),
             AuditEnqueueResult::Coalesced
         );
 
         assert_eq!(queue.depth(), 1);
         assert!(queue.estimated_bytes() > bytes_before);
-        assert!(queue.estimated_bytes() <= 512);
+        assert!(queue.estimated_bytes() <= 4_096);
         assert_eq!(queue.coalesced.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn same_symbol_distinct_strategy_profile_or_opportunity_decisions_are_not_coalesced() {
+        let queue = AuditQueue::new(8, 2_048);
+        let mut first = audit("decision", "rejected", "BTC", 1, "old");
+        first["decision_id"] = serde_json::json!("decision:profile-a:opportunity-1");
+        first["strategy"] = serde_json::json!("strategy-a");
+        first["learning_profile_id"] = serde_json::json!("profile-a");
+        first["opportunity_id"] = serde_json::json!("opportunity-1");
+        let mut second = audit("decision", "rejected", "BTC", 2, "newer");
+        second["decision_id"] = serde_json::json!("decision:profile-b:opportunity-2");
+        second["strategy"] = serde_json::json!("strategy-b");
+        second["learning_profile_id"] = serde_json::json!("profile-b");
+        second["opportunity_id"] = serde_json::json!("opportunity-2");
+
+        assert_eq!(queue.enqueue(first), AuditEnqueueResult::Queued);
+        assert_eq!(queue.enqueue(second), AuditEnqueueResult::Queued);
+        assert_eq!(queue.depth(), 2);
+        assert_eq!(queue.coalesced.load(Ordering::Relaxed), 0);
+    }
+
+    #[tokio::test]
+    async fn decision_batch_uses_encoded_bytes_and_keeps_large_event_atomic() {
+        const BATCH_BYTES: usize = 2 * 1024 * 1024;
+        let queue = AuditQueue::new(8, 8 * 1024 * 1024);
+        let large = serde_json::json!({
+            "decision_id": "decision:large",
+            "stage": "decision",
+            "status": "selected",
+            "symbol": "BTC-USDT",
+            "detail": "\u{0}".repeat(400_000)
+        });
+        let next = audit("decision", "selected", "ETH", 2, "next");
+        assert!(serialized_json_value_bytes(&large) > BATCH_BYTES);
+        assert_eq!(queue.enqueue(large.clone()), AuditEnqueueResult::Queued);
+        assert_eq!(queue.enqueue(next.clone()), AuditEnqueueResult::Queued);
+
+        let first = queue.recv().await;
+        let batch = queue
+            .collect_batch(
+                first,
+                32,
+                BATCH_BYTES,
+                std::time::Duration::ZERO,
+            )
+            .await;
+        assert_eq!(batch, vec![large]);
+        assert_eq!(queue.depth(), 1);
+        assert_eq!(queue.in_flight_depth(), 1);
+        queue.acknowledge_in_flight(1, estimate_json_value_bytes(&batch[0]));
+        let next_bytes = estimate_json_value_bytes(&next);
+        assert_eq!(queue.recv().await, next);
+        queue.acknowledge_in_flight(1, next_bytes);
     }
 
     #[test]
@@ -618,9 +774,11 @@ mod audit_queue_tests {
             ),
             AuditEnqueueResult::Queued
         );
+        let mut newer = audit("decision", "rejected", "BTC", 2, "newer");
+        newer["decision_id"] = serde_json::json!("BTC:1");
         assert_eq!(
             queue.enqueue_at(
-                audit("decision", "rejected", "BTC", 2, "newer"),
+                newer,
                 now_ms - 1_000,
             ),
             AuditEnqueueResult::Coalesced

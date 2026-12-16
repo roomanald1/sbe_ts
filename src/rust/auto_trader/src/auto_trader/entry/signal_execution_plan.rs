@@ -55,6 +55,19 @@ fn learned_strategy_size_multiplier(outcomes: &LearningStats) -> f64 {
 /// expectancy; those correlated summaries are not added together as separate
 /// rewards. Loss-side evidence remains binding as it ages, while positive
 /// evidence earns a larger multiplier only while it remains fresh.
+fn partition_daily_returns(daily_returns: &[f64]) -> (Vec<&f64>, Vec<&f64>) {
+    let mut wins = Vec::new();
+    let mut losses = Vec::new();
+    for value in daily_returns {
+        if *value > 0.0 {
+            wins.push(value);
+        } else if *value < 0.0 {
+            losses.push(value);
+        }
+    }
+    (wins, losses)
+}
+
 fn progressive_exploration_size_multiplier(
     signal: &Signal,
     settings: &impl EntryDecisionSettings,
@@ -95,15 +108,8 @@ fn progressive_exploration_size_multiplier(
         if daily_returns.iter().any(|value| !value.is_finite()) {
             return 0.0;
         }
-        let positive_count = daily_returns.iter().filter(|value| **value > 0.0).count();
-        let wins = daily_returns
-            .iter()
-            .filter(|value| **value > 0.0)
-            .collect::<Vec<_>>();
-        let losses = daily_returns
-            .iter()
-            .filter(|value| **value < 0.0)
-            .collect::<Vec<_>>();
+        let (wins, losses) = partition_daily_returns(&daily_returns);
+        let positive_count = wins.len();
         let win_rate = positive_count as f64 / daily_returns.len() as f64;
         let average_win = if wins.is_empty() {
             0.0
@@ -4362,6 +4368,13 @@ mod signal_execution_budget_tests {
             after_downtime_size <= poor_execution,
             "downtime without new observations cannot grow allocation"
         );
+    }
+
+    #[test]
+    fn zero_daily_returns_are_excluded_from_win_and_loss_partitions() {
+        let (wins, losses) = partition_daily_returns(&[-0.5, 0.0, 0.75]);
+        assert_eq!(wins, vec![&0.75]);
+        assert_eq!(losses, vec![&-0.5]);
     }
 
     #[test]

@@ -44,8 +44,52 @@
 .candlestick-controls input[aria-label='New analysis name'] { width: 110px; padding: 0 5px; }
 .candlestick-controls button,
 .candlestick-drawing-toolbar button { padding: 3px 7px; cursor: pointer; }
+.candlestick-controls.is-inspection > label,
+.candlestick-controls.is-inspection > input,
+.candlestick-controls.is-inspection > button:not([aria-label='Reset chart zoom']) { display: none; }
+.candlestick-drawing-toolbar.is-inspection { display: none; }
 .candlestick-drawing-toolbar button[aria-pressed='true'] { border-color: var(--green); color: var(--green); }
 .candlestick-drawing-toolbar button:disabled { cursor: default; opacity: .45; }
 .candlestick-chart-canvas { min-height: 300px; flex: 1 1 auto; }
 .candlestick-chart-canvas svg { display: block; width: 100%; height: 100%; min-height: 300px; touch-action: none; cursor: crosshair; }
 .candlestick-source-note { margin: 0; color: var(--ink); font-size: 10px; }
+
+.trade-candle-inspector {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 12px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+}
+.trade-candle-inspector > header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.trade-candle-inspector h3 { margin: 0; font-size: 14px; }
+.trade-candle-inspector [role='group'] { display: flex; gap: 6px; }
+.trade-candle-inspector button {
+  min-height: 28px;
+  padding: 4px 9px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--surface);
+  color: var(--ink);
+  cursor: pointer;
+}
+.trade-candle-inspector button[aria-pressed='true'] { border-color: var(--green); }
+.trade-candle-inspector button:disabled { cursor: default; opacity: .5; }
+.trade-candle-inspector > p { margin: 0; font-size: 11px; color: var(--muted); }
+.trade-candle-inspector-identity {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 4px 12px;
+  margin: 0;
+  font-size: 10px;
+}
+.trade-candle-inspector-identity div { min-width: 0; }
+.trade-candle-inspector-identity dt { color: var(--muted); }
+.trade-candle-inspector-identity dd { margin: 0; overflow-wrap: anywhere; }

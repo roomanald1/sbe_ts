@@ -2328,6 +2328,21 @@ const INSIGHTS_UPDATE_SHARD_COUNT: usize = 32;
 type InsightsStrategyStream =
     Pin<Box<dyn Stream<Item = anyhow::Result<crate::StrategyInsightUpdate>> + Send>>;
 
+pub(crate) const INSIGHTS_STRATEGY_STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+
+pub(crate) async fn bounded_insights_stream_connect<T, F>(
+    stream_name: &'static str,
+    timeout: Duration,
+    connect: F,
+) -> anyhow::Result<T>
+where
+    F: std::future::Future<Output = anyhow::Result<T>>,
+{
+    tokio::time::timeout(timeout, connect)
+        .await
+        .with_context(|| format!("{stream_name} connection timed out"))?
+}
+
 // Quiet markets are valid. The RSocket transport sends keepalives and closes
 // streams when the peer lifetime expires, so an application-level idle timeout
 // would confuse a lack of market events with a broken connection.
@@ -2507,9 +2522,13 @@ async fn live_insight_step<T>(
 async fn run_insights_subscription(worker: Arc<LiveWorker>) -> anyhow::Result<()> {
     let mut retry_delay = Duration::from_millis(500);
     loop {
-        match connect_insights_strategy_stream(
-            &worker.config.insights_stream_url,
-            worker.config.strategy,
+        match bounded_insights_stream_connect(
+            "Insights strategy stream",
+            INSIGHTS_STRATEGY_STREAM_CONNECT_TIMEOUT,
+            connect_insights_strategy_stream(
+                &worker.config.insights_stream_url,
+                worker.config.strategy,
+            ),
         )
         .await
         {
@@ -2700,6 +2719,29 @@ mod tests {
         let mut closed_stream: InsightsStrategyStream =
             Box::pin(stream::empty::<anyhow::Result<crate::StrategyInsightUpdate>>());
         assert!(next_insights_update(&mut closed_stream).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn live_insights_connect_timeout_returns_to_retry_and_next_attempt_can_connect() {
+        let timeout = Duration::from_millis(5);
+        let timed_out = bounded_insights_stream_connect(
+            "Insights strategy stream",
+            timeout,
+            std::future::pending::<anyhow::Result<()>>(),
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            format!("{timed_out:#}").contains("Insights strategy stream connection timed out")
+        );
+
+        let recovered =
+            bounded_insights_stream_connect("Insights strategy stream", timeout, async {
+                Ok::<_, anyhow::Error>("connected")
+            })
+            .await
+            .unwrap();
+        assert_eq!(recovered, "connected");
     }
 
     #[test]

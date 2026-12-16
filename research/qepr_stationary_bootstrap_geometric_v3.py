@@ -3,7 +3,7 @@
 Each segment length is Geometric(1/L), truncated only at the finite path end;
 segment starts are iid uniform on the circular sample. This is distribution-
 equivalent to the Bernoulli-restart stationary bootstrap, but uses a distinct
-PRNG stream and is not a v2 checkpoint-resume implementation.
+SplitMix64 seed stream and is not a v2 checkpoint-resume implementation.
 """
 from __future__ import annotations
 
@@ -18,22 +18,48 @@ from qepr_stationary_bootstrap_v2 import statistic_error_guard
 METHOD_ID = "qepr-stationary-bootstrap-geometric-v3-experimental"
 
 
+@njit
+def _next_u64(state: np.uint64) -> tuple[np.uint64, np.uint64]:
+    state = state + np.uint64(0x9E3779B97F4A7C15)
+    z = state
+    z = (z ^ (z >> np.uint64(30))) * np.uint64(0xBF58476D1CE4E5B9)
+    z = (z ^ (z >> np.uint64(27))) * np.uint64(0x94D049BB133111EB)
+    z = z ^ (z >> np.uint64(31))
+    return state, z
+
+
+@njit
+def _uniform_index(state: np.uint64, n: int) -> tuple[np.uint64, int]:
+    n64 = np.uint64(n)
+    threshold = (np.uint64(0) - n64) % n64
+    state, value = _next_u64(state)
+    while value < threshold:
+        state, value = _next_u64(state)
+    return state, int(value % n64)
+
+
+@njit
+def _uniform01(state: np.uint64) -> tuple[np.uint64, float]:
+    state, value = _next_u64(state)
+    return state, float(value >> np.uint64(11)) * (1.0 / 9007199254740992.0)
+
+
 @njit(cache=False)
 def _segment_stats(prefix: np.ndarray, mu: np.ndarray, draws: int,
-                   mean_block: int, seed: int) -> tuple[np.ndarray, np.ndarray]:
+                   mean_block: int, seed: np.uint64) -> tuple[np.ndarray, np.ndarray]:
     n = prefix.shape[0] - 1
     m = prefix.shape[1]
-    np.random.seed(seed)
     stats = np.empty(draws, dtype=np.float64)
     paths = np.empty((draws, n), dtype=np.int32)
     log_continue = math.log1p(-1.0 / mean_block)
     root_n = math.sqrt(n)
+    state = seed
     for d in range(draws):
         totals = np.zeros(m, dtype=np.float64)
         pos = 0
         while pos < n:
-            start = np.random.randint(0, n)
-            u = np.random.random()
+            state, start = _uniform_index(state, n)
+            state, u = _uniform01(state)
             length = int(math.floor(math.log1p(-u) / log_continue)) + 1
             remaining = n - pos
             if length > remaining:
@@ -76,7 +102,7 @@ def stationary_bootstrap_exceedances_geometric(
     exceedances = fallbacks = 0
     for batch_index, lo in enumerate(range(0, draws, batch_size)):
         b = min(batch_size, draws - lo)
-        batch_seed = (int(seed) + batch_index) & 0xFFFFFFFF
+        batch_seed = np.uint64((int(seed) + batch_index) & 0xFFFFFFFFFFFFFFFF)
         stats, paths = _segment_stats(prefix, mu, b, mean_block, batch_seed)
         for d in np.flatnonzero(np.abs(stats - observed) <= guard):
             indices = paths[d]

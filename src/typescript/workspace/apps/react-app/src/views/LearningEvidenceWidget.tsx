@@ -1,4 +1,4 @@
-import { useEffect, useMemo } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import {
   CompactTable,
   OperatorMetricStrip,
@@ -11,6 +11,7 @@ import {
   type LearningEvidenceWidgetState,
   type LearningEvidenceTab,
 } from '../models/LearningEvidenceWidgetModel';
+import { TradeCandleInspector } from './TradeCandleInspector';
 
 function numberOrUnavailable(value: number | null | undefined, digits = 0) {
   return value == null
@@ -76,6 +77,7 @@ export function LearningEvidenceView({
   ) => void;
   onRefresh?: () => void;
 }) {
+  const [candleCohortId, setCandleCohortId] = useState<string>();
   const tab = state?.tab ?? tabOverride ?? 'evidence';
   const cohorts = state?.visibleCohorts ?? view.cohorts;
   const requests = state?.visibleRequests ?? view.requests;
@@ -88,6 +90,8 @@ export function LearningEvidenceView({
       0,
     ) ?? null;
   const gapReasons = state?.visibleGapReasons ?? null;
+  const candleCohort =
+    cohorts?.find((cohort) => cohort.id === candleCohortId) ?? null;
   const tabs: Array<{ id: LearningEvidenceTab; label: string }> = [
     { id: 'evidence', label: 'Evidence' },
     { id: 'activity', label: 'Activity' },
@@ -272,6 +276,7 @@ export function LearningEvidenceView({
                   <th>Effective N</th>
                   <th>Coverage</th>
                   <th>Last sample</th>
+                  <th>Market context</th>
                   <th>24h gain</th>
                   <th>Blocker</th>
                 </tr>
@@ -325,6 +330,20 @@ export function LearningEvidenceView({
                       {cohort.freshness ?? 'Unavailable'}
                     </td>
                     <td>{timeOrUnavailable(cohort.lastSampleAt)}</td>
+                    <td>
+                      <button
+                        type="button"
+                        aria-label={`Inspect market candles for ${cohort.symbol} learning sample`}
+                        aria-pressed={candleCohortId === cohort.id}
+                        onClick={() =>
+                          setCandleCohortId((current) =>
+                            current === cohort.id ? undefined : cohort.id,
+                          )
+                        }
+                      >
+                        Inspect sample-time candles
+                      </button>
+                    </td>
                     <td>Unavailable</td>
                     <td
                       className="learning-evidence-blocker"
@@ -336,6 +355,18 @@ export function LearningEvidenceView({
                 ))}
               </tbody>
             </CompactTable>
+          )}
+          {candleCohort && (
+            <TradeCandleInspector
+              sourceLabel="Learning cohort sample"
+              timestampLabel="Last sample timestamp"
+              timeViewLabel="Sample-time"
+              outcome={{
+                rowId: candleCohort.id,
+                symbol: candleCohort.symbol,
+                decisionAt: candleCohort.lastSampleAt,
+              }}
+            />
           )}
 
           <div className="learning-evidence-lower-grid">
@@ -564,7 +595,9 @@ export function LearningEvidenceView({
               </CompactTable>
               <p className="learning-evidence-limitation">
                 These are Learning-reported aggregates, not independently
-                reconciled event-level profitability.
+                reconciled event-level profitability. They do not carry
+                individual trade or Scout outcome IDs/timestamps; sample-time
+                candle context is available only on the profile-cohort rows.
               </p>
             </>
           )}

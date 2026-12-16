@@ -1,5 +1,9 @@
 use anyhow::{Context, Result};
-use axum::{Json, Router, http::StatusCode, routing::get};
+use axum::{
+    Json, Router,
+    http::StatusCode,
+    routing::{get, post},
+};
 use flate2::{Compression, read::MultiGzDecoder, write::GzEncoder};
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -201,6 +205,9 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
             let mut completed_scout_paths = Vec::new();
             let mut structure_identity_checkpoints = Vec::new();
             let mut structure_checkpoints = Vec::new();
+            let audit_maintenance_requested = batch
+                .iter()
+                .any(|request| matches!(&request.operation, WriteOperation::AuditMaintenance));
             for request in &batch {
                 match &request.operation {
                     WriteOperation::Records(records) => {
@@ -281,6 +288,30 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                             funnel_event,
                         ));
                     }
+                    WriteOperation::AuditBatch(records) => {
+                        for record in records {
+                            let parsed_payload: serde_json::Value =
+                                serde_json::from_slice(&record.payload)?;
+                            let funnel_event = autotrader_funnel_event(
+                                &record.decision_id,
+                                &record.stage,
+                                record.timestamp,
+                                Some(&record.symbol),
+                                &parsed_payload,
+                            );
+                            let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+                            encoder.write_all(&record.payload)?;
+                            audit_rows.push((
+                                &record.decision_id,
+                                &record.stage,
+                                &record.timestamp,
+                                &record.symbol,
+                                encoder.finish()?,
+                                funnel_event,
+                            ));
+                        }
+                    }
+                    WriteOperation::AuditMaintenance => {}
                     WriteOperation::ScoutRegistration { decision_id, symbol, signal_timestamp, direction, entry_price, entry_bid, entry_ask, entry_quote_timestamp } => {
                         scout_registrations.push((decision_id, symbol, signal_timestamp, direction, entry_price, entry_bid, entry_ask, entry_quote_timestamp));
                     }
@@ -457,10 +488,6 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                     .unwrap_or_default()
                     .as_millis()
                     .saturating_sub(STRATEGY_REJECTION_AUDIT_RETENTION_MS as u128) as i64;
-                transaction.execute(
-                    "DELETE FROM auto_trader_audit WHERE stage = 'strategy_rejection' AND timestamp < ?1",
-                    [rejection_audit_cutoff],
-                )?;
                 let mut insert = transaction.prepare(
                     "INSERT INTO auto_trader_audit(decision_id, stage, timestamp, symbol, payload) VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(decision_id, stage) DO UPDATE SET timestamp=excluded.timestamp, symbol=excluded.symbol, payload=excluded.payload",
                 )?;
@@ -471,12 +498,14 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                     persist_auto_trader_funnel_event(&transaction, &funnel_event)?;
                     insert.execute(params![decision_id, stage, timestamp, symbol, payload])?;
                 }
-                let funnel_as_of_ms = SystemTime::now()
+            }
+            if audit_maintenance_requested {
+                let as_of_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_millis()
                     .min(i64::MAX as u128) as i64;
-                prune_auto_trader_funnel_storage(&transaction, funnel_as_of_ms)?;
+                prune_auto_trader_funnel_storage(&transaction, as_of_ms)?;
             }
             if !scout_registrations.is_empty() {
                 let mut insert = transaction.prepare(

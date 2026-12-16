@@ -15,6 +15,35 @@ impl SignalStore {
         migrate_legacy_audit_tables(&path, &audit_path)?;
         let (audit_writer, audit_receiver) = mpsc::channel(4096);
         tokio::task::spawn_blocking(move || run_database_writer(audit_connection, audit_receiver));
+        let audit_writer = Arc::new(audit_writer);
+        let maintenance_writer = Arc::downgrade(&audit_writer);
+        tokio::spawn(async move {
+            let mut interval = tokio::time::interval(Duration::from_secs(60));
+            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            interval.tick().await;
+            loop {
+                interval.tick().await;
+                let Some(maintenance_writer) = maintenance_writer.upgrade() else {
+                    break;
+                };
+                let (ack, result) = oneshot::channel();
+                if maintenance_writer
+                    .send(WriteRequest {
+                        operation: WriteOperation::AuditMaintenance,
+                        ack,
+                    })
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+                match result.await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => eprintln!("Insights audit maintenance failed: {error}"),
+                    Err(_) => break,
+                }
+            }
+        });
         Ok(Self {
             path,
             audit_path,
@@ -184,6 +213,13 @@ impl SignalStore {
             [complete_from_ms],
         )?;
         let transaction = connection.unchecked_transaction()?;
+        let rejection_cutoff_ms = initialized_at_ms.saturating_sub(
+            i64::try_from(STRATEGY_REJECTION_AUDIT_RETENTION_MS).unwrap_or(i64::MAX),
+        );
+        transaction.execute(
+            "DELETE FROM auto_trader_audit WHERE stage = 'strategy_rejection' AND timestamp < ?1",
+            [rejection_cutoff_ms],
+        )?;
         prune_auto_trader_funnel_storage(&transaction, initialized_at_ms)?;
         transaction.commit()?;
         Ok(connection)

@@ -311,6 +311,8 @@ export type CandlestickChartState = {
   rangeEndMs: number;
   rangePreset: CandleRangePreset;
   candles: Candle[];
+  historySource?: string;
+  historyFetchedAtMs?: number;
   loading: boolean;
   canLoadOlder: boolean;
   error?: string;
@@ -465,6 +467,7 @@ export class CandlestickChartModel {
   private previewOrigin?: CandlestickAnalysis[];
   private readonly persistedDefaultScopes = new Set<string>();
   private readonly props: { config: CandlestickWidgetConfig };
+  private readonly maxCandleCloseTimeMs?: number;
 
   constructor(options: {
     widgetId: string;
@@ -474,6 +477,7 @@ export class CandlestickChartModel {
     onConfigChange?: (config: CandlestickWidgetConfig) => void;
     onAnalysesChange?: (analyses: CandlestickAnalysis[]) => void;
     loadCandles?: HistoricalCandleLoader;
+    maxCandleCloseTimeMs?: number;
   }) {
     const now = Date.now();
     const config = options.config ?? {};
@@ -511,6 +515,7 @@ export class CandlestickChartModel {
       ? [...options.analyses]
       : [selectedAnalysis];
     this.connection = options.connection;
+    this.maxCandleCloseTimeMs = options.maxCandleCloseTimeMs;
     this.load = options.loadCandles ?? getHistoricalCandles;
     this.onConfigChange = options.onConfigChange ?? (() => {});
     this.onAnalysesChange = options.onAnalysesChange ?? (() => {});
@@ -685,10 +690,16 @@ export class CandlestickChartModel {
     );
     this.patch({ loading: true, error: undefined });
     try {
-      const rangeEndMs = nextIntervalOpen(
-        dateBoundary(current.rangeEndMs, current.interval),
-        current.interval,
-      );
+      const rangeEndMs =
+        this.maxCandleCloseTimeMs === undefined
+          ? nextIntervalOpen(
+              dateBoundary(current.rangeEndMs, current.interval),
+              current.interval,
+            )
+          : dateBoundary(
+              Math.min(current.rangeEndMs, this.maxCandleCloseTimeMs),
+              current.interval,
+            );
       const response = await this.load({
         exchange: 'binance',
         symbol: current.instrument.replace(/[^a-z0-9]/gi, '').toUpperCase(),
@@ -698,10 +709,15 @@ export class CandlestickChartModel {
         olderThanOpenTimeMs: first.open_time_ms,
         limit: HISTORICAL_LIMIT,
       });
-      const older =
+      const older = (
         response.candles[
           current.instrument.replace(/[^a-z0-9]/gi, '').toUpperCase()
-        ] ?? [];
+        ] ?? []
+      ).filter(
+        (item) =>
+          this.maxCandleCloseTimeMs === undefined ||
+          item.close_time_ms <= this.maxCandleCloseTimeMs,
+      );
       const candles = [
         ...older.map((item) => ({ ...item, base_volume: item.base_volume })),
         ...current.candles,
@@ -711,6 +727,8 @@ export class CandlestickChartModel {
         viewport: makeViewport(candles),
         loading: false,
         canLoadOlder: response.older_cursor_open_time_ms !== null,
+        historySource: response.source,
+        historyFetchedAtMs: response.fetched_at_ms,
       });
     } catch (error) {
       this.patch({
@@ -1056,7 +1074,9 @@ export class CandlestickChartModel {
   }
 
   setViewport(viewport?: CandleViewport): void {
-    this.patch({ viewport });
+    this.patch({
+      viewport: viewport ?? makeViewport(this.state$.value.candles),
+    });
   }
 
   private async loadHistory(): Promise<void> {
@@ -1067,10 +1087,16 @@ export class CandlestickChartModel {
       const symbol = current.instrument
         .replace(/[^a-z0-9]/gi, '')
         .toUpperCase();
-      const endTimeMs = nextIntervalOpen(
-        dateBoundary(current.rangeEndMs, current.interval),
-        current.interval,
-      );
+      const endTimeMs =
+        this.maxCandleCloseTimeMs === undefined
+          ? nextIntervalOpen(
+              dateBoundary(current.rangeEndMs, current.interval),
+              current.interval,
+            )
+          : dateBoundary(
+              Math.min(current.rangeEndMs, this.maxCandleCloseTimeMs),
+              current.interval,
+            );
       const startTimeMs = Math.max(
         dateBoundary(current.rangeStartMs, current.interval),
         previousIntervalOpen(endTimeMs, current.interval, HISTORICAL_LIMIT),
@@ -1085,16 +1111,21 @@ export class CandlestickChartModel {
         limit: HISTORICAL_LIMIT,
       });
       if (generation !== this.generation) return;
-      const historical = (response.candles[symbol] ?? []).map((item) => ({
-        ...item,
-        base_volume: item.base_volume,
-      }));
+      const historical = (response.candles[symbol] ?? [])
+        .filter(
+          (item) =>
+            this.maxCandleCloseTimeMs === undefined ||
+            item.close_time_ms <= this.maxCandleCloseTimeMs,
+        )
+        .map((item) => ({ ...item, base_volume: item.base_volume }));
       const candles = this.mergeLiveCandle(historical);
       this.patch({
         candles,
         viewport: makeViewport(candles),
         loading: false,
         canLoadOlder: response.older_cursor_open_time_ms !== null,
+        historySource: response.source,
+        historyFetchedAtMs: response.fetched_at_ms,
       });
     } catch (error) {
       if (generation !== this.generation) return;

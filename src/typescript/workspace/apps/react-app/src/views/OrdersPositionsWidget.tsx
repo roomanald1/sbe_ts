@@ -48,6 +48,7 @@ import type {
 } from '../models/AutoTraderOutcomesModel';
 import { autoTraderRpc } from '../auto_trader_rsocket';
 import type { AutoTraderScoutPosition } from '../models/AutoTraderScoutModel';
+import { TradeCandleInspector } from './TradeCandleInspector';
 
 type Tab = 'positions' | 'active' | 'protection' | 'history' | 'closed';
 const viewTabs: Array<{ id: Tab; label: string }> = [
@@ -716,15 +717,18 @@ function OpenRowDetails({
           </div>
         </dl>
         {dialogOpen && (
-          <div className="position-excursion-path-cell position-details-path">
-            <dt>Entry through current · MFE / MAE</dt>
-            <dd>
-              <OpenPositionExcursionPath
-                position={position}
-                tradeId={tradeId}
-              />
-            </dd>
-          </div>
+          <>
+            <div className="position-excursion-path-cell position-details-path">
+              <dt>Entry through current · MFE / MAE</dt>
+              <dd>
+                <OpenPositionExcursionPath
+                  position={position}
+                  tradeId={tradeId}
+                />
+              </dd>
+            </div>
+            <TradeCandleInspector outcome={position} />
+          </>
         )}
         <details className="position-more-details">
           <summary>More position details</summary>
@@ -1263,6 +1267,7 @@ function ClosedRowDetails({
   position: OrdersPositionsState['closedPositions'][number];
 }) {
   const dialogRef = useRef<HTMLDialogElement>(null);
+  const [dialogOpen, setDialogOpen] = useState(false);
   const lifecycle = identity(position.ledgerTrade?.lifecycle);
   const risk = position.initialRiskEvidence;
   const extended = position.extendedObservation;
@@ -1286,7 +1291,10 @@ function ClosedRowDetails({
         type="button"
         className="position-details-trigger"
         aria-haspopup="dialog"
-        onClick={() => dialogRef.current?.showModal()}
+        onClick={() => {
+          setDialogOpen(true);
+          dialogRef.current?.showModal();
+        }}
       >
         View details
       </button>
@@ -1294,6 +1302,7 @@ function ClosedRowDetails({
         ref={dialogRef}
         className="position-details-dialog"
         aria-labelledby={`closed-position-title-${position.rowId}`}
+        onClose={() => setDialogOpen(false)}
       >
         <header className="position-details-header">
           <div>
@@ -1358,6 +1367,7 @@ function ClosedRowDetails({
             </dd>
           </div>
         )}
+        {dialogOpen && <TradeCandleInspector outcome={position} />}
         <details className="position-more-details">
           <summary>More closed trade details</summary>
           <dl className="operator-details-grid position-details-grid">
