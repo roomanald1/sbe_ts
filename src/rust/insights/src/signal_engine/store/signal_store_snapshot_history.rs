@@ -43,8 +43,86 @@ pub struct StrategySnapshotHistoryPage {
     pub history_complete: bool,
     pub range_exhausted: bool,
     pub corrupt_records: usize,
+    pub corrupt_record_diagnostics: SnapshotHistoryDecodeDiagnostics,
     pub book_mark_records: usize,
     pub book_mark_coverage_complete: bool,
+}
+
+/// Bounded decode-failure counters. These distinguish storage/schema problems
+/// from records rejected by the decompressed-size safety limit without
+/// exposing payload contents or unbounded per-record error strings. For an
+/// oversized row, decoded bytes are capped at limit + 1 as a lower bound.
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotHistoryDecodeDiagnostics {
+    pub gzip_errors: usize,
+    pub decoded_size_limit: usize,
+    pub schema_errors: usize,
+    pub max_compressed_record_bytes: usize,
+    pub max_decoded_bytes_observed: usize,
+    pub schema_attempts: [SnapshotSchemaAttemptDiagnostics; 13],
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SnapshotSchemaAttemptDiagnostics {
+    pub attempt: &'static str,
+    pub decode_errors: usize,
+    pub unexpected_eof: usize,
+    pub invalid_tag: usize,
+    pub invalid_value: usize,
+    pub other_decode_errors: usize,
+    pub wrong_record_kind: usize,
+}
+
+impl Default for SnapshotHistoryDecodeDiagnostics {
+    fn default() -> Self {
+        Self {
+            gzip_errors: 0,
+            decoded_size_limit: 0,
+            schema_errors: 0,
+            max_compressed_record_bytes: 0,
+            max_decoded_bytes_observed: 0,
+            schema_attempts: [
+                "current",
+                "extendedComponents",
+                "scalarOnly",
+                "optionalRanges",
+                "withoutUpperRange",
+                "withoutNews",
+                "shiftedEnum",
+                "flatCurrent",
+                "flatExtendedComponents",
+                "flatScalarOnly",
+                "flatOptionalRanges",
+                "flatWithoutUpperRange",
+                "flatWithoutNews",
+            ]
+            .map(|attempt| SnapshotSchemaAttemptDiagnostics {
+                attempt,
+                decode_errors: 0,
+                unexpected_eof: 0,
+                invalid_tag: 0,
+                invalid_value: 0,
+                other_decode_errors: 0,
+                wrong_record_kind: 0,
+            }),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SnapshotHistoryDecodeFailureKind {
+    Gzip,
+    DecodedSizeLimit,
+    Schema,
+}
+
+#[derive(Debug)]
+struct SnapshotHistoryDecodeFailure {
+    kind: SnapshotHistoryDecodeFailureKind,
+    decompressed_bytes: usize,
+    schema_attempts: Vec<(SnapshotSchemaAttempt, SnapshotSchemaFailureKind)>,
 }
 
 impl SignalStore {
@@ -95,6 +173,7 @@ impl SignalStore {
             more_available: false, archived_days_unscanned, archived_days_unavailable,
             history_complete: false, book_mark_records: 0, book_mark_coverage_complete: false,
             range_exhausted: false, corrupt_records: 0,
+            corrupt_record_diagnostics: SnapshotHistoryDecodeDiagnostics::default(),
         };
         let mut compressed_bytes = 0usize;
         let mut corrupt_records = 0usize;
@@ -106,6 +185,10 @@ impl SignalStore {
                 break;
             }
             let compressed_len = compressed.len();
+            page.corrupt_record_diagnostics.max_compressed_record_bytes = page
+                .corrupt_record_diagnostics
+                .max_compressed_record_bytes
+                .max(compressed_len);
             if compressed_len > SNAPSHOT_HISTORY_MAX_COMPRESSED_BYTES.saturating_sub(compressed_bytes) {
                 page.more_available = true;
                 bounded = true;
@@ -124,8 +207,57 @@ impl SignalStore {
                 page.coverage_through_ms
                     .map_or(timestamp, |through| through.max(timestamp)),
             );
-            let decoded = decode_strategy_snapshot_history_record(&compressed);
-            let Ok(snapshot) = decoded else { corrupt_records += 1; continue; };
+            let (snapshot, decoded_bytes) = match decode_strategy_snapshot_history_record(&compressed) {
+                Ok(decoded) => decoded,
+                Err(failure) => {
+                    corrupt_records += 1;
+                    page.corrupt_record_diagnostics.max_decoded_bytes_observed = page
+                        .corrupt_record_diagnostics
+                        .max_decoded_bytes_observed
+                        .max(failure.decompressed_bytes);
+                    match failure.kind {
+                        SnapshotHistoryDecodeFailureKind::Gzip => {
+                            page.corrupt_record_diagnostics.gzip_errors += 1;
+                        }
+                        SnapshotHistoryDecodeFailureKind::DecodedSizeLimit => {
+                            page.corrupt_record_diagnostics.decoded_size_limit += 1;
+                        }
+                        SnapshotHistoryDecodeFailureKind::Schema => {
+                            page.corrupt_record_diagnostics.schema_errors += 1;
+                        }
+                    }
+                    for (attempt, outcome) in failure.schema_attempts {
+                        let diagnostic = &mut page.corrupt_record_diagnostics.schema_attempts
+                            [snapshot_schema_attempt_index(attempt)];
+                        match outcome {
+                            SnapshotSchemaFailureKind::DecodeUnexpectedEof => {
+                                diagnostic.decode_errors += 1;
+                                diagnostic.unexpected_eof += 1;
+                            }
+                            SnapshotSchemaFailureKind::DecodeInvalidTag => {
+                                diagnostic.decode_errors += 1;
+                                diagnostic.invalid_tag += 1;
+                            }
+                            SnapshotSchemaFailureKind::DecodeInvalidValue => {
+                                diagnostic.decode_errors += 1;
+                                diagnostic.invalid_value += 1;
+                            }
+                            SnapshotSchemaFailureKind::DecodeOther => {
+                                diagnostic.decode_errors += 1;
+                                diagnostic.other_decode_errors += 1;
+                            }
+                            SnapshotSchemaFailureKind::WrongRecordKind => {
+                                diagnostic.wrong_record_kind += 1;
+                            }
+                        }
+                    }
+                    continue;
+                }
+            };
+            page.corrupt_record_diagnostics.max_decoded_bytes_observed = page
+                .corrupt_record_diagnostics
+                .max_decoded_bytes_observed
+                .max(decoded_bytes);
             if snapshot.timestamp < query.from_ms || snapshot.timestamp > query.through_ms || snapshot.symbol != query.symbol {
                 continue;
             }
@@ -226,14 +358,67 @@ impl SignalStore {
     }
 }
 
-fn decode_strategy_snapshot_history_record(compressed: &[u8]) -> Result<SignalSnapshot> {
+fn snapshot_schema_attempt_index(attempt: SnapshotSchemaAttempt) -> usize {
+    match attempt {
+        SnapshotSchemaAttempt::Current => 0,
+        SnapshotSchemaAttempt::ExtendedComponents => 1,
+        SnapshotSchemaAttempt::ScalarOnly => 2,
+        SnapshotSchemaAttempt::OptionalRanges => 3,
+        SnapshotSchemaAttempt::WithoutUpperRange => 4,
+        SnapshotSchemaAttempt::WithoutNews => 5,
+        SnapshotSchemaAttempt::ShiftedEnum => 6,
+        SnapshotSchemaAttempt::FlatCurrent => 7,
+        SnapshotSchemaAttempt::FlatExtendedComponents => 8,
+        SnapshotSchemaAttempt::FlatScalarOnly => 9,
+        SnapshotSchemaAttempt::FlatOptionalRanges => 10,
+        SnapshotSchemaAttempt::FlatWithoutUpperRange => 11,
+        SnapshotSchemaAttempt::FlatWithoutNews => 12,
+        SnapshotSchemaAttempt::FlatVarintCurrent => 13,
+        SnapshotSchemaAttempt::VarintCurrent => 14,
+    }
+}
+
+fn decode_strategy_snapshot_history_record(
+    compressed: &[u8],
+) -> std::result::Result<(SignalSnapshot, usize), SnapshotHistoryDecodeFailure> {
     let decoder = MultiGzDecoder::new(compressed);
     let mut payload = Vec::new();
-    decoder.take((SNAPSHOT_HISTORY_MAX_RECORD_BYTES + 1) as u64).read_to_end(&mut payload)?;
-    anyhow::ensure!(payload.len() <= SNAPSHOT_HISTORY_MAX_RECORD_BYTES, "snapshot record exceeds decoded size limit");
-    match deserialize_record(0, &payload)? {
-        StoredSignalRecord::Snapshot(snapshot) => Ok(snapshot),
-        _ => anyhow::bail!("unexpected record in strategy snapshot history"),
+    if decoder
+        .take((SNAPSHOT_HISTORY_MAX_RECORD_BYTES + 1) as u64)
+        .read_to_end(&mut payload)
+        .is_err()
+    {
+        return Err(SnapshotHistoryDecodeFailure {
+            kind: SnapshotHistoryDecodeFailureKind::Gzip,
+            decompressed_bytes: payload.len(),
+            schema_attempts: Vec::new(),
+        });
+    }
+    if payload.len() > SNAPSHOT_HISTORY_MAX_RECORD_BYTES {
+        return Err(SnapshotHistoryDecodeFailure {
+            kind: SnapshotHistoryDecodeFailureKind::DecodedSizeLimit,
+            decompressed_bytes: payload.len(),
+            schema_attempts: Vec::new(),
+        });
+    }
+    match deserialize_record(0, &payload) {
+        Ok(StoredSignalRecord::Snapshot(snapshot)) => Ok((snapshot, payload.len())),
+        Err(error) => {
+            let schema_attempts = error
+                .downcast::<SnapshotSchemaDecodeFailure>()
+                .map(|failure| failure.attempts)
+                .unwrap_or_default();
+            Err(SnapshotHistoryDecodeFailure {
+                kind: SnapshotHistoryDecodeFailureKind::Schema,
+                decompressed_bytes: payload.len(),
+                schema_attempts,
+            })
+        }
+        Ok(_) => Err(SnapshotHistoryDecodeFailure {
+            kind: SnapshotHistoryDecodeFailureKind::Schema,
+            decompressed_bytes: payload.len(),
+            schema_attempts: Vec::new(),
+        }),
     }
 }
 
@@ -273,6 +458,12 @@ mod snapshot_history_tests {
         TempDatabase { directory, path }
     }
 
+    fn gzip_payload(payload: &[u8]) -> Vec<u8> {
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(payload).unwrap();
+        encoder.finish().unwrap()
+    }
+
     #[test]
     fn snapshot_history_filters_symbol_and_paginates_in_order() {
         let database = database(&[("BTC-USDT", 100), ("ETH-USDT", 110), ("BTC-USDT", 120)]);
@@ -296,5 +487,93 @@ mod snapshot_history_tests {
         assert_eq!(page.scanned_records, SNAPSHOT_HISTORY_MAX_SCAN);
         assert!(page.more_available);
         assert!(!page.history_complete);
+    }
+
+    #[test]
+    fn snapshot_history_reports_bounded_decode_failure_categories() {
+        let database = database(&[]);
+        let connection = Connection::open(&database.path).unwrap();
+        let oversized = {
+            let mut snapshot = snapshot("BTC-USDT", 1);
+            snapshot.reasons.push("x".repeat(SNAPSHOT_HISTORY_MAX_RECORD_BYTES));
+            compress_record(&StoredSignalRecord::Snapshot(snapshot)).unwrap()
+        };
+        let malformed_schema = gzip_payload(b"not a bincode snapshot");
+        connection.execute(
+            "INSERT INTO signal_records(timestamp, kind, payload) VALUES (1, 0, ?1)",
+            params![oversized],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO signal_records(timestamp, kind, payload) VALUES (2, 0, ?1)",
+            params![malformed_schema],
+        ).unwrap();
+        connection.execute(
+            "INSERT INTO signal_records(timestamp, kind, payload) VALUES (3, 0, X'01020304')",
+            [],
+        ).unwrap();
+        drop(connection);
+
+        let page = SignalStore::strategy_snapshot_history_sync(
+            &database.path,
+            StrategySnapshotHistoryQuery {
+                symbol: "BTC-USDT".into(), from_ms: 0, through_ms: 10,
+                cursor: None, limit: Some(10), newest_first: false,
+            },
+            None,
+            10,
+        ).unwrap();
+        assert_eq!(page.records.len(), 0);
+        assert_eq!(page.corrupt_records, 3);
+        assert_eq!(page.corrupt_record_diagnostics.decoded_size_limit, 1);
+        assert_eq!(page.corrupt_record_diagnostics.schema_errors, 1);
+        assert_eq!(page.corrupt_record_diagnostics.gzip_errors, 1);
+        assert_eq!(
+            page.corrupt_record_diagnostics.max_decoded_bytes_observed,
+            SNAPSHOT_HISTORY_MAX_RECORD_BYTES + 1,
+        );
+        assert!(page.corrupt_record_diagnostics.max_compressed_record_bytes > 0);
+    }
+
+    #[test]
+    fn snapshot_history_reports_kind_zero_wrong_record_kind_attempts() {
+        let database = database(&[]);
+        let connection = Connection::open(&database.path).unwrap();
+        let payload = bincode::serialize(&StoredSignalRecord::Outcome(SignalOutcome {
+            record_type: "outcome".into(),
+            symbol: "BTC-USDT".into(),
+            signal_timestamp: 1,
+            evaluated_timestamp: 2,
+            horizon_seconds: 1,
+            return_percent: 0.0,
+            direction_match: false,
+            direction: "neutral".into(),
+            strength: 0.0,
+            net_return_percent: None,
+            execution_cost_percent: None,
+            trend_5m_volatility_units: None,
+            trend_5m_direction_match: None,
+            trend_5m_net_return_percent: None,
+            features: None,
+        }))
+        .unwrap();
+        connection.execute(
+            "INSERT INTO signal_records(timestamp, kind, payload) VALUES (1, 0, ?1)",
+            params![gzip_payload(&payload)],
+        ).unwrap();
+        drop(connection);
+
+        let page = SignalStore::strategy_snapshot_history_sync(
+            &database.path,
+            StrategySnapshotHistoryQuery {
+                symbol: "BTC-USDT".into(), from_ms: 0, through_ms: 10,
+                cursor: None, limit: Some(10), newest_first: false,
+            },
+            None,
+            10,
+        ).unwrap();
+        assert_eq!(page.corrupt_record_diagnostics.schema_errors, 1);
+        assert_eq!(page.corrupt_record_diagnostics.schema_attempts[0].attempt, "current");
+        assert_eq!(page.corrupt_record_diagnostics.schema_attempts[0].decode_errors, 0);
+        assert_eq!(page.corrupt_record_diagnostics.schema_attempts[0].wrong_record_kind, 1);
     }
 }

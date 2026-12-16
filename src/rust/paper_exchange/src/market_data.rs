@@ -139,6 +139,10 @@ impl BookSubscriptionState {
             _ => "pending",
         }
     }
+
+    fn is_unavailable(&self) -> bool {
+        self.0.load(Ordering::Acquire) == SUBSCRIPTION_UNAVAILABLE
+    }
 }
 
 pub struct MarketData {
@@ -310,6 +314,13 @@ impl MarketData {
         let data = Arc::clone(self);
         tokio::spawn(async move {
             loop {
+                // FeedHandlers' instrument universe is fixed for its process
+                // lifetime. An unavailable-symbol response cannot recover by
+                // reconnecting, so leave the subscription fail-closed rather
+                // than issuing a futile request every second.
+                if subscription.is_unavailable() {
+                    break;
+                }
                 match data.client().await {
                     Ok(client) => {
                         let source = client.request_stream(
@@ -349,6 +360,7 @@ impl MarketData {
                                         data.publish_executable_mark(&symbol, &live_mark);
                                         data.record_executable_path_sample(&symbol, &book).await;
                                         let mut source_evidence_persisted = false;
+                                        let mut mark_evidence_write_failed = false;
                                         if let Some(sample) = book_history_sample(&book) {
                                             let _ = data
                                                 .record_history_sample(
@@ -372,6 +384,7 @@ impl MarketData {
                                             )
                                             .await
                                             {
+                                                mark_evidence_write_failed = true;
                                                 eprintln!(
                                                     "Paper Exchange market mark evidence write failed for {symbol}: {error:#}"
                                                 );
@@ -383,10 +396,12 @@ impl MarketData {
                                                     .await;
                                             }
                                         }
-                                        data.books
-                                            .write()
-                                            .unwrap_or_else(|p| p.into_inner())
-                                            .insert(symbol.clone(), Arc::new(book.clone()));
+                                        update_cached_book(
+                                            &data.books,
+                                            &symbol,
+                                            &book,
+                                            mark_evidence_write_failed,
+                                        );
                                         let mut executable_mark = book.clone();
                                         if !source_evidence_persisted {
                                             // The live book's FeedHandlers identity remains valid
@@ -1540,7 +1555,13 @@ fn mark_evidence_retention_cutoff() -> anyhow::Result<i64> {
     Ok(cutoff.min(i64::MAX as u64) as i64)
 }
 
+// SQLite permits one writer at a time. Acquire this async gate before entering
+// spawn_blocking so contending per-symbol samples wait without consuming Tokio's
+// blocking pool; retain the durable commit-before-book-publication ordering.
+static MARK_EVIDENCE_WRITE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 async fn persist_mark_evidence(path: PathBuf, evidence: MarketMarkEvidence) -> anyhow::Result<()> {
+    let _writer = MARK_EVIDENCE_WRITE_LOCK.lock().await;
     tokio::task::spawn_blocking(move || persist_mark_evidence_sync(&path, &evidence)).await??;
     Ok(())
 }
@@ -1769,6 +1790,23 @@ fn clear_book_source_identity(book: &mut BookSnapshot) {
     book.source_record_id = None;
 }
 
+fn update_cached_book(
+    books: &RwLock<HashMap<String, Arc<BookSnapshot>>>,
+    symbol: &str,
+    book: &BookSnapshot,
+    mark_evidence_write_failed: bool,
+) {
+    let mut books = books.write().unwrap_or_else(|p| p.into_inner());
+    if mark_evidence_write_failed {
+        // Do not let order matching consume a fresh quote whose required durable
+        // source evidence failed to commit. Removing the previous cache entry also
+        // prevents a stale executable quote from surviving the failure.
+        books.remove(symbol);
+    } else {
+        books.insert(symbol.to_owned(), Arc::new(book.clone()));
+    }
+}
+
 fn read_level(bytes: &[u8], offset: usize) -> Option<BookLevel> {
     let price = f64::from_le_bytes(bytes.get(offset..offset + 8)?.try_into().ok()?);
     let size = f64::from_le_bytes(bytes.get(offset + 8..offset + 16)?.try_into().ok()?);
@@ -1823,6 +1861,63 @@ mod tests {
             std::process::id(),
             now_ms().unwrap_or_default()
         ))
+    }
+
+    #[test]
+    fn unavailable_book_subscription_is_terminal_but_pending_is_retryable() {
+        let subscription = BookSubscriptionState::new();
+        assert!(!subscription.is_unavailable());
+
+        subscription
+            .0
+            .store(SUBSCRIPTION_UNAVAILABLE, Ordering::Release);
+        assert!(subscription.is_unavailable());
+        assert_eq!(subscription.status(), "unavailable");
+    }
+
+    #[test]
+    fn failed_mark_evidence_commit_withholds_fresh_and_stale_cached_books() {
+        let books = RwLock::new(HashMap::from([(
+            "BTC-USDT".to_owned(),
+            Arc::new(BookSnapshot {
+                bids: vec![BookLevel {
+                    price: 100.0,
+                    size: 1.0,
+                }],
+                asks: vec![BookLevel {
+                    price: 101.0,
+                    size: 1.0,
+                }],
+                updated_at_ms: 1,
+                source_epoch: Some("feed".to_owned()),
+                source_cursor: Some(1),
+                source_record_id: Some("record-1".to_owned()),
+            }),
+        )]));
+        let next = BookSnapshot {
+            bids: vec![BookLevel {
+                price: 102.0,
+                size: 1.0,
+            }],
+            asks: vec![BookLevel {
+                price: 103.0,
+                size: 1.0,
+            }],
+            updated_at_ms: 2,
+            source_epoch: Some("feed".to_owned()),
+            source_cursor: Some(2),
+            source_record_id: Some("record-2".to_owned()),
+        };
+
+        update_cached_book(&books, "BTC-USDT", &next, true);
+        assert!(books.read().unwrap().get("BTC-USDT").is_none());
+        update_cached_book(&books, "BTC-USDT", &next, false);
+        assert_eq!(
+            books.read().unwrap()["BTC-USDT"]
+                .source_record_id
+                .as_deref(),
+            Some("record-2")
+        );
     }
 
     #[tokio::test]
@@ -2896,6 +2991,69 @@ mod tests {
         let subscriptions = data.subscriptions.lock().await;
         assert_eq!(subscriptions.get("BTC-USDT").unwrap().status(), "pending");
         assert!(data.book("BTC-USDT").is_none());
+    }
+
+    #[tokio::test]
+    async fn concurrent_mark_samples_preserve_each_durable_source_identity() {
+        let path = test_database_path("concurrent-writes");
+        let mut tasks = tokio::task::JoinSet::new();
+        let timestamp = now_ms().unwrap();
+        for cursor in 1..=32 {
+            let path = path.clone();
+            tasks.spawn(async move {
+                persist_mark_evidence(
+                    path,
+                    sample_evidence("concurrent-mark-writes", cursor, timestamp),
+                )
+                .await
+                .unwrap();
+            });
+        }
+        while let Some(result) = tasks.join_next().await {
+            result.unwrap();
+        }
+
+        let connection = mark_evidence_db(&path).unwrap();
+        let mut statement = connection
+            .prepare(
+                "SELECT symbol, quote_timestamp_ms, bid, ask, source_cursor, source_record_id
+                 FROM executable_market_mark_evidence
+                 WHERE source_epoch = 'concurrent-mark-writes'
+                 ORDER BY source_cursor",
+            )
+            .unwrap();
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, f64>(2)?,
+                    row.get::<_, f64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                ))
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            rows.len(),
+            32,
+            "every exact source identity remains durable"
+        );
+        for (index, row) in rows.iter().enumerate() {
+            let cursor = index as u64 + 1;
+            assert_eq!(row.0, "BTC-USDT");
+            assert_eq!(row.1, timestamp as i64);
+            assert_eq!(row.2, 99.0);
+            assert_eq!(row.3, 101.0);
+            assert_eq!(row.4, cursor as i64);
+            assert_eq!(
+                row.5,
+                format!("paper-book:v1:concurrent-mark-writes:BTC-USDT:{cursor}")
+            );
+        }
+        remove_test_database(&path);
     }
 
     #[tokio::test]

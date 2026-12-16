@@ -4408,10 +4408,18 @@ mod auto_trader_funnel_tests {
             .unwrap();
         legacy
             .execute(
-                "INSERT INTO auto_trader_audit VALUES ('existing', 'strategy_rejection', 1, 'BTC-USDT', X'00')",
-                [],
+                "INSERT INTO auto_trader_audit VALUES ('existing', 'strategy_rejection', ?1, 'BTC-USDT', X'00')",
+                [current_window_end()],
             )
             .unwrap();
+        assert_eq!(
+            legacy
+                .query_row("SELECT COUNT(*) FROM auto_trader_audit", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1,
+            "fixture has a legacy audit row before schema initialization"
+        );
         drop(legacy);
 
         let connection = SignalStore::open_audit_database_at(&path).unwrap();

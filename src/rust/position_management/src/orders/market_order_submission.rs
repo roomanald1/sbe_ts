@@ -118,16 +118,6 @@ async fn submit_order_inner(
         );
         Some(rates)
     };
-    // Action fills may need source FX even on a reduce-only order. Reuse the
-    // capacity snapshot when present; otherwise take only the already-warmed
-    // cache. This never performs an FX request or delays risk-reducing orders.
-    let action_fill_rates = request.action_arm_lineage.as_ref().and_then(|_| {
-        capacity_rates.clone().or_else(|| {
-            USD_RATE_ORDER_SNAPSHOT
-                .get()
-                .and_then(|rates| rates.load_full())
-        })
-    });
     // Paper matching runs in the Paper Exchange service and can perform
     // network I/O; do not hold the position ledger lock while waiting on it.
     let prepared = match prepared_override {
@@ -317,6 +307,18 @@ async fn submit_order_inner(
             .split_once('-')
             .map(|(_, quote)| quote.to_owned())
             .unwrap_or_default();
+        // Capture the latest already-warmed source FX at fill persistence time,
+        // not before the Paper Exchange match request. Matching can involve
+        // network I/O, during which a newer source-backed rate may arrive. The
+        // fill evidence validator below still rejects marks newer than the
+        // exact execution timestamp, stale marks, synthetic marks, or missing
+        // source identity. Never fetch FX on the fill path or delay execution.
+        let action_fill_rates = request.action_arm_lineage.as_ref().and_then(|_| {
+            USD_RATE_ORDER_SNAPSHOT
+                .get()
+                .and_then(|rates| rates.load_full())
+                .or_else(|| capacity_rates.clone())
+        });
         let action_fill_cashflow_evidence = request.action_arm_lineage.as_ref().map(|lineage| {
             ActionFillCashflowEvidenceV1::from_fill(
                 lineage,

@@ -103,24 +103,168 @@ enum LegacyResearchFeaturesRecord {
     CounterfactualQuotePath,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotSchemaAttempt {
+    FlatCurrent,
+    FlatVarintCurrent,
+    FlatExtendedComponents,
+    FlatScalarOnly,
+    FlatOptionalRanges,
+    FlatWithoutUpperRange,
+    FlatWithoutNews,
+    Current,
+    ExtendedComponents,
+    ScalarOnly,
+    OptionalRanges,
+    WithoutUpperRange,
+    WithoutNews,
+    ShiftedEnum,
+    VarintCurrent,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SnapshotSchemaFailureKind {
+    DecodeUnexpectedEof,
+    DecodeInvalidTag,
+    DecodeInvalidValue,
+    DecodeOther,
+    WrongRecordKind,
+}
+
+impl SnapshotSchemaFailureKind {
+    fn from_bincode(error: &bincode::Error) -> Self {
+        match error.as_ref() {
+            bincode::ErrorKind::Io(error)
+                if error.kind() == std::io::ErrorKind::UnexpectedEof =>
+            {
+                Self::DecodeUnexpectedEof
+            }
+            bincode::ErrorKind::InvalidTagEncoding(_) => Self::DecodeInvalidTag,
+            bincode::ErrorKind::InvalidUtf8Encoding(_)
+            | bincode::ErrorKind::InvalidBoolEncoding(_)
+            | bincode::ErrorKind::InvalidCharEncoding => Self::DecodeInvalidValue,
+            _ => Self::DecodeOther,
+        }
+    }
+}
+
+#[derive(Debug)]
+pub(crate) struct SnapshotSchemaDecodeFailure {
+    pub(crate) attempts: Vec<(SnapshotSchemaAttempt, SnapshotSchemaFailureKind)>,
+}
+
+impl std::fmt::Display for SnapshotSchemaDecodeFailure {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("unsupported kind 0 snapshot schema")
+    }
+}
+
+impl std::error::Error for SnapshotSchemaDecodeFailure {}
+
 fn deserialize_snapshot_record(payload: &[u8]) -> Result<StoredSignalRecord> {
-    let mut failures = Vec::new();
+    use SnapshotSchemaAttempt as Attempt;
+    use SnapshotSchemaFailureKind::WrongRecordKind;
+
+    let mut failures = Vec::with_capacity(15);
+    if flat_varint_snapshot_payload_hint(payload) {
+        match deserialize_varint_exact::<SignalSnapshot>(payload) {
+            Ok(snapshot) => return Ok(StoredSignalRecord::Snapshot(snapshot)),
+            Err(error) => failures.push((
+                Attempt::FlatVarintCurrent,
+                SnapshotSchemaFailureKind::from_bincode(&error),
+            )),
+        }
+    }
+    if flat_snapshot_payload_hint(payload) {
+        match deserialize_exact::<SignalSnapshot>(payload) {
+            Ok(snapshot) => return Ok(StoredSignalRecord::Snapshot(snapshot)),
+            Err(error) => failures.push((
+                Attempt::FlatCurrent,
+                SnapshotSchemaFailureKind::from_bincode(&error),
+            )),
+        }
+        match deserialize_exact::<ExtendedSignalSnapshot>(payload) {
+            Ok(snapshot) => {
+                return Ok(StoredSignalRecord::Snapshot(snapshot_from_extended(snapshot)));
+            }
+            Err(error) => failures.push((
+                Attempt::FlatExtendedComponents,
+                SnapshotSchemaFailureKind::from_bincode(&error),
+            )),
+        }
+        match deserialize_exact::<LegacySignalSnapshotWithoutVectors>(payload) {
+            Ok(snapshot) => {
+                return Ok(StoredSignalRecord::Snapshot(snapshot_from_scalar_legacy(snapshot)));
+            }
+            Err(error) => failures.push((
+                Attempt::FlatScalarOnly,
+                SnapshotSchemaFailureKind::from_bincode(&error),
+            )),
+        }
+        match deserialize_exact::<LegacySignalSnapshotWithOptionalRanges>(payload) {
+            Ok(snapshot) => {
+                return Ok(StoredSignalRecord::Snapshot(
+                    snapshot_from_scalar_legacy_with_optional_ranges(snapshot),
+                ));
+            }
+            Err(error) => failures.push((
+                Attempt::FlatOptionalRanges,
+                SnapshotSchemaFailureKind::from_bincode(&error),
+            )),
+        }
+        match deserialize_exact::<LegacySnapshotWithoutUpperRange>(payload) {
+            Ok(snapshot) => {
+                return Ok(StoredSignalRecord::Snapshot(
+                    snapshot_from_scalar_legacy_without_upper_range(snapshot),
+                ));
+            }
+            Err(error) => failures.push((
+                Attempt::FlatWithoutUpperRange,
+                SnapshotSchemaFailureKind::from_bincode(&error),
+            )),
+        }
+        match deserialize_exact::<LegacySignalSnapshotWithoutNews>(payload) {
+            Ok(snapshot) => return Ok(StoredSignalRecord::Snapshot(snapshot_from_legacy(snapshot))),
+            Err(error) => failures.push((
+                Attempt::FlatWithoutNews,
+                SnapshotSchemaFailureKind::from_bincode(&error),
+            )),
+        }
+    }
+    // Bincode's Options API defaults to varint encoding, while its top-level
+    // `serialize` helpers use the legacy fixed-width encoding. Historical
+    // snapshots written through Options therefore start with a one-byte enum
+    // tag and a one-byte symbol length; decode that exact format separately.
+    if payload.len() >= 2 && payload[0] == 0 && (1..=32).contains(&payload[1]) {
+        match deserialize_varint_exact::<StoredSignalRecord>(payload) {
+            Ok(record @ StoredSignalRecord::Snapshot(_)) => return Ok(record),
+            Ok(_) => failures.push((Attempt::VarintCurrent, WrongRecordKind)),
+            Err(error) => failures.push((
+                Attempt::VarintCurrent,
+                SnapshotSchemaFailureKind::from_bincode(&error),
+            )),
+        }
+    }
     match deserialize_exact::<StoredSignalRecord>(payload) {
         Ok(record @ StoredSignalRecord::Snapshot(_)) => return Ok(record),
-        Ok(_) => failures.push("current schema decoded a different record kind".to_owned()),
-        Err(error) => failures.push(format!("current schema: {error}")),
+        Ok(_) => failures.push((Attempt::Current, WrongRecordKind)),
+        Err(error) => failures.push((Attempt::Current, SnapshotSchemaFailureKind::from_bincode(&error))),
     }
     match deserialize_exact::<ExtendedSnapshotRecord>(payload) {
         Ok(ExtendedSnapshotRecord::Snapshot(snapshot)) => {
-            return Ok(StoredSignalRecord::Snapshot(snapshot_from_extended(snapshot)));
+            return Ok(StoredSignalRecord::Snapshot(snapshot_from_extended(
+                snapshot,
+            )));
         }
-        Err(error) => failures.push(format!("extended component schema: {error}")),
+        Err(error) => failures.push((Attempt::ExtendedComponents, SnapshotSchemaFailureKind::from_bincode(&error))),
     }
     match deserialize_exact::<LegacySnapshotWithoutVectorsRecord>(payload) {
         Ok(LegacySnapshotWithoutVectorsRecord::Snapshot(snapshot)) => {
-            return Ok(StoredSignalRecord::Snapshot(snapshot_from_scalar_legacy(snapshot)));
+            return Ok(StoredSignalRecord::Snapshot(snapshot_from_scalar_legacy(
+                snapshot,
+            )));
         }
-        Err(error) => failures.push(format!("scalar-only component schema: {error}")),
+        Err(error) => failures.push((Attempt::ScalarOnly, SnapshotSchemaFailureKind::from_bincode(&error))),
     }
     match deserialize_exact::<LegacySnapshotWithOptionalRangesRecord>(payload) {
         Ok(LegacySnapshotWithOptionalRangesRecord::Snapshot(snapshot)) => {
@@ -128,7 +272,7 @@ fn deserialize_snapshot_record(payload: &[u8]) -> Result<StoredSignalRecord> {
                 snapshot_from_scalar_legacy_with_optional_ranges(snapshot),
             ));
         }
-        Err(error) => failures.push(format!("optional range schema: {error}")),
+        Err(error) => failures.push((Attempt::OptionalRanges, SnapshotSchemaFailureKind::from_bincode(&error))),
     }
     match deserialize_exact::<LegacySnapshotWithoutUpperRangeRecord>(payload) {
         Ok(LegacySnapshotWithoutUpperRangeRecord::Snapshot(snapshot)) => {
@@ -136,25 +280,44 @@ fn deserialize_snapshot_record(payload: &[u8]) -> Result<StoredSignalRecord> {
                 snapshot_from_scalar_legacy_without_upper_range(snapshot),
             ));
         }
-        Err(error) => failures.push(format!("snapshot without upper range schema: {error}")),
+        Err(error) => failures.push((Attempt::WithoutUpperRange, SnapshotSchemaFailureKind::from_bincode(&error))),
     }
     match deserialize_exact::<LegacySnapshotWithoutNewsRecord>(payload) {
         Ok(LegacySnapshotWithoutNewsRecord::Snapshot(snapshot)) => {
             return Ok(StoredSignalRecord::Snapshot(snapshot_from_legacy(snapshot)));
         }
-        Err(error) => failures.push(format!("snapshot without news schema: {error}")),
+        Err(error) => failures.push((Attempt::WithoutNews, SnapshotSchemaFailureKind::from_bincode(&error))),
     }
     match deserialize_exact::<LegacyShiftedSnapshotRecord>(payload) {
         Ok(LegacyShiftedSnapshotRecord::Snapshot(snapshot)) => {
-            return Ok(StoredSignalRecord::Snapshot(snapshot_from_extended(snapshot)));
+            return Ok(StoredSignalRecord::Snapshot(snapshot_from_extended(
+                snapshot,
+            )));
         }
-        Ok(_) => failures.push("shifted schema decoded a different record kind".to_owned()),
-        Err(error) => failures.push(format!("shifted enum schema: {error}")),
+        Ok(_) => failures.push((Attempt::ShiftedEnum, WrongRecordKind)),
+        Err(error) => failures.push((Attempt::ShiftedEnum, SnapshotSchemaFailureKind::from_bincode(&error))),
     }
-    Err(anyhow::anyhow!(
-        "unsupported kind 0 snapshot schema ({})",
-        failures.join("; ")
-    ))
+    Err(anyhow::Error::new(SnapshotSchemaDecodeFailure {
+        attempts: failures,
+    }))
+}
+
+// Older rows stored the snapshot struct directly before record-kind envelopes
+// were introduced. Its first field is a bounded symbol String length, unlike
+// the enum discriminant followed by a String length in enveloped rows.
+fn flat_snapshot_payload_hint(payload: &[u8]) -> bool {
+    let Some(prefix) = payload.get(..std::mem::size_of::<u64>()) else {
+        return false;
+    };
+    let Ok(prefix) = <[u8; 8]>::try_from(prefix) else {
+        return false;
+    };
+    let symbol_bytes = u64::from_le_bytes(prefix);
+    (1..=32).contains(&symbol_bytes)
+}
+
+fn flat_varint_snapshot_payload_hint(payload: &[u8]) -> bool {
+    payload.len() >= 2 && (1..=32).contains(&payload[0]) && payload[1].is_ascii_alphanumeric()
 }
 
 fn deserialize_quote_path_record(payload: &[u8]) -> Result<StoredSignalRecord> {
@@ -198,14 +361,26 @@ fn deserialize_quote_path_record(payload: &[u8]) -> Result<StoredSignalRecord> {
     ))
 }
 
-fn deserialize_exact<T: serde::de::DeserializeOwned>(payload: &[u8]) -> Result<T> {
+fn deserialize_exact<T: serde::de::DeserializeOwned>(
+    payload: &[u8],
+) -> std::result::Result<T, bincode::Error> {
     use bincode::Options;
 
     bincode::DefaultOptions::new()
         .with_fixint_encoding()
         .reject_trailing_bytes()
         .deserialize(payload)
-        .map_err(Into::into)
+}
+
+fn deserialize_varint_exact<T: serde::de::DeserializeOwned>(
+    payload: &[u8],
+) -> std::result::Result<T, bincode::Error> {
+    use bincode::Options;
+
+    bincode::DefaultOptions::new()
+        .with_varint_encoding()
+        .reject_trailing_bytes()
+        .deserialize(payload)
 }
 
 fn snapshot_from_extended(snapshot: ExtendedSignalSnapshot) -> SignalSnapshot {
@@ -675,6 +850,116 @@ mod tests {
 
         assert!((snapshot.strength - 0.75 * 4.0 / 9.0).abs() < 1e-12);
         assert_eq!(snapshot.estimated_accuracy, Some(0.5));
+    }
+
+    #[test]
+    fn flat_kind_zero_snapshot_schema_remains_readable() {
+        let snapshot = SignalSnapshot {
+            symbol: "BTC-USDT".into(),
+            timestamp: 10_000,
+            direction: "bullish".into(),
+            score: 0.75,
+            strength: 0.5,
+            evidence_coverage: None,
+            estimated_accuracy: None,
+            components: SignalComponents::default(),
+            reasons: Vec::new(),
+            news_attribution: None,
+            stale: false,
+            ranging_probability: None,
+            range_lower_bound: None,
+            range_upper_bound: None,
+            range_location: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
+        };
+        let payload = bincode::serialize(&snapshot).unwrap();
+
+        let StoredSignalRecord::Snapshot(decoded) = deserialize_record(0, &payload).unwrap() else {
+            panic!("flat kind-0 snapshot must remain a snapshot");
+        };
+        assert_eq!(decoded.symbol, snapshot.symbol);
+        assert_eq!(decoded.timestamp, snapshot.timestamp);
+        assert_eq!(decoded.score, snapshot.score);
+    }
+
+    #[test]
+    fn varint_kind_zero_snapshot_envelope_remains_readable() {
+        use bincode::Options;
+
+        let snapshot = SignalSnapshot {
+            symbol: "BTC-USDT".into(),
+            timestamp: 10_000,
+            direction: "bullish".into(),
+            score: 0.75,
+            strength: 0.5,
+            evidence_coverage: None,
+            estimated_accuracy: None,
+            components: SignalComponents::default(),
+            reasons: Vec::new(),
+            news_attribution: None,
+            stale: false,
+            ranging_probability: None,
+            range_lower_bound: None,
+            range_upper_bound: None,
+            range_location: None,
+            candle_reversals: Vec::new(),
+            continuations: Vec::new(),
+        };
+        let payload = bincode::DefaultOptions::new()
+            .serialize(&StoredSignalRecord::Snapshot(snapshot.clone()))
+            .unwrap();
+        assert_eq!(&payload[..2], &[0, 8]);
+
+        let StoredSignalRecord::Snapshot(decoded) = deserialize_record(0, &payload).unwrap() else {
+            panic!("varint kind-0 envelope must remain a snapshot");
+        };
+        assert_eq!(decoded.symbol, snapshot.symbol);
+        assert_eq!(decoded.timestamp, snapshot.timestamp);
+        assert_eq!(decoded.score, snapshot.score);
+    }
+
+    #[test]
+    fn rejected_kind_zero_schema_exposes_bounded_stable_fallback_categories() {
+        use bincode::Options;
+
+        let payload = bincode::DefaultOptions::new()
+            .with_fixint_encoding()
+            .serialize(&StoredSignalRecord::ResearchFeatures(research_features(Vec::new())))
+            .unwrap();
+
+        let error = match deserialize_record(0, &payload) {
+            Ok(_) => panic!("wrong record kind should be rejected"),
+            Err(error) => error,
+        };
+        let failure = error
+            .downcast_ref::<SnapshotSchemaDecodeFailure>()
+            .expect("kind-0 failure should expose structured schema diagnostics");
+        assert_eq!(failure.attempts.len(), 7);
+        assert_eq!(
+            failure.attempts[0],
+            (
+                SnapshotSchemaAttempt::Current,
+                SnapshotSchemaFailureKind::DecodeUnexpectedEof,
+            ),
+        );
+        assert_eq!(
+            failure
+                .attempts
+                .iter()
+                .map(|(attempt, _)| *attempt)
+                .collect::<Vec<_>>(),
+            vec![
+                SnapshotSchemaAttempt::Current,
+                SnapshotSchemaAttempt::ExtendedComponents,
+                SnapshotSchemaAttempt::ScalarOnly,
+                SnapshotSchemaAttempt::OptionalRanges,
+                SnapshotSchemaAttempt::WithoutUpperRange,
+                SnapshotSchemaAttempt::WithoutNews,
+                SnapshotSchemaAttempt::ShiftedEnum,
+            ],
+        );
+        assert_eq!(error.to_string(), "unsupported kind 0 snapshot schema");
     }
 
     #[test]

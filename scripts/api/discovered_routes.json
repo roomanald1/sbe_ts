@@ -7,7 +7,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1566
+        "line": 1681
       }
     ],
     "financially_verified": false,
@@ -21,7 +21,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1553
+        "line": 1672
       }
     ],
     "financially_verified": false,
@@ -35,7 +35,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1524
+        "line": 1639
       }
     ],
     "financially_verified": false,
@@ -49,7 +49,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1554
+        "line": 1673
       }
     ],
     "financially_verified": false,
@@ -63,15 +63,15 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1505
+        "line": 1616
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
-        "line": 500
+        "line": 563
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
-        "line": 527
+        "line": 590
       }
     ],
     "financially_verified": false,
@@ -85,23 +85,27 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1540
+        "line": 1659
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
-        "line": 369
+        "line": 365
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
-        "line": 383
+        "line": 405
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
-        "line": 504
+        "line": 426
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
-        "line": 531
+        "line": 567
+      },
+      {
+        "file": "src/rust/auto_trader/src/browser_rsocket.rs",
+        "line": 594
       }
     ],
     "financially_verified": false,
@@ -115,15 +119,15 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1506
+        "line": 1621
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
-        "line": 512
+        "line": 575
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
-        "line": 539
+        "line": 602
       }
     ],
     "financially_verified": false,
@@ -137,7 +141,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1545
+        "line": 1664
       }
     ],
     "financially_verified": false,
@@ -151,7 +155,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1562
+        "line": 1677
       }
     ],
     "financially_verified": false,
@@ -165,7 +169,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1532
+        "line": 1651
       }
     ],
     "financially_verified": false,
@@ -179,15 +183,15 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1512
+        "line": 1627
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
-        "line": 508
+        "line": 571
       },
       {
         "file": "src/rust/auto_trader/src/browser_rsocket.rs",
-        "line": 535
+        "line": 598
       }
     ],
     "financially_verified": false,
@@ -201,7 +205,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1520
+        "line": 1635
       }
     ],
     "financially_verified": false,
@@ -215,7 +219,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1516
+        "line": 1631
       }
     ],
     "financially_verified": false,
@@ -229,7 +233,7 @@
     "sources": [
       {
         "file": "src/rust/auto_trader/src/auto_trader/api/http_routes.rs",
-        "line": 1541
+        "line": 1660
       }
     ],
     "financially_verified": false,
@@ -243,7 +247,7 @@
     "sources": [
       {
         "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 186
+        "line": 167
       }
     ],
     "financially_verified": false,
@@ -257,7 +261,7 @@
     "sources": [
       {
         "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 117
+        "line": 105
       }
     ],
     "financially_verified": false,
@@ -271,7 +275,7 @@
     "sources": [
       {
         "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 50
+        "line": 38
       }
     ],
     "financially_verified": false,
@@ -286,7 +290,7 @@
     "sources": [
       {
         "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 53
+        "line": 41
       }
     ],
     "financially_verified": false,
@@ -300,7 +304,7 @@
     "sources": [
       {
         "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 98
+        "line": 86
       }
     ],
     "financially_verified": false,
@@ -314,7 +318,7 @@
     "sources": [
       {
         "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 58
+        "line": 46
       }
     ],
     "financially_verified": false,
@@ -328,7 +332,7 @@
     "sources": [
       {
         "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 63
+        "line": 51
       }
     ],
     "financially_verified": false,
@@ -342,7 +346,7 @@
     "sources": [
       {
         "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 74
+        "line": 62
       }
     ],
     "financially_verified": false,
@@ -356,7 +360,7 @@
     "sources": [
       {
         "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 156
+        "line": 137
       }
     ],
     "financially_verified": false,
@@ -370,7 +374,7 @@
     "sources": [
       {
         "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 176
+        "line": 157
       }
     ],
     "financially_verified": false,
@@ -384,7 +388,7 @@
     "sources": [
       {
         "file": "src/rust/insights/src/signal_engine/store/browser_rsocket.rs",
-        "line": 166
+        "line": 147
       }
     ],
     "financially_verified": false,
@@ -398,7 +402,7 @@
     "sources": [
       {
         "file": "src/rust/position_management/src/positions/positions_routes.rs",
-        "line": 158
+        "line": 164
       }
     ],
     "financially_verified": false,
@@ -412,7 +416,7 @@
     "sources": [
       {
         "file": "src/rust/position_management/src/positions/positions_routes.rs",
-        "line": 147
+        "line": 149
       }
     ],
     "financially_verified": false,
@@ -427,7 +431,7 @@
     "sources": [
       {
         "file": "src/rust/position_management/src/positions/positions_routes.rs",
-        "line": 148
+        "line": 150
       }
     ],
     "financially_verified": false,
@@ -442,7 +446,7 @@
     "sources": [
       {
         "file": "src/rust/position_management/src/positions/positions_routes.rs",
-        "line": 157
+        "line": 163
       }
     ],
     "financially_verified": false,
@@ -457,7 +461,7 @@
     "sources": [
       {
         "file": "src/rust/position_management/src/positions/positions_routes.rs",
-        "line": 183
+        "line": 189
       }
     ],
     "financially_verified": false,
@@ -472,7 +476,7 @@
     "sources": [
       {
         "file": "src/rust/position_management/src/positions/positions_routes.rs",
-        "line": 169
+        "line": 175
       }
     ],
     "financially_verified": false,
@@ -486,7 +490,7 @@
     "sources": [
       {
         "file": "src/rust/position_management/src/positions/positions_routes.rs",
-        "line": 167
+        "line": 173
       }
     ],
     "financially_verified": false,
@@ -501,7 +505,7 @@
     "sources": [
       {
         "file": "src/rust/position_management/src/positions/positions_routes.rs",
-        "line": 151
+        "line": 153
       }
     ],
     "financially_verified": false,
@@ -516,7 +520,7 @@
     "sources": [
       {
         "file": "src/rust/position_management/src/positions/positions_routes.rs",
-        "line": 152
+        "line": 154
       }
     ],
     "financially_verified": false,
@@ -531,7 +535,7 @@
     "sources": [
       {
         "file": "src/rust/position_management/src/positions/positions_routes.rs",
-        "line": 149
+        "line": 151
       }
     ],
     "financially_verified": false,
@@ -545,7 +549,7 @@
     "sources": [
       {
         "file": "src/rust/position_management/src/positions/positions_routes.rs",
-        "line": 176
+        "line": 182
       }
     ],
     "financially_verified": false,
@@ -559,7 +563,7 @@
     "sources": [
       {
         "file": "src/rust/position_management/src/positions/positions_routes.rs",
-        "line": 182
+        "line": 188
       }
     ],
     "financially_verified": false,
@@ -573,7 +577,21 @@
     "sources": [
       {
         "file": "src/rust/position_management/src/positions/positions_routes.rs",
-        "line": 153
+        "line": 155
+      }
+    ],
+    "financially_verified": false,
+    "status": "DISCOVERED_NOT_TESTED"
+  },
+  {
+    "service": "positions",
+    "port": 11002,
+    "method": "GET",
+    "route": "/positions/portfolio-evidence/risk-metrics",
+    "sources": [
+      {
+        "file": "src/rust/position_management/src/positions/positions_routes.rs",
+        "line": 159
       }
     ],
     "financially_verified": false,
@@ -587,7 +605,7 @@
     "sources": [
       {
         "file": "src/rust/position_management/src/positions/positions_routes.rs",
-        "line": 150
+        "line": 152
       }
     ],
     "financially_verified": false,
@@ -602,7 +620,7 @@
     "sources": [
       {
         "file": "src/rust/position_management/src/positions/positions_routes.rs",
-        "line": 168
+        "line": 174
       }
     ],
     "financially_verified": false,
@@ -616,7 +634,7 @@
     "sources": [
       {
         "file": "src/rust/position_management/src/positions/positions_routes.rs",
-        "line": 166
+        "line": 172
       }
     ],
     "financially_verified": false,
@@ -631,7 +649,7 @@
     "sources": [
       {
         "file": "src/rust/position_management/src/positions/positions_routes.rs",
-        "line": 173
+        "line": 179
       }
     ],
     "financially_verified": false,

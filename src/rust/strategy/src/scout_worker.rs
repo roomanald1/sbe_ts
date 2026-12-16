@@ -1,26 +1,26 @@
-use crate::worker_metrics::{WorkerMetrics, serve_metrics};
-use anyhow::{Context, bail};
-use axum::{Router, body::Body, extract::DefaultBodyLimit};
-use futures_util::{Stream, StreamExt, stream};
+use crate::worker_metrics::{serve_metrics, WorkerMetrics};
+use anyhow::{bail, Context};
+use axum::{body::Body, extract::DefaultBodyLimit, Router};
+use futures_util::{stream, Stream, StreamExt};
 use http_body_util::BodyExt;
 use rsocket_rust::{prelude::*, utils::EchoRSocket};
 use rsocket_rust_transport_websocket::{WebsocketClientTransport, WebsocketServerTransport};
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
 use std::{io::Read, path::PathBuf, pin::Pin, sync::Arc};
 use strategies::{
-    MAX_REPLAY_SIGNALS, MAX_SCOUT_CANDIDATE_BATCH_RECONCILIATION_IDS, ScoutCandidateBatch,
+    canonical_scout_candidate_batch_payload_hash_from_serialized,
+    hex_scout_candidate_batch_payload_hash, reconcile_scout_candidate_batch_receipts,
+    request_scout_candidate_batch, serialize_scout_candidate_batch_durable, ScoutCandidateBatch,
     ScoutCoordinatorRequest, ScoutCoordinatorResponse, ScoutDataUpdate, ScoutStreamEnvelope,
     ScoutStreamSubscription, ScoutWorkAssignment, ScoutWorkDecision, ScoutWorkMode,
     ScoutWorkResult, ScoutWorkerHttpMethod, ScoutWorkerRequest, ScoutWorkerResponse,
     ScoutWorkerRouteCommand, ScoutWorkerRouteResult, Strategy, StrategyDecision, StrategyInput,
-    StrategyReplayDecisionPoint, StrategyReplayRequest, StrategyReplayResponse,
-    canonical_scout_candidate_batch_payload_hash_from_serialized,
-    hex_scout_candidate_batch_payload_hash, reconcile_scout_candidate_batch_receipts,
-    request_scout_candidate_batch, serialize_scout_candidate_batch_durable,
+    StrategyReplayDecisionPoint, StrategyReplayRequest, StrategyReplayResponse, MAX_REPLAY_SIGNALS,
+    MAX_SCOUT_CANDIDATE_BATCH_RECONCILIATION_IDS,
 };
-use tokio::sync::{Mutex, Notify, Semaphore, oneshot};
+use tokio::sync::{oneshot, Mutex, Notify, Semaphore};
 use tower::ServiceExt;
 
 const SCOUT_LEARNING_CANDIDATE_BATCH_SIGNALS: usize = 8;
@@ -50,6 +50,9 @@ pub struct ScoutWorkerConfig {
     pub max_persisted_results: usize,
     pub metrics_listen_addr: String,
     pub insights_stream_url: String,
+    /// Insights request-response endpoint for internal routes. The stream URL
+    /// above is a separate server and cannot serve `/internal/*` queries.
+    pub insights_rpc_url: String,
     pub learning_stream_url: String,
 }
 
@@ -68,6 +71,8 @@ impl ScoutWorkerConfig {
             .unwrap_or_else(|_| "0.0.0.0:10202".into());
         let insights_stream_url = std::env::var("INSIGHTS_STRATEGY_STREAM_URL")
             .unwrap_or_else(|_| "ws://insights:10004".into());
+        let insights_rpc_url = std::env::var("INSIGHTS_RPC_RSOCKET_URL")
+            .unwrap_or_else(|_| "ws://insights:10007".into());
         let learning_stream_url = std::env::var("LEARNING_SCOUT_STREAM_URL")
             .or_else(|_| std::env::var("LEARNING_RSOCKET_URL"))
             .unwrap_or_else(|_| "ws://learning:10010".into());
@@ -87,6 +92,7 @@ impl ScoutWorkerConfig {
             max_persisted_results,
             metrics_listen_addr,
             insights_stream_url,
+            insights_rpc_url,
             learning_stream_url,
         })
     }
@@ -170,9 +176,11 @@ impl StrategyWorker {
             in_flight: Arc::new(Semaphore::new(config.max_in_flight)),
             replay_in_flight: Arc::new(Semaphore::new(1)),
             connection: Arc::new(Mutex::new(connection)),
-            router: crate::scouts::strategy_worker_router(
+            router: crate::scouts::strategy_worker_router_with_endpoints(
                 config.strategy,
                 config.state_path.clone(),
+                config.learning_stream_url.clone(),
+                config.insights_rpc_url.clone(),
             )
             // Insights batches are intentionally allowed up to the worker limit;
             // Axum's default JSON extractor limit is smaller than that setting.
@@ -589,8 +597,9 @@ impl StrategyWorker {
             .await?;
         anyhow::ensure!(
             (200..300).contains(&response.status),
-            "local Scout live-input batch route returned {}",
-            response.status
+            "local Scout live-input batch route returned {}: {}",
+            response.status,
+            response.body
         );
         if scout_learning_candidate_ingress_owner(self.config.strategy) {
             if candidate_batch_signal_count < signal_count {
@@ -1037,11 +1046,9 @@ fn learning_signal_can_create_directional_scope(signal: &serde_json::Value) -> b
             Strategy::LiveVwapDislocation => {
                 vec![components["mispricing_vs_vwap_bps"].as_f64()]
             }
-            Strategy::LiveAbsorptionPressure => vec![
-                components["pressure_without_price_move"]
-                    .as_f64()
-                    .map(|value| -value),
-            ],
+            Strategy::LiveAbsorptionPressure => vec![components["pressure_without_price_move"]
+                .as_f64()
+                .map(|value| -value)],
             _ => Vec::new(),
         };
         let directions = values
@@ -2307,9 +2314,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(
-            format!("{timed_out:#}").contains("Insights Scout stream connection timed out")
-        );
+        assert!(format!("{timed_out:#}").contains("Insights Scout stream connection timed out"));
 
         let recovered = crate::live_worker::bounded_insights_stream_connect(
             "Insights Scout stream",
@@ -2357,16 +2362,12 @@ mod tests {
             SCOUT_LEARNING_CANDIDATE_BATCH_SIGNALS
         );
         assert_eq!(batches[1].signals.len(), 1);
-        assert!(
-            batches
-                .iter()
-                .all(|batch| batch.mode == ScoutWorkMode::Evaluate)
-        );
-        assert!(
-            batches
-                .iter()
-                .all(|batch| batch.request_id.starts_with("insights-scout-evaluate-v1:"))
-        );
+        assert!(batches
+            .iter()
+            .all(|batch| batch.mode == ScoutWorkMode::Evaluate));
+        assert!(batches
+            .iter()
+            .all(|batch| batch.request_id.starts_with("insights-scout-evaluate-v1:")));
         assert!(batches.iter().all(|batch| {
             !source_event_ids
                 .iter()
@@ -2911,11 +2912,9 @@ mod tests {
         let batches = learning_candidate_batches(&[signal], &[event_id]);
         assert_eq!(batches.len(), 1);
         assert_eq!(batches[0].mode, ScoutWorkMode::Evaluate);
-        assert!(
-            batches[0]
-                .request_id
-                .starts_with("insights-scout-evaluate-structure-v1:")
-        );
+        assert!(batches[0]
+            .request_id
+            .starts_with("insights-scout-evaluate-structure-v1:"));
         assert_eq!(batches[0].signals[0]["direction"], "bullish");
         assert_eq!(
             batches[0].signals[0]["structure_attribution"]["catalogue_id"],
@@ -3204,10 +3203,11 @@ mod tests {
         };
         let locally_routed_signal = live_scout_signal(neutral_update).unwrap().unwrap();
         assert_eq!(locally_routed_signal["direction"], "neutral");
-        assert!(
-            learning_candidate_batches(&[locally_routed_signal], &["source-event-neutral".into()])
-                .is_empty()
-        );
+        assert!(learning_candidate_batches(
+            &[locally_routed_signal],
+            &["source-event-neutral".into()]
+        )
+        .is_empty());
     }
 
     #[tokio::test]
@@ -3226,6 +3226,7 @@ mod tests {
             max_persisted_results: 100,
             metrics_listen_addr: "127.0.0.1:0".into(),
             insights_stream_url: "ws://127.0.0.1:1".into(),
+            insights_rpc_url: "ws://127.0.0.1:2".into(),
             learning_stream_url: "ws://127.0.0.1:1".into(),
         };
         let raw_structure_signal = rev_sfp_source_opportunity_fixture();
@@ -3296,12 +3297,10 @@ mod tests {
             learning_candidate_batches(&[changed_source], std::slice::from_ref(&source_event_id))
                 .remove(0);
         assert_eq!(batch.request_id, changed_source_batch.request_id);
-        assert!(
-            worker
-                .enqueue_learning_candidate_batch(changed_source_batch)
-                .await
-                .is_err()
-        );
+        assert!(worker
+            .enqueue_learning_candidate_batch(changed_source_batch)
+            .await
+            .is_err());
         drop(worker);
 
         let restarted = StrategyWorker::open(config()).unwrap();
@@ -3315,13 +3314,11 @@ mod tests {
             .acknowledge_learning_candidate_batch(&recovered.request_id, &request_hash)
             .await
             .unwrap();
-        assert!(
-            restarted
-                .claim_oldest_learning_candidate_batch()
-                .await
-                .unwrap()
-                .is_none()
-        );
+        assert!(restarted
+            .claim_oldest_learning_candidate_batch()
+            .await
+            .unwrap()
+            .is_none());
 
         let mut changed = batch;
         changed.signals[0]["direction"] = json!("bearish");
@@ -3336,12 +3333,10 @@ mod tests {
             .await
             .unwrap();
         changed.request_id = "changed-payload-pending".into();
-        assert!(
-            restarted
-                .enqueue_learning_candidate_batch(changed)
-                .await
-                .is_err()
-        );
+        assert!(restarted
+            .enqueue_learning_candidate_batch(changed)
+            .await
+            .is_err());
         drop(restarted);
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
@@ -3437,6 +3432,7 @@ mod tests {
                 max_persisted_results: 100,
                 metrics_listen_addr: "127.0.0.1:0".into(),
                 insights_stream_url: "ws://127.0.0.1:1".into(),
+                insights_rpc_url: "ws://127.0.0.1:2".into(),
                 learning_stream_url: "ws://127.0.0.1:1".into(),
             })
             .unwrap(),
@@ -3762,6 +3758,7 @@ mod tests {
             max_persisted_results: 100,
             metrics_listen_addr: "127.0.0.1:0".into(),
             insights_stream_url: "ws://127.0.0.1:1".into(),
+            insights_rpc_url: "ws://127.0.0.1:2".into(),
             learning_stream_url: "ws://127.0.0.1:1".into(),
         })
         .unwrap();
@@ -3846,6 +3843,7 @@ mod tests {
             max_persisted_results: 2,
             metrics_listen_addr: "127.0.0.1:0".into(),
             insights_stream_url: "ws://127.0.0.1:1".into(),
+            insights_rpc_url: "ws://127.0.0.1:2".into(),
             learning_stream_url: "ws://127.0.0.1:1".into(),
         }
     }
@@ -3922,11 +3920,9 @@ mod tests {
         };
 
         let assignment_route_error = worker.route(command.clone()).await.unwrap_err();
-        assert!(
-            assignment_route_error
-                .to_string()
-                .contains("in-flight limit")
-        );
+        assert!(assignment_route_error
+            .to_string()
+            .contains("in-flight limit"));
         let insight_response = worker.route_insight_update(command).await.unwrap();
 
         assert_eq!(insight_response.status, 200);

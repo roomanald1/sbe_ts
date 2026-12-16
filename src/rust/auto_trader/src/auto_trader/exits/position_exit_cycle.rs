@@ -1,3 +1,10 @@
+fn unique_exit_market_symbols(positions: &[(String, String, TraderPosition)]) -> BTreeSet<String> {
+    positions
+        .iter()
+        .map(|(symbol, _, _)| symbol.clone())
+        .collect()
+}
+
 async fn maybe_exit_auto_position(
     state: &AutoTraderState,
 ) -> Result<Option<CycleResult>, (StatusCode, String)> {
@@ -33,8 +40,7 @@ async fn maybe_exit_auto_position(
     // retain the existing deterministic position processing and serialized
     // stop/order handling below.
     let mut input_tasks = JoinSet::new();
-    for (symbol, _, _) in &positions {
-        let symbol = symbol.clone();
+    for symbol in unique_exit_market_symbols(&positions) {
         input_tasks.spawn(async move {
             let inputs = crate::service_rpc::execution_get(&format!(
                 "/internal/market-mark?symbol={symbol}"
@@ -76,4 +82,35 @@ async fn maybe_exit_auto_position(
         }
     }
     Ok(None)
+}
+
+#[cfg(test)]
+mod unique_exit_market_symbols_tests {
+    use super::*;
+
+    #[test]
+    fn exit_cycle_fetches_one_mark_per_symbol_across_strategy_positions() {
+        let positions = vec![
+            (
+                "BTC-USDT".to_owned(),
+                "momentum".to_owned(),
+                TraderPosition::default(),
+            ),
+            (
+                "BTC-USDT".to_owned(),
+                "mean-reversion".to_owned(),
+                TraderPosition::default(),
+            ),
+            (
+                "ETH-USDT".to_owned(),
+                "momentum".to_owned(),
+                TraderPosition::default(),
+            ),
+        ];
+
+        assert_eq!(
+            unique_exit_market_symbols(&positions),
+            BTreeSet::from(["BTC-USDT".to_owned(), "ETH-USDT".to_owned()])
+        );
+    }
 }

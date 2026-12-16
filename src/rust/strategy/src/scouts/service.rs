@@ -211,6 +211,23 @@ pub fn strategy_worker_router(strategy: strategies::Strategy, state_path: PathBu
     router_with_state(state_path, strategy)
 }
 
+pub(crate) fn strategy_worker_router_with_endpoints(
+    strategy: strategies::Strategy,
+    state_path: PathBuf,
+    learning_rsocket_url: String,
+    insights_rsocket_url: String,
+) -> Router {
+    let auto_trader_rsocket_url = std::env::var("AUTO_TRADER_RSOCKET_URL")
+        .unwrap_or_else(|_| "ws://auto-trader:10006".into());
+    router_with_state_and_endpoints(
+        state_path,
+        strategy,
+        learning_rsocket_url,
+        insights_rsocket_url,
+        auto_trader_rsocket_url,
+    )
+}
+
 /// Start the real Scout service route router behind the same RSocket worker
 /// request contract used by the Learning coordinator. Test-only so offline
 /// lifecycle tests can exercise durable outcome and replay-instance handlers
@@ -355,8 +372,8 @@ pub async fn serve_scout_service_routes_for_test(
         router: router_with_state_and_endpoints(
             config.state_path,
             strategy,
-            "ws://127.0.0.1:1".into(),
-            "ws://127.0.0.1:1".into(),
+            config.learning_stream_url,
+            config.insights_rpc_url,
             "ws://127.0.0.1:1".into(),
         ),
         strategy,
@@ -1958,18 +1975,16 @@ async fn receive_daily_scout_inputs(
                 baseline_template.base_audit["strategy_decision"] = baseline_decision;
                 baseline_template.base_audit["strategy_parameters"] =
                     serde_json::to_value(&baseline_parameters).unwrap_or_default();
-                baseline_template.base_audit["stop_loss_percent"] = serde_json::json!(
-                    baseline_parameters
+                baseline_template.base_audit["stop_loss_percent"] =
+                    serde_json::json!(baseline_parameters
                         .get("stop_loss_percent")
                         .copied()
-                        .unwrap_or(configuration.stop_loss_percent)
-                );
-                baseline_template.base_audit["take_profit_percent"] = serde_json::json!(
-                    baseline_parameters
+                        .unwrap_or(configuration.stop_loss_percent));
+                baseline_template.base_audit["take_profit_percent"] =
+                    serde_json::json!(baseline_parameters
                         .get("take_profit_percent")
                         .copied()
-                        .unwrap_or(configuration.take_profit_percent)
-                );
+                        .unwrap_or(configuration.take_profit_percent));
                 baseline_template.base_audit["scout_comparison_role"] =
                     serde_json::json!("baseline");
                 baseline_template.base_audit["scout_comparison_ids"] =
@@ -2015,18 +2030,16 @@ async fn receive_daily_scout_inputs(
                 variant_template.base_audit["strategy_decision"] = variant_decision;
                 variant_template.base_audit["strategy_parameters"] =
                     serde_json::to_value(&variant_parameters).unwrap_or_default();
-                variant_template.base_audit["stop_loss_percent"] = serde_json::json!(
-                    variant_parameters
+                variant_template.base_audit["stop_loss_percent"] =
+                    serde_json::json!(variant_parameters
                         .get("stop_loss_percent")
                         .copied()
-                        .unwrap_or(configuration.stop_loss_percent)
-                );
-                variant_template.base_audit["take_profit_percent"] = serde_json::json!(
-                    variant_parameters
+                        .unwrap_or(configuration.stop_loss_percent));
+                variant_template.base_audit["take_profit_percent"] =
+                    serde_json::json!(variant_parameters
                         .get("take_profit_percent")
                         .copied()
-                        .unwrap_or(configuration.take_profit_percent)
-                );
+                        .unwrap_or(configuration.take_profit_percent));
                 variant_template.base_audit["scout_parameter_key"] = serde_json::json!(variant_key);
                 variant_template.base_audit["scout_parameter_value"] =
                     serde_json::json!(variant_value);
@@ -2150,9 +2163,9 @@ fn live_profile_arm_key(profile: &LiveScoutProfile) -> String {
 #[cfg(test)]
 mod paired_probe_tests {
     use super::{
-        BTreeMap, BTreeSet, MAX_PARAMETER_VARIANTS_PER_BATCH, ParameterSpec,
         daily_parameter_batch_key, group_daily_parameter_variants, paired_probe_has_entering_side,
-        ranked_parameter_variants,
+        ranked_parameter_variants, BTreeMap, BTreeSet, ParameterSpec,
+        MAX_PARAMETER_VARIANTS_PER_BATCH,
     };
     use crate::scouts::probe_id;
 
@@ -2197,7 +2210,11 @@ mod paired_probe_tests {
             .iter()
             .map(|variant| {
                 let value = variant.changes.values().next().unwrap();
-                if value < &5.0 { -1_i8 } else { 1_i8 }
+                if value < &5.0 {
+                    -1_i8
+                } else {
+                    1_i8
+                }
             })
             .collect::<BTreeSet<_>>();
         assert_eq!(directions, BTreeSet::from([-1, 1]));
@@ -2306,11 +2323,9 @@ mod paired_probe_tests {
             &specs,
             0,
         );
-        assert!(
-            selected
-                .iter()
-                .all(|variant| variant.value <= 0.55 || variant.key != "stop_loss_percent")
-        );
+        assert!(selected
+            .iter()
+            .all(|variant| variant.value <= 0.55 || variant.key != "stop_loss_percent"));
 
         let thin_losing_snapshot = serde_json::json!({"profiles": [profile(19, 5, -2.0)]});
         let selected = ranked_parameter_variants(
@@ -2321,11 +2336,9 @@ mod paired_probe_tests {
             &specs,
             0,
         );
-        assert!(
-            selected
-                .iter()
-                .all(|variant| variant.value <= 0.55 || variant.key != "stop_loss_percent")
-        );
+        assert!(selected
+            .iter()
+            .all(|variant| variant.value <= 0.55 || variant.key != "stop_loss_percent"));
     }
 
     #[test]
@@ -2952,7 +2965,7 @@ async fn receive_live_scout_inputs(
             configuration.strategies.clone(),
         )
         .await
-        .map_err(|error| (StatusCode::BAD_GATEWAY, error.to_string()))?;
+        .map_err(|error| (StatusCode::BAD_GATEWAY, format!("{error:#}")))?;
         let profiles = response["profiles"].as_array().cloned().unwrap_or_default();
         let variants = response["scout_parameter_variants"]
             .as_array()
@@ -3782,7 +3795,7 @@ async fn receive_live_scout_inputs(
 
 #[cfg(test)]
 mod live_scout_capacity_tests {
-    use super::{MAX_SCOUT_PLAN_CANDIDATES, validate_live_scout_candidate_capacity};
+    use super::{validate_live_scout_candidate_capacity, MAX_SCOUT_PLAN_CANDIDATES};
     use axum::http::StatusCode;
 
     #[test]
@@ -5496,11 +5509,10 @@ fn build_scout_audits(template: &ScoutAuditTemplate, group_id: &str) -> Vec<serd
         .unwrap_or_else(|| serde_json::json!({}));
     let parameter_map =
         serde_json::from_value::<BTreeMap<String, f64>>(parameters.clone()).unwrap_or_default();
-    base["signal_timestamp"] = serde_json::json!(
-        base.get("timestamp")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or_default()
-    );
+    base["signal_timestamp"] = serde_json::json!(base
+        .get("timestamp")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or_default());
     base["scout"] = serde_json::json!(true);
     base["scout_notional_usd"] = serde_json::json!(template.notional_usd);
     base["strategy_parameters"] = serde_json::json!(parameter_map);
@@ -6172,7 +6184,6 @@ fn load_scout_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
         })?;
     state.scout_active_audits = load_recent_active_audits(&connection)?;
     trim_active_scout_audits(&mut state);
-    log_scout_collection_sizes(&connection)?;
     eprintln!(
         "INFO Strategy Scout hydration: outcomes={} (limit {}), plan_results={} (limit {}), active_audits={} groups/{} rows (limits {}/{}), pairs={}, outbox={}, pending_samples={}, observation_results={}",
         state.outcomes.len(),
@@ -6193,6 +6204,63 @@ fn load_scout_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
         state.scout_observation_results.len()
     );
     Ok(state)
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod scout_state_startup_tests {
+    use super::*;
+
+    fn thread_read_chars() -> u64 {
+        std::fs::read_to_string("/proc/thread-self/io")
+            .expect("read thread I/O counters")
+            .lines()
+            .find_map(|line| {
+                line.strip_prefix("rchar:")
+                    .and_then(|value| value.trim().parse().ok())
+            })
+            .expect("process rchar counter")
+    }
+
+    #[test]
+    fn scout_state_startup_does_not_read_unhydrated_collection_payloads() {
+        const UNUSED_PAYLOAD_BYTES: usize = 8 * 1024 * 1024;
+        const MAX_STARTUP_READ_BYTES: u64 = 4 * 1024 * 1024;
+
+        let path = std::env::temp_dir().join(format!(
+            "scout-state-startup-{}-{}.sqlite",
+            std::process::id(),
+            scout_now_ms()
+        ));
+        let initial_state = PersistedState::default();
+        persist_scout_state(&path, &initial_state, &[])
+            .expect("create minimal Scout state database");
+        rusqlite::Connection::open(&path)
+            .expect("open Scout state database")
+            .execute(
+                "INSERT INTO scout_records(collection, record_key, payload) VALUES (?1, ?2, ?3)",
+                rusqlite::params![
+                    "unhydrated_payload_fixture",
+                    "large-record",
+                    "x".repeat(UNUSED_PAYLOAD_BYTES)
+                ],
+            )
+            .expect("insert large payload outside startup hydration collections");
+
+        let reads_before = thread_read_chars();
+        let loaded = load_scout_state(&path).expect("load bounded Scout runtime state");
+        let bytes_read = thread_read_chars().saturating_sub(reads_before);
+
+        for suffix in ["", "-wal", "-shm"] {
+            let database_path = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+            let _ = std::fs::remove_file(database_path);
+        }
+
+        assert!(loaded.scout_search_ledger.is_empty());
+        assert!(
+            bytes_read < MAX_STARTUP_READ_BYTES,
+            "Scout startup read {bytes_read} bytes while the unhydrated payload is {UNUSED_PAYLOAD_BYTES} bytes"
+        );
+    }
 }
 
 const MAX_CACHED_SCOUT_OUTCOMES: usize = 4_096;
@@ -6271,29 +6339,6 @@ fn load_scout_record<T: serde::de::DeserializeOwned>(
         .optional()?
         .map(|payload| serde_json::from_str(&payload).map_err(Into::into))
         .transpose()
-}
-
-fn log_scout_collection_sizes(connection: &rusqlite::Connection) -> anyhow::Result<()> {
-    let mut statement = connection.prepare(
-        "SELECT collection, COUNT(*), COALESCE(SUM(length(payload)), 0) FROM scout_records GROUP BY collection ORDER BY SUM(length(payload)) DESC",
-    )?;
-    let rows = statement.query_map([], |row| {
-        Ok((
-            row.get::<_, String>(0)?,
-            row.get::<_, i64>(1)?,
-            row.get::<_, i64>(2)?,
-        ))
-    })?;
-    for row in rows {
-        let (collection, records, payload_bytes) = row?;
-        eprintln!(
-            "INFO Strategy Scout SQLite collection: collection={} records={} payload_bytes={}",
-            collection,
-            records.max(0),
-            payload_bytes.max(0)
-        );
-    }
-    Ok(())
 }
 
 fn load_scout_outcomes_since(

@@ -3901,6 +3901,14 @@ pub(crate) fn persist_normalized(
     connection: &rusqlite::Connection,
     state: &LearningState,
 ) -> rusqlite::Result<()> {
+    persist_normalized_with_variant_recency(connection, state, None)
+}
+
+pub(crate) fn persist_normalized_with_variant_recency(
+    connection: &rusqlite::Connection,
+    state: &LearningState,
+    recently_observed_variant_id: Option<&str>,
+) -> rusqlite::Result<()> {
     let transaction = connection.unchecked_transaction()?;
     transaction.execute(
         "INSERT INTO learning_metadata (id, accepted_events) VALUES (1, ?1)
@@ -3956,15 +3964,13 @@ pub(crate) fn persist_normalized(
     )?;
     persist_scout_feedback_ingress_config(&transaction, &state.scout_feedback_ingress)?;
     write_map_preserving_history(&transaction, "learning_variants", &state.variants)?;
-    {
+    if let Some(variant_id) = recently_observed_variant_id {
         let last_seen_ms = now_ms() as i64;
         let mut statement = transaction.prepare_cached(
             "INSERT INTO learning_variant_recency (id, last_seen_ms) VALUES (?1, ?2)
              ON CONFLICT(id) DO UPDATE SET last_seen_ms = MAX(last_seen_ms, excluded.last_seen_ms)",
         )?;
-        for id in state.variants.keys() {
-            statement.execute(rusqlite::params![id, last_seen_ms])?;
-        }
+        statement.execute(rusqlite::params![variant_id, last_seen_ms])?;
     }
     write_map(
         &transaction,
@@ -4865,6 +4871,23 @@ mod tests {
             })
             .unwrap();
         assert_eq!(baseline_variant_count, 5_001);
+        let writes_before_fallback = delta_connection.total_changes();
+        persist_normalized_with_variant_recency(&delta_connection, &baseline, Some(&variant_id))
+            .unwrap();
+        let fallback_writes = delta_connection.total_changes() - writes_before_fallback;
+        let recency_rows: i64 = delta_connection
+            .query_row("SELECT COUNT(*) FROM learning_variant_recency", [], |row| {
+                row.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            recency_rows, 1,
+            "a full feedback fallback should refresh recency only for its incoming variant"
+        );
+        assert!(
+            fallback_writes <= 10,
+            "one feedback event should not rewrite thousands of variant recency rows: {fallback_writes}"
+        );
         drop(delta_connection);
         persist_scout_outcome_delta(&delta_path, &updated, &event).unwrap();
 

@@ -4,7 +4,10 @@ ARG BIN
 ARG FEATURES=
 WORKDIR /workspace
 COPY src/rust ./src/rust
-RUN if [ -n "${FEATURES}" ]; then cargo build --release --manifest-path "src/rust/${CRATE}/Cargo.toml" --bin "${BIN}" --features "${FEATURES}"; else cargo build --release --manifest-path "src/rust/${CRATE}/Cargo.toml" --bin "${BIN}"; fi
+RUN --mount=type=cache,id=sbe-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,id=sbe-cargo-git,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,id=sbe-target-${CRATE},target=/workspace/src/rust/${CRATE}/target,sharing=locked \
+    if [ -n "${FEATURES}" ]; then cargo build --release --manifest-path "src/rust/${CRATE}/Cargo.toml" --bin "${BIN}" --features "${FEATURES}"; else cargo build --release --manifest-path "src/rust/${CRATE}/Cargo.toml" --bin "${BIN}"; fi && cp "/workspace/src/rust/${CRATE}/target/release/${BIN}" /tmp/sbe-service
 
 FROM debian:bookworm-slim
 ARG CRATE
@@ -22,5 +25,5 @@ COPY --from=build /usr/bin/bash /usr/bin/bash
 COPY --from=build /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 COPY --from=build /lib/x86_64-linux-gnu/libssl.so.3 /lib/x86_64-linux-gnu/libssl.so.3
 COPY --from=build /lib/x86_64-linux-gnu/libcrypto.so.3 /lib/x86_64-linux-gnu/libcrypto.so.3
-COPY --from=build /workspace/src/rust/${CRATE}/target/release/${BIN} /usr/local/bin/service
+COPY --from=build /tmp/sbe-service /usr/local/bin/service
 ENTRYPOINT ["/usr/local/bin/service"]

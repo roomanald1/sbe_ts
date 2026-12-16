@@ -2,6 +2,7 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   AutoTraderModel,
+  decisionStatusFreshness,
   hasCompleteActivityClosedOutcomeCounts,
   parseAuditQueueLossWatermark,
   projectStrategyDiagnostics,
@@ -13,6 +14,94 @@ import {
 } from '../auto_trader_rsocket';
 
 describe('AutoTraderModel', () => {
+  it('distinguishes a genuine stale decision from unavailable status polling', () => {
+    const now = 1_900_000_000_000;
+    const sixMinutesAgo = now - 6 * 60_000;
+    assert.deepEqual(
+      decisionStatusFreshness(
+        true,
+        sixMinutesAgo,
+        now - 1_000,
+        null,
+        now - 10 * 60_000,
+        now,
+      ),
+      { stalled: true, statusUnavailable: false, ageMinutes: 6 },
+    );
+    assert.deepEqual(
+      decisionStatusFreshness(
+        true,
+        sixMinutesAgo,
+        now - 1_000,
+        'AutoTrader status request timed out',
+        now - 10 * 60_000,
+        now,
+      ),
+      {
+        stalled: true,
+        statusUnavailable: true,
+        ageMinutes: 6,
+        detail: 'AutoTrader status request timed out',
+      },
+    );
+    const noInitialStatus = decisionStatusFreshness(
+      true,
+      0,
+      null,
+      null,
+      now - 10 * 60_000,
+      now,
+    );
+    assert.equal(noInitialStatus.statusUnavailable, true);
+    assert.equal(noInitialStatus.stalled, true);
+  });
+
+  it('returns to authoritative freshness state after status polling recovers', () => {
+    const now = 1_900_000_000_000;
+    const model = new AutoTraderModel();
+    const firstDecisionAt = now - 10 * 60_000;
+    const recoveredDecisionAt = now;
+    model.state$.next({
+      ...model.state$.value,
+      enabled: true,
+      lastDecisionAt: firstDecisionAt,
+      autoTraderStatusLastSuccessAtMs: now - 30_000,
+      autoTraderStatusRefreshError: 'AutoTrader status request timed out',
+    });
+    assert.equal(
+      decisionStatusFreshness(
+        model.state$.value.enabled,
+        model.state$.value.lastDecisionAt,
+        model.state$.value.autoTraderStatusLastSuccessAtMs,
+        model.state$.value.autoTraderStatusRefreshError,
+        now - 10 * 60_000,
+        now,
+      ).statusUnavailable,
+      true,
+    );
+    const recovered = projectWorkerDecisionStatus(model.state$.value, {
+      last_decision_at: recoveredDecisionAt,
+    });
+    model.state$.next({
+      ...model.state$.value,
+      ...(recovered ?? {}),
+      autoTraderStatusLastSuccessAtMs: now,
+      autoTraderStatusRefreshError: null,
+    });
+    assert.deepEqual(
+      decisionStatusFreshness(
+        model.state$.value.enabled,
+        model.state$.value.lastDecisionAt,
+        model.state$.value.autoTraderStatusLastSuccessAtMs,
+        model.state$.value.autoTraderStatusRefreshError,
+        now - 10 * 60_000,
+        now,
+      ),
+      { stalled: false, statusUnavailable: false, ageMinutes: 0 },
+    );
+    model.stop();
+  });
+
   it('does not publish identical successful worker decision status polls', async () => {
     const model = new AutoTraderModel();
     setAutoTraderRpcRequesterForTests(

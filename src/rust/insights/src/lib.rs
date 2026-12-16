@@ -1,5 +1,7 @@
 #[path = "daily_summary/mod.rs"]
 pub mod daily_summary;
+#[path = "observability/logging.rs"]
+pub mod logging;
 #[path = "observability/latency.rs"]
 pub mod latency;
 pub mod market_structure;

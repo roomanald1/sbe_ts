@@ -328,68 +328,408 @@ pub struct StructureCatalogueConsumerDisposition {
 /// represented by a reason and never implies that the pattern is profitable
 /// or suitable for a new strategy.
 pub const STRUCTURE_CATALOGUE_CONSUMER_DISPOSITIONS: &[StructureCatalogueConsumerDisposition] = &[
-    StructureCatalogueConsumerDisposition { catalogue_id: "REV-2BAR", existing_consumers: &[], non_consumption_reason: Some("No existing Strategy evaluator or policy consumes this source pattern; acquisition remains research-only.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "REV-3BAR", existing_consumers: &[], non_consumption_reason: Some("No existing Strategy evaluator or policy consumes this source pattern; acquisition remains research-only.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "REV-PIN", existing_consumers: &[], non_consumption_reason: Some("No existing Strategy evaluator or policy consumes this source pattern; acquisition remains research-only.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "REV-OUTSIDE", existing_consumers: &[], non_consumption_reason: Some("No existing Strategy evaluator or policy consumes this source pattern; acquisition remains research-only.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "REV-TWEEZER", existing_consumers: &[], non_consumption_reason: Some("No existing Strategy evaluator or policy consumes this source pattern; acquisition remains research-only.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "REV-3DRIVE", existing_consumers: &[], non_consumption_reason: Some("No existing Strategy evaluator or policy consumes this source pattern; acquisition remains research-only.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "REV-123", existing_consumers: &["structure_entry_policy:REV-123"], non_consumption_reason: None },
-    StructureCatalogueConsumerDisposition { catalogue_id: "REV-QM", existing_consumers: &[], non_consumption_reason: Some("No existing Strategy evaluator or policy consumes this source pattern; acquisition remains research-only.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "REV-SFP", existing_consumers: &["live_order_book_sweep", "live_range_mean_reversion", "structure_entry_policy:REV-SFP"], non_consumption_reason: None },
-    StructureCatalogueConsumerDisposition { catalogue_id: "REV-FA", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "CONT-IB", existing_consumers: &["live_momentum"], non_consumption_reason: None },
-    StructureCatalogueConsumerDisposition { catalogue_id: "CONT-NR4", existing_consumers: &["live_momentum"], non_consumption_reason: None },
-    StructureCatalogueConsumerDisposition { catalogue_id: "NR7", existing_consumers: &[], non_consumption_reason: Some("No existing Strategy evaluator maps NR7 independently; it remains research-only.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "CONT-FAKEY", existing_consumers: &["live_momentum"], non_consumption_reason: None },
-    StructureCatalogueConsumerDisposition { catalogue_id: "CONT-BP", existing_consumers: &["live_momentum", "live_trade_flow_breakout"], non_consumption_reason: None },
-    StructureCatalogueConsumerDisposition { catalogue_id: "CONT-H1H2-L1L2", existing_consumers: &["live_momentum", "live_trade_flow_breakout"], non_consumption_reason: None },
-    StructureCatalogueConsumerDisposition { catalogue_id: "CONT-MICRO-DB", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "CONT-MICRO-CHANNEL", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "CONT-3BAR", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "CONT-SQUEEZE", existing_consumers: &["live_momentum"], non_consumption_reason: None },
-    StructureCatalogueConsumerDisposition { catalogue_id: "CONT-STAIR", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "MICRO-SWEEP", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "MICRO-ABSORB", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "MICRO-DELTA-DIV", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "MICRO-REFILL", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "MICRO-VACUUM", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "MICRO-TRAP", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "MICRO-FVG", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "MICRO-OB", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "MICRO-VWAP-DEV", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "HARM-GARTLEY", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "HARM-BAT", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "HARM-BUTTERFLY", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "HARM-CRAB", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "HARM-DEEP-CRAB", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "HARM-CYPHER", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "HARM-ABCD", existing_consumers: &[], non_consumption_reason: Some("HARM geometry is source-backed, but no learned policy consumer is supported and the pattern-boundary selector rejects it.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "HARM-SHARK", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "HARM-5ZERO", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "HARM-3DRIVE", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "CLASS-CUP", existing_consumers: &["live_range_mean_reversion"], non_consumption_reason: None },
-    StructureCatalogueConsumerDisposition { catalogue_id: "CLASS-DOUBLE", existing_consumers: &["live_range_mean_reversion"], non_consumption_reason: None },
-    StructureCatalogueConsumerDisposition { catalogue_id: "CLASS-HS", existing_consumers: &["live_range_mean_reversion"], non_consumption_reason: None },
-    StructureCatalogueConsumerDisposition { catalogue_id: "CLASS-TRIPLE", existing_consumers: &[], non_consumption_reason: Some("No existing Strategy evaluator or policy consumes this source pattern; acquisition remains research-only.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "CLASS-CHANNEL", existing_consumers: &["live_momentum"], non_consumption_reason: None },
-    StructureCatalogueConsumerDisposition { catalogue_id: "CLASS-RECTANGLE", existing_consumers: &["structure_boundary_policy:CLASS-RECTANGLE"], non_consumption_reason: None },
-    StructureCatalogueConsumerDisposition { catalogue_id: "CLASS-ASCENDING-TRIANGLE", existing_consumers: &["live_momentum", "structure_boundary_policy"], non_consumption_reason: None },
-    StructureCatalogueConsumerDisposition { catalogue_id: "CLASS-DESCENDING-TRIANGLE", existing_consumers: &["live_momentum", "structure_boundary_policy"], non_consumption_reason: None },
-    StructureCatalogueConsumerDisposition { catalogue_id: "CLASS-SYMMETRIC-TRIANGLE", existing_consumers: &["live_momentum", "structure_boundary_policy"], non_consumption_reason: None },
-    StructureCatalogueConsumerDisposition { catalogue_id: "CLASS-RISING-WEDGE", existing_consumers: &["live_momentum", "structure_boundary_policy"], non_consumption_reason: None },
-    StructureCatalogueConsumerDisposition { catalogue_id: "CLASS-FALLING-WEDGE", existing_consumers: &["live_momentum", "structure_boundary_policy"], non_consumption_reason: None },
-    StructureCatalogueConsumerDisposition { catalogue_id: "STRUCT-BREAKER", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "STRUCT-SPRING", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "UPTHRUST", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "STRUCT-TURTLE", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "QUANT-BBKC", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "QUANT-ORB", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "QUANT-DONCHIAN", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "QUANT-DIV", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "QUANT-CLIMAX", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "QUANT-ZREV", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
-    StructureCatalogueConsumerDisposition { catalogue_id: "QUANT-REGIME", existing_consumers: &[], non_consumption_reason: Some("Detector is not implemented; no source-backed Strategy consumer is available.") },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "REV-2BAR",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "No existing Strategy evaluator or policy consumes this source pattern; acquisition remains research-only.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "REV-3BAR",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "No existing Strategy evaluator or policy consumes this source pattern; acquisition remains research-only.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "REV-PIN",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "No existing Strategy evaluator or policy consumes this source pattern; acquisition remains research-only.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "REV-OUTSIDE",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "No existing Strategy evaluator or policy consumes this source pattern; acquisition remains research-only.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "REV-TWEEZER",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "No existing Strategy evaluator or policy consumes this source pattern; acquisition remains research-only.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "REV-3DRIVE",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "No existing Strategy evaluator or policy consumes this source pattern; acquisition remains research-only.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "REV-123",
+        existing_consumers: &["structure_entry_policy:REV-123"],
+        non_consumption_reason: None,
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "REV-QM",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "No existing Strategy evaluator or policy consumes this source pattern; acquisition remains research-only.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "REV-SFP",
+        existing_consumers: &[
+            "live_order_book_sweep",
+            "live_range_mean_reversion",
+            "structure_entry_policy:REV-SFP",
+        ],
+        non_consumption_reason: None,
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "REV-FA",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "CONT-IB",
+        existing_consumers: &["live_momentum"],
+        non_consumption_reason: None,
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "CONT-NR4",
+        existing_consumers: &["live_momentum"],
+        non_consumption_reason: None,
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "NR7",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "No existing Strategy evaluator maps NR7 independently; it remains research-only.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "CONT-FAKEY",
+        existing_consumers: &["live_momentum"],
+        non_consumption_reason: None,
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "CONT-BP",
+        existing_consumers: &["live_momentum", "live_trade_flow_breakout"],
+        non_consumption_reason: None,
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "CONT-H1H2-L1L2",
+        existing_consumers: &["live_momentum", "live_trade_flow_breakout"],
+        non_consumption_reason: None,
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "CONT-MICRO-DB",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "CONT-MICRO-CHANNEL",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "CONT-3BAR",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "CONT-SQUEEZE",
+        existing_consumers: &["live_momentum"],
+        non_consumption_reason: None,
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "CONT-STAIR",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "MICRO-SWEEP",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "MICRO-ABSORB",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "MICRO-DELTA-DIV",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "MICRO-REFILL",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "MICRO-VACUUM",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "MICRO-TRAP",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "MICRO-FVG",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "MICRO-OB",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "MICRO-VWAP-DEV",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "HARM-GARTLEY",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "HARM-BAT",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "HARM-BUTTERFLY",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "HARM-CRAB",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "HARM-DEEP-CRAB",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "HARM-CYPHER",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "HARM-ABCD",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "HARM geometry is source-backed, but no learned policy consumer is supported and the pattern-boundary selector rejects it.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "HARM-SHARK",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "HARM-5ZERO",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "HARM-3DRIVE",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "CLASS-CUP",
+        existing_consumers: &["live_range_mean_reversion"],
+        non_consumption_reason: None,
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "CLASS-DOUBLE",
+        existing_consumers: &["live_range_mean_reversion"],
+        non_consumption_reason: None,
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "CLASS-HS",
+        existing_consumers: &["live_range_mean_reversion"],
+        non_consumption_reason: None,
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "CLASS-TRIPLE",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "No existing Strategy evaluator or policy consumes this source pattern; acquisition remains research-only.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "CLASS-CHANNEL",
+        existing_consumers: &["live_momentum"],
+        non_consumption_reason: None,
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "CLASS-RECTANGLE",
+        existing_consumers: &["structure_boundary_policy:CLASS-RECTANGLE"],
+        non_consumption_reason: None,
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "CLASS-ASCENDING-TRIANGLE",
+        existing_consumers: &["live_momentum", "structure_boundary_policy"],
+        non_consumption_reason: None,
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "CLASS-DESCENDING-TRIANGLE",
+        existing_consumers: &["live_momentum", "structure_boundary_policy"],
+        non_consumption_reason: None,
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "CLASS-SYMMETRIC-TRIANGLE",
+        existing_consumers: &["live_momentum", "structure_boundary_policy"],
+        non_consumption_reason: None,
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "CLASS-RISING-WEDGE",
+        existing_consumers: &["live_momentum", "structure_boundary_policy"],
+        non_consumption_reason: None,
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "CLASS-FALLING-WEDGE",
+        existing_consumers: &["live_momentum", "structure_boundary_policy"],
+        non_consumption_reason: None,
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "STRUCT-BREAKER",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "STRUCT-SPRING",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "UPTHRUST",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "STRUCT-TURTLE",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "QUANT-BBKC",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "QUANT-ORB",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "QUANT-DONCHIAN",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "QUANT-DIV",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "QUANT-CLIMAX",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "QUANT-ZREV",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
+    StructureCatalogueConsumerDisposition {
+        catalogue_id: "QUANT-REGIME",
+        existing_consumers: &[],
+        non_consumption_reason: Some(
+            "Detector is not implemented; no source-backed Strategy consumer is available.",
+        ),
+    },
 ];
 
 pub fn structure_catalogue_consumer_disposition(
@@ -788,9 +1128,11 @@ mod tests {
             Some("default")
         );
         assert_eq!(structure_catalogue_id_for_detector("REV-3DRIVE:v2"), None);
-        assert!(STRUCTURE_CATALOGUE
-            .iter()
-            .all(|entry| structure_catalogue_capability(entry.id).is_some()));
+        assert!(
+            STRUCTURE_CATALOGUE
+                .iter()
+                .all(|entry| structure_catalogue_capability(entry.id).is_some())
+        );
         assert_eq!(structure_catalogue_capability("UNREGISTERED"), None);
         assert!(structure_catalogue_entry("UNKNOWN-PATTERN").is_none());
         assert_eq!(
@@ -875,25 +1217,31 @@ mod tests {
                 .existing_consumers,
             &["structure_entry_policy:REV-123"]
         );
-        assert!(structure_catalogue_consumer_disposition("CONT-BP")
-            .unwrap()
-            .existing_consumers
-            .contains(&"live_trade_flow_breakout"));
+        assert!(
+            structure_catalogue_consumer_disposition("CONT-BP")
+                .unwrap()
+                .existing_consumers
+                .contains(&"live_trade_flow_breakout")
+        );
         assert_eq!(
             structure_catalogue_consumer_disposition("CONT-FAKEY")
                 .unwrap()
                 .existing_consumers,
             &["live_momentum"]
         );
-        assert!(structure_catalogue_consumer_disposition("CLASS-RECTANGLE")
-            .unwrap()
-            .existing_consumers
-            .contains(&"structure_boundary_policy:CLASS-RECTANGLE"));
+        assert!(
+            structure_catalogue_consumer_disposition("CLASS-RECTANGLE")
+                .unwrap()
+                .existing_consumers
+                .contains(&"structure_boundary_policy:CLASS-RECTANGLE")
+        );
         let harmonic = structure_catalogue_consumer_disposition("HARM-ABCD").unwrap();
         assert!(harmonic.existing_consumers.is_empty());
-        assert!(harmonic
-            .non_consumption_reason
-            .is_some_and(|reason| reason.contains("selector rejects it")));
+        assert!(
+            harmonic
+                .non_consumption_reason
+                .is_some_and(|reason| reason.contains("selector rejects it"))
+        );
         assert_eq!(
             structure_catalogue_capability("HARM-ABCD"),
             Some(StructureCatalogueCapability::Supported),

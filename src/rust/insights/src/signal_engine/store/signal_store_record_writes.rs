@@ -109,7 +109,8 @@ impl SignalStore {
             };
             Ok((version == checkpoint.version as i64
                 && checkpoint.symbol == symbol
-                && valid_structure_identity_checkpoint(&checkpoint))
+                && valid_structure_identity_checkpoint(&checkpoint)
+                && !is_structure_checkpoint_invalidation_sentinel(&checkpoint))
             .then_some(checkpoint))
         })
         .await
@@ -154,14 +155,21 @@ impl SignalStore {
             {
                 return Ok(RestorableStructureCheckpoint::default());
             }
+            if is_structure_checkpoint_invalidation_sentinel(&identity) {
+                return Ok(RestorableStructureCheckpoint {
+                    identity: Some(identity),
+                    model: None,
+                    candles: Vec::new(),
+                });
+            }
             let model_row: Option<(i64, i64, i64, i64, String, Vec<u8>)> = transaction
                 .query_row(
                     "SELECT version, closed_bar_epoch, closed_bar_cursor, close_time_ms,
                             sha256,
-                            CASE WHEN length(model_bytes) <= 262144
+                            CASE WHEN length(model_bytes) <= ?2
                               THEN model_bytes ELSE X'' END
                      FROM structure_model_checkpoint WHERE symbol=?1",
-                    [&symbol],
+                    params![symbol, MAX_STRUCTURE_MODEL_CHECKPOINT_BYTES as i64],
                     |row| {
                         Ok((
                             row.get(0)?,
@@ -286,7 +294,12 @@ impl SignalStore {
             })
             && model.is_none()
         {
-            anyhow::bail!("bounded structure model checkpoint unavailable at boundary");
+            anyhow::bail!(
+                "structure model checkpoint rejected: reason=missing_required_periodic_model symbol={} epoch={:?} cursor={:?}",
+                identity.symbol,
+                identity.closed_bar_epoch,
+                identity.closed_bar_cursor
+            );
         }
         self.send_write(WriteOperation::StructureCheckpoint {
             identity: identity.clone(),
@@ -922,11 +935,19 @@ mod scout_path_persistence_tests {
 mod structure_identity_checkpoint_tests {
     use super::*;
 
+    fn test_audit_database_path(signal_path: &PathBuf) -> PathBuf {
+        let stem = signal_path
+            .file_stem()
+            .expect("test signal database has a file stem")
+            .to_string_lossy();
+        signal_path.with_file_name(format!("{stem}-audit.sqlite"))
+    }
+
     fn test_store(path: PathBuf) -> SignalStore {
         let connection = SignalStore::open_database_at(&path).unwrap();
         let (writer, receiver) = mpsc::channel(16);
         tokio::task::spawn_blocking(move || run_database_writer(connection, receiver));
-        let audit_path = audit_database_path(&path);
+        let audit_path = test_audit_database_path(&path);
         let audit_connection = SignalStore::open_audit_database_at(&audit_path).unwrap();
         let (audit_writer, audit_receiver) = mpsc::channel(2);
         tokio::task::spawn_blocking(move || run_database_writer(audit_connection, audit_receiver));
@@ -1024,6 +1045,235 @@ mod structure_identity_checkpoint_tests {
                 .await
                 .is_err()
         );
+    }
+
+    #[tokio::test]
+    async fn missing_periodic_model_is_rejected_before_shared_writer_with_identity_context() {
+        use crate::market_structure::Candle;
+
+        let identity = StructureIdentityCheckpoint {
+            version: 1,
+            symbol: "BTC-USDT".into(),
+            watermark: 0,
+            closed_bar_epoch: Some(64),
+            closed_bar_cursor: Some(64),
+            occurrences: Vec::new(),
+        };
+        let candle = StructureClosedCandleCheckpoint {
+            symbol: identity.symbol.clone(),
+            closed_bar_epoch: 64,
+            closed_bar_cursor: 64,
+            candle: Candle {
+                open_time_ms: 0,
+                close_time_ms: 59_999,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.0,
+                volume: 1.0,
+                signed_flow: None,
+                closed: true,
+            },
+            source_lineage_complete: false,
+            source_records: Vec::new(),
+        };
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("insights-missing-model-{unique}.sqlite"));
+        let store = test_store(path.clone());
+
+        let error = store
+            .persist_structure_checkpoint(&identity, Some(&candle), None)
+            .await
+            .expect_err("64-bar boundary cannot be acknowledged without its model");
+        let message = format!("{error:#}");
+        assert!(message.contains("reason=missing_required_periodic_model"));
+        assert!(message.contains("symbol=BTC-USDT"));
+        assert!(message.contains("epoch=Some(64)"));
+        assert!(message.contains("cursor=Some(64)"));
+
+        // The deterministic rejection is a preflight result, not a shared-writer ACK.
+        let connection = Connection::open(&path).unwrap();
+        let identity_count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM structure_identity_checkpoint WHERE symbol='BTC-USDT'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(identity_count, 0);
+
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+        let _ = std::fs::remove_file(audit_database_path(&path));
+    }
+
+    #[tokio::test]
+    async fn durable_invalidation_sentinel_clears_only_derived_checkpoint_state() {
+        use crate::market_structure::Candle;
+
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("insights-structure-reset-{unique}.sqlite"));
+        let audit_path = test_audit_database_path(&path);
+        let audit_connection = SignalStore::open_audit_database_at(&audit_path).unwrap();
+        audit_connection
+            .execute(
+                "INSERT INTO auto_trader_audit(decision_id, stage, timestamp, symbol, payload)
+                 VALUES ('preserved', 'test', 1, 'BTC-USDT', X'01')",
+                [],
+            )
+            .unwrap();
+        drop(audit_connection);
+        let store = test_store(path.clone());
+        let candle = StructureClosedCandleCheckpoint {
+            symbol: "BTC-USDT".into(),
+            closed_bar_epoch: 1,
+            closed_bar_cursor: 1,
+            candle: Candle {
+                open_time_ms: 0,
+                close_time_ms: 59_999,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.0,
+                volume: 1.0,
+                signed_flow: None,
+                closed: true,
+            },
+            source_lineage_complete: false,
+            source_records: Vec::new(),
+        };
+        let identity = StructureIdentityCheckpoint {
+            version: 1,
+            symbol: "BTC-USDT".into(),
+            watermark: 12,
+            closed_bar_epoch: Some(1),
+            closed_bar_cursor: Some(1),
+            occurrences: Vec::new(),
+        };
+        store
+            .persist_structure_checkpoint(&identity, Some(&candle), None)
+            .await
+            .unwrap();
+
+        let signal_connection = Connection::open(&path).unwrap();
+        signal_connection
+            .execute(
+                "INSERT INTO signal_records(timestamp, kind, payload) VALUES (1, 1, X'01')",
+                [],
+            )
+            .unwrap();
+        signal_connection
+            .execute(
+                "INSERT INTO structure_model_checkpoint(
+                    symbol, version, closed_bar_epoch, closed_bar_cursor,
+                    close_time_ms, sha256, model_bytes, updated_at_ms
+                 ) VALUES ('BTC-USDT', 2, 1, 1, 59999, 'invalid-test-only', X'01', 1)",
+                [],
+            )
+            .unwrap();
+        drop(signal_connection);
+        let sentinel = StructureIdentityCheckpoint {
+            version: 1,
+            symbol: "BTC-USDT".into(),
+            watermark: 12,
+            closed_bar_epoch: Some(0),
+            closed_bar_cursor: Some(0),
+            occurrences: Vec::new(),
+        };
+        store
+            .persist_structure_checkpoint(&sentinel, None, None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            store
+                .load_structure_identity_checkpoint("BTC-USDT")
+                .await
+                .unwrap(),
+            None,
+            "the sentinel represents unknown identity, not a source-issued cursor"
+        );
+        let restored = store.load_structure_checkpoint("BTC-USDT").await.unwrap();
+        assert_eq!(restored.identity, Some(sentinel));
+        assert!(restored.model.is_none());
+        assert!(restored.candles.is_empty());
+        let mut restarted = SignalEngine::default();
+        assert!(restarted.restore_structure_checkpoint("BTC-USDT", restored));
+        assert_eq!(restarted.structure_closed_bar_cursor, None);
+        assert_eq!(restarted.structure_identity_watermark, 12);
+        assert_eq!(
+            restarted.structure_input_availability,
+            Some(crate::market_structure::Availability::OutOfOrder)
+        );
+        assert_eq!(restarted.structure_clean_bars_since_reset, 0);
+
+        let signal_connection = Connection::open(&path).unwrap();
+        let signal_count: i64 = signal_connection
+            .query_row("SELECT COUNT(*) FROM signal_records", [], |row| row.get(0))
+            .unwrap();
+        let tail_count: i64 = signal_connection
+            .query_row(
+                "SELECT COUNT(*) FROM structure_closed_candle_tail WHERE symbol='BTC-USDT'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let model_count: i64 = signal_connection
+            .query_row(
+                "SELECT COUNT(*) FROM structure_model_checkpoint WHERE symbol='BTC-USDT'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(signal_count, 1);
+        assert_eq!(tail_count, 0);
+        assert_eq!(model_count, 0);
+        let audit_connection = Connection::open(&store.audit_path).unwrap();
+        let audit_count: i64 = audit_connection
+            .query_row(
+                "SELECT COUNT(*) FROM auto_trader_audit WHERE decision_id='preserved'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(audit_count, 1);
+
+        store
+            .persist_structure_checkpoint(&identity, Some(&candle), None)
+            .await
+            .unwrap();
+        let reseeded = store.load_structure_checkpoint("BTC-USDT").await.unwrap();
+        assert_eq!(reseeded.identity, Some(identity));
+        assert_eq!(reseeded.candles, vec![candle]);
+        assert!(reseeded.model.is_none());
+        let signal_connection = Connection::open(&path).unwrap();
+        let signal_count: i64 = signal_connection
+            .query_row("SELECT COUNT(*) FROM signal_records", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(signal_count, 1);
+        let audit_connection = Connection::open(&store.audit_path).unwrap();
+        let audit_count: i64 = audit_connection
+            .query_row(
+                "SELECT COUNT(*) FROM auto_trader_audit WHERE decision_id='preserved'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(audit_count, 1);
+
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+        let _ = std::fs::remove_file(audit_database_path(&path));
     }
 
     #[tokio::test]

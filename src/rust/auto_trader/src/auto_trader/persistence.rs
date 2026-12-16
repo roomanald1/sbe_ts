@@ -1,4 +1,5 @@
 use rusqlite::OptionalExtension;
+const NORMALIZED_SETTINGS_FORMAT_VERSION: i64 = 1;
 
 type CompactTradePriceSampleV1 = (
     u8,
@@ -129,7 +130,8 @@ fn persist_settings(path: &PathBuf, settings: &Settings) -> Result<(), (StatusCo
 
 #[derive(Clone, Copy, Debug, Default)]
 struct SettingsSnapshotPersistenceMetrics {
-    payload_bytes: usize,
+    field_serialization_bytes: usize,
+    field_write_bytes: usize,
     prune_ms: f64,
     pruned_intents: usize,
     transaction_ms: f64,
@@ -141,8 +143,13 @@ fn record_settings_snapshot_metrics(
 ) {
     record_settings_persist_sample(
         timings,
-        "settings_snapshot_payload_bytes",
-        metrics.payload_bytes as f64,
+        "settings_snapshot_field_serialization_bytes",
+        metrics.field_serialization_bytes as f64,
+    );
+    record_settings_persist_sample(
+        timings,
+        "settings_snapshot_normalized_field_write_bytes",
+        metrics.field_write_bytes as f64,
     );
     record_settings_persist_sample(
         timings,
@@ -164,6 +171,83 @@ fn persist_settings_snapshot(
     persist_settings_snapshot_with_metrics(path, settings).map(|_| ())
 }
 
+fn persist_normalized_settings_fields(
+    transaction: &rusqlite::Transaction<'_>,
+    object: &serde_json::Map<String, serde_json::Value>,
+    committed: Option<&std::collections::HashMap<String, [u8; 32]>>,
+) -> Result<(std::collections::HashMap<String, [u8; 32]>, usize, usize), (StatusCode, String)> {
+    let mut digests = std::collections::HashMap::with_capacity(object.len());
+    let mut field_serialization_bytes = 0usize;
+    let mut field_write_bytes = 0usize;
+    for (field, value) in object {
+        // Hash unchanged fields as a stream. Building a String for every field
+        // duplicates the entire settings payload on each durable snapshot even
+        // though only a small subset of those bytes are written to SQLite.
+        let mut hasher = SettingsFieldHasher::default();
+        serde_json::to_writer(&mut hasher, value).map_err(settings_persistence_error)?;
+        field_serialization_bytes = field_serialization_bytes.saturating_add(hasher.bytes_written);
+        let digest: [u8; 32] = hasher.finish();
+        if committed.and_then(|snapshot| snapshot.get(field)) != Some(&digest) {
+            // Materialize JSON only for fields whose durable value changed.
+            let serialized = serde_json::to_string(value).map_err(settings_persistence_error)?;
+            field_write_bytes = field_write_bytes.saturating_add(serialized.len());
+            let table = format!("setting_{field}");
+            transaction
+                .execute_batch(&format!(
+                    "CREATE TABLE IF NOT EXISTS {table} (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);"
+                ))
+                .map_err(settings_persistence_error)?;
+            transaction
+                .execute(
+                    &format!("INSERT INTO {table}(id,value) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET value=excluded.value"),
+                    [serialized],
+                )
+                .map_err(settings_persistence_error)?;
+        }
+        digests.insert(field.clone(), digest);
+    }
+    transaction
+        .execute_batch(
+            "CREATE TABLE IF NOT EXISTS auto_trader_settings_layout (
+                id INTEGER PRIMARY KEY CHECK(id=1), format_version INTEGER NOT NULL
+             );",
+        )
+        .map_err(settings_persistence_error)?;
+    transaction
+        .execute(
+            "INSERT INTO auto_trader_settings_layout(id,format_version) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET format_version=excluded.format_version",
+            [NORMALIZED_SETTINGS_FORMAT_VERSION],
+        )
+        .map_err(settings_persistence_error)?;
+    Ok((digests, field_serialization_bytes, field_write_bytes))
+}
+
+#[derive(Default)]
+struct SettingsFieldHasher {
+    hasher: sha2::Sha256,
+    bytes_written: usize,
+}
+
+impl SettingsFieldHasher {
+    fn finish(self) -> [u8; 32] {
+        use sha2::Digest;
+        self.hasher.finalize().into()
+    }
+}
+
+impl std::io::Write for SettingsFieldHasher {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        use sha2::Digest;
+        self.hasher.update(bytes);
+        self.bytes_written = self.bytes_written.saturating_add(bytes.len());
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 fn sqlite_write_guard() -> std::sync::MutexGuard<'static, ()> {
     static SQLITE_WRITE_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
         std::sync::OnceLock::new();
@@ -173,16 +257,15 @@ fn sqlite_write_guard() -> std::sync::MutexGuard<'static, ()> {
         .unwrap_or_else(|error| error.into_inner())
 }
 
-/// Snapshot persistence is serialized, so this cache can safely retain the
-/// last committed value per database. Most AutoTrader updates change only a
-/// small part of Settings; rewriting every normalized row turns a durable
-/// reservation into a full-state write on the signal critical path.
+/// Snapshot persistence is serialized, so this cache can safely retain a
+/// content digest per field and database. Keeping hashes rather than cloned
+/// JSON values avoids retaining another full Settings tree in memory.
 fn committed_settings_snapshots() -> &'static std::sync::Mutex<
-    std::collections::HashMap<PathBuf, serde_json::Map<String, serde_json::Value>>,
+    std::collections::HashMap<PathBuf, std::collections::HashMap<String, [u8; 32]>>,
 > {
     static SNAPSHOTS: std::sync::OnceLock<
         std::sync::Mutex<
-            std::collections::HashMap<PathBuf, serde_json::Map<String, serde_json::Value>>,
+            std::collections::HashMap<PathBuf, std::collections::HashMap<String, [u8; 32]>>,
         >,
     > = std::sync::OnceLock::new();
     SNAPSHOTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
@@ -717,6 +800,12 @@ fn read_settings_database(path: &PathBuf) -> rusqlite::Result<Option<Settings>> 
         return Ok(None);
     }
     let connection = rusqlite::Connection::open(path)?;
+    if let Some(mut settings) = read_normalized_settings_snapshot(&connection)? {
+        merge_durable_entry_reservations(&connection, &mut settings)?;
+        hydrate_persisted_trade_paths(&connection, &mut settings)?;
+        mark_restored_price_paths_interrupted(&mut settings);
+        return Ok(Some(settings));
+    }
     let has_durable_snapshot: bool = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_trader_durable_snapshot')",
         [],
@@ -833,6 +922,79 @@ fn read_settings_database(path: &PathBuf) -> rusqlite::Result<Option<Settings>> 
     Ok(None)
 }
 
+/// Read the versioned, transactionally complete setting_* representation.
+/// Older databases continue to restore from the monolithic snapshot until a
+/// successful writer commits every normalized field and this format marker.
+fn read_normalized_settings_snapshot(
+    connection: &rusqlite::Connection,
+) -> rusqlite::Result<Option<Settings>> {
+    let has_layout_table: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='auto_trader_settings_layout')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !has_layout_table {
+        return Ok(None);
+    }
+    let version: Option<i64> = connection
+        .query_row(
+            "SELECT format_version FROM auto_trader_settings_layout WHERE id=1",
+            [],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(version) = version else {
+        return Ok(None);
+    };
+    if version != NORMALIZED_SETTINGS_FORMAT_VERSION {
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+
+    let transaction = connection.unchecked_transaction()?;
+    let mut fields = serde_json::Map::new();
+    let mut statement = transaction.prepare(
+        "SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'setting_%' ORDER BY name",
+    )?;
+    let tables = statement
+        .query_map([], |row| row.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(statement);
+    for table in tables {
+        let field = table.strip_prefix("setting_").unwrap_or(&table);
+        let sql = format!("SELECT value FROM {table} WHERE id=1");
+        let value: Option<String> = transaction
+            .query_row(&sql, [], |row| row.get(0))
+            .optional()?;
+        if let Some(value) = value {
+            fields.insert(
+                field.to_owned(),
+                serde_json::from_str(&value).map_err(|error| {
+                    rusqlite::Error::FromSqlConversionFailure(
+                        0,
+                        rusqlite::types::Type::Text,
+                        Box::new(error),
+                    )
+                })?,
+            );
+        }
+    }
+    transaction.commit()?;
+    if fields.is_empty() {
+        // A marker without fields is corruption, not a reason to silently
+        // fall back to a potentially stale legacy snapshot.
+        return Err(rusqlite::Error::InvalidQuery);
+    }
+    serde_json::from_value(serde_json::Value::Object(fields))
+        .map(Some)
+        .map_err(|error| {
+            rusqlite::Error::FromSqlConversionFailure(
+                0,
+                rusqlite::types::Type::Text,
+                Box::new(error),
+            )
+        })
+}
+
 fn hydrate_persisted_trade_paths(
     connection: &rusqlite::Connection,
     settings: &mut Settings,
@@ -845,10 +1007,16 @@ fn hydrate_persisted_trade_paths(
     if !table_exists {
         return Ok(());
     }
+    let segment_table_exists: bool = connection.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='trade_price_path_segments')",
+        [],
+        |row| row.get(0),
+    )?;
     fn hydrate_one(
         connection: &rusqlite::Connection,
         position: &mut TraderPosition,
         memory_window: usize,
+        segment_table_exists: bool,
     ) -> rusqlite::Result<()> {
         let Some(trade_id) = position
             .trade_id
@@ -864,6 +1032,25 @@ fn hydrate_persisted_trade_paths(
         )?;
         if total_rows == 0 {
             return Ok(());
+        }
+        if position.quantity.abs() <= 1e-12
+            && segment_table_exists
+            && position.price_path_total_samples > 0
+            && u64::try_from(total_rows).ok() == Some(position.price_path_total_samples)
+        {
+            let (segment_count, complete_segment_samples): (i64, i64) = connection.query_row(
+                "SELECT COUNT(*),COALESCE(SUM(CASE WHEN complete=1 THEN sample_count ELSE 0 END),0)
+                 FROM trade_price_path_segments WHERE trade_id=?1",
+                [trade_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )?;
+            if segment_count > 0
+                && u64::try_from(complete_segment_samples).ok()
+                    == Some(position.price_path_total_samples)
+            {
+                position.price_path.clear();
+                return Ok(());
+            }
         }
         let mut statement = connection.prepare(
             "SELECT sample_json FROM trade_price_path_samples WHERE trade_id=?1 ORDER BY sample_cursor DESC LIMIT ?2",
@@ -903,11 +1090,11 @@ fn hydrate_persisted_trade_paths(
         Ok(())
     }
     for position in settings.positions.values_mut() {
-        hydrate_one(connection, position, MEMORY_WINDOW)?;
+        hydrate_one(connection, position, MEMORY_WINDOW, segment_table_exists)?;
     }
     for positions in settings.strategy_positions.values_mut() {
         for position in positions.values_mut() {
-            hydrate_one(connection, position, MEMORY_WINDOW)?;
+            hydrate_one(connection, position, MEMORY_WINDOW, segment_table_exists)?;
         }
     }
     for observation in &mut settings.post_exit_observations {
@@ -3235,22 +3422,14 @@ fn persist_settings_snapshot_with_metrics(
         .unwrap_or_else(|error| error.into_inner())
         .get(path)
         .cloned();
-    let payload = serde_json::to_string(settings).map_err(settings_persistence_error)?;
-    let payload_bytes = payload.len();
     let transaction_started = Instant::now();
     let transaction = connection
         .unchecked_transaction()
         .map_err(settings_persistence_error)?;
     persist_trade_price_path_samples(&transaction, settings)?;
     backfill_historical_excursion_summaries(&transaction)?;
-    for (field, value) in object {
-        if committed.as_ref().and_then(|snapshot| snapshot.get(field)) == Some(value) {
-            continue;
-        }
-        let table = format!("setting_{field}");
-        transaction.execute_batch(&format!("CREATE TABLE IF NOT EXISTS {table} (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);")).map_err(settings_persistence_error)?;
-        transaction.execute(&format!("INSERT INTO {table}(id,value) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET value=excluded.value"), [serde_json::to_string(value).map_err(settings_persistence_error)?]).map_err(settings_persistence_error)?;
-    }
+    let (digests, field_serialization_bytes, field_write_bytes) =
+        persist_normalized_settings_fields(&transaction, object, committed.as_ref())?;
     if committed.is_none() {
         transaction
             .execute_batch("DROP TABLE IF EXISTS auto_trader_state;")
@@ -3260,24 +3439,14 @@ fn persist_settings_snapshot_with_metrics(
     let pruned_intents = prune_durable_entry_reservations(&transaction, settings)
         .map_err(settings_persistence_error)?;
     let prune_ms = prune_started.elapsed().as_secs_f64() * 1_000.0;
-    transaction
-        .execute_batch(
-            "CREATE TABLE IF NOT EXISTS auto_trader_durable_snapshot (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL);",
-        )
-        .map_err(settings_persistence_error)?;
-    transaction
-        .execute(
-            "INSERT INTO auto_trader_durable_snapshot(id,payload) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
-            [payload],
-        )
-        .map_err(settings_persistence_error)?;
     transaction.commit().map_err(settings_persistence_error)?;
     committed_settings_snapshots()
         .lock()
         .unwrap_or_else(|error| error.into_inner())
-        .insert(path.clone(), object.clone());
+        .insert(path.clone(), digests);
     Ok(SettingsSnapshotPersistenceMetrics {
-        payload_bytes,
+        field_serialization_bytes,
+        field_write_bytes,
         prune_ms,
         pruned_intents,
         transaction_ms: transaction_started.elapsed().as_secs_f64() * 1_000.0,
@@ -4539,16 +4708,15 @@ fn persist_durable_settings_snapshot(
     path: &PathBuf,
     settings: &Settings,
 ) -> Result<DurableSnapshotPersistenceMetrics, (StatusCode, String)> {
-    let payload = serde_json::to_string(settings).map_err(settings_persistence_error)?;
-    persist_durable_settings_snapshot_with_payload(path, settings, &payload)
+    persist_normalized_durable_settings_snapshot(path, settings)
 }
 
-fn persist_durable_settings_snapshot_with_payload(
+fn persist_normalized_durable_settings_snapshot(
     path: &PathBuf,
     settings: &Settings,
-    payload: &str,
 ) -> Result<DurableSnapshotPersistenceMetrics, (StatusCode, String)> {
     let _sqlite_write_guard = sqlite_write_guard();
+    let database_existed = path.exists();
     if let Some(parent) = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -4560,29 +4728,47 @@ fn persist_durable_settings_snapshot_with_payload(
         .busy_timeout(Duration::from_secs(5))
         .map_err(settings_persistence_error)?;
     connection
-        .execute_batch(
-            "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS auto_trader_durable_snapshot (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL);",
-        )
+        .execute_batch("PRAGMA journal_mode=WAL;")
         .map_err(settings_persistence_error)?;
-    let payload_bytes = payload.len();
+    let value = serde_json::to_value(settings).map_err(settings_persistence_error)?;
+    let object = value
+        .as_object()
+        .ok_or_else(|| settings_persistence_error("Settings did not serialize as an object"))?;
+    if !database_existed {
+        committed_settings_snapshots()
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .remove(path);
+    }
+    let committed = committed_settings_snapshots()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .get(path)
+        .cloned();
     let transaction_started = Instant::now();
     let transaction = connection
         .unchecked_transaction()
         .map_err(settings_persistence_error)?;
     persist_trade_price_path_samples(&transaction, settings)?;
-    transaction
-        .execute(
-            "INSERT INTO auto_trader_durable_snapshot(id,payload) VALUES(1,?1) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload",
-            [payload],
-        )
-        .map_err(settings_persistence_error)?;
+    let (digests, field_serialization_bytes, field_write_bytes) =
+        persist_normalized_settings_fields(&transaction, object, committed.as_ref())?;
+    if committed.is_none() {
+        transaction
+            .execute_batch("DROP TABLE IF EXISTS auto_trader_state;")
+            .map_err(settings_persistence_error)?;
+    }
     let prune_started = Instant::now();
     let pruned_intents = prune_durable_entry_reservations(&transaction, settings)
         .map_err(settings_persistence_error)?;
     let prune_ms = prune_started.elapsed().as_secs_f64() * 1_000.0;
     transaction.commit().map_err(settings_persistence_error)?;
+    committed_settings_snapshots()
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .insert(path.clone(), digests);
     Ok(DurableSnapshotPersistenceMetrics {
-        payload_bytes,
+        field_serialization_bytes,
+        field_write_bytes,
         pruned_intents,
         prune_ms,
         transaction_ms: transaction_started.elapsed().as_secs_f64() * 1_000.0,
@@ -4591,7 +4777,8 @@ fn persist_durable_settings_snapshot_with_payload(
 
 #[derive(Clone, Copy, Debug, Default)]
 struct DurableSnapshotPersistenceMetrics {
-    payload_bytes: usize,
+    field_serialization_bytes: usize,
+    field_write_bytes: usize,
     pruned_intents: usize,
     prune_ms: f64,
     transaction_ms: f64,
@@ -5092,6 +5279,22 @@ fn settings_persistence_error(error: impl std::fmt::Display) -> (StatusCode, Str
 mod sqlite_state_tests {
     use super::*;
 
+    #[test]
+    fn streamed_settings_field_hash_matches_json_bytes() {
+        let value = serde_json::json!({
+            "text": "audit-state-λ".repeat(128),
+            "numbers": [0, 1, -2, 3.5, null],
+            "nested": {"enabled": true, "identity": "decision:BTC:1"}
+        });
+        let mut hasher = SettingsFieldHasher::default();
+        serde_json::to_writer(&mut hasher, &value).unwrap();
+        let streamed_digest = hasher.finish();
+        let encoded = serde_json::to_vec(&value).unwrap();
+        let expected_digest: [u8; 32] = sha2::Sha256::digest(&encoded).into();
+        assert_eq!(streamed_digest, expected_digest);
+        assert_eq!(encoded.len(), serde_json::to_string(&value).unwrap().len());
+    }
+
     #[tokio::test]
     async fn durable_entry_queue_capacity_backpressures_without_releasing_slots_early() {
         let slots = new_durable_entry_reservation_slots(MAX_PENDING_DURABLE_ENTRY_RESERVATIONS);
@@ -5175,6 +5378,93 @@ mod sqlite_state_tests {
             )
             .unwrap();
         assert!(tables > 50);
+        let layout_version: i64 = connection
+            .query_row(
+                "SELECT format_version FROM auto_trader_settings_layout WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(layout_version, NORMALIZED_SETTINGS_FORMAT_VERSION);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn normalized_snapshot_migration_keeps_legacy_snapshot_as_fallback_evidence() {
+        let path = temporary_database_path();
+        let mut legacy = Settings::default();
+        legacy.enabled = true;
+        let legacy_payload = serde_json::to_string(&legacy).unwrap();
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE auto_trader_durable_snapshot (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL);
+                 CREATE TABLE setting_enabled (id INTEGER PRIMARY KEY CHECK(id=1), value TEXT NOT NULL);",
+            )
+            .unwrap();
+        connection
+            .execute(
+                "INSERT INTO auto_trader_durable_snapshot(id,payload) VALUES(1,?1)",
+                [&legacy_payload],
+            )
+            .unwrap();
+        connection
+            .execute("INSERT INTO setting_enabled(id,value) VALUES(1,'false')", [])
+            .unwrap();
+        drop(connection);
+
+        assert!(read_settings_database(&path).unwrap().unwrap().enabled);
+
+        let mut migrated = legacy;
+        migrated.enabled = false;
+        migrated.last_decision = "normalized durable revision".to_owned();
+        persist_normalized_durable_settings_snapshot(&path, &migrated).unwrap();
+        let restored = read_settings_database(&path).unwrap().unwrap();
+        assert!(!restored.enabled);
+        assert_eq!(restored.last_decision, "normalized durable revision");
+
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let retained_legacy_payload: String = connection
+            .query_row(
+                "SELECT payload FROM auto_trader_durable_snapshot WHERE id=1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(retained_legacy_payload, legacy_payload);
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn durable_settings_updates_write_only_changed_normalized_fields() {
+        let path = temporary_database_path();
+        let mut settings = Settings::default();
+        settings.post_exit_adaptation_history =
+            vec![serde_json::json!({"retained_evidence": "x".repeat(2_000_000)})];
+        persist_normalized_durable_settings_snapshot(&path, &settings).unwrap();
+
+        settings.last_decision = "one small durable update".to_owned();
+        let metrics = persist_normalized_durable_settings_snapshot(&path, &settings).unwrap();
+        assert!(metrics.field_serialization_bytes > 1_000_000);
+        assert!(metrics.field_write_bytes < 1_024);
+
+        let restored = read_settings_database(&path).unwrap().unwrap();
+        assert_eq!(restored.last_decision, "one small durable update");
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let legacy_snapshot_tables: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='auto_trader_durable_snapshot'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(legacy_snapshot_tables, 0);
+
         let _ = std::fs::remove_file(&path);
         let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
         let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
@@ -5520,8 +5810,7 @@ mod sqlite_state_tests {
 
         let mut stale = Settings::default();
         stale.last_decision = "stale revision".to_owned();
-        let payload = serde_json::to_string(&stale).unwrap();
-        commit_prepared_durable_snapshot(&state, 1, stale, payload)
+        commit_prepared_durable_snapshot(&state, 1, stale)
             .await
             .unwrap();
 
@@ -6093,37 +6382,16 @@ async fn persist_settings_snapshot_durable(
     drop(writer_lock_hold);
     drop(write_guard);
 
-    let serialization_started = Instant::now();
-    let (snapshot, payload) = tokio::task::spawn_blocking(move || {
-        serde_json::to_string(&snapshot)
-            .map(|payload| (snapshot, payload))
-            .map_err(settings_persistence_error)
-    })
-    .await
-    .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))??;
-    record_settings_persist_sample(
-        &state.settings_persist_timings_ms,
-        "durable_snapshot_serialization",
-        serialization_started.elapsed().as_secs_f64() * 1_000.0,
-    );
-    record_settings_persist_sample(
-        &state.settings_persist_timings_ms,
-        "durable_snapshot_serialization_bytes",
-        payload.len() as f64,
-    );
-
-    commit_prepared_durable_snapshot(state, target_revision, snapshot, payload).await
+    commit_prepared_durable_snapshot(state, target_revision, snapshot).await
 }
 
-/// Commit a previously copied and serialized snapshot only while its revision
-/// is still newer than the latest durable revision. Serialization is outside
-/// the writer lock; a competing newer commit therefore causes this stale
-/// snapshot to be discarded instead of overwriting recovered state.
+/// Commit a previously copied snapshot only while its revision is still newer
+/// than the latest durable revision. The transaction writes changed normalized
+/// fields and their format marker together, preserving atomic restart recovery.
 async fn commit_prepared_durable_snapshot(
     state: &AutoTraderState,
     target_revision: u64,
     snapshot: Settings,
-    payload: String,
 ) -> Result<(), (StatusCode, String)> {
     let revision_attempt_started = Instant::now();
     let write_lock = Arc::clone(&state.settings_persist_write_lock);
@@ -6170,7 +6438,7 @@ async fn commit_prepared_durable_snapshot(
     let path = state.settings_path.clone();
     let write_started = Instant::now();
     let result = tokio::task::spawn_blocking(move || {
-        persist_durable_settings_snapshot_with_payload(&path, &snapshot, &payload)
+        persist_normalized_durable_settings_snapshot(&path, &snapshot)
     })
     .await
     .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
@@ -6214,8 +6482,13 @@ fn record_durable_snapshot_metrics(
 ) {
     record_settings_persist_sample(
         timings,
-        "durable_snapshot_payload_bytes",
-        metrics.payload_bytes as f64,
+        "durable_snapshot_field_serialization_bytes",
+        metrics.field_serialization_bytes as f64,
+    );
+    record_settings_persist_sample(
+        timings,
+        "durable_snapshot_normalized_field_write_bytes",
+        metrics.field_write_bytes as f64,
     );
     record_settings_persist_sample(
         timings,
@@ -6426,44 +6699,6 @@ fn start_settings_persistence_worker(state: &AutoTraderState) {
             );
             drop(writer_lock_hold);
             drop(write_guard);
-            let serialization_started = Instant::now();
-            let serialized = tokio::task::spawn_blocking(move || {
-                serde_json::to_string(&settings_snapshot)
-                    .map(|payload| (settings_snapshot, payload))
-                    .map_err(settings_persistence_error)
-            })
-            .await;
-            let (settings_snapshot, payload) = match serialized {
-                Ok(Ok(serialized)) => serialized,
-                Ok(Err((_, error))) => {
-                    crate::service_log!(
-                        "ERROR",
-                        "Auto Trader state snapshot serialization failed: {error}"
-                    );
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    notify.notify_one();
-                    continue;
-                }
-                Err(error) => {
-                    crate::service_log!(
-                        "ERROR",
-                        "Auto Trader state snapshot serializer task failed: {error}"
-                    );
-                    tokio::time::sleep(Duration::from_secs(1)).await;
-                    notify.notify_one();
-                    continue;
-                }
-            };
-            record_settings_persist_sample(
-                &timings,
-                "snapshot_serialization",
-                serialization_started.elapsed().as_secs_f64() * 1_000.0,
-            );
-            record_settings_persist_sample(
-                &timings,
-                "snapshot_serialization_bytes",
-                payload.len() as f64,
-            );
             let writer_lock_wait_started = Instant::now();
             let write_guard = Arc::clone(&write_lock).lock_owned().await;
             let writer_lock_wait_ms = writer_lock_wait_started.elapsed().as_secs_f64() * 1_000.0;
@@ -6499,11 +6734,7 @@ fn start_settings_persistence_worker(state: &AutoTraderState) {
             let snapshot_path = path.clone();
             let write_started = Instant::now();
             match tokio::task::spawn_blocking(move || {
-                persist_durable_settings_snapshot_with_payload(
-                    &snapshot_path,
-                    &settings_snapshot,
-                    &payload,
-                )
+                persist_normalized_durable_settings_snapshot(&snapshot_path, &settings_snapshot)
             })
             .await
             {
@@ -7762,6 +7993,124 @@ mod trade_price_path_persistence_tests {
             .or_default()
             .insert("live-momentum".into(), position);
         settings
+    }
+
+    #[test]
+    fn closed_path_stays_in_canonical_ledger_without_startup_hydration() {
+        let path = temporary_database_path();
+        let samples = vec![
+            sample(1, 1_000, "path-epoch-1"),
+            sample(2, 2_000, "path-epoch-1"),
+        ];
+        let mut settings = position_with_samples(samples.clone(), true);
+        let aggregate_position = settings.strategy_positions["BTC-USDT"]["live-momentum"].clone();
+        settings
+            .positions
+            .insert("BTC-USDT".into(), aggregate_position);
+
+        persist_settings_snapshot(&path, &settings).unwrap();
+        let restored = read_settings_database(&path).unwrap().unwrap();
+        assert!(restored.positions["BTC-USDT"].price_path.is_empty());
+        assert!(
+            restored.strategy_positions["BTC-USDT"]["live-momentum"]
+                .price_path
+                .is_empty()
+        );
+
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let mut legacy_in_memory = settings.clone();
+        hydrate_persisted_trade_paths(&connection, &mut legacy_in_memory).unwrap();
+        assert!(legacy_in_memory.positions["BTC-USDT"].price_path.is_empty());
+        assert!(
+            legacy_in_memory.strategy_positions["BTC-USDT"]["live-momentum"]
+                .price_path
+                .is_empty()
+        );
+        let mut statement = connection
+            .prepare(
+                "SELECT sample_json FROM trade_price_path_samples
+                 WHERE trade_id='trade-path-test' ORDER BY timestamp_ms,sample_cursor",
+            )
+            .unwrap();
+        let persisted = statement
+            .query_map([], |row| decode_trade_price_sample_column(row, 0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(persisted).unwrap(),
+            serde_json::to_value(samples).unwrap(),
+            "closed path observations and their source identity remain exactly page-readable"
+        );
+        let page = read_trade_price_path_page(&path, "trade-path-test", None, None, 10).unwrap();
+        assert_eq!(page["total_sample_count"], 2);
+        assert_eq!(page["samples"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            page["samples"][0]["sample"]["quote_source_record_id"],
+            "quote-1"
+        );
+        assert_eq!(
+            page["samples"][1]["sample"]["quote_source_record_id"],
+            "quote-2"
+        );
+
+        drop(statement);
+        drop(connection);
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
+    }
+
+    #[test]
+    fn closed_legacy_path_is_retained_when_side_table_rows_are_missing_or_partial() {
+        let samples = vec![
+            sample(1, 1_000, "path-epoch-1"),
+            sample(2, 2_000, "path-epoch-1"),
+        ];
+
+        let missing_path = temporary_database_path();
+        let connection = rusqlite::Connection::open(&missing_path).unwrap();
+        let mut unrelated = position_with_samples(vec![sample(1, 1_000, "other-epoch")], false);
+        unrelated
+            .strategy_positions
+            .get_mut("BTC-USDT")
+            .unwrap()
+            .get_mut("live-momentum")
+            .unwrap()
+            .trade_id = Some("other-trade".into());
+        append_snapshot(&connection, &unrelated);
+        let mut legacy = position_with_samples(samples.clone(), true);
+        hydrate_persisted_trade_paths(&connection, &mut legacy).unwrap();
+        assert_eq!(
+            legacy.strategy_positions["BTC-USDT"]["live-momentum"]
+                .price_path
+                .len(),
+            2,
+            "a missing trade ledger cannot discard its legacy inline path"
+        );
+        drop(connection);
+        let _ = std::fs::remove_file(&missing_path);
+        let _ = std::fs::remove_file(missing_path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(missing_path.with_extension("sqlite-shm"));
+
+        let partial_path = temporary_database_path();
+        let connection = rusqlite::Connection::open(&partial_path).unwrap();
+        let partial = position_with_samples(vec![samples[0].clone()], false);
+        append_snapshot(&connection, &partial);
+        let mut legacy = position_with_samples(samples.clone(), true);
+        hydrate_persisted_trade_paths(&connection, &mut legacy).unwrap();
+        assert_eq!(
+            serde_json::to_value(
+                &legacy.strategy_positions["BTC-USDT"]["live-momentum"].price_path
+            )
+            .unwrap(),
+            serde_json::to_value(samples).unwrap(),
+            "partial canonical coverage must retain and merge exact legacy observations"
+        );
+        drop(connection);
+        let _ = std::fs::remove_file(&partial_path);
+        let _ = std::fs::remove_file(partial_path.with_extension("sqlite-wal"));
+        let _ = std::fs::remove_file(partial_path.with_extension("sqlite-shm"));
     }
 
     fn append_snapshot(connection: &rusqlite::Connection, settings: &Settings) {

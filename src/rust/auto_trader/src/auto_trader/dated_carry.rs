@@ -531,6 +531,7 @@ async fn receive_dated_carry_signal(
             let selected = {
                 let settings = state.settings.lock().await;
                 state.enabled.load(Ordering::Relaxed)
+                    && !state.entries_paused.load(Ordering::Acquire)
                     && settings.strategies.contains(&Strategy::DatedCarry)
             };
             if selected
@@ -551,11 +552,16 @@ async fn receive_dated_carry_signal(
                     let future_entry = candidate.future_bid * (1.0 - CARRY_ENTRY_SLIPPAGE);
                     let mut settings = state.settings.lock().await;
                     if !state.enabled.load(Ordering::Relaxed)
+                        || state.entries_paused.load(Ordering::Acquire)
                         || !settings.strategies.contains(&Strategy::DatedCarry)
                     {
                         return Err((
                             StatusCode::CONFLICT,
-                            "Dated-carry strategy is no longer enabled".into(),
+                            if state.entries_paused.load(Ordering::Acquire) {
+                                "Auto Trader entries are paused; dated-carry position management remains active".into()
+                            } else {
+                                "Dated-carry strategy is no longer enabled".into()
+                            },
                         ));
                     }
                     let reserve = proposed_dated_carry_reserve_usd(

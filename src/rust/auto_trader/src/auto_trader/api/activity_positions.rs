@@ -548,16 +548,22 @@ fn attach_live_extended_observations(
             continue;
         };
         let metrics = &observation["extended_excursion"];
-        let mut path = observation["pre_exit_price_path"]
+        let pre_exit_path = observation["pre_exit_price_path"]
             .as_array()
-            .cloned()
+            .map(Vec::as_slice)
             .unwrap_or_default();
-        path.extend(
-            observation["price_path"]
-                .as_array()
-                .cloned()
-                .unwrap_or_default(),
-        );
+        let post_exit_path = observation["price_path"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        // The activity response exposes at most MAX_PATH_POINTS observations.
+        // Keep the canonical stored samples borrowed while merging; cloning the
+        // full paths here made every five-second refresh copy the entire history
+        // just to serialize a bounded projection.
+        let mut path = pre_exit_path
+            .iter()
+            .chain(post_exit_path)
+            .collect::<Vec<_>>();
         path.sort_by_key(|sample| sample["timestamp"].as_u64().unwrap_or_default());
         path.dedup_by(|left, right| left["timestamp"] == right["timestamp"]);
         let required_timestamps = [
@@ -582,7 +588,7 @@ fn attach_live_extended_observations(
                         .flatten()
                         .any(|timestamp| sample["timestamp"].as_u64() == Some(*timestamp))
             })
-            .map(|(_, sample)| sample.clone())
+            .map(|(_, sample)| (*sample).clone())
             .collect::<Vec<_>>();
         let exit_timestamp_ms = observation["exit_timestamp_ms"].as_u64();
         let status = observation["collection_status"]
@@ -909,7 +915,10 @@ mod closed_ledger_rows_tests {
                     "bid":100.0 + index as f64 / 100.0,
                     "ask":100.01 + index as f64 / 100.0
                 })).collect::<Vec<_>>(),
-                "price_path":[{"timestamp":1800,"bid":100.92,"ask":100.93}],
+                "price_path":[
+                    {"timestamp":1201,"bid":999.0,"ask":999.01},
+                    {"timestamp":1800,"bid":100.92,"ask":100.93}
+                ],
                 "price_path_evidence":{"missing_reasons":[]}
             }),
         )]);
@@ -919,6 +928,10 @@ mod closed_ledger_rows_tests {
         let quotes = rows[0]["continuousPricePath"]["quotes"].as_array().unwrap();
         assert!(quotes.iter().any(|quote| quote["timestamp"] == 1201));
         assert!(quotes.iter().any(|quote| quote["timestamp"] == 1203));
+        assert_eq!(
+            quotes.iter().find(|quote| quote["timestamp"] == 1201).unwrap()["bid"],
+            102.01
+        );
         assert_eq!(rows[0]["continuousPricePath"]["originalMfeAtMs"], 1201);
         assert_eq!(rows[0]["continuousPricePath"]["originalMaeAtMs"], 1203);
         assert_eq!(rows[0]["extendedMfePercent"], 0.92);

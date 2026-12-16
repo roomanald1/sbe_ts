@@ -218,8 +218,9 @@ pub(super) async fn accept_feedback(
         positive_samples: 0,
         realized_pnl: 0.0,
     };
+    let incoming_variant_id = variant_key(&source_profile);
     let full_persist_required = matches!(&event, FeedbackEvent::ScoutOutcome { .. })
-        && !state.variants.contains_key(&variant_key(&source_profile))
+        && !state.variants.contains_key(&incoming_variant_id)
         && state.variants.len() >= retention::MAX_VARIANTS_IN_MEMORY;
     register_feedback_variant(&mut state, &event, source_profile, parameters, &profile_id)?;
     register_scout_baseline_if_missing(&mut state, &event, symbol, strategy);
@@ -259,7 +260,7 @@ pub(super) async fn accept_feedback(
     {
         super::persist_scout_outcome_delta(&service.path, &state, &event)
     } else {
-        persist(&service.path, &state)
+        persist_with_variant_recency(&service.path, &state, Some(&incoming_variant_id))
     };
     if let Err(error) = persistence {
         *state = before_feedback;
@@ -2863,10 +2864,23 @@ pub(super) fn should_publish_trade_profile(
 }
 
 pub(super) fn persist(path: &Path, state: &LearningState) -> Result<(), (StatusCode, String)> {
+    persist_with_variant_recency(path, state, None)
+}
+
+fn persist_with_variant_recency(
+    path: &Path,
+    state: &LearningState,
+    recently_observed_variant_id: Option<&str>,
+) -> Result<(), (StatusCode, String)> {
     //TODO - could we just keep the db open ?
     let connection =
         super::open_state_db(path).map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
-    super::persist_normalized(&connection, state).map_err(|error| {
+    super::persist_normalized_with_variant_recency(
+        &connection,
+        state,
+        recently_observed_variant_id,
+    )
+    .map_err(|error| {
         (
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("could not persist learning state: {error}"),

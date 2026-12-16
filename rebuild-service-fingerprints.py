@@ -75,14 +75,24 @@ def fingerprint(service):
 
     context = build.get("context", ".")
     crate = crate_for(service)
-    paths = ["system/compose.yml", ".dockerignore"]
+    paths = [".dockerignore"]
     paths.extend(dependency_paths(crate) if crate else [context])
     dockerfile = build.get("dockerfile", "Dockerfile")
     paths.append(dockerfile if os.path.isabs(dockerfile) else os.path.join(context, dockerfile))
 
     source_digest = digest_paths(paths)
+    # Volatile deployment metadata must not invalidate build fingerprints.
+    stable_build = dict(build)
+    stable_args = dict(stable_build.get("args") or {})
+    for key in ("SOURCE_REVISION", "SOURCE_DIRTY", "SOURCE_BUILT_AT"):
+        stable_args.pop(key, None)
+    stable_build["args"] = stable_args
+
+    stable_service = dict(service)
+    stable_service["build"] = stable_build
+
     config_digest = hashlib.sha256(
-        json.dumps(service, sort_keys=True, separators=(",", ":")).encode()
+        json.dumps(stable_service, sort_keys=True, separators=(",", ":")).encode()
     ).hexdigest()
     return f"v2:{source_digest}:{config_digest}"
 

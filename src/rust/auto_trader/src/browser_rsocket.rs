@@ -70,6 +70,20 @@ impl RSocket for AutoTraderResponder {
                     .build(),
             ));
         }
+        // Live Strategy reports are the highest-volume request-response path.
+        // Decode them directly from the input slice so this path avoids first
+        // allocating a generic JSON tree and then deep-cloning it for a second
+        // typed decode.
+        if let Ok(socket_request) =
+            serde_json::from_slice::<strategy::LiveStrategySocketRequest>(bytes)
+        {
+            let response = dispatch_live_strategy_request(&self.1, socket_request).await;
+            return Ok(Some(
+                Payload::builder()
+                    .set_data(serde_json::to_vec(&response)?)
+                    .build(),
+            ));
+        }
         let value: Value =
             serde_json::from_slice(bytes).context("invalid AutoTrader RSocket route request")?;
         if value.get("route").and_then(Value::as_str) == Some("autotrader:snapshot") {
@@ -79,82 +93,6 @@ impl RSocket for AutoTraderResponder {
                 "state": snapshot,
             }))?;
             return Ok(Some(Payload::builder().set_data(response).build()));
-        }
-        if let Ok(socket_request) =
-            serde_json::from_value::<strategy::LiveStrategySocketRequest>(value.clone())
-        {
-            let response = match socket_request {
-                strategy::LiveStrategySocketRequest::ReportDecision(report) => match &self.1 {
-                    Some(socket_api) => match socket_api.report_decision(report).await {
-                        Ok(status) if (200..300).contains(&status) => {
-                            strategy::LiveStrategySocketResponse::DecisionAccepted {
-                                status,
-                                detail: None,
-                            }
-                        }
-                        Ok(status) => strategy::LiveStrategySocketResponse::Rejected {
-                            status,
-                            detail: "AutoTrader rejected the live decision".into(),
-                        },
-                        Err((status, detail)) => {
-                            strategy::LiveStrategySocketResponse::Rejected { status, detail }
-                        }
-                    },
-                    None => strategy::LiveStrategySocketResponse::Rejected {
-                        status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
-                        detail: "AutoTrader decision handler is unavailable".into(),
-                    },
-                },
-                strategy::LiveStrategySocketRequest::ReportDiagnostic(diagnostic) => {
-                    match &self.1 {
-                        Some(socket_api) => match socket_api
-                            .report_worker_diagnostic(diagnostic)
-                            .await
-                        {
-                            Ok(status) if (200..300).contains(&status) => {
-                                strategy::LiveStrategySocketResponse::DecisionAccepted {
-                                    status,
-                                    detail: None,
-                                }
-                            }
-                            Ok(status) => strategy::LiveStrategySocketResponse::Rejected {
-                                status,
-                                detail: "AutoTrader rejected the worker diagnostic".into(),
-                            },
-                            Err((status, detail)) => {
-                                strategy::LiveStrategySocketResponse::Rejected { status, detail }
-                            }
-                        },
-                        None => strategy::LiveStrategySocketResponse::Rejected {
-                            status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
-                            detail: "AutoTrader worker diagnostic handler is unavailable".into(),
-                        },
-                    }
-                }
-                strategy::LiveStrategySocketRequest::UpdateLearningSnapshot(snapshot) => {
-                    match &self.1 {
-                        Some(socket_api) => {
-                            socket_api.apply_learning_snapshot(snapshot).await;
-                            strategy::LiveStrategySocketResponse::LearningSnapshotApplied
-                        }
-                        None => strategy::LiveStrategySocketResponse::Rejected {
-                            status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
-                            detail: "AutoTrader learning snapshot handler is unavailable".into(),
-                        },
-                    }
-                }
-                strategy::LiveStrategySocketRequest::UpdateProfiles(_) => {
-                    strategy::LiveStrategySocketResponse::Rejected {
-                        status: StatusCode::BAD_REQUEST.as_u16(),
-                        detail: "AutoTrader accepts decision reports, not profile updates".into(),
-                    }
-                }
-            };
-            return Ok(Some(
-                Payload::builder()
-                    .set_data(serde_json::to_vec(&response)?)
-                    .build(),
-            ));
         }
         let request: RouteRequest =
             serde_json::from_value(value).context("invalid AutoTrader RSocket route request")?;
@@ -226,6 +164,64 @@ impl RSocket for AutoTraderResponder {
                 "AutoTrader RSocket does not support request-channel"
             ))
         }))
+    }
+}
+
+async fn dispatch_live_strategy_request(
+    socket_api: &Option<::auto_trader::auto_trader::AutoTraderSocketApi>,
+    socket_request: strategy::LiveStrategySocketRequest,
+) -> strategy::LiveStrategySocketResponse {
+    use strategy::{LiveStrategySocketRequest as Request, LiveStrategySocketResponse as Response};
+
+    match socket_request {
+        Request::ReportDecision(report) => match socket_api {
+            Some(socket_api) => match socket_api.report_decision(report).await {
+                Ok(status) if (200..300).contains(&status) => Response::DecisionAccepted {
+                    status,
+                    detail: None,
+                },
+                Ok(status) => Response::Rejected {
+                    status,
+                    detail: "AutoTrader rejected the live decision".into(),
+                },
+                Err((status, detail)) => Response::Rejected { status, detail },
+            },
+            None => Response::Rejected {
+                status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                detail: "AutoTrader decision handler is unavailable".into(),
+            },
+        },
+        Request::ReportDiagnostic(diagnostic) => match socket_api {
+            Some(socket_api) => match socket_api.report_worker_diagnostic(diagnostic).await {
+                Ok(status) if (200..300).contains(&status) => Response::DecisionAccepted {
+                    status,
+                    detail: None,
+                },
+                Ok(status) => Response::Rejected {
+                    status,
+                    detail: "AutoTrader rejected the worker diagnostic".into(),
+                },
+                Err((status, detail)) => Response::Rejected { status, detail },
+            },
+            None => Response::Rejected {
+                status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                detail: "AutoTrader worker diagnostic handler is unavailable".into(),
+            },
+        },
+        Request::UpdateLearningSnapshot(snapshot) => match socket_api {
+            Some(socket_api) => {
+                socket_api.apply_learning_snapshot(snapshot).await;
+                Response::LearningSnapshotApplied
+            }
+            None => Response::Rejected {
+                status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                detail: "AutoTrader learning snapshot handler is unavailable".into(),
+            },
+        },
+        Request::UpdateProfiles(_) => Response::Rejected {
+            status: StatusCode::BAD_REQUEST.as_u16(),
+            detail: "AutoTrader accepts decision reports, not profile updates".into(),
+        },
     }
 }
 
@@ -305,6 +301,7 @@ fn is_allowed_route(method: &Method, path: &str) -> bool {
         (method, path),
         (&Method::GET, "/positions/auto-trader")
             | (&Method::PUT, "/positions/auto-trader")
+            | (&Method::PUT, "/positions/auto-trader/entry-pause")
             | (&Method::PUT, "/positions/auto-trader/settings")
             | (&Method::GET, "/positions/auto-trader/dated-carry")
             | (&Method::PUT, "/positions/auto-trader/dated-carry")
@@ -377,6 +374,53 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn decodes_live_strategy_request_directly_and_keeps_browser_route_fallback() {
+        let responder = AutoTraderResponder(Router::new(), None);
+        let request = strategy::LiveStrategySocketRequest::ReportDiagnostic(
+            strategy::LiveStrategyWorkerDiagnostic {
+                contract_version: 1,
+                event_id: "event-1".into(),
+                strategy: strategy::Strategy::LiveMomentum,
+                symbol: "BTC-USDT".into(),
+                profile_id: None,
+                event_time_ms: 1,
+                reason: "test diagnostic".into(),
+            },
+        );
+        let payload = Payload::builder()
+            .set_data(serde_json::to_vec(&request).unwrap())
+            .build();
+
+        let response = responder.request_response(payload).await.unwrap().unwrap();
+        let response: strategy::LiveStrategySocketResponse =
+            serde_json::from_slice(response.data().unwrap()).unwrap();
+        assert_eq!(
+            response,
+            strategy::LiveStrategySocketResponse::Rejected {
+                status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+                detail: "AutoTrader worker diagnostic handler is unavailable".into(),
+            }
+        );
+
+        let router = Router::new().route("/positions/auto-trader/activity", get(status));
+        let browser_request = serde_json::json!({
+            "method": "GET",
+            "path": "/positions/auto-trader/activity"
+        });
+        let payload = Payload::builder()
+            .set_data(serde_json::to_vec(&browser_request).unwrap())
+            .build();
+        let response = AutoTraderResponder(router, None)
+            .request_response(payload)
+            .await
+            .unwrap()
+            .unwrap();
+        let response: Value = serde_json::from_slice(response.data().unwrap()).unwrap();
+        assert_eq!(response["status"], 200);
+        assert_eq!(response["body"]["enabled"], true);
+    }
+
+    #[tokio::test]
     async fn dispatch_route_accepts_large_decision_parameter_responses() {
         const RESPONSE_BYTES: usize = 9 * 1024 * 1024;
         let router = Router::new().route(
@@ -397,6 +441,30 @@ mod tests {
                 .unwrap()
                 .len(),
             RESPONSE_BYTES
+        );
+    }
+
+    #[tokio::test]
+    async fn dispatches_durable_entry_pause_mutation_over_rsocket() {
+        let router = Router::new().route(
+            "/positions/auto-trader/entry-pause",
+            axum::routing::put(echo_payload),
+        );
+        let body = serde_json::json!({ "paused": true });
+
+        let response = dispatch_route(
+            &router,
+            "PUT",
+            "/positions/auto-trader/entry-pause",
+            Some(body.clone()),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(response.status, StatusCode::OK.as_u16());
+        assert_eq!(
+            serde_json::from_str::<Value>(response.body.get()).unwrap(),
+            body
         );
     }
 

@@ -1313,13 +1313,18 @@ async fn submit_scout_execution_assignment(
         return Ok(receipt);
     }
     if !state.enabled.load(Ordering::Relaxed)
+        || state.entries_paused.load(Ordering::Acquire)
         || state.audit_health.load(Ordering::Relaxed) != 3
         || state.audit_failure_latched.load(Ordering::Relaxed)
     {
         let receipt = scout_assignment_no_order_receipt(
             &assignment,
             assignment_hash,
-            "AutoTrader or audit persistence is unavailable for Paper arm acquisition",
+            if state.entries_paused.load(Ordering::Acquire) {
+                "AutoTrader entries are paused; existing position protection remains active"
+            } else {
+                "AutoTrader or audit persistence is unavailable for Paper arm acquisition"
+            },
             now_ms,
         );
         persist_scout_assignment_receipt(state, receipt.clone()).await?;

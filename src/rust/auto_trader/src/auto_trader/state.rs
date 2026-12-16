@@ -15,6 +15,7 @@ struct AutoTraderState {
         Arc<Mutex<BTreeMap<(String, String, String), strategy::LiveStrategyWorkerDiagnostic>>>,
     seen_worker_decision_events: Arc<Mutex<BTreeMap<(String, String, String, String), u64>>>,
     enabled: Arc<AtomicBool>,
+    entries_paused: Arc<AtomicBool>,
     settings: Arc<Mutex<Settings>>,
     activity_snapshot: Arc<Mutex<Option<axum::body::Bytes>>>,
     activity_snapshot_generated_at_ms: Arc<AtomicU64>,
@@ -30,6 +31,7 @@ struct AutoTraderState {
     settings_persist_notify: Arc<Notify>,
     settings_persist_write_lock: Arc<Mutex<()>>,
     entry_diagnostic_history_last_checkpoint_requested_at: Arc<std::sync::Mutex<Option<Instant>>>,
+    learning_feedback_stats_last_checkpoint_requested_at: Arc<std::sync::Mutex<Option<Instant>>>,
     /// Mutation generation acknowledged by a serialized SQLite snapshot.
     settings_persist_revision: Arc<AtomicU64>,
     settings_persist_durable_revision: Arc<AtomicU64>,
@@ -289,7 +291,11 @@ impl AuditQueue {
     ) -> AuditEnqueueResult {
         let replaceable = is_replaceable_audit(&payload);
         let replaceable_identity = replaceable
-            .then(|| payload.get("decision_id").and_then(serde_json::Value::as_str))
+            .then(|| {
+                payload
+                    .get("decision_id")
+                    .and_then(serde_json::Value::as_str)
+            })
             .flatten()
             .filter(|identity| !identity.is_empty());
         let estimated_bytes = estimate_json_value_bytes(&payload);
@@ -340,7 +346,11 @@ impl AuditQueue {
         }
 
         let mut result = AuditEnqueueResult::Queued;
-        while messages.messages.len().saturating_add(messages.in_flight_events) >= self.capacity
+        while messages
+            .messages
+            .len()
+            .saturating_add(messages.in_flight_events)
+            >= self.capacity
             || messages
                 .estimated_bytes
                 .saturating_add(messages.in_flight_bytes)
@@ -515,7 +525,9 @@ impl AuditQueue {
             .messages
             .lock()
             .unwrap_or_else(|error| error.into_inner());
-        contents.estimated_bytes.saturating_add(contents.in_flight_bytes)
+        contents
+            .estimated_bytes
+            .saturating_add(contents.in_flight_bytes)
     }
 
     fn in_flight_depth(&self) -> usize {
@@ -654,18 +666,12 @@ mod audit_queue_tests {
         let queue = AuditQueue::new(8, 4_096);
         let mut previous = audit("decision", "rejected", "BTC", 1, "old");
         previous["decision_id"] = serde_json::json!("decision:profile-a:opportunity-1");
-        assert_eq!(
-            queue.enqueue(previous),
-            AuditEnqueueResult::Queued
-        );
+        assert_eq!(queue.enqueue(previous), AuditEnqueueResult::Queued);
         let bytes_before = queue.estimated_bytes();
         let mut replacement = audit("decision", "rejected", "BTC", 2, "newer");
         replacement["decision_id"] = serde_json::json!("decision:profile-a:opportunity-1");
 
-        assert_eq!(
-            queue.enqueue(replacement),
-            AuditEnqueueResult::Coalesced
-        );
+        assert_eq!(queue.enqueue(replacement), AuditEnqueueResult::Coalesced);
 
         assert_eq!(queue.depth(), 1);
         assert!(queue.estimated_bytes() > bytes_before);
@@ -711,12 +717,7 @@ mod audit_queue_tests {
 
         let first = queue.recv().await;
         let batch = queue
-            .collect_batch(
-                first,
-                32,
-                BATCH_BYTES,
-                std::time::Duration::ZERO,
-            )
+            .collect_batch(first, 32, BATCH_BYTES, std::time::Duration::ZERO)
             .await;
         assert_eq!(batch, vec![large]);
         assert_eq!(queue.depth(), 1);
@@ -731,7 +732,7 @@ mod audit_queue_tests {
     fn loss_watermark_counts_exact_window_boundary_and_marks_restart_history_partial() {
         const HOUR_MS: u64 = 60 * 60 * 1_000;
         let now_ms = 7 * 24 * 60 * 60 * 1_000;
-        let queue = AuditQueue::new_at(1, 512, 0);
+        let queue = AuditQueue::new_at(1, 700, 0);
         assert_eq!(
             queue.enqueue_at(
                 audit("execution", "filled", "BTC", 1, "first"),
@@ -766,7 +767,7 @@ mod audit_queue_tests {
     #[test]
     fn coalesced_decisions_have_timestamped_loss_records() {
         let now_ms = 10 * 24 * 60 * 60 * 1_000;
-        let queue = AuditQueue::new_at(8, 512, 0);
+        let queue = AuditQueue::new_at(8, 700, 0);
         assert_eq!(
             queue.enqueue_at(
                 audit("decision", "rejected", "BTC", 1, "old"),
@@ -777,10 +778,7 @@ mod audit_queue_tests {
         let mut newer = audit("decision", "rejected", "BTC", 2, "newer");
         newer["decision_id"] = serde_json::json!("BTC:1");
         assert_eq!(
-            queue.enqueue_at(
-                newer,
-                now_ms - 1_000,
-            ),
+            queue.enqueue_at(newer, now_ms - 1_000,),
             AuditEnqueueResult::Coalesced
         );
         let watermark = queue.loss_watermark(now_ms);

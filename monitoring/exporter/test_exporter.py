@@ -112,6 +112,8 @@ class RSocketExporterTests(unittest.TestCase):
             exporter.strategy_worker_metrics(output)
 
         self.assertEqual(len(exporter.STRATEGY_WORKER_STRATEGIES) * 2, len(requested))
+        self.assertIn("live-range-mean-reversion", exporter.STRATEGY_WORKER_STRATEGIES)
+        self.assertIn("live-range-mean-reversion", exporter.LIVE_STRATEGY_METRIC_ORDER)
         self.assertTrue(all(timeout == 8 for _, timeout in requested))
         self.assertTrue(any("strategy-live-momentum:10202/metrics" in url for url, _ in requested))
         self.assertTrue(any("strategy-scout-live-momentum:10202/metrics" in url for url, _ in requested))

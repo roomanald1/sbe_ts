@@ -7,6 +7,9 @@ impl Default for AutoOrderType {
 struct Settings {
     #[serde(default)]
     enabled: bool,
+    /// Durable entry-only operational pause; exits and protection stay active.
+    #[serde(default = "default_entries_paused")]
+    entries_paused: bool,
     #[serde(
         default = "default_strategies",
         alias = "research_strategies",
@@ -741,6 +744,16 @@ fn default_strategies() -> Vec<Strategy> {
 fn default_signal_strategies_enabled() -> bool {
     true
 }
+fn default_entries_paused() -> bool {
+    std::env::var("AUTO_TRADER_ENTRIES_PAUSED")
+        .ok()
+        .is_some_and(|value| {
+            matches!(
+                value.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes"
+            )
+        })
+}
 fn default_live_scout_parameter_samples() -> usize {
     3
 }
@@ -749,6 +762,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             enabled: false,
+            entries_paused: default_entries_paused(),
             strategies: default_strategies(),
             signal_strategies_enabled: default_signal_strategies_enabled(),
             max_order_notional: default_order_limit(),
@@ -1240,6 +1254,19 @@ mod entry_decision_revision_tests {
         assert!(serialized.get("entry_decision_revision").is_none());
         let restored: Settings = serde_json::from_value(serialized).unwrap();
         assert_eq!(restored.entry_decision_revision(), 0);
+    }
+
+    #[test]
+    fn entry_pause_round_trips_and_legacy_settings_use_the_configured_default() {
+        let mut settings = Settings::default();
+        settings.entries_paused = true;
+        let encoded = serde_json::to_value(&settings).unwrap();
+        assert_eq!(encoded["entries_paused"], true);
+        let restored: Settings = serde_json::from_value(encoded).unwrap();
+        assert!(restored.entries_paused);
+
+        let legacy: Settings = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(legacy.entries_paused, default_entries_paused());
     }
 
     #[test]

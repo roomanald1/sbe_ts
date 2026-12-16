@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { AutoTraderPageModel } from '../models/AutoTraderPageModel';
+import { decisionStatusFreshness } from '../models/AutoTraderModel';
 import { AutoTraderExitPolicyModel } from '../models/AutoTraderExitPolicyModel';
 import { AutoTraderOutcomesModel } from '../models/AutoTraderOutcomesModel';
 import { useBehaviorSnapshot } from '@workspace/ui-platform';
@@ -10,7 +11,6 @@ import {
 import { AutoTraderExitPoliciesView } from './AutoTraderExitPoliciesView';
 import { AutoTraderGlobalControlsSummary } from './AutoTraderGlobalControlsSummary';
 
-const STALE_AUTO_TRADER_DECISION_MS = 6 * 60_000;
 export function AutoTrader() {
   const pageModel = useMemo(() => new AutoTraderPageModel(), []);
   const exitPolicyModel = useMemo(
@@ -36,11 +36,14 @@ export function AutoTrader() {
   const model = pageModel.trader;
   const state = page.trader;
   const { settingsOpen, parametersOpen } = page;
-  const decisionReferenceAt = state.lastDecisionAt || mountedAt;
-  const decisionAgeMs = Math.max(0, clockNow - decisionReferenceAt);
-  const staleDecision =
-    state.enabled && decisionAgeMs >= STALE_AUTO_TRADER_DECISION_MS;
-  const decisionAgeMinutes = Math.floor(decisionAgeMs / 60_000);
+  const decisionFreshness = decisionStatusFreshness(
+    state.enabled,
+    state.lastDecisionAt,
+    state.autoTraderStatusLastSuccessAtMs,
+    state.autoTraderStatusRefreshError,
+    mountedAt,
+    clockNow,
+  );
   return (
     <section
       className={
@@ -138,13 +141,24 @@ export function AutoTrader() {
             </span>
           </div>
         )}
-        {staleDecision && (
+        {decisionFreshness.stalled && (
           <div className="auto-trader-audit-alert" role="alert">
             <strong>No new AutoTrader decisions</strong>
             <span>
-              No decision has completed for {decisionAgeMinutes} minutes.
-              Strategy workers normally report at least every five minutes;
-              check their report failures and AutoTrader RSocket health.
+              No decision has completed for {decisionFreshness.ageMinutes}{' '}
+              minutes. Strategy workers normally report at least every five
+              minutes; check their report failures and AutoTrader RSocket
+              health.
+            </span>
+          </div>
+        )}
+        {decisionFreshness.statusUnavailable && (
+          <div className="auto-trader-audit-alert" role="alert">
+            <strong>AutoTrader decision status unavailable</strong>
+            <span>
+              The last decision timestamp is {decisionFreshness.ageMinutes}{' '}
+              minutes old, but current decision processing cannot be verified.{' '}
+              {decisionFreshness.detail ?? 'AutoTrader status is unavailable'}
             </span>
           </div>
         )}

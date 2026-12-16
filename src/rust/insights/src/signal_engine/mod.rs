@@ -357,7 +357,24 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                         .unwrap_or_default()
                         .as_millis()
                         .min(i64::MAX as u128) as i64;
-                    if candle.as_ref().is_some_and(|candle| candle.closed_bar_cursor == 1) {
+                    let identity = serde_json::from_slice::<StructureIdentityCheckpoint>(
+                        &identity_payload,
+                    )?;
+                    if is_structure_checkpoint_invalidation_sentinel(&identity) {
+                        if candle.is_some() || model.is_some() {
+                            anyhow::bail!(
+                                "structure checkpoint invalidation sentinel cannot include model or candle"
+                            );
+                        }
+                        transaction.execute(
+                            "DELETE FROM structure_model_checkpoint WHERE symbol=?1",
+                            [&symbol],
+                        )?;
+                        transaction.execute(
+                            "DELETE FROM structure_closed_candle_tail WHERE symbol=?1",
+                            [&symbol],
+                        )?;
+                    } else if candle.as_ref().is_some_and(|candle| candle.closed_bar_cursor == 1) {
                         transaction.execute(
                             "DELETE FROM structure_model_checkpoint WHERE symbol=?1",
                             [&symbol],

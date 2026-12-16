@@ -448,12 +448,16 @@ fn mint_structure_occurrence_identity_with_direction(
 }
 
 fn valid_structure_identity_checkpoint(checkpoint: &StructureIdentityCheckpoint) -> bool {
+    let invalidation_sentinel = is_structure_checkpoint_invalidation_sentinel(checkpoint);
+    let valid_cursor = match (checkpoint.closed_bar_epoch, checkpoint.closed_bar_cursor) {
+        (Some(epoch), Some(cursor)) => invalidation_sentinel || (epoch > 0 && cursor > 0),
+        _ => false,
+    };
     if checkpoint.version != 1
         || checkpoint.symbol.trim().is_empty()
         || checkpoint.symbol.len() > 32
         || checkpoint.watermark > i64::MAX as u64
-        || checkpoint.closed_bar_epoch.is_none()
-        || checkpoint.closed_bar_cursor.is_none()
+        || !valid_cursor
         || checkpoint
             .closed_bar_epoch
             .is_some_and(|value| value > i64::MAX as u64)
@@ -575,6 +579,12 @@ fn valid_structure_identity_checkpoint(checkpoint: &StructureIdentityCheckpoint)
     })
 }
 
+fn is_structure_checkpoint_invalidation_sentinel(checkpoint: &StructureIdentityCheckpoint) -> bool {
+    checkpoint.closed_bar_epoch == Some(0)
+        && checkpoint.closed_bar_cursor == Some(0)
+        && checkpoint.occurrences.is_empty()
+}
+
 fn set_projection_identity(
     fields: (
         &mut Option<String>,
@@ -650,6 +660,66 @@ impl SignalEngine {
         }
         self.structure_last_closed_close = Some(close);
         self.structure_last_completed_at = Some(close_time_ms);
+    }
+
+    fn invalidate_structure_checkpoint_continuity(
+        &mut self,
+        availability: crate::market_structure::Availability,
+    ) {
+        self.structure_input_availability = Some(availability);
+        self.structure_model = crate::market_structure::MarketStructureModel::new(
+            crate::market_structure::Config::default(),
+        );
+        self.structure_closed_bar_epoch = None;
+        self.structure_closed_bar_cursor = None;
+        self.structure_last_terminal_sfp = None;
+        self.structure_occurrence_identities.clear();
+        self.structure_occurrence_armed.clear();
+        self.structure_checkpoint_candle = None;
+        self.structure_checkpoint_source_records.clear();
+        self.structure_checkpoint_lineage_complete = false;
+        self.structure_last_completed_at = None;
+        self.structure_last_closed_close = None;
+        self.structure_last_volume_complete = None;
+        self.structure_clean_bars_since_reset = 0;
+        self.structure_reset_generation = self.structure_reset_generation.saturating_add(1);
+    }
+
+    /// Start a fresh derived checkpoint generation from the exact retained head
+    /// candle after a durable invalidation marker has been acknowledged.
+    pub fn reseed_structure_checkpoint_from_candle(
+        &mut self,
+        checkpoint: &StructureClosedCandleCheckpoint,
+    ) -> bool {
+        if !checkpoint.is_valid() {
+            return false;
+        }
+        self.invalidate_structure_checkpoint_continuity(
+            crate::market_structure::Availability::OutOfOrder,
+        );
+        self.structure_identity_checkpoint_ready = true;
+        let availability = self.structure_model.update_with_source_lineage(
+            checkpoint.candle,
+            checkpoint.source_records.clone(),
+            checkpoint.source_lineage_complete,
+        );
+        if matches!(
+            availability,
+            crate::market_structure::Availability::InvalidInput
+                | crate::market_structure::Availability::OutOfOrder
+        ) {
+            return false;
+        }
+        self.structure_input_availability = Some(crate::market_structure::Availability::OutOfOrder);
+        self.structure_checkpoint_candle = Some(checkpoint.candle);
+        self.structure_checkpoint_source_records = checkpoint.source_records.clone();
+        self.structure_checkpoint_lineage_complete = checkpoint.source_lineage_complete;
+        self.advance_structure_bar_event(checkpoint.candle.close_time_ms, checkpoint.candle.close);
+        // The retained candle's volume completeness is not separately encoded;
+        // require 16 subsequent complete live bars before identities recover.
+        self.structure_last_volume_complete = None;
+        self.structure_clean_bars_since_reset = 0;
+        true
     }
 
     /// Restore source-issued detector identities before this engine ingests new events.
@@ -1253,12 +1323,19 @@ impl SignalEngine {
                 bar.source_records.clone(),
                 bar.lineage_complete,
             );
-            self.structure_checkpoint_candle = (!matches!(
+            if matches!(
                 availability,
                 crate::market_structure::Availability::InvalidInput
                     | crate::market_structure::Availability::OutOfOrder
-            ))
-            .then_some(candle);
+            ) {
+                // A rejected candle cannot advance the durable event cursor. Start
+                // a new, unknown-identity checkpoint generation so the next valid
+                // candle is written as cursor 1 and the writer drops stale model
+                // tail state atomically with that first checkpoint.
+                self.invalidate_structure_checkpoint_continuity(availability);
+                return;
+            }
+            self.structure_checkpoint_candle = Some(candle);
             self.structure_checkpoint_source_records = bar.source_records;
             self.structure_checkpoint_lineage_complete = bar.lineage_complete;
             // This cursor is Insights-owned event order, not an exchange/feed
@@ -1271,9 +1348,13 @@ impl SignalEngine {
             } else {
                 self.structure_clean_bars_since_reset = 0;
             }
-            if self.structure_input_availability
-                == Some(crate::market_structure::Availability::OutOfOrder)
-                && self.structure_clean_bars_since_reset >= CLEAN_RECOVERY_BARS
+            if matches!(
+                self.structure_input_availability,
+                Some(
+                    crate::market_structure::Availability::OutOfOrder
+                        | crate::market_structure::Availability::InvalidInput
+                )
+            ) && self.structure_clean_bars_since_reset >= CLEAN_RECOVERY_BARS
             {
                 self.structure_input_availability = None;
             }
@@ -2644,6 +2725,7 @@ mod live_bar_tests {
         StructureIdentityCheckpoint, StructureReversalProjection,
         mint_structure_occurrence_identity,
     };
+    use crate::signals::StructureClosedCandleCheckpoint;
 
     fn reversal(result: &str) -> StructureReversalProjection {
         StructureReversalProjection {
@@ -4478,6 +4560,166 @@ mod live_bar_tests {
             assert!(assessment.pattern_geometry.is_none());
         }
         assert_eq!(after_recovery[0].restart_generation, 2);
+    }
+
+    #[test]
+    fn rejected_structure_candle_invalidates_checkpoint_cursor_until_next_valid_candle() {
+        let mut engine = SignalEngine::default();
+        engine.restore_structure_identity_checkpoint(
+            "BTC-USDT",
+            Some(sfp_checkpoint(sfp_identity(
+                "op1-0123456789abcdef0123456789abcdef",
+                90_000,
+            ))),
+        );
+        engine
+            .structure_model
+            .update(crate::market_structure::Candle {
+                open_time_ms: 60_000,
+                close_time_ms: 119_999,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.0,
+                volume: 1.0,
+                signed_flow: None,
+                closed: true,
+            });
+        let prior_reset_generation = engine.structure_reset_generation;
+
+        // Closing minute zero is rejected as older than the model tail. It
+        // must not expose the restored cursor or preserve stale detector IDs.
+        engine.ingest_structure_trade(1_000, 100.0, 1.0, true, Some("m0"));
+        engine.ingest_structure_trade(60_000, 101.0, 1.0, true, Some("m1"));
+        assert_eq!(engine.structure_closed_bar_cursor, None);
+        assert_eq!(engine.structure_closed_bar_epoch, None);
+        assert_eq!(engine.structure_checkpoint_candle, None);
+        assert_eq!(
+            engine.structure_reset_generation,
+            prior_reset_generation + 1
+        );
+        assert_eq!(
+            engine.structure_input_availability,
+            Some(crate::market_structure::Availability::OutOfOrder)
+        );
+        assert!(engine.structure_occurrence_identities.is_empty());
+
+        // The next closed candle can begin a new checkpoint generation at
+        // one; it cannot inherit the old cursor.
+        engine.ingest_structure_trade(120_000, 102.0, 1.0, true, Some("m2"));
+        assert_eq!(engine.structure_closed_bar_cursor, Some(1));
+        assert_eq!(engine.structure_closed_bar_epoch, Some(1));
+        assert_eq!(
+            engine
+                .structure_checkpoint_candle
+                .map(|candle| candle.close_time_ms),
+            Some(119_999)
+        );
+        assert_eq!(
+            engine.structure_input_availability,
+            Some(crate::market_structure::Availability::OutOfOrder),
+            "source identities remain unavailable until the clean recovery window"
+        );
+        engine.ingest_structure_trade(180_000, 103.0, 1.0, true, Some("m3"));
+        assert_eq!(engine.structure_closed_bar_cursor, Some(2));
+        assert_eq!(engine.structure_closed_bar_epoch, Some(2));
+
+        let checkpoint = engine.structure_identity_checkpoint("BTC-USDT");
+        assert_eq!(
+            (checkpoint.closed_bar_epoch, checkpoint.closed_bar_cursor),
+            (Some(2), Some(2))
+        );
+        assert!(checkpoint.occurrences.is_empty());
+        let mut restarted = SignalEngine::default();
+        restarted.restore_structure_identity_checkpoint("BTC-USDT", Some(checkpoint));
+        assert_eq!(
+            (
+                restarted.structure_closed_bar_epoch,
+                restarted.structure_closed_bar_cursor
+            ),
+            (Some(2), Some(2))
+        );
+    }
+
+    #[test]
+    fn retained_checkpoint_head_reseeds_cursor_one_and_waits_sixteen_clean_bars() {
+        let symbol = "BTC-USDT";
+        let mut engine = SignalEngine::default();
+        engine.restore_structure_identity_checkpoint(
+            symbol,
+            Some(StructureIdentityCheckpoint {
+                version: 1,
+                symbol: symbol.to_owned(),
+                watermark: 7,
+                closed_bar_epoch: Some(20),
+                closed_bar_cursor: Some(20),
+                occurrences: Vec::new(),
+            }),
+        );
+        let source = SourceRecordIdentity {
+            producer_namespace: "feed.okx.trade".to_owned(),
+            source_epoch: "reseed-epoch".to_owned(),
+            record_id: "reseed-head".to_owned(),
+        };
+        let head = StructureClosedCandleCheckpoint {
+            symbol: symbol.to_owned(),
+            closed_bar_epoch: 20,
+            closed_bar_cursor: 20,
+            candle: crate::market_structure::Candle {
+                open_time_ms: 0,
+                close_time_ms: 59_999,
+                open: 100.0,
+                high: 101.0,
+                low: 99.0,
+                close: 100.0,
+                volume: 1.0,
+                signed_flow: Some(1.0),
+                closed: true,
+            },
+            source_lineage_complete: true,
+            source_records: vec![source.clone()],
+        };
+
+        assert!(engine.reseed_structure_checkpoint_from_candle(&head));
+        assert_eq!(engine.structure_closed_bar_epoch, Some(1));
+        assert_eq!(engine.structure_closed_bar_cursor, Some(1));
+        assert_eq!(engine.structure_reset_generation, 1);
+        assert_eq!(engine.structure_identity_watermark, 7);
+        assert!(engine.structure_occurrence_identities.is_empty());
+        assert_eq!(
+            engine.structure_input_availability,
+            Some(crate::market_structure::Availability::OutOfOrder)
+        );
+        let reseeded = engine
+            .take_structure_closed_candle_checkpoint(symbol)
+            .expect("the exact retained head is reseeded at cursor one");
+        assert_eq!(
+            (reseeded.closed_bar_epoch, reseeded.closed_bar_cursor),
+            (1, 1)
+        );
+        assert_eq!(reseeded.candle, head.candle);
+        assert_eq!(reseeded.source_records, vec![source]);
+
+        for minute in 1..=16_u64 {
+            let trade_id = format!("clean-{minute}-a");
+            engine.ingest_structure_trade(
+                minute * 60_000 + 1_000,
+                100.0 + minute as f64 * 0.01,
+                1.0,
+                true,
+                Some(&trade_id),
+            );
+            let next_trade_id = format!("clean-{minute}-b");
+            engine.ingest_structure_trade(
+                (minute + 1) * 60_000 + 1_000,
+                100.0 + minute as f64 * 0.02,
+                1.0,
+                true,
+                Some(&next_trade_id),
+            );
+        }
+        assert_eq!(engine.structure_clean_bars_since_reset, 16);
+        assert_eq!(engine.structure_input_availability, None);
     }
 
     #[test]

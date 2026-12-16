@@ -17,6 +17,47 @@ import { learningRpc } from '../learning_rsocket';
 import { sharedGet } from '../shared_get';
 
 const WORKER_DECISION_STATUS_POLL_MS = 2_000;
+export const STALE_AUTO_TRADER_DECISION_MS = 6 * 60_000;
+
+export type DecisionStatusFreshness = {
+  stalled: boolean;
+  statusUnavailable: boolean;
+  ageMinutes: number;
+  detail?: string;
+};
+
+/** Do not claim decisions have stalled when the authoritative status poll is unavailable. */
+export function decisionStatusFreshness(
+  enabled: boolean,
+  lastDecisionAt: number,
+  statusLastSuccessAtMs: number | null,
+  statusRefreshError: string | null,
+  mountedAt: number,
+  now: number,
+): DecisionStatusFreshness {
+  if (!enabled) {
+    return { stalled: false, statusUnavailable: false, ageMinutes: 0 };
+  }
+  const decisionReferenceAt = lastDecisionAt || mountedAt;
+  const ageMinutes = Math.floor(
+    Math.max(0, now - decisionReferenceAt) / 60_000,
+  );
+  return {
+    // Keep the last-known decision age visible even when status polling fails;
+    // the separate unavailable flag means its currentness cannot be verified.
+    stalled: now - decisionReferenceAt >= STALE_AUTO_TRADER_DECISION_MS,
+    statusUnavailable:
+      statusRefreshError !== null || statusLastSuccessAtMs === null,
+    ageMinutes,
+    ...(statusRefreshError !== null || statusLastSuccessAtMs === null
+      ? {
+          detail:
+            statusRefreshError ??
+            'Waiting for the first AutoTrader status response',
+        }
+      : {}),
+  };
+}
 
 export type AutoTraderOrder = {
   timestamp: number;

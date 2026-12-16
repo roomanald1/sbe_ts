@@ -1205,13 +1205,17 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
             }
         }
     }
-    if let Err(error) = persist_settings(&settings_path, &settings) {
-        crate::service_log!(
-            "ERROR",
-            "Could not persist AutoTrader SQLite state: {}",
-            error.1
-        );
-    }
+    let initial_settings_snapshot_committed = match persist_settings(&settings_path, &settings) {
+        Ok(()) => true,
+        Err(error) => {
+            crate::service_log!(
+                "ERROR",
+                "Could not persist AutoTrader SQLite state: {}",
+                error.1
+            );
+            false
+        }
+    };
     settings.used_notional_today = allocated_notional(&settings);
     if settings.utc_day != utc_day() {
         settings.utc_day = utc_day();
@@ -1220,6 +1224,10 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
         .map(|value| value == "true")
         .unwrap_or(settings.enabled);
     settings.enabled = enabled;
+    let durable_feedback_event_ids = feedback_event_ids_after_committed_startup_snapshot(
+        &settings,
+        initial_settings_snapshot_committed,
+    );
     let audit_tx = AuditQueue::new(
         DECISION_AUDIT_QUEUE_CAPACITY,
         DECISION_AUDIT_QUEUE_MAX_BYTES,
@@ -1299,6 +1307,7 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
         latest_worker_diagnostics: Arc::new(Mutex::new(BTreeMap::new())),
         seen_worker_decision_events: Arc::new(Mutex::new(BTreeMap::new())),
         enabled: Arc::new(AtomicBool::new(enabled)),
+        entries_paused: Arc::new(AtomicBool::new(settings.entries_paused)),
         settings: Arc::new(Mutex::new(settings)),
         activity_snapshot: Arc::new(Mutex::new(None)),
         activity_snapshot_generated_at_ms: Arc::new(AtomicU64::new(0)),
@@ -1316,13 +1325,14 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
         entry_diagnostic_history_last_checkpoint_requested_at: Arc::new(std::sync::Mutex::new(
             None,
         )),
+        learning_feedback_stats_last_checkpoint_requested_at: Arc::new(std::sync::Mutex::new(None)),
         settings_persist_revision: Arc::new(AtomicU64::new(0)),
         settings_persist_durable_revision: Arc::new(AtomicU64::new(0)),
         settings_persist_durable_waiters: Arc::new(AtomicU64::new(0)),
         settings_persist_batch_notify: Arc::new(Notify::new()),
         durable_entry_reservation_batch: Arc::new(Mutex::new(Vec::new())),
         durable_entry_reservation_batch_scheduled: Arc::new(AtomicBool::new(false)),
-        durable_feedback_event_ids: Arc::new(Mutex::new(BTreeSet::new())),
+        durable_feedback_event_ids: Arc::new(Mutex::new(durable_feedback_event_ids)),
         price_path_last_checkpoint_requested_at: Arc::new(std::sync::Mutex::new(None)),
         state_updates,
         live_profile_updates,
@@ -1611,6 +1621,10 @@ pub fn router_with_socket() -> (Router, AutoTraderSocketApi) {
     let router = Router::new()
         .route("/positions/auto-trader", get(get_status).put(set_enabled))
         .route(
+            "/positions/auto-trader/entry-pause",
+            axum::routing::put(set_entries_paused),
+        )
+        .route(
             "/positions/auto-trader/dated-carry",
             get(get_dated_carry)
                 .put(update_dated_carry)
@@ -1810,6 +1824,26 @@ fn is_permanent_learning_rejection(status: u16) -> bool {
     matches!(status, 400 | 413 | 422)
 }
 
+const MISSED_OPPORTUNITY_CAPACITY_RETRY_BACKOFF_MS: u64 = 60_000;
+
+fn missed_opportunity_capacity_retry_deferred(settings: &Settings, now_ms: u64) -> bool {
+    settings
+        .learning_feedback_stats
+        .get("missed_opportunity")
+        .is_some_and(|stats| {
+            stats
+                .latest_reason
+                .as_deref()
+                .is_some_and(|reason| {
+                    reason.contains("HTTP 503:")
+                        && reason.contains("Learning missed-opportunity queue is full")
+                })
+                && stats.latest_reason_at_ms.is_some_and(|last| {
+                    now_ms.saturating_sub(last) < MISSED_OPPORTUNITY_CAPACITY_RETRY_BACKOFF_MS
+                })
+        })
+}
+
 fn bounded_feedback_reason(reason: String) -> String {
     reason.chars().take(512).collect()
 }
@@ -1845,7 +1879,7 @@ async fn record_feedback_attempt(state: &AutoTraderState, class: &str) {
     stats.attempts = stats.attempts.saturating_add(1);
     stats.last_attempt_at_ms = Some(current_time_ms());
     drop(settings);
-    let _ = request_settings_persist(state);
+    request_feedback_stats_persist_if_due(state);
 }
 
 async fn record_feedback_delivery(
@@ -1860,7 +1894,7 @@ async fn record_feedback_delivery(
         .or_default();
     apply_feedback_delivery_stats(stats, result, current_time_ms());
     drop(settings);
-    let _ = request_settings_persist(state);
+    request_feedback_stats_persist_if_due(state);
 }
 
 async fn record_feedback_terminal_drop(
@@ -1876,7 +1910,36 @@ async fn record_feedback_terminal_drop(
         .or_default();
     apply_feedback_terminal_drop_stats(stats, reason, drop_kind, current_time_ms());
     drop(settings);
-    let _ = request_settings_persist(state);
+    request_feedback_stats_persist_if_due(state);
+}
+
+const LEARNING_FEEDBACK_STATS_PERSIST_INTERVAL: Duration = Duration::from_secs(60);
+
+fn feedback_stats_checkpoint_is_due(
+    last_requested: &mut Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    if last_requested
+        .is_some_and(|last| now.duration_since(last) < LEARNING_FEEDBACK_STATS_PERSIST_INTERVAL)
+    {
+        return false;
+    }
+    *last_requested = Some(now);
+    true
+}
+
+fn request_feedback_stats_persist_if_due(state: &AutoTraderState) {
+    let now = std::time::Instant::now();
+    let due = {
+        let mut last_requested = state
+            .learning_feedback_stats_last_checkpoint_requested_at
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        feedback_stats_checkpoint_is_due(&mut last_requested, now)
+    };
+    if due {
+        let _ = request_settings_persist(state);
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -1972,6 +2035,22 @@ fn feedback_event_id(event: &FeedbackEvent) -> &str {
     }
 }
 
+fn feedback_event_ids_after_committed_startup_snapshot(
+    settings: &Settings,
+    snapshot_committed: bool,
+) -> BTreeSet<String> {
+    if !snapshot_committed {
+        return BTreeSet::new();
+    }
+    settings
+        .feedback_outbox
+        .iter()
+        .map(feedback_event_id)
+        .filter(|event_id| !event_id.is_empty())
+        .map(str::to_owned)
+        .collect()
+}
+
 async fn ensure_feedback_event_durable(
     state: &AutoTraderState,
     event_id: &str,
@@ -1997,6 +2076,56 @@ async fn ensure_feedback_event_durable(
 #[cfg(test)]
 mod durable_feedback_event_tests {
     use super::*;
+
+    #[test]
+    fn capacity_full_missed_feedback_uses_bounded_restart_safe_backoff() {
+        let last_failure = 1_000_000;
+        let mut settings = Settings::default();
+        settings.learning_feedback_stats.insert(
+            "missed_opportunity".to_owned(),
+            LearningFeedbackQueueStats {
+                latest_reason: Some(
+                    "HTTP 503: {\"error\":\"Learning missed-opportunity queue is full\"}"
+                        .to_owned(),
+                ),
+                latest_reason_at_ms: Some(last_failure),
+                ..LearningFeedbackQueueStats::default()
+            },
+        );
+        assert!(missed_opportunity_capacity_retry_deferred(
+            &settings,
+            last_failure + MISSED_OPPORTUNITY_CAPACITY_RETRY_BACKOFF_MS - 1,
+        ));
+        assert!(!missed_opportunity_capacity_retry_deferred(
+            &settings,
+            last_failure + MISSED_OPPORTUNITY_CAPACITY_RETRY_BACKOFF_MS,
+        ));
+
+        settings
+            .learning_feedback_stats
+            .get_mut("missed_opportunity")
+            .unwrap()
+            .latest_reason = Some("HTTP 503: Learning temporarily unavailable".to_owned());
+        assert!(!missed_opportunity_capacity_retry_deferred(
+            &settings,
+            last_failure + 1,
+        ));
+    }
+
+    #[test]
+    fn feedback_diagnostic_checkpoints_are_limited_to_one_per_minute() {
+        let start = std::time::Instant::now();
+        let mut last_requested = None;
+        assert!(feedback_stats_checkpoint_is_due(&mut last_requested, start));
+        assert!(!feedback_stats_checkpoint_is_due(
+            &mut last_requested,
+            start + Duration::from_secs(59)
+        ));
+        assert!(feedback_stats_checkpoint_is_due(
+            &mut last_requested,
+            start + Duration::from_secs(60)
+        ));
+    }
 
     #[tokio::test]
     async fn canonical_feedback_is_committed_once_before_first_delivery() {
@@ -2048,6 +2177,9 @@ mod durable_feedback_event_tests {
                 .unwrap()
         );
         let restored = read_settings_database(&path).unwrap().unwrap();
+        assert!(feedback_event_ids_after_committed_startup_snapshot(&restored, true)
+            .contains("trade:durable-before-send"));
+        assert!(feedback_event_ids_after_committed_startup_snapshot(&restored, false).is_empty());
         let Some(FeedbackEvent::TradeOutcome {
             trade_id,
             opportunity_id,
@@ -2179,7 +2311,16 @@ fn start_learning_feedback_worker(state: &AutoTraderState) {
             if lane == 1 || lane == 3 {
                 let event = {
                     let settings = publisher_state.settings.lock().await;
-                    next_feedback_event(&settings.feedback_outbox, lane == 3).cloned()
+                    if lane == 3
+                        && missed_opportunity_capacity_retry_deferred(
+                            &settings,
+                            current_time_ms(),
+                        )
+                    {
+                        None
+                    } else {
+                        next_feedback_event(&settings.feedback_outbox, lane == 3).cloned()
+                    }
                 };
                 if let Some(event) = event {
                     let event_id = feedback_event_id(&event).to_owned();
@@ -2253,8 +2394,11 @@ fn start_learning_feedback_worker(state: &AutoTraderState) {
                                     &event_id,
                                 );
                                 drop(settings);
+                                request_feedback_stats_persist_if_due(&publisher_state);
                             }
-                            let _ = request_settings_persist(&publisher_state);
+                            if matches!(&event, FeedbackEvent::MissedOpportunityCandidate { .. }) {
+                                let _ = request_settings_persist(&publisher_state);
+                            }
                         }
                         FeedbackDeliveryOutcome::Retained => {
                             // A transient 5xx/queue-full response must not pin
@@ -2269,7 +2413,7 @@ fn start_learning_feedback_worker(state: &AutoTraderState) {
                             );
                             drop(settings);
                             if rotated {
-                                let _ = request_settings_persist(&publisher_state);
+                                request_feedback_stats_persist_if_due(&publisher_state);
                             }
                         }
                     }

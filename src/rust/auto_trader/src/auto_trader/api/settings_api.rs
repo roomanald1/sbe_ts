@@ -65,6 +65,36 @@ async fn set_enabled(
     notify_live_profile_updates(&state);
     Ok(Json(status(&state, &settings)))
 }
+
+async fn set_entries_paused(
+    State(state): State<AutoTraderState>,
+    Json(request): Json<EntryPauseRequest>,
+) -> Result<Json<StatusResponse>, (StatusCode, String)> {
+    if request.paused {
+        state.entries_paused.store(true, Ordering::Release);
+        let mut settings = state.settings.lock().await;
+        settings.entries_paused = true;
+        request_settings_persist(&state)?;
+        drop(settings);
+        persist_settings_snapshot_durable(&state).await?;
+    } else if state.entries_paused.load(Ordering::Acquire) {
+        {
+            let mut settings = state.settings.lock().await;
+            settings.entries_paused = false;
+            request_settings_persist(&state)?;
+        }
+        if let Err(error) = persist_settings_snapshot_durable(&state).await {
+            let mut settings = state.settings.lock().await;
+            settings.entries_paused = true;
+            request_settings_persist(&state)?;
+            return Err(error);
+        }
+        state.entries_paused.store(false, Ordering::Release);
+    }
+    let settings = state.settings.lock().await;
+    Ok(Json(status(&state, &settings)))
+}
+
 async fn update_settings(
     State(state): State<AutoTraderState>,
     Json(request): Json<SettingsRequest>,

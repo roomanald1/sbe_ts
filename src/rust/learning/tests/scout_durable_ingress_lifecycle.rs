@@ -1,23 +1,23 @@
 #![recursion_limit = "256"]
 
 use learning::test_support::start_test_scout_coordinator;
-use serde_json::{Value, json};
+use serde_json::{json, Value};
 use std::{
     collections::{BTreeMap, BTreeSet},
     net::TcpListener,
     path::PathBuf,
     sync::{
-        Arc,
         atomic::{AtomicUsize, Ordering},
+        Arc,
     },
 };
 use strategy::{
+    recover_learning_candidate_batch_for_test, redeliver_learning_candidate_batch_for_test,
+    request_learning_route, request_scout_candidate_batch, request_scout_worker_route,
+    serve_scout_service_routes_for_test, serve_strategy_worker_routes_for_test,
     ScoutCoordinatorRequest, ScoutCoordinatorResponse, ScoutCoordinatorRouteCommand,
     ScoutCoordinatorRouteResult, ScoutWorkerConfig, ScoutWorkerHttpMethod, Strategy,
-    StrategyInsightUpdate, recover_learning_candidate_batch_for_test,
-    redeliver_learning_candidate_batch_for_test, request_learning_route,
-    request_scout_candidate_batch, request_scout_worker_route, serve_scout_service_routes_for_test,
-    serve_strategy_worker_routes_for_test,
+    StrategyInsightUpdate,
 };
 
 #[derive(Clone)]
@@ -421,6 +421,7 @@ fn worker_config(path: PathBuf) -> ScoutWorkerConfig {
         max_persisted_results: 100,
         metrics_listen_addr: "127.0.0.1:0".into(),
         insights_stream_url: "ws://127.0.0.1:1".into(),
+        insights_rpc_url: "ws://127.0.0.1:2".into(),
         learning_stream_url: "ws://127.0.0.1:1".into(),
     }
 }
@@ -441,17 +442,74 @@ async fn launch_learning(
 }
 
 #[tokio::test]
+async fn scout_ingress_uses_configured_learning_snapshot_endpoint() {
+    let _offline_auto_trader_endpoint_override =
+        AutoTraderEndpointOverride::set("ws://127.0.0.1:1");
+    let address = unused_local_address();
+    let learning_url = format!("ws://{address}");
+    let service = launch_learning(&address, &test_path("learning-snapshot-config"), "").await;
+
+    let mut config = worker_config(test_path("strategy-snapshot-config"));
+    config.learning_stream_url = learning_url;
+    let batch = recover_learning_candidate_batch_for_test(config, rev_sfp_test_only_update())
+        .await
+        .expect("Strategy live ingress must use its configured local Learning endpoint");
+    assert_eq!(batch.mode, strategy::ScoutWorkMode::Evaluate);
+    assert_eq!(batch.signals.len(), 5);
+    assert!(batch.signals.iter().all(|signal| {
+        signal["source_insight_event_id"] == "test-only-synthetic:insights-event:rev-sfp-1"
+    }));
+
+    service.abort();
+    let _ = service.await;
+}
+
+#[tokio::test]
 async fn production_rev_sfp_ingress_outbox_and_learning_receipt_survive_restart() {
     let _offline_auto_trader_endpoint_override =
         AutoTraderEndpointOverride::set("ws://127.0.0.1:1");
     let strategy_path = test_path("strategy-outbox");
     let learning_path = test_path("learning-receipt");
-    let batch = recover_learning_candidate_batch_for_test(
-        worker_config(strategy_path.clone()),
-        rev_sfp_test_only_update(),
+    let address = unused_local_address();
+    let learning_url = format!("ws://{address}");
+    let initial_worker_address = unused_local_address();
+    let initial_worker_url = format!("ws://{initial_worker_address}");
+    let mut initial_worker_config = worker_config(test_path("strategy-learning-receipts"));
+    initial_worker_config.listen_addr = initial_worker_address;
+    let initial_worker = tokio::spawn(serve_strategy_worker_routes_for_test(initial_worker_config));
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let worker_endpoints = format!("live-momentum={initial_worker_url}");
+    // Production ingress fetches a Learning snapshot before it can persist its
+    // durable candidate outbox. Start the local coordinator first so this test
+    // exercises the production route without depending on the deliberately
+    // unreachable default endpoint from worker_config().
+    let service = launch_learning(&address, &learning_path, &worker_endpoints).await;
+    let profile_snapshot = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        strategy::request_scout_profile_snapshot_for(
+            &learning_url,
+            vec!["BTC-USDT".into()],
+            vec!["live-momentum".into()],
+        ),
     )
     .await
-    .expect("typed REV-SFP event must traverse production ingress and outbox recovery");
+    .expect("local Learning profile snapshot route must respond promptly")
+    .expect("local Learning profile snapshot route must be reachable");
+    assert!(profile_snapshot
+        .get("profiles")
+        .and_then(Value::as_array)
+        .is_some());
+    let mut config = worker_config(strategy_path.clone());
+    config.learning_stream_url = learning_url.clone();
+    let insight_route_address = unused_local_address();
+    config.insights_stream_url = format!("ws://{insight_route_address}");
+    config.listen_addr = insight_route_address;
+    let insight_routes = tokio::spawn(serve_scout_service_routes_for_test(config.clone()));
+    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+    let batch =
+        recover_learning_candidate_batch_for_test(config.clone(), rev_sfp_test_only_update())
+            .await
+            .expect("typed REV-SFP event must traverse production ingress and outbox recovery");
 
     let source_event_id = "test-only-synthetic:insights-event:rev-sfp-1";
     assert_eq!(batch.mode, strategy::ScoutWorkMode::Evaluate);
@@ -512,12 +570,12 @@ async fn production_rev_sfp_ingress_outbox_and_learning_receipt_survive_restart(
         .iter()
         .find(|signal| signal["structure_attribution"]["catalogue_id"] == "CLASS-RECTANGLE")
         .expect("complete CLASS-RECTANGLE source geometry should become an attributed candidate");
-    let rectangle_parameters_sha256 =
-        class_rectangle_signal["structure_attribution"]["parameters_sha256"]
-            .as_str()
-            .and_then(|hash| hash.strip_prefix("sha256:"))
-            .expect("rectangle parameters must carry the verified canonical hash")
-            .to_owned();
+    let rectangle_parameters_sha256 = class_rectangle_signal["structure_attribution"]
+        ["parameters_sha256"]
+        .as_str()
+        .and_then(|hash| hash.strip_prefix("sha256:"))
+        .expect("rectangle parameters must carry the verified canonical hash")
+        .to_owned();
     for (candidate, catalogue, detector, cluster) in [
         (
             class_double_signal,
@@ -549,7 +607,8 @@ async fn production_rev_sfp_ingress_outbox_and_learning_receipt_survive_restart(
             cluster
         );
         assert_eq!(
-            candidate["structure_attribution"]["context"]["structure_pattern_geometry"]["detector_id"],
+            candidate["structure_attribution"]["context"]["structure_pattern_geometry"]
+                ["detector_id"],
             detector
         );
     }
@@ -566,16 +625,6 @@ async fn production_rev_sfp_ingress_outbox_and_learning_receipt_survive_restart(
         format!("sha256:{rectangle_parameters_sha256}")
     );
 
-    let address = unused_local_address();
-    let learning_url = format!("ws://{address}");
-    let initial_worker_address = unused_local_address();
-    let initial_worker_url = format!("ws://{initial_worker_address}");
-    let mut initial_worker_config = worker_config(test_path("strategy-learning-receipts"));
-    initial_worker_config.listen_addr = initial_worker_address;
-    let initial_worker = tokio::spawn(serve_strategy_worker_routes_for_test(initial_worker_config));
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    let worker_endpoints = format!("live-momentum={initial_worker_url}");
-    let service = launch_learning(&address, &learning_path, &worker_endpoints).await;
     let first = request_scout_candidate_batch(&learning_url, &batch)
         .await
         .expect("real Learning RSocket coordinator should accept durable batch");
@@ -585,12 +634,9 @@ async fn production_rev_sfp_ingress_outbox_and_learning_receipt_survive_restart(
         .await
         .expect("exact retry should use the durable Learning receipt");
     assert_eq!(duplicate, first);
-    redeliver_learning_candidate_batch_for_test(
-        worker_config(strategy_path.clone()),
-        &learning_url,
-    )
-    .await
-    .expect("reopened Strategy outbox must replay receipt and durably ACK the exact payload");
+    redeliver_learning_candidate_batch_for_test(config.clone(), &learning_url)
+        .await
+        .expect("reopened Strategy outbox must replay receipt and durably ACK the exact payload");
     service.abort();
     let _ = service.await;
 
@@ -609,6 +655,8 @@ async fn production_rev_sfp_ingress_outbox_and_learning_receipt_survive_restart(
     );
     restarted_service.abort();
     let _ = restarted_service.await;
+    insight_routes.abort();
+    let _ = insight_routes.await;
     initial_worker.abort();
     let _ = initial_worker.await;
 
@@ -1378,22 +1426,20 @@ async fn production_rev_sfp_ingress_outbox_and_learning_receipt_survive_restart(
         rectangle_plan.body["selected_groups"][0],
         class_rectangle_signal["structure_attribution"]["opportunity_cluster_id"]
     );
-    assert!(
-        rectangle_plan.body["audits"]
-            .as_array()
-            .is_some_and(|audits| {
-                [
-                    rectangle_baseline_decision_id,
-                    rectangle_candidate_decision_id,
-                ]
-                .iter()
-                .all(|decision_id| {
-                    audits
-                        .iter()
-                        .any(|audit| audit["decision_id"] == *decision_id)
-                })
+    assert!(rectangle_plan.body["audits"]
+        .as_array()
+        .is_some_and(|audits| {
+            [
+                rectangle_baseline_decision_id,
+                rectangle_candidate_decision_id,
+            ]
+            .iter()
+            .all(|decision_id| {
+                audits
+                    .iter()
+                    .any(|audit| audit["decision_id"] == *decision_id)
             })
-    );
+        }));
     for (id, role, pnl) in [
         (rectangle_baseline_decision_id, "baseline", 0.1),
         (rectangle_candidate_decision_id, "variant", -0.1),
@@ -1441,36 +1487,34 @@ async fn production_rev_sfp_ingress_outbox_and_learning_receipt_survive_restart(
     .expect("Learning must route the outcome census to the actual Scout service handler");
     assert_eq!(outcome_census.status, 200);
     assert_eq!(outcome_census.body["coverage"]["complete"], true);
-    assert!(
-        outcome_census.body["outcomes"]
-            .as_array()
-            .is_some_and(|outcomes| {
-                [baseline_decision_id, candidate_decision_id]
-                    .iter()
-                    .all(|decision_id| {
-                        outcomes
-                            .iter()
-                            .any(|outcome| outcome["decision_id"] == *decision_id)
-                    })
-                    && [hs_baseline_decision_id, hs_candidate_decision_id]
+    assert!(outcome_census.body["outcomes"]
+        .as_array()
+        .is_some_and(|outcomes| {
+            [baseline_decision_id, candidate_decision_id]
+                .iter()
+                .all(|decision_id| {
+                    outcomes
                         .iter()
-                        .all(|decision_id| {
-                            outcomes
-                                .iter()
-                                .any(|outcome| outcome["decision_id"] == *decision_id)
-                        })
-                    && [
-                        rectangle_baseline_decision_id,
-                        rectangle_candidate_decision_id,
-                    ]
+                        .any(|outcome| outcome["decision_id"] == *decision_id)
+                })
+                && [hs_baseline_decision_id, hs_candidate_decision_id]
                     .iter()
                     .all(|decision_id| {
                         outcomes
                             .iter()
                             .any(|outcome| outcome["decision_id"] == *decision_id)
                     })
-            })
-    );
+                && [
+                    rectangle_baseline_decision_id,
+                    rectangle_candidate_decision_id,
+                ]
+                .iter()
+                .all(|decision_id| {
+                    outcomes
+                        .iter()
+                        .any(|outcome| outcome["decision_id"] == *decision_id)
+                })
+        }));
     let durable_baseline = outcome_census.body["outcomes"]
         .as_array()
         .unwrap()
@@ -1495,26 +1539,24 @@ async fn production_rev_sfp_ingress_outbox_and_learning_receipt_survive_restart(
     .expect("Learning must route instance census to the actual Scout service handler");
     assert_eq!(instance_census.status, 200);
     assert_eq!(instance_census.body["coverage"]["complete"], true);
-    assert!(
-        instance_census.body["instances"]
-            .as_array()
-            .is_some_and(|instances| {
-                [
-                    baseline_decision_id,
-                    candidate_decision_id,
-                    hs_baseline_decision_id,
-                    hs_candidate_decision_id,
-                    rectangle_baseline_decision_id,
-                    rectangle_candidate_decision_id,
-                ]
-                .iter()
-                .all(|decision_id| {
-                    instances
-                        .iter()
-                        .any(|instance| instance["decision_id"] == *decision_id)
-                })
+    assert!(instance_census.body["instances"]
+        .as_array()
+        .is_some_and(|instances| {
+            [
+                baseline_decision_id,
+                candidate_decision_id,
+                hs_baseline_decision_id,
+                hs_candidate_decision_id,
+                rectangle_baseline_decision_id,
+                rectangle_candidate_decision_id,
+            ]
+            .iter()
+            .all(|decision_id| {
+                instances
+                    .iter()
+                    .any(|instance| instance["decision_id"] == *decision_id)
             })
-    );
+        }));
 
     // Restart the actual Strategy Scout service against the same SQLite file
     // before Learning consumes its source evidence. This proves that both

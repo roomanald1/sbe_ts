@@ -133,6 +133,7 @@ mod strategy_cleanup_integration_tests {
             latest_worker_diagnostics: Arc::new(Mutex::new(BTreeMap::new())),
             seen_worker_decision_events: Arc::new(Mutex::new(BTreeMap::new())),
             enabled: Arc::new(AtomicBool::new(true)),
+            entries_paused: Arc::new(AtomicBool::new(settings.entries_paused)),
             settings: Arc::new(Mutex::new(settings)),
             activity_snapshot: Arc::new(Mutex::new(None)),
             activity_snapshot_generated_at_ms: Arc::new(AtomicU64::new(0)),
@@ -148,6 +149,9 @@ mod strategy_cleanup_integration_tests {
             settings_persist_notify: Arc::new(Notify::new()),
             settings_persist_write_lock: Arc::new(Mutex::new(())),
             entry_diagnostic_history_last_checkpoint_requested_at: Arc::new(std::sync::Mutex::new(
+                None,
+            )),
+            learning_feedback_stats_last_checkpoint_requested_at: Arc::new(std::sync::Mutex::new(
                 None,
             )),
             settings_persist_revision: Arc::new(AtomicU64::new(0)),

@@ -50,6 +50,7 @@ const allowedRoutes = {
     "/positions/auto-trader/trade-price-path"
   ],
   "insights": [
+    "/internal/strategy-snapshot-history",
     "/signals/auto-trader-decision-quality",
     "/signals/auto-trader-execution-quality",
     "/signals/auto-trader-audit",
@@ -129,7 +130,7 @@ async function main() {
               (service === 'autotrader' && routePath === '/positions/auto-trader/trade-price-path') ||
               (service === 'autotrader' && routePath === '/positions/auto-trader/dated-carry/path') ||
               (service === 'positions' && ['/positions/trades', '/positions/portfolio-evidence/intervals', '/positions/operational'].includes(routePath)) ||
-              (service === 'insights' && ['/signals/auto-trader-audit', '/signals/auto-trader-funnel-details'].includes(routePath)) ||
+              (service === 'insights' && ['/internal/strategy-snapshot-history', '/signals/auto-trader-audit', '/signals/auto-trader-funnel-details'].includes(routePath)) ||
               (service === 'paper_exchange' && ['/internal/financial/evidence', '/internal/financial/fee-schedules', '/internal/financial/settled-executions', '/internal/market-mark', '/internal/market-mark-evidence', '/internal/orders/match/ledger'].includes(routePath))) ||
             input.params === null || typeof input.params !== 'object' ||
             Array.isArray(input.params)) {
@@ -139,7 +140,9 @@ async function main() {
             'symbol', 'symbols', 'execution_ids', 'source', 'at_utc_ms', 'since_ms', 'before_ms', 'limit', 'offset', 'after_cursor', 'after_ms',
             'through_cursor', 'through_epoch'
         ]);
-        const routeParams = service === 'learning'
+        const routeParams = service === 'insights' && routePath === '/internal/strategy-snapshot-history'
+            ? new Set(['symbol', 'fromMs', 'throughMs', 'limit', 'newestFirst'])
+            : service === 'learning'
             ? routePath === '/evidence-requests'
                 ? new Set(['symbol', 'strategy', 'profile_id'])
                 : new Set(['window', 'group_by', 'detail_source', 'page', 'page_size'])
@@ -157,7 +160,7 @@ async function main() {
             ? routePath === '/internal/market-mark'
                 ? new Set(['symbol'])
                 : routePath === '/internal/market-mark-evidence'
-                    ? new Set(['symbol', 'after_cursor', 'limit'])
+                    ? new Set(['symbol', 'after_cursor', 'limit', 'source_epoch', 'source_cursor', 'source_record_id'])
                 : routePath === '/internal/orders/match/ledger'
                     ? new Set(['after_cursor', 'limit'])
                 : routePath === '/internal/financial/fee-schedules'
@@ -241,6 +244,10 @@ async function main() {
                 if (typeof value !== 'string' || !/^[a-z0-9_]{1,64}$/.test(value)) {
                     throw new Error('Invalid AutoTrader funnel reason code');
                 }
+            } else if (service === 'insights' && routePath === '/internal/strategy-snapshot-history' && key === 'newestFirst') {
+                if (typeof value !== 'boolean') {
+                    throw new Error('Invalid strategy snapshot newestFirst flag');
+                }
             } else if (service === 'insights' && routePath === '/signals/auto-trader-funnel-details' && ['symbol_unavailable', 'strategy_unavailable'].includes(key)) {
                 if (typeof value !== 'boolean') {
                     throw new Error(`Invalid ${key} flag`);
@@ -256,6 +263,14 @@ async function main() {
             } else if (key === 'through_epoch') {
                 if (typeof value !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(value)) {
                     throw new Error('Invalid paper_exchange financial evidence epoch');
+                }
+            } else if (service === 'paper_exchange' && routePath === '/internal/market-mark-evidence' && key === 'source_epoch') {
+                if (typeof value !== 'string' || !/^[A-Za-z0-9._:-]{1,128}$/.test(value)) {
+                    throw new Error('Invalid paper_exchange market mark source epoch');
+                }
+            } else if (service === 'paper_exchange' && routePath === '/internal/market-mark-evidence' && key === 'source_record_id') {
+                if (typeof value !== 'string' || value.length < 1 || value.length > 512 || /[\u0000-\u001f\u007f]/.test(value)) {
+                    throw new Error('Invalid paper_exchange market mark source record ID');
                 }
             } else if (service === 'learning' && routePath === '/decision-funnel' && key === 'window') {
                 if (!['latest', '1h', '24h', '7d'].includes(value)) {
@@ -273,7 +288,8 @@ async function main() {
                 if (!Number.isSafeInteger(value) || value < 0) {
                     throw new Error(`Invalid positions.trades ${key}`);
                 }
-                const routeLimit = service === 'paper_exchange' && routePath === '/internal/orders/match/ledger' ? 500 :
+                const routeLimit = service === 'insights' && routePath === '/internal/strategy-snapshot-history' ? 512 :
+                    service === 'paper_exchange' && routePath === '/internal/orders/match/ledger' ? 500 :
                     service === 'autotrader' && routePath === '/positions/auto-trader/dated-carry/path' ? 500 :
                     service === 'insights' && routePath === '/signals/auto-trader-audit' ? 10000 :
                     service === 'insights' && routePath === '/signals/auto-trader-funnel-details' ? 64 : 1000;
@@ -297,6 +313,17 @@ async function main() {
         }
         if (service === 'insights' && routePath === '/signals/auto-trader-funnel-details' && !['1h', '24h', '7d'].includes(input.params.window)) {
             throw new Error('A bounded AutoTrader funnel window is required');
+        }
+        if (service === 'insights' && routePath === '/internal/strategy-snapshot-history') {
+            const { fromMs, throughMs } = input.params;
+            if (!Number.isSafeInteger(fromMs) || !Number.isSafeInteger(throughMs) ||
+                fromMs < Date.now() - 86400000 || throughMs > Date.now() ||
+                throughMs < fromMs || throughMs - fromMs > 3600000) {
+                throw new Error('Strategy snapshot history must be a valid window of at most one hour within the last 24 hours');
+            }
+            if (input.params.newestFirst !== true) {
+                throw new Error('Strategy snapshot history must be requested newest-first');
+            }
         }
     }
 

@@ -1,6 +1,7 @@
 #[derive(Serialize)]
 struct StatusResponse {
     enabled: bool,
+    entries_paused: bool,
     audit_healthy: bool,
     audit_failure_latched: bool,
     decision_audit_queue_depth: usize,
@@ -329,6 +330,10 @@ struct StrategyProfileReset {
 #[derive(Clone, Deserialize)]
 struct EnabledRequest {
     enabled: bool,
+}
+#[derive(Deserialize)]
+struct EntryPauseRequest {
+    paused: bool,
 }
 #[derive(Clone, Serialize)]
 struct DecisionParameter {

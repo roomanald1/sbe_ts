@@ -1,6 +1,79 @@
 const STRUCTURE_MODEL_CHECKPOINT_VERSION: u16 = 2;
 const STRUCTURE_MODEL_CHECKPOINT_EVERY_CLOSED_BARS: u64 = 64;
-const MAX_STRUCTURE_MODEL_CHECKPOINT_BYTES: usize = 256 * 1024;
+const MAX_STRUCTURE_MODEL_RAW_BYTES: usize = 32 * 1024 * 1024;
+// DEFLATE's conservative compressBound expansion plus gzip framing (12 bytes beyond
+// zlib framing), matching the raw-model bound in MarketStructureModel::checkpoint_bytes.
+const MAX_STRUCTURE_MODEL_CHECKPOINT_BYTES: usize = MAX_STRUCTURE_MODEL_RAW_BYTES
+    + (MAX_STRUCTURE_MODEL_RAW_BYTES >> 12)
+    + (MAX_STRUCTURE_MODEL_RAW_BYTES >> 14)
+    + (MAX_STRUCTURE_MODEL_RAW_BYTES >> 25)
+    + 25;
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum StructureModelCheckpointUnavailable {
+    MissingEpoch,
+    MissingCursor,
+    ZeroCursor,
+    NotPeriodicBoundary,
+    MissingClosedBarTimestamp,
+    InvalidOrUnserializableModelState,
+    CompressionFailed,
+    InvalidEnvelope {
+        reason: &'static str,
+        compressed_bytes: usize,
+    },
+}
+
+impl StructureModelCheckpointUnavailable {
+    fn reason(&self) -> &'static str {
+        match self {
+            Self::MissingEpoch => "missing_epoch",
+            Self::MissingCursor => "missing_cursor",
+            Self::ZeroCursor => "zero_cursor",
+            Self::NotPeriodicBoundary => "not_periodic_boundary",
+            Self::MissingClosedBarTimestamp => "missing_closed_bar_timestamp",
+            Self::InvalidOrUnserializableModelState => "invalid_or_unserializable_model_state",
+            Self::CompressionFailed => "compression_failed",
+            Self::InvalidEnvelope { reason, .. } => reason,
+        }
+    }
+
+    fn compressed_bytes(&self) -> Option<usize> {
+        match self {
+            Self::InvalidEnvelope {
+                compressed_bytes, ..
+            } => Some(*compressed_bytes),
+            _ => None,
+        }
+    }
+}
+
+fn report_structure_model_checkpoint_unavailable(
+    symbol: &str,
+    epoch: Option<u64>,
+    cursor: Option<u64>,
+    reason: &'static str,
+    compressed_bytes: Option<usize>,
+) {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static REJECTIONS: AtomicU64 = AtomicU64::new(0);
+    let count = REJECTIONS.fetch_add(1, Ordering::Relaxed) + 1;
+    // Checkpoint failures are fail-closed, but diagnostics remain bounded if many symbols
+    // reach the same invalid model boundary concurrently.
+    if count <= 32 || count % 10_000 == 0 {
+        crate::service_log!(
+            "ERROR",
+            "Structure model checkpoint unavailable: reason={} symbol={} epoch={:?} cursor={:?} compressed_bytes={:?} bounded_rejection_count={}",
+            reason,
+            symbol,
+            epoch,
+            cursor,
+            compressed_bytes,
+            count
+        );
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct StructureModelCheckpoint {
@@ -56,27 +129,44 @@ fn structure_model_checkpoint_digest(
 
 impl StructureModelCheckpoint {
     fn is_valid(&self) -> bool {
-        self.version == STRUCTURE_MODEL_CHECKPOINT_VERSION
-            && !self.symbol.trim().is_empty()
-            && self.symbol.len() <= 32
-            && self.symbol.is_ascii()
-            && self.closed_bar_epoch > 0
-            && self.closed_bar_cursor > 0
-            && self.closed_bar_epoch <= i64::MAX as u64
-            && self.closed_bar_cursor <= i64::MAX as u64
-            && self.close_time_ms <= i64::MAX as u64
-            && self.close_time_ms > 0
-            && !self.model_bytes.is_empty()
-            && self.model_bytes.len() <= MAX_STRUCTURE_MODEL_CHECKPOINT_BYTES
-            && self.sha256
-                == structure_model_checkpoint_digest(
-                    self.version,
-                    &self.symbol,
-                    self.closed_bar_epoch,
-                    self.closed_bar_cursor,
-                    self.close_time_ms,
-                    &self.model_bytes,
-                )
+        self.invalid_reason().is_none()
+    }
+
+    fn invalid_reason(&self) -> Option<&'static str> {
+        if self.version != STRUCTURE_MODEL_CHECKPOINT_VERSION {
+            return Some("invalid_checkpoint_version");
+        }
+        if self.symbol.trim().is_empty() || self.symbol.len() > 32 || !self.symbol.is_ascii() {
+            return Some("invalid_checkpoint_symbol");
+        }
+        if self.closed_bar_epoch == 0 || self.closed_bar_epoch > i64::MAX as u64 {
+            return Some("invalid_checkpoint_epoch");
+        }
+        if self.closed_bar_cursor == 0 || self.closed_bar_cursor > i64::MAX as u64 {
+            return Some("invalid_checkpoint_cursor");
+        }
+        if self.close_time_ms == 0 || self.close_time_ms > i64::MAX as u64 {
+            return Some("invalid_checkpoint_close_time");
+        }
+        if self.model_bytes.is_empty() {
+            return Some("empty_compressed_model");
+        }
+        if self.model_bytes.len() > MAX_STRUCTURE_MODEL_CHECKPOINT_BYTES {
+            return Some("compressed_model_exceeds_derived_gzip_bound");
+        }
+        if self.sha256
+            != structure_model_checkpoint_digest(
+                self.version,
+                &self.symbol,
+                self.closed_bar_epoch,
+                self.closed_bar_cursor,
+                self.close_time_ms,
+                &self.model_bytes,
+            )
+        {
+            return Some("checkpoint_digest_mismatch");
+        }
+        None
     }
 
     fn model(&self) -> Option<crate::market_structure::MarketStructureModel> {
@@ -86,10 +176,10 @@ impl StructureModelCheckpoint {
         let decoder = MultiGzDecoder::new(self.model_bytes.as_slice());
         let mut raw = Vec::new();
         decoder
-            .take(32 * 1024 * 1024 + 1)
+            .take(MAX_STRUCTURE_MODEL_RAW_BYTES as u64 + 1)
             .read_to_end(&mut raw)
             .ok()?;
-        (raw.len() <= 32 * 1024 * 1024)
+        (raw.len() <= MAX_STRUCTURE_MODEL_RAW_BYTES)
             .then(|| crate::market_structure::MarketStructureModel::from_checkpoint_bytes(&raw))
             .flatten()
     }
@@ -149,16 +239,59 @@ impl SignalEngine {
     }
 
     pub fn structure_model_checkpoint(&self, symbol: &str) -> Option<StructureModelCheckpoint> {
-        let cursor = self.structure_closed_bar_cursor?;
-        let epoch = self.structure_closed_bar_epoch?;
-        if cursor == 0 || cursor % STRUCTURE_MODEL_CHECKPOINT_EVERY_CLOSED_BARS != 0 {
-            return None;
+        match self.structure_model_checkpoint_with_reason(symbol) {
+            Ok(checkpoint) => Some(checkpoint),
+            Err(reason) => {
+                let cursor = self.structure_closed_bar_cursor;
+                let periodic_boundary = cursor.is_some_and(|cursor| {
+                    cursor > 0 && cursor % STRUCTURE_MODEL_CHECKPOINT_EVERY_CLOSED_BARS == 0
+                });
+                if periodic_boundary {
+                    report_structure_model_checkpoint_unavailable(
+                        symbol,
+                        self.structure_closed_bar_epoch,
+                        cursor,
+                        reason.reason(),
+                        reason.compressed_bytes(),
+                    );
+                }
+                None
+            }
         }
-        let close_time_ms = self.structure_model.status().last_closed_at_ms?;
-        let raw_model = self.structure_model.checkpoint_bytes()?;
+    }
+
+    fn structure_model_checkpoint_with_reason(
+        &self,
+        symbol: &str,
+    ) -> std::result::Result<StructureModelCheckpoint, StructureModelCheckpointUnavailable> {
+        let epoch = self
+            .structure_closed_bar_epoch
+            .ok_or(StructureModelCheckpointUnavailable::MissingEpoch)?;
+        let cursor = self
+            .structure_closed_bar_cursor
+            .ok_or(StructureModelCheckpointUnavailable::MissingCursor)?;
+        if cursor == 0 {
+            return Err(StructureModelCheckpointUnavailable::ZeroCursor);
+        }
+        if cursor % STRUCTURE_MODEL_CHECKPOINT_EVERY_CLOSED_BARS != 0 {
+            return Err(StructureModelCheckpointUnavailable::NotPeriodicBoundary);
+        }
+        let close_time_ms = self
+            .structure_model
+            .status()
+            .last_closed_at_ms
+            .ok_or(StructureModelCheckpointUnavailable::MissingClosedBarTimestamp)?;
+        let raw_model = self
+            .structure_model
+            .checkpoint_bytes()
+            .ok_or(StructureModelCheckpointUnavailable::InvalidOrUnserializableModelState)?;
         let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-        encoder.write_all(&raw_model).ok()?;
-        let model_bytes = encoder.finish().ok()?;
+        encoder
+            .write_all(&raw_model)
+            .map_err(|_| StructureModelCheckpointUnavailable::CompressionFailed)?;
+        let model_bytes = encoder
+            .finish()
+            .map_err(|_| StructureModelCheckpointUnavailable::CompressionFailed)?;
         let checkpoint = StructureModelCheckpoint {
             version: STRUCTURE_MODEL_CHECKPOINT_VERSION,
             symbol: symbol.to_owned(),
@@ -175,7 +308,13 @@ impl SignalEngine {
             ),
             model_bytes,
         };
-        checkpoint.is_valid().then_some(checkpoint)
+        if let Some(reason) = checkpoint.invalid_reason() {
+            return Err(StructureModelCheckpointUnavailable::InvalidEnvelope {
+                reason,
+                compressed_bytes: checkpoint.model_bytes.len(),
+            });
+        }
+        Ok(checkpoint)
     }
 
     /// Restore exact model state, replaying at most 63 durable closed bars before restoring
@@ -197,6 +336,19 @@ impl SignalEngine {
         };
         let (target_epoch, target_cursor) =
             match (identity.closed_bar_epoch, identity.closed_bar_cursor) {
+                (Some(0), Some(0)) if is_structure_checkpoint_invalidation_sentinel(&identity) => {
+                    self.structure_model = crate::market_structure::MarketStructureModel::new(
+                        crate::market_structure::Config::default(),
+                    );
+                    self.restore_structure_identity_checkpoint(symbol, None);
+                    self.structure_identity_watermark = identity.watermark;
+                    self.structure_input_availability =
+                        Some(crate::market_structure::Availability::OutOfOrder);
+                    self.structure_clean_bars_since_reset = 0;
+                    self.structure_reset_generation =
+                        self.structure_reset_generation.saturating_add(1);
+                    return checkpoint.candles.is_empty() && checkpoint.model.is_none();
+                }
                 (Some(epoch), Some(cursor)) if epoch > 0 && cursor > 0 => (epoch, cursor),
                 (None, None) => {
                     self.structure_model = crate::market_structure::MarketStructureModel::new(
@@ -484,5 +636,102 @@ mod signal_checkpoint_tests {
             None,
             "a missing replay event must leave the identity cursor unknown"
         );
+    }
+
+    #[test]
+    fn production_model_checkpoint_remains_available_through_cursor_320() {
+        let symbol = "BTC-USDT";
+        let mut engine = SignalEngine::default();
+        engine.restore_structure_identity_checkpoint(symbol, None);
+        let mut candle_tail = Vec::new();
+        let mut model_checkpoint = None;
+        for index in 0..=320 {
+            send_bar(
+                &mut engine,
+                symbol,
+                index,
+                &mut candle_tail,
+                &mut model_checkpoint,
+            );
+            if engine
+                .structure_closed_bar_cursor
+                .is_some_and(|cursor| cursor > 0 && cursor % 64 == 0)
+            {
+                assert_eq!(
+                    model_checkpoint
+                        .as_ref()
+                        .map(|checkpoint| checkpoint.closed_bar_cursor),
+                    engine.structure_closed_bar_cursor,
+                    "every 64-bar production boundary needs a durable restart snapshot"
+                );
+            }
+        }
+        let checkpoint = model_checkpoint.expect("cursor 320 full model snapshot");
+        assert_eq!(checkpoint.closed_bar_cursor, 320);
+        assert!(checkpoint.model_bytes.len() <= MAX_STRUCTURE_MODEL_CHECKPOINT_BYTES);
+    }
+
+    #[test]
+    fn missing_model_boundary_reports_the_specific_unavailable_reason() {
+        let mut engine = SignalEngine::default();
+        engine.structure_closed_bar_epoch = Some(64);
+        engine.structure_closed_bar_cursor = Some(64);
+
+        assert_eq!(
+            engine.structure_model_checkpoint_with_reason("BTC-USDT"),
+            Err(StructureModelCheckpointUnavailable::MissingClosedBarTimestamp),
+            "the required 64-bar snapshot must not be represented as an absent optional model"
+        );
+    }
+
+    #[test]
+    fn compressed_model_cap_accepts_exact_bound_and_rejects_over_cap() {
+        let mut model_bytes = vec![0; MAX_STRUCTURE_MODEL_CHECKPOINT_BYTES];
+        let mut checkpoint = StructureModelCheckpoint {
+            version: STRUCTURE_MODEL_CHECKPOINT_VERSION,
+            symbol: "BTC-USDT".into(),
+            closed_bar_epoch: 64,
+            closed_bar_cursor: 64,
+            close_time_ms: 59_999,
+            sha256: structure_model_checkpoint_digest(
+                STRUCTURE_MODEL_CHECKPOINT_VERSION,
+                "BTC-USDT",
+                64,
+                64,
+                59_999,
+                &model_bytes,
+            ),
+            model_bytes,
+        };
+
+        assert_eq!(
+            checkpoint.invalid_reason(),
+            None,
+            "the full derived gzip bound must remain an accepted durable payload"
+        );
+        assert!(checkpoint.is_valid());
+
+        checkpoint.model_bytes.push(0);
+        checkpoint.sha256 = structure_model_checkpoint_digest(
+            checkpoint.version,
+            &checkpoint.symbol,
+            checkpoint.closed_bar_epoch,
+            checkpoint.closed_bar_cursor,
+            checkpoint.close_time_ms,
+            &checkpoint.model_bytes,
+        );
+        assert_eq!(
+            checkpoint.invalid_reason(),
+            Some("compressed_model_exceeds_derived_gzip_bound")
+        );
+        let unavailable = StructureModelCheckpointUnavailable::InvalidEnvelope {
+            reason: checkpoint.invalid_reason().unwrap(),
+            compressed_bytes: checkpoint.model_bytes.len(),
+        };
+        assert_eq!(
+            unavailable.compressed_bytes(),
+            Some(MAX_STRUCTURE_MODEL_CHECKPOINT_BYTES + 1)
+        );
+        assert!(!checkpoint.is_valid());
     }
 }

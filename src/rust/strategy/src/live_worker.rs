@@ -1,5 +1,5 @@
-use anyhow::{bail, Context};
-use futures_util::{stream, Stream, StreamExt};
+use anyhow::{Context, bail};
+use futures_util::{Stream, StreamExt, stream};
 use rsocket_rust::{prelude::*, utils::EchoRSocket};
 use rsocket_rust_transport_websocket::{WebsocketClientTransport, WebsocketServerTransport};
 use std::{
@@ -14,11 +14,11 @@ use tokio::{
     task::JoinSet,
 };
 
-use crate::worker_metrics::{serve_metrics, WorkerMetrics};
+use crate::worker_metrics::{WorkerMetrics, serve_metrics};
 use crate::{
-    LiveEvaluationError, LiveEvaluationErrorCode, LiveEvaluationInput, LiveEvaluationRequest,
-    LiveEvaluationResponse, LiveStrategyDecision, Strategy, StrategyDecision, StrategyInput,
-    LIVE_EVALUATION_CONTRACT_VERSION,
+    LIVE_EVALUATION_CONTRACT_VERSION, LiveEvaluationError, LiveEvaluationErrorCode,
+    LiveEvaluationInput, LiveEvaluationRequest, LiveEvaluationResponse, LiveStrategyDecision,
+    Strategy, StrategyDecision, StrategyInput,
 };
 
 fn live_worker_now_ms() -> u64 {
@@ -2731,9 +2731,7 @@ mod tests {
         )
         .await
         .unwrap_err();
-        assert!(
-            format!("{timed_out:#}").contains("Insights strategy stream connection timed out")
-        );
+        assert!(format!("{timed_out:#}").contains("Insights strategy stream connection timed out"));
 
         let recovered =
             bounded_insights_stream_connect("Insights strategy stream", timeout, async {
@@ -3050,8 +3048,7 @@ mod tests {
         assert_eq!(reports.len(), 1, "only one profile should be evaluated");
         assert_eq!(reports[0].profile_id, selected_profile_id);
         assert_eq!(
-            reports[0].signal.strategy_decision.as_ref().unwrap()
-                ["live_worker_episode_reset_generation"],
+            reports[0].signal.strategy_decision.as_ref().unwrap()["live_worker_episode_reset_generation"],
             7
         );
         let expected_identity = crate::LiveStrategyEventIdentity::for_thesis_with_reset_generation(
@@ -3606,9 +3603,9 @@ mod tests {
         );
         let wire = serde_json::to_vec(&bound_signal).unwrap();
         let decoded: crate::StrategyMarketSignal = serde_json::from_slice(&wire).unwrap();
-        let envelope = decoded.strategy_decision.as_ref().unwrap()
-            ["live_worker_structure_policy_binding"]
-            .clone();
+        let envelope =
+            decoded.strategy_decision.as_ref().unwrap()["live_worker_structure_policy_binding"]
+                .clone();
         assert_eq!(envelope["schema_version"], 1);
         assert_eq!(envelope["status"], "bound");
         assert_eq!(
@@ -3631,9 +3628,9 @@ mod tests {
             &profile,
             None,
         );
-        let unbound = unbound_signal.strategy_decision.unwrap()
-            ["live_worker_structure_policy_binding"]
-            .clone();
+        let unbound =
+            unbound_signal.strategy_decision.unwrap()["live_worker_structure_policy_binding"]
+                .clone();
         assert_eq!(unbound["schema_version"], 1);
         assert_eq!(unbound["status"], "unbound");
         assert!(unbound["policy_reference"].is_null());
@@ -3709,30 +3706,32 @@ mod tests {
         *structure_policy_opportunity = Some(binding.1.clone());
         let wire = serde_json::to_vec(&req).unwrap();
         let decoded: LiveEvaluationRequest = serde_json::from_slice(&wire).unwrap();
-        assert!(live_structure_policy_request_input(
-            std::slice::from_ref(&policy),
-            &decoded.profile,
-            decoded.strategy,
-            match &decoded.input {
-                LiveEvaluationInput::Entry { signal, .. } => signal,
-                _ => unreachable!(),
-            },
-            match &decoded.input {
-                LiveEvaluationInput::Entry {
-                    structure_policy_reference,
-                    ..
-                } => structure_policy_reference.as_ref(),
-                _ => unreachable!(),
-            },
-            match &decoded.input {
-                LiveEvaluationInput::Entry {
-                    structure_policy_opportunity,
-                    ..
-                } => structure_policy_opportunity.as_ref(),
-                _ => unreachable!(),
-            },
-        )
-        .is_ok());
+        assert!(
+            live_structure_policy_request_input(
+                std::slice::from_ref(&policy),
+                &decoded.profile,
+                decoded.strategy,
+                match &decoded.input {
+                    LiveEvaluationInput::Entry { signal, .. } => signal,
+                    _ => unreachable!(),
+                },
+                match &decoded.input {
+                    LiveEvaluationInput::Entry {
+                        structure_policy_reference,
+                        ..
+                    } => structure_policy_reference.as_ref(),
+                    _ => unreachable!(),
+                },
+                match &decoded.input {
+                    LiveEvaluationInput::Entry {
+                        structure_policy_opportunity,
+                        ..
+                    } => structure_policy_opportunity.as_ref(),
+                    _ => unreachable!(),
+                },
+            )
+            .is_ok()
+        );
         let with_policy = evaluate_request(&decoded, Strategy::LiveMomentum, &[policy.clone()])
             .expect("validated reference is accepted");
         let profile_set = crate::LiveStrategyProfileSet {
@@ -3765,13 +3764,15 @@ mod tests {
         stale.as_of_ms = signal
             .timestamp
             .saturating_sub(LIVE_STRUCTURE_POLICY_MAX_AGE_MS + 1);
-        assert!(live_structure_policy_binding(
-            &[stale.clone()],
-            &decoded.profile,
-            decoded.strategy,
-            &signal,
-        )
-        .is_none());
+        assert!(
+            live_structure_policy_binding(
+                &[stale.clone()],
+                &decoded.profile,
+                decoded.strategy,
+                &signal,
+            )
+            .is_none()
+        );
         assert_eq!(
             evaluate_request(&decoded, Strategy::LiveMomentum, &[stale])
                 .unwrap_err()
@@ -3781,40 +3782,48 @@ mod tests {
 
         let mut synthetic = policy.clone();
         synthetic.synthetic_evidence = true;
-        assert!(live_structure_policy_binding(
-            &[synthetic],
-            &decoded.profile,
-            decoded.strategy,
-            &signal,
-        )
-        .is_none());
+        assert!(
+            live_structure_policy_binding(
+                &[synthetic],
+                &decoded.profile,
+                decoded.strategy,
+                &signal,
+            )
+            .is_none()
+        );
         let mut test_only = policy.clone();
         test_only.test_only_token = Some("isolated-test-capability".into());
-        assert!(live_structure_policy_binding(
-            &[test_only],
-            &decoded.profile,
-            decoded.strategy,
-            &signal,
-        )
-        .is_none());
+        assert!(
+            live_structure_policy_binding(
+                &[test_only],
+                &decoded.profile,
+                decoded.strategy,
+                &signal,
+            )
+            .is_none()
+        );
         let mut wrong_profile = policy.clone();
         wrong_profile.profile_version += 1;
-        assert!(live_structure_policy_binding(
-            &[wrong_profile],
-            &decoded.profile,
-            decoded.strategy,
-            &signal,
-        )
-        .is_none());
+        assert!(
+            live_structure_policy_binding(
+                &[wrong_profile],
+                &decoded.profile,
+                decoded.strategy,
+                &signal,
+            )
+            .is_none()
+        );
         let mut wrong_detector = policy.clone();
         wrong_detector.identity.detector_id = "REV-UNSUPPORTED:v1".into();
-        assert!(live_structure_policy_binding(
-            &[wrong_detector],
-            &decoded.profile,
-            decoded.strategy,
-            &signal,
-        )
-        .is_none());
+        assert!(
+            live_structure_policy_binding(
+                &[wrong_detector],
+                &decoded.profile,
+                decoded.strategy,
+                &signal,
+            )
+            .is_none()
+        );
 
         let mut horizon_scoped = policy.clone();
         horizon_scoped.horizon_seconds = Some(60);

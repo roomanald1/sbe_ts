@@ -10,7 +10,7 @@ const POST_EXIT_INITIAL_CHECKPOINTS_MS: [u64; 4] = [100, 500, 1_000, 5_000];
 const POST_EXIT_SCHEDULER_POLL_MS: u64 = 50;
 const POST_EXIT_DEFER_RETRY_MS: u64 = 250;
 const POST_EXIT_CHECKPOINT_TOLERANCE_MS: u64 = 100;
-const EXIT_TIMING_HISTORY_BACKFILL_VERSION: u32 = 1;
+const EXIT_TIMING_HISTORY_BACKFILL_VERSION: u32 = 2;
 const EXIT_TIMING_FEEDBACK_BATCH_SIZE: usize = 32;
 const EXIT_TIMING_FEEDBACK_MAX_BYTES: usize = 15 * 1024;
 const EXIT_TIMING_PRE_EXIT_PATH_MAX_POINTS: usize = 96;
@@ -198,7 +198,10 @@ fn post_exit_path_within_storage_budget(
 
 fn serialized_path_bytes(path: &[serde_json::Value]) -> usize {
     path.iter()
-        .map(|sample| serde_json::to_vec(sample).map_or(MAX_POST_EXIT_PATH_SAMPLE_BYTES, |bytes| bytes.len() + 1))
+        .map(|sample| {
+            serde_json::to_vec(sample)
+                .map_or(MAX_POST_EXIT_PATH_SAMPLE_BYTES, |bytes| bytes.len() + 1)
+        })
         .sum()
 }
 
@@ -277,8 +280,7 @@ async fn collect_due_post_exit_observations_with_clock(
         .filter(|item| {
             item["path_resource_limit_exceeded"].as_bool() != Some(true)
                 && (item["observe_at_ms"].as_u64().unwrap_or(u64::MAX) <= now
-                || item["next_sample_at_ms"].as_u64().unwrap_or(u64::MAX) <= now
-                )
+                    || item["next_sample_at_ms"].as_u64().unwrap_or(u64::MAX) <= now)
         })
         .cloned()
         .collect::<Vec<_>>();
@@ -294,7 +296,10 @@ async fn collect_due_post_exit_observations_with_clock(
         .filter(|quote| *quote != "USD")
         .map(|quote| format!("{quote}-USD"))
         .collect::<BTreeSet<_>>();
-    let market_symbols = trade_symbols.union(&fx_symbols).cloned().collect::<BTreeSet<_>>();
+    let market_symbols = trade_symbols
+        .union(&fx_symbols)
+        .cloned()
+        .collect::<BTreeSet<_>>();
     let mut market_by_symbol = BTreeMap::<String, Result<serde_json::Value, String>>::new();
     let mut fee_schedule_by_symbol_timestamp =
         BTreeMap::<(String, u64), Option<serde_json::Value>>::new();
@@ -390,28 +395,22 @@ async fn collect_due_post_exit_observations_with_clock(
             continue;
         }
         let event_id = observation["event_id"].as_str().unwrap_or_default();
-        let quote_currency_fx = symbol
-            .rsplit_once('-')
-            .and_then(|(_, quote)| {
-                if quote == "USD" {
-                    quote_currency_fx_reference_from_mark(
-                        &serde_json::Value::Null,
-                        quote,
-                        book_updated_at,
-                    )
-                } else {
-                    market_by_symbol
-                        .get(&format!("{quote}-USD"))
-                        .and_then(|result| result.as_ref().ok())
-                        .and_then(|fx_mark| {
-                            quote_currency_fx_reference_from_mark(
-                                fx_mark,
-                                quote,
-                                book_updated_at,
-                            )
-                        })
-                }
-            });
+        let quote_currency_fx = symbol.rsplit_once('-').and_then(|(_, quote)| {
+            if quote == "USD" {
+                quote_currency_fx_reference_from_mark(
+                    &serde_json::Value::Null,
+                    quote,
+                    book_updated_at,
+                )
+            } else {
+                market_by_symbol
+                    .get(&format!("{quote}-USD"))
+                    .and_then(|result| result.as_ref().ok())
+                    .and_then(|fx_mark| {
+                        quote_currency_fx_reference_from_mark(fx_mark, quote, book_updated_at)
+                    })
+            }
+        });
         let mut price_path = observation["price_path"]
             .as_array()
             .cloned()
@@ -421,17 +420,16 @@ async fn collect_due_post_exit_observations_with_clock(
             .and_then(|bytes| usize::try_from(bytes).ok())
             .unwrap_or_else(|| serialized_path_bytes(&price_path));
         let fee_schedule_key = (symbol.to_owned(), book_updated_at);
-        let fee_schedule_reference = if let Some(cached) =
-            fee_schedule_by_symbol_timestamp.get(&fee_schedule_key)
-        {
-            cached.clone()
-        } else {
-            let resolved =
-                resolve_counterfactual_fee_schedule_reference(symbol, book_updated_at, "taker")
-                    .await;
-            fee_schedule_by_symbol_timestamp.insert(fee_schedule_key, resolved.clone());
-            resolved
-        };
+        let fee_schedule_reference =
+            if let Some(cached) = fee_schedule_by_symbol_timestamp.get(&fee_schedule_key) {
+                cached.clone()
+            } else {
+                let resolved =
+                    resolve_counterfactual_fee_schedule_reference(symbol, book_updated_at, "taker")
+                        .await;
+                fee_schedule_by_symbol_timestamp.insert(fee_schedule_key, resolved.clone());
+                resolved
+            };
         let path_epoch = observation["pre_exit_price_path_evidence"]["active_path_epoch"].clone();
         if path_epoch.as_str().is_none_or(str::is_empty) {
             defer_post_exit_observation(
@@ -532,7 +530,10 @@ async fn collect_due_post_exit_observations_with_clock(
                         .and_then(|bytes| usize::try_from(bytes).ok())
                         .unwrap_or_else(|| {
                             serialized_path_bytes(
-                                item["price_path"].as_array().map(Vec::as_slice).unwrap_or(&[]),
+                                item["price_path"]
+                                    .as_array()
+                                    .map(Vec::as_slice)
+                                    .unwrap_or(&[]),
                             )
                         })
                 })
@@ -552,20 +553,23 @@ async fn collect_due_post_exit_observations_with_clock(
                 {
                     tracker["path_resource_limit_exceeded"] = serde_json::Value::Bool(true);
                     tracker["collection_status"] = serde_json::json!("interrupted");
-                    tracker["last_collection_status"] = serde_json::json!(if next_tracker_bytes > MAX_POST_EXIT_TRACKER_BYTES {
-                        "post_exit_tracker_32_mib_storage_budget_exceeded"
-                    } else if aggregate_bytes > MAX_POST_EXIT_ALL_TRACKERS_BYTES {
-                        "post_exit_all_trackers_128_mib_storage_budget_exceeded"
-                    } else {
-                        "post_exit_tracker_sample_limit_exceeded"
-                    });
+                    tracker["last_collection_status"] =
+                        serde_json::json!(if next_tracker_bytes > MAX_POST_EXIT_TRACKER_BYTES {
+                            "post_exit_tracker_32_mib_storage_budget_exceeded"
+                        } else if aggregate_bytes > MAX_POST_EXIT_ALL_TRACKERS_BYTES {
+                            "post_exit_all_trackers_128_mib_storage_budget_exceeded"
+                        } else {
+                            "post_exit_tracker_sample_limit_exceeded"
+                        });
                 }
                 request_settings_persist(state).map_err(|error| error.1)?;
                 continue;
             }
             price_path_bytes = next_tracker_bytes;
         }
-        let exit_timestamp_ms = observation["exit_timestamp_ms"].as_u64().unwrap_or_default();
+        let exit_timestamp_ms = observation["exit_timestamp_ms"]
+            .as_u64()
+            .unwrap_or_default();
         let target_horizon_ms = observation["observe_at_ms"]
             .as_u64()
             .unwrap_or(exit_timestamp_ms)
@@ -584,9 +588,9 @@ async fn collect_due_post_exit_observations_with_clock(
                 price_path
                     .iter()
                     .filter(|sample| {
-                        sample["timestamp"].as_u64().is_some_and(|timestamp| {
-                            timestamp <= learning_checkpoint_timestamp_ms
-                        })
+                        sample["timestamp"]
+                            .as_u64()
+                            .is_some_and(|timestamp| timestamp <= learning_checkpoint_timestamp_ms)
                     })
                     .cloned()
                     .collect::<Vec<_>>()
@@ -941,11 +945,13 @@ async fn collect_due_post_exit_observations_with_clock(
             .iter_mut()
             .find(|item| item["event_id"] == event_id)
         {
-            *existing = learning_observation.clone();
+            *existing = compact_exit_timing_feedback_outbox_record(&learning_observation);
         } else {
             settings
                 .exit_timing_feedback_outbox
-                .push(learning_observation);
+                .push(compact_exit_timing_feedback_outbox_record(
+                    &learning_observation,
+                ));
         }
         if let Some(tracker) = settings
             .post_exit_observations
@@ -960,15 +966,15 @@ async fn collect_due_post_exit_observations_with_clock(
                 tracker["learning_checkpoint_attempted"] = serde_json::Value::Bool(true);
                 tracker["learning_checkpoint_completed_at_ms"] =
                     serde_json::json!(learning_checkpoint_timestamp_ms);
-                tracker["last_collection_status"] = serde_json::json!("learning_checkpoint_complete");
+                tracker["last_collection_status"] =
+                    serde_json::json!("learning_checkpoint_complete");
                 tracker["next_sample_at_ms"] = serde_json::json!(next_post_exit_sample_at_ms(
                     exit_timestamp_ms,
                     book_updated_at,
                 ));
             } else {
                 tracker["completion_pending_durable"] = serde_json::Value::Bool(true);
-                tracker["last_collection_status"] =
-                    serde_json::json!("completion_pending_durable");
+                tracker["last_collection_status"] = serde_json::json!("completion_pending_durable");
             }
         }
         request_settings_persist(state).map_err(|error| error.1)?;
@@ -1262,7 +1268,24 @@ fn backfill_exit_timing_history(settings: &mut Settings) -> bool {
             continue;
         };
         if queued_ids.insert(event_id.to_owned()) {
-            settings.exit_timing_feedback_outbox.push(item.clone());
+            settings
+                .exit_timing_feedback_outbox
+                .push(compact_exit_timing_feedback_outbox_record(item));
+        }
+    }
+    for item in &mut settings.exit_timing_feedback_outbox {
+        let Some(event_id) = item["event_id"].as_str() else {
+            continue;
+        };
+        let revision = item["observation_revision"].as_u64().unwrap_or(1);
+        if settings.post_exit_adaptation_history.iter().any(|history| {
+            history["event_id"].as_str() == Some(event_id)
+                && history["observation_revision"].as_u64().unwrap_or(1) == revision
+        }) {
+            let compact = compact_exit_timing_feedback_outbox_record(item);
+            if compact != *item {
+                *item = compact;
+            }
         }
     }
     settings.exit_timing_history_backfill_version = EXIT_TIMING_HISTORY_BACKFILL_VERSION;
@@ -1275,21 +1298,23 @@ fn remove_acknowledged_exit_timing_feedback(
 ) -> bool {
     let original_len = settings.exit_timing_feedback_outbox.len();
     settings.exit_timing_feedback_outbox.retain(|item| {
-        item["event_id"]
-            .as_str()
-            .is_none_or(|event_id| {
-                acknowledged.get(event_id).is_none_or(|revision| {
-                    *revision != item["observation_revision"].as_u64().unwrap_or(1)
-                })
+        item["event_id"].as_str().is_none_or(|event_id| {
+            acknowledged.get(event_id).is_none_or(|revision| {
+                *revision != item["observation_revision"].as_u64().unwrap_or(1)
             })
+        })
     });
     settings.exit_timing_feedback_outbox.len() != original_len
 }
 
 fn prepare_exit_timing_feedback(settings: &mut Settings, now_ms: u64) -> Vec<serde_json::Value> {
-    settings
-        .exit_timing_feedback_outbox
+    let (outbox, history) = (
+        &mut settings.exit_timing_feedback_outbox,
+        &settings.post_exit_adaptation_history,
+    );
+    outbox
         .iter_mut()
+        .filter(|event| exit_timing_feedback_retry_due(event, now_ms))
         .take(EXIT_TIMING_FEEDBACK_BATCH_SIZE)
         .map(|event| {
             let attempts = event["delivery_attempts"].as_u64().unwrap_or_default() + 1;
@@ -1297,9 +1322,80 @@ fn prepare_exit_timing_feedback(settings: &mut Settings, now_ms: u64) -> Vec<ser
             event["last_attempt_at_ms"] = serde_json::json!(now_ms);
             event["delivery_status"] = serde_json::json!("delivering");
             event["last_delivery_error"] = serde_json::Value::Null;
-            event.clone()
+            let revision = event["observation_revision"].as_u64().unwrap_or(1);
+            let Some(mut payload) = history
+                .iter()
+                .find(|history_event| {
+                    history_event["event_id"] == event["event_id"]
+                        && history_event["observation_revision"].as_u64().unwrap_or(1) == revision
+                })
+                .cloned()
+            else {
+                // Legacy or incomplete records remain deliverable from their
+                // durable payload; do not discard evidence during migration.
+                return event.clone();
+            };
+            copy_exit_timing_delivery_metadata(event, &mut payload);
+            payload
         })
         .collect()
+}
+
+fn compact_exit_timing_feedback_outbox_record(event: &serde_json::Value) -> serde_json::Value {
+    let mut record = serde_json::Map::new();
+    for field in [
+        "event_id",
+        "observation_revision",
+        "created_at_ms",
+        "observed_at_ms",
+        "timestamp",
+        "delivery_attempts",
+        "last_attempt_at_ms",
+        "delivery_status",
+        "last_delivery_error",
+    ] {
+        if let Some(value) = event.get(field) {
+            record.insert(field.to_owned(), value.clone());
+        }
+    }
+    serde_json::Value::Object(record)
+}
+
+fn copy_exit_timing_delivery_metadata(
+    source: &serde_json::Value,
+    destination: &mut serde_json::Value,
+) {
+    for field in [
+        "delivery_attempts",
+        "last_attempt_at_ms",
+        "delivery_status",
+        "last_delivery_error",
+    ] {
+        if let Some(value) = source.get(field) {
+            destination[field] = value.clone();
+        }
+    }
+}
+
+fn exit_timing_feedback_retry_due(event: &serde_json::Value, now_ms: u64) -> bool {
+    let Some(last_attempt_at_ms) = event["last_attempt_at_ms"].as_u64() else {
+        return true;
+    };
+    let attempts = event["delivery_attempts"].as_u64().unwrap_or(1).max(1);
+    let error = event["last_delivery_error"].as_str().unwrap_or_default();
+    // These deterministic oversize rejections cannot succeed without changing the
+    // evidence contract. Keep the exact event queued, but avoid reserializing and
+    // rewriting its settings snapshot on every publisher cycle.
+    let delay_ms = if error.contains("remains ") && error.contains("bytes after path compaction")
+        || error.contains("status 413")
+    {
+        60 * 60 * 1_000
+    } else {
+        5_000u64
+            .saturating_mul(1u64 << attempts.saturating_sub(1).min(4))
+            .min(60_000)
+    };
+    now_ms.saturating_sub(last_attempt_at_ms) >= delay_ms
 }
 
 fn compact_exit_timing_feedback_for_delivery(
@@ -1561,15 +1657,32 @@ mod post_exit_feedback_tests {
             1_801 + thirty_day_samples < 32_768,
             "30-day post-exit rows plus the 30-minute fine pre-exit path fit Learning's row bound"
         );
-        assert!(post_exit_path_within_storage_budget(thirty_day_samples, 8 * 1024 * 1024, 64 * 1024 * 1024));
-        assert!(!post_exit_path_within_storage_budget(MAX_POST_EXIT_TRACKER_SAMPLES + 1, 1, 1));
-        assert!(!post_exit_path_within_storage_budget(1, MAX_POST_EXIT_TRACKER_BYTES + 1, 1));
-        assert!(!post_exit_path_within_storage_budget(1, 1, MAX_POST_EXIT_ALL_TRACKERS_BYTES + 1));
+        assert!(post_exit_path_within_storage_budget(
+            thirty_day_samples,
+            8 * 1024 * 1024,
+            64 * 1024 * 1024
+        ));
+        assert!(!post_exit_path_within_storage_budget(
+            MAX_POST_EXIT_TRACKER_SAMPLES + 1,
+            1,
+            1
+        ));
+        assert!(!post_exit_path_within_storage_budget(
+            1,
+            MAX_POST_EXIT_TRACKER_BYTES + 1,
+            1
+        ));
+        assert!(!post_exit_path_within_storage_budget(
+            1,
+            1,
+            MAX_POST_EXIT_ALL_TRACKERS_BYTES + 1
+        ));
         let mut schedule = POST_EXIT_INITIAL_CHECKPOINTS_MS.to_vec();
         let mut last_offset = *schedule.last().unwrap();
-        while let Some(next) = Some(next_post_exit_sample_at_ms(exit_at, exit_at + last_offset)
-            .saturating_sub(exit_at))
-            .filter(|next| *next <= 30 * DAY_MS)
+        while let Some(next) = Some(
+            next_post_exit_sample_at_ms(exit_at, exit_at + last_offset).saturating_sub(exit_at),
+        )
+        .filter(|next| *next <= 30 * DAY_MS)
         {
             assert!(next > last_offset);
             schedule.push(next);
@@ -1577,15 +1690,17 @@ mod post_exit_feedback_tests {
         }
         assert_eq!(last_offset, 30 * DAY_MS);
         assert_eq!(schedule.len(), thirty_day_samples);
-        assert!(schedule.windows(2).all(|pair| pair[1] - pair[0] <= POST_EXIT_EXTENDED_SAMPLE_INTERVAL_MS));
+        assert!(
+            schedule
+                .windows(2)
+                .all(|pair| pair[1] - pair[0] <= POST_EXIT_EXTENDED_SAMPLE_INTERVAL_MS)
+        );
         assert_eq!(
             next_post_exit_sample_at_ms(
                 exit_at,
                 exit_at + POST_EXIT_OBSERVATION_HORIZON_MS + POST_EXIT_EXTENDED_SAMPLE_INTERVAL_MS,
             ),
-            exit_at
-                + POST_EXIT_OBSERVATION_HORIZON_MS
-                + 2 * POST_EXIT_EXTENDED_SAMPLE_INTERVAL_MS
+            exit_at + POST_EXIT_OBSERVATION_HORIZON_MS + 2 * POST_EXIT_EXTENDED_SAMPLE_INTERVAL_MS
         );
     }
 
@@ -2019,12 +2134,11 @@ mod post_exit_feedback_tests {
                         .nth(1)
                         .and_then(|value| value.split('&').next())
                         .unwrap_or_default();
-                    let (bid, ask, source_epoch, source_record_prefix) =
-                        if symbol == "USDT-USD" {
-                            (0.999, 1.001, "paper-test-fx-epoch", "paper-test-fx")
-                        } else {
-                            (100.0, 100.02, "paper-test-epoch-60m", "paper-test-book")
-                        };
+                    let (bid, ask, source_epoch, source_record_prefix) = if symbol == "USDT-USD" {
+                        (0.999, 1.001, "paper-test-fx-epoch", "paper-test-fx")
+                    } else {
+                        (100.0, 100.02, "paper-test-epoch-60m", "paper-test-book")
+                    };
                     serde_json::json!({
                         "status": 200,
                         "body": {
@@ -2394,8 +2508,14 @@ mod post_exit_feedback_tests {
             })
             .await
             .expect("production worker collects each immediate source-backed checkpoint");
-            assert_eq!(market_mark_requests.load(Ordering::Acquire), marks_before + 2);
-            assert_eq!(fee_schedule_requests.load(Ordering::Acquire), fees_before + 1);
+            assert_eq!(
+                market_mark_requests.load(Ordering::Acquire),
+                marks_before + 2
+            );
+            assert_eq!(
+                fee_schedule_requests.load(Ordering::Acquire),
+                fees_before + 1
+            );
             let settings = state.settings.lock().await;
             let tracker = settings
                 .post_exit_observations
@@ -2410,10 +2530,15 @@ mod post_exit_feedback_tests {
                     .len(),
                 index + 1
             );
-            let concurrent = settings.post_exit_observations.iter()
+            let concurrent = settings
+                .post_exit_observations
+                .iter()
                 .find(|item| item["event_id"] == concurrent_event_id)
                 .expect("the overlapping same-symbol lifecycle is sampled in the same pass");
-            assert_eq!(concurrent["price_path"].as_array().unwrap().len(), index + 1);
+            assert_eq!(
+                concurrent["price_path"].as_array().unwrap().len(),
+                index + 1
+            );
         }
 
         for minute in 1..=60_u64 {
@@ -2426,8 +2551,14 @@ mod post_exit_feedback_tests {
             })
             .await
             .expect("production post-exit worker accepts each fresh controlled Paper mark");
-            assert_eq!(market_mark_requests.load(Ordering::Acquire), marks_before + 2);
-            assert_eq!(fee_schedule_requests.load(Ordering::Acquire), fees_before + 1);
+            assert_eq!(
+                market_mark_requests.load(Ordering::Acquire),
+                marks_before + 2
+            );
+            assert_eq!(
+                fee_schedule_requests.load(Ordering::Acquire),
+                fees_before + 1
+            );
             if minute < 60 {
                 let settings = state.settings.lock().await;
                 let tracker = settings
@@ -2469,10 +2600,18 @@ mod post_exit_feedback_tests {
             .expect("the independently complete 60-minute window reaches Learning early");
         {
             let settings = state.settings.lock().await;
-            assert!(settings.post_exit_observations.iter().any(|item| item["event_id"] == event_id));
+            assert!(
+                settings
+                    .post_exit_observations
+                    .iter()
+                    .any(|item| item["event_id"] == event_id)
+            );
             assert_eq!(
-                settings.post_exit_adaptation_history.iter()
-                    .find(|item| item["event_id"] == event_id).unwrap()["delivery_status"],
+                settings
+                    .post_exit_adaptation_history
+                    .iter()
+                    .find(|item| item["event_id"] == event_id)
+                    .unwrap()["delivery_status"],
                 "acknowledged"
             );
         }
@@ -2487,7 +2626,10 @@ mod post_exit_feedback_tests {
         let checkpoint: serde_json::Value = serde_json::from_str(&checkpoint_payload).unwrap();
         assert_eq!(checkpoint["observation_revision"], 1);
         assert_eq!(checkpoint["horizon_ms"], POST_EXIT_OBSERVATION_HORIZON_MS);
-        assert_eq!(checkpoint["durable_path_hydration"]["coverage"]["post_exit"]["complete"], true);
+        assert_eq!(
+            checkpoint["durable_path_hydration"]["coverage"]["post_exit"]["complete"],
+            true
+        );
         drop(learning_connection);
 
         for minute in (62..=120_u64).step_by(2) {
@@ -2500,11 +2642,19 @@ mod post_exit_feedback_tests {
             })
             .await
             .expect("the longer cadence continues through the strategy horizon");
-            assert_eq!(market_mark_requests.load(Ordering::Acquire), marks_before + 2);
-            assert_eq!(fee_schedule_requests.load(Ordering::Acquire), fees_before + 1);
+            assert_eq!(
+                market_mark_requests.load(Ordering::Acquire),
+                marks_before + 2
+            );
+            assert_eq!(
+                fee_schedule_requests.load(Ordering::Acquire),
+                fees_before + 1
+            );
             if minute < 120 {
                 let settings = state.settings.lock().await;
-                let tracker = settings.post_exit_observations.iter()
+                let tracker = settings
+                    .post_exit_observations
+                    .iter()
                     .find(|item| item["event_id"] == event_id)
                     .expect("longer observation continues after short Learning consumption");
                 assert_eq!(tracker["observe_at_ms"], observe_at_ms);
@@ -2512,10 +2662,15 @@ mod post_exit_feedback_tests {
                     tracker["price_path"].as_array().unwrap().last().unwrap()["timestamp"],
                     timestamp
                 );
-                let concurrent = settings.post_exit_observations.iter()
+                let concurrent = settings
+                    .post_exit_observations
+                    .iter()
                     .find(|item| item["event_id"] == concurrent_event_id)
                     .expect("concurrent position retains an independent continuation");
-                assert_eq!(concurrent["price_path"].as_array().unwrap().last().unwrap()["timestamp"], timestamp);
+                assert_eq!(
+                    concurrent["price_path"].as_array().unwrap().last().unwrap()["timestamp"],
+                    timestamp
+                );
             }
         }
 
@@ -2527,11 +2682,19 @@ mod post_exit_feedback_tests {
                 .all(|observation| observation["event_id"] != event_id),
             "the production worker completes and retires the two-hour tracker"
         );
-        assert!(settings.post_exit_observations.iter()
-            .all(|observation| observation["event_id"] != concurrent_event_id));
+        assert!(
+            settings
+                .post_exit_observations
+                .iter()
+                .all(|observation| observation["event_id"] != concurrent_event_id)
+        );
         assert_eq!(
-            settings.post_exit_adaptation_history.iter()
-                .filter(|item| item["trade_id"] == trade_id || item["trade_id"] == concurrent_trade_id)
+            settings
+                .post_exit_adaptation_history
+                .iter()
+                .filter(
+                    |item| item["trade_id"] == trade_id || item["trade_id"] == concurrent_trade_id
+                )
                 .count(),
             2,
             "concurrent positions retain separate excursion histories"
@@ -2546,7 +2709,10 @@ mod post_exit_feedback_tests {
             completed["canonical_lifecycle_identity"]["trade_id"],
             trade_id
         );
-        assert_eq!(completed["horizon_ms"], 2 * POST_EXIT_OBSERVATION_HORIZON_MS);
+        assert_eq!(
+            completed["horizon_ms"],
+            2 * POST_EXIT_OBSERVATION_HORIZON_MS
+        );
         assert_eq!(completed["price_path_evidence"]["complete"], true);
         assert_eq!(completed["collection_status"], "complete");
         assert_eq!(completed["collection_progress_percent"], 100.0);
@@ -2627,16 +2793,24 @@ mod post_exit_feedback_tests {
         assert_eq!(replay_event_id, event_id);
         assert_eq!(replay_context["event_id"], event_id);
         assert_eq!(replay_context["trade_id"], trade_id);
-        assert_eq!(replay_context["pre_exit_price_path_evidence"]["complete"], true);
-        assert_eq!(replay_context["pre_exit_price_path_evidence"]["net_excursion_complete"], true);
+        assert_eq!(
+            replay_context["pre_exit_price_path_evidence"]["complete"],
+            true
+        );
+        assert_eq!(
+            replay_context["pre_exit_price_path_evidence"]["net_excursion_complete"],
+            true
+        );
         drop(path_connection);
         let persisted_before_learning = read_settings_database(&settings_path)
             .unwrap()
             .expect("the two-hour settings snapshot reloads before Learning delivery");
-        assert!(persisted_before_learning
-            .exit_timing_feedback_outbox
-            .iter()
-            .any(|item| item["event_id"] == replay_event_id));
+        assert!(
+            persisted_before_learning
+                .exit_timing_feedback_outbox
+                .iter()
+                .any(|item| item["event_id"] == replay_event_id)
+        );
         assert_eq!(
             persisted_before_learning.post_exit_adaptation_history[0]["price_path"]
                 .as_array()
@@ -2687,7 +2861,10 @@ mod post_exit_feedback_tests {
                     .post_exit_adaptation_history
                     .iter()
                     .find(|event| event["event_id"] == event_id)
-                    .unwrap()["price_path"].as_array().unwrap().len(),
+                    .unwrap()["price_path"]
+                    .as_array()
+                    .unwrap()
+                    .len(),
                 POST_EXIT_INITIAL_CHECKPOINTS_MS.len() + 60 + 30
             );
         }
@@ -2724,7 +2901,10 @@ mod post_exit_feedback_tests {
                 |row| row.get(0),
             )
             .unwrap();
-        assert_eq!(durable_event_count, 2, "two positions remain two Learning samples despite two horizon revisions each");
+        assert_eq!(
+            durable_event_count, 2,
+            "two positions remain two Learning samples despite two horizon revisions each"
+        );
         let concurrent_learning_payload: String = learning_connection
             .query_row(
                 "SELECT payload FROM learning_exit_timing_observations WHERE id=?1",
@@ -2735,7 +2915,10 @@ mod post_exit_feedback_tests {
         let concurrent_learning: serde_json::Value =
             serde_json::from_str(&concurrent_learning_payload).unwrap();
         assert_eq!(concurrent_learning["observation_revision"], 2);
-        assert_eq!(concurrent_learning["extended_excursion"]["net_status"], "source_costed");
+        assert_eq!(
+            concurrent_learning["extended_excursion"]["net_status"],
+            "source_costed"
+        );
         assert_eq!(
             learning_observation["durable_path_hydration"]["coverage"]["post_exit"]["complete"],
             true
@@ -2766,8 +2949,12 @@ mod post_exit_feedback_tests {
             restored_observation["price_path"].as_array().unwrap().len(),
             POST_EXIT_INITIAL_CHECKPOINTS_MS.len() + 60 + 30
         );
-        assert!(restored.post_exit_adaptation_history.iter()
-            .any(|item| item["trade_id"] == concurrent_trade_id));
+        assert!(
+            restored
+                .post_exit_adaptation_history
+                .iter()
+                .any(|item| item["trade_id"] == concurrent_trade_id)
+        );
         assert_eq!(
             restored_observation["price_path"]
                 .as_array()
@@ -2973,7 +3160,8 @@ mod post_exit_feedback_tests {
         assert_eq!(depth, 1);
         assert_eq!(oldest_age_ms, Some(1_000));
 
-        let failures = BTreeMap::from([("event-a".to_owned(), (1, "Learning rejected event".into()))]);
+        let failures =
+            BTreeMap::from([("event-a".to_owned(), (1, "Learning rejected event".into()))]);
         apply_exit_timing_feedback_results(&mut settings, &BTreeMap::new(), &failures, 2_100);
         assert_eq!(
             settings.exit_timing_feedback_outbox[0]["delivery_status"],
@@ -3006,6 +3194,96 @@ mod post_exit_feedback_tests {
     }
 
     #[test]
+    fn compact_exit_timing_outbox_rehydrates_exact_causal_payload() {
+        let payload = serde_json::json!({
+            "event_id": "exit-event-1",
+            "observation_revision": 2,
+            "created_at_ms": 1_000,
+            "symbol": "BTC-USDT",
+            "trade_id": "trade-1",
+            "price_path": [{
+                "timestamp": 1_001,
+                "bid": 99.0,
+                "ask": 100.0,
+                "sequence": 7,
+                "quote_source_system": "paper_exchange.market_data_cache",
+                "quote_source_epoch": "epoch-1",
+                "quote_source_cursor": 9,
+                "quote_source_record_id": "quote-9"
+            }],
+            "price_path_evidence": {"complete": true, "source_identity": "epoch-1:9"},
+            "delivery_status": "pending"
+        });
+        let mut settings = Settings::default();
+        settings.post_exit_adaptation_history = vec![payload.clone()];
+        settings.exit_timing_feedback_outbox =
+            vec![compact_exit_timing_feedback_outbox_record(&payload)];
+        let compact_bytes = serde_json::to_vec(&settings.exit_timing_feedback_outbox)
+            .unwrap()
+            .len();
+        let full_bytes = serde_json::to_vec(&payload).unwrap().len();
+
+        let ready = prepare_exit_timing_feedback(&mut settings, 2_000);
+        assert_eq!(ready.len(), 1);
+        assert_eq!(ready[0]["price_path"], payload["price_path"]);
+        assert_eq!(
+            ready[0]["price_path_evidence"],
+            payload["price_path_evidence"]
+        );
+        assert_eq!(
+            ready[0]["price_path"][0]["quote_source_record_id"],
+            payload["price_path"][0]["quote_source_record_id"]
+        );
+        assert_eq!(ready[0]["delivery_attempts"], 1);
+        assert_eq!(
+            settings.exit_timing_feedback_outbox[0]["event_id"],
+            "exit-event-1"
+        );
+        assert!(compact_bytes < full_bytes);
+    }
+
+    #[test]
+    fn exit_timing_feedback_retries_back_off_without_dropping_evidence() {
+        let mut settings = Settings::default();
+        settings.exit_timing_feedback_outbox = vec![
+            serde_json::json!({
+                "event_id": "transient",
+                "timestamp": 1_000,
+                "delivery_attempts": 1,
+                "last_attempt_at_ms": 10_000,
+                "delivery_status": "rejected",
+                "last_delivery_error": "connection timeout"
+            }),
+            serde_json::json!({
+                "event_id": "oversized",
+                "timestamp": 2_000,
+                "delivery_attempts": 4,
+                "last_attempt_at_ms": 10_000,
+                "delivery_status": "rejected",
+                "last_delivery_error": "exit-timing feedback remains 20480 bytes after path compaction"
+            }),
+        ];
+
+        assert!(prepare_exit_timing_feedback(&mut settings, 14_999).is_empty());
+        let due = prepare_exit_timing_feedback(&mut settings, 15_000);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0]["event_id"], "transient");
+        assert_eq!(due[0]["delivery_attempts"], 2);
+        assert_eq!(settings.exit_timing_feedback_outbox.len(), 2);
+        assert_eq!(
+            settings.exit_timing_feedback_outbox[1]["event_id"],
+            "oversized"
+        );
+
+        let oversized_due = prepare_exit_timing_feedback(&mut settings, 3_610_000);
+        assert!(
+            oversized_due
+                .iter()
+                .any(|event| event["event_id"] == "oversized")
+        );
+    }
+
+    #[test]
     fn backfill_is_one_time_and_deduplicates_existing_queue_and_history_ids() {
         let mut settings = Settings::default();
         settings.post_exit_adaptation_history = vec![
@@ -3026,7 +3304,12 @@ mod post_exit_feedback_tests {
             .filter_map(|item| item["event_id"].as_str())
             .collect::<Vec<_>>();
         assert_eq!(ids, vec!["event-a", "event-b"]);
-        assert_eq!(settings.exit_timing_history_backfill_version, 1);
+        assert_eq!(settings.exit_timing_history_backfill_version, 2);
+        assert_eq!(
+            settings.exit_timing_feedback_outbox[0]["value"],
+            serde_json::Value::Null
+        );
+        assert_eq!(settings.post_exit_adaptation_history[0]["value"], 1);
         let persisted = rmp_serde::to_vec_named(&settings).unwrap();
         let mut restarted: Settings = rmp_serde::from_slice(&persisted).unwrap();
         let queued = restarted.exit_timing_feedback_outbox.clone();
@@ -3042,10 +3325,8 @@ mod post_exit_feedback_tests {
             serde_json::json!({"event_id": "retry-b"}),
             serde_json::json!({"event_id": "accepted-c"}),
         ];
-        let acknowledged = BTreeMap::from([
-            ("accepted-a".to_owned(), 1),
-            ("accepted-c".to_owned(), 1),
-        ]);
+        let acknowledged =
+            BTreeMap::from([("accepted-a".to_owned(), 1), ("accepted-c".to_owned(), 1)]);
 
         assert!(remove_acknowledged_exit_timing_feedback(
             &mut settings,
@@ -3080,7 +3361,10 @@ mod post_exit_feedback_tests {
         );
 
         assert_eq!(settings.exit_timing_feedback_outbox.len(), 1);
-        assert_eq!(settings.exit_timing_feedback_outbox[0]["observation_revision"], 2);
+        assert_eq!(
+            settings.exit_timing_feedback_outbox[0]["observation_revision"],
+            2
+        );
         assert_eq!(
             settings.post_exit_adaptation_history[0]["delivery_status"],
             "delivering"

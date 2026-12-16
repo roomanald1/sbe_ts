@@ -197,6 +197,7 @@ fn reconcile_completed_candidate_receipt_acknowledgements(
         "UPDATE learning_scout_candidate_receipts
          SET acknowledged_at_ms = NULL
          WHERE result_json IS NOT NULL
+           AND acknowledged_at_ms IS NOT NULL
            AND EXISTS (
                SELECT 1 FROM scout_candidate_receipt_reconcile_pending_ids pending
                WHERE pending.request_id = learning_scout_candidate_receipts.request_id
@@ -256,7 +257,28 @@ fn scout_worker_client_pool() -> &'static StdMutex<ScoutWorkerClientPool> {
     CLIENTS.get_or_init(|| StdMutex::new(HashMap::new()))
 }
 
+fn scout_worker_client_connect_locks() -> &'static StdMutex<HashMap<String, Arc<AsyncMutex<()>>>> {
+    static LOCKS: OnceLock<StdMutex<HashMap<String, Arc<AsyncMutex<()>>>>> = OnceLock::new();
+    LOCKS.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
 async fn pooled_scout_worker_client(endpoint: &str) -> anyhow::Result<Arc<Client>> {
+    pooled_scout_worker_client_with(endpoint, async {
+        let connected = RSocketFactory::connect()
+            .transport(WebsocketClientTransport::from(endpoint))
+            .acceptor(Box::new(|| Box::new(EchoRSocket)))
+            .start()
+            .await
+            .with_context(|| format!("could not connect to Scout worker at {endpoint}"))?;
+        Ok(Arc::new(connected))
+    })
+    .await
+}
+
+async fn pooled_scout_worker_client_with(
+    endpoint: &str,
+    connect: impl Future<Output = anyhow::Result<Arc<Client>>>,
+) -> anyhow::Result<Arc<Client>> {
     if let Some(client) = scout_worker_client_pool()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -266,14 +288,27 @@ async fn pooled_scout_worker_client(endpoint: &str) -> anyhow::Result<Arc<Client
         return Ok(client);
     }
 
-    let connected = Arc::new(
-        RSocketFactory::connect()
-            .transport(WebsocketClientTransport::from(endpoint))
-            .acceptor(Box::new(|| Box::new(EchoRSocket)))
-            .start()
-            .await
-            .with_context(|| format!("could not connect to Scout worker at {endpoint}"))?,
-    );
+    // Coalesce cold connections per worker. Concurrent first requests (for
+    // example retries of durable markout deliveries) must not all perform an
+    // RSocket handshake when one pooled connection is sufficient.
+    let connect_lock = scout_worker_client_connect_locks()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .entry(endpoint.to_owned())
+        .or_insert_with(|| Arc::new(AsyncMutex::new(())))
+        .clone();
+    let _connect_guard = connect_lock.lock().await;
+
+    if let Some(client) = scout_worker_client_pool()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .get(endpoint)
+        .cloned()
+    {
+        return Ok(client);
+    }
+
+    let connected = connect.await?;
     let mut clients = scout_worker_client_pool()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2699,15 +2734,8 @@ impl ScoutCoordinator {
                 body: serde_json::Value::Null,
             });
         }
-        let parallel_route = matches!(
-            command.path.split('?').next(),
-            Some(
-                "/outcomes"
-                    | "/replay/outcomes"
-                    | "/replay/searches"
-                    | "/replay/instances"
-                    | "/decision-funnel"
-            )
+        let parallel_route = worker_route_uses_parallel_fanout(
+            command.path.split('?').next().unwrap_or(&command.path),
         );
         if parallel_route {
             let coordinator = self.clone();
@@ -2770,9 +2798,13 @@ impl ScoutCoordinator {
                         })
                         .unwrap_or_else(|error| ScoutWorkerRouteResult {
                             request_id: worker_request_id,
+                            body: serde_json::json!({
+                                "error": error.to_string(),
+                                "strategy": strategy.as_str(),
+                                "elapsed_ms": elapsed_ms,
+                            }),
                             strategy,
                             status: 503,
-                            body: serde_json::json!({"error": error.to_string()}),
                             elapsed_ms: Some(elapsed_ms),
                         })
                 }
@@ -4262,6 +4294,18 @@ fn aggregate_route_results_without_replay_failures(
         status: 200,
         body,
     }
+}
+
+fn worker_route_uses_parallel_fanout(path: &str) -> bool {
+    matches!(
+        path,
+        "/outcomes"
+            | "/replay/outcomes"
+            | "/replay/searches"
+            | "/replay/instances"
+            | "/decision-funnel"
+            | "/status"
+    )
 }
 
 #[derive(Clone)]
@@ -7293,7 +7337,13 @@ mod tests {
                     ('legacy-consumed', X'01', X'5B5D', X'5B5D', X'7B7D', 1, NULL),
                     ('pending-consumed', X'02', X'5B5D', X'5B5D', X'7B7D', 1, NULL),
                     ('pending-incomplete', X'03', X'5B5D', X'5B5D', NULL, NULL, NULL),
-                    ('already-acknowledged', X'04', X'5B5D', X'5B5D', X'7B7D', 1, 10);",
+                    ('already-acknowledged', X'04', X'5B5D', X'5B5D', X'7B7D', 1, 10);
+                CREATE TEMP TABLE receipt_ack_update_log(request_id TEXT NOT NULL);
+                CREATE TEMP TRIGGER log_receipt_ack_updates
+                AFTER UPDATE OF acknowledged_at_ms ON learning_scout_candidate_receipts
+                BEGIN
+                    INSERT INTO receipt_ack_update_log(request_id) VALUES (OLD.request_id);
+                END;",
             )
             .unwrap();
 
@@ -7329,6 +7379,30 @@ mod tests {
                 ("pending-consumed".into(), None),
                 ("pending-incomplete".into(), None),
             ]
+        );
+
+        let update_count_after_first_reconciliation = connection
+            .query_row("SELECT COUNT(*) FROM receipt_ack_update_log", [], |row| {
+                row.get::<_, usize>(0)
+            })
+            .unwrap();
+        assert_eq!(update_count_after_first_reconciliation, 2);
+
+        let newly_acknowledged = reconcile_completed_candidate_receipt_acknowledgements(
+            &mut connection,
+            &pending_ids,
+            200,
+        )
+        .unwrap();
+        assert_eq!(newly_acknowledged, 0);
+        let update_count_after_repeat = connection
+            .query_row("SELECT COUNT(*) FROM receipt_ack_update_log", [], |row| {
+                row.get::<_, usize>(0)
+            })
+            .unwrap();
+        assert_eq!(
+            update_count_after_repeat,
+            update_count_after_first_reconciliation
         );
     }
 
@@ -7821,6 +7895,12 @@ mod tests {
             strategy_count <= MAX_SCOUT_WORKER_ROUTE_FANOUT,
             "all configured Scout workers must fit in one concurrent fanout wave"
         );
+    }
+
+    #[test]
+    fn status_worker_route_uses_bounded_parallel_fanout() {
+        assert!(worker_route_uses_parallel_fanout("/status"));
+        assert!(!worker_route_uses_parallel_fanout("/configuration"));
     }
 
     #[test]
@@ -8775,6 +8855,55 @@ mod tests {
         assert_eq!(all_failed.body["coverage"]["failedWorkers"], 1);
         assert_eq!(all_failed.body["workerErrors"].as_array().unwrap().len(), 1);
         assert_eq!(all_failed.body["workerTimings"][0]["elapsedMs"], 95);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_cold_scout_worker_requests_share_one_connection_attempt() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        drop(listener);
+        let server = RSocketFactory::receive()
+            .transport(WebsocketServerTransport::from(address.to_string()))
+            .acceptor(Box::new(|_setup, _socket| Ok(Box::new(EchoRSocket))))
+            .serve();
+        let server_task = tokio::spawn(async move { server.await });
+        tokio::time::sleep(Duration::from_millis(20)).await;
+
+        let endpoint = format!("ws://{address}");
+        let attempts = Arc::new(AtomicU64::new(0));
+        let connect_once = || {
+            let endpoint = endpoint.clone();
+            let attempts = Arc::clone(&attempts);
+            async move {
+                attempts.fetch_add(1, Ordering::SeqCst);
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                let client = RSocketFactory::connect()
+                    .transport(WebsocketClientTransport::from(endpoint.as_str()))
+                    .acceptor(Box::new(|| Box::new(EchoRSocket)))
+                    .start()
+                    .await?;
+                Ok(Arc::new(client))
+            }
+        };
+
+        let (first, second) = tokio::join!(
+            pooled_scout_worker_client_with(&endpoint, connect_once()),
+            pooled_scout_worker_client_with(&endpoint, connect_once()),
+        );
+        let first = first.unwrap();
+        let second = second.unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(attempts.load(Ordering::SeqCst), 1);
+
+        scout_worker_client_pool()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&endpoint);
+        scout_worker_client_connect_locks()
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .remove(&endpoint);
+        server_task.abort();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

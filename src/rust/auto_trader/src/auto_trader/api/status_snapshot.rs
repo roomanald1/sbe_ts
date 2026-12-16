@@ -454,6 +454,7 @@ fn status(state: &AutoTraderState, settings: &Settings) -> StatusResponse {
     }
     StatusResponse {
         enabled: state.enabled.load(Ordering::Relaxed),
+        entries_paused: state.entries_paused.load(Ordering::Acquire),
         audit_healthy: audit_persistence_healthy(
             state.audit_health.load(Ordering::Relaxed),
             state.audit_failure_latched.load(Ordering::Relaxed),

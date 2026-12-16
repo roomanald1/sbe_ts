@@ -29,14 +29,14 @@ RSOCKET_SERVICES = {
 }
 STRATEGY_WORKER_STRATEGIES = (
     "live-momentum", "live-trade-flow", "live-order-book", "live-vwap-dislocation",
-    "live-absorption-pressure", "donchian-55-btc200", "donchian-20-sma200",
+    "live-absorption-pressure", "live-range-mean-reversion", "donchian-55-btc200", "donchian-20-sma200",
     "donchian-20-btc200", "donchian-10-btc200", "donchian-20-btc200-hold3",
     "risk-adjusted-trend-portfolio", "trend-sleeves-btc200", "trend-50-200",
     "relative-strength-90-sma200", "risk-adjusted-monthly-momentum",
     "rsi2-oversold-rebound", "dated-futures-carry",
 )
 LIVE_STRATEGY_METRIC_ORDER = (
-    "live-order-book", "live-absorption-pressure", "donchian-55-btc200",
+    "live-order-book", "live-absorption-pressure", "live-range-mean-reversion", "donchian-55-btc200",
     "donchian-20-sma200", "donchian-20-btc200", "donchian-10-btc200",
     "donchian-20-btc200-hold3", "risk-adjusted-trend-portfolio",
     "trend-sleeves-btc200", "trend-50-200", "relative-strength-90-sma200",

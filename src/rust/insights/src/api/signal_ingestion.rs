@@ -1,6 +1,229 @@
 use sha2::{Digest, Sha256};
 use std::io::Write;
 
+#[derive(Clone, Debug, PartialEq)]
+struct PendingStructureCheckpoint {
+    request_id: u64,
+    identity: StructureIdentityCheckpoint,
+    candle: Option<insights::signals::StructureClosedCandleCheckpoint>,
+    model: Option<insights::signals::StructureModelCheckpoint>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+enum StructureCheckpointGate {
+    Pending(PendingStructureCheckpoint),
+    InvalidationMarkerPending { head: PendingStructureCheckpoint },
+    LostCandle { cursor: Option<u64> },
+}
+
+const MAX_PENDING_STRUCTURE_CHECKPOINT_SYMBOLS: usize = 512;
+
+fn structure_checkpoint_gates() -> &'static DashMap<String, StructureCheckpointGate> {
+    static GATES: OnceLock<DashMap<String, StructureCheckpointGate>> = OnceLock::new();
+    GATES.get_or_init(DashMap::new)
+}
+
+fn next_structure_checkpoint_request_id() -> u64 {
+    static NEXT_ID: AtomicU64 = AtomicU64::new(1);
+    NEXT_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+fn stage_structure_checkpoint(
+    symbol: &str,
+    identity: StructureIdentityCheckpoint,
+    candle: Option<insights::signals::StructureClosedCandleCheckpoint>,
+    model: Option<insights::signals::StructureModelCheckpoint>,
+) -> PendingStructureCheckpoint {
+    let pending = PendingStructureCheckpoint {
+        request_id: next_structure_checkpoint_request_id(),
+        identity,
+        candle,
+        model,
+    };
+    structure_checkpoint_gates().insert(
+        symbol.to_owned(),
+        StructureCheckpointGate::Pending(pending.clone()),
+    );
+    pending
+}
+
+fn finish_structure_checkpoint_attempt(
+    runtime: &SignalRuntime,
+    symbol: &str,
+    pending: &PendingStructureCheckpoint,
+    result: std::result::Result<(), String>,
+) -> std::result::Result<(), String> {
+    result?;
+    runtime
+        .structure_identity_checkpoint_acks
+        .insert(symbol.to_owned(), Some(pending.identity.clone()));
+    structure_checkpoint_gates().remove_if(symbol, |_, gate| {
+        matches!(gate, StructureCheckpointGate::Pending(current) if current.request_id == pending.request_id)
+    });
+    Ok(())
+}
+
+async fn retry_pending_structure_checkpoint(
+    runtime: &SignalRuntime,
+    symbol: &str,
+    engine: &mut SignalEngine,
+) -> std::result::Result<(), String> {
+    let Some(gate) = structure_checkpoint_gates()
+        .get(symbol)
+        .map(|entry| entry.value().clone())
+    else {
+        return Ok(());
+    };
+    let (pending, marker_pending) = match gate {
+        StructureCheckpointGate::Pending(pending) => (pending, false),
+        StructureCheckpointGate::InvalidationMarkerPending { head } => (head, true),
+        StructureCheckpointGate::LostCandle { cursor } => {
+            return Err(format!(
+                "checkpoint cursor {cursor:?} advanced without a retained candle; symbol remains fail-closed"
+            ));
+        }
+    };
+    let Some(store) = runtime.signal_store.as_ref() else {
+        return Err("signal store unavailable for pending structure checkpoint".to_owned());
+    };
+    if marker_pending {
+        return persist_invalidation_marker_and_reseed(runtime, store, symbol, engine, pending)
+            .await;
+    }
+    if pending_structure_checkpoint_is_durable(store, &pending).await? {
+        return finish_structure_checkpoint_attempt(runtime, symbol, &pending, Ok(()));
+    }
+    let result = store
+        .persist_structure_checkpoint(
+            &pending.identity,
+            pending.candle.as_ref(),
+            pending.model.as_ref(),
+        )
+        .await
+        .map_err(|error| format!("{error:#}"));
+    match finish_structure_checkpoint_attempt(runtime, symbol, &pending, result.clone()) {
+        Ok(()) => Ok(()),
+        Err(error)
+            if is_recoverable_structure_checkpoint_error(&error)
+                && pending.candle.is_some() =>
+        {
+            structure_checkpoint_gates().insert(
+                symbol.to_owned(),
+                StructureCheckpointGate::InvalidationMarkerPending { head: pending },
+            );
+            let Some(StructureCheckpointGate::InvalidationMarkerPending { head }) =
+                structure_checkpoint_gates()
+                    .get(symbol)
+                    .map(|entry| entry.value().clone())
+            else {
+                return Err(error);
+            };
+            persist_invalidation_marker_and_reseed(runtime, store, symbol, engine, head).await
+        }
+        Err(error) => Err(error),
+    }
+}
+
+fn is_structure_tail_contiguity_error(error: &str) -> bool {
+    error.contains("structure candle tail is not contiguous with its checkpoint")
+}
+
+fn is_recoverable_structure_checkpoint_error(error: &str) -> bool {
+    is_structure_tail_contiguity_error(error)
+        || error.contains("reason=missing_required_periodic_model")
+}
+
+fn structure_checkpoint_invalidation_sentinel(
+    identity: &StructureIdentityCheckpoint,
+) -> StructureIdentityCheckpoint {
+    StructureIdentityCheckpoint {
+        version: 1,
+        symbol: identity.symbol.clone(),
+        watermark: identity.watermark,
+        closed_bar_epoch: Some(0),
+        closed_bar_cursor: Some(0),
+        occurrences: Vec::new(),
+    }
+}
+
+async fn pending_structure_checkpoint_is_durable(
+    store: &SignalStore,
+    pending: &PendingStructureCheckpoint,
+) -> std::result::Result<bool, String> {
+    let restored = store
+        .load_structure_checkpoint(&pending.identity.symbol)
+        .await
+        .map_err(|error| format!("could not verify pending checkpoint ACK: {error:#}"))?;
+    if restored.identity.as_ref() != Some(&pending.identity) {
+        return Ok(false);
+    }
+    let mut validator = SignalEngine::default();
+    if !validator.restore_structure_checkpoint(&pending.identity.symbol, restored.clone()) {
+        return Ok(false);
+    }
+    match (&pending.candle, &pending.model) {
+        (None, None) => Ok(true),
+        (Some(_), Some(model)) => Ok(restored.model.as_ref() == Some(model)),
+        (Some(candle), None) => Ok(restored.candles.iter().any(|saved| saved == candle)),
+        (None, Some(_)) => Ok(false),
+    }
+}
+
+async fn persist_invalidation_marker_and_reseed(
+    runtime: &SignalRuntime,
+    store: &SignalStore,
+    symbol: &str,
+    engine: &mut SignalEngine,
+    head: PendingStructureCheckpoint,
+) -> std::result::Result<(), String> {
+    let Some(candle) = head.candle.as_ref() else {
+        return Err(
+            "cannot reset structure continuity without the retained candle head".to_owned(),
+        );
+    };
+    let marker = structure_checkpoint_invalidation_sentinel(&head.identity);
+    store
+        .persist_structure_checkpoint(&marker, None, None)
+        .await
+        .map_err(|error| {
+            format!("could not ACK derived checkpoint invalidation marker: {error:#}")
+        })?;
+    runtime
+        .structure_identity_checkpoint_acks
+        .insert(symbol.to_owned(), Some(marker));
+
+    if !engine.reseed_structure_checkpoint_from_candle(candle) {
+        return Err("could not reseed structure model from retained candle head".to_owned());
+    }
+    let identity = engine.structure_identity_checkpoint(symbol);
+    let candle = engine
+        .take_structure_closed_candle_checkpoint(symbol)
+        .ok_or_else(|| "reseeded structure candle checkpoint missing".to_owned())?;
+    let model = engine.structure_model_checkpoint(symbol);
+    let pending = stage_structure_checkpoint(symbol, identity, Some(candle), model);
+    let result = store
+        .persist_structure_checkpoint(
+            &pending.identity,
+            pending.candle.as_ref(),
+            pending.model.as_ref(),
+        )
+        .await
+        .map_err(|error| format!("{error:#}"));
+    finish_structure_checkpoint_attempt(runtime, symbol, &pending, result)
+}
+
+fn restore_structure_checkpoint_and_ack(
+    engine: &mut SignalEngine,
+    symbol: &str,
+    restored: RestorableStructureCheckpoint,
+) -> Option<StructureIdentityCheckpoint> {
+    let identity = restored.identity.clone();
+    engine
+        .restore_structure_checkpoint(symbol, restored)
+        .then_some(identity)
+        .flatten()
+}
+
 fn stable_signal_source_event_id(symbol: &str, event: &SignalFeedEvent) -> String {
     let timestamp = match event {
         SignalFeedEvent::Price { timestamp, .. }
@@ -945,6 +1168,15 @@ async fn ingest_signal_event(
             "Insights active-symbol capacity reached".to_owned(),
         ));
     }
+    if !structure_checkpoint_gates().contains_key(&request.symbol)
+        && structure_checkpoint_gates().len() >= MAX_PENDING_STRUCTURE_CHECKPOINT_SYMBOLS
+    {
+        raw_ingress_capture.finish_rejected();
+        return Err((
+            StatusCode::SERVICE_UNAVAILABLE,
+            "Insights structure-checkpoint recovery capacity reached".to_owned(),
+        ));
+    }
     let source_event_id = stable_signal_source_event_id(&request.symbol, &request.event);
     let event_identity =
         strategy::LiveStrategyEventIdentity::from_source_event_id(&source_event_id);
@@ -958,13 +1190,7 @@ async fn ingest_signal_event(
         .unwrap_or(0.0);
     let mut scout_markouts = Vec::<(String, SignalEvaluation, bool, Option<String>)>::new();
     let mut path_samples = Vec::new();
-    let (
-        mut snapshot,
-        mut records,
-        identity_checkpoint,
-        closed_candle_checkpoint,
-        model_checkpoint,
-    ) = {
+    let (mut snapshot, mut records) = {
         let event_timestamp = match &request.event {
             SignalFeedEvent::Price { timestamp, .. }
             | SignalFeedEvent::Trade { timestamp, .. }
@@ -1000,14 +1226,31 @@ async fn ingest_signal_event(
             } else {
                 RestorableStructureCheckpoint::default()
             };
-            let acknowledged_identity = restored.identity.clone();
-            engine.restore_structure_checkpoint(&request.symbol, restored);
+            let acknowledged_identity =
+                restore_structure_checkpoint_and_ack(&mut engine, &request.symbol, restored);
             runtime
                 .structure_identity_checkpoint_acks
                 .insert(request.symbol.clone(), acknowledged_identity);
             runtime
                 .structure_identity_checkpoint_loaded
                 .insert(request.symbol.clone(), ());
+        }
+        if let Err(error) =
+            retry_pending_structure_checkpoint(&runtime, &request.symbol, &mut engine).await
+        {
+            raw_ingress_capture.finish_rejected();
+            if signal_diagnostic_due(&runtime, &request.symbol, now_ms()) {
+                crate::service_log!(
+                    "ERROR",
+                    "Pending structure checkpoint remains unacknowledged; symbol ingestion paused: symbol={} error={}",
+                    request.symbol,
+                    error
+                );
+            }
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                format!("Pending structure checkpoint not acknowledged: {error}"),
+            ));
         }
         let mut records = Vec::new();
         let engine_work_started = raw_ingress_capture.engine_work_started();
@@ -1335,15 +1578,6 @@ async fn ingest_signal_event(
         let model_checkpoint = closed_candle_checkpoint
             .as_ref()
             .and_then(|_| engine.structure_model_checkpoint(&request.symbol));
-        (
-            snapshot,
-            records,
-            identity_checkpoint,
-            closed_candle_checkpoint,
-            model_checkpoint,
-        )
-    };
-    if let Some(store) = runtime.signal_store.as_ref() {
         let acknowledged_checkpoint = runtime
             .structure_identity_checkpoint_acks
             .get(&request.symbol)
@@ -1361,14 +1595,12 @@ async fn ingest_signal_event(
                     .is_none_or(|acknowledged_cursor| cursor > acknowledged_cursor)
             });
         if cursor_advanced_without_candle {
-            if let Some(snapshot) = snapshot.as_mut() {
-                snapshot.withhold_structure_identity();
-            }
-            for record in &mut records {
-                if let StoredSignalRecord::Snapshot(persisted) = record {
-                    persisted.withhold_structure_identity();
-                }
-            }
+            structure_checkpoint_gates().insert(
+                request.symbol.clone(),
+                StructureCheckpointGate::LostCandle {
+                    cursor: identity_checkpoint.closed_bar_cursor,
+                },
+            );
             if signal_diagnostic_due(&runtime, &request.symbol, now_ms()) {
                 crate::service_log!(
                     "ERROR",
@@ -1377,45 +1609,109 @@ async fn ingest_signal_event(
                     identity_checkpoint.closed_bar_cursor
                 );
             }
-        } else if (!checkpoint_already_acked && identity_checkpoint.closed_bar_cursor.is_some())
-            || closed_candle_checkpoint.is_some()
+            raw_ingress_capture.finish_rejected();
+            return Err((
+                StatusCode::SERVICE_UNAVAILABLE,
+                "Structure checkpoint cursor advanced without an acknowledged candle; symbol remains fail-closed".to_owned(),
+            ));
+        }
+        let pending_checkpoint = (runtime.signal_store.is_some()
+            && ((!checkpoint_already_acked && identity_checkpoint.closed_bar_cursor.is_some())
+                || closed_candle_checkpoint.is_some()))
+        .then(|| {
+            stage_structure_checkpoint(
+                &request.symbol,
+                identity_checkpoint.clone(),
+                closed_candle_checkpoint.clone(),
+                model_checkpoint.clone(),
+            )
+        });
+        if let (Some(store), Some(pending)) =
+            (runtime.signal_store.as_ref(), pending_checkpoint.as_ref())
         {
-            match store
+            let result = store
                 .persist_structure_checkpoint(
-                    &identity_checkpoint,
-                    closed_candle_checkpoint.as_ref(),
-                    model_checkpoint.as_ref(),
+                    &pending.identity,
+                    pending.candle.as_ref(),
+                    pending.model.as_ref(),
                 )
                 .await
+                .map_err(|error| format!("{error:#}"));
+            if let Err(error) =
+                finish_structure_checkpoint_attempt(&runtime, &request.symbol, pending, result)
             {
-                Ok(()) => {
-                    runtime
-                        .structure_identity_checkpoint_acks
-                        .insert(request.symbol.clone(), Some(identity_checkpoint));
-                }
-                Err(error) => {
-                    if let Some(snapshot) = snapshot.as_mut() {
-                        snapshot.withhold_structure_identity();
-                    }
-                    for record in &mut records {
-                        if let StoredSignalRecord::Snapshot(persisted) = record {
-                            persisted.withhold_structure_identity();
+                let mut continuity_reset_acknowledged = false;
+                if is_recoverable_structure_checkpoint_error(&error)
+                    && pending.candle.is_some()
+                {
+                    structure_checkpoint_gates().insert(
+                        request.symbol.clone(),
+                        StructureCheckpointGate::InvalidationMarkerPending {
+                            head: pending.clone(),
+                        },
+                    );
+                    match persist_invalidation_marker_and_reseed(
+                        &runtime,
+                        store,
+                        &request.symbol,
+                        &mut engine,
+                        pending.clone(),
+                    )
+                    .await
+                    {
+                        Ok(()) => continuity_reset_acknowledged = true,
+                        Err(recovery_error) => {
+                            if signal_diagnostic_due(&runtime, &request.symbol, now_ms()) {
+                                crate::service_log!(
+                                    "ERROR",
+                                    "Derived structure checkpoint reset remains unacknowledged; symbol paused with exact candle retained: symbol={} cursor={:?} error={}",
+                                    request.symbol,
+                                    pending.identity.closed_bar_cursor,
+                                    recovery_error
+                                );
+                            }
                         }
                     }
-                    crate::service_log!(
-                        "ERROR",
-                        "Structure occurrence identity checkpoint was not acknowledged; withholding IDs: symbol={} error={}",
-                        request.symbol,
-                        error
-                    );
                 }
+                if signal_diagnostic_due(&runtime, &request.symbol, now_ms()) {
+                    if continuity_reset_acknowledged {
+                        crate::service_log!(
+                            "WARN",
+                            "Structure checkpoint invalidated through acknowledged unknown-identity generation; current event withheld until next update: symbol={} rejected_cursor={:?}",
+                            request.symbol,
+                            pending.identity.closed_bar_cursor
+                        );
+                    } else {
+                        crate::service_log!(
+                            "ERROR",
+                            "Structure occurrence identity checkpoint was not acknowledged; symbol ingestion paused with exact checkpoint retained: symbol={} cursor={:?} error={}",
+                            request.symbol,
+                            pending.identity.closed_bar_cursor,
+                            error
+                        );
+                    }
+                }
+                raw_ingress_capture.finish_rejected();
+                return Err((
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    if continuity_reset_acknowledged {
+                        "Structure continuity reset was acknowledged; current event withheld"
+                            .to_owned()
+                    } else {
+                        format!("Structure checkpoint ACK failed; symbol paused: {error}")
+                    },
+                ));
             }
         }
-    } else if let Some(snapshot) = snapshot.as_mut() {
-        snapshot.withhold_structure_identity();
-        for record in &mut records {
-            if let StoredSignalRecord::Snapshot(persisted) = record {
-                persisted.withhold_structure_identity();
+        (snapshot, records)
+    };
+    if runtime.signal_store.is_none() {
+        if let Some(snapshot) = snapshot.as_mut() {
+            snapshot.withhold_structure_identity();
+            for record in &mut records {
+                if let StoredSignalRecord::Snapshot(persisted) = record {
+                    persisted.withhold_structure_identity();
+                }
             }
         }
     }
@@ -1709,6 +2005,118 @@ mod signal_ingestion_tests {
     const INGEST_BENCHMARK_WARMUP_EVENTS: usize = 40;
     const INGEST_BENCHMARK_START_MS: u64 = 1_800_000_000_000;
     const INGEST_BENCHMARK_STEP_MS: u64 = 2_000;
+
+    fn checkpoint_identity(symbol: &str, cursor: u64) -> StructureIdentityCheckpoint {
+        StructureIdentityCheckpoint {
+            version: 1,
+            symbol: symbol.to_owned(),
+            watermark: 0,
+            closed_bar_epoch: Some(cursor),
+            closed_bar_cursor: Some(cursor),
+            occurrences: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn missing_periodic_model_uses_durable_unknown_identity_recovery() {
+        assert!(is_recoverable_structure_checkpoint_error(
+            "structure model checkpoint unavailable: reason=missing_required_periodic_model symbol=BTC-USDT epoch=Some(64) cursor=Some(64)"
+        ));
+        assert!(is_recoverable_structure_checkpoint_error(
+            "structure candle tail is not contiguous with its checkpoint"
+        ));
+        assert!(!is_recoverable_structure_checkpoint_error(
+            "invalid structure identity checkpoint"
+        ));
+    }
+
+    #[tokio::test]
+    async fn failed_checkpoint_ack_retains_fifo_head_until_retry_is_acknowledged() {
+        let symbol = "ACK-RETRY-TEST";
+        structure_checkpoint_gates().remove(symbol);
+        let (runtime, _) = benchmark_runtime();
+        let mut engine = SignalEngine::default();
+        let pending = stage_structure_checkpoint(
+            symbol,
+            checkpoint_identity(symbol, 1),
+            Some(insights::signals::StructureClosedCandleCheckpoint {
+                symbol: symbol.to_owned(),
+                closed_bar_epoch: 1,
+                closed_bar_cursor: 1,
+                candle: insights::market_structure::Candle {
+                    open_time_ms: 0,
+                    close_time_ms: 59_999,
+                    open: 100.0,
+                    high: 101.0,
+                    low: 99.0,
+                    close: 100.0,
+                    volume: 1.0,
+                    signed_flow: None,
+                    closed: true,
+                },
+                source_lineage_complete: false,
+                source_records: Vec::new(),
+            }),
+            None,
+        );
+
+        assert!(
+            finish_structure_checkpoint_attempt(
+                &runtime,
+                symbol,
+                &pending,
+                Err("simulated transient write failure".to_owned()),
+            )
+            .is_err()
+        );
+        assert_eq!(
+            structure_checkpoint_gates()
+                .get(symbol)
+                .map(|gate| gate.value().clone()),
+            Some(StructureCheckpointGate::Pending(pending.clone())),
+            "the exact candle remains the FIFO head after a missing ACK"
+        );
+        assert!(
+            retry_pending_structure_checkpoint(&runtime, symbol, &mut engine)
+                .await
+                .is_err(),
+            "no subsequent event may proceed without a durable retry ACK"
+        );
+        assert!(structure_checkpoint_gates().contains_key(symbol));
+
+        finish_structure_checkpoint_attempt(&runtime, symbol, &pending, Ok(()))
+            .expect("successful retry ACK advances the durable cursor");
+        assert!(!structure_checkpoint_gates().contains_key(symbol));
+        assert_eq!(
+            runtime
+                .structure_identity_checkpoint_acks
+                .get(symbol)
+                .and_then(|entry| entry.value().clone()),
+            Some(pending.identity)
+        );
+    }
+
+    #[test]
+    fn failed_structure_checkpoint_restore_does_not_seed_an_acknowledged_cursor() {
+        let identity = checkpoint_identity("RESTORE-ACK-TEST", 2);
+        let restored = RestorableStructureCheckpoint {
+            identity: Some(identity),
+            model: None,
+            candles: Vec::new(),
+        };
+        let mut engine = SignalEngine::default();
+        assert!(
+            restore_structure_checkpoint_and_ack(&mut engine, "RESTORE-ACK-TEST", restored)
+                .is_none(),
+            "an identity without the candle/model continuity that validates it is not an ACK"
+        );
+        assert_eq!(
+            engine
+                .structure_identity_checkpoint("RESTORE-ACK-TEST")
+                .closed_bar_cursor,
+            None
+        );
+    }
 
     async fn ingest_with_raw_observation(
         runtime: Arc<SignalRuntime>,

@@ -104,7 +104,9 @@ async fn submit_and_record_selected_order(
     let side = side.as_str();
     let decision_id = decision_id.as_str();
     let learning_context = learning_context.as_str();
-    if !state.enabled.load(Ordering::Relaxed) {
+    let entries_paused = state.entries_paused.load(Ordering::Acquire);
+    let auto_trader_disabled = !state.enabled.load(Ordering::Relaxed);
+    if auto_trader_disabled || entries_paused_blocks_submission(entries_paused, is_recovery) {
         if is_recovery {
             return Err((
                 StatusCode::SERVICE_UNAVAILABLE,
@@ -121,12 +123,17 @@ async fn submit_and_record_selected_order(
         }
         settings.used_notional_today = allocated_notional(&settings);
         request_settings_persist(state)?;
+        let rejection_reason = if entries_paused {
+            "Auto Trader entries are paused before order submission"
+        } else {
+            "Auto Trader was disabled before order submission"
+        };
         if let Some(strategy) = signal.strategy.as_deref() {
             queue_strategy_rejection_audit(
                 state,
                 signal,
                 strategy,
-                "Auto Trader was disabled before order submission",
+                rejection_reason,
                 timestamp,
                 counterfactual_stop_loss_percent,
                 counterfactual_take_profit_percent,
@@ -135,7 +142,7 @@ async fn submit_and_record_selected_order(
         }
         return Ok(skipped_for_signal(
             signal,
-            "Auto Trader was disabled before order submission",
+            rejection_reason,
         ));
     }
     let source_event_id = signal
@@ -885,10 +892,15 @@ fn transport_submission_error(reason: String) -> PersistedEntrySubmissionError {
     }
 }
 
+fn entries_paused_blocks_submission(entries_paused: bool, is_recovery: bool) -> bool {
+    entries_paused && !is_recovery
+}
+
 #[cfg(test)]
 mod persisted_entry_failure_classification_tests {
     use super::{
-        SubmissionFailureDisposition, classify_pm_response_failure, transport_submission_error,
+        SubmissionFailureDisposition, classify_pm_response_failure,
+        entries_paused_blocks_submission, transport_submission_error,
     };
     use axum::http::StatusCode;
 
@@ -918,6 +930,13 @@ mod persisted_entry_failure_classification_tests {
             classify_pm_response_failure(StatusCode::GATEWAY_TIMEOUT),
             SubmissionFailureDisposition::RetryableAmbiguity
         );
+    }
+
+    #[test]
+    fn entry_pause_blocks_new_orders_but_preserves_position_recovery() {
+        assert!(entries_paused_blocks_submission(true, false));
+        assert!(!entries_paused_blocks_submission(true, true));
+        assert!(!entries_paused_blocks_submission(false, false));
     }
 }
 

@@ -2,7 +2,7 @@ use axum::{Router, extract::State, routing::get};
 use rusqlite::{Connection, OpenFlags};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicU64, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::{
     path::PathBuf,
@@ -11,13 +11,21 @@ use std::{
 
 const LATENCY_BUCKETS_SECONDS: [f64; 8] = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.5, 1.0];
 const SCOUT_OUTCOME_TTL_MS: u64 = 7 * 86_400_000;
+const SCOUT_COUNTS_REFRESH_INTERVAL: Duration = Duration::from_secs(60);
+
+#[derive(Debug, Default)]
+struct ScoutCountsCache {
+    last_refresh_attempt: Option<Instant>,
+    value: Option<(Instant, u64, u64, u64)>,
+}
 
 #[derive(Debug)]
 pub(crate) struct WorkerMetrics {
     role: &'static str,
     strategy: String,
     scout_state_path: Option<PathBuf>,
-    scout_counts_cache: Mutex<Option<(Instant, u64, u64, u64)>>,
+    scout_counts_cache: Mutex<ScoutCountsCache>,
+    scout_counts_refreshing: AtomicBool,
     requests: AtomicU64,
     errors: AtomicU64,
     timeouts: AtomicU64,
@@ -54,7 +62,8 @@ impl WorkerMetrics {
             role,
             strategy: strategy.into(),
             scout_state_path,
-            scout_counts_cache: Mutex::new(None),
+            scout_counts_cache: Mutex::new(ScoutCountsCache::default()),
+            scout_counts_refreshing: AtomicBool::new(false),
             requests: AtomicU64::new(0),
             errors: AtomicU64::new(0),
             timeouts: AtomicU64::new(0),
@@ -391,16 +400,57 @@ impl WorkerMetrics {
     }
 
     fn scout_instance_counts(&self) -> Option<(u64, u64, u64)> {
-        let path = self.scout_state_path.as_ref()?;
-        let mut cache = self.scout_counts_cache.lock().ok()?;
-        if let Some((updated, open, closed, unavailable)) = cache.as_ref()
-            && updated.elapsed() < Duration::from_secs(60)
+        let cache = self.scout_counts_cache.try_lock().ok()?;
+        let (updated, open, closed, unavailable) = cache.value.as_ref()?;
+        (updated.elapsed() < SCOUT_COUNTS_REFRESH_INTERVAL).then_some((
+            *open,
+            *closed,
+            *unavailable,
+        ))
+    }
+
+    fn refresh_scout_instance_counts(self: &Arc<Self>) {
+        let Some(path) = self.scout_state_path.clone() else {
+            return;
+        };
+        if self
+            .scout_counts_refreshing
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
         {
-            return Some((*open, *closed, *unavailable));
+            return;
         }
-        let counts = read_scout_instance_counts(path)?;
-        *cache = Some((Instant::now(), counts.0, counts.1, counts.2));
-        Some(counts)
+        let refresh_due =
+            self.scout_counts_cache
+                .try_lock()
+                .map(|mut cache| {
+                    if cache.last_refresh_attempt.is_some_and(|attempted| {
+                        attempted.elapsed() < SCOUT_COUNTS_REFRESH_INTERVAL
+                    }) {
+                        return false;
+                    }
+                    cache.last_refresh_attempt = Some(Instant::now());
+                    true
+                })
+                .unwrap_or(false);
+        if !refresh_due {
+            self.scout_counts_refreshing.store(false, Ordering::Release);
+            return;
+        }
+
+        let metrics = Arc::clone(self);
+        let _ = tokio::task::spawn_blocking(move || {
+            if let Some(counts) = read_scout_instance_counts(&path) {
+                let mut cache = metrics
+                    .scout_counts_cache
+                    .lock()
+                    .unwrap_or_else(|error| error.into_inner());
+                cache.value = Some((Instant::now(), counts.0, counts.1, counts.2));
+            }
+            metrics
+                .scout_counts_refreshing
+                .store(false, Ordering::Release);
+        });
     }
 }
 
@@ -494,6 +544,7 @@ async fn health() -> &'static str {
     "ok\n"
 }
 async fn metrics_handler(State(metrics): State<Arc<WorkerMetrics>>) -> String {
+    metrics.refresh_scout_instance_counts();
     metrics.render()
 }
 
@@ -511,6 +562,31 @@ pub(crate) async fn serve_metrics(addr: String, metrics: Arc<WorkerMetrics>) -> 
 mod tests {
     use super::*;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn metrics_route_returns_without_waiting_for_a_pending_scout_count_refresh() {
+        let metrics = WorkerMetrics::new(
+            "scout",
+            "test-scout",
+            Some(std::env::temp_dir().join("missing-scout-metrics-state.sqlite")),
+        );
+        let guard = metrics.scout_counts_cache.lock().unwrap();
+        metrics
+            .scout_counts_refreshing
+            .store(true, Ordering::Release);
+        let rendered = tokio::time::timeout(
+            Duration::from_millis(100),
+            metrics_handler(State(Arc::clone(&metrics))),
+        )
+        .await
+        .expect("metrics request must not wait for Scout SQLite refresh or cache lock");
+        drop(guard);
+        metrics
+            .scout_counts_refreshing
+            .store(false, Ordering::Release);
+        assert!(rendered.contains("app_strategy_worker_requests_total"));
+        assert!(!rendered.contains("app_scout_instances"));
+    }
 
     #[test]
     fn scout_metrics_separate_active_completed_and_stale_rows() {
@@ -561,6 +637,7 @@ mod tests {
 
         assert_eq!(read_scout_instance_counts(&path), Some((1, 2, 1)));
         let metrics = WorkerMetrics::new("scout", "live-momentum", Some(path.clone()));
+        metrics.scout_counts_cache.lock().unwrap().value = Some((Instant::now(), 1, 2, 1));
         let text = metrics.render();
         assert!(text.contains(
             "app_scout_instances{role=\"scout\",strategy=\"live-momentum\",status=\"open\"} 1"
