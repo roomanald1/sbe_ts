@@ -17,6 +17,7 @@ struct InsightsMarketEventResponder {
 use sbe_schema::{
     WriteBuf, enriched_symbol_price_codec::EnrichedSymbolPriceEncoder,
     enriched_symbol_price_codec::SBE_BLOCK_LENGTH as ENRICHED_PRICE_BLOCK_LENGTH,
+    enriched_symbol_price_codec::SBE_SCHEMA_VERSION as ENRICHED_PRICE_SCHEMA_VERSION,
     message_header_codec,
 };
 
@@ -396,6 +397,116 @@ mod market_event_rsocket_tests {
     }
 
     #[tokio::test]
+    async fn compressed_live_stream_delivers_no_evidence_heartbeat_to_subscribers() {
+        let (compressed_strategy_signal_events, _) = broadcast::channel(4);
+        let responder = InsightsMarketEventResponder {
+            events: broadcast::channel(4).0,
+            strategy_signals: broadcast::channel(4).0,
+            compressed_strategy_signal_events: compressed_strategy_signal_events.clone(),
+            strategy_maintenance_events: broadcast::channel(4).0,
+            legacy_strategy_signals: broadcast::channel(4).0,
+            latest_strategy_signals: Arc::new(DashMap::new()),
+            latest_compressed_strategy_signals: Arc::new(DashMap::new()),
+            latest_daily_strategy: Arc::new(std::sync::RwLock::new(None)),
+            scout_router: None,
+        };
+        let mut stream = responder.request_stream(
+            Payload::builder()
+                .set_data_utf8("strategy-signals:live:zlib-v1")
+                .build(),
+        );
+        let heartbeat = strategy::StrategyInsightUpdate {
+            contract_version: strategy::STRATEGY_INSIGHT_UPDATE_VERSION,
+            event_id: "strategy-stream-heartbeat:v1:1700000000000".into(),
+            event_time_ms: 1_700_000_000_000,
+            signal: None,
+            market: None,
+            taker_fee_rate: None,
+            daily_snapshot: None,
+            dated_carry_scan: None,
+            dated_carry_candidate: None,
+            dated_carry_settlement: None,
+        };
+        let encoded = serde_json::to_vec(&heartbeat).unwrap();
+        let compressed = crate::compress_live_strategy_update(&encoded).unwrap();
+        compressed_strategy_signal_events
+            .send(Bytes::from(compressed))
+            .unwrap();
+
+        let payload = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
+            .await
+            .expect("heartbeat should reach the subscribed stream")
+            .unwrap()
+            .unwrap();
+        let mut decoder = flate2::read::ZlibDecoder::new(payload.data().unwrap().as_ref());
+        let mut decoded = Vec::new();
+        std::io::Read::read_to_end(&mut decoder, &mut decoded).unwrap();
+        let received: strategy::StrategyInsightUpdate = serde_json::from_slice(&decoded).unwrap();
+
+        assert_eq!(received.event_id, heartbeat.event_id);
+        assert_eq!(received.event_time_ms, heartbeat.event_time_ms);
+        assert!(received.signal.is_none());
+        assert!(received.market.is_none());
+        assert!(received.daily_snapshot.is_none());
+        assert!(received.dated_carry_scan.is_none());
+        assert!(received.dated_carry_candidate.is_none());
+        assert!(received.dated_carry_settlement.is_none());
+    }
+
+    #[tokio::test]
+    async fn maintenance_stream_delivers_no_evidence_heartbeat_to_subscribers() {
+        let (strategy_maintenance_events, _) = broadcast::channel(4);
+        let responder = InsightsMarketEventResponder {
+            events: broadcast::channel(4).0,
+            strategy_signals: broadcast::channel(4).0,
+            compressed_strategy_signal_events: broadcast::channel(4).0,
+            strategy_maintenance_events: strategy_maintenance_events.clone(),
+            legacy_strategy_signals: broadcast::channel(4).0,
+            latest_strategy_signals: Arc::new(DashMap::new()),
+            latest_compressed_strategy_signals: Arc::new(DashMap::new()),
+            latest_daily_strategy: Arc::new(std::sync::RwLock::new(None)),
+            scout_router: None,
+        };
+        let mut stream = responder.request_stream(
+            Payload::builder()
+                .set_data_utf8("strategy-signals:maintenance")
+                .build(),
+        );
+        let heartbeat = strategy::StrategyInsightUpdate {
+            contract_version: strategy::STRATEGY_INSIGHT_UPDATE_VERSION,
+            event_id: "strategy-stream-heartbeat:v1:1700000000000".into(),
+            event_time_ms: 1_700_000_000_000,
+            signal: None,
+            market: None,
+            taker_fee_rate: None,
+            daily_snapshot: None,
+            dated_carry_scan: None,
+            dated_carry_candidate: None,
+            dated_carry_settlement: None,
+        };
+        strategy_maintenance_events
+            .send(Bytes::from(serde_json::to_vec(&heartbeat).unwrap()))
+            .unwrap();
+
+        let payload = tokio::time::timeout(std::time::Duration::from_secs(1), stream.next())
+            .await
+            .expect("heartbeat should reach the subscribed maintenance stream")
+            .unwrap()
+            .unwrap();
+        let received: strategy::StrategyInsightUpdate =
+            serde_json::from_slice(payload.data().unwrap()).unwrap();
+
+        assert_eq!(received.event_id, heartbeat.event_id);
+        assert_eq!(received.event_time_ms, heartbeat.event_time_ms);
+        assert!(received.signal.is_none());
+        assert!(received.market.is_none());
+        assert!(received.daily_snapshot.is_none());
+        assert!(received.dated_carry_scan.is_none());
+        assert!(received.dated_carry_candidate.is_none());
+        assert!(received.dated_carry_settlement.is_none());
+    }
+
+    #[tokio::test]
     async fn maintenance_stream_replays_daily_and_carry_updates_without_market_snapshots() {
         let latest = Arc::new(DashMap::new());
         let market = strategy::StrategyInsightUpdate {
@@ -559,7 +670,10 @@ mod market_event_rsocket_tests {
         assert_eq!(u16::from_le_bytes(enriched[0..2].try_into().unwrap()), 64);
         assert_eq!(u16::from_le_bytes(enriched[2..4].try_into().unwrap()), 4);
         assert_eq!(u16::from_le_bytes(enriched[4..6].try_into().unwrap()), 1);
-        assert_eq!(u16::from_le_bytes(enriched[6..8].try_into().unwrap()), 9);
+        assert_eq!(
+            u16::from_le_bytes(enriched[6..8].try_into().unwrap()),
+            ENRICHED_PRICE_SCHEMA_VERSION
+        );
         let header = MessageHeaderDecoder::default().wrap(ReadBuf::new(&enriched), 0);
         let decoded = EnrichedSymbolPriceDecoder::default().header(header);
         assert_eq!(&decoded.symbol()[..8], b"BTC-USDT");

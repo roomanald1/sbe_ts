@@ -975,41 +975,90 @@ fn register_feedback_variant(
 ) -> Result<(), (StatusCode, String)> {
     let incoming_id = variant_key(&source_profile);
     retention::ensure_variant_room(state, &incoming_id)?;
-    let registered = state
-        .variants
-        .entry(incoming_id)
-        .or_insert_with(|| RegisteredProfile {
-            profile: source_profile,
-            specs: event_specs(event).to_vec(),
-            samples: 0,
-            positive: 0,
-            realized_pnl: 0.0,
-            outcomes: Vec::new(),
-        });
-    if registered
-        .specs
-        .iter()
-        .any(|spec| !valid_spec(spec) || !parameters.contains_key(&spec.key))
-    {
-        return Err((
-            StatusCode::CONFLICT,
-            "feedback does not include valid parameter bounds".into(),
-        ));
+    let incoming_specs = event_specs(event);
+    let registered = state.variants.get(&incoming_id);
+    let mut newly_catalogued_specs = Vec::new();
+
+    if let Some(registered) = registered {
+        if registered
+            .specs
+            .iter()
+            .any(|spec| !valid_spec(spec) || !parameters.contains_key(&spec.key))
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "feedback does not include valid parameter bounds".into(),
+            ));
+        }
+
+        let canonical_specs = strategy::Strategy::from_name(&source_profile.strategy)
+            .map(strategy::scout_parameter_specs)
+            .unwrap_or_default();
+        for spec in incoming_specs {
+            if !valid_spec(spec) || !parameters.contains_key(&spec.key) {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "feedback does not include valid parameter bounds".into(),
+                ));
+            }
+            if registered.specs.contains(spec) {
+                continue;
+            }
+            // A profile can be registered before a later Scout probe adds a
+            // parameter from the same strategy catalogue. Permit only an
+            // exact catalogue definition for a previously absent key; never
+            // replace or reinterpret an existing key's bounds/grid.
+            if registered.specs.iter().any(|known| known.key == spec.key)
+                || !canonical_specs.contains(spec)
+            {
+                return Err((
+                    StatusCode::CONFLICT,
+                    "Scout feedback references an unregistered parameter probe".into(),
+                ));
+            }
+            newly_catalogued_specs.push(spec.clone());
+        }
+        if registered.profile.profile_id != profile_id
+            || &registered.profile.parameters != parameters
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "feedback profile does not match registered variant".into(),
+            ));
+        }
+    } else {
+        if incoming_specs
+            .iter()
+            .any(|spec| !valid_spec(spec) || !parameters.contains_key(&spec.key))
+        {
+            return Err((
+                StatusCode::CONFLICT,
+                "feedback does not include valid parameter bounds".into(),
+            ));
+        }
     }
-    if event_specs(event).iter().any(|spec| {
-        !valid_spec(spec) || !parameters.contains_key(&spec.key) || !registered.specs.contains(spec)
-    }) {
-        return Err((
-            StatusCode::CONFLICT,
-            "Scout feedback references an unregistered parameter probe".into(),
-        ));
+
+    if registered.is_none() {
+        state.variants.insert(
+            incoming_id,
+            RegisteredProfile {
+                profile: source_profile,
+                specs: incoming_specs.to_vec(),
+                samples: 0,
+                positive: 0,
+                realized_pnl: 0.0,
+                outcomes: Vec::new(),
+            },
+        );
+    } else if !newly_catalogued_specs.is_empty() {
+        state
+            .variants
+            .get_mut(&incoming_id)
+            .expect("registered variant checked above")
+            .specs
+            .extend(newly_catalogued_specs);
     }
-    if registered.profile.profile_id != profile_id || &registered.profile.parameters != parameters {
-        return Err((
-            StatusCode::CONFLICT,
-            "feedback profile does not match registered variant".into(),
-        ));
-    }
+
     Ok(())
 }
 
@@ -4980,6 +5029,122 @@ pub(crate) mod tests {
             structure_observation_disposition: None,
             net_return_percent: 1.0,
         }
+    }
+
+    #[test]
+    fn scout_feedback_registers_new_exact_strategy_catalogue_probe() {
+        let strategy_kind = strategy::Strategy::LiveMomentum;
+        let canonical = strategy::scout_parameter_specs(strategy_kind)
+            .into_iter()
+            .next()
+            .expect("live momentum has a Scout parameter catalogue");
+        let parameters = BTreeMap::from([(canonical.key.clone(), canonical.default)]);
+        let profile_id =
+            strategy::core::profiles::profile_id("BTC-USDT", "live-momentum", &parameters);
+        let profile = StrategyProfile {
+            profile_id: profile_id.clone(),
+            version: 0,
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            parameters: parameters.clone(),
+            learning_samples: 0,
+            positive_samples: 0,
+            realized_pnl: 0.0,
+        };
+        let mut state = LearningState::default();
+        let incoming_id = variant_key(&profile);
+        state.variants.insert(
+            incoming_id,
+            RegisteredProfile {
+                profile: profile.clone(),
+                specs: Vec::new(),
+                samples: 0,
+                positive: 0,
+                realized_pnl: 0.0,
+                outcomes: Vec::new(),
+            },
+        );
+        let mut event = scout_event();
+        if let FeedbackEvent::ScoutOutcome {
+            strategy,
+            profile_id: event_profile_id,
+            parameters: event_parameters,
+            specs,
+            ..
+        } = &mut event
+        {
+            *strategy = "live-momentum".into();
+            *event_profile_id = profile_id.clone();
+            *event_parameters = parameters.clone();
+            *specs = vec![canonical.clone()];
+        }
+
+        register_feedback_variant(&mut state, &event, profile, &parameters, &profile_id)
+            .expect("new exact strategy catalogue probes may be registered from feedback");
+        let registered = state.variants.values().next().unwrap();
+        assert_eq!(registered.specs, vec![canonical]);
+    }
+
+    #[test]
+    fn scout_feedback_rejects_conflicting_definition_for_registered_probe() {
+        let strategy_kind = strategy::Strategy::LiveMomentum;
+        let canonical = strategy::scout_parameter_specs(strategy_kind)
+            .into_iter()
+            .next()
+            .expect("live momentum has a Scout parameter catalogue");
+        let mut conflicting = canonical.clone();
+        conflicting.max += conflicting.step;
+        let parameters = BTreeMap::from([(canonical.key.clone(), canonical.default)]);
+        let profile_id =
+            strategy::core::profiles::profile_id("BTC-USDT", "live-momentum", &parameters);
+        let profile = StrategyProfile {
+            profile_id: profile_id.clone(),
+            version: 0,
+            symbol: "BTC-USDT".into(),
+            strategy: "live-momentum".into(),
+            parameters: parameters.clone(),
+            learning_samples: 0,
+            positive_samples: 0,
+            realized_pnl: 0.0,
+        };
+        let mut state = LearningState::default();
+        let incoming_id = variant_key(&profile);
+        state.variants.insert(
+            incoming_id.clone(),
+            RegisteredProfile {
+                profile: profile.clone(),
+                specs: vec![conflicting],
+                samples: 0,
+                positive: 0,
+                realized_pnl: 0.0,
+                outcomes: Vec::new(),
+            },
+        );
+        let mut event = scout_event();
+        if let FeedbackEvent::ScoutOutcome {
+            strategy,
+            profile_id: event_profile_id,
+            parameters: event_parameters,
+            specs,
+            ..
+        } = &mut event
+        {
+            *strategy = "live-momentum".into();
+            *event_profile_id = profile_id.clone();
+            *event_parameters = parameters.clone();
+            *specs = vec![canonical];
+        }
+        let specs_before = state.variants[&incoming_id].specs.clone();
+
+        let error =
+            register_feedback_variant(&mut state, &event, profile, &parameters, &profile_id)
+                .expect_err("a catalogue key cannot be redefined by feedback");
+        assert_eq!(error.0, StatusCode::CONFLICT);
+        assert_eq!(
+            error.1,
+            "Scout feedback references an unregistered parameter probe"
+        );
+        assert_eq!(state.variants[&incoming_id].specs, specs_before);
     }
 
     #[test]

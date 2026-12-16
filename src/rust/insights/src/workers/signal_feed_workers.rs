@@ -9,6 +9,106 @@ fn is_raw_symbol_price(bytes: &[u8]) -> bool {
         )
 }
 
+const STRATEGY_STREAM_HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
+
+fn strategy_stream_heartbeat(timestamp_ms: u64) -> strategy::StrategyInsightUpdate {
+    strategy::StrategyInsightUpdate {
+        contract_version: strategy::STRATEGY_INSIGHT_UPDATE_VERSION,
+        event_id: format!("strategy-stream-heartbeat:v1:{timestamp_ms}"),
+        event_time_ms: timestamp_ms,
+        signal: None,
+        market: None,
+        taker_fee_rate: None,
+        daily_snapshot: None,
+        dated_carry_scan: None,
+        dated_carry_candidate: None,
+        dated_carry_settlement: None,
+    }
+}
+
+async fn publish_strategy_stream_heartbeats(events: broadcast::Sender<Bytes>, compressed: bool) {
+    let mut ticker = tokio::time::interval(STRATEGY_STREAM_HEARTBEAT_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        ticker.tick().await;
+        if events.receiver_count() == 0 {
+            continue;
+        }
+        let update = strategy_stream_heartbeat(crate::now_ms());
+        let Ok(encoded) = serde_json::to_vec(&update) else {
+            continue;
+        };
+        let payload = if compressed {
+            crate::compress_live_strategy_update(&encoded)
+        } else {
+            Ok(encoded)
+        };
+        match payload {
+            Ok(payload) => {
+                let _ = events.send(Bytes::from(payload));
+            }
+            Err(error) => crate::service_log!(
+                "WARN",
+                "Could not encode Strategy stream heartbeat: {error}"
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod strategy_stream_heartbeat_tests {
+    use super::{publish_strategy_stream_heartbeats, strategy_stream_heartbeat};
+    use bytes::Bytes;
+    use tokio::sync::broadcast;
+
+    #[test]
+    fn heartbeat_is_a_fresh_protocol_update_without_market_or_decision_evidence() {
+        let heartbeat = strategy_stream_heartbeat(1_700_000_000_000);
+
+        assert_eq!(
+            heartbeat.contract_version,
+            strategy::STRATEGY_INSIGHT_UPDATE_VERSION
+        );
+        assert_eq!(
+            heartbeat.event_id,
+            "strategy-stream-heartbeat:v1:1700000000000"
+        );
+        assert_eq!(heartbeat.event_time_ms, 1_700_000_000_000);
+        assert!(heartbeat.signal.is_none());
+        assert!(heartbeat.market.is_none());
+        assert!(heartbeat.daily_snapshot.is_none());
+        assert!(heartbeat.dated_carry_scan.is_none());
+        assert!(heartbeat.dated_carry_candidate.is_none());
+        assert!(heartbeat.dated_carry_settlement.is_none());
+    }
+
+    #[tokio::test]
+    async fn publisher_emits_fresh_heartbeat_on_subscribed_stream() {
+        let (events, mut receiver) = broadcast::channel::<Bytes>(2);
+        let publisher = tokio::spawn(publish_strategy_stream_heartbeats(events, false));
+        let payload = tokio::time::timeout(std::time::Duration::from_secs(1), receiver.recv())
+            .await
+            .expect("publisher should emit immediately on its first tick")
+            .unwrap();
+        publisher.abort();
+
+        let heartbeat: strategy::StrategyInsightUpdate =
+            serde_json::from_slice(payload.as_ref()).unwrap();
+        assert!(
+            heartbeat
+                .event_id
+                .starts_with("strategy-stream-heartbeat:v1:")
+        );
+        assert!(heartbeat.event_time_ms > 0);
+        assert!(heartbeat.signal.is_none());
+        assert!(heartbeat.market.is_none());
+        assert!(heartbeat.daily_snapshot.is_none());
+        assert!(heartbeat.dated_carry_scan.is_none());
+        assert!(heartbeat.dated_carry_candidate.is_none());
+        assert!(heartbeat.dated_carry_settlement.is_none());
+    }
+}
+
 fn decode_signal_event(bytes: &[u8]) -> Option<SignalEventRequest> {
     let symbol_bytes = bytes.get(8..40)?;
     let symbol = std::str::from_utf8(symbol_bytes)

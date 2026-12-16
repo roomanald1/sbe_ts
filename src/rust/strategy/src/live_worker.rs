@@ -2329,6 +2329,7 @@ type InsightsStrategyStream =
     Pin<Box<dyn Stream<Item = anyhow::Result<crate::StrategyInsightUpdate>> + Send>>;
 
 pub(crate) const INSIGHTS_STRATEGY_STREAM_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+const INSIGHTS_STRATEGY_STREAM_HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(15);
 
 pub(crate) async fn bounded_insights_stream_connect<T, F>(
     stream_name: &'static str,
@@ -2349,7 +2350,20 @@ where
 async fn next_insights_update(
     stream: &mut InsightsStrategyStream,
 ) -> Option<anyhow::Result<crate::StrategyInsightUpdate>> {
-    stream.next().await
+    next_insights_update_with_timeout(stream, INSIGHTS_STRATEGY_STREAM_HEARTBEAT_TIMEOUT).await
+}
+
+async fn next_insights_update_with_timeout(
+    stream: &mut InsightsStrategyStream,
+    timeout: Duration,
+) -> Option<anyhow::Result<crate::StrategyInsightUpdate>> {
+    match tokio::time::timeout(timeout, stream.next()).await {
+        Ok(update) => update,
+        Err(_) => Some(Err(anyhow::anyhow!(
+            "Insights strategy stream heartbeat was not received within {} seconds",
+            timeout.as_secs_f64()
+        ))),
+    }
 }
 
 fn needs_walk_forward_evidence(
@@ -2702,7 +2716,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn quiet_insights_stream_stays_open_until_transport_closes() {
+    async fn quiet_insights_stream_stays_open_within_heartbeat_window() {
         let mut quiet_stream: InsightsStrategyStream = Box::pin(stream::pending::<
             anyhow::Result<crate::StrategyInsightUpdate>,
         >());
@@ -2713,12 +2727,24 @@ mod tests {
         .await;
         assert!(
             quiet_read.is_err(),
-            "quiet market data must not end the stream"
+            "quiet market data must not end the stream before a server heartbeat"
         );
 
         let mut closed_stream: InsightsStrategyStream =
             Box::pin(stream::empty::<anyhow::Result<crate::StrategyInsightUpdate>>());
         assert!(next_insights_update(&mut closed_stream).await.is_none());
+    }
+
+    #[tokio::test]
+    async fn silent_insights_stream_requests_resubscription_after_heartbeat_deadline() {
+        let mut stream: InsightsStrategyStream = Box::pin(stream::pending::<
+            anyhow::Result<crate::StrategyInsightUpdate>,
+        >());
+        let next = next_insights_update_with_timeout(&mut stream, Duration::from_millis(1)).await;
+        let Some(Err(error)) = next else {
+            panic!("a stalled stream must trigger resubscription");
+        };
+        assert!(error.to_string().contains("heartbeat was not received"));
     }
 
     #[tokio::test]

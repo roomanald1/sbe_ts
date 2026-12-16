@@ -1638,7 +1638,7 @@ async fn poll_daily_strategy_signals(
                     && bar.high.is_finite() && bar.high > 0.0);
                 bars.sort_by_key(|bar| bar.close_time_ms);
             }
-            let batch_as_of = now_ms();
+            let variant_day = now_ms() / INSIGHT_DAY_MS;
             let mut scout_variant_jobs = Vec::new();
             for strategy in strategies.iter().filter(|strategy| DAILY_STRATEGIES.contains(&strategy.as_str())) {
                 let pairs = if strategy == "risk-adjusted-trend-portfolio" {
@@ -1651,7 +1651,7 @@ async fn poll_daily_strategy_signals(
                         &parameters["strategy_profiles"],
                         symbol,
                         strategy,
-                        batch_as_of / INSIGHT_DAY_MS,
+                        variant_day,
                     ) {
                         scout_variant_jobs.push(((strategy.clone(), symbol.to_owned()), request, baseline));
                     }
@@ -1659,6 +1659,10 @@ async fn poll_daily_strategy_signals(
             }
             let remote_scout_variants = request_insight_parameter_probe_variant_batch(scout_variant_jobs)
                 .unwrap_or_default();
+            // The report freshness timestamp is the start of daily batch
+            // computation, not the earlier time before the remote probe read.
+            // The exact closed-candle timestamps remain in the source evidence.
+            let batch_as_of = now_ms();
             let (batch, audits) = insight_daily_batch(
                 &strategies,
                 &parameters["strategy_profiles"],
@@ -1692,6 +1696,37 @@ async fn poll_daily_strategy_signals(
                 "as_of_ms": daily_snapshot.as_of_ms,
                 "diagnostics": daily_snapshot.diagnostics.clone(),
             });
+            let update = strategy::StrategyInsightUpdate {
+                contract_version: strategy::STRATEGY_INSIGHT_UPDATE_VERSION,
+                event_id: format!("daily:{}:{event_time_ms}", strategy::probe_id(&sweep_signature)),
+                event_time_ms,
+                signal: None,
+                market: None,
+                taker_fee_rate: None,
+                daily_snapshot: Some(daily_snapshot),
+                dated_carry_scan: None,
+                dated_carry_candidate: None,
+                dated_carry_settlement: None,
+            };
+            if let Ok(encoded) = serde_json::to_vec(&update) {
+                let publish_lag_ms = now_ms().saturating_sub(event_time_ms);
+                publish_daily_strategy_update(
+                    bytes::Bytes::from(encoded),
+                    &strategy_signal_events,
+                    &strategy_maintenance_events,
+                    &legacy_strategy_signal_events,
+                    &latest_daily_strategy_update,
+                );
+                if publish_lag_ms >= 5_000 {
+                    crate::service_log!(
+                        "WARN",
+                        "Insights daily strategy snapshot publication lagged its batch timestamp by {} ms",
+                        publish_lag_ms,
+                    );
+                }
+            }
+            // Diagnostics are non-financial observability and must not delay
+            // the source-backed strategy update that carries its own evidence.
             if let Err(error) = retry_daily_diagnostics_delivery(|| {
                 auto_trader_rpc(
                     &auto,
@@ -1706,27 +1741,6 @@ async fn poll_daily_strategy_signals(
                 crate::service_log!(
                     "ERROR",
                     "Insights daily strategy diagnostics delivery failed: {error}"
-                );
-            }
-            let update = strategy::StrategyInsightUpdate {
-                contract_version: strategy::STRATEGY_INSIGHT_UPDATE_VERSION,
-                event_id: format!("daily:{}:{event_time_ms}", strategy::probe_id(&sweep_signature)),
-                event_time_ms,
-                signal: None,
-                market: None,
-                taker_fee_rate: None,
-                daily_snapshot: Some(daily_snapshot),
-                dated_carry_scan: None,
-                dated_carry_candidate: None,
-                dated_carry_settlement: None,
-            };
-            if let Ok(encoded) = serde_json::to_vec(&update) {
-                publish_daily_strategy_update(
-                    bytes::Bytes::from(encoded),
-                    &strategy_signal_events,
-                    &strategy_maintenance_events,
-                    &legacy_strategy_signal_events,
-                    &latest_daily_strategy_update,
                 );
             }
         }

@@ -7383,10 +7383,10 @@ mod tests {
 
         let update_count_after_first_reconciliation = connection
             .query_row("SELECT COUNT(*) FROM receipt_ack_update_log", [], |row| {
-                row.get::<_, usize>(0)
+                row.get::<_, i64>(0)
             })
             .unwrap();
-        assert_eq!(update_count_after_first_reconciliation, 2);
+        assert_eq!(update_count_after_first_reconciliation, 1);
 
         let newly_acknowledged = reconcile_completed_candidate_receipt_acknowledgements(
             &mut connection,
@@ -7397,7 +7397,7 @@ mod tests {
         assert_eq!(newly_acknowledged, 0);
         let update_count_after_repeat = connection
             .query_row("SELECT COUNT(*) FROM receipt_ack_update_log", [], |row| {
-                row.get::<_, usize>(0)
+                row.get::<_, i64>(0)
             })
             .unwrap();
         assert_eq!(

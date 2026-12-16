@@ -80,6 +80,14 @@ async fn main() -> anyhow::Result<()> {
             &latest_compressed_strategy_signal_updates,
         ),
     });
+    tokio::spawn(publish_strategy_stream_heartbeats(
+        signal_runtime.compressed_strategy_signal_events.clone(),
+        true,
+    ));
+    tokio::spawn(publish_strategy_stream_heartbeats(
+        signal_runtime.strategy_maintenance_events.clone(),
+        false,
+    ));
     tokio::spawn(poll_daily_strategy_signals(
         signal_store.clone(),
         signal_runtime.strategy_maintenance_events.clone(),
