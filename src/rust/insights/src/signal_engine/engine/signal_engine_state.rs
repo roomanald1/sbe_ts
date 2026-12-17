@@ -2721,11 +2721,34 @@ mod live_bar_tests {
 
     use super::{
         CanonicalOpportunityDisposition, LIVE_BAR_SOURCE_RECORD_LIMIT, ResearchSetupDetails,
-        SignalEngine, SourceRecordIdentity, StructureContinuationProjection,
+        SignalEngine, SourceRecordIdentity, StructureContinuationProjection, PRICE_WINDOW_MS,
+        SIGNAL_PRICE_SAMPLE_INTERVAL_MS,
         StructureIdentityCheckpoint, StructureReversalProjection,
         mint_structure_occurrence_identity,
     };
     use crate::signals::StructureClosedCandleCheckpoint;
+
+    #[test]
+    fn live_price_feature_history_is_second_bucketed_and_window_bounded() {
+        let mut engine = SignalEngine::default();
+        let mut latest = 0;
+        for second in 0..=4_000_u64 {
+            latest = second * 1_000 + 1;
+            assert!(engine.record_price_history_sample(latest, 100.0 + second as f64));
+            engine.prune(latest);
+        }
+
+        let (samples, latest_sample) = engine.price_state();
+        let max_samples = (PRICE_WINDOW_MS / SIGNAL_PRICE_SAMPLE_INTERVAL_MS) as usize + 1;
+        assert!(samples <= max_samples, "retained {samples} samples; max {max_samples}");
+        assert_eq!(latest_sample, Some((latest, 4_100.0)));
+        assert!(
+            engine
+                .prices
+                .front()
+                .is_some_and(|sample| sample.0 >= latest - PRICE_WINDOW_MS)
+        );
+    }
 
     fn reversal(result: &str) -> StructureReversalProjection {
         StructureReversalProjection {

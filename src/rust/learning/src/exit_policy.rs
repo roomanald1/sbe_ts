@@ -17,9 +17,13 @@ const MAX_VALIDATION_LOSS_PERCENT: f64 = 0.01;
 const MAX_VALIDATION_NEGATIVE_DIFFERENCE_RATE: f64 = 0.60;
 const MIN_VALIDATION_TENTH_PERCENTILE_DIFFERENCE_PERCENT: f64 = -0.25;
 const MIN_VALIDATION_WORST_DIFFERENCE_PERCENT: f64 = -0.50;
+#[cfg(any(test, feature = "test-support"))]
 const MAX_CANDIDATES_PER_PARAMETER: usize = 16;
+#[cfg(any(test, feature = "test-support"))]
 const MIN_POST_EXIT_PATH_SAMPLES: usize = 10;
+#[cfg(any(test, feature = "test-support"))]
 const MIN_HORIZON_COVERAGE_PERCENT: u64 = 80;
+#[cfg(any(test, feature = "test-support"))]
 const MAX_POST_EXIT_PATH_GAP_PERCENT: u64 = 20;
 const MAX_COUNTERFACTUAL_EXIT_FEE_RATE: f64 = 0.1;
 const MS_PER_DAY: f64 = 86_400_000.0;
@@ -66,6 +70,7 @@ pub(crate) struct ExitPolicyEvidence {
 }
 
 #[derive(Clone, Debug)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) struct ReplayObservation {
     event_id: String,
     exit_timestamp_ms: u64,
@@ -125,6 +130,7 @@ pub(crate) struct CandleReplayObservation {
     maximum_holding_duration_days: Option<f64>,
 }
 
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn unique_replay_observation_count(samples: &[ReplayObservation]) -> usize {
     samples
         .iter()
@@ -134,12 +140,14 @@ pub(crate) fn unique_replay_observation_count(samples: &[ReplayObservation]) -> 
 }
 
 #[derive(Clone, Debug)]
+#[cfg(any(test, feature = "test-support"))]
 struct EntryFillTiming {
     timestamp_ms: u64,
     notional_quote: f64,
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg(any(test, feature = "test-support"))]
 struct Quote {
     timestamp_ms: u64,
     bid: f64,
@@ -147,6 +155,7 @@ struct Quote {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg(any(test, feature = "test-support"))]
 struct FxQuote {
     timestamp_ms: u64,
     bid: f64,
@@ -155,6 +164,7 @@ struct FxQuote {
 }
 
 #[derive(Clone, Debug)]
+#[cfg(any(test, feature = "test-support"))]
 struct CounterfactualExitFeeAttribution {
     rate_by_timestamp: BTreeMap<u64, f64>,
     fee_currency_by_timestamp: BTreeMap<u64, String>,
@@ -163,6 +173,7 @@ struct CounterfactualExitFeeAttribution {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg(any(test, feature = "test-support"))]
 struct CandidateScore {
     parameters: ProfitProtectionParameters,
     maximum_holding_duration_days: Option<f64>,
@@ -171,6 +182,7 @@ struct CandidateScore {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg(any(test, feature = "test-support"))]
 struct CandidateTrainingScore {
     mean: f64,
     risk_adjusted: Option<f64>,
@@ -417,8 +429,10 @@ impl ProfitProtectionParameters {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 struct EmpiricalPolicyCandidates([Vec<f64>; 8]);
 
+#[cfg(any(test, feature = "test-support"))]
 impl EmpiricalPolicyCandidates {
     fn values(&self, dimension: ExitPolicyDimension) -> &[f64] {
         match dimension {
@@ -434,6 +448,7 @@ impl EmpiricalPolicyCandidates {
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn median_baseline(samples: &[ReplayObservation]) -> Option<ProfitProtectionParameters> {
     let median = |mut values: Vec<f64>| {
         values.sort_by(f64::total_cmp);
@@ -497,6 +512,7 @@ fn median_baseline(samples: &[ReplayObservation]) -> Option<ProfitProtectionPara
     })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn empirical_policy_candidates(
     samples: &[ReplayObservation],
     grids: &BTreeMap<&'static str, ParameterGrid>,
@@ -569,6 +585,7 @@ fn empirical_policy_candidates(
     EmpiricalPolicyCandidates(values)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn maximum_hold_duration_candidates(
     samples: &[ReplayObservation],
     strategy_name: &str,
@@ -602,6 +619,7 @@ fn maximum_hold_duration_candidates(
         .collect()
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn baseline_maximum_hold_duration(samples: &[ReplayObservation]) -> Option<f64> {
     if samples.is_empty()
         || samples
@@ -646,6 +664,7 @@ fn valid_policy_parameters(parameters: ProfitProtectionParameters) -> bool {
         .all(|value| value.is_finite() && value > 0.0)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn optional_enabled_policy_parameter(value: &Value) -> Option<Option<f64>> {
     match value.as_f64() {
         Some(value) if value.is_finite() && value == 0.0 => Some(None),
@@ -658,7 +677,7 @@ fn optional_enabled_policy_parameter(value: &Value) -> Option<Option<f64>> {
 /// Assess empirical policy candidates against complete executable paths.
 /// Candidate hold duration is evaluated only when every training sample has
 /// a valid entry timestamp and captured profile duration in the catalog range.
-#[cfg(test)]
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn select_exit_policy<'a, I>(
     observations: I,
     symbol: &str,
@@ -676,46 +695,7 @@ where
     select_exit_policy_from_samples(samples, strategy_name)
 }
 
-pub(crate) fn parse_exit_policy_observation_for_profile(
-    value: &Value,
-    symbol: &str,
-    strategy_name: &str,
-    profile_id: &str,
-    profile_version: u64,
-    cutoff_timestamp_ms: u64,
-) -> Option<ReplayObservation> {
-    if value["symbol"].as_str() != Some(symbol)
-        || value["strategy"].as_str() != Some(strategy_name)
-        || !observation_matches_profile_version(value, profile_id, profile_version)
-    {
-        return None;
-    }
-    parse_observation(value, symbol, strategy_name, cutoff_timestamp_ms)
-}
-
-pub(crate) fn replay_observation_path_rows(sample: &ReplayObservation) -> usize {
-    sample.path.len()
-}
-
-pub(crate) fn replay_observation_path_bytes(sample: &ReplayObservation) -> usize {
-    sample
-        .path
-        .len()
-        .saturating_mul(std::mem::size_of::<Quote>())
-}
-
-pub(crate) fn replay_observation_has_quote_currency_initial_risk(
-    sample: &ReplayObservation,
-) -> bool {
-    sample.initial_risk_quote.is_some()
-        && sample.initial_risk_currency == sample.quote_currency
-        && sample.quote_currency.is_some()
-}
-
-pub(crate) fn quote_path_bytes_for_rows(rows: usize) -> usize {
-    rows.saturating_mul(std::mem::size_of::<Quote>())
-}
-
+#[cfg(any(test, feature = "test-support"))]
 pub(crate) fn select_exit_policy_from_samples(
     mut samples: Vec<ReplayObservation>,
     strategy_name: &str,
@@ -1987,12 +1967,14 @@ where
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn valid_evidence_identifier(value: Option<&str>) -> bool {
     value.is_some_and(|value| {
         !value.trim().is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
     })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn fee_schedule_covers(schedule: &Value, timestamp_ms: u64) -> bool {
     let Some(effective_from) = schedule["effective_from_utc_ms"].as_u64() else {
         return false;
@@ -2006,6 +1988,7 @@ fn fee_schedule_covers(schedule: &Value, timestamp_ms: u64) -> bool {
     effective_from <= timestamp_ms && effective_to.is_none_or(|to| timestamp_ms < to)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn validate_fee_currency_conversion(
     conversion: &Value,
     fee_currency: &str,
@@ -2046,6 +2029,7 @@ fn validate_fee_currency_conversion(
 /// The legacy `counterfactual_exit_fee_rate` is deliberately not consulted:
 /// without this versioned attribution it is display-only and cannot enter
 /// net replay, modeled fee burden, or policy eligibility.
+#[cfg(any(test, feature = "test-support"))]
 fn counterfactual_exit_fee_attribution(
     value: &Value,
     symbol: &str,
@@ -2321,6 +2305,7 @@ fn counterfactual_exit_fee_attribution(
     })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn counterfactual_exit_fee_contract_complete(value: &Value) -> bool {
     let Some(symbol) = value["symbol"].as_str() else {
         return false;
@@ -2356,6 +2341,7 @@ fn counterfactual_exit_fee_contract_complete(value: &Value) -> bool {
 /// Coverage for a compacted event can verify its persisted fee source contract
 /// without pretending the durable quote pages have been replayed. Executable
 /// eligibility still requires hydration and the full raw-quote validator above.
+#[cfg(any(test, feature = "test-support"))]
 fn compact_counterfactual_exit_fee_source_complete(
     value: &Value,
     symbol: &str,
@@ -2511,6 +2497,7 @@ fn compact_counterfactual_exit_fee_source_complete(
     counterfactual_fee_fills_match_schedules(value, quote_currency, &schedule_map)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn counterfactual_fee_fills_match_schedules(
     value: &Value,
     quote_currency: &str,
@@ -2533,6 +2520,7 @@ fn counterfactual_fee_fills_match_schedules(
         })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn counterfactual_fee_fill_matches_schedule(
     fill: &Value,
     quote_currency: &str,
@@ -2582,6 +2570,7 @@ fn counterfactual_fee_fill_matches_schedule(
             || timestamp.is_some_and(|timestamp| fee_schedule_covers(schedule, timestamp)))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn gross_executable_excursion_extrema(
     entry_price: f64,
     quantity: f64,
@@ -2610,6 +2599,7 @@ fn gross_executable_excursion_extrema(
     ))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn net_executable_excursion_extrema(
     entry_price: f64,
     quantity: f64,
@@ -2667,6 +2657,7 @@ fn net_executable_excursion_extrema(
     ))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn gross_only_excursion_for_observation(
     value: &Value,
     symbol: &str,
@@ -2696,6 +2687,7 @@ fn gross_only_excursion_for_observation(
     Some([mfe, mae])
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn parse_observation(
     value: &Value,
     symbol: &str,
@@ -2980,6 +2972,7 @@ fn valid_maximum_hold_days(strategy_name: &str, days: f64) -> bool {
     (step_index - step_index.round()).abs() <= 1e-7
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn captured_maximum_hold_days_spec(context: &Value) -> Option<(f64, f64, f64, f64)> {
     let specification = &context["exit_parameter_provenance"]["strategy_parameter_specification"];
     let specification = &specification["maximum_hold_days"];
@@ -3013,6 +3006,7 @@ fn captured_maximum_hold_days_spec(context: &Value) -> Option<(f64, f64, f64, f6
         .then_some((default, minimum, maximum, step))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn valid_hold_days_in_captured_spec(days: f64, minimum: f64, maximum: f64, step: f64) -> bool {
     if !days.is_finite() || days < minimum || days > maximum || !step.is_finite() || step <= 0.0 {
         return false;
@@ -3097,6 +3091,7 @@ fn entry_fee_quote(entry: &Value, quote_currency: Option<&str>) -> Option<f64> {
     Some(reported_fees)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn entry_fill_timing(
     entry: &Value,
     quote_currency: Option<&str>,
@@ -3159,6 +3154,7 @@ fn entry_fill_timing(
     Some((initial_notional, fills))
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn measured_slippage_from_fill_lineage(observation: &Value, quote_currency: &str) -> Option<f64> {
     let entry_fills = observation["entry_context"]["entry_fill_links"].as_array()?;
     let exit_fills = observation["exit_fill_evidence"]["fills"].as_array()?;
@@ -3220,6 +3216,7 @@ fn measured_slippage_from_fill_lineage(observation: &Value, quote_currency: &str
         .then_some(measured_cost_quote)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn parse_timestamped_quote_currency_fx_path(
     evidence: &Value,
     symbol: &str,
@@ -3292,6 +3289,7 @@ fn parse_timestamped_quote_currency_fx_path(
     Some(rates)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn capital_efficiency_sample(
     sample: &ReplayObservation,
     outcome: ReplayOutcome,
@@ -3340,6 +3338,7 @@ fn valid_counterfactual_exit_fee_rate(rate: f64) -> bool {
     rate.is_finite() && (0.0..=MAX_COUNTERFACTUAL_EXIT_FEE_RATE).contains(&rate)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn has_horizon_coverage(path: &[Quote], exit_timestamp_ms: u64, horizon_ms: u64) -> bool {
     if path.len() < MIN_POST_EXIT_PATH_SAMPLES || horizon_ms == 0 {
         return false;
@@ -3367,6 +3366,7 @@ fn has_horizon_coverage(path: &[Quote], exit_timestamp_ms: u64, horizon_ms: u64)
         .all(|pair| pair[1].saturating_sub(pair[0]) <= edge_gap_limit)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn parse_quote(value: &Value) -> Option<Quote> {
     let quote = Quote {
         timestamp_ms: value["timestamp"].as_u64()?,
@@ -3381,20 +3381,12 @@ fn parse_quote(value: &Value) -> Option<Quote> {
         .then_some(quote)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn is_supported_quote_path(value: &Value) -> bool {
     value.as_array().is_some() || value["encoding"].as_str() == Some("executable_quote_path:v1")
 }
 
-pub(crate) fn observation_has_complete_executable_paths(value: &Value) -> bool {
-    value["pre_exit_price_path_evidence"]["complete"].as_bool() == Some(true)
-        && value["price_path_evidence"]["complete"].as_bool() == Some(true)
-        && ["pre_exit_price_path", "price_path"].iter().all(|key| {
-            executable_quote_path(&value[*key]).is_some_and(|quotes| {
-                !quotes.is_empty() && quotes.iter().all(|quote| parse_quote(quote).is_some())
-            })
-        })
-}
-
+#[cfg(any(test, feature = "test-support"))]
 fn executable_quote_path(value: &Value) -> Option<Vec<Value>> {
     if let Some(quotes) = value.as_array() {
         return Some(quotes.clone());
@@ -3431,6 +3423,7 @@ fn executable_quote_path(value: &Value) -> Option<Vec<Value>> {
         .collect()
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn executable_quote_samples(value: &Value) -> Option<Vec<Quote>> {
     if let Some(quotes) = value.as_array() {
         return quotes.iter().map(parse_quote).collect();
@@ -3462,6 +3455,7 @@ fn executable_quote_samples(value: &Value) -> Option<Vec<Quote>> {
         .collect()
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn replay_net_return(
     sample: &ReplayObservation,
     parameters: ProfitProtectionParameters,
@@ -3469,6 +3463,7 @@ fn replay_net_return(
     replay_outcome(sample, parameters).map(|outcome| outcome.net_return_percent)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn replay_net_return_with_hold_duration(
     sample: &ReplayObservation,
     parameters: ProfitProtectionParameters,
@@ -3479,6 +3474,7 @@ fn replay_net_return_with_hold_duration(
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(test, feature = "test-support"))]
 enum ReplayExitReason {
     StopLoss,
     BreakevenProtection,
@@ -3490,6 +3486,7 @@ enum ReplayExitReason {
 }
 
 #[derive(Clone, Copy, Debug)]
+#[cfg(any(test, feature = "test-support"))]
 struct ReplayOutcome {
     net_return_percent: f64,
     exit_price: f64,
@@ -3515,6 +3512,7 @@ fn metric_coverage(
     }
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn max_drawdown(returns: &[f64]) -> f64 {
     let (mut cumulative, mut peak, mut drawdown) = (0.0_f64, 0.0_f64, 0.0_f64);
     for value in returns {
@@ -3537,6 +3535,7 @@ fn add_metric(
     report.coverage.insert(key.to_owned(), coverage);
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn quote_currency_fx_rate_at(
     sample: &ReplayObservation,
     timestamp_ms: u64,
@@ -3561,6 +3560,7 @@ fn quote_currency_fx_rate_at(
     (rate.is_finite() && rate > 0.0).then_some(rate)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn replay_account_currency_return(
     sample: &ReplayObservation,
     outcome: ReplayOutcome,
@@ -3580,6 +3580,7 @@ fn replay_account_currency_return(
         .then_some(net_pnl_usd / initial_notional_usd * 100.0)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn exit_policy_metrics(
     paired: &[(&ReplayObservation, f64, f64, ReplayOutcome)],
     strategy_name: &str,
@@ -4274,6 +4275,7 @@ fn exit_policy_metrics(
     report
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn counterfactual_exit_fee_quote(
     sample: &ReplayObservation,
     executable_price: f64,
@@ -4307,6 +4309,7 @@ fn counterfactual_exit_fee_quote(
     fee_in_quote.is_finite().then_some(fee_in_quote)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn replay_outcome(
     sample: &ReplayObservation,
     parameters: ProfitProtectionParameters,
@@ -4314,6 +4317,7 @@ fn replay_outcome(
     replay_outcome_with_hold_duration(sample, parameters, sample.maximum_holding_duration_days)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn replay_outcome_with_hold_duration(
     sample: &ReplayObservation,
     parameters: ProfitProtectionParameters,
@@ -4428,6 +4432,7 @@ fn replay_outcome_with_hold_duration(
     })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn replay_quote_return(sample: &ReplayObservation, quote: &Quote) -> Option<f64> {
     let notional = sample.entry_price * sample.quantity;
     if !notional.is_finite() || notional <= 0.0 {
@@ -4449,6 +4454,7 @@ fn replay_quote_return(sample: &ReplayObservation, quote: &Quote) -> Option<f64>
     net_percent.is_finite().then_some(net_percent)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn score_with_hold_duration(
     samples: &[ReplayObservation],
     parameters: ProfitProtectionParameters,
@@ -4482,6 +4488,7 @@ fn score_with_hold_duration(
     })
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn candidate_training_score_improves(
     candidate: CandidateTrainingScore,
     current: &CandidateScore,
@@ -4497,6 +4504,7 @@ fn candidate_training_score_improves(
             && candidate.mean > current.training_mean + f64::EPSILON)
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn baseline_score(samples: &[ReplayObservation]) -> Option<f64> {
     let returns = samples
         .iter()
@@ -4545,6 +4553,7 @@ fn passes_downside_gate(
         && worst_difference >= MIN_VALIDATION_WORST_DIFFERENCE_PERCENT
 }
 
+#[cfg(any(test, feature = "test-support"))]
 fn candidate_values(min: f64, max: f64, step: f64) -> Vec<f64> {
     if !min.is_finite() || !max.is_finite() || !step.is_finite() || step <= 0.0 || max < min {
         return Vec::new();

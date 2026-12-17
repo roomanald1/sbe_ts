@@ -61,8 +61,6 @@ struct OpenStrategyPosition {
     exit_control_mode: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     carry_details: Option<DatedCarryPosition>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    price_path_evidence: Option<serde_json::Value>,
     /// Event-driven executable-price excursion summary for the active trade.
     /// This is a bounded operational summary, not a retained quote path.
     #[serde(skip_serializing_if = "Option::is_none")]

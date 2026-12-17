@@ -19,16 +19,7 @@ fn external_close_audit_payload(
         "entry_timestamp_ms": position.entry_timestamp_ms,
         "effective_stop_loss_percent": position.stop_loss_percent,
         "effective_take_profit_percent": position.take_profit_percent.or(position.horizon_take_profit_percent),
-        "price_path": position.price_path.iter().map(|sample| serde_json::json!({
-            "timestamp": sample.timestamp,
-            "bid": sample.bid,
-            "ask": sample.ask,
-            "source_updated_at_ms": sample.source_updated_at_ms,
-            "freshness_contract_version": sample.freshness_contract_version,
-            "freshness_max_age_ms": sample.freshness_max_age_ms,
-            "source_fresh": sample.source_fresh,
-        })).collect::<Vec<_>>(),
-        "price_path_evidence": price_path_excursion_evidence(position, current_time_ms()),
+        "running_excursion_evidence": running_excursion_evidence(position, current_time_ms()),
         "entry_quantity": prior_quantity.abs(),
         "close_quantity": closed_quantity,
         "entry_position_side": if prior_quantity > 0.0 { "long" } else { "short" },
@@ -356,7 +347,7 @@ mod external_close_audit_tests {
     use super::*;
 
     #[test]
-    fn external_close_payload_captures_entry_and_path_context() {
+    fn external_close_payload_captures_entry_without_historical_paths() {
         let position = TraderPosition {
             entry_decision_id: Some("decision-4".into()),
             entry_fees: 0.25,
@@ -364,12 +355,6 @@ mod external_close_audit_tests {
             stop_loss_percent: Some(4.0),
             take_profit_percent: None,
             horizon_take_profit_percent: Some(8.0),
-            price_path: vec![TradePriceSample {
-                timestamp: 1_500,
-                bid: 10.0,
-                ask: 11.0,
-                ..TradePriceSample::default()
-            }],
             ..TraderPosition::default()
         };
         let payload = external_close_audit_payload("ETH-USDT", -3.0, 1.25, 12.0, &position);
@@ -378,7 +363,8 @@ mod external_close_audit_tests {
         assert_eq!(payload["entry_quantity"], 3.0);
         assert_eq!(payload["close_quantity"], 1.25);
         assert_eq!(payload["effective_take_profit_percent"], 8.0);
-        assert_eq!(payload["price_path"][0]["ask"], 11.0);
+        assert!(payload.get("price_path").is_none());
+        assert!(payload.get("price_path_evidence").is_none());
     }
 
     #[test]

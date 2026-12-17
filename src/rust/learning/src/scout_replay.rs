@@ -8322,16 +8322,7 @@ mod tests {
                         "status":"untested","stop_anchor":"sweep_extreme",
                         "stop_price":99.0,"stop_buffer_atr":0.05,
                         "target_anchor":"confirmed_opposing_swing","target_price":105.0,
-                        "source_quote_path_digest":"sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-                        "quote_fx_path_digest":"sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
                         "modeled_cost_status":"per_arm_exit_fee_schedule_unavailable",
-                        "counterfactual_path":{
-                            "status":"no_trigger","observation_window_complete":true,
-                            "fallback":"unchanged_baseline","trigger_kind":null,
-                            "executable_side":null,"trigger_timestamp_ms":null,
-                            "trigger_quote_price":null,"source_record_id":null,
-                            "observation_end_timestamp_ms":1200,"reason":"no trigger in sourced window"
-                        },
                         "blockers":["market_depth_and_fill_evidence_unavailable"]
                     }}
             })
@@ -8414,9 +8405,10 @@ mod tests {
             assessment["alternative_arm_evidence"][0]["stop_buffer_atr"],
             0.05
         );
-        assert_eq!(
-            assessment["alternative_arm_evidence"][0]["counterfactual_path"]["status"],
-            "no_trigger"
+        assert!(
+            assessment["alternative_arm_evidence"][0]
+                .get("counterfactual_path")
+                .is_none()
         );
         assert_eq!(assessment["evidence_run_id"], "run-1");
         assert_eq!(assessment["source_event_ids"].as_array().unwrap().len(), 4);

@@ -196,8 +196,6 @@ impl RSocket for PaperExchangeRSocketResponder {
                 "/internal/market-book",
                 "/internal/market-mark",
                 "/internal/market-mark-evidence",
-                "/internal/market-history",
-                "/internal/market-quote-path",
                 "/internal/insights-inputs",
                 "/internal/market-histories",
             ];

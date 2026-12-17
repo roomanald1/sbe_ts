@@ -2503,8 +2503,6 @@ async fn accept_exit_timing_observation(
         || observation["symbol"].as_str().is_none()
         || observation["strategy"].as_str().is_none()
         || !valid_number("exit_return_percent")
-        || !valid_number("post_exit_return_percent")
-        || !valid_number("missed_return_percent")
     {
         return Err((
             StatusCode::BAD_REQUEST,

@@ -2,6 +2,7 @@
 """Interactive, read-only Codex/Beads monitoring dashboard."""
 
 import argparse
+import base64
 import os
 import re
 import subprocess
@@ -292,12 +293,14 @@ class AgentUI(App):
 
     BINDINGS = [
         Binding("r", "refresh", "Refresh"),
+        Binding("c", "copy_all", "Copy All"),
         Binding("1", "show_overview", "Overview"),
         Binding("2", "show_progress", "Progress"),
         Binding("3", "show_tests", "Tests"),
         Binding("4", "show_beads", "Beads"),
         Binding("5", "show_git", "Git"),
         Binding("6", "show_activity", "Activity"),
+        Binding("escape", "back_to_epics", "Back to Epics"),
         Binding("q", "quit", "Quit"),
     ]
 
@@ -350,6 +353,7 @@ class AgentUI(App):
                     name,
                     id=f"nav-{name.lower()}"
                 )
+            yield Button("Copy All", id="copy-all")
 
         with Vertical(id="details"):
             yield Static(
@@ -371,8 +375,51 @@ class AgentUI(App):
 
     def on_button_pressed(self, event: Button.Pressed):
         name = event.button.label.plain
-        if name in SECTIONS:
+        if event.button.id == "copy-all":
+            self.action_copy_all()
+        elif name in SECTIONS:
             self.show_section(name)
+
+    def action_copy_all(self):
+        if not self.report:
+            self.notify("No report loaded yet.", severity="warning")
+            return
+
+        data = self.data
+        header = (
+            f"AGENT DASHBOARD EXPORT\n"
+            f"Task: {self.bead_id}\n"
+            f"Status: {data.get('status', 'UNKNOWN')}\n"
+            f"Last update: {data.get('last_update', 'Unknown')}\n"
+            f"Blocking downstream: {data.get('blocking', 0)}\n"
+            f"Prerequisites: {data.get('dependencies', 0)}\n"
+            f"Implementation progress: Not estimated\n"
+          f"Confirmed: {data.get('verified', 0)}/{data.get('gate_count', 0)} gates\n"
+            f"\n{'=' * 65}\n\n"
+        )
+
+        content = header + self.report
+        encoded = base64.b64encode(content.encode("utf-8")).decode("ascii")
+
+        # OSC 52: request clipboard copy through terminal emulator.
+        sequence = f"\x1b]52;c;{encoded}\x07"
+
+        try:
+            with open("/dev/tty", "w") as terminal:
+                terminal.write(sequence)
+                terminal.flush()
+            self.notify(
+                f"Sent {len(content):,} characters to terminal clipboard."
+            )
+        except OSError as exc:
+            self.notify(
+                f"Clipboard unavailable: {exc}",
+                severity="error"
+            )
+
+    def action_back_to_epics(self):
+        self.exit(result="back")
+
 
     def action_refresh(self):
         self.refresh_report()
@@ -470,7 +517,7 @@ class AgentUI(App):
             "INFERRED IMPLEMENTATION\n"
             + (
                 f"{progress_bar(inferred)} {inferred:.1f}%\n"
-                "Heuristic estimate"
+                "Reported estimate"
                 if inferred is not None
                 else "Not scored"
             )
@@ -542,22 +589,139 @@ class AgentUI(App):
                 "R = refresh now, Q = quit."
             )
 
-        elif name == "Progress":
-            lines = [
-                "IMPLEMENTATION MILESTONES",
-                "-------------------------",
-            ]
 
-            for milestone, state, value in d["milestones"]:
-                lines.append(
-                    f"[{value:.2f}] {milestone}: {state}"
+
+        elif name == "Progress":
+            lines = []
+
+            def heading(title):
+                lines.extend([
+                    "",
+                    title,
+                    "━" * 66,
+                    "",
+                ])
+
+            def item(title, detail=None, state=None):
+                prefix = f"[{state}] " if state else "• "
+                lines.append(prefix + title)
+                if detail:
+                    lines.append("    " + detail)
+                lines.append("")
+
+            # Most recent task-specific progress update.
+            updates = re.findall(
+                r"(?ms)^\s*\[(20\d{2}-\d{2}-\d{2} "
+                r"\d{2}:\d{2})\]\s+([^\n]+)\n"
+                r"(.*?)(?=^\s*\[20\d{2}-|\Z)",
+                d["updates"],
+            )
+            updates.sort(key=lambda entry: entry[0], reverse=True)
+
+            heading("CURRENT FOCUS — LAST REPORTED")
+
+            if updates:
+                timestamp, author, body = updates[0]
+                lines.append(f"Updated: {timestamp}")
+                lines.append(f"Agent:   {author.strip()}")
+                lines.append("")
+
+                # Split long updates into readable sentences.
+                paragraphs = re.split(
+                    r"(?<=[.!?])\s+(?=[A-Z])",
+                    body.strip(),
                 )
+
+                for paragraph in paragraphs:
+                    paragraph = paragraph.strip()
+                    if paragraph:
+                        lines.append("• " + paragraph)
+                        lines.append("")
+            else:
+                lines.append("No recent task-specific update available.")
+
+            heading("IMPLEMENTATION WORK ITEMS")
+
+            milestones = d.get("milestones", [])
+
+            if milestones:
+                for title, state, value in milestones:
+                    if value >= 1:
+                        label = "VERIFIED"
+                    elif value > 0:
+                        label = "REPORTED"
+                    else:
+                        label = "PENDING"
+
+                    item(title, state, label)
+            else:
+                lines.append("No milestone definitions for this task.")
+
+            heading("OUTSTANDING / BLOCKED WORK")
+
+            outstanding = d.get("outstanding", "").strip()
+
+            if outstanding:
+                for raw_line in outstanding.splitlines():
+                    entry = raw_line.strip()
+                    if not entry:
+                        continue
+
+                    # Remove date prefix for readability.
+                    entry = re.sub(
+                        r"^\[20\d{2}-\d{2}-\d{2} "
+                        r"\d{2}:\d{2}\]\s*",
+                        "",
+                        entry,
+                    )
+
+                    item(entry)
+            else:
+                lines.append("No outstanding work recorded.")
+
+            heading("ACCEPTANCE CHECKLIST")
+
+            remaining = d.get("remaining", "")
+
+            gate_lines = re.findall(
+                r"^\s*(\d+)\.\s+\[([ xX✓])\]\s+(.+)$",
+                remaining,
+                re.M,
+            )
+
+            if gate_lines:
+                for number, mark, title in gate_lines:
+                    checked = mark.lower() == "x" or mark == "✓"
+                    label = "PASS" if checked else "OPEN"
+                    item(f"{number}. {title}", state=label)
+            else:
+                lines.append("No acceptance gates found.")
+
+            heading("PROGRESS SUMMARY")
+
+            inferred = d.get("inferred")
+            confirmed = d.get("confirmed")
+
+            lines.append(
+                "Implementation estimate: "
+                + (
+                    f"{inferred:.1f}%"
+                    if inferred is not None
+                    else "Not scored"
+                )
+            )
+
+            lines.append(
+                "Acceptance gates checked: "
+                f"{d.get('verified', 0)}/"
+                f"{d.get('gate_count', 0)}"
+            )
 
             lines.extend([
                 "",
-                "ACCEPTANCE GATES",
-                "----------------",
-                d["remaining"],
+                "Implementation is an estimate based on reported evidence.",
+                "Acceptance requires independent verification.",
+                "Current focus is the last reported update, not a live trace.",
             ])
 
             content = "\n".join(lines)
@@ -615,9 +779,20 @@ class AgentUI(App):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
+    parser.add_argument("--task", default=None)
     parser.add_argument(
-        "--task",
-        default="sbe_ts-tcc0.8.2"
+        "--from-browser",
+        action="store_true"
     )
     args = parser.parse_args()
-    AgentUI(args.task).run()
+    if args.task is None:
+        raise SystemExit(
+            subprocess.call(
+                [sys.executable, str(ROOT / "scripts/agent-browser.py")],
+                cwd=ROOT,
+            )
+        )
+    outcome = AgentUI(args.task).run()
+
+    if args.from_browser and outcome == "back":
+        raise SystemExit(10)

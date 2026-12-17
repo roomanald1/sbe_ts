@@ -436,6 +436,55 @@ def bead_summary(issue):
 
 def recent_tests():
     """Compact, read-only summary of recent test evidence."""
+    heading("CURRENT TEST RESULTS")
+    # Latest known completed results, selected from task-specific logs.
+    # Never treat a focused pass as clearing a full-suite failure.
+    import re as _re
+    from datetime import datetime as _dt
+
+    components = {
+        "AutoTrader": ["sim052-auto-trader-final.log", "sim052-auto-trader.log", "sim052-autotrader.log"],
+        "Learning": ["sim052-learning-final.log", "sim052-learning.log"],
+        "Strategy": ["sim052-strategy.log"],
+        "PaperExchange": ["sim052-paper-exchange.log"],
+        "Insights": ["sim052-insights-pass.log", "sim052-insights-after.log",
+                     "sim052-insights-current.log", "sim052-insights.log"],
+        "PM lifecycle (focused)": ["sim052-pm-lifecycle-latest.log",
+                                   "sim052-pm-lifecycle.log"],
+    }
+    result_re = _re.compile(
+        r"test result:\s*(ok|FAILED)\.\s*(\d+)\s+passed;\s*(\d+)\s+failed",
+        _re.I,
+    )
+    for component, names in components.items():
+        found = []
+        for name in names:
+            path = Path("/tmp") / name
+            if not path.is_file():
+                continue
+            try:
+                with path.open("rb") as f:
+                    f.seek(0, 2)
+                    f.seek(max(0, f.tell() - 262144))
+                    content = f.read().decode("utf-8", errors="replace")
+                matches = list(result_re.finditer(content))
+                if matches:
+                    # A Rust invocation can contain several test summaries.
+                    # Prefer the largest completed suite rather than a trailing
+                    # empty doc-test or integration-test suite.
+                    passed = sum(int(m.group(2)) for m in matches)
+                    failed = sum(int(m.group(3)) for m in matches)
+                    found.append((path.stat().st_mtime, passed,
+                                  failed, name))
+            except OSError:
+                continue
+        if found:
+            _, passed, failed, name = max(found)
+            status = "PASSED" if failed == 0 else "FAILED"
+            print(f"  {component}: {status} ({passed} passed, {failed} failed) [{name}]")
+        else:
+            print(f"  {component}: No completed result found")
+    print()
     heading("RECENT TEST EVIDENCE")
 
     import json
@@ -443,6 +492,7 @@ def recent_tests():
     roots = [
         Path.home() / ".cache/sbe-diagnostics",
         ROOT / "reports",
+        Path("/tmp"),
     ]
 
     candidates = []
@@ -463,6 +513,10 @@ def recent_tests():
             if not any(
                 key in name
                 for key in ("bounded-", "test_failures-", "test", "affected_tests-")
+            ) and not (
+                root == Path("/tmp")
+                and name.startswith("sim052-")
+                and name.endswith(".log")
             ):
                 continue
 
@@ -474,8 +528,8 @@ def recent_tests():
 
     candidates.sort(reverse=True)
 
-    # Bounded scan: inspect only the 12 most recent matching files.
-    candidates = candidates[:12]
+    # Include enough evidence to cover several components.
+    candidates = candidates[:20]
 
     if not candidates:
         print("  No recent test evidence found.")

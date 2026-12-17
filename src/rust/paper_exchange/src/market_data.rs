@@ -12,7 +12,7 @@ use rsocket_rust_transport_websocket::WebsocketClientTransport;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::{HashMap, HashSet, VecDeque},
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc, Mutex as StdMutex, OnceLock, RwLock,
@@ -26,22 +26,17 @@ const BOOK_DEPTH: usize = 7;
 const BOOK_MESSAGE_LENGTH: usize = 272;
 const TICKER_MESSAGE_LENGTH: usize = 64;
 const MAX_MARKET_BOOK_SUBSCRIPTIONS: usize = 256;
-const MAX_TICKER_HISTORY_SYMBOLS: usize = 128;
+const MAX_TRACKED_TICKER_SYMBOLS: usize = 128;
 const MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
 const MAX_MARK_EVIDENCE_PER_SYMBOL: usize =
-    (TICKER_HISTORY_RETENTION.as_secs() / MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL.as_secs()) as usize;
-const MAX_MARK_EVIDENCE_RECORDS: usize = MAX_TICKER_HISTORY_SYMBOLS * MAX_MARK_EVIDENCE_PER_SYMBOL;
+    (MARK_EVIDENCE_RETENTION.as_secs() / MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL.as_secs()) as usize;
+const MAX_MARK_EVIDENCE_RECORDS: usize = MAX_TRACKED_TICKER_SYMBOLS * MAX_MARK_EVIDENCE_PER_SYMBOL;
 const MAX_MARK_EVIDENCE_PAGE_SIZE: u16 = 500;
 const FEED_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const BOOK_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(10);
 const TICKER_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
-const TICKER_HISTORY_SAMPLE_INTERVAL: Duration = Duration::from_secs(10);
-const TICKER_HISTORY_RETENTION: Duration = Duration::from_secs(30 * 60);
+const MARK_EVIDENCE_RETENTION: Duration = Duration::from_secs(30 * 60);
 const MARK_EVIDENCE_RETENTION_SWEEP_INTERVAL: Duration = Duration::from_secs(60);
-const EXECUTABLE_PATH_SAMPLE_INTERVAL: Duration = Duration::from_secs(1);
-const EXECUTABLE_PATH_RETENTION: Duration = Duration::from_secs(10 * 60);
-const MAX_EXECUTABLE_PATH_SYMBOLS: usize = MAX_MARKET_BOOK_SUBSCRIPTIONS;
-const MAX_EXECUTABLE_PATH_SAMPLES_PER_SYMBOL: usize = 600;
 const MARKET_MARK_FRESHNESS: Duration = Duration::from_secs(5);
 const MAX_HELD_SYMBOLS_PER_REQUEST: usize = 64;
 const MAX_HELD_SYMBOLS_QUERY_BYTES: usize = 2_048;
@@ -70,16 +65,20 @@ pub struct BookSnapshot {
 }
 
 #[derive(Default)]
-struct Histories {
-    by_symbol: HashMap<String, Vec<(u64, f64)>>,
-    executable_paths: HashMap<String, ExecutablePathHistory>,
+struct MarketState {
+    latest_ticker_by_symbol: HashMap<String, (u64, f64)>,
+    last_persisted_mark: HashMap<String, PersistedMarkCursor>,
 }
 
-#[derive(Default)]
-struct ExecutablePathHistory {
+#[derive(Clone, Default)]
+struct PersistedMarkCursor {
     source_epoch: String,
-    samples: VecDeque<ExecutableQuoteSample>,
-    persisted_source_cursor: Option<u64>,
+    source_cursor: u64,
+    timestamp_ms: u64,
+    bid: f64,
+    bid_size: f64,
+    ask: f64,
+    ask_size: f64,
 }
 
 #[derive(Clone, Default)]
@@ -87,50 +86,6 @@ struct MarkEvidenceLedgerState {
     last_sweep_ms: u64,
     row_count: usize,
     rows_by_symbol: HashMap<String, usize>,
-}
-
-#[derive(Clone, Copy)]
-struct ExecutableQuoteSample {
-    timestamp_ms: u64,
-    bid: f64,
-    bid_size: f64,
-    ask: f64,
-    ask_size: f64,
-    source_cursor: u64,
-}
-
-#[derive(Serialize)]
-struct ExecutableQuotePathResponse {
-    schema_version: u32,
-    symbol: String,
-    source_system: &'static str,
-    persistence_status: &'static str,
-    captured_at_ms: u64,
-    latest_sample_age_ms: Option<u64>,
-    source_epoch: String,
-    sample_interval_ms: u64,
-    retention_ms: u64,
-    coverage_start_ms: Option<u64>,
-    coverage_end_ms: Option<u64>,
-    maximum_observed_gap_ms: u64,
-    truncated: bool,
-    samples: Vec<ExecutableQuotePathPoint>,
-}
-
-#[derive(Serialize)]
-struct ExecutableQuotePathPoint {
-    timestamp_ms: u64,
-    bid: f64,
-    ask: f64,
-    source_cursor: u64,
-    source_record_id: String,
-}
-
-#[derive(Deserialize)]
-struct ExecutableQuotePathQuery {
-    symbol: String,
-    since_ms: Option<u64>,
-    limit: Option<usize>,
 }
 
 struct BookSubscriptionState(AtomicU8);
@@ -156,7 +111,7 @@ impl BookSubscriptionState {
 pub struct MarketData {
     books: RwLock<HashMap<String, Arc<BookSnapshot>>>,
     executable_mark_subscribers: StdMutex<HashMap<String, broadcast::Sender<serde_json::Value>>>,
-    histories: Mutex<Histories>,
+    market_state: Mutex<MarketState>,
     subscriptions: Mutex<HashMap<String, Arc<BookSubscriptionState>>>,
     feed_client: Mutex<Option<Arc<Client>>>,
     source_epoch: Option<String>,
@@ -219,7 +174,7 @@ impl MarketData {
         let data = Arc::new(Self {
             books: RwLock::new(HashMap::new()),
             executable_mark_subscribers: StdMutex::new(HashMap::new()),
-            histories: Mutex::new(Histories::default()),
+            market_state: Mutex::new(MarketState::default()),
             subscriptions: Mutex::new(HashMap::new()),
             feed_client: Mutex::new(None),
             source_epoch: source_timestamp.map(|timestamp| {
@@ -256,7 +211,7 @@ impl MarketData {
                     })
             },
         });
-        Self::start_ticker_history(Arc::clone(&data));
+        Self::start_ticker_updates(Arc::clone(&data));
         data
     }
 
@@ -366,25 +321,11 @@ impl MarketData {
                                         let mut live_mark = book.clone();
                                         clear_book_source_identity(&mut live_mark);
                                         data.publish_executable_mark(&symbol, &live_mark);
-                                        data.record_executable_path_sample(&symbol, &book).await;
                                         let mut source_evidence_persisted = false;
                                         let mut mark_evidence_write_failed = false;
-                                        if let Some(sample) = book_history_sample(&book) {
-                                            let _ = data
-                                                .record_history_sample(
-                                                    &symbol,
-                                                    sample.timestamp_ms,
-                                                    sample.mid,
-                                                )
-                                                .await;
-                                        }
-                                        if data
-                                            .executable_mark_evidence_sample_due(&symbol, &book)
-                                            .await
-                                            && let Some(evidence) = book_history_sample(&book)
-                                                .and_then(|sample| {
-                                                    sample.into_evidence(&symbol, &book)
-                                                })
+                                        if data.mark_evidence_sample_due(&symbol, &book).await
+                                            && let Some(evidence) =
+                                                mark_evidence_from_book(&symbol, &book)
                                         {
                                             if let Err(error) = persist_mark_evidence(
                                                 data.mark_evidence_path.clone(),
@@ -398,9 +339,7 @@ impl MarketData {
                                                 );
                                             } else {
                                                 source_evidence_persisted = data
-                                                    .record_persisted_executable_path_sample(
-                                                        &symbol, &book,
-                                                    )
+                                                    .record_persisted_mark_evidence(&symbol, &book)
                                                     .await;
                                             }
                                         }
@@ -461,7 +400,7 @@ impl MarketData {
         Ok(())
     }
 
-    fn start_ticker_history(data: Arc<Self>) {
+    fn start_ticker_updates(data: Arc<Self>) {
         tokio::spawn(async move {
             loop {
                 match data.client().await {
@@ -514,32 +453,100 @@ impl MarketData {
             if !valid_symbol(&symbol) || !price.is_finite() || price <= 0.0 {
                 continue;
             }
-            self.record_history_sample(&symbol, timestamp, price).await;
+            self.record_current_ticker(&symbol, timestamp, price).await;
         }
     }
 
-    async fn record_history_sample(&self, symbol: &str, timestamp: u64, price: f64) -> bool {
-        let mut histories = self.histories.lock().await;
-        record_history_sample(&mut histories, symbol, timestamp, price)
+    async fn record_current_ticker(&self, symbol: &str, timestamp: u64, price: f64) -> bool {
+        if !valid_symbol(symbol) || !price.is_finite() || price <= 0.0 {
+            return false;
+        }
+        let mut market_state = self.market_state.lock().await;
+        if !market_state.latest_ticker_by_symbol.contains_key(symbol)
+            && market_state.latest_ticker_by_symbol.len() >= MAX_TRACKED_TICKER_SYMBOLS
+        {
+            return false;
+        }
+        market_state
+            .latest_ticker_by_symbol
+            .insert(symbol.to_owned(), (timestamp, price));
+        true
     }
 
-    async fn record_executable_path_sample(&self, symbol: &str, book: &BookSnapshot) -> bool {
-        let mut histories = self.histories.lock().await;
-        record_executable_path_sample(&mut histories, symbol, book)
+    async fn latest_ticker(&self, symbol: &str) -> Option<(u64, f64)> {
+        self.market_state
+            .lock()
+            .await
+            .latest_ticker_by_symbol
+            .get(symbol)
+            .copied()
     }
 
-    async fn record_persisted_executable_path_sample(
-        &self,
-        symbol: &str,
-        book: &BookSnapshot,
-    ) -> bool {
-        let mut histories = self.histories.lock().await;
-        record_persisted_executable_path_sample(&mut histories, symbol, book)
+    async fn mark_evidence_sample_due(&self, symbol: &str, book: &BookSnapshot) -> bool {
+        let (Some(source_epoch), Some(source_cursor)) =
+            (book.source_epoch.as_deref(), book.source_cursor)
+        else {
+            return false;
+        };
+        let market_state = self.market_state.lock().await;
+        let Some(last) = market_state.last_persisted_mark.get(symbol) else {
+            return true;
+        };
+        last.source_epoch != source_epoch
+            || (source_cursor > last.source_cursor
+                && book.updated_at_ms.saturating_sub(last.timestamp_ms)
+                    >= MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL.as_millis() as u64)
     }
 
-    async fn executable_mark_evidence_sample_due(&self, symbol: &str, book: &BookSnapshot) -> bool {
-        let histories = self.histories.lock().await;
-        executable_mark_evidence_sample_due(&histories, symbol, book)
+    async fn record_persisted_mark_evidence(&self, symbol: &str, book: &BookSnapshot) -> bool {
+        let (Some(source_epoch), Some(source_cursor)) =
+            (book.source_epoch.as_deref(), book.source_cursor)
+        else {
+            return false;
+        };
+        let mut market_state = self.market_state.lock().await;
+        let last = market_state
+            .last_persisted_mark
+            .entry(symbol.to_owned())
+            .or_default();
+        if last.source_epoch == source_epoch && source_cursor <= last.source_cursor {
+            return false;
+        }
+        let Some((bid, ask)) = book.bids.first().zip(book.asks.first()) else {
+            return false;
+        };
+        *last = PersistedMarkCursor {
+            source_epoch: source_epoch.to_owned(),
+            source_cursor,
+            timestamp_ms: book.updated_at_ms,
+            bid: bid.price,
+            bid_size: bid.size,
+            ask: ask.price,
+            ask_size: ask.size,
+        };
+        true
+    }
+
+    async fn latest_persisted_mark(&self, symbol: &str) -> Option<BookSnapshot> {
+        let market_state = self.market_state.lock().await;
+        let mark = market_state.last_persisted_mark.get(symbol)?;
+        Some(BookSnapshot {
+            bids: vec![BookLevel {
+                price: mark.bid,
+                size: mark.bid_size,
+            }],
+            asks: vec![BookLevel {
+                price: mark.ask,
+                size: mark.ask_size,
+            }],
+            updated_at_ms: mark.timestamp_ms,
+            source_epoch: Some(mark.source_epoch.clone()),
+            source_cursor: Some(mark.source_cursor),
+            source_record_id: Some(format!(
+                "paper-book:v1:{}:{symbol}:{}",
+                mark.source_epoch, mark.source_cursor
+            )),
+        })
     }
 
     pub fn book(&self, symbol: &str) -> Option<Arc<BookSnapshot>> {
@@ -585,121 +592,6 @@ impl MarketData {
                 let _ = sender.send(mark);
             }
         }
-    }
-
-    async fn latest_executable_book(&self, symbol: &str) -> Option<BookSnapshot> {
-        let histories = self.histories.lock().await;
-        let path = histories.executable_paths.get(symbol)?;
-        let persisted_cursor = path.persisted_source_cursor?;
-        let sample = path
-            .samples
-            .iter()
-            .rev()
-            .find(|sample| sample.source_cursor == persisted_cursor)?;
-        Some(BookSnapshot {
-            bids: vec![BookLevel {
-                price: sample.bid,
-                size: sample.bid_size,
-            }],
-            asks: vec![BookLevel {
-                price: sample.ask,
-                size: sample.ask_size,
-            }],
-            updated_at_ms: sample.timestamp_ms,
-            source_epoch: Some(path.source_epoch.clone()),
-            source_cursor: Some(sample.source_cursor),
-            source_record_id: Some(format!(
-                "paper-book:v1:{}:{symbol}:{}",
-                path.source_epoch, sample.source_cursor
-            )),
-        })
-    }
-
-    pub async fn history(&self, symbol: &str) -> Vec<(u64, f64)> {
-        self.histories
-            .lock()
-            .await
-            .by_symbol
-            .get(symbol)
-            .cloned()
-            .unwrap_or_default()
-    }
-
-    async fn executable_path(
-        &self,
-        symbol: &str,
-        since_ms: Option<u64>,
-        limit: usize,
-    ) -> Option<ExecutableQuotePathResponse> {
-        let histories = self.histories.lock().await;
-        let path = histories.executable_paths.get(symbol)?;
-        let captured_at_ms = self.now_ms().ok()?;
-        let cutoff = captured_at_ms.saturating_sub(EXECUTABLE_PATH_RETENTION.as_millis() as u64);
-        let retained_start = path
-            .samples
-            .iter()
-            .find(|sample| sample.timestamp_ms >= cutoff)
-            .map(|sample| sample.timestamp_ms);
-        let retained_end = path
-            .samples
-            .iter()
-            .rev()
-            .find(|sample| sample.timestamp_ms >= cutoff)
-            .map(|sample| sample.timestamp_ms);
-        let retained = path
-            .samples
-            .iter()
-            .copied()
-            .filter(|sample| sample.timestamp_ms >= cutoff)
-            .collect::<Vec<_>>();
-        let mut samples = retained
-            .into_iter()
-            .filter(|sample| since_ms.is_none_or(|since| sample.timestamp_ms >= since))
-            .collect::<Vec<_>>();
-        let mut truncated =
-            since_ms.is_some_and(|since| retained_start.is_some_and(|start| since < start));
-        if samples.len() > limit {
-            samples.drain(..samples.len() - limit);
-            truncated = true;
-        }
-        let maximum_observed_gap_ms = samples
-            .windows(2)
-            .map(|pair| pair[1].timestamp_ms.saturating_sub(pair[0].timestamp_ms))
-            .max()
-            .unwrap_or_default();
-        Some(ExecutableQuotePathResponse {
-            schema_version: 1,
-            symbol: symbol.to_owned(),
-            source_system: "feed_handlers.book_stream",
-            persistence_status: "volatile_process_epoch",
-            captured_at_ms,
-            latest_sample_age_ms: retained_end
-                .map(|timestamp| captured_at_ms.saturating_sub(timestamp)),
-            source_epoch: path.source_epoch.clone(),
-            sample_interval_ms: EXECUTABLE_PATH_SAMPLE_INTERVAL.as_millis() as u64,
-            retention_ms: EXECUTABLE_PATH_RETENTION.as_millis() as u64,
-            coverage_start_ms: samples.first().map(|sample| sample.timestamp_ms),
-            coverage_end_ms: samples.last().map(|sample| sample.timestamp_ms),
-            maximum_observed_gap_ms,
-            truncated,
-            samples: samples
-                .into_iter()
-                .map(|sample| ExecutableQuotePathPoint {
-                    timestamp_ms: sample.timestamp_ms,
-                    bid: sample.bid,
-                    ask: sample.ask,
-                    source_cursor: sample.source_cursor,
-                    source_record_id: format!(
-                        "paper-book:v1:{}:{symbol}:{}",
-                        path.source_epoch, sample.source_cursor
-                    ),
-                })
-                .collect(),
-        })
-    }
-
-    async fn histories(&self) -> HashMap<String, Vec<(u64, f64)>> {
-        self.histories.lock().await.by_symbol.clone()
     }
 }
 
@@ -783,7 +675,7 @@ async fn get_market_mark(
         .now_ms()
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     let book = data
-        .latest_executable_book(&symbol)
+        .latest_persisted_mark(&symbol)
         .await
         .filter(|book| {
             now.saturating_sub(book.updated_at_ms) <= MARKET_MARK_FRESHNESS.as_millis() as u64
@@ -843,51 +735,6 @@ async fn get_market_book(
         ))
 }
 
-#[derive(Serialize)]
-struct MarketHistory {
-    samples: Vec<(u64, f64)>,
-}
-
-async fn get_market_history(
-    State(data): State<Arc<MarketData>>,
-    Query(query): Query<SymbolQuery>,
-) -> Result<Json<MarketHistory>, (StatusCode, String)> {
-    let symbol = query.symbol.to_ascii_uppercase();
-    if !valid_symbol(&symbol) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "A valid market symbol is required".into(),
-        ));
-    }
-    Ok(Json(MarketHistory {
-        samples: data.history(&symbol).await,
-    }))
-}
-
-async fn get_market_quote_path(
-    State(data): State<Arc<MarketData>>,
-    Query(query): Query<ExecutableQuotePathQuery>,
-) -> Result<Json<ExecutableQuotePathResponse>, (StatusCode, String)> {
-    let symbol = query.symbol.to_ascii_uppercase();
-    if !valid_symbol(&symbol) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "A valid market symbol is required".into(),
-        ));
-    }
-    let limit = query
-        .limit
-        .unwrap_or(MAX_EXECUTABLE_PATH_SAMPLES_PER_SYMBOL)
-        .clamp(1, MAX_EXECUTABLE_PATH_SAMPLES_PER_SYMBOL);
-    data.executable_path(&symbol, query.since_ms, limit)
-        .await
-        .map(Json)
-        .ok_or((
-            StatusCode::NOT_FOUND,
-            format!("No retained executable quote path for {symbol}"),
-        ))
-}
-
 async fn get_market_mark_evidence(
     State(data): State<Arc<MarketData>>,
     Query(query): Query<MarketMarkEvidenceQuery>,
@@ -941,7 +788,7 @@ async fn get_market_mark_evidence(
             next_cursor: None,
             has_more: false,
             contract_version: 1,
-            retention_ms: TICKER_HISTORY_RETENTION.as_millis() as u64,
+            retention_ms: MARK_EVIDENCE_RETENTION.as_millis() as u64,
             sample_interval_ms: MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL.as_millis() as u64,
             freshness_max_age_ms: MARKET_MARK_FRESHNESS.as_millis() as u64,
         }));
@@ -977,7 +824,7 @@ async fn get_market_mark_evidence(
         next_cursor,
         has_more,
         contract_version: 1,
-        retention_ms: TICKER_HISTORY_RETENTION.as_millis() as u64,
+        retention_ms: MARK_EVIDENCE_RETENTION.as_millis() as u64,
         sample_interval_ms: MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL.as_millis() as u64,
         freshness_max_age_ms: MARKET_MARK_FRESHNESS.as_millis() as u64,
     }))
@@ -993,6 +840,13 @@ struct MarketInput {
     bids: Vec<BookLevel>,
     asks: Vec<BookLevel>,
     price_samples: Vec<(u64, f64)>,
+    latest_ticker: Option<TickerMark>,
+}
+
+#[derive(Serialize)]
+struct TickerMark {
+    updated_at_ms: u64,
+    price: f64,
 }
 
 async fn get_insights_inputs(
@@ -1022,7 +876,14 @@ async fn get_insights_inputs(
                     .as_ref()
                     .map(|snapshot| snapshot.asks.clone())
                     .unwrap_or_default(),
-                price_samples: data.history(&symbol).await,
+                price_samples: Vec::new(),
+                latest_ticker: data
+                    .latest_ticker(&symbol)
+                    .await
+                    .map(|(updated_at_ms, price)| TickerMark {
+                        updated_at_ms,
+                        price,
+                    }),
             },
         )]
         .into_iter()
@@ -1088,13 +949,13 @@ struct MarketHistoryTimingContract {
 impl MarketHistoryTimingContract {
     fn current() -> Self {
         Self {
-            version: 3,
-            sample_interval_ms: TICKER_HISTORY_SAMPLE_INTERVAL.as_millis() as u64,
-            retention_ms: TICKER_HISTORY_RETENTION.as_millis() as u64,
+            version: 4,
+            sample_interval_ms: 0,
+            retention_ms: MARK_EVIDENCE_RETENTION.as_millis() as u64,
             ticker_stream_idle_timeout_ms: TICKER_STREAM_IDLE_TIMEOUT.as_millis() as u64,
             market_mark_freshness_ms: MARKET_MARK_FRESHNESS.as_millis() as u64,
-            history_freshness_max_age_ms: history_freshness_max_age_ms(),
-            history_freshness_basis: "per-symbol active book subscription and current mark; history sample age bounded by sample spacing plus mark freshness",
+            history_freshness_max_age_ms: MARKET_MARK_FRESHNESS.as_millis() as u64,
+            history_freshness_basis: "current active book mark only; no retained ticker history",
         }
     }
 }
@@ -1117,7 +978,7 @@ async fn get_market_histories(
                 error: Some("A valid market symbol is required".to_owned()),
                 fresh_mark: None,
                 history_freshness: history_freshness(
-                    &[],
+                    None,
                     now_ms().unwrap_or_default(),
                     false,
                     false,
@@ -1125,7 +986,6 @@ async fn get_market_histories(
             });
             continue;
         }
-
         if let Err(error) = data.ensure_book_subscription(&symbol).await {
             held_symbol_subscriptions.push(HeldSymbolSubscription {
                 requested_symbol,
@@ -1135,7 +995,7 @@ async fn get_market_histories(
                 error: Some(error.to_string()),
                 fresh_mark: None,
                 history_freshness: history_freshness(
-                    &[],
+                    None,
                     now_ms().unwrap_or_default(),
                     false,
                     false,
@@ -1143,10 +1003,8 @@ async fn get_market_histories(
             });
             continue;
         }
-
         let subscription = data.subscriptions.lock().await.get(&symbol).cloned();
         let subscription_status = subscription.as_ref().map(|state| state.status());
-        let history_samples = data.history(&symbol).await;
         let now = now_ms().unwrap_or_default();
         let book = data.book(&symbol);
         let fresh_mark = (subscription_status == Some("active"))
@@ -1154,8 +1012,9 @@ async fn get_market_histories(
             .flatten()
             .filter(|snapshot| market_mark_is_fresh(snapshot, now))
             .map(|book| market_mark_snapshot(book));
-        let symbol_history_freshness = history_freshness(
-            &history_samples,
+        let mark_time = fresh_mark.as_ref().map(|mark| mark.updated_at_ms);
+        let mark_freshness = history_freshness(
+            mark_time,
             now,
             subscription_status == Some("active"),
             fresh_mark.is_some(),
@@ -1175,11 +1034,10 @@ async fn get_market_histories(
             status,
             error,
             fresh_mark,
-            history_freshness: symbol_history_freshness,
+            history_freshness: mark_freshness,
         });
     }
 
-    let histories = data.histories().await;
     let now = now_ms().unwrap_or_default();
     let active_book_subscriptions = data
         .subscriptions
@@ -1195,31 +1053,28 @@ async fn get_market_histories(
         .iter()
         .map(|(symbol, book)| (symbol.clone(), Arc::clone(book)))
         .collect::<HashMap<_, _>>();
-    let history_freshness = histories
-        .iter()
-        .map(|(symbol, samples)| {
-            let active = active_book_subscriptions.contains(symbol);
-            let book_is_fresh = book_snapshots
-                .get(symbol)
-                .is_some_and(|book| market_mark_is_fresh(book, now));
-            (
-                symbol.clone(),
-                history_freshness(samples, now, active, book_is_fresh),
-            )
-        })
-        .collect();
-    let market_marks = data
-        .books
-        .read()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
+    let market_marks = book_snapshots
         .iter()
         .filter_map(|(symbol, book)| {
             (active_book_subscriptions.contains(symbol) && market_mark_is_fresh(book, now))
                 .then(|| (symbol.clone(), market_mark_snapshot(book)))
         })
         .collect();
+    let history_freshness = active_book_subscriptions
+        .iter()
+        .map(|symbol| {
+            let book = book_snapshots.get(symbol);
+            let timestamp = book.map(|book| book.updated_at_ms);
+            let fresh = book.is_some_and(|book| market_mark_is_fresh(book, now));
+            (
+                symbol.clone(),
+                history_freshness(timestamp, now, true, fresh),
+            )
+        })
+        .collect();
     Ok(Json(MarketHistories {
-        histories,
+        // Compatibility shape only; price-history storage and generation are retired.
+        histories: HashMap::new(),
         market_marks,
         history_freshness,
         held_symbol_subscriptions,
@@ -1285,193 +1140,16 @@ fn parse_held_symbols(input: Option<&str>) -> Result<Vec<String>, String> {
     Ok(symbols)
 }
 
-fn record_history_sample(
-    histories: &mut Histories,
-    symbol: &str,
-    timestamp: u64,
-    price: f64,
-) -> bool {
-    if !valid_symbol(symbol) || !price.is_finite() || price <= 0.0 {
-        return false;
-    }
-    if !histories.by_symbol.contains_key(symbol)
-        && histories.by_symbol.len() >= MAX_TICKER_HISTORY_SYMBOLS
-    {
-        return false;
-    }
-    let samples = histories.by_symbol.entry(symbol.to_owned()).or_default();
-    if samples.last().is_none_or(|(last, _)| {
-        timestamp.saturating_sub(*last) >= TICKER_HISTORY_SAMPLE_INTERVAL.as_millis() as u64
-    }) {
-        samples.push((timestamp, price));
-        samples.retain(|(time, _)| {
-            timestamp.saturating_sub(*time) <= TICKER_HISTORY_RETENTION.as_millis() as u64
-        });
-        true
-    } else {
-        false
-    }
-}
-
-fn record_executable_path_sample(
-    histories: &mut Histories,
-    symbol: &str,
-    book: &BookSnapshot,
-) -> bool {
-    if !valid_symbol(symbol) || book.updated_at_ms == 0 {
-        return false;
-    }
-    let Some(source_epoch) = book
-        .source_epoch
-        .as_deref()
-        .filter(|epoch| !epoch.trim().is_empty())
-    else {
-        return false;
-    };
-    let Some(source_cursor) = book.source_cursor.filter(|cursor| *cursor > 0) else {
-        return false;
-    };
-    let Some((bid, bid_size, ask, ask_size)) = book
-        .bids
-        .first()
-        .zip(book.asks.first())
-        .map(|(bid, ask)| (bid.price, bid.size, ask.price, ask.size))
-    else {
-        return false;
-    };
-    if !bid.is_finite()
-        || bid <= 0.0
-        || !bid_size.is_finite()
-        || bid_size <= 0.0
-        || !ask.is_finite()
-        || ask < bid
-        || !ask_size.is_finite()
-        || ask_size <= 0.0
-    {
-        return false;
-    }
-    if !histories.executable_paths.contains_key(symbol)
-        && histories.executable_paths.len() >= MAX_EXECUTABLE_PATH_SYMBOLS
-    {
-        return false;
-    }
-    let path = histories
-        .executable_paths
-        .entry(symbol.to_owned())
-        .or_default();
-    if path.source_epoch != source_epoch {
-        path.source_epoch = source_epoch.to_owned();
-        path.samples.clear();
-        path.persisted_source_cursor = None;
-    }
-    if path.samples.back().is_some_and(|last| {
-        book.updated_at_ms <= last.timestamp_ms
-            || book.updated_at_ms.saturating_sub(last.timestamp_ms)
-                < EXECUTABLE_PATH_SAMPLE_INTERVAL.as_millis() as u64
-            || source_cursor <= last.source_cursor
-    }) {
-        return false;
-    }
-    path.samples.push_back(ExecutableQuoteSample {
-        timestamp_ms: book.updated_at_ms,
-        bid,
-        bid_size,
-        ask,
-        ask_size,
-        source_cursor,
-    });
-    let cutoff = book
-        .updated_at_ms
-        .saturating_sub(EXECUTABLE_PATH_RETENTION.as_millis() as u64);
-    while path
-        .samples
-        .front()
-        .is_some_and(|sample| sample.timestamp_ms < cutoff)
-    {
-        path.samples.pop_front();
-    }
-    while path.samples.len() > MAX_EXECUTABLE_PATH_SAMPLES_PER_SYMBOL {
-        path.samples.pop_front();
-    }
-    true
-}
-
-fn record_persisted_executable_path_sample(
-    histories: &mut Histories,
-    symbol: &str,
-    book: &BookSnapshot,
-) -> bool {
-    let (Some(source_epoch), Some(source_cursor)) =
-        (book.source_epoch.as_deref(), book.source_cursor)
-    else {
-        return false;
-    };
-    let Some(path) = histories.executable_paths.get_mut(symbol) else {
-        return false;
-    };
-    if path.source_epoch != source_epoch
-        || !path.samples.iter().any(|sample| {
-            sample.source_cursor == source_cursor && sample.timestamp_ms == book.updated_at_ms
-        })
-        || path
-            .persisted_source_cursor
-            .is_some_and(|persisted_cursor| source_cursor < persisted_cursor)
-    {
-        return false;
-    }
-    path.persisted_source_cursor = Some(source_cursor);
-    true
-}
-
-fn executable_mark_evidence_sample_due(
-    histories: &Histories,
-    symbol: &str,
-    book: &BookSnapshot,
-) -> bool {
-    let (Some(source_epoch), Some(source_cursor)) =
-        (book.source_epoch.as_deref(), book.source_cursor)
-    else {
-        return false;
-    };
-    let Some(path) = histories.executable_paths.get(symbol) else {
-        return false;
-    };
-    if path.source_epoch != source_epoch
-        || !path.samples.iter().any(|sample| {
-            sample.source_cursor == source_cursor && sample.timestamp_ms == book.updated_at_ms
-        })
-    {
-        return false;
-    }
-    let last_persisted_at = path.persisted_source_cursor.and_then(|cursor| {
-        path.samples
-            .iter()
-            .find(|sample| sample.source_cursor == cursor)
-            .map(|sample| sample.timestamp_ms)
-    });
-    last_persisted_at.is_none_or(|timestamp| {
-        book.updated_at_ms.saturating_sub(timestamp)
-            >= MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL.as_millis() as u64
-    })
-}
-
-fn history_freshness_max_age_ms() -> u64 {
-    TICKER_HISTORY_SAMPLE_INTERVAL.as_millis() as u64 + MARKET_MARK_FRESHNESS.as_millis() as u64
-}
-
 fn history_freshness(
-    samples: &[(u64, f64)],
+    latest_observed_at_ms: Option<u64>,
     now: u64,
     active_subscription: bool,
     fresh_book_mark: bool,
 ) -> SymbolHistoryFreshness {
-    let latest_observed_at_ms = samples.last().map(|(timestamp, _)| *timestamp);
     let observed_age_ms = latest_observed_at_ms.map(|timestamp| now.saturating_sub(timestamp));
     let state = if !active_subscription || latest_observed_at_ms.is_none() {
         "unavailable"
-    } else if !fresh_book_mark
-        || observed_age_ms.is_some_and(|age| age > history_freshness_max_age_ms())
-    {
+    } else if !fresh_book_mark {
         "stale"
     } else {
         "fresh"
@@ -1496,36 +1174,24 @@ fn market_mark_is_fresh(book: &BookSnapshot, now: u64) -> bool {
         && now.saturating_sub(book.updated_at_ms) <= MARKET_MARK_FRESHNESS.as_millis() as u64
 }
 
-struct BookHistorySample {
-    timestamp_ms: u64,
-    mid: f64,
-}
-
-impl BookHistorySample {
-    fn into_evidence(self, symbol: &str, book: &BookSnapshot) -> Option<MarketMarkEvidence> {
-        let evidence = MarketMarkEvidence {
-            evidence_cursor: 0,
-            symbol: symbol.to_owned(),
-            quote_timestamp_ms: self.timestamp_ms,
-            bid: book.bids.first()?.price,
-            ask: book.asks.first()?.price,
-            source_epoch: book.source_epoch.clone()?,
-            source_cursor: book.source_cursor?,
-            source_record_id: book.source_record_id.clone()?,
-        };
-        let expected_mid = (evidence.bid + evidence.ask) / 2.0;
-        (evidence.quote_timestamp_ms == book.updated_at_ms
-            && expected_mid.is_finite()
-            && (expected_mid - self.mid).abs() <= f64::EPSILON * self.mid.abs().max(1.0))
+fn mark_evidence_from_book(symbol: &str, book: &BookSnapshot) -> Option<MarketMarkEvidence> {
+    let bid = book.bids.first()?;
+    let ask = book.asks.first()?;
+    let evidence = MarketMarkEvidence {
+        evidence_cursor: 0,
+        symbol: symbol.to_owned(),
+        quote_timestamp_ms: book.updated_at_ms,
+        bid: bid.price,
+        ask: ask.price,
+        source_epoch: book.source_epoch.clone()?,
+        source_cursor: book.source_cursor?,
+        source_record_id: book.source_record_id.clone()?,
+    };
+    (evidence.bid.is_finite()
+        && evidence.ask.is_finite()
+        && evidence.bid > 0.0
+        && evidence.ask >= evidence.bid)
         .then_some(evidence)
-    }
-}
-
-fn book_history_sample(book: &BookSnapshot) -> Option<BookHistorySample> {
-    market_mid(book).map(|mid| BookHistorySample {
-        timestamp_ms: book.updated_at_ms,
-        mid,
-    })
 }
 
 fn mark_evidence_db(path: &PathBuf) -> anyhow::Result<Connection> {
@@ -1691,7 +1357,7 @@ fn mark_evidence_state_committed(
 }
 
 fn mark_evidence_retention_cutoff() -> anyhow::Result<i64> {
-    let cutoff = now_ms()?.saturating_sub(TICKER_HISTORY_RETENTION.as_millis() as u64);
+    let cutoff = now_ms()?.saturating_sub(MARK_EVIDENCE_RETENTION.as_millis() as u64);
     Ok(cutoff.min(i64::MAX as u64) as i64)
 }
 
@@ -1919,8 +1585,6 @@ pub fn router(data: Arc<MarketData>) -> Router {
     Router::new()
         .route("/internal/market-book", get(get_market_book))
         .route("/internal/market-mark", get(get_market_mark))
-        .route("/internal/market-history", get(get_market_history))
-        .route("/internal/market-quote-path", get(get_market_quote_path))
         .route(
             "/internal/market-mark-evidence",
             get(get_market_mark_evidence),
@@ -2040,7 +1704,7 @@ mod tests {
         MarketData {
             books: RwLock::new(HashMap::new()),
             executable_mark_subscribers: StdMutex::new(HashMap::new()),
-            histories: Mutex::new(Histories::default()),
+            market_state: Mutex::new(MarketState::default()),
             subscriptions: Mutex::new(HashMap::new()),
             feed_client: Mutex::new(None),
             source_epoch: Some("paper-exchange-market-data:v1:test".to_owned()),
@@ -2177,7 +1841,13 @@ mod tests {
             market_book.source_record_id.as_deref(),
             Some("paper-book:v1:paper-exchange-market-data:v1:test:BTC-USDT:17")
         );
-        assert!(data.latest_executable_book("BTC-USDT").await.is_none());
+        assert!(
+            data.market_state
+                .lock()
+                .await
+                .last_persisted_mark
+                .is_empty()
+        );
         let unavailable_mark = get_market_mark(
             State(data),
             Query(SymbolQuery {
@@ -2413,10 +2083,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn ticker_history_is_bounded_by_symbol_count() {
+    async fn current_ticker_state_is_scalar_and_bounded_by_symbol_count() {
         let data = empty_data();
-        let mut batch = vec![0; (MAX_TICKER_HISTORY_SYMBOLS + 32) * TICKER_MESSAGE_LENGTH];
-        for index in 0..(MAX_TICKER_HISTORY_SYMBOLS + 32) {
+        let mut batch = vec![0; (MAX_TRACKED_TICKER_SYMBOLS + 32) * TICKER_MESSAGE_LENGTH];
+        for index in 0..(MAX_TRACKED_TICKER_SYMBOLS + 32) {
             let start = index * TICKER_MESSAGE_LENGTH;
             let symbol = format!("T{index}-USDT");
             batch[start + 8..start + 40].fill(b' ');
@@ -2424,16 +2094,23 @@ mod tests {
             batch[start + 40..start + 48].copy_from_slice(&1.0_f64.to_le_bytes());
         }
         data.record_ticker_batch(&Bytes::from(batch)).await;
+        let state = data.market_state.lock().await;
         assert_eq!(
-            data.histories.lock().await.by_symbol.len(),
-            MAX_TICKER_HISTORY_SYMBOLS
+            state.latest_ticker_by_symbol.len(),
+            MAX_TRACKED_TICKER_SYMBOLS
+        );
+        assert!(
+            state
+                .latest_ticker_by_symbol
+                .values()
+                .all(|(_, price)| *price == 1.0)
         );
     }
 
     #[test]
     fn market_histories_serializes_versioned_timing_contract() {
         let response = MarketHistories {
-            histories: HashMap::from([("BTC-USDT".to_owned(), vec![(1_000, 42.5)])]),
+            histories: HashMap::new(),
             market_marks: HashMap::from([(
                 "BTC-USDT".to_owned(),
                 MarketMarkSnapshot {
@@ -2446,7 +2123,7 @@ mod tests {
             )]),
             history_freshness: HashMap::from([(
                 "BTC-USDT".to_owned(),
-                history_freshness(&[(1_000, 42.5)], 1_100, true, true),
+                history_freshness(Some(1_100), 1_100, true, true),
             )]),
             held_symbol_subscriptions: vec![],
             timing_contract: MarketHistoryTimingContract::current(),
@@ -2456,24 +2133,24 @@ mod tests {
         assert_eq!(
             serialized,
             serde_json::json!({
-                "histories": { "BTC-USDT": [[1000, 42.5]] },
+                "histories": {},
                 "market_marks": { "BTC-USDT": { "mid": 42.5, "updated_at_ms": 1100 } },
                 "history_freshness": {
                     "BTC-USDT": {
-                        "latest_observed_at_ms": 1000,
-                        "observed_age_ms": 100,
+                        "latest_observed_at_ms": 1100,
+                        "observed_age_ms": 0,
                         "state": "fresh"
                     }
                 },
                 "held_symbol_subscriptions": [],
                 "timing_contract": {
-                    "version": 3,
-                    "sample_interval_ms": 10_000,
+                    "version": 4,
+                    "sample_interval_ms": 0,
                     "retention_ms": 1_800_000,
                     "ticker_stream_idle_timeout_ms": 60_000,
                     "market_mark_freshness_ms": 5_000,
-                    "history_freshness_max_age_ms": 15_000,
-                    "history_freshness_basis": "per-symbol active book subscription and current mark; history sample age bounded by sample spacing plus mark freshness"
+                    "history_freshness_max_age_ms": 5_000,
+                    "history_freshness_basis": "current active book mark only; no retained ticker history"
                 }
             })
         );
@@ -2547,29 +2224,61 @@ mod tests {
     }
 
     #[test]
-    fn per_symbol_history_marks_one_symbol_stale_while_another_continues() {
+    fn per_symbol_current_mark_freshness_is_independent() {
         let observed_at = 1_000_000;
-        let old_symbol = history_freshness(&[(observed_at, 1.0)], observed_at + 16_000, true, true);
-        let continuing_symbol = history_freshness(
-            &[(observed_at + 14_000, 2.0)],
-            observed_at + 15_000,
-            true,
-            true,
-        );
+        let old_symbol = history_freshness(Some(observed_at), observed_at + 16_000, true, false);
+        let continuing_symbol =
+            history_freshness(Some(observed_at + 14_000), observed_at + 15_000, true, true);
         assert_eq!(old_symbol.observed_age_ms, Some(16_000));
         assert_eq!(continuing_symbol.observed_age_ms, Some(1_000));
         assert_eq!(old_symbol.state, "stale");
         assert_eq!(continuing_symbol.state, "fresh");
         assert_eq!(
             MarketHistoryTimingContract::current().history_freshness_max_age_ms,
-            15_000,
+            5_000,
         );
     }
 
     #[tokio::test]
-    async fn book_midpoints_are_added_to_history_at_the_existing_sample_spacing() {
-        let mut histories = Histories::default();
-        let first_book = BookSnapshot {
+    async fn insights_inputs_do_not_expose_ticker_history_as_price_samples() {
+        let data = Arc::new(empty_data());
+        let subscription = Arc::new(BookSubscriptionState::new());
+        subscription.0.store(SUBSCRIPTION_ACTIVE, Ordering::Release);
+        data.subscriptions
+            .lock()
+            .await
+            .insert("BTC-USDT".to_owned(), subscription);
+        data.record_current_ticker("BTC-USDT", now_ms().unwrap(), 42.5)
+            .await;
+        let Json(inputs) = get_insights_inputs(
+            State(data),
+            Query(SymbolQuery {
+                symbol: "BTC-USDT".to_owned(),
+            }),
+        )
+        .await
+        .unwrap();
+        assert!(inputs.markets["BTC-USDT"].bids.is_empty());
+        assert!(inputs.markets["BTC-USDT"].asks.is_empty());
+        assert!(inputs.markets["BTC-USDT"].price_samples.is_empty());
+        assert_eq!(
+            inputs.markets["BTC-USDT"]
+                .latest_ticker
+                .as_ref()
+                .unwrap()
+                .price,
+            42.5
+        );
+    }
+
+    #[tokio::test]
+    async fn exact_source_mark_uses_current_book_and_constant_size_cursor_state() {
+        let mut empty = empty_data();
+        empty.mark_evidence_path = test_database_path("current-mark-without-history-buffer");
+        let data = Arc::new(empty);
+        let timestamp = now_ms().unwrap();
+        let source_epoch = "paper-exchange-market-data:v1:current-mark-test";
+        let mut book = BookSnapshot {
             bids: vec![BookLevel {
                 price: 99.0,
                 size: 1.0,
@@ -2578,313 +2287,24 @@ mod tests {
                 price: 101.0,
                 size: 1.0,
             }],
-            updated_at_ms: 10_000,
+            updated_at_ms: timestamp,
             source_epoch: None,
             source_cursor: None,
             source_record_id: None,
         };
-        let too_soon_book = BookSnapshot {
-            updated_at_ms: 19_999,
-            ..first_book.clone()
-        };
-        let next_sample_book = BookSnapshot {
-            updated_at_ms: 20_000,
-            ..first_book.clone()
-        };
-        for book in [&first_book, &too_soon_book, &next_sample_book] {
-            let sample = book_history_sample(book).unwrap();
-            record_history_sample(&mut histories, "BTC-USDT", sample.timestamp_ms, sample.mid);
+        attach_book_source_identity(&mut book, "BTC-USDT", Some(source_epoch), 21);
+        data.books
+            .write()
+            .unwrap()
+            .insert("BTC-USDT".to_owned(), Arc::new(book.clone()));
+        assert!(data.mark_evidence_sample_due("BTC-USDT", &book).await);
+        assert!(data.record_persisted_mark_evidence("BTC-USDT", &book).await);
+        assert!(!data.mark_evidence_sample_due("BTC-USDT", &book).await);
+        {
+            let histories = data.market_state.lock().await;
+            assert!(histories.last_persisted_mark["BTC-USDT"].source_cursor == 21);
+            assert_eq!(histories.last_persisted_mark.len(), 1);
         }
-        assert_eq!(
-            histories.by_symbol.get("BTC-USDT").unwrap(),
-            &vec![(10_000, 100.0), (20_000, 100.0)]
-        );
-    }
-
-    #[tokio::test]
-    async fn executable_quote_buffer_is_one_second_sampled_and_retained_for_ten_minutes() {
-        let make_book = |timestamp_ms: u64, source_cursor: u64| BookSnapshot {
-            bids: vec![BookLevel {
-                price: 99.0 + source_cursor as f64 / 1_000.0,
-                size: 1.0,
-            }],
-            asks: vec![BookLevel {
-                price: 101.0 + source_cursor as f64 / 1_000.0,
-                size: 1.0,
-            }],
-            updated_at_ms: timestamp_ms,
-            source_epoch: Some("book-epoch".into()),
-            source_cursor: Some(source_cursor),
-            source_record_id: Some(format!("paper-book:v1:book-epoch:BTC-USDT:{source_cursor}")),
-        };
-        let mut histories = Histories::default();
-        assert!(record_executable_path_sample(
-            &mut histories,
-            "BTC-USDT",
-            &make_book(10_000, 1)
-        ));
-        assert!(!record_executable_path_sample(
-            &mut histories,
-            "BTC-USDT",
-            &make_book(10_999, 2)
-        ));
-        assert!(record_executable_path_sample(
-            &mut histories,
-            "BTC-USDT",
-            &make_book(11_000, 3)
-        ));
-        assert!(!record_executable_path_sample(
-            &mut histories,
-            "BTC-USDT",
-            &make_book(12_000, 2)
-        ));
-        assert!(record_executable_path_sample(
-            &mut histories,
-            "BTC-USDT",
-            &make_book(611_001, 4)
-        ));
-        let path = histories.executable_paths.get("BTC-USDT").unwrap();
-        assert_eq!(
-            path.samples.len(),
-            1,
-            "observations older than ten minutes must roll out"
-        );
-        assert_eq!(path.samples[0].source_cursor, 4);
-        assert_eq!(std::mem::size_of::<ExecutableQuoteSample>(), 48);
-        assert!(
-            MAX_EXECUTABLE_PATH_SYMBOLS * 1_024 * std::mem::size_of::<ExecutableQuoteSample>()
-                <= 16 * 1_024 * 1_024,
-            "worst-case power-of-two ring payload stays under 16 MiB"
-        );
-
-        let mut retained = Histories::default();
-        for second in 0..(MAX_EXECUTABLE_PATH_SAMPLES_PER_SYMBOL + 100) {
-            let ts = 1_000 + second as u64 * 1_000;
-            assert!(record_executable_path_sample(
-                &mut retained,
-                "BTC-USDT",
-                &make_book(ts, second as u64 + 1)
-            ));
-        }
-        assert_eq!(
-            retained.executable_paths["BTC-USDT"].samples.len(),
-            MAX_EXECUTABLE_PATH_SAMPLES_PER_SYMBOL
-        );
-
-        let first = make_book(700_000, 700);
-        let mut evidence_history = Histories::default();
-        assert!(record_executable_path_sample(
-            &mut evidence_history,
-            "BTC-USDT",
-            &first
-        ));
-        assert!(executable_mark_evidence_sample_due(
-            &evidence_history,
-            "BTC-USDT",
-            &first
-        ));
-        assert!(record_persisted_executable_path_sample(
-            &mut evidence_history,
-            "BTC-USDT",
-            &first
-        ));
-        let before_due = make_book(
-            700_000 + MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL.as_millis() as u64 - 1,
-            701,
-        );
-        assert!(!record_executable_path_sample(
-            &mut evidence_history,
-            "BTC-USDT",
-            &before_due
-        ));
-        assert!(!executable_mark_evidence_sample_due(
-            &evidence_history,
-            "BTC-USDT",
-            &before_due
-        ));
-        let due = make_book(
-            700_000 + MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL.as_millis() as u64,
-            702,
-        );
-        assert!(record_executable_path_sample(
-            &mut evidence_history,
-            "BTC-USDT",
-            &due
-        ));
-        assert!(executable_mark_evidence_sample_due(
-            &evidence_history,
-            "BTC-USDT",
-            &due
-        ));
-        assert_eq!(TICKER_HISTORY_RETENTION, Duration::from_secs(30 * 60));
-        assert_eq!(
-            MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL,
-            EXECUTABLE_PATH_SAMPLE_INTERVAL
-        );
-        assert_eq!(MAX_MARK_EVIDENCE_PER_SYMBOL, 1_800);
-        assert_eq!(MAX_MARK_EVIDENCE_RECORDS, 128 * 1_800);
-    }
-
-    #[test]
-    fn executable_path_rejects_missing_or_invalid_top_level_sizes() {
-        let make_book = |timestamp_ms: u64| BookSnapshot {
-            bids: vec![BookLevel {
-                price: 99.97,
-                size: 2.0,
-            }],
-            asks: vec![BookLevel {
-                price: 99.98,
-                size: 3.0,
-            }],
-            updated_at_ms: timestamp_ms,
-            source_epoch: Some("book-epoch".into()),
-            source_cursor: Some(timestamp_ms),
-            source_record_id: Some(format!("paper-book:v1:book-epoch:BTC-USDT:{timestamp_ms}")),
-        };
-
-        for invalid_size in [0.0, -1.0, f64::NAN, f64::INFINITY] {
-            let mut book = make_book(10_000);
-            book.asks[0].size = invalid_size;
-            let mut histories = Histories::default();
-            assert!(!record_executable_path_sample(
-                &mut histories,
-                "BTC-USDT",
-                &book
-            ));
-            assert!(!histories.executable_paths.contains_key("BTC-USDT"));
-        }
-
-        let mut missing_ask = make_book(10_000);
-        missing_ask.asks.clear();
-        let mut histories = Histories::default();
-        assert!(!record_executable_path_sample(
-            &mut histories,
-            "BTC-USDT",
-            &missing_ask
-        ));
-        assert!(!histories.executable_paths.contains_key("BTC-USDT"));
-    }
-
-    #[tokio::test]
-    async fn executable_mark_exposes_only_the_latest_durable_source_sample() {
-        let mut empty = empty_data();
-        empty.mark_evidence_path = test_database_path("continuous-one-second-feed");
-        let data = Arc::new(empty);
-        let start = now_ms().unwrap().saturating_sub(20_000);
-        let subscription = Arc::new(BookSubscriptionState::new());
-        subscription.0.store(SUBSCRIPTION_ACTIVE, Ordering::Release);
-        data.subscriptions
-            .lock()
-            .await
-            .insert("BTC-USDT".to_owned(), subscription);
-        let mut history_sampled = Vec::new();
-
-        let mut persisted_at = Vec::new();
-        for offset in 0..21_u64 {
-            let timestamp_ms = start + offset * EXECUTABLE_PATH_SAMPLE_INTERVAL.as_millis() as u64;
-            let source_cursor = offset + 1;
-            let mut book = BookSnapshot {
-                bids: vec![BookLevel {
-                    price: 99.0 + offset as f64,
-                    size: 1.0,
-                }],
-                asks: vec![BookLevel {
-                    price: 101.0 + offset as f64,
-                    size: 1.0,
-                }],
-                updated_at_ms: timestamp_ms,
-                source_epoch: None,
-                source_cursor: None,
-                source_record_id: None,
-            };
-            attach_book_source_identity(
-                &mut book,
-                "BTC-USDT",
-                Some("paper-exchange-market-data:v1:test"),
-                source_cursor,
-            );
-
-            let sampled = data.record_executable_path_sample("BTC-USDT", &book).await;
-            assert!(sampled);
-            let accepted = data
-                .record_history_sample("BTC-USDT", timestamp_ms, 100.0 + offset as f64)
-                .await;
-            history_sampled.push(accepted);
-            if data
-                .executable_mark_evidence_sample_due("BTC-USDT", &book)
-                .await
-            {
-                if persisted_at.is_empty() {
-                    assert!(data.latest_executable_book("BTC-USDT").await.is_none());
-                }
-                let evidence = book_history_sample(&book)
-                    .unwrap()
-                    .into_evidence("BTC-USDT", &book)
-                    .unwrap();
-                if persisted_at.is_empty() {
-                    let blocked_path = test_database_path("write-failure-directory");
-                    std::fs::create_dir_all(&blocked_path).unwrap();
-                    assert!(persist_mark_evidence_sync(&blocked_path, &evidence).is_err());
-                    assert!(
-                        data.executable_mark_evidence_sample_due("BTC-USDT", &book)
-                            .await
-                    );
-                    assert!(data.latest_executable_book("BTC-USDT").await.is_none());
-                    std::fs::remove_dir_all(blocked_path).unwrap();
-                }
-                persist_mark_evidence_sync(&data.mark_evidence_path, &evidence).unwrap();
-                assert!(
-                    data.record_persisted_executable_path_sample("BTC-USDT", &book)
-                        .await
-                );
-                persisted_at.push(timestamp_ms);
-            }
-        }
-
-        assert_eq!(
-            history_sampled
-                .iter()
-                .enumerate()
-                .filter_map(|(offset, accepted)| accepted.then_some(offset))
-                .collect::<Vec<_>>(),
-            vec![0, 10, 20]
-        );
-        assert_eq!(
-            persisted_at,
-            (0..=20)
-                .map(|offset| start + offset * 1_000)
-                .collect::<Vec<_>>()
-        );
-        let (reconciled, has_more) = page_mark_evidence(
-            data.mark_evidence_path.clone(),
-            "BTC-USDT".to_owned(),
-            0,
-            MAX_MARK_EVIDENCE_PAGE_SIZE,
-            start.saturating_sub(TICKER_HISTORY_RETENTION.as_millis() as u64) as i64,
-        )
-        .await
-        .unwrap();
-        assert!(!has_more);
-        assert_eq!(reconciled.len(), 21);
-        for (offset, evidence) in reconciled.iter().enumerate() {
-            let cursor = offset as u64 + 1;
-            assert_eq!(evidence.source_epoch, "paper-exchange-market-data:v1:test");
-            assert_eq!(evidence.source_cursor, cursor);
-            assert_eq!(evidence.quote_timestamp_ms, start + offset as u64 * 1_000);
-            assert_eq!(
-                evidence.source_record_id,
-                format!("paper-book:v1:paper-exchange-market-data:v1:test:BTC-USDT:{cursor}")
-            );
-        }
-        let sampled_mark = data.latest_executable_book("BTC-USDT").await.unwrap();
-        assert_eq!(sampled_mark.source_cursor, Some(21));
-        assert_eq!(sampled_mark.updated_at_ms, start + 20_000);
-        assert_eq!(sampled_mark.bids[0].size, 1.0);
-        assert_eq!(sampled_mark.asks[0].size, 1.0);
-        assert_eq!(
-            sampled_mark.source_record_id.as_deref(),
-            Some("paper-book:v1:paper-exchange-market-data:v1:test:BTC-USDT:21")
-        );
         let response = get_market_mark(
             State(Arc::clone(&data)),
             Query(SymbolQuery {
@@ -2894,53 +2314,8 @@ mod tests {
         .await
         .unwrap()
         .0;
-        assert_eq!(response.bid, Some(119.0));
-        assert_eq!(response.ask, Some(121.0));
+        assert_eq!(response.bid, Some(99.0));
         assert_eq!(response.source_cursor, Some(21));
-        let mut newer_unpersisted = BookSnapshot {
-            bids: vec![BookLevel {
-                price: 103.0,
-                size: 1.0,
-            }],
-            asks: vec![BookLevel {
-                price: 105.0,
-                size: 1.0,
-            }],
-            updated_at_ms: start + 20_500,
-            source_epoch: None,
-            source_cursor: None,
-            source_record_id: None,
-        };
-        attach_book_source_identity(
-            &mut newer_unpersisted,
-            "BTC-USDT",
-            Some("paper-exchange-market-data:v1:test"),
-            22,
-        );
-        assert!(
-            !data
-                .record_executable_path_sample("BTC-USDT", &newer_unpersisted)
-                .await
-        );
-        clear_book_source_identity(&mut newer_unpersisted);
-        data.books
-            .write()
-            .unwrap()
-            .insert("BTC-USDT".to_owned(), Arc::new(newer_unpersisted));
-        let sampled_mark_after_update = data.latest_executable_book("BTC-USDT").await.unwrap();
-        assert_eq!(sampled_mark_after_update.source_cursor, Some(21));
-        assert_eq!(sampled_mark_after_update.updated_at_ms, start + 20_000);
-        let response_after_unsampled_book = get_market_mark(
-            State(Arc::clone(&data)),
-            Query(SymbolQuery {
-                symbol: "BTC-USDT".to_owned(),
-            }),
-        )
-        .await
-        .unwrap()
-        .0;
-        assert_eq!(response_after_unsampled_book.bid, Some(119.0));
-        assert_eq!(response_after_unsampled_book.source_cursor, Some(21));
         remove_test_database(&data.mark_evidence_path);
     }
 
@@ -2972,16 +2347,11 @@ mod tests {
             Some("paper-exchange-market-data:v1:stale-test"),
             1,
         );
-        assert!(data.record_executable_path_sample("BTC-USDT", &book).await);
-        let evidence = book_history_sample(&book)
+        data.books
+            .write()
             .unwrap()
-            .into_evidence("BTC-USDT", &book)
-            .unwrap();
-        persist_mark_evidence_sync(&data.mark_evidence_path, &evidence).unwrap();
-        assert!(
-            data.record_persisted_executable_path_sample("BTC-USDT", &book)
-                .await
-        );
+            .insert("BTC-USDT".to_owned(), Arc::new(book.clone()));
+        assert!(data.record_persisted_mark_evidence("BTC-USDT", &book).await);
         let subscription = Arc::new(BookSubscriptionState::new());
         subscription.0.store(SUBSCRIPTION_ACTIVE, Ordering::Release);
         data.subscriptions
@@ -3024,19 +2394,6 @@ mod tests {
             source_cursor: Some(41),
             source_record_id: Some(format!("paper-book:v1:{source_epoch}:BTC-USDT:41")),
         };
-        {
-            let mut histories = data.histories.lock().await;
-            assert!(record_executable_path_sample(
-                &mut histories,
-                "BTC-USDT",
-                &book
-            ));
-            assert!(record_persisted_executable_path_sample(
-                &mut histories,
-                "BTC-USDT",
-                &book
-            ));
-        }
         let subscription = Arc::new(BookSubscriptionState::new());
         subscription.0.store(SUBSCRIPTION_ACTIVE, Ordering::Release);
         data.subscriptions
@@ -3048,7 +2405,7 @@ mod tests {
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .insert("BTC-USDT".to_owned(), Arc::new(book.clone()));
 
-        let executable = data.latest_executable_book("BTC-USDT").await.unwrap();
+        let executable = data.book("BTC-USDT").unwrap();
         assert_eq!(executable.source_cursor, Some(41));
         assert_eq!(executable.bids[0].size, 2.5);
         assert_eq!(executable.asks[0].size, 3.0);
@@ -3088,55 +2445,11 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn executable_quote_path_endpoint_exposes_chronological_source_identity() {
-        let data = empty_data();
-        {
-            let mut histories = data.histories.lock().await;
-            let timestamp = now_ms().unwrap();
-            let book = BookSnapshot {
-                bids: vec![BookLevel {
-                    price: 99.0,
-                    size: 1.0,
-                }],
-                asks: vec![BookLevel {
-                    price: 101.0,
-                    size: 1.0,
-                }],
-                updated_at_ms: timestamp,
-                source_epoch: Some("epoch".into()),
-                source_cursor: Some(7),
-                source_record_id: Some("paper-book:v1:epoch:BTC-USDT:7".into()),
-            };
-            assert!(record_executable_path_sample(
-                &mut histories,
-                "BTC-USDT",
-                &book
-            ));
-        }
-        let response = data
-            .executable_path(
-                "BTC-USDT",
-                Some(now_ms().unwrap().saturating_sub(1_000)),
-                10,
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.source_system, "feed_handlers.book_stream");
-        assert_eq!(response.source_epoch, "epoch");
-        assert_eq!(response.maximum_observed_gap_ms, 0);
-        assert_eq!(response.samples[0].source_cursor, 7);
-        assert_eq!(
-            response.samples[0].source_record_id,
-            "paper-book:v1:epoch:BTC-USDT:7"
-        );
-    }
-
-    #[test]
-    fn history_freshness_requires_active_subscription_and_fresh_book_mark() {
+    async fn history_freshness_requires_active_subscription_and_fresh_book_mark() {
         let timestamp = 10_000;
-        let no_subscription = history_freshness(&[(timestamp, 100.0)], 11_000, false, true);
-        let stale_mark = history_freshness(&[(timestamp, 100.0)], 11_000, true, false);
-        let no_history = history_freshness(&[], 11_000, true, true);
+        let no_subscription = history_freshness(Some(timestamp), 11_000, false, true);
+        let stale_mark = history_freshness(Some(timestamp), 11_000, true, false);
+        let no_history = history_freshness(None, 11_000, true, true);
         assert_eq!(no_subscription.state, "unavailable");
         assert_eq!(stale_mark.state, "stale");
         assert_eq!(no_history.state, "unavailable");
@@ -3333,7 +2646,7 @@ mod tests {
                 .unwrap();
             for cursor in 1..=(MAX_MARK_EVIDENCE_PER_SYMBOL as u64) {
                 let timestamp =
-                    start + (cursor - 1) * TICKER_HISTORY_SAMPLE_INTERVAL.as_millis() as u64;
+                    start + (cursor - 1) * MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL.as_millis() as u64;
                 insert
                     .execute(params![
                         timestamp as i64,
@@ -3349,7 +2662,7 @@ mod tests {
         let next_sample = sample_evidence(
             "market-epoch-retention",
             next_cursor,
-            start + (next_cursor - 1) * TICKER_HISTORY_SAMPLE_INTERVAL.as_millis() as u64,
+            start + (next_cursor - 1) * MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL.as_millis() as u64,
         );
         persist_mark_evidence_sync(&path, &next_sample).unwrap();
 
@@ -3442,11 +2755,11 @@ mod tests {
             .map(|metadata| metadata.len())
             .unwrap_or_default();
         eprintln!(
-            "PEx sampled executable-mark persistence resource observation: rows={count}, row_cap={}, symbols_cap={MAX_TICKER_HISTORY_SYMBOLS}, per_symbol_cap={MAX_MARK_EVIDENCE_PER_SYMBOL}, sample_interval_ms={}, retention_ms={}, configured_max_sample_rate_per_second={:.3}, measured_write_count={}, measured_serial_writes_per_second={:.3}, append_latency_us_p50={}, append_latency_us_p95={}, append_latency_us_p99={}, append_latency_us_p999={}, append_latency_us_max={}, sqlite_pages={page_count}, sqlite_page_size={page_size}, sqlite_allocated_bytes={allocated_bytes}, allocated_bytes_per_row={:.1}, main_file_bytes={main_file_bytes}, wal_file_bytes={wal_file_bytes}",
+            "PEx sampled executable-mark persistence resource observation: rows={count}, row_cap={}, symbols_cap={MAX_TRACKED_TICKER_SYMBOLS}, per_symbol_cap={MAX_MARK_EVIDENCE_PER_SYMBOL}, sample_interval_ms={}, retention_ms={}, configured_max_sample_rate_per_second={:.3}, measured_write_count={}, measured_serial_writes_per_second={:.3}, append_latency_us_p50={}, append_latency_us_p95={}, append_latency_us_p99={}, append_latency_us_p999={}, append_latency_us_max={}, sqlite_pages={page_count}, sqlite_page_size={page_size}, sqlite_allocated_bytes={allocated_bytes}, allocated_bytes_per_row={:.1}, main_file_bytes={main_file_bytes}, wal_file_bytes={wal_file_bytes}",
             MAX_MARK_EVIDENCE_RECORDS,
             MARKET_MARK_EVIDENCE_SAMPLE_INTERVAL.as_millis(),
-            TICKER_HISTORY_RETENTION.as_millis(),
-            MAX_MARK_EVIDENCE_RECORDS as f64 / TICKER_HISTORY_RETENTION.as_secs_f64(),
+            MARK_EVIDENCE_RETENTION.as_millis(),
+            MAX_MARK_EVIDENCE_RECORDS as f64 / MARK_EVIDENCE_RETENTION.as_secs_f64(),
             append_latencies_us.len(),
             append_latencies_us.len() as f64 / writes_elapsed.as_secs_f64(),
             percentile(0.50),
@@ -3472,7 +2785,7 @@ mod tests {
              VALUES (?1, ?2, 99.0, 101.0, ?3, 1, ?4)",
                 params![
                     "BTC-USDT",
-                    now.saturating_sub(TICKER_HISTORY_RETENTION.as_millis() as u64 + 1) as i64,
+                    now.saturating_sub(MARK_EVIDENCE_RETENTION.as_millis() as u64 + 1) as i64,
                     "age-retention-epoch",
                     "paper-book:v1:age-retention-epoch:BTC-USDT:1"
                 ],
@@ -3548,8 +2861,7 @@ mod tests {
             source_cursor: Some(1),
             source_record_id: Some("record-1".into()),
         };
-        let sample = book_history_sample(&book).unwrap();
-        assert!(sample.into_evidence("BTC-USDT", &book).is_none());
+        assert!(mark_evidence_from_book("BTC-USDT", &book).is_none());
     }
 
     #[tokio::test]

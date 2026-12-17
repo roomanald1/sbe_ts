@@ -850,26 +850,8 @@ fn profile_exit_protection_state(
         };
     }
 
-    let taker_fee_rate = configured_taker_fee_rate();
-    let executable_path_peak = position
-        .price_path
-        .iter()
-        .filter_map(|sample| {
-            let executable_price = if position.quantity > 0.0 {
-                sample.bid
-            } else {
-                sample.ask
-            };
-            (executable_price.is_finite() && executable_price > 0.0)
-                .then(|| {
-                    net_exit_return_fraction(position, executable_price, taker_fee_rate) * 100.0
-                })
-                .filter(|value| value.is_finite())
-        })
-        .max_by(f64::total_cmp);
     let peak = [
         position.trailing_peak_return_percent,
-        executable_path_peak,
         Some(current_net_return_percent).filter(|value| value.is_finite()),
     ]
     .into_iter()
@@ -1041,35 +1023,6 @@ fn profit_protection_state(
     let fee_rate = position_exit_fee_rate(position, true);
     let mut crossed_floor = false;
 
-    // Seed persisted state from the already collected path, so positions that
-    // were open before rollout retain their observed peak-profit protection.
-    if peak.is_none() {
-        for sample in &position.price_path {
-            let price = if long { sample.bid } else { sample.ask };
-            if !price.is_finite() || price <= 0.0 || position.average_entry_price <= 0.0 {
-                continue;
-            }
-            let notional = position.quantity.abs() * position.average_entry_price;
-            let net = ((price - position.average_entry_price) * position.quantity
-                - position.entry_fees
-                - position.quantity.abs() * price * fee_rate)
-                / notional
-                * 100.0;
-            if !net.is_finite() {
-                continue;
-            }
-            if net >= parameters.activation_percent {
-                peak = Some(peak.map_or(net, |prior| prior.max(net)));
-            }
-            if peak.is_some_and(|high| {
-                net <= (high - parameters.giveback_percent).max(parameters.minimum_lock_percent)
-            }) {
-                crossed_floor = true;
-                break;
-            }
-        }
-    }
-
     if current_return_percent >= parameters.activation_percent {
         peak = Some(peak.map_or(current_return_percent, |prior| {
             prior.max(current_return_percent)
@@ -1168,8 +1121,8 @@ async fn evaluate_position_exit(
         (Some(1), _, _, _) => Some(false),
         _ => None,
     };
-    let path_quote_timestamp_ms = source_updated_at_ms
-        .filter(|timestamp| *timestamp > 0 && *timestamp <= observed_at);
+    let path_quote_timestamp_ms =
+        source_updated_at_ms.filter(|timestamp| *timestamp > 0 && *timestamp <= observed_at);
     {
         let mut settings = state.settings.lock().await;
         if let Some(current) = settings
@@ -1178,7 +1131,7 @@ async fn evaluate_position_exit(
             .and_then(|lots| lots.get_mut(&strategy_key))
         {
             let path_update = if let Some(path_timestamp_ms) = path_quote_timestamp_ms {
-                record_executable_price_path_observation(
+                record_running_excursion_mark(
                     current,
                     path_timestamp_ms,
                     bid,
@@ -1194,24 +1147,16 @@ async fn evaluate_position_exit(
                     None,
                 )
             } else {
-                current.price_path_event_metrics_complete = false;
-                PricePathObservationUpdate {
+                current.excursion_continuity_complete = false;
+                ExcursionMarkUpdate {
                     changed: true,
                     new_source_event: false,
                 }
             };
-            position.price_path = current.price_path.clone();
-            position.price_path_total_samples = current.price_path_total_samples;
-            position.price_path_truncated = current.price_path_truncated;
-            position.price_path_restart_interrupted = current.price_path_restart_interrupted;
-            position.price_path_epoch = current.price_path_epoch.clone();
-            position.price_path_gross_mfe_percent = current.price_path_gross_mfe_percent;
-            position.price_path_gross_mae_percent = current.price_path_gross_mae_percent;
-            position.price_path_event_sample_count = current.price_path_event_sample_count;
-            position.price_path_event_metrics_complete = current.price_path_event_metrics_complete;
-            position.price_path_last_event_timestamp_ms =
-                current.price_path_last_event_timestamp_ms;
-            position.price_path_event_maximum_gap_ms = current.price_path_event_maximum_gap_ms;
+            position.running_mfe_percent = current.running_mfe_percent;
+            position.running_mae_percent = current.running_mae_percent;
+            position.excursion_continuity_complete = current.excursion_continuity_complete;
+            position.last_mark_timestamp_ms = current.last_mark_timestamp_ms;
             if path_update.changed {
                 request_running_excursion_persist_if_due(state)?;
             }
@@ -1338,52 +1283,6 @@ async fn evaluate_position_exit(
                 position.breakeven_protection_activated =
                     profile_exit_protection.breakeven_activated;
                 request_settings_persist(state)?;
-            }
-        }
-    }
-    let threshold_crossings = price_path_threshold_crossings_for_event(
-        &position,
-        observed_at,
-        bid,
-        ask,
-        source_fresh,
-        quote_source_system.as_deref(),
-        quote_source_epoch.as_deref(),
-        quote_source_cursor,
-        quote_source_record_id.as_deref(),
-        stop_loss_percent,
-        take_profit_percent,
-        immediate_net_return_percent,
-        profit_exit_net_return_percent,
-        immediate_exit_fee_rate,
-        profit_exit_fee_rate,
-        position
-            .exit_parameter_provenance
-            .as_ref()
-            .and_then(|provenance| provenance["stop_loss"]["source"].as_str())
-            .unwrap_or(if position.stop_loss_percent.is_some() {
-                "persisted_position_parameter"
-            } else {
-                "global_fallback"
-            }),
-        take_profit_source,
-    );
-    if !threshold_crossings.is_empty() {
-        let mut settings = state.settings.lock().await;
-        if let Some(current) = settings
-            .strategy_positions
-            .get_mut(&symbol)
-            .and_then(|lots| lots.get_mut(&strategy_key))
-        {
-            if (current.quantity - position.quantity).abs() <= 1e-12
-                && (current.average_entry_price - position.average_entry_price).abs() <= 1e-12
-            {
-                let changed = merge_price_path_threshold_crossings(current, threshold_crossings);
-                if changed {
-                    position.price_path_threshold_crossings =
-                        current.price_path_threshold_crossings.clone();
-                    request_settings_persist(state)?;
-                }
             }
         }
     }
@@ -1575,8 +1474,6 @@ async fn evaluate_position_exit(
             })
             .and_then(|report| report.signal.market_regime.as_deref())
     });
-    let unvalidated_price_sample_probability =
-        unvalidated_profitable_close_probability_5m(&market, &position);
     let validated_close_forecast = validated_close_forecast_5m(
         &market,
         &symbol,
@@ -1619,7 +1516,6 @@ async fn evaluate_position_exit(
             "calibration_error": validated_close_forecast.calibration_error,
             "probability_lower_bound": validated_close_forecast.probability_lower_bound,
             "net_return_lower_bound_percent": validated_close_forecast.net_return_lower_bound_percent,
-            "unvalidated_price_sample_projection_probability": unvalidated_price_sample_probability,
             "only_validated_forecasts_affect_take_profit": true,
         },
         "strategy_worker_report_available": latest_worker_report.is_some(),
@@ -4015,7 +3911,7 @@ mod position_exit_profit_protection_tests {
     }
 
     #[test]
-    fn legacy_price_path_seeds_long_and_short_profit_peaks_and_ignores_bad_marks() {
+    fn retired_historical_price_path_is_ignored_and_live_exit_uses_current_state() {
         let parameters = ProfitProtectionParameters {
             activation_percent: 0.1,
             giveback_percent: 0.2,
@@ -4031,9 +3927,10 @@ mod position_exit_profit_protection_tests {
             ]
         }))
         .unwrap();
-        let (long_peak, long_crossed) = profit_protection_state(&long, 0.0, parameters);
-        assert!(long_peak.is_some_and(|peak| (0.89..0.90).contains(&peak)));
-        assert!(long_crossed);
+        assert_eq!(
+            profit_protection_state(&long, 0.0, parameters),
+            (None, false)
+        );
 
         let short: TraderPosition = serde_json::from_value(serde_json::json!({
             "quantity": -1.0, "average_entry_price": 100.0, "entry_fees": 0.0,
@@ -4041,9 +3938,10 @@ mod position_exit_profit_protection_tests {
             "price_path": [{"timestamp":1,"bid":98.0,"ask":99.0}]
         }))
         .unwrap();
-        let (short_peak, short_crossed) = profit_protection_state(&short, 0.0, parameters);
-        assert!(short_peak.is_some_and(|peak| (0.90..1.0).contains(&peak)));
-        assert!(short_crossed);
+        assert_eq!(
+            profit_protection_state(&short, 0.0, parameters),
+            (None, false)
+        );
     }
 
     #[test]

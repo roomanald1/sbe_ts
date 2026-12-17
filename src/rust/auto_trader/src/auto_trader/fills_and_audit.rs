@@ -492,7 +492,6 @@ fn executable_arm_evidence_from_position(
         "attribution":assignment.attribution,
         "action":assignment.action,
     });
-    let quote_path = build_executable_quote_path(position, &mark, exit_timestamp_ms);
     let missing = |reason: &str| strategy::ExecutableEvidenceSlot {
         status: strategy::ExecutableEvidenceSlotStatus::Missing,
         source_system: None,
@@ -778,31 +777,7 @@ fn executable_arm_evidence_from_position(
                 if recorded.is_object() && has_source_lineage_for_auto_trader(&recorded) {
                     return recorded;
                 }
-                let fill_timestamp = row["timestamp_ms"]
-                    .as_u64()
-                    .or_else(|| row["timestamp"].as_u64());
-                let linked = fill_timestamp.and_then(|fill_timestamp| {
-                    timestamp_aligned_quote_fx_for_fill(
-                        position,
-                        quote_currency.unwrap_or_default(),
-                        mark.quote_timestamp_ms,
-                        fill_timestamp,
-                        exit_timestamp_ms,
-                    )
-                });
-                linked.map_or(serde_json::Value::Null, |(timestamp, fx)| {
-                    serde_json::json!({
-                        "schema_version":1,
-                        "status":"timestamp_aligned_source_mark",
-                        "currency":quote_currency,
-                        "fill_id":row["fill_id"],
-                        "fill_timestamp_ms":fill_timestamp,
-                        "timestamp_aligned_mark_timestamp_ms":timestamp,
-                        "rate_bid_usd":fx["bid"],
-                        "rate_ask_usd":fx["ask"],
-                        "source_fx_mark":fx,
-                    })
-                })
+                serde_json::Value::Null
             })
             .collect::<Vec<_>>();
         if fill_lineage_complete
@@ -833,11 +808,8 @@ fn executable_arm_evidence_from_position(
         certification_eligible: false,
         synthetic,
         entry_quote: Some(quote),
-        exit_quote: quote_path.as_ref().map(|(_, exit, _)| exit.clone()),
-        quote_path_evidence: quote_path
-            .as_ref()
-            .map(|(_, _, path)| path.clone())
-            .unwrap_or(serde_json::Value::Null),
+        exit_quote: None,
+        quote_path_evidence: serde_json::Value::Null,
         depth_evidence: depth_slot,
         modeled_fill_eligibility: modeled_slot,
         actual_fill_disposition: actual_fill,
@@ -854,52 +826,13 @@ fn executable_arm_evidence_from_position(
         evidence
             .blockers
             .push("one or more source-backed executable evidence slots are incomplete".into());
-        if quote_path.is_none() {
-            let source_times = position
-                .price_path
-                .iter()
-                .map(|sample| sample.source_updated_at_ms)
-                .collect::<Vec<_>>();
-            let in_window = position
-                .price_path
-                .iter()
-                .filter(|sample| {
-                    sample.source_updated_at_ms.is_some_and(|timestamp| {
-                        timestamp >= mark.quote_timestamp_ms && timestamp <= exit_timestamp_ms
-                    })
-                })
-                .count();
-            let source_samples = position
-                .price_path
-                .iter()
-                .map(|sample| {
-                    (
-                        sample.source_updated_at_ms,
-                        sample.quote_source_cursor,
-                        sample.source_fresh,
-                        sample.quote_source_system.as_deref(),
-                        sample.quote_source_epoch.as_deref(),
-                        sample.quote_source_record_id.as_deref(),
-                    )
-                })
-                .collect::<Vec<_>>();
-            evidence.blockers.push(format!(
-                "causal_quote_path_unavailable:finalized={}:samples={}:in_window={in_window}:source_times={source_times:?}:source_samples={source_samples:?}:truncated={}:memory_truncated={}:restart_interrupted={}:exit_before_entry_quote={}",
-                position.price_path_finalized,
-                position.price_path.len(),
-                position.price_path_truncated,
-                position.price_path_memory_window_truncated,
-                position.price_path_restart_interrupted,
-                exit_timestamp_ms < mark.quote_timestamp_ms,
-            ));
-        }
         if !reconciled {
             evidence
                 .blockers
                 .push("independent exact-fill reconciliation is incomplete".into());
         }
     } else {
-        evidence.certification_eligible = !synthetic;
+        evidence.certification_eligible = !synthetic && evidence.is_executable_price_certifiable();
     }
     Some(evidence)
 }
@@ -1110,317 +1043,6 @@ fn action_fill_cashflow_fx_evidence(fill: &serde_json::Value) -> Option<serde_js
         "fx_marks":validated_marks,
         "source_lineage":source_lineage,
     }))
-}
-
-fn source_backed_quote_fx_timestamp_ms(
-    fx: &serde_json::Value,
-    currency: &str,
-    path_timestamp_ms: u64,
-    fill_timestamp_ms: u64,
-) -> Option<u64> {
-    let expected_symbol = format!("{currency}-USD");
-    let timestamp_ms = fx["timestamp_ms"].as_u64()?;
-    let source_updated_at_ms = fx["source_updated_at_ms"].as_u64()?;
-    let freshness_max_age_ms = fx["freshness_max_age_ms"].as_u64()?;
-    let bid = fx["bid"].as_f64()?;
-    let ask = fx["ask"].as_f64()?;
-    let source_system = fx["source_system"].as_str()?;
-    let source_epoch = fx["source_epoch"].as_str()?;
-    let source_cursor = fx["source_cursor"].as_u64()?;
-    let source_record_id = fx["source_record_id"].as_str()?;
-    if fx["schema_version"].as_u64() != Some(1)
-        || fx["status"].as_str() != Some("source_backed")
-        || fx["currency"].as_str() != Some(currency)
-        || fx["symbol"].as_str() != Some(expected_symbol.as_str())
-        || fx["source_fresh"].as_bool() != Some(true)
-        || timestamp_ms == 0
-        || timestamp_ms != source_updated_at_ms
-        || timestamp_ms > path_timestamp_ms
-        || timestamp_ms > fill_timestamp_ms
-        || fill_timestamp_ms.saturating_sub(timestamp_ms)
-            > freshness_max_age_ms.min(EXECUTABLE_QUOTE_FX_MAX_AGE_MS)
-        || freshness_max_age_ms == 0
-        || !bid.is_finite()
-        || bid <= 0.0
-        || !ask.is_finite()
-        || ask < bid
-        || source_system.trim().is_empty()
-        || source_epoch.trim().is_empty()
-        || source_cursor == 0
-        || source_record_id.trim().is_empty()
-    {
-        return None;
-    }
-    Some(timestamp_ms)
-}
-
-fn timestamp_aligned_quote_fx_for_fill(
-    position: &TraderPosition,
-    currency: &str,
-    entry_quote_timestamp_ms: u64,
-    fill_timestamp_ms: u64,
-    exit_timestamp_ms: u64,
-) -> Option<(u64, serde_json::Value)> {
-    position
-        .price_path
-        .iter()
-        .filter_map(|sample| {
-            let path_timestamp_ms = sample.source_updated_at_ms?;
-            if path_timestamp_ms < entry_quote_timestamp_ms || path_timestamp_ms > exit_timestamp_ms
-            {
-                return None;
-            }
-            let fx = sample.quote_currency_fx.as_ref()?;
-            let timestamp_ms = source_backed_quote_fx_timestamp_ms(
-                fx,
-                currency,
-                path_timestamp_ms,
-                fill_timestamp_ms,
-            )?;
-            Some((timestamp_ms, fx.clone()))
-        })
-        .max_by_key(|(timestamp_ms, _)| *timestamp_ms)
-}
-
-fn build_executable_quote_path(
-    position: &TraderPosition,
-    entry: &strategy::ExecutionMarketMark,
-    exit_timestamp_ms: u64,
-) -> Option<(
-    strategy::ExecutableEvidenceQuote,
-    strategy::ExecutableEvidenceQuote,
-    serde_json::Value,
-)> {
-    use sha2::Digest;
-    if position.price_path_restart_interrupted
-        || position.price_path_truncated
-        || position.price_path_memory_window_truncated
-        || !position.price_path_finalized
-        || exit_timestamp_ms < entry.quote_timestamp_ms
-    {
-        return None;
-    }
-    let expected_entry_record_id = format!(
-        "paper-book:v1:{}:{}:{}",
-        entry.source_epoch, entry.symbol, entry.source_cursor
-    );
-    if entry.source_system != "paper_exchange.market_data_cache"
-        || entry.symbol.trim().is_empty()
-        || entry.source_epoch.trim().is_empty()
-        || entry.source_cursor == 0
-        || entry.source_record_id != expected_entry_record_id
-        || entry.quote_timestamp_ms == 0
-        || !entry.bid.is_finite()
-        || entry.bid <= 0.0
-        || !entry.ask.is_finite()
-        || entry.ask < entry.bid
-    {
-        return None;
-    }
-    let mut events = vec![serde_json::json!({
-        "sourceSystem":entry.source_system,
-        "sourceEpoch":entry.source_epoch,
-        "sourceCursor":entry.source_cursor,
-        "sourceRecordId":entry.source_record_id,
-        "timestampMs":entry.quote_timestamp_ms,
-        "bid":entry.bid,
-        "ask":entry.ask,
-    })];
-    let mut last_timestamp = entry.quote_timestamp_ms;
-    let mut last_cursor = entry.source_cursor;
-    let mut maximum_gap_ms = 0_u64;
-    let mut sample_interval_ms = 0_u64;
-    let mut maximum_freshness_ms = u64::MAX;
-    for sample in &position.price_path {
-        let Some(source_timestamp_ms) = sample.source_updated_at_ms else {
-            if sample.timestamp >= entry.quote_timestamp_ms && sample.timestamp <= exit_timestamp_ms
-            {
-                return None;
-            }
-            continue;
-        };
-        if source_timestamp_ms < entry.quote_timestamp_ms || source_timestamp_ms > exit_timestamp_ms
-        {
-            continue;
-        }
-        if sample.source_fresh != Some(true)
-            || sample.quote_source_system.as_deref() != Some("feed_handlers.book_stream")
-            || sample.quote_source_epoch.as_deref() != Some(entry.source_epoch.as_str())
-        {
-            return None;
-        }
-        let record_id = sample
-            .quote_source_record_id
-            .as_deref()
-            .filter(|value| !value.trim().is_empty())?;
-        let cursor = sample.quote_source_cursor?;
-        let source_timestamp_ms = sample.source_updated_at_ms?;
-        let expected_record_id = format!(
-            "paper-book:v1:{}:{}:{cursor}",
-            entry.source_epoch, entry.symbol
-        );
-        if record_id != expected_record_id {
-            return None;
-        }
-        if cursor == last_cursor
-            && record_id == entry.source_record_id
-            && source_timestamp_ms == last_timestamp
-        {
-            // The price-path sampler may persist the decision quote itself
-            // as its first row. It is already the path's initial event.
-            if sample.bid != entry.bid || sample.ask != entry.ask {
-                return None;
-            }
-            continue;
-        }
-        if cursor <= last_cursor {
-            return None;
-        }
-        let freshness = sample.freshness_max_age_ms.filter(|value| *value > 0)?;
-        // Price-path rows are persisted when AutoTrader polls them. Replay
-        // chronology must use the exchange quote's source timestamp instead
-        // of that later observation time.
-        if source_timestamp_ms <= last_timestamp {
-            return None;
-        }
-        let gap = source_timestamp_ms.saturating_sub(last_timestamp);
-        maximum_gap_ms = maximum_gap_ms.max(gap);
-        sample_interval_ms = sample_interval_ms.max(trade_price_path_interval_ms(
-            last_timestamp,
-            source_timestamp_ms,
-        ));
-        maximum_freshness_ms = maximum_freshness_ms.min(freshness);
-        events.push(serde_json::json!({
-            "sourceSystem":sample.quote_source_system,
-            "sourceEpoch":sample.quote_source_epoch,
-            "sourceCursor":cursor,
-            "sourceRecordId":record_id,
-            "timestampMs":source_timestamp_ms,
-            "bid":sample.bid,
-            "ask":sample.ask,
-            "feeScheduleReference":sample.fee_schedule_reference,
-            "quoteCurrencyFx":sample.quote_currency_fx,
-        }));
-        last_timestamp = source_timestamp_ms;
-        last_cursor = cursor;
-    }
-    let last = events.last()?;
-    let freshness_limit = maximum_freshness_ms.min(5_000);
-    sample_interval_ms = sample_interval_ms.max(trade_price_path_interval_ms(
-        position.entry_timestamp_ms,
-        exit_timestamp_ms,
-    ));
-    if events.len() < 2
-        || exit_timestamp_ms.saturating_sub(last_timestamp)
-            > sample_interval_ms.saturating_add(freshness_limit)
-        || maximum_gap_ms > sample_interval_ms.saturating_add(freshness_limit)
-    {
-        return None;
-    }
-    let exit = strategy::ExecutableEvidenceQuote {
-        source_system: last["sourceSystem"].as_str()?.to_owned(),
-        source_epoch: entry.source_epoch.clone(),
-        source_cursor: last["sourceCursor"].as_u64()?,
-        source_record_id: last["sourceRecordId"].as_str()?.to_owned(),
-        timestamp_ms: last["timestampMs"].as_u64()?,
-        bid: last["bid"].as_f64()?,
-        ask: last["ask"].as_f64()?,
-    };
-    let source_ids = events
-        .iter()
-        .filter_map(|event| event["sourceRecordId"].as_str())
-        .collect::<Vec<_>>();
-    let signed_quantity = position
-        .quantity
-        .is_finite()
-        .then_some(position.quantity)
-        .filter(|quantity| quantity.abs() > 1e-12)?;
-    let average_entry = position
-        .average_entry_price
-        .is_finite()
-        .then_some(position.average_entry_price)
-        .filter(|price| *price > 0.0)?;
-    let excursion_start_ms = position
-        .entry_fill_links
-        .iter()
-        .map(|fill| fill.timestamp_ms)
-        .collect::<Option<Vec<_>>>()?
-        .into_iter()
-        .max()?;
-    let excursion_rows = events
-        .iter()
-        .filter(|event| {
-            event["timestampMs"].as_u64().is_some_and(|timestamp| {
-                timestamp >= excursion_start_ms && timestamp <= exit_timestamp_ms
-            })
-        })
-        .filter_map(|event| {
-            let executable_price = if signed_quantity > 0.0 {
-                event["bid"].as_f64()?
-            } else {
-                event["ask"].as_f64()?
-            };
-            let return_percent = if signed_quantity > 0.0 {
-                (executable_price - average_entry) / average_entry * 100.0
-            } else {
-                (average_entry - executable_price) / average_entry * 100.0
-            };
-            return_percent
-                .is_finite()
-                .then_some((return_percent, event["timestampMs"].as_u64()?))
-        })
-        .collect::<Vec<_>>();
-    if excursion_rows.is_empty() {
-        return None;
-    }
-    let maximum_favorable = excursion_rows
-        .iter()
-        .max_by(|left, right| left.0.total_cmp(&right.0))?;
-    let maximum_adverse = excursion_rows
-        .iter()
-        .min_by(|left, right| left.0.total_cmp(&right.0))?;
-    let digest = format!(
-        "sha256:{:x}",
-        sha2::Sha256::digest(source_ids.join("\n").as_bytes())
-    );
-    let path = serde_json::json!({
-        "schemaVersion":1,
-        "status":"complete",
-        "sourceSystem":entry.source_system,
-        "pathSourceSystem":"feed_handlers.book_stream",
-        "sourceEpoch":entry.source_epoch,
-        "symbol":entry.symbol,
-        "entryQuote":events.first(),
-        "exitQuote":last,
-        "sourceEvents":events,
-        "mfeMaeBasis":"gross_executable_from_last_entry_fill",
-        "maximum_favorable_excursion_percent":maximum_favorable.0,
-        "maximum_favorable_excursion_at_ms":maximum_favorable.1,
-        "maximum_adverse_excursion_percent":maximum_adverse.0,
-        "maximum_adverse_excursion_at_ms":maximum_adverse.1,
-        "coverage":{
-            "sourceEpoch":entry.source_epoch,
-            "entrySourceSystem":entry.source_system,
-            "pathSourceSystem":"feed_handlers.book_stream",
-            "sourceCursorStart":entry.source_cursor,
-            "sourceCursorEnd":last_cursor,
-            "eventCount":source_ids.len(),
-            "maximumGapMs":maximum_gap_ms,
-            "sampleIntervalMs":sample_interval_ms,
-            "freshnessMaxAgeMs":freshness_limit,
-            "sourceEventIdsSha256":digest,
-        }
-    });
-    let entry_quote = strategy::ExecutableEvidenceQuote {
-        source_system: entry.source_system.clone(),
-        source_epoch: entry.source_epoch.clone(),
-        source_cursor: entry.source_cursor,
-        source_record_id: entry.source_record_id.clone(),
-        timestamp_ms: entry.quote_timestamp_ms,
-        bid: entry.bid,
-        ask: entry.ask,
-    };
-    Some((entry_quote, exit, path))
 }
 
 fn attach_authoritative_outcome_lineage(
@@ -1656,23 +1278,15 @@ fn apply_auto_fill(
             position.take_profit_deferred_at_ms = None;
             position.entries = 1;
             position.entry_timestamp_ms = current_time_ms();
-            position.price_path.clear();
-            position.price_path_total_samples = 0;
-            position.price_path_truncated = false;
-            position.price_path_memory_window_truncated = false;
-            position.price_path_finalized = false;
-            position.price_path_restart_interrupted = false;
-            position.price_path_gross_mfe_percent = None;
-            position.price_path_gross_mae_percent = None;
-            position.price_path_event_sample_count = 0;
-            position.price_path_event_metrics_complete = false;
-            position.price_path_last_event_quote_source_system = None;
-            position.price_path_last_event_quote_source_epoch = None;
-            position.price_path_last_event_quote_source_cursor = None;
-            position.price_path_last_event_quote_source_record_id = None;
-            position.price_path_last_event_timestamp_ms = None;
-            position.price_path_event_maximum_gap_ms = 0;
-            position.price_path_threshold_crossings.clear();
+            position.excursion_continuity_uncertain = false;
+            position.running_mfe_percent = None;
+            position.running_mae_percent = None;
+            position.excursion_continuity_complete = false;
+            position.last_mark_source_system = None;
+            position.last_mark_source_epoch = None;
+            position.last_mark_source_cursor = None;
+            position.last_mark_source_record_id = None;
+            position.last_mark_timestamp_ms = None;
             position.initial_entry_notional = incoming.abs() * price;
             position.total_fees_paid = fee;
             position.total_entry_fees_paid = fee;
@@ -1681,7 +1295,6 @@ fn apply_auto_fill(
             position.entry_fee_currencies.clear();
             position.entry_fill_costs_complete = true;
             position.initial_risk_reference = None;
-            position.price_path_epoch = None;
             position.exit_parameter_provenance = None;
             position.executable_entry_context = None;
         } else {
@@ -1769,23 +1382,15 @@ fn apply_auto_fill(
         position.entry_fee_currencies.clear();
         position.entry_fill_costs_complete = true;
         position.initial_risk_reference = None;
-        position.price_path.clear();
-        position.price_path_total_samples = 0;
-        position.price_path_truncated = false;
-        position.price_path_memory_window_truncated = false;
-        position.price_path_restart_interrupted = false;
-        position.price_path_gross_mfe_percent = None;
-        position.price_path_gross_mae_percent = None;
-        position.price_path_event_sample_count = 0;
-        position.price_path_event_metrics_complete = false;
-        position.price_path_last_event_quote_source_system = None;
-        position.price_path_last_event_quote_source_epoch = None;
-        position.price_path_last_event_quote_source_cursor = None;
-        position.price_path_last_event_quote_source_record_id = None;
-        position.price_path_last_event_timestamp_ms = None;
-        position.price_path_event_maximum_gap_ms = 0;
-        position.price_path_threshold_crossings.clear();
-        position.price_path_epoch = None;
+        position.excursion_continuity_uncertain = false;
+        position.running_mfe_percent = None;
+        position.running_mae_percent = None;
+        position.excursion_continuity_complete = false;
+        position.last_mark_source_system = None;
+        position.last_mark_source_epoch = None;
+        position.last_mark_source_cursor = None;
+        position.last_mark_source_record_id = None;
+        position.last_mark_timestamp_ms = None;
         position.entry_timestamp_ms = current_time_ms();
         position.entry_decision_id = None;
         position.trade_id = None;
@@ -1881,14 +1486,6 @@ fn apply_strategy_position_fill(
         }
         if updated.take_profit_percent.is_none() {
             updated.take_profit_percent = take_profit_percent;
-        }
-        if reversed_position || updated.price_path_epoch.is_none() {
-            updated.price_path_epoch = updated.trade_id.as_ref().map(|trade_id| {
-                format!(
-                    "auto-trader-position-path:v1:{}:{trade_id}",
-                    updated.entry_timestamp_ms
-                )
-            });
         }
         lots.insert(position_key.clone(), updated);
     } else {
@@ -2880,98 +2477,11 @@ mod strategy_lot_pnl_tests {
             evidence.exit_trigger_execution.status,
             strategy::ExecutableEvidenceSlotStatus::Missing
         );
-        position.price_path_finalized = true;
-        for (timestamp, cursor) in [(126, 26), (127, 27)] {
-            position.price_path.push(TradePriceSample {
-                timestamp,
-                bid: 99.5,
-                ask: 100.5,
-                source_fresh: Some(true),
-                source_updated_at_ms: Some(timestamp),
-                freshness_max_age_ms: Some(5_000),
-                quote_source_system: Some("feed_handlers.book_stream".into()),
-                quote_source_epoch: Some("epoch-1".into()),
-                quote_source_cursor: Some(cursor),
-                quote_source_record_id: Some(format!("paper-book:v1:epoch-1:BTC-USDT:{cursor}")),
-                ..TradePriceSample::default()
-            });
-        }
-        let source_mark = strategy::ExecutionMarketMark {
-            symbol: "BTC-USDT".into(),
-            quote_timestamp_ms: 125,
-            bid: 99.0,
-            ask: 101.0,
-            source_system: "paper_exchange.market_data_cache".into(),
-            source_epoch: "epoch-1".into(),
-            source_cursor: 25,
-            source_record_id: "paper-book:v1:epoch-1:BTC-USDT:25".into(),
-        };
-        let (path_entry, path_exit, path) =
-            build_executable_quote_path(&position, &source_mark, 127)
-                .expect("continuous fresh exact-source path is retained");
-        assert_eq!(path_entry.timestamp_ms, 125);
-        assert_eq!(path_exit.timestamp_ms, 127);
-        assert_eq!(path_exit.source_system, "feed_handlers.book_stream");
-        assert_eq!(path["pathSourceSystem"], "feed_handlers.book_stream");
-        assert_eq!(path["coverage"]["eventCount"], 3);
-        assert_eq!(
-            path["coverage"]["sourceEventIdsSha256"]
-                .as_str()
-                .unwrap()
-                .len(),
-            71
-        );
-        assert_eq!(path["mfeMaeBasis"], "gross_executable_from_last_entry_fill");
-        assert_eq!(path["maximum_favorable_excursion_percent"], -0.5);
-        assert_eq!(path["maximum_adverse_excursion_percent"], -0.5);
-    }
-
-    fn linked_executable_quote_path_fixture() -> (TraderPosition, strategy::ExecutionMarketMark) {
-        let epoch = "source-epoch-1";
-        let symbol = "BTC-USDT";
-        let mut position = TraderPosition {
-            quantity: 1.0,
-            average_entry_price: 100.0,
-            entry_timestamp_ms: 10_000,
-            price_path_finalized: true,
-            ..TraderPosition::default()
-        };
-        position.entry_fill_links.push(PositionEntryFillLink {
-            fill_id: "pm-fill:v1:epoch-1:10".into(),
-            timestamp_ms: Some(10_000),
-            ..PositionEntryFillLink::default()
-        });
-        for (timestamp_ms, cursor, price_offset) in
-            [(10_000, 10, 0.0), (11_000, 11, 0.1), (12_000, 12, 0.2)]
-        {
-            position.price_path.push(TradePriceSample {
-                timestamp: timestamp_ms,
-                bid: 100.0 + price_offset,
-                ask: 100.1 + price_offset,
-                source_updated_at_ms: Some(timestamp_ms),
-                freshness_max_age_ms: Some(5_000),
-                source_fresh: Some(true),
-                quote_source_system: Some("feed_handlers.book_stream".into()),
-                quote_source_epoch: Some(epoch.into()),
-                quote_source_cursor: Some(cursor),
-                quote_source_record_id: Some(format!("paper-book:v1:{epoch}:{symbol}:{cursor}")),
-                ..TradePriceSample::default()
-            });
-        }
-        let entry = strategy::ExecutionMarketMark {
-            symbol: symbol.into(),
-            quote_timestamp_ms: 10_000,
-            // The cache-mark identity is also persisted as the first
-            // feed-handler path row, so both projections must carry the
-            // exact same quote values as well as the exact same record ID.
-            bid: 100.0,
-            ask: 100.1,
-            source_system: "paper_exchange.market_data_cache".into(),
-            source_epoch: epoch.into(),
-            source_cursor: 10,
-            source_record_id: format!("paper-book:v1:{epoch}:{symbol}:10"),
-        };
-        (position, entry)
+        assert!(evidence.quote_path_evidence.is_null());
+        assert!(!evidence.is_executable_price_certifiable());
+        assert!(evidence.blockers.iter().any(|blocker| {
+            blocker.contains("source-backed executable evidence slots are incomplete")
+        }));
     }
 
     fn quote_fx_fixture(timestamp_ms: u64) -> serde_json::Value {
@@ -3138,122 +2648,6 @@ mod strategy_lot_pnl_tests {
         stale_mark["action_fill_cashflow_evidence"]["fx_marks"][0]["source_record_id"] =
             serde_json::json!("USDT-USD:80004");
         assert!(action_fill_cashflow_fx_evidence(&stale_mark).is_none());
-    }
-
-    fn position_with_fx_on_later_quote(
-        fx: serde_json::Value,
-        quote_timestamp_ms: u64,
-    ) -> TraderPosition {
-        let mut position = TraderPosition::default();
-        position.price_path.push(TradePriceSample {
-            timestamp: 3_315,
-            source_updated_at_ms: Some(quote_timestamp_ms),
-            quote_currency_fx: Some(fx),
-            ..TradePriceSample::default()
-        });
-        position
-    }
-
-    #[test]
-    fn quote_fx_alignment_uses_fx_mark_time_not_later_btc_path_time() {
-        let fx = quote_fx_fixture(1_755);
-        let position = position_with_fx_on_later_quote(fx.clone(), 3_315);
-
-        let selected = timestamp_aligned_quote_fx_for_fill(&position, "USDT", 1_800, 2_005, 4_000)
-            .expect("250ms pre-fill sourced FX mark is carried by a later BTC event");
-        assert_eq!(selected.0, 1_755);
-        assert_eq!(selected.1, fx);
-    }
-
-    #[test]
-    fn quote_fx_alignment_rejects_after_fill_stale_and_unattributed_marks() {
-        let after_fill = position_with_fx_on_later_quote(quote_fx_fixture(2_006), 3_315);
-        assert!(
-            timestamp_aligned_quote_fx_for_fill(&after_fill, "USDT", 1_800, 2_005, 4_000).is_none()
-        );
-
-        let stale = position_with_fx_on_later_quote(quote_fx_fixture(3_004), 9_000);
-        assert!(timestamp_aligned_quote_fx_for_fill(&stale, "USDT", 1_800, 8_005, 9_000).is_none());
-
-        let mut missing_lineage = quote_fx_fixture(1_755);
-        missing_lineage
-            .as_object_mut()
-            .unwrap()
-            .remove("source_record_id");
-        let missing_lineage = position_with_fx_on_later_quote(missing_lineage, 3_315);
-        assert!(
-            timestamp_aligned_quote_fx_for_fill(&missing_lineage, "USDT", 1_800, 2_005, 4_000)
-                .is_none()
-        );
-    }
-
-    #[test]
-    fn quote_path_builder_links_entry_mark_only_to_exact_volatile_source_identity() {
-        let (position, entry) = linked_executable_quote_path_fixture();
-        let (path_entry, path_exit, path) = build_executable_quote_path(&position, &entry, 12_000)
-            .expect("exact cache-to-book identity and subsequent path rows are accepted");
-        assert_eq!(path_entry.source_system, "paper_exchange.market_data_cache");
-        assert_eq!(path_exit.source_system, "feed_handlers.book_stream");
-        assert_eq!(path["sourceSystem"], "paper_exchange.market_data_cache");
-        assert_eq!(path["pathSourceSystem"], "feed_handlers.book_stream");
-        assert_eq!(path["coverage"]["eventCount"], 3);
-        assert_eq!(path["sourceEvents"][0]["sourceCursor"], 10);
-        assert_eq!(
-            path["sourceEvents"][0]["sourceSystem"],
-            "paper_exchange.market_data_cache"
-        );
-        assert_eq!(path["sourceEvents"][1]["sourceCursor"], 11);
-        assert_eq!(
-            path["sourceEvents"][1]["sourceSystem"],
-            "feed_handlers.book_stream"
-        );
-
-        let rejects = |position: TraderPosition,
-                       entry: strategy::ExecutionMarketMark,
-                       exit_timestamp_ms: u64| {
-            build_executable_quote_path(&position, &entry, exit_timestamp_ms).is_none()
-        };
-
-        let (mut mismatched_symbol, entry) = linked_executable_quote_path_fixture();
-        mismatched_symbol.price_path[1].quote_source_record_id =
-            Some("paper-book:v1:source-epoch-1:ETH-USDT:11".into());
-        assert!(rejects(mismatched_symbol, entry.clone(), 12_000));
-
-        let (mut mismatched_epoch, entry) = linked_executable_quote_path_fixture();
-        mismatched_epoch.price_path[1].quote_source_epoch = Some("restarted-epoch".into());
-        mismatched_epoch.price_path[1].quote_source_record_id =
-            Some("paper-book:v1:restarted-epoch:BTC-USDT:11".into());
-        assert!(rejects(mismatched_epoch, entry.clone(), 12_000));
-
-        let (mut mismatched_cursor, entry) = linked_executable_quote_path_fixture();
-        mismatched_cursor.price_path[1].quote_source_cursor = Some(10);
-        mismatched_cursor.price_path[1].quote_source_record_id =
-            Some("paper-book:v1:source-epoch-1:BTC-USDT:10".into());
-        assert!(rejects(mismatched_cursor, entry.clone(), 12_000));
-
-        let (mut mismatched_record, entry) = linked_executable_quote_path_fixture();
-        mismatched_record.price_path[1].quote_source_record_id = Some("unbound-record".into());
-        assert!(rejects(mismatched_record, entry.clone(), 12_000));
-
-        let (mut unsupported_source, entry) = linked_executable_quote_path_fixture();
-        unsupported_source.price_path[1].quote_source_system =
-            Some("paper_exchange.market_data_cache".into());
-        assert!(rejects(unsupported_source, entry.clone(), 12_000));
-        let (position, mut unsupported_entry_source) = linked_executable_quote_path_fixture();
-        unsupported_entry_source.source_system = "feed_handlers.book_stream".into();
-        assert!(rejects(position, unsupported_entry_source, 12_000));
-
-        let (mut stale, entry) = linked_executable_quote_path_fixture();
-        stale.price_path[2].source_fresh = Some(false);
-        assert!(rejects(stale, entry.clone(), 12_000));
-
-        let (mut truncated, entry) = linked_executable_quote_path_fixture();
-        truncated.price_path_truncated = true;
-        assert!(rejects(truncated, entry.clone(), 12_000));
-
-        let (mut restarted, entry) = linked_executable_quote_path_fixture();
-        restarted.price_path_restart_interrupted = true;
-        assert!(rejects(restarted, entry, 12_000));
     }
 
     #[test]
@@ -3427,7 +2821,7 @@ mod strategy_lot_pnl_tests {
     }
 
     #[test]
-    fn direction_reversal_starts_a_new_path_and_identity_lifetime() {
+    fn direction_reversal_starts_a_new_identity_and_resets_running_excursion() {
         let mut lots = BTreeMap::new();
         let mut aggregate = BTreeMap::new();
         apply_strategy_position_fill(
@@ -3454,14 +2848,8 @@ mod strategy_lot_pnl_tests {
                 .unwrap()
                 .get_mut("live-momentum")
                 .unwrap();
-            position.price_path.push(TradePriceSample {
-                timestamp: 1,
-                bid: 99.0,
-                ask: 101.0,
-                sequence: 1,
-                epoch: Some("old-path".into()),
-                ..TradePriceSample::default()
-            });
+            position.running_mfe_percent = Some(1.0);
+            position.running_mae_percent = Some(-1.0);
             position.initial_risk_reference = Some(InitialRiskReference {
                 schema_version: 1,
                 status: "complete".into(),
@@ -3491,8 +2879,8 @@ mod strategy_lot_pnl_tests {
         assert_eq!(position.quantity, -1.0);
         assert_eq!(position.trade_id.as_deref(), Some("trade-new"));
         assert_eq!(position.entry_decision_id.as_deref(), Some("trade-new"));
-        assert!(position.price_path.is_empty());
-        assert_eq!(position.price_path_total_samples, 0);
+        assert!(position.running_mfe_percent.is_none());
+        assert!(position.running_mae_percent.is_none());
         assert!(position.initial_risk_reference.is_none());
         assert_eq!(position.stop_loss_percent, Some(0.6));
     }
@@ -3877,10 +3265,7 @@ mod audit_retry_tests {
         assert_eq!(queue.recv().await, first);
         assert_eq!(queue.in_flight_depth(), 1);
         assert_eq!(
-            queue.enqueue_at(
-                event("execution:bounded:after-drain", now_ms),
-                now_ms,
-            ),
+            queue.enqueue_at(event("execution:bounded:after-drain", now_ms), now_ms,),
             AuditEnqueueResult::Dropped,
             "in-flight critical evidence remains inside the queue budget"
         );
@@ -3903,7 +3288,8 @@ mod audit_retry_tests {
 
         let recovered_watermark = queue.loss_watermark(now_ms);
         assert_eq!(
-            recovered_watermark.one_hour.dropped_events, OVERFLOW_EVENTS + 1,
+            recovered_watermark.one_hour.dropped_events,
+            OVERFLOW_EVENTS + 1,
             "successful drain/re-admission must not erase explicit loss history"
         );
         assert!(recovered_watermark.one_hour.complete);

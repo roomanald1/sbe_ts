@@ -364,7 +364,8 @@ impl HistoricalAuditReadControl {
             stats.audit_write_failures += 1;
         }
         let elapsed_ns = elapsed.as_nanos().min(u64::MAX as u128) as u64;
-        stats.audit_ack_latency_total_ns = stats.audit_ack_latency_total_ns.saturating_add(elapsed_ns);
+        stats.audit_ack_latency_total_ns =
+            stats.audit_ack_latency_total_ns.saturating_add(elapsed_ns);
         stats.audit_ack_latency_max_ns = stats.audit_ack_latency_max_ns.max(elapsed_ns);
     }
 
@@ -462,20 +463,8 @@ enum WriteOperation {
         candle: Option<StructureClosedCandleCheckpoint>,
         model: Option<StructureModelCheckpoint>,
     },
-    ScoutRegistration {
-        decision_id: String,
-        symbol: String,
-        signal_timestamp: u64,
-        direction: String,
-        entry_price: f64,
-        entry_bid: Option<f64>,
-        entry_ask: Option<f64>,
-        entry_quote_timestamp: Option<u64>,
-    },
-    ScoutPathSamples(Vec<ScoutPathSample>),
     ScoutCheckpoints(Vec<(String, u64, String)>),
-    ScoutPathFailure(Vec<String>),
-    ScoutPathComplete(String),
+    ScoutCheckpointDelete(String),
     AuditMaintenance,
     StrategyRejectionRetention,
     Audit {
@@ -496,7 +485,6 @@ pub enum StoredSignalRecord {
     BookSnapshot(SignalBookSnapshot),
     ResearchFeatures(SignalResearchFeatures),
     ExternalMarket(ExternalMarketFeatures),
-    CounterfactualQuotePath(CounterfactualQuotePath),
 }
 
 // A short-lived development build added this trailing component before it was

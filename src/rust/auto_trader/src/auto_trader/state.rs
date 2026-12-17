@@ -1099,58 +1099,31 @@ struct TraderPosition {
     thesis_failure_last_signal_timestamp_ms: u64,
     #[serde(default)]
     protective_stops: Vec<ProtectiveStop>,
-    #[serde(default, skip_serializing)]
-    price_path: Vec<TradePriceSample>,
-    /// Stable per-position path epoch; a restore starts a new epoch while
-    /// retaining prior rows as explicitly interrupted evidence.
-    #[serde(default)]
-    price_path_epoch: Option<String>,
-    #[serde(default)]
-    price_path_total_samples: u64,
-    #[serde(default)]
-    price_path_truncated: bool,
-    /// The bounded in-memory working window rolls, while durable raw rows stay append-only.
-    #[serde(default)]
-    price_path_memory_window_truncated: bool,
-    /// True only after the post-exit observer's final path batch is committed.
-    #[serde(default)]
-    price_path_finalized: bool,
     /// A persisted open position crossed a process restart, so observations
     /// from before and after the interruption cannot be treated as continuous.
-    #[serde(default)]
-    price_path_restart_interrupted: bool,
-    /// Event-updated gross executable excursions retained independently of raw point rows.
-    #[serde(default)]
-    price_path_gross_mfe_percent: Option<f64>,
-    #[serde(default)]
-    price_path_gross_mae_percent: Option<f64>,
-    #[serde(default)]
-    price_path_gross_mfe_at_ms: Option<u64>,
-    #[serde(default)]
-    price_path_gross_mae_at_ms: Option<u64>,
-    #[serde(default)]
-    price_path_lifetime_evidence: Option<serde_json::Value>,
-    #[serde(default)]
-    price_path_event_sample_count: u64,
-    #[serde(default)]
-    price_path_event_metrics_complete: bool,
-    #[serde(default)]
-    price_path_last_event_quote_source_system: Option<String>,
-    #[serde(default)]
-    price_path_last_event_quote_source_epoch: Option<String>,
-    #[serde(default)]
-    price_path_last_event_quote_source_cursor: Option<u64>,
-    #[serde(default)]
-    price_path_last_event_quote_source_record_id: Option<String>,
-    #[serde(default)]
-    price_path_last_event_timestamp_ms: Option<u64>,
-    #[serde(default)]
-    price_path_event_maximum_gap_ms: u64,
-    /// First observed executable event crossing for each entry-captured threshold.
-    /// Fee rates are recorded with their attribution status; unverified estimates
-    /// never make an excursion eligible for Learning or promotion.
-    #[serde(default)]
-    price_path_threshold_crossings: Vec<serde_json::Value>,
+    #[serde(default, alias = "price_path_restart_interrupted")]
+    excursion_continuity_uncertain: bool,
+    /// Current running scalar excursions are operational summaries, not a price path.
+    #[serde(default, alias = "price_path_gross_mfe_percent")]
+    running_mfe_percent: Option<f64>,
+    #[serde(default, alias = "price_path_gross_mae_percent")]
+    running_mae_percent: Option<f64>,
+    #[serde(default, alias = "price_path_gross_mfe_at_ms")]
+    running_mfe_at_ms: Option<u64>,
+    #[serde(default, alias = "price_path_gross_mae_at_ms")]
+    running_mae_at_ms: Option<u64>,
+    #[serde(default, alias = "price_path_event_metrics_complete")]
+    excursion_continuity_complete: bool,
+    #[serde(default, alias = "price_path_last_event_quote_source_system")]
+    last_mark_source_system: Option<String>,
+    #[serde(default, alias = "price_path_last_event_quote_source_epoch")]
+    last_mark_source_epoch: Option<String>,
+    #[serde(default, alias = "price_path_last_event_quote_source_cursor")]
+    last_mark_source_cursor: Option<u64>,
+    #[serde(default, alias = "price_path_last_event_quote_source_record_id")]
+    last_mark_source_record_id: Option<String>,
+    #[serde(default, alias = "price_path_last_event_timestamp_ms")]
+    last_mark_timestamp_ms: Option<u64>,
     #[serde(default)]
     entry_timestamp_ms: u64,
 }
@@ -1269,54 +1242,6 @@ struct PositionEntryFillLink {
     /// from the Paper Exchange settlement receipt.
     #[serde(default)]
     action_fill_cashflow_evidence: Option<serde_json::Value>,
-}
-#[derive(Clone, Default, Serialize, Deserialize)]
-struct TradePriceSample {
-    timestamp: u64,
-    bid: f64,
-    ask: f64,
-    #[serde(default)]
-    sequence: u64,
-    #[serde(default)]
-    epoch: Option<String>,
-    #[serde(default)]
-    source_updated_at_ms: Option<u64>,
-    #[serde(default)]
-    freshness_contract_version: Option<u16>,
-    #[serde(default)]
-    freshness_max_age_ms: Option<u64>,
-    #[serde(default)]
-    source_fresh: Option<bool>,
-    /// Source identity for the executable quote itself, independent of the
-    /// local position-path epoch and sample sequence.
-    #[serde(default)]
-    quote_source_system: Option<String>,
-    #[serde(default)]
-    quote_source_epoch: Option<String>,
-    #[serde(default)]
-    quote_source_cursor: Option<u64>,
-    #[serde(default)]
-    quote_source_record_id: Option<String>,
-    /// Exact Paper Exchange schedule used for a counterfactual taker exit at
-    /// this quote time. Missing evidence is retained as gross-only coverage.
-    #[serde(default)]
-    fee_schedule_reference: Option<serde_json::Value>,
-    /// Timestamp-aligned Paper market evidence converting this quote currency
-    /// to USD. Missing evidence remains unavailable; stablecoin parity is not assumed.
-    #[serde(default)]
-    quote_currency_fx: Option<serde_json::Value>,
-    /// Position accounting snapshot at this quote observation. Required for
-    /// size-aware counterfactual net excursion; legacy samples remain unknown.
-    #[serde(default)]
-    signed_quantity: Option<f64>,
-    #[serde(default)]
-    average_entry_price: Option<f64>,
-    #[serde(default)]
-    remaining_entry_fees: Option<f64>,
-    #[serde(default)]
-    realized_pnl_before_close: Option<f64>,
-    #[serde(default)]
-    initial_entry_notional: Option<f64>,
 }
 #[derive(Clone, Default, Serialize, Deserialize)]
 struct ProtectiveStop {

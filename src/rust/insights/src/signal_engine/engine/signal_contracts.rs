@@ -1022,49 +1022,11 @@ pub struct ScoutPathEvidence {
     pub source_timestamps_monotonic: bool,
     pub maximum_favorable_excursion_percent: Option<f64>,
     pub maximum_adverse_excursion_percent: Option<f64>,
+    /// Legacy decoder-only field. New persisted evaluation envelopes omit it.
     #[serde(default)]
     pub compact_learning_evidence: Option<serde_json::Value>,
     pub complete: bool,
     pub completeness_reason: String,
-}
-
-/// A bounded, executable-side book observation captured for an active Scout.
-/// Sequence is monotonic within a path; epoch changes whenever Insights starts.
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct ScoutPathSample {
-    pub decision_id: String,
-    pub symbol: String,
-    pub path_epoch: u64,
-    pub sequence: u64,
-    pub timestamp: u64,
-    pub bid: f64,
-    pub ask: f64,
-    pub freshness_ms: u64,
-    pub gap_ms: u64,
-    pub first_source_timestamp: Option<u64>,
-    pub maximum_gap_ms: u64,
-    pub source_timestamps_monotonic: bool,
-    pub maximum_favorable_excursion_percent: Option<f64>,
-    pub maximum_adverse_excursion_percent: Option<f64>,
-    pub sample_count: u64,
-    pub capture_complete: bool,
-}
-
-// Retained only to decode historical kind-6 records. New evaluations never
-// generate or persist quote paths.
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
-pub struct CounterfactualQuoteSample {
-    pub timestamp: u64,
-    pub bid_execution_price: Option<f64>,
-    pub ask_execution_price: Option<f64>,
-}
-
-#[derive(Clone, Debug, Serialize, Deserialize)]
-pub struct CounterfactualQuotePath {
-    pub symbol: String,
-    pub signal_timestamp: u64,
-    pub horizon_seconds: u64,
-    pub samples: Vec<CounterfactualQuoteSample>,
 }
 
 #[derive(Clone, Debug)]

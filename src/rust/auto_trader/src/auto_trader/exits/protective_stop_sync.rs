@@ -461,12 +461,6 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                 .filter(|price| *price > 0.0)
                 .unwrap_or(fill_price);
             let (
-                price_path,
-                price_path_total_samples,
-                price_path_truncated,
-                price_path_memory_window_truncated,
-                price_path_restart_interrupted,
-                price_path_epoch,
                 position_quantity,
                 effective_stop_loss_percent,
                 effective_take_profit_percent,
@@ -496,12 +490,6 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                 .and_then(|lots| lots.get(&strategy))
                 .map(|position| {
                     (
-                        position.price_path.clone(),
-                        position.price_path_total_samples,
-                        position.price_path_truncated,
-                        position.price_path_memory_window_truncated,
-                        position.price_path_restart_interrupted,
-                        position.price_path_epoch.clone(),
                         position.quantity,
                         position
                             .stop_loss_percent
@@ -533,12 +521,6 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                     )
                 })
                 .unwrap_or((
-                    Vec::new(),
-                    0,
-                    false,
-                    false,
-                    false,
-                    None,
                     0.0,
                     settings.stop_loss_percent,
                     settings.take_profit_percent,
@@ -723,13 +705,6 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                     quantity: position_quantity,
                     average_entry_price: entry_price_before,
                     entry_timestamp_ms: replay_entry_timestamp_ms,
-                    price_path: price_path.clone(),
-                    price_path_total_samples,
-                    price_path_truncated,
-                    price_path_memory_window_truncated,
-                    price_path_finalized: fully_closed,
-                    price_path_restart_interrupted,
-                    price_path_epoch: price_path_epoch.clone(),
                     entry_context: entry_context.clone(),
                     trade_id: trade_id.clone(),
                     lifecycle_identity: lifecycle_identity.clone(),
@@ -915,11 +890,6 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                     quantity: position_quantity,
                     average_entry_price: entry_price_before,
                     entry_timestamp_ms: position_entry_timestamp_ms,
-                    price_path: price_path.clone(),
-                    price_path_total_samples,
-                    price_path_truncated,
-                    price_path_restart_interrupted,
-                    price_path_epoch: price_path_epoch.clone(),
                     trade_id: trade_id.clone(),
                     lifecycle_identity: lifecycle_identity.clone(),
                     entry_fill_ids: entry_fill_ids.clone(),
@@ -931,7 +901,7 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                     ..TraderPosition::default()
                 };
                 let price_path_evidence =
-                    price_path_excursion_evidence(&evidence_position, update_timestamp);
+                    running_excursion_evidence(&evidence_position, update_timestamp);
                 let audit_exit_reason = protective_barrier_exit_reason(
                     &stop,
                     &symbol,
@@ -959,7 +929,6 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                     position_entry_timestamp_ms,
                     effective_stop_loss_percent,
                     effective_take_profit_percent,
-                    &price_path,
                     price_path_evidence,
                     audit_exit_reason,
                     fully_closed,
@@ -1029,23 +998,6 @@ async fn sync_protective_stops(state: &AutoTraderState) -> Result<(), (StatusCod
                         .then(|| outcome_fee_currencies.iter().next().unwrap().as_str()),
                     outcome_fees_complete,
                 );
-                payload["price_path"] = serde_json::json!(price_path
-                    .iter()
-                    .map(|sample| serde_json::json!({
-                        "timestamp": sample.timestamp,
-                        "sequence": sample.sequence,
-                        "epoch": sample.epoch,
-                        "trade_id": trade_id,
-                        "episode_id": lifecycle_identity.as_ref().map(|identity| &identity.episode_id),
-                        "opportunity_id": lifecycle_identity.as_ref().map(|identity| &identity.opportunity_id),
-                        "bid": sample.bid,
-                        "ask": sample.ask,
-                        "source_updated_at_ms": sample.source_updated_at_ms,
-                        "freshness_contract_version": sample.freshness_contract_version,
-                        "freshness_max_age_ms": sample.freshness_max_age_ms,
-                        "source_fresh": sample.source_fresh,
-                    }))
-                    .collect::<Vec<_>>());
                 payload["entry_context"]["learning_context"] = serde_json::json!(entry_context);
                 payload["entry_context"]["strategy_decision"] =
                     serde_json::json!(strategy_decision);
@@ -1200,7 +1152,6 @@ fn protective_stop_audit_payload(
     position_entry_timestamp_ms: u64,
     effective_stop_loss_percent: f64,
     effective_take_profit_percent: f64,
-    price_path: &[TradePriceSample],
     price_path_evidence: serde_json::Value,
     exit_reason: &str,
     trade_closed: bool,
@@ -1245,18 +1196,7 @@ fn protective_stop_audit_payload(
         "barrier_trigger_direction": barrier["trigger_direction"],
         "effective_stop_loss_percent": effective_stop_loss_percent,
         "effective_take_profit_percent": effective_take_profit_percent,
-        "price_path": price_path.iter().map(|sample| serde_json::json!({
-            "timestamp": sample.timestamp,
-            "sequence": sample.sequence,
-            "epoch": sample.epoch,
-            "bid": sample.bid,
-            "ask": sample.ask,
-            "source_updated_at_ms": sample.source_updated_at_ms,
-            "freshness_contract_version": sample.freshness_contract_version,
-            "freshness_max_age_ms": sample.freshness_max_age_ms,
-            "source_fresh": sample.source_fresh,
-        })).collect::<Vec<_>>(),
-        "price_path_evidence": price_path_evidence,
+        "running_excursion_evidence": price_path_evidence,
         "net_return_percent": (entry_price_before > 0.0).then_some(
             cumulative_pnl / initial_entry_notional.max(1e-12) * 100.0
         ),
@@ -1495,16 +1435,8 @@ mod protective_stop_audit_tests {
             quantity: 2.0,
             ..ProtectiveStop::default()
         };
-        let path = [TradePriceSample {
-            timestamp: 1_500,
-            bid: 99.0,
-            ask: 101.0,
-            ..TradePriceSample::default()
-        }];
         let barrier = serde_json::json!({"side":"sell","triggered_at":1200,"average_execution_price":98.0,"trigger_price":99.0,"trigger_direction":"below"});
-        let path_evidence = price_path_excursion_evidence_for_samples(
-            &path, 1, false, false, 100.0, 2.0, 1_000, 2_000,
-        );
+        let path_evidence = serde_json::json!({"scope":"running_executable_excursion_summary"});
         let payload = protective_stop_audit_payload(
             "decision-3",
             &stop,
@@ -1525,7 +1457,6 @@ mod protective_stop_audit_tests {
             1_000,
             5.0,
             10.0,
-            &path,
             path_evidence,
             "stop-loss",
             true,
@@ -1536,7 +1467,11 @@ mod protective_stop_audit_tests {
         assert_eq!(payload["duration_ms"], 1_000);
         assert_eq!(payload["entry_context"]["average_price"], 100.0);
         assert_eq!(payload["entry_context"]["quantity"], 2.0);
-        assert_eq!(payload["price_path"][0]["bid"], 99.0);
+        assert!(payload.get("price_path").is_none());
+        assert_eq!(
+            payload["running_excursion_evidence"]["scope"],
+            "running_executable_excursion_summary"
+        );
         assert_eq!(payload["net_return_percent"], -2.05);
         assert_eq!(payload["reason"], "stop-loss");
     }

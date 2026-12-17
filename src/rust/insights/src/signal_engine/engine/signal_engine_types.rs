@@ -155,7 +155,7 @@ struct PendingOutcome {
     score: f64,
     ranging_probability: Option<f64>,
     entry_quote_timestamp: Option<u64>,
-    scout_path: ScoutPathAccumulator,
+    scout_excursion: ScoutExcursionSummary,
     taker_fee_rate: f64,
     first_long_positive_net_timestamp: Option<u64>,
     first_short_positive_net_timestamp: Option<u64>,
@@ -183,27 +183,14 @@ struct PendingOutcome {
 }
 
 #[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
-struct ScoutPathAccumulator {
-    sample_count: u64,
-    first_source_timestamp: Option<u64>,
-    last_source_timestamp: Option<u64>,
-    maximum_gap_ms: u64,
-    source_timestamps_monotonic: bool,
+struct ScoutExcursionSummary {
     maximum_favorable_excursion_percent: Option<f64>,
     maximum_adverse_excursion_percent: Option<f64>,
-    /// The path was re-registered after its originating signal predates this
-    /// SignalEngine process; observations across that unknown downtime cannot
-    /// be treated as continuous evidence.
-    interrupted_by_process_restart: bool,
-    capture_failed: bool,
-    path_epoch: u64,
-    last_sequence: u64,
-    latest_freshness_ms: Option<u64>,
-    truncated: bool,
-    learning: ScoutLearningAccumulator,
+    /// Downtime or unavailable operational state means extrema coverage is
+    /// uncertain. Keep the scalar extrema, but never claim a complete path.
+    continuity_uncertain: bool,
     #[serde(skip)]
     checkpoint_at_ms: u64,
-    latest_sample: Option<ScoutPathSample>,
 }
 #[derive(Clone, Copy)]
 struct AbsorptionTrade {

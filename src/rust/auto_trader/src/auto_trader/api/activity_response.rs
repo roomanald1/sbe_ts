@@ -302,142 +302,6 @@ async fn attach_activity_protective_barriers(
     }
 }
 
-fn durable_path_progress_summary(
-    mut page: serde_json::Value,
-    canonical_trade_id: &str,
-    storage_trade_id: &str,
-    classification: &str,
-) -> serde_json::Value {
-    if let Some(object) = page.as_object_mut() {
-        object.remove("samples");
-        object.remove("next_timestamp_ms");
-        object.remove("next_cursor");
-        object.remove("has_more");
-    }
-    page["trade_id"] = serde_json::json!(canonical_trade_id);
-    page["storage_trade_id"] = serde_json::json!(storage_trade_id);
-    page["storage_identity_status"] =
-        serde_json::json!(if canonical_trade_id == storage_trade_id {
-            "canonical"
-        } else {
-            "exact_entry_decision_alias"
-        });
-    page["acquisition_classification"] = serde_json::json!(classification);
-    page["acquisition_classification_basis"] =
-        serde_json::json!("durable_sqlite_path_and_current_open_position");
-    page["durable_read_at_ms"] = serde_json::json!(current_time_ms());
-    page
-}
-
-fn exact_decision_alias_for_activity_path<'a>(
-    position: &'a OpenStrategyPosition,
-    lifecycle_match_count: usize,
-) -> Option<&'a str> {
-    if lifecycle_match_count != 1 {
-        return None;
-    }
-    let canonical_trade_id = position
-        .lifecycle
-        .as_ref()
-        .and_then(|lifecycle| lifecycle["trade_id"].as_str())
-        .filter(|trade_id| !trade_id.trim().is_empty())?;
-    position
-        .decision_id
-        .as_deref()
-        .filter(|decision_id| !decision_id.trim().is_empty() && *decision_id != canonical_trade_id)
-}
-
-async fn attach_durable_trade_path_progress(
-    state: &AutoTraderState,
-    positions: &mut [OpenStrategyPosition],
-) {
-    let database_path = settings_database_path(&state.settings_path);
-    let mut lifecycle_counts = BTreeMap::<String, usize>::new();
-    for position in positions.iter() {
-        if let Some(trade_id) = position
-            .lifecycle
-            .as_ref()
-            .and_then(|lifecycle| lifecycle["trade_id"].as_str())
-            .filter(|trade_id| !trade_id.trim().is_empty())
-        {
-            *lifecycle_counts.entry(trade_id.to_owned()).or_default() += 1;
-        }
-    }
-    let mut tasks = JoinSet::new();
-    for (index, position) in positions.iter_mut().enumerate() {
-        let trade_id = position
-            .lifecycle
-            .as_ref()
-            .and_then(|lifecycle| lifecycle["trade_id"].as_str())
-            .filter(|trade_id| !trade_id.trim().is_empty());
-        let Some(trade_id) = trade_id.map(str::to_owned) else {
-            position.price_path_evidence = Some(serde_json::json!({
-                "coverage_status": "unavailable",
-                "history_complete": false,
-                "acquisition_classification": "unavailable",
-                "missing_reasons": ["stable_trade_id_unavailable"]
-            }));
-            continue;
-        };
-        let decision_id = exact_decision_alias_for_activity_path(
-            position,
-            lifecycle_counts.get(&trade_id).copied().unwrap_or_default(),
-        )
-        .map(str::to_owned);
-        position.price_path_evidence = Some(serde_json::json!({
-            "coverage_status": "unavailable",
-            "history_complete": false,
-            "acquisition_classification": "ongoing_live_acquisition",
-            "missing_reasons": ["durable_path_progress_read_pending"]
-        }));
-        let path = database_path.clone();
-        tasks.spawn(async move {
-            let canonical_trade_id = trade_id.clone();
-            let page = tokio::task::spawn_blocking(move || {
-                read_trade_price_path_progress_for_lifecycle(
-                    &path,
-                    &canonical_trade_id,
-                    decision_id.as_deref(),
-                )
-            })
-            .await;
-            (index, trade_id, page)
-        });
-    }
-    while let Some(result) = tasks.join_next().await {
-        let Ok((index, trade_id, page)) = result else {
-            continue;
-        };
-        let summary = match page {
-            Ok(Ok((page, storage_trade_id))) => durable_path_progress_summary(
-                page,
-                &trade_id,
-                &storage_trade_id,
-                "ongoing_live_acquisition",
-            ),
-            Ok(Err((_, error))) => serde_json::json!({
-                "schema_version": 1,
-                "trade_id": trade_id,
-                "coverage_status": "unavailable",
-                "history_complete": false,
-                "acquisition_classification": "ongoing_live_acquisition",
-                "missing_reasons": [format!("durable_path_read_failed:{error}")]
-            }),
-            Err(error) => serde_json::json!({
-                "schema_version": 1,
-                "trade_id": trade_id,
-                "coverage_status": "unavailable",
-                "history_complete": false,
-                "acquisition_classification": "ongoing_live_acquisition",
-                "missing_reasons": [format!("durable_path_query_failed:{error}")]
-            }),
-        };
-        if let Some(position) = positions.get_mut(index) {
-            position.price_path_evidence = Some(summary);
-        }
-    }
-}
-
 async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResponse, String> {
     let today_start = utc_day_start_ms();
     let (position_snapshot, pending_post_exit_counts, extended_observations) = {
@@ -449,9 +313,7 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
                 let trade_id = observation["trade_id"].as_str()?;
                 Some((
                     trade_id.to_owned(),
-                    observation["price_path"]
-                        .as_array()
-                        .map_or(0, |path| path.len() as u64),
+                    observation["sample_count"].as_u64().unwrap_or_default(),
                 ))
             })
             .collect::<BTreeMap<_, _>>();
@@ -494,20 +356,18 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
             } else {
                 0.0
             });
-            live["collection_status"] = serde_json::json!(
-                if observation["path_restart_interrupted"].as_bool() == Some(true) {
-                    "interrupted"
-                } else if observation["path_resource_limit_exceeded"].as_bool() == Some(true) {
-                    "interrupted"
-                } else if observation["price_path"]
-                    .as_array()
-                    .is_none_or(Vec::is_empty)
-                {
-                    "pending"
-                } else {
-                    "collecting"
-                }
-            );
+            live["collection_status"] = serde_json::json!(if observation["restart_interrupted"]
+                .as_bool()
+                == Some(true)
+            {
+                "interrupted"
+            } else if observation["resource_limit_exceeded"].as_bool() == Some(true) {
+                "interrupted"
+            } else if observation["sample_count"].as_u64().unwrap_or_default() == 0 {
+                "pending"
+            } else {
+                "collecting"
+            });
             let mut live_missing_reasons = Vec::new();
             if observation["missed_checkpoint_offsets_ms"]
                 .as_array()
@@ -516,14 +376,14 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
                 live_missing_reasons
                     .push(serde_json::json!("required_immediate_checkpoint_missed"));
             }
-            if observation["path_restart_interrupted"].as_bool() == Some(true) {
+            if observation["restart_interrupted"].as_bool() == Some(true) {
                 live_missing_reasons.push(serde_json::json!("process_restart_interrupted"));
             }
-            if observation["path_resource_limit_exceeded"].as_bool() == Some(true) {
+            if observation["resource_limit_exceeded"].as_bool() == Some(true) {
                 live_missing_reasons.push(serde_json::json!(
                     observation["last_collection_status"]
                         .as_str()
-                        .unwrap_or("post_exit_path_resource_limit_exceeded")
+                        .unwrap_or("post_exit_observation_resource_limit_exceeded")
                 ));
             }
             if let Some(collection_status) = observation["last_collection_status"].as_str()
@@ -531,9 +391,9 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
             {
                 live_missing_reasons.push(serde_json::json!(collection_status));
             }
-            live["price_path_evidence"] = serde_json::json!({
+            live["observation_coverage"] = serde_json::json!({
                 "missing_reasons":live_missing_reasons,
-                "restart_interrupted":observation["path_restart_interrupted"]
+                "restart_interrupted":observation["restart_interrupted"]
             });
             extended.insert(trade_id.to_owned(), live);
         }
@@ -551,7 +411,6 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
         open_position_symbols,
         position_exit_policies,
     } = position_snapshot;
-    attach_durable_trade_path_progress(state, &mut strategy_positions).await;
     attach_activity_protective_barriers(state, &mut strategy_positions).await;
     let carry_positions = state.dated_carry.lock().await.positions.clone();
     strategy_positions.extend(
@@ -593,12 +452,6 @@ async fn build_activity_response(state: &AutoTraderState) -> Result<ActivityResp
                 take_profit_active: false,
                 exit_control_mode: "not_applicable".into(),
                 carry_details: Some(position),
-                price_path_evidence: Some(serde_json::json!({
-                    "complete": false,
-                    "coverage_status": "unavailable",
-                    "missing_coverage": ["dated_carry_lifetime_path_source_coverage_unavailable"],
-                    "replay_eligibility": {"status": "unavailable"}
-                })),
                 running_excursion_evidence: None,
             }),
     );
@@ -831,11 +684,10 @@ mod activity_barrier_contract_tests {
             snapshot_failure_count: 0,
             snapshot_last_error: None,
         };
-        assert!(cached_activity_response_body(
-            axum::body::Bytes::from_static(b"[]"),
-            metadata,
-        )
-        .is_err());
+        assert!(
+            cached_activity_response_body(axum::body::Bytes::from_static(b"[]"), metadata,)
+                .is_err()
+        );
     }
 
     #[test]
@@ -844,54 +696,6 @@ mod activity_barrier_contract_tests {
         assert_eq!(activity_snapshot_freshness_state(10_000, 25_000), "fresh");
         assert_eq!(activity_snapshot_freshness_state(10_000, 25_001), "stale");
         assert_eq!(activity_snapshot_freshness_state(25_001, 25_000), "unknown");
-    }
-
-    #[test]
-    fn durable_alias_requires_one_exact_open_lifecycle() {
-        let mut position = position();
-        position.decision_id = Some("decision-1".into());
-        position.lifecycle = Some(serde_json::json!({"trade_id":"trade-1"}));
-        assert_eq!(
-            exact_decision_alias_for_activity_path(&position, 1),
-            Some("decision-1")
-        );
-        assert_eq!(exact_decision_alias_for_activity_path(&position, 2), None);
-        position.decision_id = Some("trade-1".into());
-        assert_eq!(exact_decision_alias_for_activity_path(&position, 1), None);
-        position.lifecycle = None;
-        position.decision_id = Some("decision-1".into());
-        assert_eq!(exact_decision_alias_for_activity_path(&position, 1), None);
-    }
-
-    #[test]
-    fn open_path_progress_uses_durable_summary_without_embedding_raw_sample_pages() {
-        let page = serde_json::json!({
-            "trade_id":"trade-a",
-            "coverage_status":"incomplete",
-            "history_complete":false,
-            "total_sample_count":123,
-            "samples":[{"timestamp_ms":1_000}],
-            "next_timestamp_ms":1_000,
-            "next_cursor":7,
-            "has_more":true,
-            "lifetime_excursion_evidence":{"gross_mfe_percent":1.25}
-        });
-        let summary =
-            durable_path_progress_summary(page, "trade-a", "trade-a", "ongoing_live_acquisition");
-
-        assert_eq!(summary["total_sample_count"], 123);
-        assert_eq!(summary["storage_trade_id"], "trade-a");
-        assert_eq!(summary["storage_identity_status"], "canonical");
-        assert_eq!(
-            summary["lifetime_excursion_evidence"]["gross_mfe_percent"],
-            1.25
-        );
-        assert_eq!(
-            summary["acquisition_classification"],
-            "ongoing_live_acquisition"
-        );
-        assert!(summary.get("samples").is_none());
-        assert!(summary.get("next_cursor").is_none());
     }
 
     fn position() -> OpenStrategyPosition {
@@ -929,7 +733,6 @@ mod activity_barrier_contract_tests {
             take_profit_active: true,
             exit_control_mode: "protective_stop_and_target".into(),
             carry_details: None,
-            price_path_evidence: None,
             running_excursion_evidence: Some(serde_json::json!({
                 "gross_mfe_percent": 0.5,
                 "gross_mae_percent": -0.2,
@@ -943,10 +746,22 @@ mod activity_barrier_contract_tests {
     #[test]
     fn active_position_serializes_path_free_authoritative_excursion_summary() {
         let payload = serde_json::to_value(position()).expect("position serializes");
-        assert_eq!(payload["running_excursion_evidence"]["gross_mfe_percent"], 0.5);
-        assert_eq!(payload["running_excursion_evidence"]["gross_mae_percent"], -0.2);
-        assert_eq!(payload["running_excursion_evidence"]["gross_mfe_at_ms"], 1000);
-        assert_eq!(payload["running_excursion_evidence"]["gross_mae_at_ms"], 1100);
+        assert_eq!(
+            payload["running_excursion_evidence"]["gross_mfe_percent"],
+            0.5
+        );
+        assert_eq!(
+            payload["running_excursion_evidence"]["gross_mae_percent"],
+            -0.2
+        );
+        assert_eq!(
+            payload["running_excursion_evidence"]["gross_mfe_at_ms"],
+            1000
+        );
+        assert_eq!(
+            payload["running_excursion_evidence"]["gross_mae_at_ms"],
+            1100
+        );
         assert_eq!(payload["running_excursion_evidence"]["complete"], true);
         assert!(payload.get("quote_path").is_none());
     }

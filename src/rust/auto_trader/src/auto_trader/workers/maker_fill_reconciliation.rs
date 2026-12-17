@@ -444,6 +444,7 @@ fn attach_maker_fill_lifecycle_identity(
     {
         return;
     }
+    position.trade_id = Some(identity.trade_id.clone());
     position.lifecycle_identity = Some(identity.clone());
 }
 

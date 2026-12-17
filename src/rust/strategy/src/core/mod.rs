@@ -33,8 +33,7 @@ pub use feedback::{
     ReconciledExecutionRole, ScoutComparisonMetadata, ScoutParameterVariant,
     StrategyThresholdObservation, StructureAttribution, StructureAttributionContext,
     StructurePolicyAction, StructurePolicyIdentity, StructurePolicyReference,
-    StructureScoutArmEvidence, StructureScoutCounterfactualPath, TradeOutcomeLineage,
-    TradeReplayContext,
+    StructureScoutArmEvidence, TradeOutcomeLineage, TradeReplayContext,
 };
 pub use profiles::{ParameterSpec, StrategyProfile, StrategyProfileRegistration, profile_id};
 

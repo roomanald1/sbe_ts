@@ -18,86 +18,6 @@ async fn enforce_daily_realized_loss_limit(
     ))))
 }
 
-fn unvalidated_profitable_close_probability_5m(
-    market: &serde_json::Value,
-    position: &TraderPosition,
-) -> Option<f64> {
-    let closing_long = position.quantity > 0.0;
-    let levels = if closing_long {
-        market.get("bids")?.as_array()?
-    } else {
-        market.get("asks")?.as_array()?
-    };
-    let mut remaining = position.quantity.abs();
-    let mut notional = 0.0;
-    for level in levels {
-        let price = level.get("price")?.as_f64()?;
-        let size = level.get("size")?.as_f64()?;
-        if !price.is_finite() || price <= 0.0 || !size.is_finite() || size < 0.0 {
-            return None;
-        }
-        let quantity = remaining.min(size);
-        notional += quantity * price;
-        remaining -= quantity;
-        if remaining <= 1e-12 {
-            break;
-        }
-    }
-    if remaining > 1e-12 || position.quantity.abs() <= 1e-12 {
-        return None;
-    }
-    let close_price = notional / position.quantity.abs();
-    if !close_price.is_finite() || close_price <= 0.0 {
-        return None;
-    }
-    let samples = market.get("price_samples")?.as_array()?;
-    if samples.len() < 31 {
-        return None;
-    }
-    let parsed = samples
-        .iter()
-        .map(|sample| {
-            let pair = sample.as_array()?;
-            Some((pair.first()?.as_u64()?, pair.get(1)?.as_f64()?))
-        })
-        .collect::<Option<Vec<_>>>()?;
-    let returns = parsed
-        .windows(2)
-        .filter_map(|pair| {
-            let dt = pair[1].0.saturating_sub(pair[0].0) as f64;
-            (dt > 0.0 && pair[0].1 > 0.0 && pair[1].1 > 0.0)
-                .then_some((pair[1].1 / pair[0].1).ln() / (dt / 10_000.0))
-        })
-        .collect::<Vec<_>>();
-    if returns.len() < 30 {
-        return None;
-    }
-    let mean = returns.iter().sum::<f64>() / returns.len() as f64;
-    let variance = returns
-        .iter()
-        .map(|value| (value - mean).powi(2))
-        .sum::<f64>()
-        / (returns.len() - 1) as f64;
-    let projected_mean = close_price.ln() + mean * 30.0;
-    let projected_sd = (variance * 30.0).sqrt();
-    if !projected_sd.is_finite() || projected_sd <= 0.0 {
-        return None;
-    }
-    let fee_rate = configured_taker_fee_rate();
-    let breakeven_price = if closing_long {
-        (position.average_entry_price + position.entry_fees / position.quantity.abs())
-            / (1.0 - fee_rate)
-    } else {
-        (position.average_entry_price - position.entry_fees / position.quantity.abs())
-            / (1.0 + fee_rate)
-    };
-    if !breakeven_price.is_finite() || breakeven_price <= 0.0 {
-        return None;
-    }
-    let below = normal_cdf((breakeven_price.ln() - projected_mean) / projected_sd);
-    Some(if closing_long { 1.0 - below } else { below })
-}
-
 #[derive(Clone, Debug, PartialEq)]
 struct ValidatedCloseForecast {
     status: &'static str,
@@ -244,18 +164,6 @@ fn validated_close_forecast_5m(
         probability_lower_bound: Some(probability_lower_bound),
         net_return_lower_bound_percent: Some(net_return_lower_bound_percent),
     }
-}
-
-fn normal_cdf(value: f64) -> f64 {
-    let sign = if value < 0.0 { -1.0 } else { 1.0 };
-    let x = value.abs() / std::f64::consts::SQRT_2;
-    let t = 1.0 / (1.0 + 0.3275911 * x);
-    let erf = 1.0
-        - (((((1.061405429 * t - 1.453152027) * t + 1.421413741) * t - 0.284496736) * t
-            + 0.254829592)
-            * t)
-            * (-x * x).exp();
-    0.5 * (1.0 + sign * erf)
 }
 
 fn missing_fx_rate_error(
@@ -449,101 +357,6 @@ mod loss_limit_probability_tests {
         assert_eq!(
             validate_forecast(&nonpositive_net_bound, 1_001).status,
             "nonpositive_or_invalid_forecast_bound"
-        );
-    }
-
-    fn position(quantity: f64, entry: f64) -> TraderPosition {
-        TraderPosition {
-            quantity,
-            average_entry_price: entry,
-            ..TraderPosition::default()
-        }
-    }
-
-    fn samples(increasing: bool) -> Vec<serde_json::Value> {
-        (0..31)
-            .map(|index| {
-                let movement = index as f64 * 0.05 + (index % 2) as f64 * 0.01;
-                let price = if increasing {
-                    100.0 + movement
-                } else {
-                    100.0 - movement
-                };
-                serde_json::json!([index * 10_000, price])
-            })
-            .collect()
-    }
-
-    #[test]
-    fn normal_cdf_is_symmetric_and_has_expected_center_and_tails() {
-        assert!((normal_cdf(0.0) - 0.5).abs() < 1e-6);
-        assert!((normal_cdf(1.0) + normal_cdf(-1.0) - 1.0).abs() < 1e-6);
-        assert!(normal_cdf(-5.0) < 0.001);
-        assert!(normal_cdf(5.0) > 0.999);
-    }
-
-    #[test]
-    fn profitable_close_probability_uses_bid_for_longs_ask_for_shorts_and_price_history() {
-        let long_market = serde_json::json!({
-            "bids": [{"price":110.0,"size":2.0}], "asks": [], "price_samples": samples(true)
-        });
-        let long = unvalidated_profitable_close_probability_5m(&long_market, &position(1.0, 100.0))
-            .unwrap();
-        assert!(long > 0.5 && long <= 1.0);
-
-        let short_market = serde_json::json!({
-            "bids": [], "asks": [{"price":90.0,"size":2.0}], "price_samples": samples(false)
-        });
-        let short =
-            unvalidated_profitable_close_probability_5m(&short_market, &position(-1.0, 100.0))
-                .unwrap();
-        assert!(short > 0.5 && short <= 1.0);
-    }
-
-    #[test]
-    fn probability_fails_closed_for_missing_depth_invalid_levels_short_history_or_zero_variance() {
-        let good = samples(true);
-        assert_eq!(
-            unvalidated_profitable_close_probability_5m(
-                &serde_json::json!({"bids":[],"price_samples":good}),
-                &position(1.0, 100.0)
-            ),
-            None
-        );
-        assert_eq!(
-            unvalidated_profitable_close_probability_5m(
-                &serde_json::json!({"bids":[{"price":100.0,"size":0.5}],"price_samples":samples(true)}),
-                &position(1.0, 100.0)
-            ),
-            None
-        );
-        assert_eq!(
-            unvalidated_profitable_close_probability_5m(
-                &serde_json::json!({"bids":[{"price":100.0,"size":2.0}],"price_samples":[[0,100.0]]}),
-                &position(1.0, 100.0)
-            ),
-            None
-        );
-        assert_eq!(
-            unvalidated_profitable_close_probability_5m(
-                &serde_json::json!({"bids":[{"price":-1.0,"size":2.0}],"price_samples":samples(true)}),
-                &position(1.0, 100.0)
-            ),
-            None
-        );
-        assert_eq!(
-            unvalidated_profitable_close_probability_5m(
-                &serde_json::json!({"bids":[{"price":100.0,"size":2.0}],"price_samples":(0..31).map(|i| serde_json::json!([i*10_000,100.0])).collect::<Vec<_>>()}),
-                &position(1.0, 100.0)
-            ),
-            None
-        );
-        assert_eq!(
-            unvalidated_profitable_close_probability_5m(
-                &serde_json::json!({"bids":[{"price":100.0,"size":2.0}],"price_samples":samples(true)}),
-                &position(0.0, 100.0)
-            ),
-            None
         );
     }
 

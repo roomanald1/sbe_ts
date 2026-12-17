@@ -132,7 +132,7 @@ diagnose *args:
 
 # Read-only status of Codex agents, Beads and repository activity.
 agent-status filter="":
-    bash scripts/agent-status.sh "{{filter}}"
+    @bash scripts/agent-status.sh "{{ filter }}" > /tmp/sbe-agent-status.txt 2>&1; result=$?; cat /tmp/sbe-agent-status.txt; if command -v clip.exe >/dev/null 2>&1; then timeout 3s clip.exe < /tmp/sbe-agent-status.txt || true; fi; exit $result
 
 # Continuously monitor agent progress (refresh every 30 seconds).
 agent-watch filter="":

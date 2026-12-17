@@ -15,17 +15,11 @@ fn protective_trigger_source_mark(
     symbol: &str,
     now_ms: u64,
 ) -> Option<ProtectiveTriggerSourceMark> {
-    let source_system = position
-        .price_path_last_event_quote_source_system
-        .as_deref()?;
-    let source_epoch = position
-        .price_path_last_event_quote_source_epoch
-        .as_deref()?;
-    let source_cursor = position.price_path_last_event_quote_source_cursor?;
-    let source_record_id = position
-        .price_path_last_event_quote_source_record_id
-        .as_deref()?;
-    let timestamp_ms = position.price_path_last_event_timestamp_ms?;
+    let source_system = position.last_mark_source_system.as_deref()?;
+    let source_epoch = position.last_mark_source_epoch.as_deref()?;
+    let source_cursor = position.last_mark_source_cursor?;
+    let source_record_id = position.last_mark_source_record_id.as_deref()?;
+    let timestamp_ms = position.last_mark_timestamp_ms?;
     if source_system != "paper_exchange.market_data_cache"
         || source_epoch.is_empty()
         || source_epoch.len() > 256
@@ -1653,27 +1647,23 @@ mod profile_protective_barrier_adjustment_tests {
     fn trigger_adjustment_requires_a_fresh_identity_complete_paper_mark() {
         let now_ms = 10_000;
         let mut position = position(1.0, "live-momentum");
-        position.price_path_last_event_quote_source_system =
-            Some("paper_exchange.market_data_cache".to_owned());
-        position.price_path_last_event_quote_source_epoch = Some("epoch-1".to_owned());
-        position.price_path_last_event_quote_source_cursor = Some(42);
-        position.price_path_last_event_quote_source_record_id =
-            Some("paper-book:v1:epoch-1:BTC-USDT:42".to_owned());
-        position.price_path_last_event_timestamp_ms = Some(now_ms - 1_000);
+        position.last_mark_source_system = Some("paper_exchange.market_data_cache".to_owned());
+        position.last_mark_source_epoch = Some("epoch-1".to_owned());
+        position.last_mark_source_cursor = Some(42);
+        position.last_mark_source_record_id = Some("paper-book:v1:epoch-1:BTC-USDT:42".to_owned());
+        position.last_mark_timestamp_ms = Some(now_ms - 1_000);
 
         let mark = protective_trigger_source_mark(&position, "BTC-USDT", now_ms).unwrap();
         assert_eq!(mark.source_epoch, "epoch-1");
         assert_eq!(mark.source_cursor, 42);
         assert_eq!(mark.timestamp_ms, now_ms - 1_000);
 
-        position.price_path_last_event_quote_source_record_id =
-            Some("paper-book:v1:epoch-1:ETH-USDT:42".to_owned());
+        position.last_mark_source_record_id = Some("paper-book:v1:epoch-1:ETH-USDT:42".to_owned());
         assert!(protective_trigger_source_mark(&position, "BTC-USDT", now_ms).is_none());
-        position.price_path_last_event_quote_source_record_id =
-            Some("paper-book:v1:epoch-1:BTC-USDT:42".to_owned());
-        position.price_path_last_event_timestamp_ms = Some(now_ms - 6_000);
+        position.last_mark_source_record_id = Some("paper-book:v1:epoch-1:BTC-USDT:42".to_owned());
+        position.last_mark_timestamp_ms = Some(now_ms - 6_000);
         assert!(protective_trigger_source_mark(&position, "BTC-USDT", now_ms).is_none());
-        position.price_path_last_event_timestamp_ms = Some(now_ms + 1);
+        position.last_mark_timestamp_ms = Some(now_ms + 1);
         assert!(protective_trigger_source_mark(&position, "BTC-USDT", now_ms).is_none());
     }
 

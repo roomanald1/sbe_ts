@@ -385,33 +385,9 @@ fn scout_horizon_markouts(audit: &Value, direction: &str) -> Value {
         let Some(net) = net else {
             continue;
         };
-        let entry = number(observation, "reference_entry_price")
-            .filter(|price| *price > 0.0)
-            .or_else(|| number(audit, "scout_entry_price").filter(|price| *price > 0.0));
-        let favorable = entry.and_then(|entry| {
-            let extreme = match direction {
-                "bullish" => number(observation, "path_high"),
-                "bearish" => number(observation, "path_low"),
-                _ => None,
-            }?;
-            Some(if direction == "bullish" {
-                (extreme / entry - 1.0) * 100.0
-            } else {
-                (entry - extreme) / entry * 100.0
-            })
-        });
-        let adverse = entry.and_then(|entry| {
-            let extreme = match direction {
-                "bullish" => number(observation, "path_low"),
-                "bearish" => number(observation, "path_high"),
-                _ => None,
-            }?;
-            Some(if direction == "bullish" {
-                (extreme / entry - 1.0) * 100.0
-            } else {
-                (entry - extreme) / entry * 100.0
-            })
-        });
+        let path_evidence = persisted_scout_path_evidence(observation.get("scout_path_evidence"));
+        let favorable = number(&path_evidence, "maximum_favorable_excursion_percent");
+        let adverse = number(&path_evidence, "maximum_adverse_excursion_percent");
         let gross = match direction {
             "bullish" => number(observation, "long_gross_percent"),
             "bearish" => number(observation, "short_gross_percent"),
@@ -444,14 +420,13 @@ fn scout_horizon_markouts(audit: &Value, direction: &str) -> Value {
             let fee_rate = number(exit, "taker_fee_rate")?;
             Some(gross - 2.0 * fee_rate * 100.0)
         });
-        let path_evidence = observation.get("scout_path_evidence").cloned().unwrap_or_else(|| json!({"schema_version":1,"status":"unknown","reason":"legacy_markout_missing_path_evidence","maximum_favorable_excursion_percent":null,"maximum_adverse_excursion_percent":null}));
-        let executable_path_complete = path_evidence["schema_version"] == 1
+        let excursion_summary_complete = path_evidence["schema_version"] == 1
             && path_evidence["status"] == "complete"
             && path_evidence["complete"] == true;
-        let executable_mfe = executable_path_complete
+        let executable_mfe = excursion_summary_complete
             .then(|| number(&path_evidence, "maximum_favorable_excursion_percent"))
             .flatten();
-        let executable_mae = executable_path_complete
+        let executable_mae = excursion_summary_complete
             .then(|| number(&path_evidence, "maximum_adverse_excursion_percent"))
             .flatten();
         markouts.insert(
@@ -464,7 +439,8 @@ fn scout_horizon_markouts(audit: &Value, direction: &str) -> Value {
                 "bestFavorablePercent": favorable.filter(|value| value.is_finite()),
                 "worstAdversePercent": adverse.filter(|value| value.is_finite()),
                 "scoutPathEvidence": path_evidence,
-                "executablePathComparisonEligible": executable_path_complete,
+                "executablePathComparisonEligible": false,
+                "excursionSummaryComplete": excursion_summary_complete,
                 "executableMaximumFavorableExcursionPercent": executable_mfe,
                 "executableMaximumAdverseExcursionPercent": executable_mae,
                 "timeToPositiveNetSeconds": time_to_positive,
@@ -1855,10 +1831,10 @@ async fn get_scout_replay_instances(
                 return None;
             }
             if let Some(fields) = instance.as_object_mut() {
-                // Each outcome owns the exact quote-path observations used to
-                // compute its modeled return. The instance census carries only
-                // decision, source, profile, and capital identity so pagination
-                // stays bounded and does not duplicate every quote path.
+                // Outcome markouts carry bounded scalar excursion summaries.
+                // The instance census carries only decision, source, profile,
+                // and capital identity so pagination stays bounded and does
+                // not duplicate per-observation metrics.
                 fields.remove("scout_markout_observations");
             }
             let source_cursor = source_cursor.unwrap_or_default().max(0) as u64;
@@ -2340,231 +2316,76 @@ fn scout_replay_cost_breakdown(
             .iter()
             .find(|observation| observation["kind"] == "strategy_exit")?
     };
-    let net_return_percent = match instance["direction"].as_str()? {
+    let direction = instance["direction"].as_str()?;
+    let net_return_percent = match direction {
         "bullish" => observation["long_net_percent"].as_f64(),
         "bearish" => observation["short_net_percent"].as_f64(),
         _ => return None,
     };
-    let markout_gross_return_percent = match instance["direction"].as_str()? {
+    let gross_return_percent = match direction {
         "bullish" => observation["long_gross_percent"].as_f64(),
         "bearish" => observation["short_gross_percent"].as_f64(),
         _ => return None,
     };
-    let scout_path_evidence = observation.get("scout_path_evidence").cloned().unwrap_or_else(|| json!({"schema_version":1,"status":"unknown","reason":"legacy_markout_missing_path_evidence","maximum_favorable_excursion_percent":null,"maximum_adverse_excursion_percent":null}));
-    let quote_path = &observation["sourceQuotePath"];
-    let entry_quote = &quote_path["entryQuote"];
-    let exit_quote = &quote_path["exitQuote"];
-    let quote_fx_path = &observation["quoteFxPath"];
-    let entry_fx_quote = &quote_fx_path["entryQuote"];
-    let exit_fx_quote = &quote_fx_path["exitQuote"];
-    let quote_event_complete = |quote: &Value| {
-        quote["sourceSystem"]
-            .as_str()
-            .is_some_and(|value| !value.is_empty())
-            && quote["sourceEpoch"]
-                .as_str()
-                .is_some_and(|value| !value.is_empty())
-            && quote["sourceCursor"]
-                .as_u64()
-                .is_some_and(|cursor| cursor > 0)
-            && quote["sourceRecordId"]
-                .as_str()
-                .is_some_and(|value| !value.is_empty())
-            && quote["timestampMs"].as_u64().is_some()
-            && quote["bid"]
-                .as_f64()
-                .is_some_and(|value| value.is_finite() && value > 0.0)
-            && quote["ask"].as_f64().is_some_and(|value| {
-                value.is_finite() && value >= quote["bid"].as_f64().unwrap_or_default()
-            })
-    };
-    let source_path_complete = quote_path["schemaVersion"] == 1
-        && quote_path["status"] == "complete"
-        && quote_path["symbol"] == outcome.symbol
-        && quote_path["sourceSystem"] == "paper_exchange.market_mark_evidence"
-        && quote_event_complete(entry_quote)
-        && quote_event_complete(exit_quote)
-        && entry_quote["sourceEpoch"] == exit_quote["sourceEpoch"]
-        && entry_quote["timestampMs"]
-            .as_u64()
-            .zip(exit_quote["timestampMs"].as_u64())
-            .is_some_and(|(entry, exit)| entry <= exit)
-        && quote_path["coverage"]["sourceEpoch"] == entry_quote["sourceEpoch"]
-        && quote_path["coverage"]["sourceCursorStart"]
-            .as_u64()
-            .zip(quote_path["coverage"]["sourceCursorEnd"].as_u64())
-            .is_some_and(|(start, end)| start <= end)
-        && quote_path["coverage"]["eventCount"]
-            .as_u64()
-            .is_some_and(|count| count > 0)
-        && quote_path["coverage"]["maximumGapMs"]
-            .as_u64()
-            .zip(
-                quote_path["coverage"]["sampleIntervalMs"]
-                    .as_u64()
-                    .zip(quote_path["coverage"]["freshnessMaxAgeMs"].as_u64()),
-            )
-            .is_some_and(|(gap, (interval, freshness))| gap <= interval.saturating_add(freshness))
-        && quote_path["coverage"]["sourceEventIdsSha256"]
-            .as_str()
-            .is_some_and(|digest| digest.starts_with("sha256:") && digest.len() == 71);
-    let quote_currency = outcome.symbol.split_once('-').map(|(_, quote)| quote);
-    let quote_fx_complete = match quote_currency {
-        Some("USD") => quote_fx_path["status"] == "not_required",
-        Some(currency) => {
-            quote_fx_path["status"] == "complete"
-                && quote_fx_path["sourceSystem"] == "paper_exchange.market_mark_evidence"
-                && quote_fx_path["symbol"] == format!("{currency}-USD")
-                && quote_event_complete(entry_fx_quote)
-                && quote_event_complete(exit_fx_quote)
-                && entry_fx_quote["sourceEpoch"] == exit_fx_quote["sourceEpoch"]
-                && quote_fx_path["coverage"]["sourceEpoch"] == entry_fx_quote["sourceEpoch"]
-                && entry_fx_quote["timestampMs"]
-                    .as_u64()
-                    .zip(exit_fx_quote["timestampMs"].as_u64())
-                    .is_some_and(|(entry, exit)| entry <= exit)
-                && quote_fx_path["coverage"]["sourceCursorStart"]
-                    .as_u64()
-                    .zip(quote_fx_path["coverage"]["sourceCursorEnd"].as_u64())
-                    .is_some_and(|(start, end)| start <= end)
-                && quote_fx_path["coverage"]["eventCount"]
-                    .as_u64()
-                    .is_some_and(|count| count > 0)
-                && quote_fx_path["coverage"]["sourceEventIdsSha256"]
-                    .as_str()
-                    .is_some_and(|digest| digest.starts_with("sha256:") && digest.len() == 71)
-        }
-        None => false,
-    };
-    let executable_path_complete = source_path_complete && quote_fx_complete;
-    let modeled_fee_evidence = &observation["modeledExecutionCostEvidence"];
-    let entry_schedule = &modeled_fee_evidence["entry"]["schedule"];
-    let exit_schedule = &modeled_fee_evidence["exit"]["schedule"];
-    let entry_fee_rate = entry_schedule["taker_rate"].as_f64();
-    let exit_fee_rate = exit_schedule["taker_rate"].as_f64();
-    let source_schedules_complete = modeled_fee_evidence["schemaVersion"] == 1
-        && modeled_fee_evidence["entry"]["status"] == "matched"
-        && modeled_fee_evidence["exit"]["status"] == "matched"
-        && entry_schedule["instrument_class"] == "spot"
-        && exit_schedule["instrument_class"] == "spot"
-        && entry_schedule["fee_currency_convention"] == "quote"
-        && exit_schedule["fee_currency_convention"] == "quote"
-        && entry_schedule["source_epoch"].as_str().is_some()
-        && entry_schedule["source_epoch"] == exit_schedule["source_epoch"]
-        && entry_schedule["source_cursor"].as_u64().is_some()
-        && exit_schedule["source_cursor"].as_u64().is_some()
-        && entry_schedule["source_record_id"].as_str().is_some()
-        && exit_schedule["source_record_id"].as_str().is_some()
-        && entry_schedule["fee_schedule_id"].as_str().is_some()
-        && exit_schedule["fee_schedule_id"].as_str().is_some()
-        && entry_schedule["fee_schedule_version"].as_str().is_some()
-        && exit_schedule["fee_schedule_version"].as_str().is_some()
-        && entry_fee_rate.is_some_and(|rate| rate.is_finite() && rate >= 0.0)
-        && exit_fee_rate.is_some_and(|rate| rate.is_finite() && rate >= 0.0)
-        && quote_currency.is_some()
-        && instance["direction"] == "bullish";
-    let entry_execution_price = match instance["direction"].as_str() {
-        Some("bullish") => entry_quote["ask"].as_f64(),
-        Some("bearish") => entry_quote["bid"].as_f64(),
-        _ => None,
-    };
-    let exit_execution_price = match instance["direction"].as_str() {
-        Some("bullish") => exit_quote["bid"].as_f64(),
-        Some("bearish") => exit_quote["ask"].as_f64(),
-        _ => None,
-    };
-    let entry_quote_to_usd = match quote_currency {
-        Some("USD") => Some(1.0),
-        _ => entry_fx_quote["ask"].as_f64(),
-    };
-    let exit_quote_to_usd = match quote_currency {
-        Some("USD") => Some(1.0),
-        _ => exit_fx_quote["bid"].as_f64(),
-    };
-    let entry_fee_percent = entry_fee_rate.map(|rate| rate * 100.0);
-    let exit_fee_percent = exit_fee_rate
-        .zip(
-            entry_execution_price
-                .zip(exit_execution_price)
-                .zip(entry_quote_to_usd.zip(exit_quote_to_usd)),
-        )
-        .filter(|(_, ((entry, exit), (entry_fx, exit_fx)))| {
-            *entry > 0.0 && *exit > 0.0 && *entry_fx > 0.0 && *exit_fx > 0.0
-        })
-        .map(|(rate, ((entry, exit), (entry_fx, exit_fx)))| {
-            rate * exit * exit_fx / (entry * entry_fx) * 100.0
-        });
-    let execution_cost_percent = entry_fee_percent
-        .zip(exit_fee_percent)
-        .map(|(entry, exit)| entry + exit);
-    let source_gross_return_percent = entry_execution_price
-        .zip(exit_execution_price)
-        .zip(entry_quote_to_usd.zip(exit_quote_to_usd))
-        .and_then(
-            |((entry, exit), (entry_fx, exit_fx))| match instance["direction"].as_str() {
-                Some("bullish") if entry > 0.0 && entry_fx > 0.0 => {
-                    Some((exit * exit_fx / (entry * entry_fx) - 1.0) * 100.0)
-                }
-                Some("bearish") if entry > 0.0 && entry_fx > 0.0 => {
-                    Some((entry * entry_fx - exit * exit_fx) / (entry * entry_fx) * 100.0)
-                }
-                _ => None,
-            },
-        )
-        .filter(|value| value.is_finite() && executable_path_complete);
-    let modeled_net_return_percent = source_gross_return_percent
-        .zip(execution_cost_percent)
-        .map(|(gross, costs)| gross - costs);
-    let mut missing_cost_components = Vec::new();
-    if !source_schedules_complete {
-        missing_cost_components.push("exact_spot_schedule_fee_currency_and_direction_policy");
+    let summary = persisted_scout_path_evidence(observation.get("scout_path_evidence"));
+    let modeled_fees = observation
+        .get("modeledExecutionCostEvidence")
+        .cloned()
+        .unwrap_or(Value::Null);
+    let fee_schedules_complete = modeled_fees["status"] == "fee_schedule_lineage_complete";
+    let fee_rate = observation["taker_fee_rate"]
+        .as_f64()
+        .filter(|rate| rate.is_finite() && *rate >= 0.0);
+    let modeled_fee_percent = fee_rate.map(|rate| rate * 200.0);
+    let modeled_net = gross_return_percent
+        .zip(modeled_fee_percent)
+        .map(|(gross, fees)| gross - fees);
+    let entry_bid = number(observation, "entry_bid");
+    let entry_ask = number(observation, "entry_ask");
+    let exit_bid = number(observation, "exit_bid");
+    let exit_ask = number(observation, "exit_ask");
+    let mut missing = vec!["historical_executable_quote_series_retired"];
+    if !fee_schedules_complete {
+        missing.push("exact_spot_schedule_fee_currency_and_direction_policy");
     }
-    if !executable_path_complete {
-        missing_cost_components.push("complete_executable_quote_path");
-    }
-    if instance["direction"] == "bearish" {
-        missing_cost_components.push("borrow_cost_applicability_or_rate");
+    if direction == "bearish" {
+        missing.push("borrow_cost_applicability_or_rate");
     }
     Some(json!({
-        "coverageStatus": if source_schedules_complete && executable_path_complete { "complete_modeled_spot_long_execution_costs" } else { "partial" },
-        "includesAllExecutionCosts": source_schedules_complete && executable_path_complete,
-        "costModel": "paper_exchange_spot_taker_quote_path_v1",
-        "missingCostComponents": missing_cost_components,
-        "entryFeePercent": entry_fee_percent,
-        "exitFeePercent": exit_fee_percent,
-        "modeledNetReturnPercent": modeled_net_return_percent,
-        "feeCurrency": quote_currency,
-        "returnCurrency": "USD",
-        "quoteCurrencyFxEvidence": quote_fx_path,
-        "feeCurrencyConvention": if source_schedules_complete { "quote" } else { "unavailable" },
-        "fundingCostApplicability": if source_schedules_complete { "not_applicable_source_declared_spot_cash_position" } else { "unknown" },
-        "borrowCostApplicability": if source_schedules_complete { "not_applicable_source_declared_spot_long_position" } else { "unknown" },
-        "carryCostApplicability": if source_schedules_complete { "not_applicable_source_declared_spot_cash_position" } else { "unknown" },
-        "entryFeeScheduleEvidence": modeled_fee_evidence["entry"],
-        "exitFeeScheduleEvidence": modeled_fee_evidence["exit"],
-        "takerFeeRate": observation["taker_fee_rate"],
-        "markoutGrossReturnPercent": markout_gross_return_percent,
-        "grossReturnPercent": source_gross_return_percent,
-        "sourceQuotePathEvidence": quote_path,
-        "executable_arm_evidence": observation["executable_arm_evidence"],
-        "opportunity_cluster_id": outcome
-            .structure_attribution
-            .as_ref()
-            .map(|attribution| attribution.opportunity_cluster_id.clone()),
-        "markoutNetReturnPercent": net_return_percent,
-        "outcomeNetReturnPercent": outcome.net_return_percent,
-        "executionCostPercent": execution_cost_percent,
-        "markoutImpliedCostPercent": markout_gross_return_percent.zip(net_return_percent).map(|(gross, net)| gross - net),
-        "referenceEntryPrice": entry_execution_price,
-        "referenceExitPrice": exit_execution_price,
-        "entryBid": entry_quote["bid"],
-        "entryAsk": entry_quote["ask"],
-        "exitBid": exit_quote["bid"],
-        "exitAsk": exit_quote["ask"],
-        "scoutPathEvidence": scout_path_evidence,
-        "executablePathComparisonEligible": executable_path_complete,
-        "executableMaximumFavorableExcursionPercent": if executable_path_complete { scout_path_evidence["maximum_favorable_excursion_percent"].as_f64() } else { None },
-        "executableMaximumAdverseExcursionPercent": if executable_path_complete { scout_path_evidence["maximum_adverse_excursion_percent"].as_f64() } else { None },
+        "coverageStatus":"partial",
+        "includesAllExecutionCosts":false,
+        "costModel":"spot_taker_fee_and_endpoint_marks_v1",
+        "missingCostComponents":missing,
+        "entryFeePercent":fee_rate.map(|rate| rate * 100.0),
+        "exitFeePercent":fee_rate.map(|rate| rate * 100.0),
+        "modeledNetReturnPercent":modeled_net,
+        "feeCurrency":outcome.symbol.split_once('-').map(|(_, quote)| quote),
+        "returnCurrency":"USD",
+        "feeCurrencyConvention":if fee_schedules_complete { "quote" } else { "unavailable" },
+        "fundingCostApplicability":"not_certified_without_full_execution_lineage",
+        "borrowCostApplicability":if direction == "bearish" { "unknown" } else { "not_applicable_source_declared_spot_long_position" },
+        "carryCostApplicability":"not_certified_without_full_execution_lineage",
+        "entryFeeScheduleEvidence":modeled_fees["entry"],
+        "exitFeeScheduleEvidence":modeled_fees["exit"],
+        "takerFeeRate":observation["taker_fee_rate"],
+        "markoutGrossReturnPercent":gross_return_percent,
+        "grossReturnPercent":gross_return_percent,
+        "executable_arm_evidence":observation["executable_arm_evidence"],
+        "opportunity_cluster_id":outcome.structure_attribution.as_ref().map(|item| item.opportunity_cluster_id.clone()),
+        "markoutNetReturnPercent":net_return_percent,
+        "outcomeNetReturnPercent":outcome.net_return_percent,
+        "executionCostPercent":gross_return_percent.zip(net_return_percent).map(|(gross, net)| gross - net),
+        "markoutImpliedCostPercent":gross_return_percent.zip(net_return_percent).map(|(gross, net)| gross - net),
+        "referenceEntryPrice":observation["reference_entry_price"],
+        "referenceExitPrice":observation["reference_exit_price"],
+        "entryBid":entry_bid,
+        "entryAsk":entry_ask,
+        "exitBid":exit_bid,
+        "exitAsk":exit_ask,
+        "scoutPathEvidence":summary,
+        "executablePathComparisonEligible":false,
+        "executableMaximumFavorableExcursionPercent":null,
+        "executableMaximumAdverseExcursionPercent":null
     }))
 }
 
@@ -2776,7 +2597,7 @@ mod scout_report_tests {
         assert_eq!(replay["portfolio_weight"], 0.5);
         assert_eq!(replay["label_window_start_timestamp_ms"], 100);
         assert_eq!(replay["label_window_end_timestamp_ms"], 200);
-        assert!(replay["cost_breakdown"]["grossReturnPercent"].is_null());
+        assert_eq!(replay["cost_breakdown"]["grossReturnPercent"], 1.0);
         assert_eq!(replay["cost_breakdown"]["markoutGrossReturnPercent"], 1.0);
         assert_eq!(replay["cost_breakdown"]["markoutNetReturnPercent"], 0.8);
         assert_eq!(replay["cost_breakdown"]["coverageStatus"], "partial");
@@ -2796,7 +2617,7 @@ mod scout_report_tests {
     }
 
     #[test]
-    fn replay_models_complete_spot_long_costs_only_from_resolvable_source_events() {
+    fn replay_keeps_markout_costs_partial_without_persisted_quote_paths() {
         let outcome: ScoutOutcomeRequest = serde_json::from_value(json!({
             "decision_id":"decision-cost-source",
             "learning_context":"scout:trend",
@@ -2811,41 +2632,6 @@ mod scout_report_tests {
             "exit_scenario":"strategy"
         }))
         .unwrap();
-        let schedule = |cursor: u64| {
-            json!({
-                "status":"matched",
-                "requestedAtUtcMs":if cursor == 1 { 100 } else { 200 },
-                "snapshot": {
-                    "schema_version":"v1",
-                    "captured_at_utc_ms":if cursor == 1 { 100 } else { 200 },
-                    "ledger_epoch":"fee-epoch",
-                    "observed_max_cursor":2,
-                    "schedules":[{
-                        "symbol":"BTC-USDT",
-                        "fee_schedule_id":"spot-fees",
-                        "fee_schedule_version":"v1",
-                        "source_epoch":"fee-epoch",
-                        "source_cursor":cursor,
-                        "source_record_id":format!("fee-schedule:{cursor}")
-                    }]
-                },
-                "schedule": {
-                    "symbol":"BTC-USDT",
-                    "status":"matched",
-                    "instrument_class":"spot",
-                    "fee_currency_convention":"quote",
-                    "fee_schedule_id":"spot-fees",
-                    "fee_schedule_version":"v1",
-                    "effective_from_utc_ms":1,
-                    "effective_to_utc_ms":null,
-                    "taker_rate":0.001,
-                    "source_epoch":"fee-epoch",
-                    "source_cursor":cursor,
-                    "source_record_id":format!("fee-schedule:{cursor}"),
-                    "source_timestamp_utc_ms":if cursor == 1 { 50 } else { 150 }
-                }
-            })
-        };
         let instance = json!({
             "direction":"bullish",
             "scout_markout_observations":[{
@@ -2853,113 +2639,39 @@ mod scout_report_tests {
                 "taker_fee_rate":0.001,
                 "long_gross_percent":1.0,
                 "long_net_percent":0.8,
-                "sourceQuotePath": {
-                    "schemaVersion":1,
-                    "status":"complete",
-                    "symbol":"BTC-USDT",
-                    "sourceSystem":"paper_exchange.market_mark_evidence",
-                    "sourceEpoch":"market-epoch",
-                    "entryQuote": {
-                        "sourceSystem":"paper_exchange.market_mark_evidence",
-                        "sourceEpoch":"market-epoch",
-                        "sourceCursor":10,
-                        "sourceRecordId":"paper-book:v1:market-epoch:BTC-USDT:10",
-                        "timestampMs":100,
-                        "bid":100.0,
-                        "ask":100.2
-                    },
-                    "exitQuote": {
-                        "sourceSystem":"paper_exchange.market_mark_evidence",
-                        "sourceEpoch":"market-epoch",
-                        "sourceCursor":20,
-                        "sourceRecordId":"paper-book:v1:market-epoch:BTC-USDT:20",
-                        "timestampMs":200,
-                        "bid":101.2,
-                        "ask":101.4
-                    },
-                    "coverage": {
-                        "sourceEpoch":"market-epoch",
-                        "sourceCursorStart":10,
-                        "sourceCursorEnd":20,
-                        "eventCount":2,
-                        "sourceEventIdsSha256":format!("sha256:{}", "a".repeat(64)),
-                        "maximumGapMs":100,
-                        "sampleIntervalMs":100,
-                        "freshnessMaxAgeMs":10,
-                        "sourceEpochSetSize":1,
-                        "pagesComplete":true
-                    }
-                },
-                "quoteFxPath": {
-                    "schemaVersion":1,
-                    "status":"complete",
-                    "symbol":"USDT-USD",
-                    "sourceSystem":"paper_exchange.market_mark_evidence",
-                    "entryQuote": {
-                        "sourceSystem":"paper_exchange.market_mark_evidence",
-                        "sourceEpoch":"fx-epoch",
-                        "sourceCursor":30,
-                        "sourceRecordId":"paper-book:v1:fx-epoch:USDT-USD:30",
-                        "timestampMs":100,
-                        "bid":0.9999,
-                        "ask":1.0001
-                    },
-                    "exitQuote": {
-                        "sourceSystem":"paper_exchange.market_mark_evidence",
-                        "sourceEpoch":"fx-epoch",
-                        "sourceCursor":40,
-                        "sourceRecordId":"paper-book:v1:fx-epoch:USDT-USD:40",
-                        "timestampMs":200,
-                        "bid":0.9999,
-                        "ask":1.0001
-                    },
-                    "coverage": {
-                        "sourceEpoch":"fx-epoch",
-                        "sourceCursorStart":30,
-                        "sourceCursorEnd":40,
-                        "eventCount":2,
-                        "sourceEventIdsSha256":format!("sha256:{}", "b".repeat(64)),
-                        "maximumGapMs":100,
-                        "sampleIntervalMs":100,
-                        "freshnessMaxAgeMs":10,
-                        "sourceEpochSetSize":1,
-                        "pagesComplete":true
-                    }
-                },
-                "modeledExecutionCostEvidence": {
-                    "schemaVersion":1,
-                    "entry":schedule(1),
-                    "exit":schedule(2)
-                }
+                "reference_entry_price":100.0,
+                "reference_exit_price":100.8,
+                "entry_bid":99.9,
+                "entry_ask":100.1,
+                "exit_bid":100.7,
+                "exit_ask":100.9,
+                "modeledExecutionCostEvidence":{"status":"fee_schedule_lineage_complete"},
+                "scout_path_evidence":{"schema_version":1,"status":"complete","complete":true,
+                    "maximum_favorable_excursion_percent":1.5,"maximum_adverse_excursion_percent":-0.2,
+                    "samples":[{"timestamp_ms":150,"bid":100.5}]}
             }]
         });
         let cost = scout_replay_cost_breakdown(&outcome, Some(&instance)).unwrap();
-        assert_eq!(
-            cost["coverageStatus"],
-            "complete_modeled_spot_long_execution_costs"
-        );
-        assert_eq!(cost["includesAllExecutionCosts"], true);
-        assert_eq!(cost["feeCurrency"], "USDT");
-        assert_eq!(cost["entryFeePercent"], 0.1);
-        let gross = (101.2_f64 * 0.9999_f64 / (100.2_f64 * 1.0001_f64) - 1.0) * 100.0;
-        let exit_fee = 0.001 * 101.2 * 0.9999 / (100.2 * 1.0001) * 100.0;
-        assert!((cost["exitFeePercent"].as_f64().unwrap() - exit_fee).abs() < 1e-12);
-        assert!((cost["grossReturnPercent"].as_f64().unwrap() - gross).abs() < 1e-12);
-        assert!(
-            (cost["modeledNetReturnPercent"].as_f64().unwrap() - (gross - 0.1 - exit_fee)).abs()
-                < 1e-12
-        );
-        assert_eq!(
-            cost["sourceQuotePathEvidence"]["entryQuote"]["sourceRecordId"],
-            "paper-book:v1:market-epoch:BTC-USDT:10"
-        );
-
-        let mut incomplete = instance;
-        incomplete["scout_markout_observations"][0]["sourceQuotePath"]["entryQuote"]["sourceRecordId"] =
-            Value::Null;
-        let cost = scout_replay_cost_breakdown(&outcome, Some(&incomplete)).unwrap();
+        assert_eq!(cost["coverageStatus"], "partial");
         assert_eq!(cost["includesAllExecutionCosts"], false);
-        assert_eq!(cost["modeledNetReturnPercent"].is_number(), false);
+        assert_eq!(cost["executablePathComparisonEligible"], false);
+        assert_eq!(
+            cost["executableMaximumFavorableExcursionPercent"],
+            Value::Null
+        );
+        assert_eq!(
+            cost["scoutPathEvidence"]["maximum_favorable_excursion_percent"],
+            1.5
+        );
+        assert!(cost["scoutPathEvidence"].get("samples").is_none());
+        assert!(cost.get("sourceQuotePathEvidence").is_none());
+        assert!(
+            cost["missingCostComponents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item == "historical_executable_quote_series_retired")
+        );
     }
 
     #[test]
@@ -3963,8 +3675,6 @@ mod scout_report_tests {
             "short_gross_percent": -0.1,
             "long_net_percent": 0.05,
             "short_net_percent": -0.15,
-            "path_high": 102.0,
-            "path_low": 99.0,
             "exit_bid": 100.0,
             "exit_ask": 100.2,
             "long_time_to_positive_net_seconds": 25,
@@ -3982,10 +3692,11 @@ mod scout_report_tests {
         let markout = instance_row(&bullish, 70_000).unwrap()["horizonMarkouts"]["60"].clone();
         assert_eq!(markout["netReturnPercent"], 0.05);
         assert_eq!(markout["executionCostPercent"], 0.05);
-        assert!((markout["bestFavorablePercent"].as_f64().unwrap() - 2.0).abs() < 1e-9);
-        assert!((markout["worstAdversePercent"].as_f64().unwrap() + 1.0).abs() < 1e-9);
+        assert!((markout["bestFavorablePercent"].as_f64().unwrap() - 0.45).abs() < 1e-9);
+        assert!((markout["worstAdversePercent"].as_f64().unwrap() + 0.22).abs() < 1e-9);
         assert_eq!(markout["timeToPositiveNetSeconds"], 25);
-        assert_eq!(markout["executablePathComparisonEligible"], true);
+        assert_eq!(markout["executablePathComparisonEligible"], false);
+        assert_eq!(markout["excursionSummaryComplete"], true);
         assert_eq!(markout["executableMaximumFavorableExcursionPercent"], 0.45);
         assert_eq!(markout["executableMaximumAdverseExcursionPercent"], -0.22);
         assert!(
@@ -3996,8 +3707,8 @@ mod scout_report_tests {
         let short_markout =
             instance_row(&bullish, 70_000).unwrap()["horizonMarkouts"]["60"].clone();
         assert_eq!(short_markout["netReturnPercent"], -0.15);
-        assert!((short_markout["bestFavorablePercent"].as_f64().unwrap() - 1.0).abs() < 1e-9);
-        assert!((short_markout["worstAdversePercent"].as_f64().unwrap() + 2.0).abs() < 1e-9);
+        assert!((short_markout["bestFavorablePercent"].as_f64().unwrap() - 0.45).abs() < 1e-9);
+        assert!((short_markout["worstAdversePercent"].as_f64().unwrap() + 0.22).abs() < 1e-9);
     }
 
     #[test]

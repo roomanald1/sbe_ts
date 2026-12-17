@@ -300,14 +300,10 @@ pub struct ScoutMarkoutRequest {
     #[serde(default)]
     pub short_gross_percent: Option<f64>,
     #[serde(default)]
-    pub path_high: Option<f64>,
-    #[serde(default)]
-    pub path_low: Option<f64>,
-    #[serde(default)]
     pub long_time_to_positive_net_seconds: Option<u64>,
     #[serde(default)]
     pub short_time_to_positive_net_seconds: Option<u64>,
-    /// Versioned Insights executable-price-path summary; legacy inputs omit it.
+    /// Versioned scalar executable-price excursion summary; legacy inputs omit it.
     #[serde(default)]
     pub scout_path_evidence: Option<serde_json::Value>,
     /// Optional cross-service execution lineage. Callers must provide actual
@@ -336,10 +332,7 @@ pub struct RevSfpAlternativeArmRequest {
     pub attribution: strategies::StructureAttribution,
     pub baseline_arm: RevSfpAlternativeArm,
     pub candidate_arm: RevSfpAlternativeArm,
-    pub source_quote_path_status: String,
-    pub quote_fx_path_status: String,
     pub modeled_cost_status: String,
-    pub source_path_event_count: usize,
     pub blockers: Vec<String>,
 }
 
@@ -349,16 +342,7 @@ pub struct RevSfpAlternativeArm {
     pub arm_role: String,
     pub hypothesis: String,
     pub status: String,
-    pub path_lineage_id: String,
-    pub source_quote_path_status: String,
-    pub quote_fx_path_status: String,
     pub modeled_cost_status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_quote_path_digest: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub quote_fx_path_digest: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub counterfactual_path: Option<RevSfpCounterfactualPath>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stop_anchor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -370,28 +354,6 @@ pub struct RevSfpAlternativeArm {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_price: Option<f64>,
     pub blockers: Vec<String>,
-}
-
-/// A quote-trigger projection only. This is not an order, fill, or return.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct RevSfpCounterfactualPath {
-    pub status: String,
-    pub observation_window_complete: bool,
-    pub fallback: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trigger_kind: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub executable_side: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trigger_timestamp_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trigger_quote_price: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_record_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub observation_end_timestamp_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
 }
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]

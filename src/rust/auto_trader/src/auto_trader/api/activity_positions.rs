@@ -552,7 +552,7 @@ fn attach_live_extended_observations(
         let status = observation["collection_status"]
             .as_str()
             .unwrap_or_else(|| {
-                if observation["price_path_evidence"]["complete"].as_bool() == Some(true) {
+                if observation["observation_coverage"]["complete"].as_bool() == Some(true) {
                     "complete"
                 } else if observation["observed_at_ms"].as_u64().is_some() {
                     "interrupted"
@@ -577,13 +577,17 @@ fn attach_live_extended_observations(
                 .or_else(|| observation["horizon_ms"].as_u64()),
             "progressPercent":observation["collection_progress_percent"],
             "complete":status == "complete",
-            "missingReasons":observation["price_path_evidence"]["missing_reasons"]
+            "missingReasons":observation["observation_coverage"]["missing_reasons"]
                 .as_array().cloned().unwrap_or_default(),
             "netStatus":metrics["net_status"],
             "netMissingReason":metrics["net_missing_reason"]
         });
         let delivery_status = observation["delivery_status"].as_str().unwrap_or_else(|| {
-            if status == "complete" { "pending" } else { "not_ready" }
+            if status == "complete" {
+                "pending"
+            } else {
+                "not_ready"
+            }
         });
         row["learningIngestion"] = serde_json::json!({
             "status":delivery_status,
@@ -653,8 +657,12 @@ fn closed_population_excursion_coverage(
             .is_some_and(|trade_id| !trade_id.trim().is_empty());
         let lifetime = &row["lifetimeExcursionEvidence"];
         let lifetime_valid = lifetime["complete"].as_bool() == Some(true)
-            && lifetime["gross_mfe_percent"].as_f64().is_some_and(f64::is_finite)
-            && lifetime["gross_mae_percent"].as_f64().is_some_and(f64::is_finite)
+            && lifetime["gross_mfe_percent"]
+                .as_f64()
+                .is_some_and(f64::is_finite)
+            && lifetime["gross_mae_percent"]
+                .as_f64()
+                .is_some_and(f64::is_finite)
             && lifetime["gross_mfe_at_ms"].as_u64().is_some()
             && lifetime["gross_mae_at_ms"].as_u64().is_some();
         if lifetime_valid {
@@ -688,7 +696,11 @@ fn closed_population_excursion_coverage(
         }
         if !lifetime_valid {
             if let Some(items) = lifetime["missing_reasons"].as_array() {
-                reasons.extend(items.iter().filter_map(|item| item.as_str().map(str::to_owned)));
+                reasons.extend(
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_owned)),
+                );
             }
             if reasons.is_empty() {
                 reasons.insert("lifetime_excursion_incomplete_or_invalid".to_owned());
@@ -696,7 +708,11 @@ fn closed_population_excursion_coverage(
         }
         if extended["complete"].as_bool() != Some(true) {
             if let Some(items) = extended["missingReasons"].as_array() {
-                reasons.extend(items.iter().filter_map(|item| item.as_str().map(str::to_owned)));
+                reasons.extend(
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_owned)),
+                );
             }
         }
         if bucket == "unavailable" {
@@ -825,8 +841,14 @@ mod closed_ledger_rows_tests {
         assert_eq!(summary["learningIngestion"]["pending"], 1);
         assert_eq!(summary["learningIngestion"]["unavailable"], 1);
         assert_eq!(summary["learningIngestion"]["rejected"], 0);
-        assert_eq!(summary["excursion"]["missingReasonCounts"]["authoritative_path_missing"], 1);
-        assert_eq!(summary["excursion"]["missingReasonCounts"]["no_learning_record"], 1);
+        assert_eq!(
+            summary["excursion"]["missingReasonCounts"]["authoritative_path_missing"],
+            1
+        );
+        assert_eq!(
+            summary["excursion"]["missingReasonCounts"]["no_learning_record"],
+            1
+        );
     }
 
     #[test]
@@ -869,14 +891,20 @@ mod closed_ledger_rows_tests {
                     {"timestamp":1201,"bid":999.0,"ask":999.01},
                     {"timestamp":1800,"bid":100.92,"ask":100.93}
                 ],
-                "price_path_evidence":{"missing_reasons":[]}
+                "observation_coverage":{"missing_reasons":[]}
             }),
         )]);
         attach_live_extended_observations(&mut rows, &observations);
         assert_eq!(rows[0]["grossMfePercent"], 0.65);
         assert_eq!(rows[0]["grossMaePercent"], -0.12);
-        assert_eq!(rows[0]["lifetimeExcursionEvidence"]["gross_mfe_at_ms"], 1201);
-        assert_eq!(rows[0]["lifetimeExcursionEvidence"]["gross_mae_at_ms"], 1203);
+        assert_eq!(
+            rows[0]["lifetimeExcursionEvidence"]["gross_mfe_at_ms"],
+            1201
+        );
+        assert_eq!(
+            rows[0]["lifetimeExcursionEvidence"]["gross_mae_at_ms"],
+            1203
+        );
         assert!(rows[0].get("continuousPricePath").is_none());
         assert!(rows[0].get("price_path").is_none());
         assert!(rows[0].get("pre_exit_price_path").is_none());
@@ -970,9 +998,15 @@ mod closed_ledger_rows_tests {
         assert_eq!(row["exit_profile_version"], 2);
         assert_eq!(row["lifecycle"]["opportunity_id"], "opportunity-1");
         assert_eq!(row["lifecycle"]["episode_id"], "episode-1");
-        assert_eq!(row["lifecycle"]["structure_attribution"]["catalogue_id"], "REV-SFP");
-        assert_eq!(row["lifecycle"]["structure_policy_reference"]["policy_id"], "test-only-policy");
-        assert_eq!(row["price_path_evidence"], serde_json::Value::Null);
+        assert_eq!(
+            row["lifecycle"]["structure_attribution"]["catalogue_id"],
+            "REV-SFP"
+        );
+        assert_eq!(
+            row["lifecycle"]["structure_policy_reference"]["policy_id"],
+            "test-only-policy"
+        );
+        assert!(row.get("price_path_evidence").is_none());
         assert_eq!(row["stop_loss_source"], "unknown");
         assert_eq!(row["selected_stop_loss_percent"], serde_json::Value::Null);
         assert_eq!(row["exit_control_mode"], "protective_stop_and_target");
@@ -1090,8 +1124,8 @@ mod closed_ledger_rows_tests {
                         profile_version: Some(4),
                         execution_mode: "paper".into(),
                         entry_policy: "strict".into(),
-            structure_attribution: None,
-            structure_policy_reference: None,
+                        structure_attribution: None,
+                        structure_policy_reference: None,
                         source: "auto_trader_entry_reservation".into(),
                     }),
                     stop_loss_percent: Some(0.5),
@@ -1113,8 +1147,8 @@ mod closed_ledger_rows_tests {
                 profile_version: Some(4),
                 execution_mode: "paper".into(),
                 entry_policy: "strict".into(),
-            structure_attribution: None,
-            structure_policy_reference: None,
+                structure_attribution: None,
+                structure_policy_reference: None,
                 source: "auto_trader_entry_reservation".into(),
             },
         );
@@ -1277,9 +1311,18 @@ mod closed_ledger_rows_tests {
         assert_eq!(provenance["profileVersion"], 3);
         assert_eq!(provenance["executionMode"], "paper");
         assert_eq!(provenance["entryPolicy"], "exploratory");
-        assert_eq!(provenance["structureAttribution"]["catalogue_id"], "REV-SFP");
-        assert_eq!(provenance["structureAttribution"]["test_only_synthetic"], true);
-        assert_eq!(provenance["structurePolicyReference"]["policy_id"], "test-only-policy");
+        assert_eq!(
+            provenance["structureAttribution"]["catalogue_id"],
+            "REV-SFP"
+        );
+        assert_eq!(
+            provenance["structureAttribution"]["test_only_synthetic"],
+            true
+        );
+        assert_eq!(
+            provenance["structurePolicyReference"]["policy_id"],
+            "test-only-policy"
+        );
         assert_eq!(provenance["workerEventIdentityVersion"], 1);
         assert_eq!(provenance["workerEventId"], "event-7");
         assert_eq!(provenance["workerEpisodeId"], "episode-2");
@@ -1659,17 +1702,15 @@ fn snapshot_activity_positions(settings: &Settings, today_start: u64) -> Activit
                         }
                         .into(),
                         carry_details: None,
-                        price_path_evidence: None,
                         running_excursion_evidence: Some(serde_json::json!({
-                            "gross_mfe_percent": position.price_path_gross_mfe_percent,
-                            "gross_mae_percent": position.price_path_gross_mae_percent,
-                            "gross_mfe_at_ms": position.price_path_gross_mfe_at_ms,
-                            "gross_mae_at_ms": position.price_path_gross_mae_at_ms,
-                            "event_sample_count": position.price_path_event_sample_count,
-                            "complete": position.price_path_event_metrics_complete
-                                && !position.price_path_restart_interrupted,
-                            "missing_reasons": if position.price_path_event_metrics_complete
-                                && !position.price_path_restart_interrupted { vec![] }
+                            "gross_mfe_percent": position.running_mfe_percent,
+                            "gross_mae_percent": position.running_mae_percent,
+                            "gross_mfe_at_ms": position.running_mfe_at_ms,
+                            "gross_mae_at_ms": position.running_mae_at_ms,
+                            "complete": position.excursion_continuity_complete
+                                && !position.excursion_continuity_uncertain,
+                            "missing_reasons": if position.excursion_continuity_complete
+                                && !position.excursion_continuity_uncertain { vec![] }
                                 else { vec!["event_source_coverage_incomplete"] },
                         })),
                     }

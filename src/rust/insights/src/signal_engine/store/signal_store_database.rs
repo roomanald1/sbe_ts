@@ -69,7 +69,7 @@ impl SignalStore {
         }
         let connection = Connection::open(path)?;
         connection.busy_timeout(Duration::from_secs(5))?;
-        connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=1000; CREATE TABLE IF NOT EXISTS signal_records (id INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL, kind INTEGER NOT NULL, payload BLOB NOT NULL); CREATE INDEX IF NOT EXISTS signal_records_timestamp ON signal_records(timestamp); CREATE INDEX IF NOT EXISTS signal_records_kind_timestamp ON signal_records(kind, timestamp); CREATE TABLE IF NOT EXISTS scout_path_registrations (decision_id TEXT PRIMARY KEY, symbol TEXT NOT NULL, signal_timestamp INTEGER NOT NULL, direction TEXT NOT NULL, entry_price REAL NOT NULL, entry_bid REAL, entry_ask REAL, entry_quote_timestamp INTEGER, active INTEGER NOT NULL DEFAULT 1, capture_complete INTEGER NOT NULL DEFAULT 1, truncated INTEGER NOT NULL DEFAULT 0, sample_count INTEGER NOT NULL DEFAULT 0); CREATE INDEX IF NOT EXISTS scout_path_registrations_symbol ON scout_path_registrations(symbol, active); CREATE TABLE IF NOT EXISTS scout_path_samples (decision_id TEXT NOT NULL, path_epoch INTEGER NOT NULL, sequence INTEGER NOT NULL, timestamp INTEGER NOT NULL, bid REAL NOT NULL, ask REAL NOT NULL, freshness_ms INTEGER NOT NULL, gap_ms INTEGER NOT NULL, first_source_timestamp INTEGER, maximum_gap_ms INTEGER NOT NULL, source_timestamps_monotonic INTEGER NOT NULL, maximum_favorable_excursion_percent REAL, maximum_adverse_excursion_percent REAL, sample_count INTEGER NOT NULL, capture_complete INTEGER NOT NULL, PRIMARY KEY(decision_id, path_epoch, sequence)); CREATE INDEX IF NOT EXISTS scout_path_samples_order ON scout_path_samples(decision_id, path_epoch, sequence); CREATE TABLE IF NOT EXISTS structure_identity_checkpoint (symbol TEXT PRIMARY KEY, version INTEGER NOT NULL, payload BLOB NOT NULL, updated_at_ms INTEGER NOT NULL);")?;
+        connection.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA wal_autocheckpoint=1000; CREATE TABLE IF NOT EXISTS signal_records (id INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL, kind INTEGER NOT NULL, payload BLOB NOT NULL); CREATE INDEX IF NOT EXISTS signal_records_timestamp ON signal_records(timestamp); CREATE INDEX IF NOT EXISTS signal_records_kind_timestamp ON signal_records(kind, timestamp); CREATE TABLE IF NOT EXISTS structure_identity_checkpoint (symbol TEXT PRIMARY KEY, version INTEGER NOT NULL, payload BLOB NOT NULL, updated_at_ms INTEGER NOT NULL);")?;
         connection.execute_batch(
             "CREATE TABLE IF NOT EXISTS structure_model_checkpoint (
                symbol TEXT PRIMARY KEY,
@@ -91,15 +91,7 @@ impl SignalStore {
              CREATE INDEX IF NOT EXISTS structure_closed_candle_tail_order
                ON structure_closed_candle_tail(symbol, closed_bar_epoch, closed_bar_cursor);",
         )?;
-        connection.execute_batch("CREATE TABLE IF NOT EXISTS scout_compact_checkpoints (decision_id TEXT PRIMARY KEY, saved_at INTEGER NOT NULL, payload TEXT NOT NULL); CREATE TRIGGER IF NOT EXISTS scout_compact_cleanup AFTER DELETE ON scout_path_registrations BEGIN DELETE FROM scout_compact_checkpoints WHERE decision_id=OLD.decision_id; END;")?;
-        // Active path accumulators live only in this process's SignalEngine.
-        // After reopening the durable store they cannot be resumed as a
-        // continuous capture, so preserve their identity and samples while
-        // recording that their evidence is incomplete.
-        connection.execute(
-            "UPDATE scout_path_registrations SET capture_complete=0 WHERE active=1",
-            [],
-        )?;
+        connection.execute_batch("CREATE TABLE IF NOT EXISTS scout_compact_checkpoints (decision_id TEXT PRIMARY KEY, saved_at INTEGER NOT NULL, payload TEXT NOT NULL);")?;
         Ok(connection)
     }
 
@@ -342,7 +334,7 @@ impl SignalStore {
                 Err(error) => return Err(error),
             }
         }
-        if (0..=6).contains(&kind) && limit.is_none_or(|limit| records.len() < limit) {
+        if (0..=5).contains(&kind) && limit.is_none_or(|limit| records.len() < limit) {
             let since_day = since.map(|timestamp| (timestamp / 86_400_000) as i64 * 86_400_000);
             let archive_ids = {
                 let mut statement = connection.prepare(
@@ -438,7 +430,7 @@ impl SignalStore {
                 Err(error) => return Err(error),
             }
         }
-        if records.len() < limit && (0..=6).contains(&kind) {
+        if records.len() < limit && (0..=5).contains(&kind) {
             let archive_ids = {
                 let mut statement = connection.prepare(
                     "SELECT rowid FROM signal_daily_summary WHERE kind = ?1 AND training_payload IS NOT NULL ORDER BY day_start_ms DESC",
@@ -493,6 +485,44 @@ impl SignalStore {
         *cache = Some((Instant::now(), Arc::clone(&records)));
         Ok(records)
     }
+}
+
+/// One-time, explicitly invoked offline cleanup for retired historical
+/// quote-path storage. Store startup never executes this migration; callers
+/// and tests must provide an isolated, reviewed database connection.
+#[allow(dead_code)] // Kept as an offline migration; production startup must not invoke it.
+#[cfg(test)]
+fn retire_historical_quote_path_storage(connection: &mut Connection) -> Result<()> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS insights_schema_migrations (
+           migration TEXT PRIMARY KEY,
+           completed_at_ms INTEGER NOT NULL
+         );",
+    )?;
+    let transaction = connection.transaction()?;
+    let applied: bool = transaction.query_row(
+        "SELECT EXISTS(SELECT 1 FROM insights_schema_migrations WHERE migration='retire_historical_quote_paths_v1')",
+        [],
+        |row| row.get(0),
+    )?;
+    if !applied {
+        // Kind 6 was exclusively the retired counterfactual quote-path record.
+        // Keep all signal snapshots, outcomes, evaluations, book snapshots,
+        // research features and external-market records (kinds 0 through 5).
+        transaction.execute("DELETE FROM signal_records WHERE kind=6", [])?;
+        transaction.execute_batch(
+            "DROP INDEX IF EXISTS scout_path_registrations_symbol;
+             DROP INDEX IF EXISTS scout_path_samples_order;
+             DROP TABLE IF EXISTS scout_path_samples;
+             DROP TABLE IF EXISTS scout_path_registrations;",
+        )?;
+        transaction.execute(
+            "INSERT INTO insights_schema_migrations(migration,completed_at_ms) VALUES ('retire_historical_quote_paths_v1', 0)",
+            [],
+        )?;
+    }
+    transaction.commit()?;
+    Ok(())
 }
 
 fn audit_database_path(signal_path: &PathBuf) -> PathBuf {
@@ -633,7 +663,10 @@ fn read_archive_tail(compressed: &[u8], limit: usize) -> Result<Vec<StoredSignal
     let count: u64 = serde::Deserialize::deserialize(&mut records)?;
     let mut tail = VecDeque::with_capacity(limit.min(count as usize));
     for _ in 0..count {
-        let record = StoredSignalRecord::deserialize(&mut records)?;
+        let mut record = StoredSignalRecord::deserialize(&mut records)?;
+        if matches!(&record, StoredSignalRecord::Evaluation(_)) {
+            strip_legacy_evaluation_extrema(&mut record);
+        }
         if limit == 0 {
             continue;
         }
@@ -648,6 +681,69 @@ fn read_archive_tail(compressed: &[u8], limit: usize) -> Result<Vec<StoredSignal
 #[cfg(test)]
 mod archive_reader_tests {
     use super::*;
+
+    #[test]
+    fn historical_path_migration_drops_only_path_storage_and_kind_six_records() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!("insights-retired-paths-{unique}.sqlite"));
+        let legacy = Connection::open(&path).unwrap();
+        legacy
+            .execute_batch(
+                "CREATE TABLE signal_records (id INTEGER PRIMARY KEY, timestamp INTEGER NOT NULL, kind INTEGER NOT NULL, payload BLOB NOT NULL);
+                 CREATE TABLE scout_path_registrations (decision_id TEXT PRIMARY KEY);
+                 CREATE TABLE scout_path_samples (decision_id TEXT NOT NULL, payload BLOB NOT NULL);",
+            )
+            .unwrap();
+        for kind in 0..=6 {
+            legacy
+                .execute(
+                    "INSERT INTO signal_records(timestamp,kind,payload) VALUES (?1,?2,?3)",
+                    params![kind as i64, kind, vec![kind as u8]],
+                )
+                .unwrap();
+        }
+        drop(legacy);
+
+        let mut connection = SignalStore::open_database_at(&path).unwrap();
+        retire_historical_quote_path_storage(&mut connection).unwrap();
+        let remaining_kinds = connection
+            .prepare("SELECT kind FROM signal_records ORDER BY kind")
+            .unwrap()
+            .query_map([], |row| row.get::<_, i64>(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert_eq!(remaining_kinds, (0..=5).collect::<Vec<_>>());
+        for table in ["scout_path_registrations", "scout_path_samples"] {
+            let exists: bool = connection
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(!exists, "obsolete path table {table} remains");
+        }
+        let migration_count: i64 = connection
+            .query_row(
+                "SELECT COUNT(*) FROM insights_schema_migrations WHERE migration='retire_historical_quote_paths_v1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(migration_count, 1);
+        retire_historical_quote_path_storage(&mut connection).unwrap();
+        let kinds_after_retry: i64 = connection
+            .query_row("SELECT COUNT(*) FROM signal_records", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(kinds_after_retry, 6);
+        drop(connection);
+        let _reopened = SignalStore::open_database_at(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+    }
 
     #[test]
     fn dashboard_calibration_cache_has_a_small_retention_bound() {

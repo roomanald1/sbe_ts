@@ -104,8 +104,7 @@ async fn retry_pending_structure_checkpoint(
     match finish_structure_checkpoint_attempt(runtime, symbol, &pending, result.clone()) {
         Ok(()) => Ok(()),
         Err(error)
-            if is_recoverable_structure_checkpoint_error(&error)
-                && pending.candle.is_some() =>
+            if is_recoverable_structure_checkpoint_error(&error) && pending.candle.is_some() =>
         {
             structure_checkpoint_gates().insert(
                 symbol.to_owned(),
@@ -657,7 +656,7 @@ async fn register_scout(
     Json(sample): Json<ScoutScoutRegistration>,
 ) -> Result<StatusCode, (StatusCode, String)> {
     // Scouts owns the durable instance and outcome state. Insights keeps only
-    // this transient price-path tracker so market exits stay beside feed data.
+    // bounded live exit state and running excursion summaries.
     let now = now_ms();
     if !valid_scout_sample(&sample, now) {
         return Err((
@@ -683,32 +682,6 @@ async fn register_scout(
     let strategy = sample.strategy.clone();
     let exit_scenario = sample.exit_scenario.clone();
     let timestamp = sample.timestamp;
-    let entry_quote = engine
-        .lock()
-        .await
-        .scout_entry_quote(timestamp, sample.entry_price);
-    let restored_path = if let Some(store) = runtime.signal_store.as_ref() {
-        Some(
-            store
-                .register_scout_path(
-                    decision_id.clone(),
-                    symbol.clone(),
-                    timestamp,
-                    sample.direction.clone(),
-                    sample.entry_price,
-                    entry_quote,
-                )
-                .await
-                .map_err(|error| {
-                    (
-                        StatusCode::INTERNAL_SERVER_ERROR,
-                        format!("Could not persist Scout path registration: {error}"),
-                    )
-                })?,
-        )
-    } else {
-        None
-    };
     let mut engine = engine.lock().await;
     if !engine.track_scout_with_maximum_duration(
         sample.decision_id,
@@ -733,66 +706,23 @@ async fn register_scout(
     ) {
         return Ok(StatusCode::NO_CONTENT);
     }
-    let mut restored_truncated = false;
-    let mut restored_capture_complete = true;
-    let mut restored_freshness = None;
-    let mut restored_sample_count = 0;
-    let mut restored_entry_quote = None;
-    let mut restored_samples = Vec::new();
-    if let Some((
-        samples,
-        truncated,
-        capture_complete,
-        freshness,
-        sample_count,
-        stored_entry_quote,
-    )) = restored_path
-    {
-        restored_samples = samples;
-        restored_truncated = truncated;
-        restored_capture_complete = capture_complete;
-        restored_freshness = freshness;
-        restored_sample_count = sample_count;
-        restored_entry_quote = stored_entry_quote;
-    }
-    if restored_capture_complete
-        && (!restored_samples.is_empty() || timestamp < runtime.signal_process_started_at_ms)
-    {
-        engine.restore_scout_path_samples(
-            &decision_id,
-            &restored_samples,
-            restored_truncated,
-            restored_freshness,
-            restored_sample_count,
-            restored_entry_quote,
-        );
-    }
     if let Some(store) = runtime.signal_store.as_ref() {
         match store.load_scout_checkpoint(&decision_id).await {
             Ok(Some(payload)) => {
                 if !engine.restore_scout_checkpoint(&decision_id, &payload) {
-                    engine.mark_scout_path_capture_failed(&decision_id);
+                    engine.mark_scout_continuity_uncertain(&decision_id);
                 }
             }
-            Ok(None) => {},
+            Ok(None) => {}
             Err(_) => {
-                engine.mark_scout_path_capture_failed(&decision_id);
-            },
+                engine.mark_scout_continuity_uncertain(&decision_id);
+            }
         }
     }
-    let path_epoch = restored_samples
-        .last()
-        .map(|sample| sample.path_epoch.saturating_add(1))
-        .unwrap_or(runtime.signal_process_started_at_ms)
-        .max(runtime.signal_process_started_at_ms);
-    engine.set_scout_path_epoch(&decision_id, path_epoch);
-    // Replayed registrations and any restored samples cross a process gap;
-    // preserve their covered excursions but never claim continuous coverage.
-    if timestamp < runtime.signal_process_started_at_ms || !restored_samples.is_empty() {
-        engine.mark_scout_path_interrupted(&decision_id);
-    }
-    if !restored_capture_complete {
-        engine.mark_scout_path_capture_failed(&decision_id);
+    // Pre-process Scout registrations cross an unobserved market interval. Keep
+    // the gap explicit while retaining only the scalar checkpoint state.
+    if timestamp < runtime.signal_process_started_at_ms {
+        engine.mark_scout_continuity_uncertain(&decision_id);
     }
     crate::service_log!(
         "INFO",
@@ -1202,7 +1132,7 @@ async fn ingest_signal_event(
         .map(|learning| learning.weight)
         .unwrap_or(0.0);
     let mut scout_markouts = Vec::<(String, SignalEvaluation, bool, Option<String>)>::new();
-    let mut path_samples = Vec::new();
+    let mut scout_checkpoints = Vec::new();
     let (mut snapshot, mut records) = {
         let event_timestamp = match &request.event {
             SignalFeedEvent::Price { timestamp, .. }
@@ -1539,7 +1469,7 @@ async fn ingest_signal_event(
                     &bid_levels,
                     &ask_levels,
                 );
-                path_samples.extend(engine.scout_checkpoints(now_ms()));
+                scout_checkpoints.extend(engine.scout_checkpoints(now_ms()));
                 crate::latency::record_engine_work("book", engine_work_started.elapsed());
                 if best_bid.is_finite()
                     && best_ask.is_finite()
@@ -1649,9 +1579,7 @@ async fn ingest_signal_event(
                 finish_structure_checkpoint_attempt(&runtime, &request.symbol, pending, result)
             {
                 let mut continuity_reset_acknowledged = false;
-                if is_recoverable_structure_checkpoint_error(&error)
-                    && pending.candle.is_some()
-                {
+                if is_recoverable_structure_checkpoint_error(&error) && pending.candle.is_some() {
                     structure_checkpoint_gates().insert(
                         request.symbol.clone(),
                         StructureCheckpointGate::InvalidationMarkerPending {
@@ -1723,36 +1651,13 @@ async fn ingest_signal_event(
             }
         }
     }
-    if !path_samples.is_empty() {
-        let sample_ids = path_samples
-            .iter()
-            .map(|sample| sample.0.clone())
-            .collect::<std::collections::BTreeSet<_>>();
+    if !scout_checkpoints.is_empty() {
         if let Some(store) = runtime.signal_store.as_ref() {
-            if let Err(error) = store.persist_scout_checkpoints(path_samples).await {
+            if let Err(error) = store.persist_scout_checkpoints(scout_checkpoints).await {
                 crate::service_log!(
                     "ERROR",
-                    "Scout path persistence failed; path marked incomplete: {error}"
+                    "Scout operational checkpoint persistence failed: {error}"
                 );
-                if let Some(engine) = runtime
-                    .engines
-                    .get(&request.symbol)
-                    .map(|entry| entry.value().clone())
-                {
-                    let mut engine = engine.lock().await;
-                    for sample_id in &sample_ids {
-                        engine.mark_scout_path_capture_failed(sample_id);
-                    }
-                }
-                if let Err(marker_error) = store
-                    .mark_scout_path_capture_failed(sample_ids.into_iter().collect())
-                    .await
-                {
-                    crate::service_log!(
-                        "ERROR",
-                        "Could not persist Scout path failure marker: {marker_error}"
-                    );
-                }
             }
         }
     }
@@ -1778,10 +1683,10 @@ async fn ingest_signal_event(
                 true
             };
             if !still_pending {
-                if let Err(error) = store.complete_scout_path(sample_id.clone()).await {
+                if let Err(error) = store.delete_scout_checkpoint(sample_id.clone()).await {
                     crate::service_log!(
                         "WARN",
-                        "Could not retire completed Scout path {sample_id}: {error}"
+                        "Could not retire completed Scout checkpoint {sample_id}: {error}"
                     );
                 }
             }
@@ -1902,7 +1807,6 @@ fn scout_path_evidence_payload(
         "maximum_favorable_excursion_percent": evidence.maximum_favorable_excursion_percent,
         "maximum_adverse_excursion_percent": evidence.maximum_adverse_excursion_percent,
         "complete": evidence.complete,
-        "compact_learning_evidence": evidence.compact_learning_evidence,
         "completeness_reason": evidence.completeness_reason,
     })
 }
@@ -1938,8 +1842,6 @@ async fn publish_scout_markouts(outcomes: Vec<(String, SignalEvaluation, bool, O
             "short_gross_percent": evaluation.short_gross_percent,
             "long_net_percent": evaluation.long_net_percent,
             "short_net_percent": evaluation.short_net_percent,
-            "path_high": evaluation.path_high,
-            "path_low": evaluation.path_low,
             "long_time_to_positive_net_seconds": evaluation.long_time_to_positive_net_seconds,
             "short_time_to_positive_net_seconds": evaluation.short_time_to_positive_net_seconds,
             "scout_path_evidence": scout_path_evidence_payload(

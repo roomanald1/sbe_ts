@@ -33,24 +33,6 @@ struct LifecycleResponder {
 }
 
 #[derive(Clone)]
-struct DurablePathFixture {
-    trade_id: String,
-    event_id: String,
-    decision_id: String,
-    path_epoch: String,
-    pre_exit_complete: bool,
-    pre_exit_samples: Vec<serde_json::Value>,
-    post_exit_samples: Vec<serde_json::Value>,
-}
-
-#[derive(Clone, Default)]
-struct DurablePathPageResponder {
-    fixtures: Arc<BTreeMap<String, DurablePathFixture>>,
-    requests: Arc<StdMutex<Vec<String>>>,
-    responses: Arc<StdMutex<Vec<serde_json::Value>>>,
-}
-
-#[derive(Clone)]
 struct DeterministicBookFeed {
     clock: Arc<AtomicU64>,
     initial_timestamp_ms: u64,
@@ -305,182 +287,6 @@ impl RSocket for DeterministicBookFeed {
                 Some((Ok(payload), sequence.saturating_add(1)))
             }
         }))
-    }
-
-    fn request_channel(&self, _: Flux<anyhow::Result<Payload>>) -> Flux<anyhow::Result<Payload>> {
-        Box::pin(futures_util::stream::empty())
-    }
-}
-
-#[rsocket_rust::async_trait]
-impl RSocket for DurablePathPageResponder {
-    async fn metadata_push(&self, _: Payload) -> anyhow::Result<()> {
-        anyhow::bail!("unsupported")
-    }
-
-    async fn fire_and_forget(&self, _: Payload) -> anyhow::Result<()> {
-        anyhow::bail!("unsupported")
-    }
-
-    async fn request_response(&self, payload: Payload) -> anyhow::Result<Option<Payload>> {
-        let request: strategy::ScoutCoordinatorRequest = serde_json::from_slice(
-            payload
-                .data()
-                .ok_or_else(|| anyhow::anyhow!("request data missing"))?
-                .as_ref(),
-        )?;
-        let strategy::ScoutCoordinatorRequest::WorkerRoute(request) = request else {
-            anyhow::bail!("durable path fixture expected a worker-route request");
-        };
-        anyhow::ensure!(
-            request.method == strategy::ScoutWorkerHttpMethod::Get,
-            "durable path fixture expected GET"
-        );
-        self.requests
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(request.path.clone());
-        let (route, query) = request
-            .path
-            .split_once('?')
-            .ok_or_else(|| anyhow::anyhow!("durable path request omitted query"))?;
-        anyhow::ensure!(
-            route == "/positions/auto-trader/trade-price-path",
-            "unexpected durable path route"
-        );
-        let fields = query
-            .split('&')
-            .filter_map(|field| field.split_once('='))
-            .collect::<BTreeMap<_, _>>();
-        let trade_id = fields
-            .get("trade_id")
-            .ok_or_else(|| anyhow::anyhow!("trade identity missing"))?;
-        let fixture = self
-            .fixtures
-            .get(*trade_id)
-            .ok_or_else(|| anyhow::anyhow!("unknown durable trade identity: {trade_id}"))?;
-        let post_exit = fields.get("scope").copied() == Some("post_exit");
-        let scope = if post_exit { "post_exit" } else { "pre_exit" };
-        if post_exit {
-            let encoded_event_id = fixture.event_id.replace(':', "%3A");
-            anyhow::ensure!(
-                fields.get("event_id").copied() == Some(encoded_event_id.as_str()),
-                "post-exit event identity mismatch"
-            );
-        }
-        let source_samples = if post_exit {
-            &fixture.post_exit_samples
-        } else {
-            &fixture.pre_exit_samples
-        };
-        let after = fields
-            .get("after_cursor")
-            .and_then(|cursor| cursor.parse::<u64>().ok())
-            .unwrap_or_default();
-        let samples = source_samples
-            .iter()
-            .enumerate()
-            .skip_while(|(_, sample)| sample["sequence"].as_u64().unwrap_or_default() <= after)
-            .map(|(index, source_sample)| {
-                let timestamp = source_sample["timestamp"].as_u64().unwrap_or_default();
-                let sequence = source_sample["sequence"]
-                    .as_u64()
-                    .unwrap_or(index as u64 + 1);
-                serde_json::json!({
-                    "cursor":sequence,
-                    "path_epoch":fixture.path_epoch,
-                    "sequence":sequence,
-                    "timestamp_ms":timestamp,
-                    "sample":source_sample,
-                })
-            })
-            .collect::<Vec<_>>();
-        let first_timestamp = source_samples
-            .first()
-            .and_then(|sample| sample["timestamp"].as_u64())
-            .unwrap_or_default();
-        let last_timestamp = source_samples
-            .last()
-            .and_then(|sample| sample["timestamp"].as_u64())
-            .unwrap_or_default();
-        let complete = post_exit || fixture.pre_exit_complete;
-        let segment = serde_json::json!({
-            "path_epoch":fixture.path_epoch,
-            "sample_count":source_samples.len(),
-            "first_timestamp_ms":first_timestamp,
-            "last_timestamp_ms":last_timestamp,
-            "maximum_gap_ms":if post_exit { 120_000 } else { 1_000 },
-            "maximum_observed_gap_ms":if post_exit { 120_000 } else { 1_000 },
-            "sampling_interval_ms":if post_exit { 120_000 } else { 1_000 },
-            "complete":complete,
-        });
-        let has_more = false;
-        let body = if post_exit {
-            serde_json::json!({
-                "schema_version":1,
-                "scope":scope,
-                "trade_id":fixture.trade_id,
-                "decision_id":fixture.decision_id,
-                "event_id":fixture.event_id,
-                "storage_trade_id":fixture.trade_id,
-                "storage_identity_status":"canonical",
-                "total_sample_count":source_samples.len(),
-                "samples":samples,
-                "has_more":has_more,
-                "next_timestamp_ms":null,
-                "next_cursor":null,
-                "coverage":{
-                    "complete":complete,
-                    "sample_count":source_samples.len(),
-                    "status":if complete { "complete" } else { "incomplete" },
-                    "segments":[segment]
-                }
-            })
-        } else {
-            serde_json::json!({
-                "schema_version":1,
-                "scope":scope,
-                "trade_id":fixture.trade_id,
-                "decision_id":fixture.decision_id,
-                "storage_trade_id":fixture.trade_id,
-                "storage_identity_status":"canonical",
-                "total_sample_count":source_samples.len(),
-                "samples":samples,
-                "has_more":has_more,
-                "next_timestamp_ms":null,
-                "next_cursor":null,
-                "history_complete":complete,
-                "coverage_status":if complete { "complete" } else { "incomplete" },
-                "segments":[segment],
-                "horizon_coverage":[
-                    {"horizon":"fine_0_30m","complete":complete,"sample_count":source_samples.len(),"first_timestamp_ms":first_timestamp,"last_timestamp_ms":last_timestamp,"maximum_gap_ms":1_000},
-                    {"horizon":"coarse_after_30m","complete":complete,"sample_count":0}
-                ]
-            })
-        };
-        self.responses
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .push(body.clone());
-        let response = strategy::ScoutCoordinatorResponse::WorkerRoute(
-            strategy::ScoutCoordinatorRouteResult {
-                request_id: request.request_id,
-                status: 200,
-                body,
-            },
-        );
-        Ok(Some(
-            Payload::builder()
-                .set_data(serde_json::to_vec(&response)?)
-                .build(),
-        ))
-    }
-
-    fn request_stream(
-        &self,
-        _: Payload,
-    ) -> Pin<Box<dyn futures_util::Stream<Item = anyhow::Result<Payload>> + Send + 'static>> {
-        Box::pin(futures_util::stream::empty())
     }
 
     fn request_channel(&self, _: Flux<anyhow::Result<Payload>>) -> Flux<anyhow::Result<Payload>> {
@@ -1156,18 +962,17 @@ async fn wait_for_safe_pair_book(
     .await;
     if wait_result.is_err() {
         feed_paused.store(false, Ordering::Release);
-        let quote_path = crate::service_rpc::execution_get(
-            "/internal/market-quote-path?symbol=BTC-USDT&limit=20",
-        )
-        .await
-        .ok();
+        let current_mark =
+            crate::service_rpc::execution_get("/internal/market-mark?symbol=BTC-USDT")
+                .await
+                .ok();
         let mark_evidence = crate::service_rpc::execution_get(
             "/internal/market-mark-evidence?symbol=BTC-USDT&limit=20",
         )
         .await
         .ok();
         panic!(
-            "deterministic FeedHandlers source did not publish the safe non-crossing pair book; last_book={last_book:?}; quote_path={quote_path:?}; mark_evidence={mark_evidence:?}"
+            "deterministic FeedHandlers source did not publish the safe non-crossing pair book; last_book={last_book:?}; current_mark={current_mark:?}; mark_evidence={mark_evidence:?}"
         );
     }
 }
@@ -1176,37 +981,30 @@ async fn latest_fresh_executable_quote_sample(
     state: &AutoTraderState,
     symbol: &str,
 ) -> Option<serde_json::Value> {
-    let path = state
-        .paper_exchange_get(&format!(
-            "/internal/market-quote-path?symbol={symbol}&limit=20"
-        ))
+    let mark = state
+        .paper_exchange_get(&format!("/internal/market-mark?symbol={symbol}"))
         .await
         .ok()?;
-    let epoch = path["source_epoch"].as_str()?;
-    let sample = path["samples"].as_array()?.last()?.clone();
-    let cursor = sample["source_cursor"].as_u64()?;
-    let source_record_id = sample["source_record_id"].as_str()?;
+    let epoch = mark["source_epoch"].as_str()?;
+    let cursor = mark["source_cursor"].as_u64()?;
+    let source_record_id = mark["source_record_id"].as_str()?;
     let now_ms = current_time_ms();
-    let timestamp_ms = sample["timestamp_ms"].as_u64()?;
-    (path["schema_version"] == 1
-        && path["source_system"] == "feed_handlers.book_stream"
-        && path["persistence_status"] == "volatile_process_epoch"
-        && path["sample_interval_ms"] == 1_000
-        && path["truncated"] == false
-        && path["latest_sample_age_ms"]
-            .as_u64()
-            .is_some_and(|age| age <= 5_000)
+    let timestamp_ms = mark["updated_at_ms"].as_u64()?;
+    (mark["symbol"] == symbol
+        && mark["source_system"] == "paper_exchange.market_data_cache"
+        && mark["symbol_freshness"]["state"] == "fresh"
         && cursor > 0
         && timestamp_ms <= now_ms
         && now_ms.saturating_sub(timestamp_ms) <= 5_000
-        && source_record_id == format!("paper-book:v1:{epoch}:{symbol}:{cursor}")
-        && sample["bid"]
+        && !epoch.trim().is_empty()
+        && !source_record_id.trim().is_empty()
+        && mark["bid"]
             .as_f64()
             .is_some_and(|bid| bid.is_finite() && bid > 0.0)
-        && sample["ask"].as_f64().is_some_and(|ask| {
-            ask.is_finite() && ask >= sample["bid"].as_f64().unwrap_or_default()
-        }))
-    .then_some(sample)
+        && mark["ask"]
+            .as_f64()
+            .is_some_and(|ask| ask.is_finite() && ask >= mark["bid"].as_f64().unwrap_or_default()))
+    .then_some(mark)
 }
 
 async fn wait_for_isolated_safe_pair_book(
@@ -2004,14 +1802,13 @@ async fn execute_scout_arm_through_real_pm(
             .unwrap()
             .is_empty()
     );
-    let excursion_path = &lineage["executable_arm_evidence"]["quote_path_evidence"];
-    assert_eq!(
-        excursion_path["status"], "complete",
-        "actual quote-path projection must include the pre-close path: projection={excursion_path}; arm_evidence={}",
-        lineage["executable_arm_evidence"]
-    );
-    assert!(excursion_path["maximum_favorable_excursion_percent"].is_number());
-    assert!(excursion_path["maximum_adverse_excursion_percent"].is_number());
+    assert!(lineage["executable_arm_evidence"]["quote_path_evidence"].is_null());
+    let executable_evidence: strategy::ExecutableAlternativeEvidence =
+        serde_json::from_value(lineage["executable_arm_evidence"].clone())
+            .expect("path-free executable assignment evidence remains deserializable");
+    assert!(executable_evidence.is_source_lineage_complete());
+    assert!(!executable_evidence.is_executable_price_certifiable());
+    assert!(!executable_evidence.is_certification_eligible());
     assert_eq!(
         lineage["independent_reconciliation"]["status"],
         "reconciled"
@@ -2229,7 +2026,10 @@ async fn quote_path_only_learning_snapshot_cannot_change_autotrader_decision_par
         .find(|profile| profile.profile_id == "synthetic-profile-v1")
         .expect("baseline profile remains present without a promoted policy")
         .clone();
-    assert!(snapshot.exit_protection_policies.is_empty(), "{snapshot_json}");
+    assert!(
+        snapshot.exit_protection_policies.is_empty(),
+        "{snapshot_json}"
+    );
     assert!(snapshot.exit_policy_assessments.iter().any(|assessment| {
         assessment.profile_id.as_deref() == Some("synthetic-profile-v1")
             && assessment.status == "insufficient_evidence"
@@ -4357,13 +4157,11 @@ async fn profile_trailing_barrier_update_survives_lost_ack_and_keeps_initial_ris
         }),
         trailing_peak_return_percent: Some(0.40),
         entry_timestamp_ms: 100,
-        price_path_last_event_timestamp_ms: Some(decision_mark_timestamp_ms),
-        price_path_last_event_quote_source_system: Some("paper_exchange.market_data_cache".into()),
-        price_path_last_event_quote_source_epoch: Some("paper-epoch-1".into()),
-        price_path_last_event_quote_source_cursor: Some(7),
-        price_path_last_event_quote_source_record_id: Some(
-            "paper-book:v1:paper-epoch-1:BTC-USDT:7".into(),
-        ),
+        last_mark_timestamp_ms: Some(decision_mark_timestamp_ms),
+        last_mark_source_system: Some("paper_exchange.market_data_cache".into()),
+        last_mark_source_epoch: Some("paper-epoch-1".into()),
+        last_mark_source_cursor: Some(7),
+        last_mark_source_record_id: Some("paper-book:v1:paper-epoch-1:BTC-USDT:7".into()),
         ..TraderPosition::default()
     };
     position.protective_stops.push(ProtectiveStop {
@@ -4624,7 +4422,6 @@ async fn selected_entry_exit_outbox_and_sqlite_restart_keep_one_lifecycle() {
         position.initial_risk_reference.as_ref().unwrap().status,
         "complete"
     );
-    assert!(position.price_path_epoch.is_some());
 
     // Replaying a fresh production cycle for the same stable worker event must
     // stop at the durable exploratory reservation check, before the existing
@@ -7704,8 +7501,7 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
                 "reason": target.reason,
             })),
             "trigger_override": trigger_override,
-            "price_path_event_sample_count": position.price_path_event_sample_count,
-            "price_path_last_event_timestamp_ms": position.price_path_last_event_timestamp_ms,
+            "last_mark_timestamp_ms": position.last_mark_timestamp_ms,
         })
     };
     assert_eq!(
@@ -7890,18 +7686,18 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         );
     }
 
-    let post_exit_event_id = format!("exit-timing:{}", identity.trade_id);
     let post_exit_tracker = {
         let settings = state.settings.lock().await;
         settings
             .post_exit_observations
             .iter()
-            .find(|observation| observation["event_id"] == post_exit_event_id)
+            .find(|observation| observation["decision_id"] == decision_id)
             .cloned()
             .unwrap_or_else(|| {
                 panic!(
-                    "the real protective close persists a post-exit observation tracker; current={:?}",
-                    settings.post_exit_observations.iter().map(|item| item["event_id"].clone()).collect::<Vec<_>>()
+                    "the real protective close persists a post-exit observation tracker; expected_trade_id={}, current={:?}",
+                    identity.trade_id,
+                    settings.post_exit_observations.iter().map(|item| (item["event_id"].clone(), item["decision_id"].clone(), item["canonical_lifecycle_identity"].clone())).collect::<Vec<_>>()
                 )
             })
     };
@@ -7910,247 +7706,104 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
         post_exit_tracker["canonical_lifecycle_identity"]["trade_id"],
         identity.trade_id
     );
+    assert_ne!(
+        post_exit_tracker["canonical_identity_status"], "complete",
+        "fixture's mismatched position/canonical lineage must remain uncertified"
+    );
+    let post_exit_event_id = post_exit_tracker["event_id"]
+        .as_str()
+        .expect("source event has a durable event identity")
+        .to_owned();
     let tracker_exit_at_ms = post_exit_tracker["exit_timestamp_ms"]
         .as_u64()
         .expect("real close initializes the post-exit clock");
     let tracker_observe_at_ms = post_exit_tracker["observe_at_ms"]
         .as_u64()
         .expect("real close retains the observation deadline");
-    let tracker_next_sample_at_ms = post_exit_tracker["next_sample_at_ms"]
-        .as_u64()
-        .expect("real close retains its next sample schedule");
     assert_eq!(
         tracker_observe_at_ms,
         tracker_exit_at_ms + 60 * 60 * 1_000,
-        "real protective exits retain the configured 60-minute observation horizon"
+        "real protective exits retain the configured 60-minute Learning horizon"
     );
-    assert!(
-        (tracker_exit_at_ms..=tracker_observe_at_ms).contains(&tracker_next_sample_at_ms),
-        "post-exit sampling stays within the closed trade horizon: exit={tracker_exit_at_ms}, next={tracker_next_sample_at_ms}, deadline={tracker_observe_at_ms}"
-    );
-    assert_eq!(
-        tracker_next_sample_at_ms,
-        tracker_exit_at_ms + 100,
-        "every terminal exit schedules the first 100ms post-close observation"
-    );
-    assert_eq!(
-        post_exit_tracker["required_checkpoint_offsets_ms"],
-        serde_json::json!([100, 500, 1_000, 5_000])
-    );
-    let mut last_post_exit_mark_error = None;
-    let sampled_mark = tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let mark = match crate::service_rpc::execution_get(
-                "/internal/market-mark?symbol=BTC-USDT",
-    )
-    .await
-            {
-                Ok(mark) => mark,
-                Err(error)
-                    if error.to_string().contains("status 503")
-                        && error
-                            .to_string()
-                            .contains("No fresh market mark for BTC-USDT") =>
-                {
-                    last_post_exit_mark_error = Some(error.to_string());
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    continue;
-                }
-                Err(error) => panic!("Paper Exchange post-exit mark request failed: {error}"),
-            };
-            let now_ms = paper_clock.load(Ordering::Acquire);
-            let updated_at_ms = mark["updated_at_ms"].as_u64();
-            let max_age_ms = mark["symbol_freshness"]["max_age_ms"].as_u64();
-            let source_is_fresh = mark["symbol"] == "BTC-USDT"
-                && mark["source_system"] == "paper_exchange.market_data_cache"
-                && mark["source_epoch"]
-        .as_str()
-                    .is_some_and(|epoch| !epoch.trim().is_empty())
-                && mark["source_record_id"]
-                    .as_str()
-                    .is_some_and(|record_id| !record_id.trim().is_empty())
-                && mark["symbol_freshness"]["contract_version"] == 1
-                && mark["symbol_freshness"]["state"] == "fresh"
-                && updated_at_ms.zip(max_age_ms).is_some_and(|(timestamp, max_age)| {
-                    timestamp <= now_ms && now_ms.saturating_sub(timestamp) <= max_age
-                });
-            if source_is_fresh
-                && updated_at_ms.is_some_and(|timestamp| timestamp > tracker_exit_at_ms)
-                && mark["source_cursor"].as_u64().is_some_and(|cursor| cursor > 0)
+    assert!(post_exit_tracker.get("price_path").is_none());
+    assert!(post_exit_tracker.get("quote_path_evidence").is_none());
+    assert!(post_exit_tracker.get("next_sample_at_ms").is_none());
+
+    let before_horizon =
+        collect_due_post_exit_observations_with_clock(&state, || tracker_exit_at_ms).await;
+    before_horizon.expect("schedule-only post-exit worker should be healthy");
     {
-                break mark;
-    }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "production Paper Exchange did not expose a fresh quote strictly after the close; exit={tracker_exit_at_ms}, last_error={last_post_exit_mark_error:?}"
-        )
-    });
-    assert!(
-        sampled_mark["updated_at_ms"]
-            .as_u64()
-            .is_some_and(|timestamp| timestamp > tracker_exit_at_ms)
-    );
-    let learning_route_count_before_post_exit_sample = responder
-        .learning_routes
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .len();
-    collect_due_post_exit_observations_with_clock(&state, || paper_clock.load(Ordering::Acquire))
-        .await
-        .expect("production post-exit worker samples the isolated sourced Paper mark");
-    let sampled_tracker = {
         let settings = state.settings.lock().await;
-        let tracker = settings
-            .post_exit_observations
-            .iter()
-            .find(|observation| observation["event_id"] == post_exit_event_id)
-            .cloned()
-            .expect("one post-exit sample keeps its canonical tracker pending");
-        assert!(
-            !settings
-                .post_exit_adaptation_history
-                .iter()
-                .any(|item| item["event_id"] == post_exit_event_id),
-            "one sample before the horizon must not produce a Learning observation"
-        );
         assert!(
             !settings
                 .exit_timing_feedback_outbox
                 .iter()
-                .any(|item| item["event_id"] == post_exit_event_id),
-            "a partial post-exit path remains ineligible for Learning handoff"
+                .any(|item| { item["event_id"] == post_exit_event_id })
         );
-        tracker
-    };
-    let post_exit_samples = sampled_tracker["price_path"]
-        .as_array()
-        .expect("post-exit worker persists the executable sample");
-    assert_eq!(post_exit_samples.len(), 1);
-    let post_exit_sample = &post_exit_samples[0];
-    assert!(
-        post_exit_sample["timestamp"]
-            .as_u64()
-            .is_some_and(|timestamp| timestamp > tracker_exit_at_ms)
-    );
+    }
+
+    collect_due_post_exit_observations_with_clock(&state, || tracker_observe_at_ms)
+        .await
+        .expect("due post-exit lifecycle queues path-free candle-learning feedback");
+    let durable_settings = state.settings.lock().await.clone();
+    assert!(durable_settings.post_exit_observations.iter().all(|item| {
+        item.get("price_path").is_none() && item.get("quote_path_evidence").is_none()
+    }));
+    let feedback = durable_settings
+        .exit_timing_feedback_outbox
+        .iter()
+        .find(|item| item["event_id"] == post_exit_event_id)
+        .unwrap_or_else(|| panic!("the closed trade's learning event is durable; expected={post_exit_event_id}; tracker_event={}; observe_at={tracker_observe_at_ms}; histories={:?}; outbox={:?}", post_exit_tracker["event_id"], durable_settings.post_exit_adaptation_history.iter().map(|item| item["event_id"].clone()).collect::<Vec<_>>(), durable_settings.exit_timing_feedback_outbox.iter().map(|item| item["event_id"].clone()).collect::<Vec<_>>()));
+    let learning_event = durable_settings
+        .post_exit_adaptation_history
+        .iter()
+        .find(|item| item["event_id"] == post_exit_event_id)
+        .expect("full path-free learning event accompanies the delivery receipt");
+    assert_eq!(learning_event["trade_id"], post_exit_tracker["trade_id"]);
     assert_eq!(
-        post_exit_sample["timestamp"],
-        post_exit_sample["source_updated_at_ms"]
+        learning_event["canonical_lifecycle_identity"]["trade_id"], identity.trade_id,
+        "source identity remains separate from the incomplete trade attribution"
     );
+    assert_ne!(learning_event["lineage_status"], "complete");
     assert_eq!(
-        post_exit_sample["epoch"],
-        sampled_tracker["pre_exit_price_path_evidence"]["active_path_epoch"]
+        learning_event["exit_return_percent"],
+        post_exit_tracker["exit_return_percent"]
     );
-    assert_eq!(
-        post_exit_sample["quote_source_system"],
-        sampled_mark["source_system"]
-    );
-    assert_eq!(
-        post_exit_sample["quote_source_epoch"],
-        sampled_mark["source_epoch"]
-    );
-    assert!(
-        post_exit_sample["quote_source_cursor"]
-            .as_u64()
-            .is_some_and(|cursor| cursor > 0)
-    );
-    assert!(
-        post_exit_sample["quote_source_record_id"]
-            .as_str()
-            .is_some_and(|record_id| !record_id.trim().is_empty())
-    );
-    assert_eq!(
-        sampled_tracker["canonical_lifecycle_identity"]["trade_id"],
-        identity.trade_id
-    );
-    assert_ne!(sampled_tracker["path_restart_interrupted"], true);
-    assert_eq!(sampled_tracker["last_collection_status"], "sampled");
-    assert_eq!(
-        responder
-            .learning_routes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len(),
-        learning_route_count_before_post_exit_sample,
-        "the worker must not synthesize or publish a Learning record from one incomplete sample"
-    );
-    let durable_sampled_settings = state.settings.lock().await.clone();
-    persist_durable_settings_snapshot(&sqlite_path, &durable_sampled_settings)
-        .expect("one sourced post-exit sample persists to the isolated AutoTrader database");
+    assert_eq!(learning_event["horizon_ms"], 60 * 60 * 1_000);
+    assert!(learning_event.get("post_exit_return_percent").is_none());
+    assert!(learning_event.get("price_path").is_none());
+
+    persist_durable_settings_snapshot(&sqlite_path, &durable_settings)
+        .expect("path-free exit-learning outbox persists to isolated AutoTrader database");
     let restarted_auto_trader = read_settings_database(&sqlite_path)
         .unwrap()
-        .expect("the durable AutoTrader snapshot retains the sampled post-exit tracker");
+        .expect("durable AutoTrader snapshot supports restart recovery");
     assert!(
         restarted_auto_trader
-            .test_only_structure_policy_token
-            .is_none()
+            .exit_timing_feedback_outbox
+            .iter()
+            .any(|item| item["event_id"] == post_exit_event_id)
     );
     assert!(
         restarted_auto_trader
-            .test_only_synthetic_walk_forward_token
-            .is_none()
-    );
-    assert!(
-        super::walk_forward_evidence_by_regime_for_profile(
-            &restarted_auto_trader,
-            &trailing_profile_id,
-            1
-        )
-        .is_empty(),
-        "a restart must not regain the skipped synthetic-evidence capability"
+            .post_exit_observations
+            .iter()
+            .all(|item| {
+                item.get("price_path").is_none() && item.get("quote_path_evidence").is_none()
+            })
     );
     assert_eq!(
         restarted_auto_trader
-            .learned_structure_policies
-            .get(&test_policy_key),
-        Some(&structure_policy),
-        "the test-only policy data survives, but its in-memory authorization capability does not"
-    );
-    assert!(
-        super::apply_structure_policies(vec![structure_policy.clone()], current_time_ms())
-            .is_empty(),
-        "a restored test-only certificate cannot enter operational policy state"
-    );
-    let restarted_identity = restarted_auto_trader
-        .canonical_lifecycle_links
-        .get(&decision_id)
-        .expect("selected structural policy identity survives the AutoTrader restart");
-    assert_eq!(
-        restarted_identity.structure_policy_reference,
-        Some(expected_structure_reference.clone())
-    );
-    let restarted_tracker = restarted_auto_trader
-        .post_exit_observations
-        .iter()
-        .find(|observation| observation["event_id"] == post_exit_event_id)
-        .expect("post-exit tracker survives the AutoTrader settings restart");
-    assert_eq!(restarted_tracker["trade_id"], identity.trade_id);
-    assert_eq!(restarted_tracker["path_restart_interrupted"], true);
-    assert_eq!(restarted_tracker["reason"], "trailing-stop");
-    assert_eq!(restarted_tracker["price_path"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        restarted_tracker["price_path"][0]["timestamp"], post_exit_sample["timestamp"],
-        "settings restart retains the exact post-exit market event"
-    );
-    assert_eq!(
-        restarted_tracker["price_path"][0]["quote_source_record_id"],
-        post_exit_sample["quote_source_record_id"]
-    );
-    assert_eq!(
-        restarted_tracker["price_path"][0]["quote_source_cursor"],
-        post_exit_sample["quote_source_cursor"]
-    );
-    assert_eq!(
-        restarted_tracker["observe_at_ms"], tracker_observe_at_ms,
-        "restart preserves the original observation horizon instead of restarting the clock"
+            .canonical_lifecycle_links
+            .get(&decision_id)
+            .expect("source identity survives AutoTrader restart")
+            .trade_id,
+        identity.trade_id
     );
 
     let closed_excursion_summary = {
         let database_path = settings_database_path(&sqlite_path);
-        persist_durable_settings_snapshot(&database_path, &durable_sampled_settings)
+        persist_durable_settings_snapshot(&database_path, &durable_settings)
             .expect("the production settings database path persists the closed excursion summary");
         read_closed_trade_excursion_summaries(&database_path, &[identity.trade_id.clone()])
             .expect("closed trade excursion summaries read from the exact AutoTrader SQLite store")
@@ -8162,24 +7815,22 @@ async fn production_entry_exit_persist_in_real_position_management_ledger_across
     attach_closed_excursion_summaries(
         &mut closed_activity_row,
         &closed_excursion_summary,
-        &BTreeMap::from([(identity.trade_id.clone(), 1_u64)]),
+        &BTreeMap::new(),
     );
     assert!(closed_activity_row[0]["lifetimeExcursionEvidence"].is_object());
-    assert!(
-        closed_activity_row[0]["grossMfePercent"].is_number(),
-        "persisted trade excursion summary: {closed_excursion_summary:#?}"
-    );
-    assert!(
-        closed_activity_row[0]["grossMaePercent"].is_number(),
-        "persisted trade excursion summary: {closed_excursion_summary:#?}"
+    assert!(closed_activity_row[0]["grossMfePercent"].is_null());
+    assert!(closed_activity_row[0]["grossMaePercent"].is_null());
+    assert_eq!(
+        closed_activity_row[0]["lifetimeExcursionEvidence"]["complete"], false,
+        "missing live extrema stay explicitly incomplete instead of being reconstructed from retired paths"
     );
     assert_eq!(
         closed_activity_row[0]["extendedObservation"]["status"],
-        "collecting"
+        "unavailable"
     );
     assert_eq!(
-        closed_activity_row[0]["extendedObservation"]["sampleCount"], 1,
-        "the Closed Positions projection reads the actual persisted post-exit source sample"
+        closed_activity_row[0]["extendedObservation"]["sampleCount"], 0,
+        "retired post-exit quote paths are not reconstructed"
     );
 
     let trades_response = crate::service_rpc::position_request("GET", "/positions/trades", None)
@@ -11369,8 +11020,7 @@ async fn rectangle_entry_exit_persists_in_real_position_management_ledger_across
                 "reason": target.reason,
             })),
             "trigger_override": trigger_override,
-            "price_path_event_sample_count": position.price_path_event_sample_count,
-            "price_path_last_event_timestamp_ms": position.price_path_last_event_timestamp_ms,
+            "last_mark_timestamp_ms": position.last_mark_timestamp_ms,
         })
     };
     assert_eq!(
@@ -11555,13 +11205,12 @@ async fn rectangle_entry_exit_persists_in_real_position_management_ledger_across
         );
     }
 
-    let post_exit_event_id = format!("exit-timing:{}", identity.trade_id);
     let post_exit_tracker = {
         let settings = state.settings.lock().await;
         settings
             .post_exit_observations
             .iter()
-            .find(|observation| observation["event_id"] == post_exit_event_id)
+            .find(|observation| observation["decision_id"] == decision_id)
             .cloned()
             .expect("the real protective close persists a post-exit observation tracker")
     };
@@ -11570,247 +11219,100 @@ async fn rectangle_entry_exit_persists_in_real_position_management_ledger_across
         post_exit_tracker["canonical_lifecycle_identity"]["trade_id"],
         identity.trade_id
     );
+    assert_ne!(post_exit_tracker["canonical_identity_status"], "complete");
+    let post_exit_event_id = post_exit_tracker["event_id"]
+        .as_str()
+        .expect("source event has a durable event identity")
+        .to_owned();
     let tracker_exit_at_ms = post_exit_tracker["exit_timestamp_ms"]
         .as_u64()
         .expect("real close initializes the post-exit clock");
     let tracker_observe_at_ms = post_exit_tracker["observe_at_ms"]
         .as_u64()
         .expect("real close retains the observation deadline");
-    let tracker_next_sample_at_ms = post_exit_tracker["next_sample_at_ms"]
-        .as_u64()
-        .expect("real close retains its next sample schedule");
     assert_eq!(
         tracker_observe_at_ms,
         tracker_exit_at_ms + 60 * 60 * 1_000,
-        "real protective exits retain the configured 60-minute observation horizon"
+        "real protective exits retain the configured 60-minute Learning horizon"
     );
-    assert!(
-        (tracker_exit_at_ms..=tracker_observe_at_ms).contains(&tracker_next_sample_at_ms),
-        "post-exit sampling stays within the closed trade horizon: exit={tracker_exit_at_ms}, next={tracker_next_sample_at_ms}, deadline={tracker_observe_at_ms}"
-    );
-    assert_eq!(
-        tracker_next_sample_at_ms,
-        tracker_exit_at_ms + 100,
-        "every terminal exit schedules the first 100ms post-close observation"
-    );
-    assert_eq!(
-        post_exit_tracker["required_checkpoint_offsets_ms"],
-        serde_json::json!([100, 500, 1_000, 5_000])
-    );
-    let mut last_post_exit_mark_error = None;
-    let sampled_mark = tokio::time::timeout(Duration::from_secs(15), async {
-        loop {
-            let mark = match crate::service_rpc::execution_get(
-                "/internal/market-mark?symbol=BTC-USDT",
-            )
-            .await
-    {
-                Ok(mark) => mark,
-                Err(error)
-                    if error.to_string().contains("status 503")
-                        && error
-                            .to_string()
-                            .contains("No fresh market mark for BTC-USDT") =>
-                {
-                    last_post_exit_mark_error = Some(error.to_string());
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                    continue;
-    }
-                Err(error) => panic!("Paper Exchange post-exit mark request failed: {error}"),
-    };
-            let now_ms = paper_clock.load(Ordering::Acquire);
-            let updated_at_ms = mark["updated_at_ms"].as_u64();
-            let max_age_ms = mark["symbol_freshness"]["max_age_ms"].as_u64();
-            let source_is_fresh = mark["symbol"] == "BTC-USDT"
-                && mark["source_system"] == "paper_exchange.market_data_cache"
-                && mark["source_epoch"]
-                    .as_str()
-                    .is_some_and(|epoch| !epoch.trim().is_empty())
-                && mark["source_record_id"]
-                    .as_str()
-                    .is_some_and(|record_id| !record_id.trim().is_empty())
-                && mark["symbol_freshness"]["contract_version"] == 1
-                && mark["symbol_freshness"]["state"] == "fresh"
-                && updated_at_ms.zip(max_age_ms).is_some_and(|(timestamp, max_age)| {
-                    timestamp <= now_ms && now_ms.saturating_sub(timestamp) <= max_age
-                });
-            if source_is_fresh
-                && updated_at_ms.is_some_and(|timestamp| timestamp > tracker_exit_at_ms)
-                && mark["source_cursor"].as_u64().is_some_and(|cursor| cursor > 0)
-            {
-                break mark;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
-        }
-    })
-    .await
-    .unwrap_or_else(|_| {
-        panic!(
-            "production Paper Exchange did not expose a fresh quote strictly after the close; exit={tracker_exit_at_ms}, last_error={last_post_exit_mark_error:?}"
-        )
-    });
-    assert!(
-        sampled_mark["updated_at_ms"]
-            .as_u64()
-            .is_some_and(|timestamp| timestamp > tracker_exit_at_ms)
-    );
-    let learning_route_count_before_post_exit_sample = responder
-        .learning_routes
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .len();
-    collect_due_post_exit_observations_with_clock(&state, || paper_clock.load(Ordering::Acquire))
+    assert!(post_exit_tracker.get("price_path").is_none());
+    assert!(post_exit_tracker.get("quote_path_evidence").is_none());
+    assert!(post_exit_tracker.get("next_sample_at_ms").is_none());
+
+    collect_due_post_exit_observations_with_clock(&state, || tracker_exit_at_ms)
         .await
-        .expect("production post-exit worker samples the isolated sourced Paper mark");
-    let sampled_tracker = {
+        .expect("schedule-only post-exit worker should be healthy");
+    {
         let settings = state.settings.lock().await;
-        let tracker = settings
-            .post_exit_observations
-            .iter()
-            .find(|observation| observation["event_id"] == post_exit_event_id)
-            .cloned()
-            .expect("one post-exit sample keeps its canonical tracker pending");
-        assert!(
-            !settings
-                .post_exit_adaptation_history
-                .iter()
-                .any(|item| item["event_id"] == post_exit_event_id),
-            "one sample before the horizon must not produce a Learning observation"
-        );
         assert!(
             !settings
                 .exit_timing_feedback_outbox
                 .iter()
-                .any(|item| item["event_id"] == post_exit_event_id),
-            "a partial post-exit path remains ineligible for Learning handoff"
+                .any(|item| { item["event_id"] == post_exit_event_id })
         );
-        tracker
-    };
-    let post_exit_samples = sampled_tracker["price_path"]
-        .as_array()
-        .expect("post-exit worker persists the executable sample");
-    assert_eq!(post_exit_samples.len(), 1);
-    let post_exit_sample = &post_exit_samples[0];
-    assert!(
-        post_exit_sample["timestamp"]
-            .as_u64()
-            .is_some_and(|timestamp| timestamp > tracker_exit_at_ms)
-    );
+    }
+    collect_due_post_exit_observations_with_clock(&state, || tracker_observe_at_ms)
+        .await
+        .expect("due post-exit lifecycle queues path-free candle-learning feedback");
+    let durable_settings = state.settings.lock().await.clone();
+    assert!(durable_settings.post_exit_observations.iter().all(|item| {
+        item.get("price_path").is_none() && item.get("quote_path_evidence").is_none()
+    }));
+    let feedback = durable_settings
+        .exit_timing_feedback_outbox
+        .iter()
+        .find(|item| item["event_id"] == post_exit_event_id)
+        .expect("the closed trade's learning event is durable");
+    let learning_event = durable_settings
+        .post_exit_adaptation_history
+        .iter()
+        .find(|item| item["event_id"] == post_exit_event_id)
+        .expect("full path-free learning event accompanies the delivery receipt");
+    assert_eq!(learning_event["trade_id"], post_exit_tracker["trade_id"]);
     assert_eq!(
-        post_exit_sample["timestamp"],
-        post_exit_sample["source_updated_at_ms"]
-    );
-    assert_eq!(
-        post_exit_sample["epoch"],
-        sampled_tracker["pre_exit_price_path_evidence"]["active_path_epoch"]
-    );
-    assert_eq!(
-        post_exit_sample["quote_source_system"],
-        sampled_mark["source_system"]
-    );
-    assert_eq!(
-        post_exit_sample["quote_source_epoch"],
-        sampled_mark["source_epoch"]
-    );
-    assert!(
-        post_exit_sample["quote_source_cursor"]
-            .as_u64()
-            .is_some_and(|cursor| cursor > 0)
-    );
-    assert!(
-        post_exit_sample["quote_source_record_id"]
-            .as_str()
-            .is_some_and(|record_id| !record_id.trim().is_empty())
-    );
-    assert_eq!(
-        sampled_tracker["canonical_lifecycle_identity"]["trade_id"],
+        learning_event["canonical_lifecycle_identity"]["trade_id"],
         identity.trade_id
     );
-    assert_ne!(sampled_tracker["path_restart_interrupted"], true);
-    assert_eq!(sampled_tracker["last_collection_status"], "sampled");
+    assert_ne!(learning_event["lineage_status"], "complete");
     assert_eq!(
-        responder
-            .learning_routes
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-            .len(),
-        learning_route_count_before_post_exit_sample,
-        "the worker must not synthesize or publish a Learning record from one incomplete sample"
+        learning_event["exit_return_percent"],
+        post_exit_tracker["exit_return_percent"]
     );
-    let durable_sampled_settings = state.settings.lock().await.clone();
-    persist_durable_settings_snapshot(&sqlite_path, &durable_sampled_settings)
-        .expect("one sourced post-exit sample persists to the isolated AutoTrader database");
+    assert_eq!(learning_event["horizon_ms"], 60 * 60 * 1_000);
+    assert!(learning_event.get("post_exit_return_percent").is_none());
+    assert!(learning_event.get("price_path").is_none());
+
+    persist_durable_settings_snapshot(&sqlite_path, &durable_settings)
+        .expect("path-free exit-learning outbox persists to isolated AutoTrader database");
     let restarted_auto_trader = read_settings_database(&sqlite_path)
         .unwrap()
-        .expect("the durable AutoTrader snapshot retains the sampled post-exit tracker");
+        .expect("durable AutoTrader snapshot supports restart recovery");
     assert!(
         restarted_auto_trader
-            .test_only_structure_policy_token
-            .is_none()
+            .exit_timing_feedback_outbox
+            .iter()
+            .any(|item| item["event_id"] == post_exit_event_id)
     );
     assert!(
         restarted_auto_trader
-            .test_only_synthetic_walk_forward_token
-            .is_none()
-    );
-    assert!(
-        super::walk_forward_evidence_by_regime_for_profile(
-            &restarted_auto_trader,
-            &trailing_profile_id,
-            1
-        )
-        .is_empty(),
-        "a restart must not regain the skipped synthetic-evidence capability"
+            .post_exit_observations
+            .iter()
+            .all(|item| {
+                item.get("price_path").is_none() && item.get("quote_path_evidence").is_none()
+            })
     );
     assert_eq!(
         restarted_auto_trader
-            .learned_structure_policies
-            .get(&test_policy_key),
-        Some(&structure_policy),
-        "the test-only policy data survives, but its in-memory authorization capability does not"
-    );
-    assert!(
-        super::apply_structure_policies(vec![structure_policy.clone()], current_time_ms())
-            .is_empty(),
-        "a restored test-only certificate cannot enter operational policy state"
-    );
-    let restarted_identity = restarted_auto_trader
-        .canonical_lifecycle_links
-        .get(&decision_id)
-        .expect("selected structural policy identity survives the AutoTrader restart");
-    assert_eq!(
-        restarted_identity.structure_policy_reference,
-        Some(expected_structure_reference.clone())
-    );
-    let restarted_tracker = restarted_auto_trader
-        .post_exit_observations
-        .iter()
-        .find(|observation| observation["event_id"] == post_exit_event_id)
-        .expect("post-exit tracker survives the AutoTrader settings restart");
-    assert_eq!(restarted_tracker["trade_id"], identity.trade_id);
-    assert_eq!(restarted_tracker["path_restart_interrupted"], true);
-    assert_eq!(restarted_tracker["reason"], "trailing-stop");
-    assert_eq!(restarted_tracker["price_path"].as_array().unwrap().len(), 1);
-    assert_eq!(
-        restarted_tracker["price_path"][0]["timestamp"], post_exit_sample["timestamp"],
-        "settings restart retains the exact post-exit market event"
-    );
-    assert_eq!(
-        restarted_tracker["price_path"][0]["quote_source_record_id"],
-        post_exit_sample["quote_source_record_id"]
-    );
-    assert_eq!(
-        restarted_tracker["price_path"][0]["quote_source_cursor"],
-        post_exit_sample["quote_source_cursor"]
-    );
-    assert_eq!(
-        restarted_tracker["observe_at_ms"], tracker_observe_at_ms,
-        "restart preserves the original observation horizon instead of restarting the clock"
+            .canonical_lifecycle_links
+            .get(&decision_id)
+            .expect("source identity survives AutoTrader restart")
+            .trade_id,
+        identity.trade_id
     );
 
     let closed_excursion_summary = {
         let database_path = settings_database_path(&sqlite_path);
-        persist_durable_settings_snapshot(&database_path, &durable_sampled_settings)
+        persist_durable_settings_snapshot(&database_path, &durable_settings)
             .expect("the production settings database path persists the closed excursion summary");
         read_closed_trade_excursion_summaries(&database_path, &[identity.trade_id.clone()])
             .expect("closed trade excursion summaries read from the exact AutoTrader SQLite store")
@@ -11822,24 +11324,22 @@ async fn rectangle_entry_exit_persists_in_real_position_management_ledger_across
     attach_closed_excursion_summaries(
         &mut closed_activity_row,
         &closed_excursion_summary,
-        &BTreeMap::from([(identity.trade_id.clone(), 1_u64)]),
+        &BTreeMap::new(),
     );
     assert!(closed_activity_row[0]["lifetimeExcursionEvidence"].is_object());
-    assert!(
-        closed_activity_row[0]["grossMfePercent"].is_number(),
-        "persisted trade excursion summary: {closed_excursion_summary:#?}"
-    );
-    assert!(
-        closed_activity_row[0]["grossMaePercent"].is_number(),
-        "persisted trade excursion summary: {closed_excursion_summary:#?}"
+    assert!(closed_activity_row[0]["grossMfePercent"].is_null());
+    assert!(closed_activity_row[0]["grossMaePercent"].is_null());
+    assert_eq!(
+        closed_activity_row[0]["lifetimeExcursionEvidence"]["complete"],
+        false
     );
     assert_eq!(
         closed_activity_row[0]["extendedObservation"]["status"],
-        "collecting"
+        "unavailable"
     );
     assert_eq!(
-        closed_activity_row[0]["extendedObservation"]["sampleCount"], 1,
-        "the Closed Positions projection reads the actual persisted post-exit source sample"
+        closed_activity_row[0]["extendedObservation"]["sampleCount"], 0,
+        "retired post-exit quote paths are not reconstructed"
     );
 
     let trades_response = crate::service_rpc::position_request("GET", "/positions/trades", None)
@@ -12727,661 +12227,4 @@ async fn lost_pm_ack_replays_durable_entry_once_after_autotrader_settings_restar
     let _ = std::fs::remove_file(&learning_db_path);
     let _ = std::fs::remove_file(learning_db_path.with_extension("sqlite-wal"));
     let _ = std::fs::remove_file(learning_db_path.with_extension("sqlite-shm"));
-}
-
-#[tokio::test]
-async fn executable_path_restart_and_learning_gate_exclude_interrupted_trade_evidence() {
-    // All prices and fills below are deterministic isolated fixtures. They
-    // exercise producer and consumer contracts; they are not historical or
-    // empirical trading evidence.
-    let learning_db_path = unique_path("executable-path-learning").with_extension("sqlite");
-    let learning_router = learning::router(learning_db_path.clone()).unwrap();
-    let symbol = "BTC-USDT";
-    let strategy_name = "live-momentum";
-    let mut specs = Strategy::LiveMomentum
-        .parameter_specs()
-        .into_iter()
-        .map(|spec| strategy::ParameterSpec {
-            key: spec.key.as_str().to_owned(),
-            label: spec.label.to_owned(),
-            default: spec.default,
-            min: spec.min,
-            max: spec.max,
-            step: spec.step,
-            unit: spec.unit.to_owned(),
-            learning_direction: spec.learning_direction,
-        })
-        .collect::<Vec<_>>();
-    let mut parameters = specs
-        .iter()
-        .map(|spec| (spec.key.clone(), spec.default))
-        .collect::<BTreeMap<_, _>>();
-    for (key, value) in [
-        ("stop_loss_percent", 0.50),
-        ("take_profit_percent", 0.80),
-        ("profit_protection_activation_percent", 0.30),
-        ("profit_protection_giveback_percent", 0.15),
-        ("profit_protection_minimum_lock_percent", 0.05),
-        ("trailing_activation_percent", 0.30),
-        ("trailing_distance_percent", 0.10),
-        ("breakeven_activation_percent", 0.25),
-    ] {
-        if let Some(spec) = specs.iter().find(|spec| spec.key == key) {
-            assert!(
-                (spec.min..=spec.max).contains(&value),
-                "fixture {key} is in bounds"
-            );
-            parameters.insert(key.to_owned(), value);
-        }
-    }
-    let profile_id = strategy::profile_id(symbol, strategy_name, &parameters);
-    let profile_registration = strategy::StrategyProfileRegistration {
-        profile: strategy::StrategyProfile {
-            profile_id: profile_id.clone(),
-            version: 1,
-            symbol: symbol.to_owned(),
-            strategy: strategy_name.to_owned(),
-            parameters: parameters.clone(),
-            learning_samples: 0,
-            positive_samples: 0,
-            realized_pnl: 0.0,
-        },
-        specs: std::mem::take(&mut specs),
-    };
-    let (status, _) = learning_json_request(
-        &learning_router,
-        "POST",
-        "/profiles",
-        Some(serde_json::to_value(profile_registration).unwrap()),
-    )
-    .await;
-    assert_eq!(status, 202, "Learning accepts the exact fixture profile");
-
-    let observed_at_ms = current_time_ms();
-    let horizon_ms = 30 * 60 * 1_000;
-    let exit_timestamp_ms = observed_at_ms.saturating_sub(horizon_ms);
-    let entry_timestamp_ms = exit_timestamp_ms.saturating_sub(4_000);
-    let path_epoch = "auto-trader-position-path:v1:fixture:trade-1";
-    let entry_fill_id = "pm-fill:v1:fixture-entry:1";
-    let exit_fill_id = "pm-fill:v1:fixture-exit:1";
-    let fee_schedule = serde_json::json!({
-        "schema_version":"paper_exchange_financial_evidence:v1",
-        "event_type":"fee_schedule",
-        "event_id":"paper-fee-schedule:fixture-fee-schedule:v1:BTC-USDT",
-        "source_system":"paper_exchange_simulator_configuration",
-        "source_epoch":"fixture-paper-epoch",
-        "source_cursor":500,
-        "source_record_id":"configured-fee-schedule:fixture-fee-schedule:v1:BTC-USDT",
-        "source_timestamp_utc_ms":entry_timestamp_ms,
-        "fee_schedule_id":"fixture-fee-schedule",
-        "fee_schedule_version":"v1",
-        "symbol":symbol,
-        "effective_from_utc_ms":entry_timestamp_ms,
-        "effective_to_utc_ms":null,
-        "maker_rate":0.0008,
-        "taker_rate":0.0001
-    });
-    let identity = CanonicalLifecycleIdentity {
-        schema_version: 1,
-        opportunity_id: "fixture-opportunity-1".into(),
-        episode_id: "fixture-episode-1".into(),
-        trade_id: "fixture-trade-1".into(),
-        profile_id: Some(profile_id.clone()),
-        profile_hash: Some("fixture-profile-hash-v1".into()),
-        profile_version: Some(1),
-        execution_mode: "paper".into(),
-        entry_policy: "exploratory".into(),
-        structure_attribution: None,
-        structure_policy_reference: None,
-        source: "auto_trader_entry_reservation".into(),
-    };
-    let strategy_decision = serde_json::json!({
-        "learning_profile_id": profile_id.clone(),
-        "learning_profile_version": 1,
-        "strategy_parameters": parameters,
-    });
-    let price_path = [100.10, 99.50, 100.60, 100.20]
-        .into_iter()
-        .enumerate()
-        .map(|(index, bid)| {
-            let sequence = index as u64 + 1;
-            let timestamp = entry_timestamp_ms + sequence * 1_000;
-            TradePriceSample {
-                timestamp,
-                bid,
-                ask: bid + 0.02,
-                sequence,
-                epoch: Some(path_epoch.to_owned()),
-                source_updated_at_ms: Some(timestamp.saturating_sub(10)),
-                freshness_contract_version: Some(1),
-                freshness_max_age_ms: Some(1_000),
-                source_fresh: Some(true),
-                quote_source_system: Some("paper_exchange.market_data_cache".into()),
-                quote_source_epoch: Some("fixture-market-epoch".into()),
-                quote_source_cursor: Some(timestamp),
-                quote_source_record_id: Some(format!("fixture-book-{timestamp}")),
-                fee_schedule_reference: Some(serde_json::json!({
-                    "status":"matched",
-                    "quote_timestamp_ms":timestamp,
-                    "symbol":symbol,
-                    "fee_schedule_id":"fixture-fee-schedule",
-                    "fee_schedule_version":"v1",
-                    "exit_order_class":"taker",
-                    "applied_rate":0.0001,
-                    "fee_currency":"USDT",
-                    "fee_currency_conversion":null,
-                    "schedule_event":fee_schedule.clone()
-                })),
-                quote_currency_fx: None,
-                signed_quantity: Some(1.0),
-                average_entry_price: Some(100.0),
-                remaining_entry_fees: Some(0.01),
-                realized_pnl_before_close: Some(0.0),
-                initial_entry_notional: Some(100.0),
-            }
-        })
-        .collect::<Vec<_>>();
-    let initial_risk = InitialRiskReference {
-        schema_version: 1,
-        quote_currency: Some("USDT".into()),
-        stop_loss_percent: Some(0.50),
-        quote_amount: Some(0.50),
-        fill_ids: vec![entry_fill_id.into()],
-        status: "complete".into(),
-    };
-    let position = TraderPosition {
-        quantity: 1.0,
-        average_entry_price: 100.0,
-        entry_fees: 0.01,
-        initial_entry_notional: 100.0,
-        total_fees_paid: 0.01,
-        total_entry_fees_paid: 0.01,
-        entry_fill_ids: vec![entry_fill_id.into()],
-        entry_fill_links: vec![PositionEntryFillLink {
-            fill_id: entry_fill_id.into(),
-            client_order_id: "fixture-entry-order-1".into(),
-            symbol: symbol.into(),
-            side: "buy".into(),
-            quantity: 1.0,
-            execution_price: 100.0,
-            timestamp_ms: Some(entry_timestamp_ms),
-            fee_known: true,
-            fee_amount: Some(-0.01),
-            fee_currency: Some("USDT".into()),
-            paper_exchange_fee_amount: Some(-0.01),
-            paper_exchange_source_complete: Some(true),
-            paper_exchange_fee_currency: Some("USDT".into()),
-            paper_exchange_fee_schedule_id: Some("fixture-fee-schedule".into()),
-            paper_exchange_fee_schedule_version: Some("v1".into()),
-            paper_exchange_fee_order_class: Some("taker".into()),
-            paper_exchange_fee_schedule_evidence: Some(fee_schedule.clone()),
-            ..PositionEntryFillLink::default()
-        }],
-        entry_fee_currencies: vec!["USDT".into()],
-        entry_fill_costs_complete: true,
-        initial_risk_reference: Some(initial_risk),
-        entry_context: "BTC:live-momentum:long".into(),
-        entry_decision_id: Some("fixture-entry-decision-1".into()),
-        trade_id: Some(identity.trade_id.clone()),
-        lifecycle_identity: Some(identity.clone()),
-        strategy: Some(strategy_name.into()),
-        strategy_decision: Some(strategy_decision),
-        stop_loss_percent: Some(0.50),
-        take_profit_percent: Some(0.80),
-        exit_parameter_provenance: Some(serde_json::json!({
-            "profile_id":profile_id.clone(),
-            "profile_version":1,
-            "source":"validated_exit_policy",
-            "stop_loss":{"selected_percent":0.50},
-            "take_profit":{"selected_percent":0.80}
-        })),
-        price_path: price_path.clone(),
-        price_path_epoch: Some(path_epoch.into()),
-        price_path_total_samples: price_path.len() as u64,
-        entry_timestamp_ms,
-        ..TraderPosition::default()
-    };
-    let mut settings = Settings::default();
-    settings
-        .strategy_positions
-        .entry(symbol.into())
-        .or_default()
-        .insert(strategy_name.into(), position.clone());
-    let snapshot_path = unique_path("executable-path-restart");
-    persist_durable_settings_snapshot(&snapshot_path, &settings).unwrap();
-    let restored = read_settings_database(&snapshot_path)
-        .unwrap()
-        .expect("durable open position snapshot restores");
-    let restored_position = restored.strategy_positions[symbol][strategy_name].clone();
-    assert_eq!(restored_position.price_path.len(), price_path.len());
-    assert_eq!(
-        restored_position.price_path_total_samples,
-        price_path.len() as u64
-    );
-    assert!(restored_position.price_path_restart_interrupted);
-    assert_ne!(
-        restored_position.price_path_epoch.as_deref(),
-        Some(path_epoch)
-    );
-
-    let exit_response = serde_json::json!({
-        "filled_quantity":1.0,
-        "estimated_fee":0.01002,
-        "fee_complete":true,
-        "fill_evidence":[{
-            "id":"fixture-pm-exit-row-1",
-            "fill_id":exit_fill_id,
-            "parent_order_id":"fixture-exit-order-1",
-            "client_order_id":"fixture-exit-order-1",
-            "symbol":symbol,
-            "side":"sell",
-            "quantity":1.0,
-            "execution_price":100.20,
-            "fee":-0.01002,
-            "fee_known":true,
-            "fee_currency":"USDT",
-            "paper_exchange_fee_amount":-0.01002,
-            "paper_exchange_fee_currency":"USDT",
-            "paper_exchange_fee_schedule_id":"fixture-fee-schedule",
-            "paper_exchange_fee_schedule_version":"v1",
-            "paper_exchange_fee_order_class":"taker",
-            "paper_exchange_fee_schedule_evidence":fee_schedule
-        }]
-    });
-    let build_audit = |position: &TraderPosition| {
-        position_exit_audit_payload(
-            position.entry_decision_id.as_deref().unwrap_or_default(),
-            exit_timestamp_ms,
-            exit_timestamp_ms.saturating_sub(100),
-            symbol,
-            "take-profit",
-            "sell",
-            "Ioc",
-            &exit_response,
-            Some("fixture-exit-order-1"),
-            position.lifecycle_identity.as_ref(),
-            position,
-            1.0,
-            1.0,
-            Some(100.20),
-            0.01002,
-            0.17998,
-            100.0,
-            0.0017998,
-            100.20,
-            100.22,
-            1.0,
-            0.50,
-            0.80,
-            &serde_json::json!({"fixture":"deterministic-executable-path"}),
-        )
-    };
-    let complete_audit = build_audit(&position);
-    assert_eq!(complete_audit["lineage_status"], "complete");
-    assert_eq!(
-        complete_audit["entry_context"]["entry_fill_links"][0]["fee_amount"], -0.01,
-        "entry fee retains the authoritative signed PM debit"
-    );
-    assert_eq!(
-        complete_audit["entry_context"]["entry_fill_links"][0]["paper_exchange_fee_amount"],
-        -0.01
-    );
-    assert_eq!(
-        complete_audit["entry_context"]["entry_fill_links"][0]["paper_exchange_source_complete"],
-        true
-    );
-    assert_eq!(complete_audit["price_path_evidence"]["complete"], true);
-    assert_eq!(
-        complete_audit["price_path_evidence"]["identity_complete"],
-        true
-    );
-    assert_eq!(
-        complete_audit["price_path_evidence"]["policy_evaluation_eligible"],
-        true
-    );
-    assert!(
-        (complete_audit["price_path_evidence"]["gross_executable_mfe_percent"]
-            .as_f64()
-            .unwrap()
-            - 0.60)
-            .abs()
-            < 1e-9
-    );
-    assert!(
-        (complete_audit["price_path_evidence"]["gross_executable_mae_percent"]
-            .as_f64()
-            .unwrap()
-            + 0.50)
-            .abs()
-            < 1e-9
-    );
-    assert_eq!(
-        complete_audit["price_path_evidence"]["net_excursion_status"],
-        "complete_for_source_costed_samples"
-    );
-    assert_eq!(
-        complete_audit["price_path_evidence"]["net_excursion_complete"],
-        true
-    );
-    assert!(
-        complete_audit["price_path_evidence"]["net_executable_mfe_percent"]
-            .as_f64()
-            .is_some()
-    );
-    assert!(
-        complete_audit["price_path_evidence"]["net_executable_mae_percent"]
-            .as_f64()
-            .is_some()
-    );
-    assert_eq!(complete_audit["realized_r_evidence"]["status"], "complete");
-    assert!(
-        (complete_audit["realized_r_evidence"]["net_realized_r_multiple"]
-            .as_f64()
-            .unwrap()
-            - 0.35996)
-            .abs()
-            < 1e-9
-    );
-
-    let mut interrupted_position = restored_position.clone();
-    let mut interrupted_identity = identity.clone();
-    interrupted_identity.opportunity_id = "fixture-opportunity-2".into();
-    interrupted_identity.episode_id = "fixture-episode-2".into();
-    interrupted_identity.trade_id = "fixture-trade-2".into();
-    interrupted_position.trade_id = Some(interrupted_identity.trade_id.clone());
-    interrupted_position.lifecycle_identity = Some(interrupted_identity);
-    interrupted_position.entry_decision_id = Some("fixture-entry-decision-2".into());
-    let interrupted_audit = build_audit(&interrupted_position);
-    assert_eq!(
-        interrupted_audit["price_path_evidence"]["continuity_complete"],
-        false
-    );
-    assert_eq!(interrupted_audit["price_path_evidence"]["complete"], false);
-    assert_eq!(
-        interrupted_audit["price_path_evidence"]["policy_evaluation_eligible"],
-        false
-    );
-    assert!(
-        interrupted_audit["price_path_evidence"]["missing_coverage"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|reason| reason == "price_path_restart_interrupted")
-    );
-
-    let mut pending_settings = Settings::default();
-    let _ = queue_post_exit_observation(&mut pending_settings, &complete_audit, 1_000);
-    let pending = pending_settings
-        .post_exit_observations
-        .first()
-        .expect("closed trade creates a post-exit evidence request");
-    assert_eq!(pending["pre_exit_price_path"].as_array().unwrap().len(), 4);
-    assert_eq!(pending["pre_exit_price_path_evidence"]["complete"], true);
-    assert_eq!(pending["realized_r_evidence"]["status"], "complete");
-    assert_eq!(pending["entry_context"]["entry_fill_costs_complete"], true);
-
-    let make_learning_observation = |audit: &serde_json::Value,
-                                     _event_id: &str,
-                                     pre_exit_complete: bool| {
-        let fee_reference = |timestamp_ms| {
-            serde_json::json!({
-                "status":"matched",
-                "quote_timestamp_ms":timestamp_ms,
-                "symbol":symbol,
-                "fee_schedule_id":"fixture-fee-schedule",
-                "fee_schedule_version":"v1",
-                "exit_order_class":"taker",
-                "applied_rate":0.0001,
-                "fee_currency":"USDT",
-                "fee_currency_conversion":null,
-                "schedule_event":fee_schedule
-            })
-        };
-        let post_exit_path = (0..=15)
-            .map(|minute| {
-                let timestamp = exit_timestamp_ms + minute * 120_000;
-                let bid = 100.20 + minute as f64 * 0.001;
-                let mut quote = serde_json::json!({
-                    "timestamp":timestamp,
-                    "bid":bid,
-                    "ask":bid + 0.02,
-                    "sequence":5 + minute,
-                    "epoch":path_epoch,
-                    "source_updated_at_ms":timestamp.saturating_sub(10),
-                    "source_fresh":true,
-                    "freshness_contract_version":1,
-                    "freshness_max_age_ms":5_000,
-                    "quote_source_system":"paper_exchange.market_data_cache",
-                    "quote_source_epoch":"fixture-market-epoch",
-                    "quote_source_cursor":timestamp,
-                    "quote_source_record_id":format!("fixture-book-{timestamp}")
-                });
-                if minute == 0 {
-                    quote = audit["price_path"]
-                        .as_array()
-                        .unwrap()
-                        .last()
-                        .unwrap()
-                        .clone();
-                }
-                quote["fee_schedule_reference"] =
-                    fee_reference(quote["timestamp"].as_u64().unwrap());
-                quote
-            })
-            .collect::<Vec<_>>();
-        let pre_exit_path = audit["price_path"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .cloned()
-            .map(|mut quote| {
-                quote["fee_schedule_reference"] =
-                    fee_reference(quote["timestamp"].as_u64().unwrap());
-                quote
-            })
-            .collect::<Vec<_>>();
-        let mut all_quotes_by_timestamp = BTreeMap::new();
-        for quote in pre_exit_path.iter().chain(post_exit_path.iter()) {
-            let mut quote = quote.clone();
-            quote["fee_schedule_reference"] = fee_reference(quote["timestamp"].as_u64().unwrap());
-            all_quotes_by_timestamp.insert(quote["timestamp"].as_u64().unwrap(), quote);
-        }
-        let all_quotes = all_quotes_by_timestamp.into_values().collect::<Vec<_>>();
-        let fee_attribution = counterfactual_exit_fee_attribution(
-            symbol,
-            exit_timestamp_ms,
-            &audit["entry_context"]["entry_fill_links"],
-            &audit["exit_fill_evidence"],
-            &all_quotes,
-        );
-        assert!(
-            fee_attribution.is_some(),
-            "deterministic lifecycle fixture provides matched quote and fill fee schedules"
-        );
-        let mut pre_exit_evidence = audit["price_path_evidence"].clone();
-        if !pre_exit_complete {
-            pre_exit_evidence["complete"] = serde_json::json!(false);
-        }
-        serde_json::json!({
-            "event_id":format!("exit-timing:{}", audit["trade_id"].as_str().unwrap()),
-            "decision_id":audit["decision_id"],
-            "trade_id":audit["trade_id"],
-            "canonical_lifecycle_identity":audit["canonical_lifecycle_identity"],
-            "canonical_identity_status":audit["canonical_identity_status"],
-            "symbol":symbol,
-            "strategy":strategy_name,
-            "reason":"take-profit",
-            "side":"sell",
-            "direction":1.0,
-            "exit_timestamp_ms":exit_timestamp_ms,
-            "observed_at_ms":observed_at_ms,
-            "horizon_ms":horizon_ms,
-            "entry_context":audit["entry_context"],
-            "strategy_decision":audit["entry_context"]["strategy_decision"],
-            "exit_parameter_provenance":audit["exit_parameter_provenance"],
-            "effective_stop_loss_percent":audit["effective_stop_loss_percent"],
-            "effective_take_profit_percent":audit["effective_take_profit_percent"],
-            "counterfactual_exit_fee_rate":0.0001,
-            "exit_return_percent":audit["net_return_percent"],
-            "post_exit_return_percent":0.10,
-            "missed_return_percent":0.10,
-            "pre_exit_price_path":pre_exit_path,
-            "pre_exit_price_path_evidence":pre_exit_evidence,
-            "counterfactual_exit_fee_attribution":fee_attribution,
-            "exit_fill_evidence":audit["exit_fill_evidence"],
-            "realized_r_evidence":audit["realized_r_evidence"],
-            "independent_reconciliation":{"status":"pending","source":null,"evidence_epoch_id":null},
-            "price_path":post_exit_path,
-            "price_path_evidence":{"schema_version":1,"complete":true,"sample_count":16,"fresh_sample_count":16,"fee_adjusted":false}
-        })
-    };
-    // The fixture responder presents these deterministic source rows through
-    // the same paged AutoTrader contract used by Learning capture and refetch.
-    let complete_learning_observation =
-        make_learning_observation(&complete_audit, "fixture-exit-timing-complete", true);
-    assert_eq!(
-        complete_learning_observation["entry_context"]["entry_fill_links"][0]["fee_amount"],
-        -0.01
-    );
-    assert_eq!(
-        complete_learning_observation["entry_context"]["entry_fill_links"][0]["paper_exchange_source_complete"],
-        true
-    );
-    let interrupted_learning_observation = make_learning_observation(
-        &interrupted_audit,
-        "fixture-exit-timing-restart-interrupted",
-        false,
-    );
-    let path_fixture = |observation: &serde_json::Value, pre_exit_complete| {
-        let trade_id = observation["trade_id"].as_str().unwrap().to_owned();
-        let event_id = observation["event_id"].as_str().unwrap().to_owned();
-        let decision_id = observation["decision_id"].as_str().unwrap().to_owned();
-        let path_epoch = observation["pre_exit_price_path_evidence"]["active_path_epoch"]
-            .as_str()
-            .unwrap()
-            .to_owned();
-        let sample_epoch = path_epoch.clone();
-        let normalize = |path: &serde_json::Value| {
-            path.as_array()
-                .unwrap()
-                .iter()
-                .cloned()
-                .map(|mut sample| {
-                    sample["epoch"] = serde_json::json!(sample_epoch);
-                    sample
-                })
-                .collect::<Vec<_>>()
-        };
-        DurablePathFixture {
-            trade_id,
-            event_id,
-            decision_id,
-            path_epoch,
-            pre_exit_complete,
-            pre_exit_samples: normalize(&observation["pre_exit_price_path"]),
-            post_exit_samples: normalize(&observation["price_path"]),
-        }
-    };
-    let complete_fixture = path_fixture(&complete_learning_observation, true);
-    let interrupted_fixture = path_fixture(&interrupted_learning_observation, false);
-    let delivered_observations = [
-        compact_exit_timing_feedback_for_delivery(&complete_learning_observation).unwrap(),
-        compact_exit_timing_feedback_for_delivery(&interrupted_learning_observation).unwrap(),
-    ];
-    let path_responder = DurablePathPageResponder {
-        fixtures: Arc::new(BTreeMap::from([
-            (complete_fixture.trade_id.clone(), complete_fixture),
-            (interrupted_fixture.trade_id.clone(), interrupted_fixture),
-        ])),
-        ..DurablePathPageResponder::default()
-    };
-    let _environment = super::service_endpoint_environment_lock();
-    crate::service_rpc::clear_rpc_client_pool_for_tests();
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
-    drop(listener);
-    let endpoint = format!("ws://{address}");
-    let service = path_responder.clone();
-    let server = tokio::spawn(async move {
-        RSocketFactory::receive()
-            .transport(WebsocketServerTransport::from(address.to_string()))
-            .acceptor(Box::new(move |_, _| Ok(Box::new(service.clone()))))
-            .serve()
-            .await
-            .expect("durable path fixture RSocket must run");
-    });
-    tokio::time::sleep(Duration::from_millis(20)).await;
-    let _restore_auto_trader =
-        AutoTraderEndpointRestore(std::env::var_os("AUTO_TRADER_RSOCKET_URL"));
-    unsafe {
-        std::env::set_var("AUTO_TRADER_RSOCKET_URL", &endpoint);
-    }
-    let mut accepted = 0;
-    for observation in delivered_observations {
-        let encoded_bytes = serde_json::to_vec(&observation).unwrap().len();
-        assert!(encoded_bytes <= 15 * 1024);
-        let (status, response) =
-            learning_json_request(&learning_router, "POST", "/exit-timing", Some(observation))
-                .await;
-        assert_eq!(
-            status, 200,
-            "Learning accepts durable evidence input ({encoded_bytes} bytes): {response}",
-        );
-        assert_eq!(response["accepted"], true);
-        accepted += 1;
-    }
-
-    let (status, snapshot) =
-        learning_json_request(&learning_router, "GET", "/decision-snapshot", None).await;
-    assert_eq!(status, 200);
-    let assessment = snapshot["exit_policy_assessments"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|assessment| {
-            assessment["symbol"] == symbol
-                && assessment["strategy"] == strategy_name
-                && assessment["profile_id"] == profile_id
-                && assessment["profile_version"] == 1
-        })
-        .expect("Learning reports the exact profile's candle eligibility");
-    let path_responses = path_responder
-        .responses
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .clone();
-    assert!(path_responses.is_empty(), "Learning must not fetch quote paths");
-    assert_eq!(accepted, 2, "both raw observations were durably accepted");
-    assert_eq!(
-        assessment["sample_count"], 0,
-        "quote-path-only observations cannot enter the candle optimizer; assessment={assessment}"
-    );
-    assert_eq!(assessment["status"], "insufficient_evidence");
-    assert!(
-        assessment["metrics"]["promotion_blockers"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|blocker| blocker == "insufficient_complete_candle_observations")
-    );
-    assert!(
-        snapshot["exit_protection_policies"]
-            .as_array()
-            .unwrap()
-            .is_empty()
-    );
-
-    let requests = path_responder
-        .requests
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
-    assert!(requests.is_empty(), "Learning must operate without AutoTrader path access");
-
-    let _ = std::fs::remove_file(&snapshot_path);
-    let _ = std::fs::remove_file(snapshot_path.with_extension("sqlite-wal"));
-    let _ = std::fs::remove_file(snapshot_path.with_extension("sqlite-shm"));
-    let _ = std::fs::remove_file(&learning_db_path);
-    let _ = std::fs::remove_file(learning_db_path.with_extension("sqlite-wal"));
-    let _ = std::fs::remove_file(learning_db_path.with_extension("sqlite-shm"));
-    server.abort();
 }

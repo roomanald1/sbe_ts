@@ -180,11 +180,7 @@ pub struct StructureScoutArmEvidence {
     pub target_anchor: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_price: Option<f64>,
-    pub source_quote_path_digest: Option<String>,
-    pub quote_fx_path_digest: Option<String>,
     pub modeled_cost_status: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub counterfactual_path: Option<StructureScoutCounterfactualPath>,
     pub blockers: Vec<String>,
 }
 
@@ -225,7 +221,10 @@ impl ExecutableAlternativeEvidence {
     /// Trust the payload for certification only when every required slot has
     /// source-backed evidence. Synthetic fixtures are always rejected.
     pub fn is_certification_eligible(&self) -> bool {
-        self.certification_eligible && !self.synthetic && self.is_source_lineage_complete()
+        self.certification_eligible
+            && !self.synthetic
+            && self.is_source_lineage_complete()
+            && self.is_executable_price_certifiable()
     }
 
     /// Validate source shape independently of whether evidence came from a
@@ -238,7 +237,6 @@ impl ExecutableAlternativeEvidence {
             && self.disposition == ExecutableEvidenceDisposition::Complete
             && bounded_identity(&self.symbol)
             && bounded_identity(&self.opportunity_cluster_id)
-            && self.quote_path_evidence["symbol"].as_str() == Some(self.symbol.as_str())
             && bounded_identity(&self.comparison_id)
             && bounded_identity(&self.arm_id)
             && matches!(
@@ -248,32 +246,6 @@ impl ExecutableAlternativeEvidence {
             && self.signal_timestamp_ms <= self.evaluated_timestamp_ms
             && self.signal_timestamp_ms <= self.decision_timestamp_ms
             && self.decision_timestamp_ms <= self.evaluated_timestamp_ms
-            && self
-                .entry_quote
-                .as_ref()
-                .is_some_and(ExecutableEvidenceQuote::is_valid)
-            && self
-                .exit_quote
-                .as_ref()
-                .is_some_and(ExecutableEvidenceQuote::is_valid)
-            && self
-                .entry_quote
-                .as_ref()
-                .zip(self.exit_quote.as_ref())
-                .is_some_and(|(entry, exit)| {
-                    entry.source_epoch == exit.source_epoch
-                        && entry.timestamp_ms <= exit.timestamp_ms
-                        && entry.timestamp_ms <= self.decision_timestamp_ms
-                        && self.decision_timestamp_ms <= exit.timestamp_ms
-                        && exit.timestamp_ms <= self.evaluated_timestamp_ms
-                })
-            && self
-                .entry_quote
-                .as_ref()
-                .zip(self.exit_quote.as_ref())
-                .is_some_and(|(entry, exit)| {
-                    executable_quote_path_is_valid(&self.quote_path_evidence, entry, exit)
-                })
             && [
                 &self.depth_evidence,
                 &self.modeled_fill_eligibility,
@@ -324,6 +296,33 @@ impl ExecutableAlternativeEvidence {
                 })
             && actual_execution_has_exit_path(self)
             && self.blockers.is_empty()
+    }
+
+    /// Price-path evidence is only needed to certify executable-price
+    /// reconstruction. Assignment identity, fills, costs and reconciliation
+    /// remain independently reviewable after historical paths are retired.
+    pub fn is_executable_price_certifiable(&self) -> bool {
+        self.quote_path_evidence["symbol"].as_str() == Some(self.symbol.as_str())
+            && self
+                .entry_quote
+                .as_ref()
+                .is_some_and(ExecutableEvidenceQuote::is_valid)
+            && self
+                .exit_quote
+                .as_ref()
+                .is_some_and(ExecutableEvidenceQuote::is_valid)
+            && self
+                .entry_quote
+                .as_ref()
+                .zip(self.exit_quote.as_ref())
+                .is_some_and(|(entry, exit)| {
+                    entry.source_epoch == exit.source_epoch
+                        && entry.timestamp_ms <= exit.timestamp_ms
+                        && entry.timestamp_ms <= self.decision_timestamp_ms
+                        && self.decision_timestamp_ms <= exit.timestamp_ms
+                        && exit.timestamp_ms <= self.evaluated_timestamp_ms
+                        && executable_quote_path_is_valid(&self.quote_path_evidence, entry, exit)
+                })
     }
 
     /// An abstention is a completed decision record, never an execution or a
@@ -671,32 +670,8 @@ pub enum ExecutableEvidenceSlotStatus {
     NotRequired,
 }
 
-/// Quote-trigger evidence projected from a Scout arm. It does not represent
-/// an executable order, fill, or realized return.
-#[derive(Clone, Debug, Deserialize, PartialEq, Serialize)]
-pub struct StructureScoutCounterfactualPath {
-    pub status: String,
-    pub observation_window_complete: bool,
-    pub fallback: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trigger_kind: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub executable_side: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trigger_timestamp_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub trigger_quote_price: Option<f64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub source_record_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub observation_end_timestamp_ms: Option<u64>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub reason: Option<String>,
-}
-
 impl StructureScoutArmEvidence {
     pub fn is_valid(&self) -> bool {
-        let bounded_text = |value: &str| !value.trim().is_empty() && value.len() <= 256;
         self.schema_version == 1
             && [
                 self.request_id.as_str(),
@@ -719,51 +694,6 @@ impl StructureScoutArmEvidence {
             && self
                 .target_price
                 .is_none_or(|value| value.is_finite() && value > 0.0)
-            && self
-                .source_quote_path_digest
-                .as_deref()
-                .is_none_or(is_sha256)
-            && self.quote_fx_path_digest.as_deref().is_none_or(is_sha256)
-            && self.counterfactual_path.as_ref().is_none_or(|path| {
-                let side_is_valid = path.executable_side.as_deref().is_none_or(|value| {
-                    matches!(
-                        value,
-                        "bid" | "ask" | "sell_bid_for_long" | "buy_ask_for_short"
-                    )
-                });
-                let trigger_is_valid = path.trigger_timestamp_ms.is_none_or(|trigger| {
-                    path.observation_end_timestamp_ms
-                        .is_none_or(|end| trigger <= end)
-                });
-                let trigger_fields_are_valid = path
-                    .trigger_kind
-                    .as_deref()
-                    .is_some_and(|value| matches!(value, "stop" | "target"))
-                    && side_is_valid
-                    && path.trigger_timestamp_ms.is_some()
-                    && path
-                        .trigger_quote_price
-                        .is_some_and(|value| value.is_finite() && value > 0.0)
-                    && path.source_record_id.as_deref().is_some_and(bounded_text)
-                    && path.observation_end_timestamp_ms.is_some()
-                    && trigger_is_valid;
-                matches!(path.fallback.as_str(), "unchanged_baseline" | "none")
-                    && path.reason.as_deref().is_none_or(bounded_text)
-                    && match path.status.as_str() {
-                        "triggered" => trigger_fields_are_valid,
-                        "no_trigger" => {
-                            side_is_valid
-                                && path.trigger_kind.is_none()
-                                && path.trigger_timestamp_ms.is_none()
-                                && path.trigger_quote_price.is_none()
-                                && path.source_record_id.is_none()
-                                && path.observation_end_timestamp_ms.is_some()
-                                && path.reason.as_deref().is_some_and(bounded_text)
-                        }
-                        "incomplete" | "stale" | "unavailable" => true,
-                        _ => false,
-                    }
-            })
             && self.blockers.len() <= 64
             && self
                 .blockers

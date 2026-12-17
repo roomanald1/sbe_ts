@@ -15,9 +15,8 @@ use insights::{
     daily_summary, latency,
     signals::{
         ExternalMarketFeatures, NewsAttribution, NewsHeadlineAttribution,
-        RestorableStructureCheckpoint, ScoutPathSample, SignalEngine, SignalEvaluation,
-        SignalSnapshot, SignalStore, SourceRecordIdentity, StoredSignalRecord,
-        StructureIdentityCheckpoint,
+        RestorableStructureCheckpoint, SignalEngine, SignalEvaluation, SignalSnapshot, SignalStore,
+        SourceRecordIdentity, StoredSignalRecord, StructureIdentityCheckpoint,
     },
 };
 use rsocket_rust::prelude::*;

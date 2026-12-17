@@ -314,22 +314,6 @@ impl SignalEngine {
                     features: pending.features,
                 };
 
-                let mut path_high = pending.base_price;
-                let mut path_high_timestamp = pending.timestamp;
-                let mut path_low = pending.base_price;
-                let mut path_low_timestamp = pending.timestamp;
-                for (sample_time, sample_price) in self.prices.iter().filter(|(sample_time, _)| {
-                    *sample_time >= pending.timestamp && *sample_time <= timestamp
-                }) {
-                    if *sample_price > path_high {
-                        path_high = *sample_price;
-                        path_high_timestamp = *sample_time;
-                    }
-                    if *sample_price < path_low {
-                        path_low = *sample_price;
-                        path_low_timestamp = *sample_time;
-                    }
-                }
                 let exit_quote = if is_scout {
                     scout_mark_quote
                 } else {
@@ -373,10 +357,12 @@ impl SignalEngine {
                     short_gross_percent,
                     long_net_percent,
                     short_net_percent,
-                    path_high,
-                    path_high_timestamp,
-                    path_low,
-                    path_low_timestamp,
+                    // Retained only to decode legacy kind-2 bincode rows.
+                    // New outcomes do not generate or retain price extrema.
+                    path_high: 0.0,
+                    path_high_timestamp: 0,
+                    path_low: 0.0,
+                    path_low_timestamp: 0,
                     long_time_to_positive_net_seconds: pending
                         .first_long_positive_net_timestamp
                         .map(|first| first.saturating_sub(pending.timestamp) / 1000),
@@ -384,49 +370,20 @@ impl SignalEngine {
                         .first_short_positive_net_timestamp
                         .map(|first| first.saturating_sub(pending.timestamp) / 1000),
                     scout_path_evidence: pending.sample_id.as_ref().map(|_| {
-                        let path = &pending.scout_path;
-                        let source_freshness_ms = path
-                            .last_source_timestamp
-                            .filter(|source_time| *source_time <= timestamp)
-                            .map(|source_time| timestamp.saturating_sub(source_time));
-                        let starts_near_signal = path.first_source_timestamp.is_some_and(|first| {
-                            first >= pending.timestamp
-                                && first.saturating_sub(pending.timestamp) <= MAX_BOOK_AGE_MS
-                        });
-                        let endpoint_near_horizon = !pending.scout_observation_only
-                            || path.last_source_timestamp.is_some_and(|last| {
-                                let target = pending
-                                    .timestamp
-                                    .saturating_add(pending.horizon_seconds.saturating_mul(1_000));
-                                last.abs_diff(target) <= MAX_BOOK_AGE_MS
-                            });
-                        let completeness_reason = if path.interrupted_by_process_restart {
-                            "process_restart_interrupted"
-                        } else if path.capture_failed {
-                            "durable_capture_failed"
-                        } else if path.truncated {
-                            "retained_path_truncated"
-                        } else if pending.entry_quote_timestamp.is_none() {
-                            "missing_entry_quote"
-                        } else if path.sample_count == 0 {
-                            "no_book_samples"
-                        } else if !path.source_timestamps_monotonic {
-                            "non_monotonic_source_timestamps"
-                        } else if path.maximum_gap_ms > MAX_BOOK_AGE_MS {
-                            "maximum_gap_exceeded"
-                        } else if !starts_near_signal {
-                            "coverage_starts_late"
-                        } else if source_freshness_ms.is_none_or(|age| age > MAX_BOOK_AGE_MS) {
-                            "stale_at_evaluation"
-                        } else if !endpoint_near_horizon {
-                            "horizon_endpoint_missing"
+                        let summary = &pending.scout_excursion;
+                        let completeness_reason = if summary.continuity_uncertain {
+                            "process_restart_continuity_unknown"
+                        } else if summary.maximum_favorable_excursion_percent.is_none()
+                            || summary.maximum_adverse_excursion_percent.is_none()
+                        {
+                            "no_executable_quote_summary"
                         } else {
-                            "complete"
+                            "historical_path_retired"
                         };
                         ScoutPathEvidence {
                             schema_version: 1,
-                            source: "per_symbol_book_event".into(),
-                            completeness_basis: "observed_book_events_with_5s_max_gap".into(),
+                            source: "running_executable_quote_excursion_summary".into(),
+                            completeness_basis: "scalar_extrema_only_no_path_retained".into(),
                             per_symbol_freshness_guaranteed: false,
                             observation_only: pending.scout_observation_only,
                             direction: pending.direction.clone(),
@@ -436,20 +393,19 @@ impl SignalEngine {
                                 _ => "unsupported_direction".into(),
                             },
                             entry_quote_timestamp: pending.entry_quote_timestamp,
-                            first_source_event_timestamp: path.first_source_timestamp,
-                            last_source_event_timestamp: path.last_source_timestamp,
+                            first_source_event_timestamp: None,
+                            last_source_event_timestamp: None,
                             evaluated_timestamp: timestamp,
-                            source_freshness_ms,
-                            sample_count: path.sample_count,
-                            maximum_gap_ms: path.maximum_gap_ms,
-                            source_timestamps_monotonic: path.source_timestamps_monotonic,
-                            maximum_favorable_excursion_percent: path
+                            source_freshness_ms: None,
+                            sample_count: 0,
+                            maximum_gap_ms: 0,
+                            source_timestamps_monotonic: true,
+                            maximum_favorable_excursion_percent: summary
                                 .maximum_favorable_excursion_percent,
-                            maximum_adverse_excursion_percent: path
+                            maximum_adverse_excursion_percent: summary
                                 .maximum_adverse_excursion_percent,
-                            compact_learning_evidence: (completeness_reason == "complete")
-                                .then(|| path.learning.evidence()),
-                            complete: completeness_reason == "complete",
+                            compact_learning_evidence: None,
+                            complete: false,
                             completeness_reason: completeness_reason.into(),
                         }
                     }),

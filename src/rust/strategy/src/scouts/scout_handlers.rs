@@ -23,31 +23,16 @@ async fn receive_scout_markout(
         }));
     }
     if let Some(observation) = observation.as_mut() {
-        let quote_path = fetch_scout_source_quote_path(&markout).await;
-        let entry_at = quote_path["entryQuote"]["timestampMs"]
-            .as_u64()
-            .unwrap_or(markout.signal_timestamp_ms);
-        let exit_at = quote_path["exitQuote"]["timestampMs"]
-            .as_u64()
-            .unwrap_or(markout.evaluated_timestamp_ms);
-        let quote_currency = markout.symbol.split_once('-').map(|(_, quote)| quote);
-        let quote_fx_path =
-            if let Some(currency) = quote_currency.filter(|currency| *currency != "USD") {
-                let mut fx_markout = markout.clone();
-                fx_markout.symbol = format!("{currency}-USD");
-                fetch_scout_source_quote_path(&fx_markout).await
-            } else {
-                serde_json::json!({
-                    "schemaVersion": 1,
-                    "status": "not_required",
-                    "currency": "USD",
-                    "reason": "quote_currency_is_usd"
-                })
-            };
-        observation["sourceQuotePath"] = quote_path;
-        observation["quoteFxPath"] = quote_fx_path;
-        observation["modeledExecutionCostEvidence"] =
-            fetch_scout_modeled_fee_evidence(&markout.symbol, entry_at, exit_at).await;
+        // A Scout markout retains its decision and evaluated quotes, but no
+        // intervening historical market path. Any consumer needing a series
+        // must request exchange candles independently and must not present
+        // them as executable-price evidence.
+        observation["modeledExecutionCostEvidence"] = fetch_scout_modeled_fee_evidence(
+            &markout.symbol,
+            markout.signal_timestamp_ms,
+            markout.evaluated_timestamp_ms,
+        )
+        .await;
         let executable_arm_evidence =
             scout_executable_arm_evidence(&instance, &markout, observation);
         observation["executable_arm_evidence"] =
@@ -101,272 +86,6 @@ async fn receive_scout_markout(
         return receive_scout_horizon_outcome(&service, outcome).await;
     }
     receive_scout_outcome(State(service), Json(outcome)).await
-}
-
-async fn fetch_scout_source_quote_path(markout: &ScoutMarkoutRequest) -> serde_json::Value {
-    let unavailable = |reason: &str| {
-        serde_json::json!({
-            "schemaVersion": 1,
-            "status": "unavailable",
-            "reason": reason,
-            "symbol": markout.symbol,
-            "entryQuote": null,
-            "exitQuote": null,
-            "coverage": null,
-        })
-    };
-    let Some(endpoint) = std::env::var("PAPER_EXCHANGE_RSOCKET_URL")
-        .ok()
-        .filter(|value| value.starts_with("ws://") || value.starts_with("wss://"))
-    else {
-        return unavailable("paper_exchange_endpoint_missing_or_invalid");
-    };
-    let mut after_cursor = 0_i64;
-    let mut evidence = Vec::new();
-    let mut contract = None;
-    let mut retention_ms = None;
-    let mut sample_interval_ms = None;
-    let mut freshness_max_age_ms = None;
-    let mut truncated = false;
-    for page_index in 0..128 {
-        let response = strategies::request_scout_service_route_with_timeouts(
-            &endpoint,
-            &strategies::ScoutCoordinatorRouteCommand {
-                request_id: format!(
-                    "scout-mark-path:{}:{}:{page_index}",
-                    markout.decision_id, markout.evaluated_timestamp_ms
-                ),
-                strategy: None,
-                method: strategies::ScoutWorkerHttpMethod::Get,
-                path: format!(
-                    "/internal/market-mark-evidence?symbol={}&after_cursor={after_cursor}&limit=500",
-                    markout.symbol
-                ),
-                payload: serde_json::Value::Null,
-            },
-            std::time::Duration::from_secs(3),
-            std::time::Duration::from_secs(3),
-        )
-        .await;
-        let Ok(response) = response else {
-            return unavailable("paper_exchange_market_mark_evidence_request_failed");
-        };
-        if !(200..300).contains(&response.status) {
-            return unavailable("paper_exchange_market_mark_evidence_request_rejected");
-        }
-        let body = response.body;
-        let Some(rows) = body["evidence"].as_array() else {
-            return unavailable("paper_exchange_market_mark_evidence_malformed");
-        };
-        let (
-            Some(contract_version),
-            Some(page_retention),
-            Some(page_interval),
-            Some(page_freshness),
-        ) = (
-            body["contract_version"].as_u64(),
-            body["retention_ms"].as_u64(),
-            body["sample_interval_ms"].as_u64(),
-            body["freshness_max_age_ms"].as_u64(),
-        )
-        else {
-            return unavailable("paper_exchange_market_mark_evidence_contract_missing");
-        };
-        if contract.is_some_and(|value| value != contract_version)
-            || retention_ms.is_some_and(|value| value != page_retention)
-            || sample_interval_ms.is_some_and(|value| value != page_interval)
-            || freshness_max_age_ms.is_some_and(|value| value != page_freshness)
-        {
-            return unavailable("paper_exchange_market_mark_evidence_contract_changed_during_scan");
-        }
-        contract = Some(contract_version);
-        retention_ms = Some(page_retention);
-        sample_interval_ms = Some(page_interval);
-        freshness_max_age_ms = Some(page_freshness);
-        evidence.extend(rows.iter().cloned());
-        if body["has_more"] != true {
-            break;
-        }
-        let Some(next_cursor) = body["next_cursor"]
-            .as_i64()
-            .filter(|cursor| *cursor > after_cursor)
-        else {
-            truncated = true;
-            break;
-        };
-        after_cursor = next_cursor;
-        if page_index == 127 {
-            truncated = true;
-        }
-    }
-    evidence.sort_by(|left, right| {
-        left["evidence_cursor"]
-            .as_i64()
-            .cmp(&right["evidence_cursor"].as_i64())
-    });
-    let valid_rows = evidence.iter().all(|row| {
-        row["symbol"].as_str() == Some(markout.symbol.as_str())
-            && row["source_epoch"]
-                .as_str()
-                .is_some_and(|value| !value.is_empty())
-            && row["source_cursor"]
-                .as_u64()
-                .is_some_and(|cursor| cursor > 0)
-            && row["source_record_id"]
-                .as_str()
-                .is_some_and(|value| !value.is_empty())
-            && row["quote_timestamp_ms"].as_u64().is_some()
-            && row["bid"]
-                .as_f64()
-                .is_some_and(|value| value.is_finite() && value > 0.0)
-            && row["ask"].as_f64().is_some_and(|value| {
-                value.is_finite() && value >= row["bid"].as_f64().unwrap_or_default()
-            })
-    });
-    let freshness = freshness_max_age_ms.unwrap_or_default();
-    let quote_before = |timestamp: u64| {
-        evidence
-            .iter()
-            .filter(|row| {
-                row["quote_timestamp_ms"]
-                    .as_u64()
-                    .is_some_and(|time| time <= timestamp)
-            })
-            .max_by_key(|row| row["quote_timestamp_ms"].as_u64().unwrap_or_default())
-            .filter(|row| {
-                row["quote_timestamp_ms"]
-                    .as_u64()
-                    .is_some_and(|time| timestamp.saturating_sub(time) <= freshness)
-            })
-    };
-    let entry_source = quote_before(markout.signal_timestamp_ms);
-    let exit_source = quote_before(markout.evaluated_timestamp_ms);
-    let (Some(entry_source), Some(exit_source)) = (entry_source, exit_source) else {
-        return unavailable("source_quote_missing_or_stale_at_entry_or_exit");
-    };
-    let entry_quote = serde_json::json!({
-        "sourceSystem": "paper_exchange.market_mark_evidence",
-        "sourceEpoch": entry_source["source_epoch"],
-        "sourceCursor": entry_source["source_cursor"],
-        "sourceRecordId": entry_source["source_record_id"],
-        "evidenceCursor": entry_source["evidence_cursor"],
-        "timestampMs": entry_source["quote_timestamp_ms"],
-        "bid": entry_source["bid"],
-        "ask": entry_source["ask"],
-    });
-    let exit_quote = serde_json::json!({
-        "sourceSystem": "paper_exchange.market_mark_evidence",
-        "sourceEpoch": exit_source["source_epoch"],
-        "sourceCursor": exit_source["source_cursor"],
-        "sourceRecordId": exit_source["source_record_id"],
-        "evidenceCursor": exit_source["evidence_cursor"],
-        "timestampMs": exit_source["quote_timestamp_ms"],
-        "bid": exit_source["bid"],
-        "ask": exit_source["ask"],
-    });
-    let entry_time = entry_source["quote_timestamp_ms"]
-        .as_u64()
-        .unwrap_or_default();
-    let exit_time = exit_source["quote_timestamp_ms"]
-        .as_u64()
-        .unwrap_or_default();
-    let path_rows = evidence
-        .iter()
-        .filter(|row| {
-            row["quote_timestamp_ms"]
-                .as_u64()
-                .is_some_and(|time| time >= entry_time && time <= exit_time)
-        })
-        .collect::<Vec<_>>();
-    let path_epochs = path_rows
-        .iter()
-        .filter_map(|row| row["source_epoch"].as_str())
-        .collect::<std::collections::BTreeSet<_>>();
-    let maximum_gap_ms = path_rows
-        .windows(2)
-        .filter_map(|pair| {
-            pair[0]["quote_timestamp_ms"]
-                .as_u64()
-                .zip(pair[1]["quote_timestamp_ms"].as_u64())
-                .map(|(left, right)| right.saturating_sub(left))
-        })
-        .max()
-        .unwrap_or_default();
-    let event_ids = path_rows
-        .iter()
-        .filter_map(|row| row["source_record_id"].as_str())
-        .collect::<Vec<_>>();
-    let event_id_bytes = serde_json::to_vec(&event_ids).unwrap_or_default();
-    let digest = format!("sha256:{:x}", sha2::Sha256::digest(&event_id_bytes));
-    const MAX_RETAINED_QUOTE_PATH_EVENTS: usize = 1_024;
-    let retained_path_complete = path_rows.len() <= MAX_RETAINED_QUOTE_PATH_EVENTS;
-    let source_events = if retained_path_complete {
-        path_rows
-            .iter()
-            .map(|row| {
-                serde_json::json!({
-                    "sourceSystem": "paper_exchange.market_mark_evidence",
-                    "sourceEpoch": row["source_epoch"],
-                    "sourceCursor": row["source_cursor"],
-                    "sourceRecordId": row["source_record_id"],
-                    "timestampMs": row["quote_timestamp_ms"],
-                    "bid": row["bid"],
-                    "ask": row["ask"],
-                })
-            })
-            .collect::<Vec<_>>()
-    } else {
-        Vec::new()
-    };
-    let entry_epoch = entry_source["source_epoch"].as_str();
-    let start_cursor = path_rows
-        .first()
-        .and_then(|row| row["source_cursor"].as_u64());
-    let end_cursor = path_rows
-        .last()
-        .and_then(|row| row["source_cursor"].as_u64());
-    let source_path_complete = !truncated
-        && valid_rows
-        && contract == Some(1)
-        && retention_ms.is_some_and(|value| value > 0)
-        && sample_interval_ms.is_some_and(|value| value > 0)
-        && freshness > 0
-        && path_epochs.len() == 1
-        && entry_epoch.is_some_and(|epoch| exit_source["source_epoch"] == epoch)
-        && start_cursor
-            .zip(end_cursor)
-            .is_some_and(|(start, end)| start <= end)
-        && maximum_gap_ms
-            <= sample_interval_ms
-                .unwrap_or_default()
-                .saturating_add(freshness)
-        && !path_rows.is_empty()
-        && retained_path_complete
-        && event_ids.len() == path_rows.len();
-    serde_json::json!({
-        "schemaVersion": 1,
-        "status": if source_path_complete { "complete" } else { "partial" },
-        "symbol": markout.symbol,
-        "sourceSystem": "paper_exchange.market_mark_evidence",
-        "sourceEpoch": entry_epoch,
-        "entryQuote": entry_quote,
-        "exitQuote": exit_quote,
-        "sourceEvents": source_events,
-        "coverage": {
-            "sourceEpoch": entry_epoch,
-            "sourceCursorStart": start_cursor,
-            "sourceCursorEnd": end_cursor,
-            "evidenceCursorStart": path_rows.first().map(|row| row["evidence_cursor"].clone()),
-            "evidenceCursorEnd": path_rows.last().map(|row| row["evidence_cursor"].clone()),
-            "eventCount": path_rows.len(),
-            "sourceEventIdsSha256": digest,
-            "maximumGapMs": maximum_gap_ms,
-            "sampleIntervalMs": sample_interval_ms,
-            "freshnessMaxAgeMs": freshness_max_age_ms,
-            "pagesComplete": !truncated,
-            "sourceEpochSetSize": path_epochs.len(),
-        },
-    })
 }
 
 async fn fetch_scout_modeled_fee_evidence(
@@ -479,7 +198,7 @@ async fn fetch_scout_modeled_fee_evidence(
     let matched = entry["status"] == "matched" && exit["status"] == "matched";
     serde_json::json!({
         "schemaVersion": 1,
-        "model": "paper_exchange_spot_taker_quote_path_v1",
+        "model": "paper_exchange_spot_taker_fee_schedule_v1",
         "status": if matched { "fee_schedule_lineage_complete" } else { "partial" },
         "entry": entry,
         "exit": exit,
@@ -487,250 +206,12 @@ async fn fetch_scout_modeled_fee_evidence(
 }
 
 fn scout_structure_cost_lineage_complete(
-    observation: &serde_json::Value,
-    markout: &ScoutMarkoutRequest,
+    _observation: &serde_json::Value,
+    _markout: &ScoutMarkoutRequest,
 ) -> bool {
-    let symbol = markout.symbol.as_str();
-    let quote_path = &observation["sourceQuotePath"];
-    let quote_event_complete = |quote: &serde_json::Value| {
-        quote["sourceSystem"]
-            .as_str()
-            .is_some_and(|value| !value.is_empty())
-            && quote["sourceEpoch"]
-                .as_str()
-                .is_some_and(|value| !value.is_empty())
-            && quote["sourceCursor"]
-                .as_u64()
-                .is_some_and(|cursor| cursor > 0)
-            && quote["sourceRecordId"]
-                .as_str()
-                .is_some_and(|value| !value.is_empty())
-            && quote["timestampMs"].as_u64().is_some()
-            && quote["bid"]
-                .as_f64()
-                .is_some_and(|value| value.is_finite() && value > 0.0)
-            && quote["ask"].as_f64().is_some_and(|value| {
-                value.is_finite() && value >= quote["bid"].as_f64().unwrap_or_default()
-            })
-    };
-    let source_quote_complete = quote_path["schemaVersion"] == 1
-        && quote_path["status"] == "complete"
-        && quote_path["symbol"].as_str() == Some(symbol)
-        && quote_path["sourceSystem"] == "paper_exchange.market_mark_evidence"
-        && quote_event_complete(&quote_path["entryQuote"])
-        && quote_event_complete(&quote_path["exitQuote"])
-        && quote_path["entryQuote"]["sourceEpoch"] == quote_path["exitQuote"]["sourceEpoch"]
-        && quote_path["entryQuote"]["timestampMs"]
-            .as_u64()
-            .zip(quote_path["exitQuote"]["timestampMs"].as_u64())
-            .is_some_and(|(entry, exit)| entry <= exit)
-        && quote_path["entryQuote"]["timestampMs"]
-            .as_u64()
-            .is_some_and(|entry| entry <= markout.signal_timestamp_ms)
-        && quote_path["exitQuote"]["timestampMs"]
-            .as_u64()
-            .is_some_and(|exit| exit <= markout.evaluated_timestamp_ms)
-        && quote_path["sourceEvents"].as_array().is_some_and(|events| {
-            !events.is_empty()
-                && quote_path["coverage"]["eventCount"].as_u64() == Some(events.len() as u64)
-                && events.iter().all(|event| {
-                    event["sourceSystem"] == "paper_exchange.market_mark_evidence"
-                        && event["sourceEpoch"] == quote_path["entryQuote"]["sourceEpoch"]
-                        && event["sourceCursor"]
-                            .as_u64()
-                            .is_some_and(|cursor| cursor > 0)
-                        && event["sourceRecordId"]
-                            .as_str()
-                            .is_some_and(|id| !id.is_empty())
-                        && event["timestampMs"].as_u64().is_some_and(|time| {
-                            quote_path["entryQuote"]["timestampMs"]
-                                .as_u64()
-                                .is_some_and(|entry| time >= entry)
-                                && quote_path["exitQuote"]["timestampMs"]
-                                    .as_u64()
-                                    .is_some_and(|exit| time <= exit)
-                        })
-                        && event["bid"]
-                            .as_f64()
-                            .is_some_and(|bid| bid.is_finite() && bid > 0.0)
-                        && event["ask"].as_f64().is_some_and(|ask| {
-                            ask.is_finite() && ask >= event["bid"].as_f64().unwrap_or_default()
-                        })
-                })
-                && events.windows(2).all(|pair| {
-                    pair[0]["timestampMs"]
-                        .as_u64()
-                        .zip(pair[1]["timestampMs"].as_u64())
-                        .is_some_and(|(left, right)| right >= left)
-                })
-        })
-        && quote_path["coverage"]["sourceEpoch"] == quote_path["entryQuote"]["sourceEpoch"]
-        && quote_path["coverage"]["sourceCursorStart"]
-            .as_u64()
-            .zip(quote_path["coverage"]["sourceCursorEnd"].as_u64())
-            .is_some_and(|(start, end)| start <= end)
-        && quote_path["coverage"]["eventCount"]
-            .as_u64()
-            .is_some_and(|count| count > 0)
-        && quote_path["coverage"]["maximumGapMs"]
-            .as_u64()
-            .zip(
-                quote_path["coverage"]["sampleIntervalMs"]
-                    .as_u64()
-                    .zip(quote_path["coverage"]["freshnessMaxAgeMs"].as_u64()),
-            )
-            .is_some_and(|(gap, (interval, freshness))| gap <= interval.saturating_add(freshness))
-        && quote_path["coverage"]["sourceEventIdsSha256"]
-            .as_str()
-            .is_some_and(|digest| digest.starts_with("sha256:") && digest.len() == 71);
-    let quote_currency = symbol.split_once('-').map(|(_, quote)| quote);
-    let fx_path = &observation["quoteFxPath"];
-    let fx_complete = match quote_currency {
-        Some("USD") => fx_path["status"] == "not_required",
-        Some(currency) => {
-            let expected_fx_symbol = format!("{currency}-USD");
-            fx_path["schemaVersion"] == 1
-                && fx_path["status"] == "complete"
-                && fx_path["symbol"].as_str() == Some(expected_fx_symbol.as_str())
-                && fx_path["sourceSystem"] == "paper_exchange.market_mark_evidence"
-                && quote_event_complete(&fx_path["entryQuote"])
-                && quote_event_complete(&fx_path["exitQuote"])
-                && fx_path["entryQuote"]["sourceEpoch"] == fx_path["exitQuote"]["sourceEpoch"]
-                && fx_path["entryQuote"]["timestampMs"]
-                    .as_u64()
-                    .zip(fx_path["exitQuote"]["timestampMs"].as_u64())
-                    .is_some_and(|(entry, exit)| entry <= exit)
-                && fx_path["entryQuote"]["timestampMs"]
-                    .as_u64()
-                    .is_some_and(|entry| entry <= markout.signal_timestamp_ms)
-                && fx_path["exitQuote"]["timestampMs"]
-                    .as_u64()
-                    .is_some_and(|exit| exit <= markout.evaluated_timestamp_ms)
-                && fx_path["coverage"]["sourceEpoch"] == fx_path["entryQuote"]["sourceEpoch"]
-                && fx_path["coverage"]["sourceCursorStart"]
-                    .as_u64()
-                    .zip(fx_path["coverage"]["sourceCursorEnd"].as_u64())
-                    .is_some_and(|(start, end)| start <= end)
-                && fx_path["coverage"]["eventCount"]
-                    .as_u64()
-                    .is_some_and(|count| count > 0)
-                && fx_path["sourceEvents"].as_array().is_some_and(|events| {
-                    !events.is_empty()
-                        && fx_path["coverage"]["eventCount"].as_u64() == Some(events.len() as u64)
-                        && events.iter().all(|event| {
-                            event["sourceEpoch"] == fx_path["entryQuote"]["sourceEpoch"]
-                                && event["timestampMs"].as_u64().is_some_and(|time| {
-                                    fx_path["entryQuote"]["timestampMs"]
-                                        .as_u64()
-                                        .is_some_and(|entry| time >= entry)
-                                        && fx_path["exitQuote"]["timestampMs"]
-                                            .as_u64()
-                                            .is_some_and(|exit| time <= exit)
-                                })
-                        })
-                        && events.windows(2).all(|pair| {
-                            pair[0]["timestampMs"]
-                                .as_u64()
-                                .zip(pair[1]["timestampMs"].as_u64())
-                                .is_some_and(|(left, right)| right >= left)
-                        })
-                })
-                && fx_path["coverage"]["maximumGapMs"]
-                    .as_u64()
-                    .zip(
-                        fx_path["coverage"]["sampleIntervalMs"]
-                            .as_u64()
-                            .zip(fx_path["coverage"]["freshnessMaxAgeMs"].as_u64()),
-                    )
-                    .is_some_and(|(gap, (interval, freshness))| {
-                        gap <= interval.saturating_add(freshness)
-                    })
-                && fx_path["coverage"]["sourceEventIdsSha256"]
-                    .as_str()
-                    .is_some_and(|digest| digest.starts_with("sha256:") && digest.len() == 71)
-        }
-        None => false,
-    };
-    let fees = &observation["modeledExecutionCostEvidence"];
-    let entry_fee = &fees["entry"]["schedule"];
-    let exit_fee = &fees["exit"]["schedule"];
-    let entry_fee_time = fees["entry"]["requestedAtUtcMs"].as_u64();
-    let exit_fee_time = fees["exit"]["requestedAtUtcMs"].as_u64();
-    let fee_lineage_complete = fees["schemaVersion"] == 1
-        && fees["status"] == "fee_schedule_lineage_complete"
-        && fees["entry"]["status"] == "matched"
-        && fees["exit"]["status"] == "matched"
-        && entry_fee["instrument_class"] == "spot"
-        && exit_fee["instrument_class"] == "spot"
-        && entry_fee["fee_currency_convention"] == "quote"
-        && exit_fee["fee_currency_convention"] == "quote"
-        && entry_fee["source_epoch"]
-            .as_str()
-            .is_some_and(|value| !value.is_empty())
-        && entry_fee["source_epoch"] == exit_fee["source_epoch"]
-        && entry_fee["source_cursor"]
-            .as_u64()
-            .is_some_and(|cursor| cursor > 0)
-        && exit_fee["source_cursor"]
-            .as_u64()
-            .is_some_and(|cursor| cursor > 0)
-        && entry_fee["source_record_id"]
-            .as_str()
-            .is_some_and(|value| !value.is_empty())
-        && exit_fee["source_record_id"]
-            .as_str()
-            .is_some_and(|value| !value.is_empty())
-        && entry_fee["fee_schedule_id"]
-            .as_str()
-            .is_some_and(|value| !value.is_empty())
-        && exit_fee["fee_schedule_id"]
-            .as_str()
-            .is_some_and(|value| !value.is_empty())
-        && entry_fee["fee_schedule_version"]
-            .as_str()
-            .is_some_and(|value| !value.is_empty())
-        && exit_fee["fee_schedule_version"]
-            .as_str()
-            .is_some_and(|value| !value.is_empty())
-        && entry_fee_time.is_some_and(|time| time <= markout.signal_timestamp_ms)
-        && exit_fee_time.is_some_and(|time| time <= markout.evaluated_timestamp_ms)
-        && entry_fee_time == quote_path["entryQuote"]["timestampMs"].as_u64()
-        && exit_fee_time == quote_path["exitQuote"]["timestampMs"].as_u64()
-        && entry_fee["source_timestamp_utc_ms"]
-            .as_u64()
-            .zip(entry_fee_time)
-            .is_some_and(|(source, requested)| source <= requested)
-        && exit_fee["source_timestamp_utc_ms"]
-            .as_u64()
-            .zip(exit_fee_time)
-            .is_some_and(|(source, requested)| source <= requested)
-        && entry_fee["effective_from_utc_ms"]
-            .as_u64()
-            .zip(entry_fee_time)
-            .is_some_and(|(start, requested)| start <= requested)
-        && exit_fee["effective_from_utc_ms"]
-            .as_u64()
-            .zip(exit_fee_time)
-            .is_some_and(|(start, requested)| start <= requested)
-        && entry_fee
-            .get("effective_to_utc_ms")
-            .zip(entry_fee_time)
-            .is_some_and(|(end, requested)| {
-                end.is_null() || end.as_u64().is_some_and(|end| requested < end)
-            })
-        && exit_fee
-            .get("effective_to_utc_ms")
-            .zip(exit_fee_time)
-            .is_some_and(|(end, requested)| {
-                end.is_null() || end.as_u64().is_some_and(|end| requested < end)
-            })
-        && entry_fee["taker_rate"]
-            .as_f64()
-            .is_some_and(|rate| rate.is_finite() && rate >= 0.0)
-        && exit_fee["taker_rate"]
-            .as_f64()
-            .is_some_and(|rate| rate.is_finite() && rate >= 0.0);
-    source_quote_complete && fx_complete && fee_lineage_complete
+    // Historical executable quote series are retired. Endpoint marks and fee
+    // schedules cannot certify path-dependent modeled execution costs.
+    false
 }
 
 fn scout_executable_arm_evidence(
@@ -738,263 +219,217 @@ fn scout_executable_arm_evidence(
     markout: &ScoutMarkoutRequest,
     observation: &serde_json::Value,
 ) -> strategies::ExecutableAlternativeEvidence {
-    if let Some(mut evidence) = markout.executable_arm_evidence.clone() {
-        let known_comparison = instance["scout_comparison_id"]
+    let supplied_source_evidence = markout.executable_arm_evidence.is_some();
+    let mut evidence = markout.executable_arm_evidence.clone().unwrap_or_else(|| {
+        let mut blockers = vec!["historical_quote_path_retired".to_owned()];
+        if instance["scout_comparison_id"]
             .as_str()
-            .is_some_and(|id| id == evidence.comparison_id);
-        let expected_arm_id = instance["scout_arm_id"].as_str().unwrap_or_default();
-        let expected_cluster_id = instance["structure_attribution"]["opportunity_cluster_id"]
+            .is_none_or(str::is_empty)
+        {
+            blockers.push("canonical_comparison_id_missing".to_owned());
+        }
+        if instance["scout_arm_id"].as_str().is_none_or(str::is_empty) {
+            blockers.push("canonical_arm_id_missing".to_owned());
+        }
+        if instance["scout_comparison_role"]
             .as_str()
-            .or_else(|| instance["opportunity_cluster_id"].as_str())
-            .unwrap_or_default();
-        let causal_quotes = evidence
+            .is_none_or(str::is_empty)
+        {
+            blockers.push("canonical_arm_role_missing".to_owned());
+        }
+        if instance["structure_attribution"]["opportunity_cluster_id"]
+            .as_str()
+            .is_none_or(str::is_empty)
+            && instance["opportunity_cluster_id"]
+                .as_str()
+                .is_none_or(str::is_empty)
+        {
+            blockers.push("canonical_opportunity_cluster_id_missing".to_owned());
+        }
+        let missing = || {
+            scout_arm_slot(
+                strategies::ExecutableEvidenceSlotStatus::Missing,
+                None,
+                None,
+                Some("historical_quote_path_retired"),
+            )
+        };
+        strategies::ExecutableAlternativeEvidence {
+            schema_version: 1,
+            symbol: markout.symbol.clone(),
+            opportunity_cluster_id: instance["structure_attribution"]["opportunity_cluster_id"]
+                .as_str()
+                .or_else(|| instance["opportunity_cluster_id"].as_str())
+                .unwrap_or_default()
+                .to_owned(),
+            comparison_id: instance["scout_comparison_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            arm_id: instance["scout_arm_id"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            arm_role: instance["scout_comparison_role"]
+                .as_str()
+                .unwrap_or_default()
+                .to_owned(),
+            signal_timestamp_ms: markout.signal_timestamp_ms,
+            decision_timestamp_ms: markout.signal_timestamp_ms,
+            evaluated_timestamp_ms: markout.evaluated_timestamp_ms,
+            disposition: strategies::ExecutableEvidenceDisposition::Incomplete,
+            certification_eligible: false,
+            synthetic: false,
+            entry_quote: None,
+            exit_quote: None,
+            quote_path_evidence: serde_json::Value::Null,
+            depth_evidence: missing(),
+            modeled_fill_eligibility: missing(),
+            actual_fill_disposition: missing(),
+            fee_evidence: scout_arm_slot(
+                strategies::ExecutableEvidenceSlotStatus::Available,
+                Some("paper_exchange.financial.fee_schedules"),
+                Some(observation["modeledExecutionCostEvidence"].clone()),
+                None,
+            ),
+            slippage_evidence: missing(),
+            fx_evidence: missing(),
+            exit_trigger_execution: missing(),
+            exit_cost_evidence: missing(),
+            blockers,
+        }
+    });
+
+    let expected_cluster = instance["structure_attribution"]["opportunity_cluster_id"]
+        .as_str()
+        .or_else(|| instance["opportunity_cluster_id"].as_str())
+        .unwrap_or_default();
+    let quote_valid = |quote: &strategies::ExecutableEvidenceQuote| {
+        quote.source_system == "paper_exchange.market_mark_evidence"
+            && !quote.source_epoch.trim().is_empty()
+            && quote.source_cursor > 0
+            && !quote.source_record_id.trim().is_empty()
+            && quote.timestamp_ms > 0
+            && quote.bid.is_finite()
+            && quote.ask.is_finite()
+            && quote.bid > 0.0
+            && quote.ask >= quote.bid
+    };
+    let exact_source_identity = evidence.symbol == markout.symbol
+        && evidence.comparison_id == instance["scout_comparison_id"].as_str().unwrap_or_default()
+        && evidence.arm_id == instance["scout_arm_id"].as_str().unwrap_or_default()
+        && evidence.matches_opportunity_cluster(expected_cluster)
+        && !evidence.synthetic
+        && evidence.signal_timestamp_ms == markout.signal_timestamp_ms
+        && evidence.evaluated_timestamp_ms == markout.evaluated_timestamp_ms
+        && evidence.signal_timestamp_ms <= evidence.decision_timestamp_ms
+        && evidence.entry_quote.as_ref().is_some_and(quote_valid)
+        && evidence.exit_quote.as_ref().is_some_and(quote_valid)
+        && evidence
             .entry_quote
             .as_ref()
             .zip(evidence.exit_quote.as_ref())
             .is_some_and(|(entry, exit)| {
-                evidence.signal_timestamp_ms == markout.signal_timestamp_ms
-                    && evidence.evaluated_timestamp_ms == markout.evaluated_timestamp_ms
-                    && evidence.signal_timestamp_ms <= evidence.decision_timestamp_ms
+                entry.source_epoch == exit.source_epoch
                     && entry.timestamp_ms <= evidence.decision_timestamp_ms
                     && evidence.decision_timestamp_ms <= exit.timestamp_ms
-                    && exit.timestamp_ms <= markout.evaluated_timestamp_ms
-                    && entry.timestamp_ms <= exit.timestamp_ms
+                    && exit.timestamp_ms <= evidence.evaluated_timestamp_ms
             });
-        if !known_comparison
-            || evidence.arm_id != expected_arm_id
-            || !evidence.matches_opportunity_cluster(expected_cluster_id)
-            || !causal_quotes
+    if supplied_source_evidence && !exact_source_identity {
+        evidence.certification_eligible = false;
+        evidence.disposition = strategies::ExecutableEvidenceDisposition::Rejected;
+        if !evidence
+            .blockers
+            .iter()
+            .any(|item| item == "arm_identity_or_causal_quote_link_mismatch")
         {
-            evidence.certification_eligible = false;
-            evidence.disposition = strategies::ExecutableEvidenceDisposition::Rejected;
             evidence
                 .blockers
                 .push("arm_identity_or_causal_quote_link_mismatch".to_owned());
-        } else if !evidence.is_certification_eligible() {
-            evidence.certification_eligible = false;
-            if evidence.disposition == strategies::ExecutableEvidenceDisposition::Complete {
-                evidence.disposition = strategies::ExecutableEvidenceDisposition::Rejected;
-                evidence
-                    .blockers
-                    .push("malformed_or_synthetic_arm_evidence".to_owned());
+        }
+    }
+
+    // Keep exact arm identity, endpoint quote/source references and financial
+    // records, while removing every embedded historical series before Scout
+    // persistence. Price-path certification is intentionally independent from
+    // path-free assignment and PM reconciliation evidence.
+    evidence.certification_eligible = false;
+    evidence.quote_path_evidence = serde_json::Value::Null;
+    for slot in [
+        &mut evidence.depth_evidence,
+        &mut evidence.modeled_fill_eligibility,
+        &mut evidence.actual_fill_disposition,
+        &mut evidence.fee_evidence,
+        &mut evidence.slippage_evidence,
+        &mut evidence.fx_evidence,
+        &mut evidence.exit_trigger_execution,
+        &mut evidence.exit_cost_evidence,
+    ] {
+        if let Some(value) = slot.evidence.as_mut() {
+            strip_scout_historical_paths(value);
+        }
+    }
+    evidence
+}
+
+fn strip_scout_historical_paths(value: &mut serde_json::Value) {
+    strip_scout_historical_paths_in_context(value, false);
+}
+
+fn strip_scout_historical_paths_in_context(value: &mut serde_json::Value, in_path_evidence: bool) {
+    match value {
+        serde_json::Value::Object(object) => {
+            for key in [
+                "sourceQuotePath",
+                "quoteFxPath",
+                "source_quote_path",
+                "quote_fx_path",
+                "sourceEvents",
+                "source_events",
+                "quote_path",
+                "counterfactual_path",
+                "counterfactualPath",
+                "quotePath",
+                "path_high",
+                "path_low",
+                "pathHigh",
+                "pathLow",
+                "price_samples",
+                "priceSamples",
+                "quote_points",
+                "quotePoints",
+                "historical_quotes",
+                "historicalQuotes",
+            ] {
+                object.remove(key);
+            }
+            if in_path_evidence {
+                for key in ["samples", "points", "sourceRecordIds", "source_record_ids"] {
+                    object.remove(key);
+                }
+            }
+            if object.contains_key("quote_path_evidence") {
+                object.insert("quote_path_evidence".to_owned(), serde_json::Value::Null);
+            }
+            if let Some(summary) = object.get_mut("scout_path_evidence") {
+                let sanitized = persisted_scout_path_evidence(Some(summary));
+                *summary = sanitized;
+            }
+            for (key, child) in object.iter_mut() {
+                let child_is_path_evidence =
+                    matches!(key.as_str(), "quote_path_evidence" | "scout_path_evidence");
+                strip_scout_historical_paths_in_context(
+                    child,
+                    in_path_evidence || child_is_path_evidence,
+                );
             }
         }
-        return evidence;
-    }
-    let quote_path = &observation["sourceQuotePath"];
-    let quote = |value: &serde_json::Value| -> Option<strategies::ExecutableEvidenceQuote> {
-        Some(strategies::ExecutableEvidenceQuote {
-            source_system: value["sourceSystem"].as_str()?.to_owned(),
-            source_epoch: value["sourceEpoch"].as_str()?.to_owned(),
-            source_cursor: value["sourceCursor"].as_u64()?,
-            source_record_id: value["sourceRecordId"].as_str()?.to_owned(),
-            timestamp_ms: value["timestampMs"].as_u64()?,
-            bid: value["bid"].as_f64()?,
-            ask: value["ask"].as_f64()?,
-        })
-    };
-    let entry_quote = quote(&quote_path["entryQuote"]);
-    let exit_quote = quote(&quote_path["exitQuote"]);
-    let fx_path = &observation["quoteFxPath"];
-    let quote_currency = markout.symbol.split_once('-').map(|(_, quote)| quote);
-    let fx_evidence = if quote_currency == Some("USD") {
-        scout_arm_slot(
-            strategies::ExecutableEvidenceSlotStatus::NotRequired,
-            None,
-            Some(serde_json::json!({"currency":"USD","reason":"quote_currency_is_usd"})),
-            Some("quote_currency_is_usd"),
-        )
-    } else if fx_path["status"] == "complete" {
-        scout_arm_slot(
-            strategies::ExecutableEvidenceSlotStatus::Available,
-            Some("paper_exchange.market_mark_evidence"),
-            Some(fx_path.clone()),
-            None,
-        )
-    } else {
-        scout_arm_slot(
-            scout_slot_status(&fx_path["status"], &fx_path["reason"]),
-            fx_path["sourceSystem"].as_str(),
-            Some(fx_path.clone()),
-            fx_path["reason"]
-                .as_str()
-                .or(Some("quote_fx_lineage_missing")),
-        )
-    };
-    let fees = &observation["modeledExecutionCostEvidence"];
-    let fee_evidence = if fees["status"] == "fee_schedule_lineage_complete" {
-        scout_arm_slot(
-            strategies::ExecutableEvidenceSlotStatus::Available,
-            Some("paper_exchange.financial.fee_schedules"),
-            Some(fees.clone()),
-            None,
-        )
-    } else {
-        scout_arm_slot(
-            scout_slot_status(&fees["status"], &fees["reason"]),
-            Some("paper_exchange.financial.fee_schedules"),
-            Some(fees.clone()),
-            fees["reason"]
-                .as_str()
-                .or(Some("fee_schedule_lineage_missing")),
-        )
-    };
-    let quote_path_valid = scout_structure_cost_lineage_complete(observation, markout);
-    let slippage_evidence = if quote_path_valid {
-        scout_arm_slot(
-            strategies::ExecutableEvidenceSlotStatus::Available,
-            Some("paper_exchange.market_mark_evidence"),
-            Some(serde_json::json!({
-                "status":"modeled",
-                "model":"crossing_bid_ask_spread_v1",
-                "actual_slippage":false,
-                "quote_path":quote_path
-            })),
-            Some("modeled_from_source_bid_ask_not_actual_fill_slippage"),
-        )
-    } else {
-        scout_arm_slot(
-            strategies::ExecutableEvidenceSlotStatus::Missing,
-            None,
-            None,
-            Some("source_quote_path_not_complete"),
-        )
-    };
-    let blockers = [
-        (
-            instance["scout_comparison_id"]
-                .as_str()
-                .is_none_or(str::is_empty),
-            "canonical_comparison_id_missing",
-        ),
-        (
-            instance["scout_arm_id"].as_str().is_none_or(str::is_empty),
-            "canonical_arm_id_missing",
-        ),
-        (
-            instance["scout_comparison_role"]
-                .as_str()
-                .is_none_or(str::is_empty),
-            "canonical_arm_role_missing",
-        ),
-        (
-            instance["structure_attribution"]["opportunity_cluster_id"]
-                .as_str()
-                .is_none_or(str::is_empty)
-                && instance["opportunity_cluster_id"]
-                    .as_str()
-                    .is_none_or(str::is_empty),
-            "canonical_opportunity_cluster_id_missing",
-        ),
-        (
-            entry_quote.is_none() || exit_quote.is_none(),
-            "causal_entry_or_exit_quote_missing",
-        ),
-        (
-            !quote_path_valid,
-            "source_quote_fx_or_fee_lineage_incomplete",
-        ),
-        (true, "source_order_book_depth_missing"),
-        (true, "actual_fill_or_nonfill_disposition_missing"),
-        (true, "stop_target_execution_path_missing"),
-    ]
-    .into_iter()
-    .filter_map(|(missing, blocker)| missing.then_some(blocker.to_owned()))
-    .collect::<Vec<_>>();
-    let stale_source = [
-        &quote_path["status"],
-        &quote_path["reason"],
-        &fx_path["status"],
-        &fx_path["reason"],
-        &fees["status"],
-        &fees["reason"],
-    ]
-    .into_iter()
-    .filter_map(serde_json::Value::as_str)
-    .any(|value| value.contains("stale"));
-    let rejected_source = [
-        &quote_path["status"],
-        &quote_path["reason"],
-        &fx_path["status"],
-        &fx_path["reason"],
-        &fees["status"],
-        &fees["reason"],
-    ]
-    .into_iter()
-    .filter_map(serde_json::Value::as_str)
-    .any(|value| value.contains("rejected"));
-    let disposition = if stale_source {
-        strategies::ExecutableEvidenceDisposition::Stale
-    } else if rejected_source {
-        strategies::ExecutableEvidenceDisposition::Rejected
-    } else if blockers.is_empty() {
-        strategies::ExecutableEvidenceDisposition::Complete
-    } else {
-        strategies::ExecutableEvidenceDisposition::Incomplete
-    };
-    strategies::ExecutableAlternativeEvidence {
-        schema_version: 1,
-        symbol: markout.symbol.clone(),
-        opportunity_cluster_id: instance["structure_attribution"]["opportunity_cluster_id"]
-            .as_str()
-            .or_else(|| instance["opportunity_cluster_id"].as_str())
-            .unwrap_or_default()
-            .to_owned(),
-        comparison_id: instance["scout_comparison_id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned(),
-        arm_id: instance["scout_arm_id"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned(),
-        arm_role: instance["scout_comparison_role"]
-            .as_str()
-            .unwrap_or_default()
-            .to_owned(),
-        signal_timestamp_ms: markout.signal_timestamp_ms,
-        decision_timestamp_ms: markout.signal_timestamp_ms,
-        evaluated_timestamp_ms: markout.evaluated_timestamp_ms,
-        disposition,
-        certification_eligible: false,
-        synthetic: false,
-        entry_quote,
-        exit_quote,
-        quote_path_evidence: quote_path.clone(),
-        fx_evidence,
-        fee_evidence,
-        slippage_evidence,
-        depth_evidence: scout_arm_slot(
-            strategies::ExecutableEvidenceSlotStatus::Missing,
-            None,
-            None,
-            Some("paper_exchange_market_mark_evidence_contains_quotes_without_depth"),
-        ),
-        modeled_fill_eligibility: scout_arm_slot(
-            strategies::ExecutableEvidenceSlotStatus::Missing,
-            None,
-            None,
-            Some("no_source_backed_depth_or_modeled_fill_model_attached"),
-        ),
-        actual_fill_disposition: scout_arm_slot(
-            strategies::ExecutableEvidenceSlotStatus::Missing,
-            None,
-            None,
-            Some("no_actual_order_fill_or_nonfill_source_attached"),
-        ),
-        exit_trigger_execution: scout_arm_slot(
-            strategies::ExecutableEvidenceSlotStatus::Missing,
-            None,
-            None,
-            Some("no_generic_stop_target_execution_source_attached"),
-        ),
-        exit_cost_evidence: scout_arm_slot(
-            strategies::ExecutableEvidenceSlotStatus::Missing,
-            None,
-            None,
-            Some("no_actual_exit_cost_evidence_attached"),
-        ),
-        blockers,
+        serde_json::Value::Array(values) => {
+            for child in values {
+                strip_scout_historical_paths_in_context(child, in_path_evidence);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -1012,377 +447,10 @@ fn scout_arm_slot(
     }
 }
 
-fn scout_slot_status(
-    status: &serde_json::Value,
-    reason: &serde_json::Value,
-) -> strategies::ExecutableEvidenceSlotStatus {
-    if status.as_str() == Some("stale")
-        || reason.as_str().is_some_and(|value| value.contains("stale"))
-    {
-        strategies::ExecutableEvidenceSlotStatus::Stale
-    } else if status.as_str() == Some("rejected")
-        || reason
-            .as_str()
-            .is_some_and(|value| value.contains("rejected"))
-    {
-        strategies::ExecutableEvidenceSlotStatus::Rejected
-    } else {
-        strategies::ExecutableEvidenceSlotStatus::Missing
-    }
-}
-
-fn project_rev_sfp_counterfactual_path(
-    attribution: &strategies::StructureAttribution,
-    markout: &ScoutMarkoutRequest,
-    source_path: &serde_json::Value,
-    stop_price: Option<f64>,
-) -> RevSfpCounterfactualPath {
-    let unavailable = |status: &str, reason: &str| RevSfpCounterfactualPath {
-        status: status.to_owned(),
-        observation_window_complete: false,
-        fallback: "unchanged_baseline".to_owned(),
-        trigger_kind: None,
-        executable_side: None,
-        trigger_timestamp_ms: None,
-        trigger_quote_price: None,
-        source_record_id: None,
-        observation_end_timestamp_ms: None,
-        reason: Some(reason.to_owned()),
-    };
-    let Some(context) = attribution.context.as_ref() else {
-        return unavailable("incomplete", "source_geometry_missing");
-    };
-    let (Some(occurred), Some(detected), Some(confirmed), Some(expiry)) = (
-        context.occurred_at_ms,
-        context.detected_at_ms,
-        context.confirmed_at_ms,
-        context.expiry_at_ms,
-    ) else {
-        return unavailable("incomplete", "source_geometry_timeline_missing");
-    };
-    if markout.signal_timestamp_ms < occurred
-        || markout.signal_timestamp_ms < detected
-        || markout.signal_timestamp_ms < confirmed
-        || markout.signal_timestamp_ms > expiry
-    {
-        return unavailable("stale", "decision_time_outside_source_geometry_window");
-    }
-    let (Some(stop), Some(target), Some(direction)) = (
-        stop_price,
-        context.target_level,
-        context.direction.as_deref(),
-    ) else {
-        return unavailable("incomplete", "structural_stop_or_target_missing");
-    };
-    let (side, price_key) = match direction {
-        "bullish" | "long" => ("sell_bid_for_long", "bid"),
-        "bearish" | "short" => ("buy_ask_for_short", "ask"),
-        _ => return unavailable("incomplete", "source_direction_unsupported"),
-    };
-    let events = match source_path["sourceEvents"].as_array() {
-        Some(events) if !events.is_empty() => events,
-        _ => return unavailable("incomplete", "source_quote_events_missing"),
-    };
-    let event_ids = events
-        .iter()
-        .filter_map(|event| event["sourceRecordId"].as_str())
-        .collect::<Vec<_>>();
-    let event_ids_bytes = serde_json::to_vec(&event_ids).unwrap_or_default();
-    let event_ids_digest = format!("sha256:{:x}", sha2::Sha256::digest(event_ids_bytes));
-    let maximum_gap_ms = events
-        .windows(2)
-        .filter_map(|pair| {
-            pair[0]["timestampMs"]
-                .as_u64()
-                .zip(pair[1]["timestampMs"].as_u64())
-                .map(|(previous, current)| current.saturating_sub(previous))
-        })
-        .max()
-        .unwrap_or_default();
-    let entry = &source_path["entryQuote"];
-    let exit = &source_path["exitQuote"];
-    let Some((entry_time, exit_time, freshness)) = entry["timestampMs"]
-        .as_u64()
-        .zip(exit["timestampMs"].as_u64())
-        .zip(source_path["coverage"]["freshnessMaxAgeMs"].as_u64())
-        .map(|((entry, exit), freshness)| (entry, exit, freshness))
-    else {
-        return unavailable("incomplete", "source_quote_time_missing");
-    };
-    let barriers_causal = context
-        .level
-        .zip(context.sweep_extreme)
-        .is_some_and(|(level, sweep)| match direction {
-            "bullish" | "long" => {
-                stop < sweep
-                    && sweep < level
-                    && stop < entry["ask"].as_f64().unwrap_or_default()
-                    && target > level
-                    && target > entry["ask"].as_f64().unwrap_or_default()
-            }
-            "bearish" | "short" => {
-                stop > sweep
-                    && sweep > level
-                    && stop > entry["bid"].as_f64().unwrap_or_default()
-                    && target < level
-                    && target < entry["bid"].as_f64().unwrap_or_default()
-            }
-            _ => false,
-        });
-    let path_checks = [
-        (
-            "path_schema_version_invalid",
-            source_path["schemaVersion"] == 1,
-        ),
-        (
-            "path_status_not_complete",
-            source_path["status"] == "complete",
-        ),
-        (
-            "path_symbol_mismatch",
-            source_path["symbol"].as_str() == Some(markout.symbol.as_str()),
-        ),
-        (
-            "path_source_system_invalid",
-            source_path["sourceSystem"] == "paper_exchange.market_mark_evidence",
-        ),
-        (
-            "entry_source_system_invalid",
-            entry["sourceSystem"] == "paper_exchange.market_mark_evidence",
-        ),
-        (
-            "exit_source_system_invalid",
-            exit["sourceSystem"] == "paper_exchange.market_mark_evidence",
-        ),
-        (
-            "quote_source_epoch_missing",
-            entry["sourceEpoch"]
-                .as_str()
-                .is_some_and(|epoch| !epoch.is_empty()),
-        ),
-        (
-            "quote_source_epoch_mismatch",
-            entry["sourceEpoch"] == exit["sourceEpoch"],
-        ),
-        (
-            "entry_record_id_missing",
-            entry["sourceRecordId"]
-                .as_str()
-                .is_some_and(|id| !id.is_empty()),
-        ),
-        (
-            "exit_record_id_missing",
-            exit["sourceRecordId"]
-                .as_str()
-                .is_some_and(|id| !id.is_empty()),
-        ),
-        (
-            "entry_cursor_invalid",
-            entry["sourceCursor"]
-                .as_u64()
-                .is_some_and(|cursor| cursor > 0),
-        ),
-        (
-            "exit_cursor_invalid",
-            exit["sourceCursor"]
-                .as_u64()
-                .is_some_and(|cursor| cursor > 0),
-        ),
-        (
-            "entry_quote_invalid",
-            entry["bid"]
-                .as_f64()
-                .is_some_and(|bid| bid.is_finite() && bid > 0.0)
-                && entry["ask"].as_f64().is_some_and(|ask| {
-                    ask.is_finite() && ask >= entry["bid"].as_f64().unwrap_or_default()
-                }),
-        ),
-        (
-            "exit_quote_invalid",
-            exit["bid"]
-                .as_f64()
-                .is_some_and(|bid| bid.is_finite() && bid > 0.0)
-                && exit["ask"].as_f64().is_some_and(|ask| {
-                    ask.is_finite() && ask >= exit["bid"].as_f64().unwrap_or_default()
-                }),
-        ),
-        (
-            "entry_quote_stale_or_after_decision",
-            entry_time <= markout.signal_timestamp_ms
-                && markout.signal_timestamp_ms.saturating_sub(entry_time) <= freshness,
-        ),
-        (
-            "exit_quote_stale_or_after_observation",
-            exit_time <= markout.evaluated_timestamp_ms
-                && markout.evaluated_timestamp_ms.saturating_sub(exit_time) <= freshness,
-        ),
-        ("barriers_not_causal", barriers_causal),
-        (
-            "source_event_count_mismatch",
-            source_path["coverage"]["eventCount"].as_u64() == Some(events.len() as u64),
-        ),
-        (
-            "source_event_digest_mismatch",
-            source_path["coverage"]["sourceEventIdsSha256"].as_str()
-                == Some(event_ids_digest.as_str()),
-        ),
-        (
-            "coverage_epoch_mismatch",
-            source_path["coverage"]["sourceEpoch"] == entry["sourceEpoch"],
-        ),
-        (
-            "coverage_cursor_start_mismatch",
-            source_path["coverage"]["sourceCursorStart"] == entry["sourceCursor"],
-        ),
-        (
-            "coverage_cursor_end_mismatch",
-            source_path["coverage"]["sourceCursorEnd"] == exit["sourceCursor"],
-        ),
-        (
-            "first_event_cursor_mismatch",
-            events
-                .first()
-                .and_then(|event| event["sourceCursor"].as_u64())
-                == source_path["coverage"]["sourceCursorStart"].as_u64(),
-        ),
-        (
-            "last_event_cursor_mismatch",
-            events
-                .last()
-                .and_then(|event| event["sourceCursor"].as_u64())
-                == source_path["coverage"]["sourceCursorEnd"].as_u64(),
-        ),
-        (
-            "first_event_does_not_match_entry_quote",
-            events.first().is_some_and(|event| {
-                event["sourceCursor"] == entry["sourceCursor"]
-                    && event["sourceRecordId"] == entry["sourceRecordId"]
-                    && event["timestampMs"] == entry["timestampMs"]
-            }),
-        ),
-        (
-            "last_event_does_not_match_exit_quote",
-            events.last().is_some_and(|event| {
-                event["sourceCursor"] == exit["sourceCursor"]
-                    && event["sourceRecordId"] == exit["sourceRecordId"]
-                    && event["timestampMs"] == exit["timestampMs"]
-            }),
-        ),
-        (
-            "maximum_gap_mismatch",
-            source_path["coverage"]["maximumGapMs"].as_u64() == Some(maximum_gap_ms),
-        ),
-        (
-            "maximum_gap_exceeded",
-            source_path["coverage"]["maximumGapMs"]
-                .as_u64()
-                .zip(
-                    source_path["coverage"]["sampleIntervalMs"]
-                        .as_u64()
-                        .zip(source_path["coverage"]["freshnessMaxAgeMs"].as_u64()),
-                )
-                .is_some_and(|(gap, (interval, freshness))| {
-                    gap <= interval.saturating_add(freshness)
-                }),
-        ),
-        (
-            "source_event_invalid",
-            !events.iter().any(|event| {
-                event["sourceSystem"] != "paper_exchange.market_mark_evidence"
-                    || event["sourceEpoch"] != entry["sourceEpoch"]
-                    || event["sourceCursor"]
-                        .as_u64()
-                        .is_none_or(|cursor| cursor == 0)
-                    || event["sourceRecordId"].as_str().is_none_or(str::is_empty)
-                    || event["timestampMs"]
-                        .as_u64()
-                        .is_none_or(|timestamp| timestamp < entry_time || timestamp > exit_time)
-                    || event["bid"]
-                        .as_f64()
-                        .is_none_or(|price| !price.is_finite() || price <= 0.0)
-                    || event["ask"].as_f64().is_none_or(|price| {
-                        !price.is_finite() || price < event["bid"].as_f64().unwrap_or_default()
-                    })
-            }),
-        ),
-        (
-            "source_events_out_of_order",
-            !events.windows(2).any(|pair| {
-                pair[0]["timestampMs"]
-                    .as_u64()
-                    .zip(pair[1]["timestampMs"].as_u64())
-                    .is_none_or(|(previous, current)| current < previous)
-                    || pair[0]["sourceCursor"]
-                        .as_u64()
-                        .zip(pair[1]["sourceCursor"].as_u64())
-                        .is_none_or(|(previous, current)| current <= previous)
-            }),
-        ),
-    ];
-    if let Some((reason, _)) = path_checks.iter().find(|(_, valid)| !valid) {
-        return unavailable("incomplete", reason);
-    }
-    let observation_end = markout.evaluated_timestamp_ms.min(expiry);
-    let observation_window_complete =
-        markout.evaluated_timestamp_ms >= expiry && exit_time >= expiry;
-    for event in events {
-        let Some(timestamp) = event["timestampMs"].as_u64() else {
-            continue;
-        };
-        if timestamp < markout.signal_timestamp_ms {
-            continue;
-        }
-        if timestamp > observation_end {
-            break;
-        }
-        let Some(price) = event[price_key].as_f64() else {
-            return unavailable("incomplete", "executable_side_quote_missing");
-        };
-        // Evaluate the stop first when one source quote crosses both barriers.
-        let trigger_kind = match direction {
-            "bullish" | "long" if price <= stop => Some("stop"),
-            "bullish" | "long" if price >= target => Some("target"),
-            "bearish" | "short" if price >= stop => Some("stop"),
-            "bearish" | "short" if price <= target => Some("target"),
-            _ => None,
-        };
-        if let Some(trigger_kind) = trigger_kind {
-            return RevSfpCounterfactualPath {
-                status: "triggered".to_owned(),
-                observation_window_complete,
-                fallback: "unchanged_baseline".to_owned(),
-                trigger_kind: Some(trigger_kind.to_owned()),
-                executable_side: Some(side.to_owned()),
-                trigger_timestamp_ms: Some(timestamp),
-                trigger_quote_price: Some(price),
-                source_record_id: event["sourceRecordId"].as_str().map(str::to_owned),
-                observation_end_timestamp_ms: Some(observation_end),
-                reason: None,
-            };
-        }
-    }
-    RevSfpCounterfactualPath {
-        status: "no_trigger".to_owned(),
-        observation_window_complete,
-        fallback: "unchanged_baseline".to_owned(),
-        trigger_kind: None,
-        executable_side: Some(side.to_owned()),
-        trigger_timestamp_ms: None,
-        trigger_quote_price: None,
-        source_record_id: None,
-        observation_end_timestamp_ms: Some(observation_end),
-        reason: Some(if observation_window_complete {
-            "no_barrier_crossing_through_source_expiry".to_owned()
-        } else {
-            "no_barrier_crossing_through_observed_path_end".to_owned()
-        }),
-    }
-}
-
 fn rev_sfp_alternative_arm_request(
     instance: &serde_json::Value,
     markout: &ScoutMarkoutRequest,
-    observation: &serde_json::Value,
+    _observation: &serde_json::Value,
 ) -> Option<RevSfpAlternativeArmRequest> {
     let mut attribution: strategies::StructureAttribution =
         serde_json::from_value(instance.get("structure_attribution")?.clone()).ok()?;
@@ -1399,11 +467,25 @@ fn rev_sfp_alternative_arm_request(
         .map(str::to_owned);
     let profile_version = instance["source_learning_profile_version"].as_u64();
     let context = attribution.context.as_ref();
+    let decision_time_ms = markout.signal_timestamp_ms;
+    let stale = context.is_some_and(|context| {
+        context
+            .expiry_at_ms
+            .is_some_and(|expiry| decision_time_ms > expiry)
+            || context
+                .occurred_at_ms
+                .is_some_and(|time| time > decision_time_ms)
+            || context
+                .detected_at_ms
+                .is_some_and(|time| time > decision_time_ms)
+            || context
+                .confirmed_at_ms
+                .is_some_and(|time| time > decision_time_ms)
+    });
     let geometry_complete = context.is_some_and(|context| {
         context.level.is_some()
             && context.sweep_extreme.is_some()
             && context.atr_at_sweep.is_some()
-            && context.penetration_atr.is_some()
             && context.target_level.is_some()
             && context.occurred_at_ms.is_some()
             && context.detected_at_ms.is_some()
@@ -1411,80 +493,6 @@ fn rev_sfp_alternative_arm_request(
             && context.expiry_at_ms.is_some()
             && context.confirmation_bars.is_some()
     });
-    let decision_time_ms = markout.signal_timestamp_ms;
-    let stale = context.is_some_and(|context| {
-        context
-            .occurred_at_ms
-            .is_some_and(|time| time > decision_time_ms)
-            || context
-                .detected_at_ms
-                .is_some_and(|time| time > decision_time_ms)
-            || context
-                .confirmed_at_ms
-                .is_some_and(|time| time > decision_time_ms)
-            || context
-                .expiry_at_ms
-                .is_some_and(|time| decision_time_ms > time)
-    });
-    let chronology_valid = context.is_some_and(|context| {
-        context
-            .occurred_at_ms
-            .zip(context.detected_at_ms)
-            .zip(context.confirmed_at_ms)
-            .zip(context.expiry_at_ms)
-            .is_some_and(|(((occurred, detected), confirmed), expiry)| {
-                occurred <= detected
-                    && detected <= confirmed
-                    && confirmed <= decision_time_ms
-                    && decision_time_ms <= expiry
-            })
-    });
-    let source_path = &observation["sourceQuotePath"];
-    let fx_path = &observation["quoteFxPath"];
-    let costs = &observation["modeledExecutionCostEvidence"];
-    let entry_price = context.and_then(|context| match context.direction.as_deref() {
-        Some("bullish" | "long") => source_path["entryQuote"]["ask"].as_f64(),
-        Some("bearish" | "short") => source_path["entryQuote"]["bid"].as_f64(),
-        _ => None,
-    });
-    const MIN_STRUCTURE_STOP_BUFFER_ATR: f64 = 0.05;
-    let barriers_valid = context.is_some_and(|context| {
-        entry_price
-            .zip(context.sweep_extreme)
-            .zip(context.atr_at_sweep)
-            .zip(context.level)
-            .zip(context.target_level)
-            .is_some_and(|((((entry, sweep_extreme), atr), level), target)| {
-                let stop = match context.direction.as_deref() {
-                    Some("bullish" | "long") => sweep_extreme - MIN_STRUCTURE_STOP_BUFFER_ATR * atr,
-                    Some("bearish" | "short") => {
-                        sweep_extreme + MIN_STRUCTURE_STOP_BUFFER_ATR * atr
-                    }
-                    _ => return false,
-                };
-                stop.is_finite()
-                    && match context.direction.as_deref() {
-                        Some("bullish" | "long") => {
-                            stop < sweep_extreme
-                                && stop < level
-                                && stop < entry
-                                && target > level
-                                && target > entry
-                        }
-                        Some("bearish" | "short") => {
-                            stop > sweep_extreme
-                                && stop > level
-                                && stop > entry
-                                && target < level
-                                && target < entry
-                        }
-                        _ => false,
-                    }
-            })
-    });
-    let source_path_event_count = source_path["sourceEvents"].as_array().map_or(0, Vec::len);
-    let cost_lineage_complete = scout_structure_cost_lineage_complete(observation, markout);
-
     let mut blockers = Vec::new();
     if source_event_id.is_none() {
         blockers.push("source_insight_event_id_missing".to_owned());
@@ -1498,47 +506,15 @@ fn rev_sfp_alternative_arm_request(
     if !geometry_complete {
         blockers.push("causal_decision_geometry_incomplete".to_owned());
     }
-    if geometry_complete && !barriers_valid {
-        blockers.push("structural_barriers_not_beyond_decision_entry".to_owned());
-    }
     if stale {
         blockers.push("decision_time_outside_source_geometry_window".to_owned());
     }
-    if geometry_complete && !chronology_valid && !stale {
-        blockers.push("source_geometry_timeline_invalid".to_owned());
-    }
-    if source_path_event_count == 0 || source_path["status"] != "complete" {
-        blockers.push("causal_executable_quote_series_unavailable".to_owned());
-    }
-    if !cost_lineage_complete {
-        blockers.push("quote_fx_or_modeled_fee_lineage_incomplete".to_owned());
-    }
-    // The source may identify a confirmed opposing swing, but current Scout
-    // marks do not provide size-aware fills or fee schedules at this arm's
-    // hypothetical exit time.
-    if context.and_then(|context| context.target_level).is_none() {
-        blockers.push("opposing_structure_target_geometry_unavailable".to_owned());
-    }
+    // Assignment identity and structural geometry survive; outcome/path
+    // eligibility does not. No hypothetical quote series is generated.
+    blockers.push("historical_quote_path_retired".to_owned());
     blockers.push("alternative_exit_fee_schedule_unavailable".to_owned());
     blockers.push("market_depth_and_fill_evidence_unavailable".to_owned());
-
-    let status = if stale {
-        "stale"
-    } else if !geometry_complete
-        || !chronology_valid
-        || !barriers_valid
-        || source_event_id.is_none()
-        || profile_id.is_none()
-        || profile_version.is_none_or(|version| version == 0)
-        || !attribution.has_verified_parameters()
-        || source_path_event_count == 0
-        || source_path["status"] != "complete"
-        || !cost_lineage_complete
-    {
-        "incomplete"
-    } else {
-        "untested"
-    };
+    let status = if stale { "stale" } else { "incomplete" };
     let identity = serde_json::to_vec(&(
         source_event_id.as_deref(),
         attribution.opportunity_cluster_id.as_str(),
@@ -1551,38 +527,29 @@ fn rev_sfp_alternative_arm_request(
         attribution.parameters_sha256.as_str(),
     ))
     .unwrap_or_default();
-    let request_fingerprint = format!("{:x}", sha2::Sha256::digest(identity));
-    let source_quote_path_digest = source_path["coverage"]["sourceEventIdsSha256"]
-        .as_str()
-        .filter(|digest| digest.starts_with("sha256:") && digest.len() == 71)
-        .map(str::to_owned);
-    let quote_fx_path_digest = fx_path["coverage"]["sourceEventIdsSha256"]
-        .as_str()
-        .filter(|digest| digest.starts_with("sha256:") && digest.len() == 71)
-        .map(str::to_owned);
-    let baseline_arm_id = format!("rev-sfp-baseline:{}", &request_fingerprint[..24]);
-    let candidate_arm_id = format!(
-        "rev-sfp-structural-stop-target:{}",
-        &request_fingerprint[..24]
-    );
+    let fingerprint = format!("{:x}", sha2::Sha256::digest(identity));
+    let baseline_id = format!("rev-sfp-baseline:{}", &fingerprint[..24]);
+    let candidate_id = format!("rev-sfp-structural-stop-target:{}", &fingerprint[..24]);
+    const MIN_STRUCTURE_STOP_BUFFER_ATR: f64 = 0.05;
+    let stop_price = context.and_then(|context| {
+        context
+            .sweep_extreme
+            .zip(context.atr_at_sweep)
+            .and_then(|(extreme, atr)| {
+                let price = match context.direction.as_deref() {
+                    Some("bullish" | "long") => extreme - MIN_STRUCTURE_STOP_BUFFER_ATR * atr,
+                    Some("bearish" | "short") => extreme + MIN_STRUCTURE_STOP_BUFFER_ATR * atr,
+                    _ => f64::NAN,
+                };
+                (price.is_finite() && price > 0.0).then_some(price)
+            })
+    });
     let baseline_arm = RevSfpAlternativeArm {
-        arm_id: baseline_arm_id.clone(),
+        arm_id: baseline_id,
         arm_role: "baseline".to_owned(),
         hypothesis: "unchanged_strategy".to_owned(),
         status: "preserved".to_owned(),
-        path_lineage_id: format!("{baseline_arm_id}:path"),
-        source_quote_path_status: source_path["status"]
-            .as_str()
-            .unwrap_or("unavailable")
-            .to_owned(),
-        quote_fx_path_status: fx_path["status"]
-            .as_str()
-            .unwrap_or("unavailable")
-            .to_owned(),
-        modeled_cost_status: costs["status"].as_str().unwrap_or("unavailable").to_owned(),
-        source_quote_path_digest: source_quote_path_digest.clone(),
-        quote_fx_path_digest: quote_fx_path_digest.clone(),
-        counterfactual_path: None,
+        modeled_cost_status: "incomplete_historical_quote_path_retired".to_owned(),
         stop_anchor: None,
         stop_price: None,
         stop_buffer_atr: None,
@@ -1590,41 +557,15 @@ fn rev_sfp_alternative_arm_request(
         target_price: None,
         blockers: Vec::new(),
     };
-    let mut candidate_arm = RevSfpAlternativeArm {
-        arm_id: candidate_arm_id.clone(),
+    let candidate_arm = RevSfpAlternativeArm {
+        arm_id: candidate_id,
         arm_role: "context".to_owned(),
         hypothesis: "sweep_extreme_plus_0_05_atr_stop_confirmed_opposing_swing_target".to_owned(),
         status: status.to_owned(),
-        path_lineage_id: format!("{candidate_arm_id}:path"),
-        source_quote_path_status: source_path["status"]
-            .as_str()
-            .unwrap_or("unavailable")
-            .to_owned(),
-        quote_fx_path_status: fx_path["status"]
-            .as_str()
-            .unwrap_or("unavailable")
-            .to_owned(),
-        modeled_cost_status: if cost_lineage_complete {
-            "per_arm_exit_fee_schedule_unavailable".to_owned()
-        } else {
-            "incomplete".to_owned()
-        },
-        source_quote_path_digest,
-        quote_fx_path_digest,
-        counterfactual_path: None,
+        modeled_cost_status: "incomplete_historical_quote_path_retired".to_owned(),
         stop_anchor: context
             .and_then(|context| context.sweep_extreme.map(|_| "sweep_extreme".to_owned())),
-        stop_price: context.and_then(|context| {
-            context
-                .sweep_extreme
-                .zip(context.atr_at_sweep)
-                .map(|(extreme, atr)| match context.direction.as_deref() {
-                    Some("bullish" | "long") => extreme - MIN_STRUCTURE_STOP_BUFFER_ATR * atr,
-                    Some("bearish" | "short") => extreme + MIN_STRUCTURE_STOP_BUFFER_ATR * atr,
-                    _ => f64::NAN,
-                })
-                .filter(|price| price.is_finite() && *price > 0.0)
-        }),
+        stop_price,
         stop_buffer_atr: Some(MIN_STRUCTURE_STOP_BUFFER_ATR),
         target_anchor: context.and_then(|context| {
             context
@@ -1634,19 +575,13 @@ fn rev_sfp_alternative_arm_request(
         target_price: context.and_then(|context| context.target_level),
         blockers: blockers.clone(),
     };
-    candidate_arm.counterfactual_path = Some(project_rev_sfp_counterfactual_path(
-        &attribution,
-        markout,
-        source_path,
-        candidate_arm.stop_price,
-    ));
     if let Some(context) = attribution.context.as_mut() {
         context.scout_arm_evidence = Some(strategies::StructureScoutArmEvidence {
             schema_version: 1,
             signal_timestamp_ms: markout.signal_timestamp_ms,
             evaluated_timestamp_ms: markout.evaluated_timestamp_ms,
-            request_id: format!("rev-sfp-trial:v1:{request_fingerprint}"),
-            comparison_id: format!("rev-sfp-comparison:v1:{request_fingerprint}"),
+            request_id: format!("rev-sfp-trial:v1:{fingerprint}"),
+            comparison_id: format!("rev-sfp-comparison:v1:{fingerprint}"),
             arm_id: candidate_arm.arm_id.clone(),
             arm_role: candidate_arm.arm_role.clone(),
             hypothesis: candidate_arm.hypothesis.clone(),
@@ -1656,30 +591,14 @@ fn rev_sfp_alternative_arm_request(
             stop_buffer_atr: candidate_arm.stop_buffer_atr,
             target_anchor: candidate_arm.target_anchor.clone(),
             target_price: candidate_arm.target_price,
-            source_quote_path_digest: candidate_arm.source_quote_path_digest.clone(),
-            quote_fx_path_digest: candidate_arm.quote_fx_path_digest.clone(),
             modeled_cost_status: candidate_arm.modeled_cost_status.clone(),
-            counterfactual_path: candidate_arm.counterfactual_path.as_ref().map(|path| {
-                strategies::StructureScoutCounterfactualPath {
-                    status: path.status.clone(),
-                    observation_window_complete: path.observation_window_complete,
-                    fallback: path.fallback.clone(),
-                    trigger_kind: path.trigger_kind.clone(),
-                    executable_side: path.executable_side.clone(),
-                    trigger_timestamp_ms: path.trigger_timestamp_ms,
-                    trigger_quote_price: path.trigger_quote_price,
-                    source_record_id: path.source_record_id.clone(),
-                    observation_end_timestamp_ms: path.observation_end_timestamp_ms,
-                    reason: path.reason.clone(),
-                }
-            }),
-            blockers: candidate_arm.blockers.clone(),
+            blockers: blockers.clone(),
         });
     }
     Some(RevSfpAlternativeArmRequest {
         schema_version: 1,
-        request_id: format!("rev-sfp-trial:v1:{request_fingerprint}"),
-        comparison_id: format!("rev-sfp-comparison:v1:{request_fingerprint}"),
+        request_id: format!("rev-sfp-trial:v1:{fingerprint}"),
+        comparison_id: format!("rev-sfp-comparison:v1:{fingerprint}"),
         status: status.to_owned(),
         source_insight_event_id: source_event_id,
         opportunity_cluster_id: attribution.opportunity_cluster_id.clone(),
@@ -1689,16 +608,7 @@ fn rev_sfp_alternative_arm_request(
         attribution,
         baseline_arm,
         candidate_arm,
-        source_quote_path_status: source_path["status"]
-            .as_str()
-            .unwrap_or("unavailable")
-            .to_owned(),
-        quote_fx_path_status: fx_path["status"]
-            .as_str()
-            .unwrap_or("unavailable")
-            .to_owned(),
-        modeled_cost_status: costs["status"].as_str().unwrap_or("unavailable").to_owned(),
-        source_path_event_count,
+        modeled_cost_status: "incomplete_historical_quote_path_retired".to_owned(),
         blockers,
     })
 }
@@ -1750,8 +660,6 @@ fn scout_markout_observation(
             markout.exit_ask,
             markout.long_gross_percent,
             markout.short_gross_percent,
-            markout.path_high,
-            markout.path_low,
         ]
         .into_iter()
         .flatten()
@@ -1782,8 +690,6 @@ fn scout_markout_observation(
         "short_gross_percent": markout.short_gross_percent,
         "long_net_percent": markout.long_net_percent,
         "short_net_percent": markout.short_net_percent,
-        "path_high": markout.path_high,
-        "path_low": markout.path_low,
         "long_time_to_positive_net_seconds": markout.long_time_to_positive_net_seconds,
         "short_time_to_positive_net_seconds": markout.short_time_to_positive_net_seconds,
         "scout_path_evidence": scout_path_evidence,
@@ -1792,11 +698,17 @@ fn scout_markout_observation(
 
 fn persisted_scout_path_evidence(value: Option<&serde_json::Value>) -> serde_json::Value {
     let Some(value) = value else {
-        return serde_json::json!({"schema_version":1,"status":"unknown","reason":"legacy_markout_missing_path_evidence","maximum_favorable_excursion_percent":null,"maximum_adverse_excursion_percent":null});
+        return serde_json::json!({
+            "schema_version": 1,
+            "status": "unknown",
+            "reason": "legacy_markout_missing_excursion_summary",
+            "maximum_favorable_excursion_percent": null,
+            "maximum_adverse_excursion_percent": null
+        });
     };
     let status = value.get("status").and_then(serde_json::Value::as_str);
     let complete = value.get("complete").and_then(serde_json::Value::as_bool);
-    let valid_v1 = value
+    let valid = value
         .get("schema_version")
         .and_then(serde_json::Value::as_u64)
         == Some(1)
@@ -1809,11 +721,47 @@ fn persisted_scout_path_evidence(value: Option<&serde_json::Value>) -> serde_jso
             .and_then(serde_json::Value::as_u64)
             == Some(1)
             && status == Some("unavailable");
-    if valid_v1 {
-        value.clone()
-    } else {
-        serde_json::json!({"schema_version":1,"status":"unknown","reason":"unsupported_or_malformed_path_evidence","source_value":value,"maximum_favorable_excursion_percent":null,"maximum_adverse_excursion_percent":null})
+    let mut summary = serde_json::Map::new();
+    summary.insert("schema_version".to_owned(), serde_json::json!(1));
+    summary.insert(
+        "status".to_owned(),
+        serde_json::json!(if valid && status == Some("unavailable") {
+            "unavailable"
+        } else {
+            "incomplete"
+        }),
+    );
+    summary.insert("complete".to_owned(), serde_json::json!(false));
+    // Explicit scalar allowlist: never clone the source value, since legacy
+    // payloads may include per-quote samples, points or source-record arrays.
+    for key in [
+        "reason",
+        "source",
+        "direction",
+        "executable_side",
+        "maximum_favorable_excursion_percent",
+        "maximum_adverse_excursion_percent",
+        "long_mfe_percent",
+        "long_mae_percent",
+        "short_mfe_percent",
+        "short_mae_percent",
+    ] {
+        let Some(candidate) = value.get(key) else {
+            continue;
+        };
+        let scalar = match candidate {
+            serde_json::Value::String(text) if text.len() <= 128 => Some(candidate.clone()),
+            serde_json::Value::Number(number) if number.as_f64().is_some_and(f64::is_finite) => {
+                Some(candidate.clone())
+            }
+            serde_json::Value::Bool(_) => Some(candidate.clone()),
+            _ => None,
+        };
+        if let Some(scalar) = scalar {
+            summary.insert(key.to_owned(), scalar);
+        }
     }
+    serde_json::Value::Object(summary)
 }
 
 fn structure_outcome_disposition(
@@ -1904,7 +852,7 @@ fn structure_outcome_disposition(
 async fn record_scout_markout_observation(
     service: &ServiceState,
     decision_id: &str,
-    observation: serde_json::Value,
+    mut observation: serde_json::Value,
 ) -> Result<(), (StatusCode, String)> {
     let mut state = service.scout.data.lock().await;
     ensure_scout_instance_loaded(&mut state, &service.scout.path, decision_id)
@@ -1912,17 +860,28 @@ async fn record_scout_markout_observation(
     let Some(instance) = state.scout_instances.get_mut(decision_id) else {
         return Ok(());
     };
-    let observations = instance
+    let original = instance
         .get("scout_markout_observations")
         .and_then(serde_json::Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let mut observations = original.clone();
+    for existing in &mut observations {
+        strip_scout_historical_paths(existing);
+        if let Some(summary) = existing.get("scout_path_evidence") {
+            existing["scout_path_evidence"] = persisted_scout_path_evidence(Some(summary));
+        }
+    }
+    strip_scout_historical_paths(&mut observation);
+    if let Some(summary) = observation.get("scout_path_evidence") {
+        observation["scout_path_evidence"] = persisted_scout_path_evidence(Some(summary));
+    }
+    let history_sanitized = observations != original;
     let duplicate_index = observations.iter().position(|existing| {
         existing["kind"] == observation["kind"]
             && (observation["kind"] == "strategy_exit"
                 || existing["horizon_seconds"] == observation["horizon_seconds"])
     });
-    let mut observations = observations;
     if let Some(index) = duplicate_index {
         let existing_trial = &observations[index]["revSfpAlternativeArmRequest"];
         let new_trial = &observation["revSfpAlternativeArmRequest"];
@@ -1932,10 +891,11 @@ async fn record_scout_markout_observation(
             && (existing_trial.is_null()
                 || (old_status == Some("incomplete")
                     && matches!(new_status, Some("stale" | "untested"))));
-        if !should_upgrade {
+        if should_upgrade {
+            observations[index]["revSfpAlternativeArmRequest"] = new_trial.clone();
+        } else if !history_sanitized {
             return Ok(());
         }
-        observations[index]["revSfpAlternativeArmRequest"] = new_trial.clone();
     } else {
         observations.push(observation);
     }
@@ -6518,177 +5478,12 @@ mod scout_markout_instance_tests {
     }
 
     fn complete_structure_cost_observation() -> serde_json::Value {
-        let source_event_digest = format!(
-            "sha256:{:x}",
-            sha2::Sha256::digest(
-                serde_json::to_vec(&vec![
-                    "quote:BTC-USDT:1",
-                    "quote-event-2",
-                    "quote:BTC-USDT:3",
-                ])
-                .unwrap(),
-            )
-        );
-        let fx_event_digest = format!(
-            "sha256:{:x}",
-            sha2::Sha256::digest(
-                serde_json::to_vec(&vec!["quote:USDT-USD:3", "fx-event-4", "quote:USDT-USD:5"])
-                    .unwrap(),
-            )
-        );
-        let quote = |symbol: &str, epoch: &str, cursor: u64, timestamp: u64| {
-            serde_json::json!({
-                "sourceSystem":"paper_exchange.market_mark_evidence",
-                "sourceEpoch":epoch,"sourceCursor":cursor,
-                "sourceRecordId":format!("quote:{symbol}:{cursor}"),
-                "timestampMs":timestamp,"bid":100.0,"ask":100.1
-            })
-        };
-        let fee = |cursor: u64, requested_at: u64| {
-            serde_json::json!({
-                "requestedAtUtcMs":requested_at,
-                "status":"matched",
-                "schedule":{
-                    "instrument_class":"spot","fee_currency_convention":"quote",
-                    "source_epoch":"fee-epoch","source_cursor":cursor,
-                    "source_record_id":format!("fee:{cursor}"),"fee_schedule_id":"spot-fees",
-                    "fee_schedule_version":"v1","taker_rate":0.001,
-                    "source_timestamp_utc_ms":requested_at,"effective_from_utc_ms":1,
-                    "effective_to_utc_ms":null
-                }
-            })
-        };
         serde_json::json!({
-            "sourceQuotePath":{
-                "schemaVersion":1,"status":"complete","symbol":"BTC-USDT",
-                "sourceSystem":"paper_exchange.market_mark_evidence",
-                "entryQuote":quote("BTC-USDT","market-epoch",1,100),
-                "exitQuote":quote("BTC-USDT","market-epoch",3,200),
-                "sourceEvents":[
-                    quote("BTC-USDT","market-epoch",1,100),
-                    {"sourceSystem":"paper_exchange.market_mark_evidence",
-                        "sourceEpoch":"market-epoch","sourceCursor":2,"sourceRecordId":"quote-event-2",
-                        "timestampMs":150,"bid":100.5,"ask":100.6},
-                    quote("BTC-USDT","market-epoch",3,200)
-                ],
-                "coverage":{"sourceEpoch":"market-epoch","sourceCursorStart":1,
-                    "sourceCursorEnd":3,"eventCount":3,"maximumGapMs":50,
-                    "sampleIntervalMs":100,"freshnessMaxAgeMs":10,
-                    "sourceEventIdsSha256":source_event_digest}
-            },
-            "quoteFxPath":{
-                "schemaVersion":1,"status":"complete","symbol":"USDT-USD",
-                "sourceSystem":"paper_exchange.market_mark_evidence",
-                "entryQuote":quote("USDT-USD","fx-epoch",3,100),
-                "exitQuote":quote("USDT-USD","fx-epoch",5,200),
-                "sourceEvents":[
-                    quote("USDT-USD","fx-epoch",3,100),
-                    {"sourceSystem":"paper_exchange.market_mark_evidence",
-                        "sourceEpoch":"fx-epoch","sourceCursor":4,"sourceRecordId":"fx-event-4",
-                        "timestampMs":150,"bid":0.9999,"ask":1.0001},
-                    quote("USDT-USD","fx-epoch",5,200)
-                ],
-                "coverage":{"sourceEpoch":"fx-epoch","sourceCursorStart":3,
-                    "sourceCursorEnd":5,"eventCount":3,"maximumGapMs":50,
-                    "sampleIntervalMs":100,"freshnessMaxAgeMs":10,
-                    "sourceEventIdsSha256":fx_event_digest}
-            },
-            "modeledExecutionCostEvidence":{
-                "schemaVersion":1,"status":"fee_schedule_lineage_complete",
-                "entry":fee(5,100),"exit":fee(6,200)
+            "modeledExecutionCostEvidence": {
+                "schemaVersion": 1,
+                "status": "fee_schedule_lineage_complete",
+                "model": "paper_exchange_spot_taker_fees_v1"
             }
-        })
-    }
-
-    fn counterfactual_path_fixture(
-        direction: &str,
-        stop: f64,
-        target: f64,
-        expiry: u64,
-        path_status: &str,
-        events: Vec<serde_json::Value>,
-    ) -> (
-        strategies::StructureAttribution,
-        ScoutMarkoutRequest,
-        serde_json::Value,
-    ) {
-        let (instance, mut markout) = rev_sfp_trial_fixture();
-        let mut attribution: strategies::StructureAttribution =
-            serde_json::from_value(instance["structure_attribution"].clone()).unwrap();
-        let context = attribution.context.as_mut().unwrap();
-        context.direction = Some(direction.to_owned());
-        context.sweep_extreme = Some(stop);
-        context.target_level = Some(target);
-        context.expiry_at_ms = Some(expiry);
-        markout.signal_timestamp_ms = 100;
-        markout.evaluated_timestamp_ms = 200;
-        let entry_price = if matches!(direction, "bullish" | "long") {
-            serde_json::json!({
-                "sourceSystem":"paper_exchange.market_mark_evidence",
-                "sourceEpoch":"market","sourceCursor":1,"sourceRecordId":"entry",
-                "timestampMs":95,"bid":100.0,"ask":100.1
-            })
-        } else {
-            serde_json::json!({
-                "sourceSystem":"paper_exchange.market_mark_evidence",
-                "sourceEpoch":"market","sourceCursor":1,"sourceRecordId":"entry",
-                "timestampMs":95,"bid":99.9,"ask":100.0
-            })
-        };
-        let exit_price = serde_json::json!({
-            "sourceSystem":"paper_exchange.market_mark_evidence",
-            "sourceEpoch":"market","sourceCursor":999,"sourceRecordId":"exit",
-            "timestampMs":200,"bid":100.0,"ask":100.1
-        });
-        let mut source_events = vec![entry_price.clone()];
-        source_events.extend(events);
-        source_events.push(exit_price.clone());
-        let event_ids = source_events
-            .iter()
-            .filter_map(|event| event["sourceRecordId"].as_str())
-            .collect::<Vec<_>>();
-        let event_ids_digest = format!(
-            "sha256:{:x}",
-            sha2::Sha256::digest(serde_json::to_vec(&event_ids).unwrap())
-        );
-        let event_count = source_events.len();
-        let cursor_start = source_events
-            .first()
-            .and_then(|event| event["sourceCursor"].as_u64())
-            .unwrap_or(1);
-        let cursor_end = source_events
-            .last()
-            .and_then(|event| event["sourceCursor"].as_u64())
-            .unwrap_or(cursor_start);
-        let maximum_gap_ms = source_events
-            .windows(2)
-            .filter_map(|pair| {
-                pair[0]["timestampMs"]
-                    .as_u64()
-                    .zip(pair[1]["timestampMs"].as_u64())
-                    .map(|(previous, current)| current.saturating_sub(previous))
-            })
-            .max()
-            .unwrap_or_default();
-        let path = serde_json::json!({
-            "schemaVersion":1,"status":path_status,
-            "symbol":"BTC-USDT",
-            "sourceSystem":"paper_exchange.market_mark_evidence",
-            "entryQuote":entry_price,"exitQuote":exit_price,
-            "coverage":{"freshnessMaxAgeMs":10,"eventCount":event_count,
-                "maximumGapMs":maximum_gap_ms,"sampleIntervalMs":100,
-                "sourceEpoch":"market","sourceCursorStart":cursor_start,
-                "sourceCursorEnd":cursor_end,"sourceEventIdsSha256":event_ids_digest},
-            "sourceEvents":source_events
-        });
-        (attribution, markout, path)
-    }
-
-    fn path_event(timestamp: u64, bid: f64, ask: f64, id: &str) -> serde_json::Value {
-        serde_json::json!({
-            "sourceSystem":"paper_exchange.market_mark_evidence",
-            "sourceEpoch":"market","sourceCursor":timestamp,
-            "sourceRecordId":id,"timestampMs":timestamp,"bid":bid,"ask":ask
         })
     }
 
@@ -7004,7 +5799,7 @@ mod scout_markout_instance_tests {
     }
 
     #[test]
-    fn versioned_path_markout_preserves_coverage_and_legacy_unknown() {
+    fn versioned_scout_excursion_retains_only_scalar_metrics() {
         let request: ScoutMarkoutRequest = serde_json::from_value(serde_json::json!({
             "decision_id":"path-v1","symbol":"BTC-USDT","signal_timestamp_ms":1_000,
             "evaluated_timestamp_ms":61_000,"taker_fee_rate":0.001,"observation_only":true,
@@ -7017,10 +5812,19 @@ mod scout_markout_instance_tests {
         })).unwrap();
         let stored = persisted_scout_path_evidence(request.scout_path_evidence.as_ref());
         assert_eq!(stored["status"], "incomplete");
-        assert_eq!(stored["maximum_gap_ms"], 8_000);
+        assert_eq!(stored["complete"], false);
+        assert_eq!(stored["maximum_favorable_excursion_percent"], 0.4);
+        assert_eq!(stored["maximum_adverse_excursion_percent"], -0.2);
+        assert!(stored.get("sample_count").is_none());
+        assert!(stored.get("maximum_gap_ms").is_none());
+        assert!(stored.get("source_timestamps_monotonic").is_none());
         let instance = serde_json::json!({"decision_id":"path-v1","symbol":"BTC-USDT","direction":"bullish","signal_timestamp":1_000});
         let observation = scout_markout_observation(&instance, &request).unwrap();
-        assert_eq!(observation["scout_path_evidence"]["maximum_gap_ms"], 8_000);
+        assert!(
+            observation["scout_path_evidence"]
+                .get("maximum_gap_ms")
+                .is_none()
+        );
         let unknown = persisted_scout_path_evidence(None);
         assert_eq!(unknown["status"], "unknown");
         assert_eq!(
@@ -7323,7 +6127,7 @@ mod scout_markout_instance_tests {
     }
 
     #[test]
-    fn rev_sfp_cost_lineage_requires_source_quotes_fx_and_fee_schedules() {
+    fn scout_path_dependent_cost_certification_stays_incomplete_without_quote_series() {
         let observation = complete_structure_cost_observation();
         let markout = ScoutMarkoutRequest {
             symbol: "BTC-USDT".into(),
@@ -7331,21 +6135,8 @@ mod scout_markout_instance_tests {
             evaluated_timestamp_ms: 200,
             ..ScoutMarkoutRequest::default()
         };
-        assert!(scout_structure_cost_lineage_complete(
+        assert!(!scout_structure_cost_lineage_complete(
             &observation,
-            &markout
-        ));
-
-        let mut missing_fx = observation.clone();
-        missing_fx["quoteFxPath"]["status"] = serde_json::json!("partial");
-        assert!(!scout_structure_cost_lineage_complete(
-            &missing_fx,
-            &markout
-        ));
-        let mut missing_fees = observation;
-        missing_fees["modeledExecutionCostEvidence"]["status"] = serde_json::json!("partial");
-        assert!(!scout_structure_cost_lineage_complete(
-            &missing_fees,
             &markout
         ));
     }
@@ -7586,7 +6377,7 @@ mod scout_markout_instance_tests {
         let request = rev_sfp_alternative_arm_request(&instance, &markout, &observation).unwrap();
         assert_eq!(request.schema_version, 1);
         assert_eq!(
-            request.status, "untested",
+            request.status, "incomplete",
             "blockers={:?}",
             request.blockers
         );
@@ -7602,26 +6393,19 @@ mod scout_markout_instance_tests {
         assert_eq!(request.baseline_arm.arm_role, "baseline");
         assert_eq!(request.baseline_arm.status, "preserved");
         assert_eq!(request.candidate_arm.arm_role, "context");
-        assert_eq!(request.candidate_arm.status, "untested");
-        assert_ne!(
-            request.baseline_arm.path_lineage_id,
-            request.candidate_arm.path_lineage_id
-        );
-        assert_eq!(
-            request.baseline_arm.source_quote_path_digest,
-            request.candidate_arm.source_quote_path_digest
-        );
-        assert_eq!(
-            request.baseline_arm.quote_fx_path_digest,
-            request.candidate_arm.quote_fx_path_digest
-        );
+        assert_eq!(request.candidate_arm.status, "incomplete");
         assert_eq!(
             request.baseline_arm.modeled_cost_status,
-            "fee_schedule_lineage_complete"
+            "incomplete_historical_quote_path_retired"
         );
         assert_eq!(
             request.candidate_arm.modeled_cost_status,
-            "per_arm_exit_fee_schedule_unavailable"
+            "incomplete_historical_quote_path_retired"
+        );
+        assert!(
+            request
+                .blockers
+                .contains(&"historical_quote_path_retired".into())
         );
         assert_eq!(
             request.candidate_arm.stop_anchor.as_deref(),
@@ -7639,13 +6423,6 @@ mod scout_markout_instance_tests {
             Some("confirmed_opposing_swing")
         );
         assert_eq!(request.candidate_arm.target_price, Some(105.0));
-        let projected_path = request.candidate_arm.counterfactual_path.as_ref().unwrap();
-        assert_eq!(
-            projected_path.status, "no_trigger",
-            "reason={:?}",
-            projected_path.reason
-        );
-        assert_eq!(projected_path.fallback, "unchanged_baseline");
         let arm_evidence = request
             .attribution
             .context
@@ -7658,22 +6435,8 @@ mod scout_markout_instance_tests {
             arm_evidence.is_valid(),
             "invalid arm evidence: {arm_evidence:#?}"
         );
-        assert_eq!(arm_evidence.status, "untested");
+        assert_eq!(arm_evidence.status, "incomplete");
         assert_eq!(arm_evidence.stop_buffer_atr, Some(0.05));
-        assert_eq!(
-            arm_evidence
-                .counterfactual_path
-                .as_ref()
-                .map(|path| path.status.as_str()),
-            Some("no_trigger")
-        );
-        let mut fabricated_trigger = arm_evidence.clone();
-        fabricated_trigger
-            .counterfactual_path
-            .as_mut()
-            .unwrap()
-            .status = "triggered".to_owned();
-        assert!(!fabricated_trigger.is_valid());
         assert!(
             request
                 .blockers
@@ -7741,7 +6504,7 @@ mod scout_markout_instance_tests {
         );
         assert_eq!(
             learning_event["structure_attribution"]["context"]["scout_arm_evidence"]["status"],
-            "untested"
+            "incomplete"
         );
         assert_eq!(
             learning_event["structure_attribution"]["context"]["scout_arm_evidence"]["stop_buffer_atr"],
@@ -7749,7 +6512,7 @@ mod scout_markout_instance_tests {
         );
         assert_eq!(
             learning_event["structure_attribution"]["context"]["scout_arm_evidence"]["modeled_cost_status"],
-            "per_arm_exit_fee_schedule_unavailable"
+            "incomplete_historical_quote_path_retired"
         );
     }
 
@@ -7802,8 +6565,18 @@ mod scout_markout_instance_tests {
             &complete_structure_cost_observation(),
         )
         .unwrap();
+        let mut legacy_instance = instance.clone();
+        legacy_instance["scout_markout_observations"] = serde_json::json!([{
+            "kind":"horizon",
+            "horizon_seconds":60,
+            "sourceQuotePath":{"sourceEvents":[{"sourceRecordId":"legacy-quote","bid":100.0}]},
+            "quoteFxPath":{"sourceEvents":[{"sourceRecordId":"legacy-fx","bid":1.0}]},
+            "scout_path_evidence":{"schema_version":1,"status":"complete","complete":true,
+                "maximum_favorable_excursion_percent":0.75,"maximum_adverse_excursion_percent":-0.2,
+                "samples":[{"timestamp_ms":120,"bid":100.7}]}
+        }]);
         let mut initial = PersistedState::default();
-        insert_scout_instance(&mut initial, "decision-rev-sfp", instance.clone());
+        insert_scout_instance(&mut initial, "decision-rev-sfp", legacy_instance);
         persist_scout_state(&path, &initial, &["scout_instances@decision-rev-sfp"]).unwrap();
         let first = super::strategy_walk_forward_tests::test_service(
             &path,
@@ -7856,17 +6629,36 @@ mod scout_markout_instance_tests {
             .unwrap()
             .unwrap();
         assert_eq!(
-            restored["scout_markout_observations"][0]["revSfpAlternativeArmRequest"]["status"],
-            "untested"
+            restored["scout_markout_observations"][1]["revSfpAlternativeArmRequest"]["status"],
+            "incomplete"
         );
         assert_eq!(
-            restored["scout_markout_observations"][0]["revSfpAlternativeArmRequest"]["opportunity_cluster_id"],
+            restored["scout_markout_observations"][1]["revSfpAlternativeArmRequest"]["opportunity_cluster_id"],
             "cluster-exact-1"
         );
         assert_eq!(
-            restored["scout_markout_observations"][0]["revSfpAlternativeArmRequest"]["candidate_arm"]
-                ["counterfactual_path"]["status"],
-            "no_trigger"
+            restored["scout_markout_observations"][1]["revSfpAlternativeArmRequest"]["candidate_arm"]
+                ["status"],
+            "incomplete"
+        );
+        assert!(
+            restored["scout_markout_observations"][0]
+                .get("sourceQuotePath")
+                .is_none()
+        );
+        assert!(
+            restored["scout_markout_observations"][0]
+                .get("quoteFxPath")
+                .is_none()
+        );
+        assert_eq!(
+            restored["scout_markout_observations"][0]["scout_path_evidence"]["maximum_favorable_excursion_percent"],
+            0.75
+        );
+        assert!(
+            restored["scout_markout_observations"][0]["scout_path_evidence"]
+                .get("samples")
+                .is_none()
         );
         drop(restarted);
         let _ = std::fs::remove_file(&path);
@@ -7875,139 +6667,39 @@ mod scout_markout_instance_tests {
     }
 
     #[test]
-    fn rev_sfp_counterfactual_projection_uses_long_bid_and_short_ask_in_event_order() {
-        let long_events = vec![
-            path_event(96, 98.0, 98.1, "pre-decision-stop"),
-            path_event(110, 100.5, 100.6, "long-before-target"),
-            path_event(120, 105.2, 105.3, "long-target"),
-            path_event(130, 98.0, 98.1, "long-later-stop"),
-        ];
-        let (long_attribution, long_markout, long_path) =
-            counterfactual_path_fixture("bullish", 99.0, 105.0, 300, "complete", long_events);
-        let long = project_rev_sfp_counterfactual_path(
-            &long_attribution,
-            &long_markout,
-            &long_path,
-            Some(98.9),
-        );
-        assert_eq!(long.status, "triggered", "reason={:?}", long.reason);
-        assert_eq!(long.trigger_kind.as_deref(), Some("target"));
-        assert_eq!(long.executable_side.as_deref(), Some("sell_bid_for_long"));
-        assert_eq!(long.trigger_timestamp_ms, Some(120));
-        assert_eq!(long.trigger_quote_price, Some(105.2));
-        assert_eq!(long.source_record_id.as_deref(), Some("long-target"));
+    fn scout_markout_summary_strips_historical_points_but_preserves_scalar_metrics() {
+        let input = serde_json::json!({
+            "schema_version": 1,
+            "status": "complete",
+            "complete": true,
+            "source": "per_symbol_book_event",
+            "direction": "bullish",
+            "executable_side": "sell_bid_for_long",
+            "sample_count": 3,
+            "maximum_gap_ms": 8000,
+            "maximum_favorable_excursion_percent": 1.25,
+            "maximum_adverse_excursion_percent": -0.5,
+            "source_timestamps_monotonic": true,
+            "samples": [{"timestamp_ms": 1, "bid": 10.0}],
+            "sourceRecordIds": ["a", "b", "c"]
+        });
+        let stored = persisted_scout_path_evidence(Some(&input));
+        assert_eq!(stored["maximum_favorable_excursion_percent"], 1.25);
+        assert_eq!(stored["maximum_adverse_excursion_percent"], -0.5);
+        assert_eq!(stored["sample_count"], 3);
+        assert_eq!(stored["maximum_gap_ms"], 8000);
+        assert!(stored.get("samples").is_none());
+        assert!(stored.get("sourceRecordIds").is_none());
+        assert_eq!(stored.as_object().unwrap().len(), 11);
 
-        let (long_stop_attribution, long_stop_markout, long_stop_path) =
-            counterfactual_path_fixture(
-                "bullish",
-                99.0,
-                105.0,
-                300,
-                "complete",
-                vec![path_event(110, 98.8, 98.9, "long-stop")],
-            );
-        let long_stop = project_rev_sfp_counterfactual_path(
-            &long_stop_attribution,
-            &long_stop_markout,
-            &long_stop_path,
-            Some(98.9),
-        );
-        assert_eq!(long_stop.trigger_kind.as_deref(), Some("stop"));
-        assert_eq!(
-            long_stop.executable_side.as_deref(),
-            Some("sell_bid_for_long")
-        );
-        assert_eq!(long_stop.trigger_timestamp_ms, Some(110));
-
-        let short_events = vec![
-            path_event(96, 101.9, 102.0, "pre-decision-stop"),
-            path_event(110, 100.9, 101.2, "short-stop"),
-            path_event(120, 94.8, 95.0, "short-later-target"),
-        ];
-        let (short_attribution, short_markout, short_path) =
-            counterfactual_path_fixture("bearish", 101.0, 95.0, 300, "complete", short_events);
-        let short = project_rev_sfp_counterfactual_path(
-            &short_attribution,
-            &short_markout,
-            &short_path,
-            Some(101.1),
-        );
-        assert_eq!(short.status, "triggered");
-        assert_eq!(short.trigger_kind.as_deref(), Some("stop"));
-        assert_eq!(short.executable_side.as_deref(), Some("buy_ask_for_short"));
-        assert_eq!(short.trigger_timestamp_ms, Some(110));
-        assert_eq!(short.trigger_quote_price, Some(101.2));
-        assert_eq!(short.source_record_id.as_deref(), Some("short-stop"));
-        assert_eq!(short.fallback, "unchanged_baseline");
-
-        let (short_target_attribution, short_target_markout, short_target_path) =
-            counterfactual_path_fixture(
-                "bearish",
-                101.0,
-                95.0,
-                300,
-                "complete",
-                vec![path_event(110, 94.9, 95.0, "short-target")],
-            );
-        let short_target = project_rev_sfp_counterfactual_path(
-            &short_target_attribution,
-            &short_target_markout,
-            &short_target_path,
-            Some(101.1),
-        );
-        assert_eq!(short_target.trigger_kind.as_deref(), Some("target"));
-        assert_eq!(
-            short_target.executable_side.as_deref(),
-            Some("buy_ask_for_short")
-        );
-        assert_eq!(short_target.trigger_timestamp_ms, Some(110));
-    }
-
-    #[test]
-    fn rev_sfp_counterfactual_no_trigger_falls_back_and_bad_path_is_withheld() {
-        let events = vec![path_event(110, 100.5, 100.6, "no-trigger-1")];
-        let (attribution, markout, path) =
-            counterfactual_path_fixture("bullish", 99.0, 105.0, 300, "complete", events);
-        let no_trigger =
-            project_rev_sfp_counterfactual_path(&attribution, &markout, &path, Some(98.9));
-        assert_eq!(no_trigger.status, "no_trigger");
-        assert!(!no_trigger.observation_window_complete);
-        assert_eq!(no_trigger.fallback, "unchanged_baseline");
-        assert_eq!(no_trigger.trigger_quote_price, None);
-
-        let mut stale_attribution = attribution.clone();
-        stale_attribution.context.as_mut().unwrap().expiry_at_ms = Some(99);
-        let stale =
-            project_rev_sfp_counterfactual_path(&stale_attribution, &markout, &path, Some(98.9));
-        assert_eq!(stale.status, "stale");
-        assert_eq!(
-            stale.reason.as_deref(),
-            Some("decision_time_outside_source_geometry_window")
-        );
-
-        let mut incomplete_path = path.clone();
-        incomplete_path["status"] = serde_json::json!("partial");
-        let incomplete = project_rev_sfp_counterfactual_path(
-            &attribution,
-            &markout,
-            &incomplete_path,
-            Some(98.9),
-        );
-        assert_eq!(incomplete.status, "incomplete");
-        assert_eq!(incomplete.trigger_timestamp_ms, None);
-
-        let mut reordered_path = path;
-        reordered_path["sourceEvents"] = serde_json::json!([
-            path_event(120, 100.0, 100.1, "later"),
-            path_event(110, 105.2, 105.3, "out-of-order-target")
-        ]);
-        let reordered = project_rev_sfp_counterfactual_path(
-            &attribution,
-            &markout,
-            &reordered_path,
-            Some(98.9),
-        );
-        assert_eq!(reordered.status, "incomplete");
-        assert_eq!(reordered.trigger_timestamp_ms, None);
+        let mut legacy = serde_json::json!({
+            "sourceQuotePath":{"sourceEvents":[{"bid":10.0}]},
+            "quoteFxPath":{"sourceEvents":[{"bid":1.0}]},
+            "nested":{"quote_path_evidence":{"samples":[1,2]}}
+        });
+        strip_scout_historical_paths(&mut legacy);
+        assert!(legacy.get("sourceQuotePath").is_none());
+        assert!(legacy.get("quoteFxPath").is_none());
+        assert!(legacy["nested"]["quote_path_evidence"].is_null());
     }
 }

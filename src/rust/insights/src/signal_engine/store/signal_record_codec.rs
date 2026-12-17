@@ -5,29 +5,57 @@ pub(crate) fn deserialize_record(kind: i64, payload: &[u8]) -> Result<StoredSign
     if kind == 4 {
         return deserialize_research_features_record(payload);
     }
-    if kind == 6 {
-        return deserialize_quote_path_record(payload);
+    if kind == 2 && payload.starts_with(b"SEv2") {
+        let mut value: serde_json::Value = serde_json::from_slice(&payload[4..])?;
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("versioned evaluation payload is not an object"))?;
+        // These legacy fields remain in the Rust type for old bincode rows,
+        // but new payloads deliberately omit the historical market extrema.
+        object.insert("path_high".to_owned(), serde_json::json!(0.0));
+        object.insert("path_high_timestamp".to_owned(), serde_json::json!(0));
+        object.insert("path_low".to_owned(), serde_json::json!(0.0));
+        object.insert("path_low_timestamp".to_owned(), serde_json::json!(0));
+        let evaluation: SignalEvaluation = serde_json::from_value(value)?;
+        return Ok(StoredSignalRecord::Evaluation(evaluation));
     }
-    Ok(bincode::deserialize(payload)?)
+    if kind == 6 {
+        anyhow::bail!("retired historical quote-path record kind");
+    }
+    let mut record: StoredSignalRecord = bincode::deserialize(payload)?;
+    if kind == 2 {
+        strip_legacy_evaluation_extrema(&mut record);
+    }
+    Ok(record)
+}
+
+fn strip_legacy_evaluation_extrema(record: &mut StoredSignalRecord) {
+    if let StoredSignalRecord::Evaluation(evaluation) = record {
+        evaluation.path_high = 0.0;
+        evaluation.path_high_timestamp = 0;
+        evaluation.path_low = 0.0;
+        evaluation.path_low_timestamp = 0;
+        if let Some(evidence) = evaluation.scout_path_evidence.as_mut() {
+            evidence.compact_learning_evidence = None;
+        }
+    }
 }
 
 fn deserialize_research_features_record(payload: &[u8]) -> Result<StoredSignalRecord> {
     match deserialize_exact::<StoredSignalRecord>(payload) {
         Ok(record @ StoredSignalRecord::ResearchFeatures(_)) => return Ok(record),
         Ok(_) => anyhow::bail!("research feature payload decoded as a different record kind"),
-        Err(current_error) => {
-            match deserialize_exact::<LegacyResearchFeaturesRecord>(payload) {
-                Ok(LegacyResearchFeaturesRecord::ResearchFeatures(features)) => {
-                    return Ok(StoredSignalRecord::ResearchFeatures(features.into()));
-                }
-                Ok(_) => anyhow::bail!(
-                    "legacy research feature payload decoded as a different record kind"
-                ),
-                Err(legacy_error) => anyhow::bail!(
-                    "unsupported research feature schema (current: {current_error}; legacy: {legacy_error})"
-                ),
+        Err(current_error) => match deserialize_exact::<LegacyResearchFeaturesRecord>(payload) {
+            Ok(LegacyResearchFeaturesRecord::ResearchFeatures(features)) => {
+                return Ok(StoredSignalRecord::ResearchFeatures(features.into()));
             }
-        }
+            Ok(_) => {
+                anyhow::bail!("legacy research feature payload decoded as a different record kind")
+            }
+            Err(legacy_error) => anyhow::bail!(
+                "unsupported research feature schema (current: {current_error}; legacy: {legacy_error})"
+            ),
+        },
     }
 }
 
@@ -100,7 +128,7 @@ enum LegacyResearchFeaturesRecord {
     BookSnapshot,
     ResearchFeatures(LegacySignalResearchFeatures),
     ExternalMarket,
-    CounterfactualQuotePath,
+    RetiredKindSix,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,9 +162,7 @@ pub(crate) enum SnapshotSchemaFailureKind {
 impl SnapshotSchemaFailureKind {
     fn from_bincode(error: &bincode::Error) -> Self {
         match error.as_ref() {
-            bincode::ErrorKind::Io(error)
-                if error.kind() == std::io::ErrorKind::UnexpectedEof =>
-            {
+            bincode::ErrorKind::Io(error) if error.kind() == std::io::ErrorKind::UnexpectedEof => {
                 Self::DecodeUnexpectedEof
             }
             bincode::ErrorKind::InvalidTagEncoding(_) => Self::DecodeInvalidTag,
@@ -185,7 +211,9 @@ fn deserialize_snapshot_record(payload: &[u8]) -> Result<StoredSignalRecord> {
         }
         match deserialize_exact::<ExtendedSignalSnapshot>(payload) {
             Ok(snapshot) => {
-                return Ok(StoredSignalRecord::Snapshot(snapshot_from_extended(snapshot)));
+                return Ok(StoredSignalRecord::Snapshot(snapshot_from_extended(
+                    snapshot,
+                )));
             }
             Err(error) => failures.push((
                 Attempt::FlatExtendedComponents,
@@ -194,7 +222,9 @@ fn deserialize_snapshot_record(payload: &[u8]) -> Result<StoredSignalRecord> {
         }
         match deserialize_exact::<LegacySignalSnapshotWithoutVectors>(payload) {
             Ok(snapshot) => {
-                return Ok(StoredSignalRecord::Snapshot(snapshot_from_scalar_legacy(snapshot)));
+                return Ok(StoredSignalRecord::Snapshot(snapshot_from_scalar_legacy(
+                    snapshot,
+                )));
             }
             Err(error) => failures.push((
                 Attempt::FlatScalarOnly,
@@ -224,7 +254,9 @@ fn deserialize_snapshot_record(payload: &[u8]) -> Result<StoredSignalRecord> {
             )),
         }
         match deserialize_exact::<LegacySignalSnapshotWithoutNews>(payload) {
-            Ok(snapshot) => return Ok(StoredSignalRecord::Snapshot(snapshot_from_legacy(snapshot))),
+            Ok(snapshot) => {
+                return Ok(StoredSignalRecord::Snapshot(snapshot_from_legacy(snapshot)));
+            }
             Err(error) => failures.push((
                 Attempt::FlatWithoutNews,
                 SnapshotSchemaFailureKind::from_bincode(&error),
@@ -248,7 +280,10 @@ fn deserialize_snapshot_record(payload: &[u8]) -> Result<StoredSignalRecord> {
     match deserialize_exact::<StoredSignalRecord>(payload) {
         Ok(record @ StoredSignalRecord::Snapshot(_)) => return Ok(record),
         Ok(_) => failures.push((Attempt::Current, WrongRecordKind)),
-        Err(error) => failures.push((Attempt::Current, SnapshotSchemaFailureKind::from_bincode(&error))),
+        Err(error) => failures.push((
+            Attempt::Current,
+            SnapshotSchemaFailureKind::from_bincode(&error),
+        )),
     }
     match deserialize_exact::<ExtendedSnapshotRecord>(payload) {
         Ok(ExtendedSnapshotRecord::Snapshot(snapshot)) => {
@@ -256,7 +291,10 @@ fn deserialize_snapshot_record(payload: &[u8]) -> Result<StoredSignalRecord> {
                 snapshot,
             )));
         }
-        Err(error) => failures.push((Attempt::ExtendedComponents, SnapshotSchemaFailureKind::from_bincode(&error))),
+        Err(error) => failures.push((
+            Attempt::ExtendedComponents,
+            SnapshotSchemaFailureKind::from_bincode(&error),
+        )),
     }
     match deserialize_exact::<LegacySnapshotWithoutVectorsRecord>(payload) {
         Ok(LegacySnapshotWithoutVectorsRecord::Snapshot(snapshot)) => {
@@ -264,7 +302,10 @@ fn deserialize_snapshot_record(payload: &[u8]) -> Result<StoredSignalRecord> {
                 snapshot,
             )));
         }
-        Err(error) => failures.push((Attempt::ScalarOnly, SnapshotSchemaFailureKind::from_bincode(&error))),
+        Err(error) => failures.push((
+            Attempt::ScalarOnly,
+            SnapshotSchemaFailureKind::from_bincode(&error),
+        )),
     }
     match deserialize_exact::<LegacySnapshotWithOptionalRangesRecord>(payload) {
         Ok(LegacySnapshotWithOptionalRangesRecord::Snapshot(snapshot)) => {
@@ -272,7 +313,10 @@ fn deserialize_snapshot_record(payload: &[u8]) -> Result<StoredSignalRecord> {
                 snapshot_from_scalar_legacy_with_optional_ranges(snapshot),
             ));
         }
-        Err(error) => failures.push((Attempt::OptionalRanges, SnapshotSchemaFailureKind::from_bincode(&error))),
+        Err(error) => failures.push((
+            Attempt::OptionalRanges,
+            SnapshotSchemaFailureKind::from_bincode(&error),
+        )),
     }
     match deserialize_exact::<LegacySnapshotWithoutUpperRangeRecord>(payload) {
         Ok(LegacySnapshotWithoutUpperRangeRecord::Snapshot(snapshot)) => {
@@ -280,13 +324,19 @@ fn deserialize_snapshot_record(payload: &[u8]) -> Result<StoredSignalRecord> {
                 snapshot_from_scalar_legacy_without_upper_range(snapshot),
             ));
         }
-        Err(error) => failures.push((Attempt::WithoutUpperRange, SnapshotSchemaFailureKind::from_bincode(&error))),
+        Err(error) => failures.push((
+            Attempt::WithoutUpperRange,
+            SnapshotSchemaFailureKind::from_bincode(&error),
+        )),
     }
     match deserialize_exact::<LegacySnapshotWithoutNewsRecord>(payload) {
         Ok(LegacySnapshotWithoutNewsRecord::Snapshot(snapshot)) => {
             return Ok(StoredSignalRecord::Snapshot(snapshot_from_legacy(snapshot)));
         }
-        Err(error) => failures.push((Attempt::WithoutNews, SnapshotSchemaFailureKind::from_bincode(&error))),
+        Err(error) => failures.push((
+            Attempt::WithoutNews,
+            SnapshotSchemaFailureKind::from_bincode(&error),
+        )),
     }
     match deserialize_exact::<LegacyShiftedSnapshotRecord>(payload) {
         Ok(LegacyShiftedSnapshotRecord::Snapshot(snapshot)) => {
@@ -295,7 +345,10 @@ fn deserialize_snapshot_record(payload: &[u8]) -> Result<StoredSignalRecord> {
             )));
         }
         Ok(_) => failures.push((Attempt::ShiftedEnum, WrongRecordKind)),
-        Err(error) => failures.push((Attempt::ShiftedEnum, SnapshotSchemaFailureKind::from_bincode(&error))),
+        Err(error) => failures.push((
+            Attempt::ShiftedEnum,
+            SnapshotSchemaFailureKind::from_bincode(&error),
+        )),
     }
     Err(anyhow::Error::new(SnapshotSchemaDecodeFailure {
         attempts: failures,
@@ -318,47 +371,6 @@ fn flat_snapshot_payload_hint(payload: &[u8]) -> bool {
 
 fn flat_varint_snapshot_payload_hint(payload: &[u8]) -> bool {
     payload.len() >= 2 && (1..=32).contains(&payload[0]) && payload[1].is_ascii_alphanumeric()
-}
-
-fn deserialize_quote_path_record(payload: &[u8]) -> Result<StoredSignalRecord> {
-    let mut failures = Vec::new();
-    match deserialize_exact::<StoredSignalRecord>(payload) {
-        Ok(record @ StoredSignalRecord::CounterfactualQuotePath(_)) => return Ok(record),
-        Ok(_) => failures.push("current schema decoded a different record kind".to_owned()),
-        Err(error) => failures.push(format!("current schema: {error}")),
-    }
-    match deserialize_exact::<LegacyStoredSignalRecord>(payload) {
-        Ok(LegacyStoredSignalRecord::CounterfactualQuotePath(path)) => {
-            return Ok(StoredSignalRecord::CounterfactualQuotePath(
-                CounterfactualQuotePath {
-                    symbol: path.symbol,
-                    signal_timestamp: path.signal_timestamp,
-                    horizon_seconds: path.horizon_seconds,
-                    samples: path
-                        .samples
-                        .into_iter()
-                        .map(|sample| CounterfactualQuoteSample {
-                            timestamp: sample.timestamp,
-                            bid_execution_price: depth_adjusted_quote_execution_price(
-                                &sample.bid_levels,
-                            )
-                            .or_else(|| valid_quote_execution_price(sample.bid)),
-                            ask_execution_price: depth_adjusted_quote_execution_price(
-                                &sample.ask_levels,
-                            )
-                            .or_else(|| valid_quote_execution_price(sample.ask)),
-                        })
-                        .collect(),
-                },
-            ));
-        }
-        Ok(_) => failures.push("legacy schema decoded a different record kind".to_owned()),
-        Err(error) => failures.push(format!("legacy schema: {error}")),
-    }
-    Err(anyhow::anyhow!(
-        "unsupported kind 6 quote-path schema ({})",
-        failures.join("; ")
-    ))
 }
 
 fn deserialize_exact<T: serde::de::DeserializeOwned>(
@@ -626,34 +638,6 @@ struct LegacySignalSnapshotWithoutNews {
     range_upper_bound: Option<f64>,
 }
 
-#[derive(Deserialize)]
-enum LegacyStoredSignalRecord {
-    Snapshot,
-    Outcome,
-    Evaluation,
-    BookSnapshot,
-    ResearchFeatures,
-    ExternalMarket,
-    CounterfactualQuotePath(LegacyCounterfactualQuotePath),
-}
-
-#[derive(Deserialize)]
-struct LegacyCounterfactualQuotePath {
-    symbol: String,
-    signal_timestamp: u64,
-    horizon_seconds: u64,
-    samples: Vec<LegacyCounterfactualQuoteSample>,
-}
-
-#[derive(Deserialize)]
-struct LegacyCounterfactualQuoteSample {
-    timestamp: u64,
-    bid: f64,
-    ask: f64,
-    bid_levels: Vec<(f64, f64)>,
-    ask_levels: Vec<(f64, f64)>,
-}
-
 #[allow(dead_code)]
 #[derive(Deserialize)]
 enum LegacyShiftedSnapshotRecord {
@@ -662,17 +646,36 @@ enum LegacyShiftedSnapshotRecord {
     BookSnapshot,
     ResearchFeatures,
     ExternalMarket,
-    CounterfactualQuotePath,
+    RetiredKindSix,
     Snapshot(ExtendedSignalSnapshot),
-}
-
-fn valid_quote_execution_price(price: f64) -> Option<f64> {
-    (price.is_finite() && price > 0.0).then_some(price)
 }
 
 fn compress_record(record: &StoredSignalRecord) -> Result<Vec<u8>> {
     let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
-    encoder.write_all(&bincode::serialize(record)?)?;
+    if let StoredSignalRecord::Evaluation(evaluation) = record {
+        let mut value = serde_json::to_value(evaluation)?;
+        let object = value
+            .as_object_mut()
+            .ok_or_else(|| anyhow::anyhow!("evaluation did not serialize as an object"))?;
+        for field in [
+            "path_high",
+            "path_high_timestamp",
+            "path_low",
+            "path_low_timestamp",
+        ] {
+            object.remove(field);
+        }
+        if let Some(evidence) = object
+            .get_mut("scout_path_evidence")
+            .and_then(serde_json::Value::as_object_mut)
+        {
+            evidence.remove("compact_learning_evidence");
+        }
+        encoder.write_all(b"SEv2")?;
+        encoder.write_all(&serde_json::to_vec(&value)?)?;
+    } else {
+        encoder.write_all(&bincode::serialize(record)?)?;
+    }
     Ok(encoder.finish()?)
 }
 
@@ -684,7 +687,6 @@ fn record_kind(record: &StoredSignalRecord) -> i64 {
         StoredSignalRecord::BookSnapshot(_) => 3,
         StoredSignalRecord::ResearchFeatures(_) => 4,
         StoredSignalRecord::ExternalMarket(_) => 5,
-        StoredSignalRecord::CounterfactualQuotePath(_) => 6,
     }
 }
 
@@ -696,7 +698,6 @@ fn record_timestamp(record: &StoredSignalRecord) -> u64 {
         StoredSignalRecord::BookSnapshot(snapshot) => snapshot.timestamp,
         StoredSignalRecord::ResearchFeatures(features) => features.timestamp,
         StoredSignalRecord::ExternalMarket(features) => features.timestamp,
-        StoredSignalRecord::CounterfactualQuotePath(path) => path.signal_timestamp,
     }
 }
 
@@ -763,9 +764,9 @@ mod tests {
 
     #[test]
     fn research_feature_bincode_reads_legacy_and_bounds_candidate_schema_addition() {
-        let legacy_payload = bincode::serialize(
-            &LegacyResearchFeaturesRecord::ResearchFeatures(legacy_research_features()),
-        )
+        let legacy_payload = bincode::serialize(&LegacyResearchFeaturesRecord::ResearchFeatures(
+            legacy_research_features(),
+        ))
         .unwrap();
         let StoredSignalRecord::ResearchFeatures(legacy) =
             deserialize_record(4, &legacy_payload).unwrap()
@@ -925,7 +926,9 @@ mod tests {
 
         let payload = bincode::DefaultOptions::new()
             .with_fixint_encoding()
-            .serialize(&StoredSignalRecord::ResearchFeatures(research_features(Vec::new())))
+            .serialize(&StoredSignalRecord::ResearchFeatures(research_features(
+                Vec::new(),
+            )))
             .unwrap();
 
         let error = match deserialize_record(0, &payload) {
@@ -1044,8 +1047,8 @@ mod tests {
 
     #[test]
     fn historical_scalar_snapshot_decodes_without_windowed_features() {
-        let legacy = LegacySnapshotWithoutVectorsRecord::Snapshot(
-            LegacySignalSnapshotWithoutVectors {
+        let legacy =
+            LegacySnapshotWithoutVectorsRecord::Snapshot(LegacySignalSnapshotWithoutVectors {
                 symbol: "BTC-USDT".into(),
                 timestamp: 10_000,
                 direction: "neutral".into(),
@@ -1069,8 +1072,7 @@ mod tests {
                 ranging_probability: 0.35,
                 range_lower_bound: Some(99.0),
                 range_upper_bound: Some(101.0),
-            },
-        );
+            });
         let payload = bincode::serialize(&legacy).unwrap();
 
         let StoredSignalRecord::Snapshot(snapshot) = deserialize_record(0, &payload).unwrap()
@@ -1079,10 +1081,7 @@ mod tests {
         };
 
         assert_eq!(snapshot.symbol, "BTC-USDT");
-        assert_eq!(
-            snapshot.components.pressure_without_price_move,
-            Some(0.7)
-        );
+        assert_eq!(snapshot.components.pressure_without_price_move, Some(0.7));
         assert!(snapshot.components.momentum_by_window.is_empty());
         assert!(snapshot.news_attribution.is_none());
         assert_eq!(snapshot.ranging_probability, Some(0.35));
@@ -1094,8 +1093,8 @@ mod tests {
 
     #[test]
     fn historical_snapshot_without_upper_range_defaults_that_field() {
-        let legacy = LegacySnapshotWithoutUpperRangeRecord::Snapshot(
-            LegacySnapshotWithoutUpperRange {
+        let legacy =
+            LegacySnapshotWithoutUpperRangeRecord::Snapshot(LegacySnapshotWithoutUpperRange {
                 symbol: "ETH-USDT".into(),
                 timestamp: 20_000,
                 direction: "neutral".into(),
@@ -1118,8 +1117,7 @@ mod tests {
                 stale: false,
                 ranging_probability: None,
                 range_lower_bound: None,
-            },
-        );
+            });
         let payload = bincode::serialize(&legacy).unwrap();
 
         let StoredSignalRecord::Snapshot(snapshot) = deserialize_record(0, &payload).unwrap()
@@ -1179,7 +1177,6 @@ mod tests {
         assert!(snapshot.evidence_coverage.is_none());
         assert!(snapshot.estimated_accuracy.is_none());
     }
-
 }
 
 fn accuracy_bucket(snapshot: &SignalSnapshot) -> u8 {
@@ -1212,10 +1209,8 @@ fn calibrate_signal_scores(snapshots: &mut [SignalSnapshot], records: &[StoredSi
             StoredSignalRecord::Evaluation(_)
             | StoredSignalRecord::BookSnapshot(_)
             | StoredSignalRecord::ResearchFeatures(_)
-            | StoredSignalRecord::ExternalMarket(_)
-            | StoredSignalRecord::CounterfactualQuotePath(_) => {}
+            | StoredSignalRecord::ExternalMarket(_) => {}
         }
-
     }
     for items in history.values_mut() {
         items.sort_by_key(|snapshot| snapshot.timestamp);
@@ -1406,37 +1401,8 @@ fn calibrate_signal_scores(snapshots: &mut [SignalSnapshot], records: &[StoredSi
 }
 
 #[cfg(test)]
-mod counterfactual_quote_path_record_tests {
+mod retired_kind_six_compatibility_tests {
     use super::*;
-
-    #[allow(dead_code)]
-    #[derive(Serialize)]
-    enum LegacyStoredSignalRecordForTest {
-        Snapshot,
-        Outcome,
-        Evaluation,
-        BookSnapshot,
-        ResearchFeatures,
-        ExternalMarket,
-        CounterfactualQuotePath(LegacyCounterfactualQuotePathForTest),
-    }
-
-    #[derive(Serialize)]
-    struct LegacyCounterfactualQuotePathForTest {
-        symbol: String,
-        signal_timestamp: u64,
-        horizon_seconds: u64,
-        samples: Vec<LegacyCounterfactualQuoteSampleForTest>,
-    }
-
-    #[derive(Serialize)]
-    struct LegacyCounterfactualQuoteSampleForTest {
-        timestamp: u64,
-        bid: f64,
-        ask: f64,
-        bid_levels: Vec<(f64, f64)>,
-        ask_levels: Vec<(f64, f64)>,
-    }
 
     #[allow(dead_code)]
     #[derive(Serialize)]
@@ -1446,34 +1412,13 @@ mod counterfactual_quote_path_record_tests {
         BookSnapshot,
         ResearchFeatures,
         ExternalMarket,
-        CounterfactualQuotePath,
+        RetiredKindSix,
         Snapshot(ExtendedSignalSnapshot),
     }
 
     #[test]
-    fn legacy_quote_paths_decode_with_depth_adjusted_execution_prices() {
-        let legacy = LegacyStoredSignalRecordForTest::CounterfactualQuotePath(
-            LegacyCounterfactualQuotePathForTest {
-                symbol: "BTC-USDT".into(),
-                signal_timestamp: 10_000,
-                horizon_seconds: 300,
-                samples: vec![LegacyCounterfactualQuoteSampleForTest {
-                    timestamp: 10_000,
-                    bid: 99.9,
-                    ask: 100.1,
-                    bid_levels: vec![(100.0, 0.2), (99.5, 9.8)],
-                    ask_levels: vec![(101.0, 0.2), (101.5, 9.8)],
-                }],
-            },
-        );
-        let payload = bincode::serialize(&legacy).unwrap();
-        let StoredSignalRecord::CounterfactualQuotePath(path) =
-            deserialize_record(6, &payload).unwrap()
-        else {
-            panic!("expected counterfactual quote path");
-        };
-        assert!((path.samples[0].bid_execution_price.unwrap() - 99.6).abs() < 1e-10);
-        assert!((path.samples[0].ask_execution_price.unwrap() - 101.4).abs() < 1e-10);
+    fn retired_kind_six_payload_is_rejected_without_deserializing_path_bytes() {
+        assert!(deserialize_record(6, b"legacy quote path bytes").is_err());
     }
 
     #[test]

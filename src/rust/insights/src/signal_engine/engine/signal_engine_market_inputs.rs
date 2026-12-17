@@ -33,136 +33,17 @@ fn scout_return_percent(direction: &str, entry: f64, execution_price: f64) -> f6
     }
 }
 
-// Bounded shadow evidence. Gross executable returns, not fee-adjusted returns.
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
-struct ScoutLearningAccumulator {
-    count: u64,
-    last: Option<(u64, f64)>,
-    high: Option<(u64, f64)>,
-    low: Option<(u64, f64)>,
-    first_positive_ms: Option<u64>,
-    max_drawdown_percent: f64,
-    // Signed threshold in basis points; first timestamp and observed return.
-    crossings: BTreeMap<i32, (u64, f64)>,
-}
-
-impl ScoutLearningAccumulator {
-    fn evidence(&self) -> serde_json::Value {
-        serde_json::json!({
-            "schema_version": 1, "return_basis": "gross_executable_percent",
-            "observation_count": self.count, "high_timestamp_and_return": self.high,
-            "low_timestamp_and_return": self.low, "first_positive_ms": self.first_positive_ms,
-            "maximum_drawdown_percent": self.max_drawdown_percent,
-            "first_crossings_bps": self.crossings,
-        })
-    }
-
-    fn observe(&mut self, timestamp: u64, value: f64) {
-        if !value.is_finite() || self.last.is_some_and(|(t, _)| timestamp < t) {
-            return;
-        }
-        let new_extreme = self.high.is_none_or(|(_, v)| value > v)
-            || self.low.is_none_or(|(_, v)| value < v);
-        self.count = self.count.saturating_add(1);
-        self.last = Some((timestamp, value));
-        if self.high.is_none_or(|(_, v)| value > v) {
-            self.high = Some((timestamp, value));
-        }
-        if self.low.is_none_or(|(_, v)| value < v) {
-            self.low = Some((timestamp, value));
-        }
-        if value > 0.0 && self.first_positive_ms.is_none() {
-            self.first_positive_ms = Some(timestamp);
-        }
-        if let Some((_, peak)) = self.high {
-            self.max_drawdown_percent = self.max_drawdown_percent.max(peak - value);
-        }
-        if !new_extreme { return; }
-        let thresholds = (5..=50).step_by(5)
-            .chain((60..=200).step_by(10))
-            .chain((225..=500).step_by(25))
-            .chain((550..=1000).step_by(50));
-        for bps in thresholds {
-            let level = f64::from(bps) / 100.0;
-            if value >= level {
-                self.crossings.entry(bps).or_insert((timestamp, value));
-            } else if value <= -level {
-                self.crossings.entry(-bps).or_insert((timestamp, value));
-            }
-        }
-    }
-}
-
-#[cfg(test)]
-mod compact_scout_learning_tests {
-    use super::*;
-
-    #[test]
-    fn compact_evidence_matches_reference_extrema_and_crossings() {
-        let values = [-0.3, 0.6, -0.8, 1.2, 0.1, 1.5, -0.2];
-        let mut evidence = ScoutLearningAccumulator::default();
-        for (i, value) in values.iter().copied().enumerate() {
-            evidence.observe(i as u64, value);
-        }
-        assert_eq!(evidence.count, values.len() as u64);
-        assert_eq!(evidence.high, Some((5, 1.5)));
-        assert_eq!(evidence.low, Some((2, -0.8)));
-        assert_eq!(evidence.first_positive_ms, Some(1));
-        assert!((evidence.max_drawdown_percent - 1.7).abs() < 1e-12);
-        for (bps, (timestamp, observed)) in &evidence.crossings {
-            let level = f64::from(*bps) / 100.0;
-            let first = values.iter().position(|v| if *bps > 0 { *v >= level } else { *v <= level });
-            assert_eq!(first, Some(*timestamp as usize));
-            assert_eq!(*observed, values[*timestamp as usize]);
-        }
-    }
-
-    #[test]
-    fn compact_evidence_is_bounded_and_preserves_first_crossing() {
-        let mut evidence = ScoutLearningAccumulator::default();
-        for i in 0..10_000 {
-            evidence.observe(i, if i % 2 == 0 { 11.0 } else { -11.0 });
-        }
-        assert_eq!(evidence.crossings.len(), 94);
-        assert_eq!(evidence.crossings[&5], (0, 11.0));
-        assert_eq!(evidence.crossings[&-5], (1, -11.0));
-        assert_eq!(evidence.count, 10_000);
-    }
-}
-
-fn apply_scout_path_sample(
-    path: &mut ScoutPathAccumulator,
-    sample: &ScoutPathSample,
-    return_percent: f64,
-) {
-    if path.latest_sample.as_ref().is_some_and(|previous| {
-        (previous.path_epoch, previous.sequence) >= (sample.path_epoch, sample.sequence)
-    }) {
-        return;
-    }
-    if let Some(previous) = path.last_source_timestamp {
-        if sample.timestamp < previous {
-            path.source_timestamps_monotonic = false;
-        } else {
-            path.maximum_gap_ms = path.maximum_gap_ms.max(sample.timestamp - previous);
-        }
-    } else {
-        path.first_source_timestamp = Some(sample.timestamp);
-    }
-    path.learning.observe(sample.timestamp, return_percent);
-    path.sample_count = path.sample_count.saturating_add(1);
-    path.last_source_timestamp = Some(sample.timestamp);
-    path.last_sequence = sample.sequence;
-    path.latest_freshness_ms = Some(sample.freshness_ms);
-    path.maximum_favorable_excursion_percent = Some(
-        path.maximum_favorable_excursion_percent
+fn observe_scout_excursion(summary: &mut ScoutExcursionSummary, return_percent: f64) {
+    summary.maximum_favorable_excursion_percent = Some(
+        summary
+            .maximum_favorable_excursion_percent
             .map_or(return_percent, |current| current.max(return_percent)),
     );
-    path.maximum_adverse_excursion_percent = Some(
-        path.maximum_adverse_excursion_percent
+    summary.maximum_adverse_excursion_percent = Some(
+        summary
+            .maximum_adverse_excursion_percent
             .map_or(return_percent, |current| current.min(return_percent)),
     );
-
 }
 
 fn feature_vector(components: &SignalComponents) -> Option<[f64; 4]> {
@@ -183,42 +64,17 @@ fn feature_vector(components: &SignalComponents) -> Option<[f64; 4]> {
 }
 
 impl SignalEngine {
-    const MAX_RETAINED_SCOUT_PATH_SAMPLES: usize = 4_096;
-
-    pub fn mark_scout_path_interrupted(&mut self, sample_id: &str) -> bool {
+    pub fn mark_scout_continuity_uncertain(&mut self, sample_id: &str) -> bool {
         let mut marked = false;
         for pending in self
             .pending
             .iter_mut()
             .filter(|pending| pending.sample_id.as_deref() == Some(sample_id))
         {
-            pending.scout_path.interrupted_by_process_restart = true;
+            pending.scout_excursion.continuity_uncertain = true;
             marked = true;
         }
         marked
-    }
-
-    pub fn mark_scout_path_capture_failed(&mut self, sample_id: &str) -> bool {
-        let mut marked = false;
-        for pending in self
-            .pending
-            .iter_mut()
-            .filter(|pending| pending.sample_id.as_deref() == Some(sample_id))
-        {
-            pending.scout_path.capture_failed = true;
-            marked = true;
-        }
-        marked
-    }
-
-    pub fn set_scout_path_epoch(&mut self, sample_id: &str, epoch: u64) {
-        for pending in self
-            .pending
-            .iter_mut()
-            .filter(|pending| pending.sample_id.as_deref() == Some(sample_id))
-        {
-            pending.scout_path.path_epoch = epoch;
-        }
     }
 
     pub fn has_pending_scout(&self, sample_id: &str) -> bool {
@@ -249,93 +105,6 @@ impl SignalEngine {
 
     /// Restore only observations that were durably captured. The restart flag
     /// remains set so later observations cannot make this path complete.
-    pub fn restore_scout_path_samples(
-        &mut self,
-        sample_id: &str,
-        samples: &[ScoutPathSample],
-        truncated: bool,
-        freshness_ms: Option<u64>,
-        persisted_sample_count: u64,
-        entry_quote: Option<(f64, f64, u64)>,
-    ) {
-        let mut ordered = samples
-            .iter()
-            .filter(|sample| {
-                sample.decision_id == sample_id
-                    && self
-                        .pending
-                        .iter()
-                        .find(|pending| pending.sample_id.as_deref() == Some(sample_id))
-                        .is_some_and(|pending| sample.symbol == pending.symbol)
-            })
-            .collect::<Vec<_>>();
-        ordered.sort_by_key(|sample| (sample.path_epoch, sample.sequence));
-        for pending in self
-            .pending
-            .iter_mut()
-            .filter(|pending| pending.sample_id.as_deref() == Some(sample_id))
-        {
-            let path = &mut pending.scout_path;
-            if let Some((entry_bid, entry_ask, quote_timestamp)) = entry_quote {
-                pending.entry_bid = Some(entry_bid);
-                pending.entry_ask = Some(entry_ask);
-                pending.entry_quote_timestamp = Some(quote_timestamp);
-            }
-            let mut last_restored = None;
-            for sample in &ordered {
-                if sample.timestamp < pending.timestamp
-                    || (pending.scout_observation_only
-                        && sample.timestamp
-                            > pending
-                                .timestamp
-                                .saturating_add(pending.horizon_seconds.saturating_mul(1_000)))
-                {
-                    continue;
-                }
-                let Some((entry, execution_price)) = executable_scout_price(
-                    pending.direction.as_str(),
-                    pending.entry_bid,
-                    pending.entry_ask,
-                    sample.bid,
-                    sample.ask,
-                    pending.entry_quote_timestamp,
-                ) else {
-                    continue;
-                };
-                let return_percent =
-                    scout_return_percent(pending.direction.as_str(), entry, execution_price);
-                apply_scout_path_sample(
-                    path,
-                    sample,
-                    return_percent,
-                );
-                path.latest_sample = Some((**sample).clone());
-                last_restored = Some(*sample);
-            }
-            let restored_horizon_sample_count = last_restored.map(|sample| sample.sample_count);
-            if let Some(last) = last_restored {
-                path.first_source_timestamp = last.first_source_timestamp;
-                path.maximum_gap_ms = path.maximum_gap_ms.max(last.maximum_gap_ms);
-                path.source_timestamps_monotonic &= last.source_timestamps_monotonic;
-                path.maximum_favorable_excursion_percent = last.maximum_favorable_excursion_percent;
-                path.maximum_adverse_excursion_percent = last.maximum_adverse_excursion_percent;
-                path.sample_count = path.sample_count.max(last.sample_count);
-                path.last_sequence = last.sequence;
-                path.last_source_timestamp = Some(last.timestamp);
-                path.latest_sample = Some((*last).clone());
-            }
-            path.truncated |= truncated;
-            let restored_count = if pending.scout_observation_only {
-                restored_horizon_sample_count.unwrap_or(0)
-            } else {
-                persisted_sample_count
-            };
-            path.sample_count = path.sample_count.max(restored_count);
-            path.latest_freshness_ms = freshness_ms;
-            path.interrupted_by_process_restart = true;
-        }
-    }
-
     /// Snapshot each horizon independently; no raw observation history is retained.
     pub fn scout_checkpoints(&mut self, now: u64) -> Vec<(String, u64, String)> {
         let mut groups = BTreeMap::<String, Vec<&mut PendingOutcome>>::new();
@@ -346,10 +115,18 @@ impl SignalEngine {
         }
         let mut result = Vec::new();
         for (id, mut group) in groups {
-            if !group.iter().any(|p| p.scout_path.sample_count > 0 &&
-                now.saturating_sub(p.scout_path.checkpoint_at_ms) >= 60_000) { continue; }
+            if !group.iter().any(|p| {
+                p.scout_excursion
+                    .maximum_favorable_excursion_percent
+                    .is_some()
+                    && now.saturating_sub(p.scout_excursion.checkpoint_at_ms) >= 60_000
+            }) {
+                continue;
+            }
             if let Ok(payload) = serde_json::to_string(&group) {
-                for p in &mut group { p.scout_path.checkpoint_at_ms = now; }
+                for p in &mut group {
+                    p.scout_excursion.checkpoint_at_ms = now;
+                }
                 result.push((id, now, payload));
             }
         }
@@ -357,16 +134,26 @@ impl SignalEngine {
     }
 
     pub fn restore_scout_checkpoint(&mut self, id: &str, payload: &str) -> bool {
-        let Ok(saved) = serde_json::from_str::<Vec<PendingOutcome>>(payload) else { return false; };
+        let Ok(saved) = serde_json::from_str::<Vec<PendingOutcome>>(payload) else {
+            return false;
+        };
         let mut restored = false;
-        for p in self.pending.iter_mut().filter(|p| p.sample_id.as_deref() == Some(id)) {
-            if let Some(old) = saved.iter().find(|old| old.sample_id == p.sample_id
-                && old.symbol == p.symbol && old.timestamp == p.timestamp
-                && old.direction == p.direction && old.base_price == p.base_price
-                && old.horizon_seconds == p.horizon_seconds
-                && old.scout_observation_only == p.scout_observation_only) {
-                p.scout_path = old.scout_path.clone();
-                p.scout_path.interrupted_by_process_restart = true;
+        for p in self
+            .pending
+            .iter_mut()
+            .filter(|p| p.sample_id.as_deref() == Some(id))
+        {
+            if let Some(old) = saved.iter().find(|old| {
+                old.sample_id == p.sample_id
+                    && old.symbol == p.symbol
+                    && old.timestamp == p.timestamp
+                    && old.direction == p.direction
+                    && old.base_price == p.base_price
+                    && old.horizon_seconds == p.horizon_seconds
+                    && old.scout_observation_only == p.scout_observation_only
+            }) {
+                p.scout_excursion = old.scout_excursion.clone();
+                p.scout_excursion.continuity_uncertain = true;
                 p.entry_bid = old.entry_bid;
                 p.entry_ask = old.entry_ask;
                 p.entry_quote_timestamp = old.entry_quote_timestamp;
@@ -383,32 +170,6 @@ impl SignalEngine {
 
     /// Returns one newly observed sample per active Scout identity. Multiple
     /// pending horizons share the same source path and are deduplicated here.
-    pub fn latest_scout_path_samples(
-        &self,
-        timestamp: u64,
-        bid: f64,
-        ask: f64,
-        freshness_ms: u64,
-    ) -> Vec<ScoutPathSample> {
-        let mut latest = BTreeMap::<String, ScoutPathSample>::new();
-        for pending in self
-            .pending
-            .iter()
-            .filter(|pending| pending.sample_id.is_some())
-        {
-            let Some(sample) = pending.scout_path.latest_sample.as_ref() else {
-                continue;
-            };
-            if sample.timestamp != timestamp || sample.bid != bid || sample.ask != ask {
-                continue;
-            }
-            let mut sample = sample.clone();
-            sample.freshness_ms = freshness_ms;
-            latest.insert(sample.decision_id.clone(), sample);
-        }
-        latest.into_values().collect()
-    }
-
     pub fn track_counterfactual(
         &mut self,
         symbol: String,
@@ -453,10 +214,7 @@ impl SignalEngine {
                 score: 0.0,
                 ranging_probability: None,
                 entry_quote_timestamp: quote.map(|(quote_time, _, _)| quote_time),
-                scout_path: ScoutPathAccumulator {
-                    source_timestamps_monotonic: true,
-                    ..Default::default()
-                },
+                scout_excursion: ScoutExcursionSummary::default(),
                 taker_fee_rate: configured_signal_taker_fee_rate(),
                 first_long_positive_net_timestamp: None,
                 first_short_positive_net_timestamp: None,
@@ -524,10 +282,7 @@ impl SignalEngine {
                     score: snapshot.score,
                     ranging_probability: snapshot.ranging_probability,
                     entry_quote_timestamp: quote.map(|(quote_time, _, _)| quote_time),
-                    scout_path: ScoutPathAccumulator {
-                        source_timestamps_monotonic: true,
-                        ..Default::default()
-                    },
+                    scout_excursion: ScoutExcursionSummary::default(),
                     taker_fee_rate: configured_signal_taker_fee_rate(),
                     first_long_positive_net_timestamp: None,
                     first_short_positive_net_timestamp: None,
@@ -677,8 +432,7 @@ impl SignalEngine {
             score: 0.0,
             ranging_probability: None,
             entry_quote_timestamp: quote.map(|(quote_time, _, _)| quote_time),
-            scout_path: ScoutPathAccumulator {
-                source_timestamps_monotonic: true,
+            scout_excursion: ScoutExcursionSummary {
                 maximum_favorable_excursion_percent: quote.map(|_| 0.0),
                 maximum_adverse_excursion_percent: quote.map(|_| 0.0),
                 ..Default::default()
@@ -925,7 +679,7 @@ impl SignalEngine {
                                 .timestamp
                                 .saturating_add(pending.horizon_seconds.saturating_mul(1_000)))
             }) {
-                let path = &mut pending.scout_path;
+                let summary = &mut pending.scout_excursion;
                 let Some((entry, execution_price)) = executable_scout_price(
                     pending.direction.as_str(),
                     pending.entry_bid,
@@ -936,56 +690,10 @@ impl SignalEngine {
                 ) else {
                     continue;
                 };
-                if path
-                    .last_source_timestamp
-                    .is_some_and(|previous| timestamp < previous)
-                {
-                    path.source_timestamps_monotonic = false;
-                    continue;
-                }
-                let gap_ms = path
-                    .last_source_timestamp
-                    .map_or(0, |previous| timestamp.saturating_sub(previous));
-                let sequence = path.last_sequence.saturating_add(1);
-                let sample = ScoutPathSample {
-                    decision_id: pending.sample_id.clone().unwrap_or_default(),
-                    symbol: pending.symbol.clone(),
-                    path_epoch: path.path_epoch,
-                    sequence,
-                    timestamp,
-                    bid: best_bid,
-                    ask: best_ask,
-                    freshness_ms: 0,
-                    gap_ms,
-                    first_source_timestamp: path.first_source_timestamp,
-                    maximum_gap_ms: path.maximum_gap_ms,
-                    source_timestamps_monotonic: path.source_timestamps_monotonic,
-                    maximum_favorable_excursion_percent: path.maximum_favorable_excursion_percent,
-                    maximum_adverse_excursion_percent: path.maximum_adverse_excursion_percent,
-                    sample_count: path.sample_count,
-                    capture_complete: !path.capture_failed,
-                };
-                apply_scout_path_sample(
-                    path,
-                    &sample,
+                observe_scout_excursion(
+                    summary,
                     scout_return_percent(pending.direction.as_str(), entry, execution_price),
                 );
-                // Observation horizons share the durable Scout path row set;
-                // mark them truncated when that bounded set no longer covers
-                // every observed event, even though they retain only summary
-                // aggregates in memory.
-                if path.sample_count > Self::MAX_RETAINED_SCOUT_PATH_SAMPLES as u64 {
-                    path.truncated = true;
-                }
-                let mut sample = sample;
-                sample.first_source_timestamp = path.first_source_timestamp;
-                sample.maximum_gap_ms = path.maximum_gap_ms;
-                sample.source_timestamps_monotonic = path.source_timestamps_monotonic;
-                sample.maximum_favorable_excursion_percent =
-                    path.maximum_favorable_excursion_percent;
-                sample.maximum_adverse_excursion_percent = path.maximum_adverse_excursion_percent;
-                sample.sample_count = path.sample_count;
-                path.latest_sample = Some(sample);
             }
             if !advances_current_quote {
                 return;
@@ -1264,7 +972,7 @@ mod scout_tests {
     #[test]
     fn replayed_scout_path_after_process_restart_is_never_complete() {
         let mut engine = start_observation_scout("bullish", "restart-case");
-        assert!(engine.mark_scout_path_interrupted("restart-case"));
+        assert!(engine.mark_scout_continuity_uncertain("restart-case"));
         for second in 2..=61 {
             engine.on_book(
                 second * 1_000,
@@ -1286,34 +994,33 @@ mod scout_tests {
             .as_ref()
             .unwrap();
         assert!(!path.complete);
-        assert_eq!(path.completeness_reason, "process_restart_interrupted");
+        assert_eq!(
+            path.completeness_reason,
+            "process_restart_continuity_unknown"
+        );
     }
 
     #[test]
-    fn restored_executable_samples_rebuild_excursions_but_keep_restart_gap_incomplete() {
+    fn restored_scalar_checkpoint_preserves_excursion_summary_and_marks_restart_gap() {
         let mut before_restart = start_observation_scout("bullish", "durable-path");
-        before_restart.set_scout_path_epoch("durable-path", 10);
-        let mut durable_samples = Vec::new();
         for (timestamp, bid, ask) in [(2_000, 100.3, 100.5), (3_000, 99.9, 100.1)] {
             before_restart.on_book(timestamp, bid, ask, &[1.0], &[1.0], &[], &[]);
-            durable_samples
-                .extend(before_restart.latest_scout_path_samples(timestamp, bid, ask, 4));
         }
+        let checkpoint = before_restart.scout_checkpoints(61_000).pop().unwrap().2;
+        let checkpoint_value: serde_json::Value = serde_json::from_str(&checkpoint).unwrap();
+        let serialized = checkpoint_value.to_string();
+        assert!(!serialized.contains("latest_sample"));
+        assert!(!serialized.contains("path_epoch"));
+        assert!(!serialized.contains("sequence"));
+        assert!(!serialized.contains("source_timestamp"));
+        assert!(!serialized.contains("sample_count"));
+        assert!(!serialized.contains("bid\":100.3"));
 
         let mut after_restart = start_observation_scout("bullish", "durable-path");
-        after_restart.restore_scout_path_samples(
-            "durable-path",
-            &durable_samples,
-            false,
-            Some(4),
-            2,
-            Some((99.9, 100.1, 1_000)),
-        );
-        after_restart.set_scout_path_epoch("durable-path", 20);
-        assert_eq!(after_restart.pending[0].scout_path.sample_count, 2);
+        assert!(after_restart.restore_scout_checkpoint("durable-path", &checkpoint));
         assert!(
             (after_restart.pending[0]
-                .scout_path
+                .scout_excursion
                 .maximum_favorable_excursion_percent
                 .unwrap()
                 - 0.1998)
@@ -1322,14 +1029,14 @@ mod scout_tests {
         );
         assert!(
             (after_restart.pending[0]
-                .scout_path
+                .scout_excursion
                 .maximum_adverse_excursion_percent
                 .unwrap()
                 + 0.1998)
                 .abs()
                 < 0.002
         );
-        after_restart.mark_scout_path_interrupted("durable-path");
+        after_restart.mark_scout_continuity_uncertain("durable-path");
         after_restart.on_book(61_000, 100.0, 100.2, &[1.0], &[1.0], &[], &[]);
         let outcomes = after_restart.on_price(61_000, 100.1, 0.0);
         let evidence = outcomes
@@ -1340,21 +1047,23 @@ mod scout_tests {
             .scout_path_evidence
             .as_ref()
             .unwrap();
-        assert_eq!(evidence.sample_count, 3);
+        assert_eq!(evidence.sample_count, 0);
         assert!(!evidence.complete);
-        assert_eq!(evidence.completeness_reason, "process_restart_interrupted");
+        assert_eq!(
+            evidence.completeness_reason,
+            "process_restart_continuity_unknown"
+        );
     }
 
     #[test]
-    fn scout_path_retention_is_bounded_and_reports_truncation() {
+    fn scout_excursion_summary_generates_no_historical_path_metadata() {
         let mut engine = start_observation_scout("bullish", "bounded-path");
         for timestamp in 2_000..=6_200 {
             engine.on_book(timestamp, 100.0, 100.2, &[1.0], &[1.0], &[], &[]);
         }
-        let path = &engine.pending[0].scout_path;
-        assert!(path.latest_sample.is_some());
-        assert!(path.truncated);
-        assert!(path.sample_count > SignalEngine::MAX_RETAINED_SCOUT_PATH_SAMPLES as u64);
+        let summary = &engine.pending[0].scout_excursion;
+        assert!(summary.maximum_favorable_excursion_percent.is_some());
+        assert!(summary.maximum_adverse_excursion_percent.is_some());
         let outcomes = engine.on_price(61_000, 100.0, 0.0);
         let evidence = outcomes
             .iter()
@@ -1365,7 +1074,11 @@ mod scout_tests {
             .as_ref()
             .unwrap();
         assert!(!evidence.complete);
-        assert_eq!(evidence.completeness_reason, "retained_path_truncated");
+        assert_eq!(evidence.sample_count, 0);
+        assert_eq!(evidence.first_source_event_timestamp, None);
+        assert_eq!(evidence.last_source_event_timestamp, None);
+        assert_eq!(evidence.maximum_gap_ms, 0);
+        assert_eq!(evidence.completeness_reason, "historical_path_retired");
     }
 
     #[test]
@@ -1395,7 +1108,7 @@ mod scout_tests {
     #[test]
     fn failed_durable_capture_forces_incomplete_evidence() {
         let mut engine = start_observation_scout("bullish", "capture-failed");
-        assert!(engine.mark_scout_path_capture_failed("capture-failed"));
+        assert!(engine.mark_scout_continuity_uncertain("capture-failed"));
         for second in 2..=61 {
             engine.on_book(second * 1_000, 100.0, 100.2, &[1.0], &[1.0], &[], &[]);
         }
@@ -1409,7 +1122,10 @@ mod scout_tests {
             .as_ref()
             .unwrap();
         assert!(!evidence.complete);
-        assert_eq!(evidence.completeness_reason, "durable_capture_failed");
+        assert_eq!(
+            evidence.completeness_reason,
+            "process_restart_continuity_unknown"
+        );
     }
 
     #[test]
@@ -1466,11 +1182,12 @@ mod scout_tests {
             assert_eq!(path.direction, direction);
             assert_eq!(path.executable_side, side);
             assert!(path.observation_only);
-            assert_eq!(path.sample_count, 60);
-            assert_eq!(path.last_source_event_timestamp, Some(61_000));
-            assert_eq!(path.maximum_gap_ms, 1_000);
+            assert_eq!(path.sample_count, 0);
+            assert_eq!(path.last_source_event_timestamp, None);
+            assert_eq!(path.maximum_gap_ms, 0);
             assert!(path.source_timestamps_monotonic);
-            assert!(path.complete, "{}", path.completeness_reason);
+            assert!(!path.complete, "{}", path.completeness_reason);
+            assert_eq!(path.completeness_reason, "historical_path_retired");
             assert!((path.maximum_favorable_excursion_percent.unwrap() - favorable).abs() < 0.002);
             assert!((path.maximum_adverse_excursion_percent.unwrap() - adverse).abs() < 0.002);
             assert!(outcomes.iter().all(|outcome| {
@@ -1486,7 +1203,7 @@ mod scout_tests {
     }
 
     #[test]
-    fn scout_path_marks_out_of_order_and_wide_gaps_incomplete() {
+    fn scout_summary_does_not_retain_quote_order_or_gap_history() {
         let mut engine = start_observation_scout("bullish", "ordering-case");
         engine.on_book(2_000, 100.0, 100.2, &[1.0], &[1.0], &[], &[]);
         engine.on_book(1_500, 100.1, 100.3, &[1.0], &[1.0], &[], &[]);
@@ -1501,14 +1218,16 @@ mod scout_tests {
             .scout_path_evidence
             .as_ref()
             .unwrap();
-        assert!(!path.source_timestamps_monotonic);
+        assert!(path.source_timestamps_monotonic);
         assert!(!path.complete);
-        assert_eq!(path.completeness_reason, "non_monotonic_source_timestamps");
-        assert!(path.maximum_gap_ms > MAX_BOOK_AGE_MS);
+        assert_eq!(path.completeness_reason, "historical_path_retired");
+        assert_eq!(path.maximum_gap_ms, 0);
+        assert_eq!(path.first_source_event_timestamp, None);
+        assert_eq!(path.last_source_event_timestamp, None);
     }
 
     #[test]
-    fn scout_path_requires_fresh_source_coverage_at_observation_horizon() {
+    fn scout_summary_does_not_claim_historical_coverage_completeness() {
         let mut engine = start_observation_scout("bullish", "stale-case");
         engine.on_book(2_000, 100.0, 100.2, &[1.0], &[1.0], &[], &[]);
         let outcomes = engine.on_price(61_000, 100.0, 0.0);
@@ -1521,8 +1240,8 @@ mod scout_tests {
             .as_ref()
             .unwrap();
         assert!(!path.complete);
-        assert_eq!(path.completeness_reason, "stale_at_evaluation");
-        assert_eq!(path.source_freshness_ms, Some(59_000));
+        assert_eq!(path.completeness_reason, "historical_path_retired");
+        assert_eq!(path.source_freshness_ms, None);
     }
 
     #[test]
@@ -1560,7 +1279,7 @@ mod scout_tests {
             .unwrap();
         assert_eq!(path.maximum_favorable_excursion_percent, None);
         assert_eq!(path.maximum_adverse_excursion_percent, None);
-        assert_eq!(path.completeness_reason, "missing_entry_quote");
+        assert_eq!(path.completeness_reason, "no_executable_quote_summary");
         assert!(!path.complete);
     }
 
@@ -1950,10 +1669,7 @@ mod scout_tests {
             score: 0.0,
             ranging_probability: None,
             entry_quote_timestamp: Some(1_000),
-            scout_path: ScoutPathAccumulator {
-                source_timestamps_monotonic: true,
-                ..Default::default()
-            },
+            scout_excursion: ScoutExcursionSummary::default(),
             taker_fee_rate: 0.001,
             first_long_positive_net_timestamp: None,
             first_short_positive_net_timestamp: None,
@@ -2076,7 +1792,7 @@ mod scout_tests {
             score: 0.0,
             ranging_probability: None,
             entry_quote_timestamp: Some(1_000),
-            scout_path: ScoutPathAccumulator::default(),
+            scout_excursion: ScoutExcursionSummary::default(),
             taker_fee_rate: 0.001,
             first_long_positive_net_timestamp: None,
             first_short_positive_net_timestamp: None,

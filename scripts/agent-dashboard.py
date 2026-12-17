@@ -144,7 +144,7 @@ def main():
 
         # A heuristic, deliberately capped below completion until
         # independent acceptance is fully verified.
-        inferred = min(90.0, 100 * sum(signals) / len(signals))
+        inferred = None  # No reliable structured implementation estimate
 
     status_match = re.search(
         r"\[P\d+\s*·\s*(OPEN|IN_PROGRESS|CLOSED|BLOCKED)\]",
