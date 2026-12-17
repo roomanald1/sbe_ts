@@ -545,280 +545,6 @@ fn market_value(
     )
 }
 
-fn valid_scout_sample(sample: &ScoutScoutRegistration, now: u64) -> bool {
-    let has_single_comparison = sample.scout_comparison_id.is_some();
-    let has_comparison_list = !sample.scout_comparison_ids.is_empty();
-    let valid_comparison_shape = match sample.scout_comparison_role.as_deref() {
-        None => !has_single_comparison && !has_comparison_list,
-        Some("baseline") => has_single_comparison ^ has_comparison_list,
-        Some("variant") => has_single_comparison && !has_comparison_list,
-        Some(_) => false,
-    };
-    !(sample.decision_id.is_empty()
-        || sample.decision_id.len() > 240
-        || sample.symbol.is_empty()
-        || sample.symbol.len() > 32
-        || sample.timestamp > now.saturating_add(5_000)
-        || now.saturating_sub(sample.timestamp) > 7 * 86_400_000
-        || !sample.entry_price.is_finite()
-        || sample.entry_price <= 0.0
-        || !sample.stop_loss_percent.is_finite()
-        || sample.stop_loss_percent <= 0.0
-        || !sample.take_profit_percent.is_finite()
-        || sample.take_profit_percent <= 0.0
-        || !sample.profit_protection_activation_percent.is_finite()
-        || sample.profit_protection_activation_percent < 0.0
-        || !sample.profit_protection_giveback_percent.is_finite()
-        || sample.profit_protection_giveback_percent < 0.0
-        || !sample.profit_protection_minimum_lock_percent.is_finite()
-        || sample.profit_protection_minimum_lock_percent < 0.0
-        || sample.strategy.is_empty()
-        || !matches!(sample.exit_scenario.as_str(), "strategy" | "tight" | "wide")
-        || sample
-            .scout_minimum_hold_days
-            .is_some_and(|days| !days.is_finite() || !(1.0..=365.0).contains(&days))
-        || sample
-            .scout_maximum_hold_days
-            .is_some_and(|days| !days.is_finite() || !(1.0..=365.0).contains(&days))
-        || sample
-            .scout_maximum_duration_ms
-            .is_some_and(|duration| duration == 0 || duration > 7 * 86_400_000)
-        || sample
-            .trailing_activation_percent
-            .is_some_and(|value| !value.is_finite() || value <= 0.0)
-        || sample
-            .trailing_distance_percent
-            .is_some_and(|value| !value.is_finite() || value <= 0.0)
-        || sample.trailing_activation_percent.is_some()
-            != sample.trailing_distance_percent.is_some()
-        || sample
-            .breakeven_activation_percent
-            .is_some_and(|value| !value.is_finite() || value <= 0.0)
-        || !matches!(sample.direction.as_str(), "bullish" | "bearish")
-        || sample
-            .scout_comparison_id
-            .as_ref()
-            .is_some_and(|id| id.is_empty() || id.len() > 240)
-        || sample.scout_comparison_ids.len() > 128
-        || sample
-            .scout_comparison_ids
-            .iter()
-            .any(|id| id.is_empty() || id.len() > 240)
-        || sample
-            .scout_comparison_ids
-            .iter()
-            .collect::<std::collections::BTreeSet<_>>()
-            .len()
-            != sample.scout_comparison_ids.len()
-        || !valid_comparison_shape)
-}
-
-#[derive(serde::Deserialize)]
-struct ScoutScoutRegistration {
-    decision_id: String,
-    symbol: String,
-    timestamp: u64,
-    direction: String,
-    entry_price: f64,
-    strategy: String,
-    exit_scenario: String,
-    stop_loss_percent: f64,
-    take_profit_percent: f64,
-    profit_protection_activation_percent: f64,
-    profit_protection_giveback_percent: f64,
-    profit_protection_minimum_lock_percent: f64,
-    #[serde(default)]
-    scout_parameter_key: Option<String>,
-    #[serde(default)]
-    scout_parameter_value: Option<f64>,
-    #[serde(default)]
-    scout_minimum_hold_days: Option<f64>,
-    #[serde(default)]
-    scout_maximum_hold_days: Option<f64>,
-    #[serde(default)]
-    scout_maximum_duration_ms: Option<u64>,
-    #[serde(default)]
-    trailing_activation_percent: Option<f64>,
-    #[serde(default)]
-    trailing_distance_percent: Option<f64>,
-    #[serde(default)]
-    breakeven_activation_percent: Option<f64>,
-    #[serde(default)]
-    scout_comparison_id: Option<String>,
-    #[serde(default)]
-    scout_comparison_ids: Vec<String>,
-    #[serde(default)]
-    scout_comparison_role: Option<String>,
-}
-
-async fn register_scout(
-    axum::extract::State(runtime): axum::extract::State<Arc<SignalRuntime>>,
-    Json(sample): Json<ScoutScoutRegistration>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    // Scouts owns the durable instance and outcome state. Insights keeps only
-    // bounded live exit state and running excursion summaries.
-    let now = now_ms();
-    if !valid_scout_sample(&sample, now) {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Invalid scout scout sample".to_owned(),
-        ));
-    }
-    admit_runtime_symbol(&runtime, &sample.symbol)
-        .await
-        .map_err(|()| {
-            (
-                StatusCode::TOO_MANY_REQUESTS,
-                "Insights active-symbol capacity reached".to_owned(),
-            )
-        })?;
-    let engine = runtime
-        .engines
-        .entry(sample.symbol.clone())
-        .or_insert_with(|| Arc::new(Mutex::new(SignalEngine::default())))
-        .clone();
-    let decision_id = sample.decision_id.clone();
-    let symbol = sample.symbol.clone();
-    let strategy = sample.strategy.clone();
-    let exit_scenario = sample.exit_scenario.clone();
-    let timestamp = sample.timestamp;
-    let mut engine = engine.lock().await;
-    if !engine.track_scout_with_maximum_duration(
-        sample.decision_id,
-        sample.symbol,
-        sample.strategy,
-        sample.timestamp,
-        sample.direction,
-        sample.entry_price,
-        sample.stop_loss_percent,
-        sample.take_profit_percent,
-        sample.profit_protection_activation_percent,
-        sample.profit_protection_giveback_percent,
-        sample.profit_protection_minimum_lock_percent,
-        sample.scout_parameter_key,
-        sample.scout_parameter_value,
-        sample.scout_minimum_hold_days,
-        sample.scout_maximum_hold_days,
-        sample.scout_maximum_duration_ms,
-        sample.trailing_activation_percent,
-        sample.trailing_distance_percent,
-        sample.breakeven_activation_percent,
-    ) {
-        return Ok(StatusCode::NO_CONTENT);
-    }
-    if let Some(store) = runtime.signal_store.as_ref() {
-        match store.load_scout_checkpoint(&decision_id).await {
-            Ok(Some(payload)) => {
-                if !engine.restore_scout_checkpoint(&decision_id, &payload) {
-                    engine.mark_scout_continuity_uncertain(&decision_id);
-                }
-            }
-            Ok(None) => {}
-            Err(_) => {
-                engine.mark_scout_continuity_uncertain(&decision_id);
-            }
-        }
-    }
-    // Pre-process Scout registrations cross an unobserved market interval. Keep
-    // the gap explicit while retaining only the scalar checkpoint state.
-    if timestamp < runtime.signal_process_started_at_ms {
-        engine.mark_scout_continuity_uncertain(&decision_id);
-    }
-    crate::service_log!(
-        "INFO",
-        "Scout scout registered: sample_id={} symbol={} strategy={} exit_scenario={} age_ms={}",
-        decision_id,
-        symbol,
-        strategy,
-        exit_scenario,
-        now.saturating_sub(timestamp)
-    );
-    Ok(StatusCode::ACCEPTED)
-}
-
-#[derive(serde::Deserialize)]
-struct CounterfactualRegistration {
-    symbol: String,
-    timestamp: u64,
-    direction: String,
-    entry_price: f64,
-}
-
-async fn register_counterfactual(
-    axum::extract::State(runtime): axum::extract::State<Arc<SignalRuntime>>,
-    Json(sample): Json<CounterfactualRegistration>,
-) -> Result<StatusCode, (StatusCode, String)> {
-    let now = now_ms();
-    if sample.symbol.is_empty()
-        || sample.symbol.len() > 32
-        || sample.timestamp > now.saturating_add(5_000)
-        || now.saturating_sub(sample.timestamp) > 7 * 86_400_000
-        || !matches!(sample.direction.as_str(), "bullish" | "bearish")
-        || !sample.entry_price.is_finite()
-        || sample.entry_price <= 0.0
-    {
-        return Err((
-            StatusCode::BAD_REQUEST,
-            "Invalid counterfactual sample".to_owned(),
-        ));
-    }
-    let engine = runtime
-        .engines
-        .entry(sample.symbol.clone())
-        .or_insert_with(|| Arc::new(Mutex::new(SignalEngine::default())))
-        .clone();
-    let accepted = engine.lock().await.track_counterfactual(
-        sample.symbol,
-        sample.timestamp,
-        sample.direction,
-        sample.entry_price,
-    );
-    Ok(if accepted {
-        StatusCode::ACCEPTED
-    } else {
-        StatusCode::NO_CONTENT
-    })
-}
-
-#[derive(serde::Deserialize)]
-struct ScoutStrategyStatusUpdate {
-    active_strategy_symbols: Vec<(String, String)>,
-    #[serde(default)]
-    active_parameter_profiles: Vec<(String, String, String, String)>,
-    enabled_strategies: Vec<String>,
-}
-
-async fn update_scout_strategy_status(
-    axum::extract::State(runtime): axum::extract::State<Arc<SignalRuntime>>,
-    Json(update): Json<ScoutStrategyStatusUpdate>,
-) -> StatusCode {
-    let active = update
-        .active_strategy_symbols
-        .into_iter()
-        .collect::<BTreeSet<_>>();
-    let active_parameter_profiles = update
-        .active_parameter_profiles
-        .into_iter()
-        .collect::<BTreeSet<_>>();
-    let enabled = update
-        .enabled_strategies
-        .into_iter()
-        .collect::<BTreeSet<_>>();
-    let engines = runtime
-        .engines
-        .iter()
-        .map(|entry| Arc::clone(entry.value()))
-        .collect::<Vec<_>>();
-    for engine in engines {
-        engine.lock().await.update_scout_strategy_state(
-            &active,
-            &active_parameter_profiles,
-            &enabled,
-        );
-    }
-    StatusCode::NO_CONTENT
-}
-
 // Keep this conversion structural instead of serializing SignalSnapshot into a
 // generic JSON value and deserializing it again for every live feed update.
 fn strategy_signal_from_snapshot(
@@ -1131,8 +857,6 @@ async fn ingest_signal_event(
         .try_lock()
         .map(|learning| learning.weight)
         .unwrap_or(0.0);
-    let mut scout_markouts = Vec::<(String, SignalEvaluation, bool, Option<String>)>::new();
-    let mut scout_checkpoints = Vec::new();
     let (mut snapshot, mut records) = {
         let event_timestamp = match &request.event {
             SignalFeedEvent::Price { timestamp, .. }
@@ -1241,25 +965,6 @@ async fn ingest_signal_event(
                     );
                 }
                 for outcome in outcomes {
-                    if outcome.scout_id.is_some() {
-                        crate::service_log!(
-                            "INFO",
-                            "Scout observation completed: sample_id={} symbol={} observation_only={} exit_reason={} age_seconds={}",
-                            outcome.scout_id.as_deref().unwrap_or("unknown"),
-                            outcome.evaluation.symbol,
-                            outcome.scout_observation_only,
-                            outcome.scout_exit_reason.unwrap_or("horizon"),
-                            outcome.evaluation.horizon_seconds
-                        );
-                        if let Some(sample_id) = outcome.scout_id.clone() {
-                            scout_markouts.push((
-                                sample_id,
-                                outcome.evaluation.clone(),
-                                outcome.scout_observation_only,
-                                outcome.strategy.clone(),
-                            ));
-                        }
-                    }
                     if outcome.legacy.horizon_seconds == 60 {
                         if let Ok(mut learning) = runtime.news_learning.try_lock() {
                             prune_news_pending(&mut learning, now_ms());
@@ -1469,7 +1174,6 @@ async fn ingest_signal_event(
                     &bid_levels,
                     &ask_levels,
                 );
-                scout_checkpoints.extend(engine.scout_checkpoints(now_ms()));
                 crate::latency::record_engine_work("book", engine_work_started.elapsed());
                 if best_bid.is_finite()
                     && best_ask.is_finite()
@@ -1651,47 +1355,6 @@ async fn ingest_signal_event(
             }
         }
     }
-    if !scout_checkpoints.is_empty() {
-        if let Some(store) = runtime.signal_store.as_ref() {
-            if let Err(error) = store.persist_scout_checkpoints(scout_checkpoints).await {
-                crate::service_log!(
-                    "ERROR",
-                    "Scout operational checkpoint persistence failed: {error}"
-                );
-            }
-        }
-    }
-    if let Some(store) = runtime.signal_store.as_ref() {
-        let completed_candidates = scout_markouts
-            .iter()
-            .map(|(sample_id, _, _, _)| sample_id.clone())
-            .collect::<std::collections::BTreeSet<_>>();
-        for sample_id in completed_candidates {
-            let symbol = scout_markouts
-                .iter()
-                .find(|(candidate, _, _, _)| candidate == &sample_id)
-                .map(|(_, evaluation, _, _)| evaluation.symbol.clone());
-            let engine = symbol.and_then(|symbol| {
-                runtime
-                    .engines
-                    .get(&symbol)
-                    .map(|engine| engine.value().clone())
-            });
-            let still_pending = if let Some(engine) = engine {
-                engine.lock().await.has_pending_scout(&sample_id)
-            } else {
-                true
-            };
-            if !still_pending {
-                if let Err(error) = store.delete_scout_checkpoint(sample_id.clone()).await {
-                    crate::service_log!(
-                        "WARN",
-                        "Could not retire completed Scout checkpoint {sample_id}: {error}"
-                    );
-                }
-            }
-        }
-    }
     if !records.is_empty() {
         if let Err(error) = runtime.research_record_sender.try_send(records) {
             let dropped_records = error.into_inner().len();
@@ -1701,11 +1364,6 @@ async fn ingest_signal_event(
                 "Research record queue is full; dropped a batch of {dropped_records} records"
             );
         }
-    }
-    if !scout_markouts.is_empty() {
-        tokio::spawn(async move {
-            publish_scout_markouts(scout_markouts).await;
-        });
     }
     let snapshot_generated = snapshot.is_some();
     if let Some(snapshot) = snapshot.as_ref() {
@@ -1773,133 +1431,6 @@ async fn ingest_signal_event(
     crate::latency::record_event_processing(event_kind, handler_processing);
     raw_ingress_capture.finish_success(handler_processing, snapshot_generated);
     Ok(Json(snapshot))
-}
-
-fn scout_path_evidence_payload(
-    evidence: Option<&insights::signals::ScoutPathEvidence>,
-) -> serde_json::Value {
-    let Some(evidence) = evidence else {
-        return serde_json::json!({
-            "schema_version": 1,
-            "status": "unavailable",
-            "reason": "path_evidence_not_collected",
-            "maximum_favorable_excursion_percent": null,
-            "maximum_adverse_excursion_percent": null,
-        });
-    };
-    serde_json::json!({
-        "schema_version": evidence.schema_version,
-        "status": if evidence.complete { "complete" } else { "incomplete" },
-        "source": evidence.source,
-        "completeness_basis": evidence.completeness_basis,
-        "per_symbol_freshness_guaranteed": evidence.per_symbol_freshness_guaranteed,
-        "observation_only": evidence.observation_only,
-        "direction": evidence.direction,
-        "executable_side": evidence.executable_side,
-        "entry_quote_timestamp": evidence.entry_quote_timestamp,
-        "first_source_event_timestamp": evidence.first_source_event_timestamp,
-        "last_source_event_timestamp": evidence.last_source_event_timestamp,
-        "evaluated_timestamp": evidence.evaluated_timestamp,
-        "source_freshness_ms": evidence.source_freshness_ms,
-        "sample_count": evidence.sample_count,
-        "maximum_gap_ms": evidence.maximum_gap_ms,
-        "source_timestamps_monotonic": evidence.source_timestamps_monotonic,
-        "maximum_favorable_excursion_percent": evidence.maximum_favorable_excursion_percent,
-        "maximum_adverse_excursion_percent": evidence.maximum_adverse_excursion_percent,
-        "complete": evidence.complete,
-        "completeness_reason": evidence.completeness_reason,
-    })
-}
-
-async fn publish_scout_markouts(outcomes: Vec<(String, SignalEvaluation, bool, Option<String>)>) {
-    let _permit = SCOUT_LEARNING_DELIVERY_LIMIT
-        .get_or_init(|| Semaphore::new(2))
-        .acquire()
-        .await
-        .expect("scout learning delivery semaphore remains open");
-    let learning_rsocket_url =
-        std::env::var("LEARNING_RSOCKET_URL").unwrap_or_else(|_| "ws://127.0.0.1:10010".to_owned());
-    for (decision_id, evaluation, observation_only, strategy_name) in outcomes {
-        let strategy_target = strategy_name
-            .as_deref()
-            .and_then(strategy::Strategy::from_name);
-        let payload = serde_json::json!({
-            "decision_id": decision_id,
-            "strategy": strategy_name,
-            "symbol": evaluation.symbol,
-            "signal_timestamp_ms": evaluation.signal_timestamp,
-            "evaluated_timestamp_ms": evaluation.evaluated_timestamp,
-            "taker_fee_rate": evaluation.taker_fee_rate,
-            "observation_only": observation_only,
-            "horizon_seconds": evaluation.horizon_seconds,
-            "reference_entry_price": evaluation.reference_entry_price,
-            "reference_exit_price": evaluation.reference_exit_price,
-            "entry_bid": evaluation.entry_bid,
-            "entry_ask": evaluation.entry_ask,
-            "exit_bid": evaluation.exit_bid,
-            "exit_ask": evaluation.exit_ask,
-            "long_gross_percent": evaluation.long_gross_percent,
-            "short_gross_percent": evaluation.short_gross_percent,
-            "long_net_percent": evaluation.long_net_percent,
-            "short_net_percent": evaluation.short_net_percent,
-            "long_time_to_positive_net_seconds": evaluation.long_time_to_positive_net_seconds,
-            "short_time_to_positive_net_seconds": evaluation.short_time_to_positive_net_seconds,
-            "scout_path_evidence": scout_path_evidence_payload(
-                evaluation.scout_path_evidence.as_ref(),
-            ),
-        });
-        for attempt in 0..3 {
-            // A markout can synchronously collect the retained quote path and
-            // FX/cost evidence before the strategy worker acknowledges it.
-            // The generic two-second route budget expired during this bounded
-            // evidence scan, causing retries and dropped observations.
-            let response = strategy::request_scout_worker_route_with_timeouts(
-                &learning_rsocket_url,
-                &strategy::ScoutCoordinatorRouteCommand {
-                    request_id: format!(
-                        "scout-markout:{decision_id}:{}",
-                        evaluation.evaluated_timestamp
-                    ),
-                    strategy: strategy_target,
-                    method: strategy::ScoutWorkerHttpMethod::Post,
-                    path: "/scout-markout".into(),
-                    payload: payload.clone(),
-                },
-                Duration::from_secs(35),
-                Duration::from_secs(35),
-            )
-            .await;
-            match response {
-                Ok(response) if response.status < 400 => {
-                    crate::service_log!(
-                        "INFO",
-                        "Scout markout delivered: sample_id={} symbol={} status={} attempt={}",
-                        decision_id,
-                        evaluation.symbol,
-                        response.status,
-                        attempt + 1
-                    );
-                    break;
-                }
-                Ok(response) if attempt == 2 => crate::service_log!(
-                    "ERROR",
-                    "Could not deliver scout markout sample_id={} symbol={}: status {} body={}",
-                    decision_id,
-                    evaluation.symbol,
-                    response.status,
-                    response.body
-                ),
-                Err(error) if attempt == 2 => crate::service_log!(
-                    "ERROR",
-                    "Could not deliver scout markout sample_id={} symbol={}: {error:#}",
-                    decision_id,
-                    evaluation.symbol
-                ),
-                Err(_) => tokio::time::sleep(Duration::from_millis(100 * (attempt + 1))).await,
-                Ok(_) => tokio::time::sleep(Duration::from_millis(100 * (attempt + 1))).await,
-            }
-        }
-    }
 }
 
 #[cfg(test)]
@@ -3337,19 +2868,6 @@ mod signal_ingestion_tests {
         })
     }
 
-    fn sample() -> ScoutScoutRegistration {
-        serde_json::from_value(serde_json::json!({
-            "decision_id":"decision-1", "symbol":"BTC-USDT", "timestamp":1000,
-            "direction":"bullish", "entry_price":100.0, "strategy":"trend_following",
-            "exit_scenario":"strategy", "stop_loss_percent":1.0, "take_profit_percent":2.0,
-            "profit_protection_activation_percent":0.5, "profit_protection_giveback_percent":0.2,
-            "profit_protection_minimum_lock_percent":0.1,
-            "trailing_activation_percent":0.8, "trailing_distance_percent":0.3,
-            "breakeven_activation_percent":0.5
-        }))
-        .unwrap()
-    }
-
     #[test]
     fn market_levels_filters_invalid_prices_and_sizes() {
         let encoded = encode_market_levels(&[
@@ -4160,37 +3678,5 @@ mod signal_ingestion_tests {
         Ok(())
     }
 
-    #[test]
-    fn scout_validation_accepts_valid_sample_and_rejects_field_boundaries() {
-        let mut value = sample();
-        assert!(valid_scout_sample(&value, 1_000));
-        value.trailing_distance_percent = None;
-        assert!(!valid_scout_sample(&value, 1_000));
-        value.entry_price = f64::NAN;
-        assert!(!valid_scout_sample(&value, 1_000));
 
-        let mut value = sample();
-        value.timestamp = 1_000 + 5_001;
-        assert!(!valid_scout_sample(&value, 1_000));
-        value.timestamp = 0;
-        assert!(!valid_scout_sample(&value, 7 * 86_400_000 + 1));
-
-        let mut value = sample();
-        value.scout_comparison_id = Some("pair".into());
-        assert!(!valid_scout_sample(&value, 1_000));
-        value.scout_comparison_role = Some("baseline".into());
-        assert!(valid_scout_sample(&value, 1_000));
-        value.scout_comparison_role = Some("unknown".into());
-        assert!(!valid_scout_sample(&value, 1_000));
-
-        let mut value = sample();
-        value.scout_comparison_ids = vec!["pair-a".into(), "pair-b".into()];
-        value.scout_comparison_role = Some("baseline".into());
-        assert!(valid_scout_sample(&value, 1_000));
-        value.scout_comparison_role = Some("variant".into());
-        assert!(!valid_scout_sample(&value, 1_000));
-        value.scout_comparison_role = Some("baseline".into());
-        value.scout_comparison_ids.push("pair-a".into());
-        assert!(!valid_scout_sample(&value, 1_000));
-    }
 }

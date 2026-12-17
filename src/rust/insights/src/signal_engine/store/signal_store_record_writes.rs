@@ -251,34 +251,7 @@ impl SignalStore {
         .await
     }
 
-    pub async fn persist_scout_checkpoints(&self, rows: Vec<(String, u64, String)>) -> Result<()> {
-        for chunk in rows.chunks(128) {
-            self.send_write(WriteOperation::ScoutCheckpoints(chunk.to_vec()))
-                .await?;
-        }
-        Ok(())
-    }
 
-    pub async fn delete_scout_checkpoint(&self, decision_id: String) -> Result<()> {
-        self.send_write(WriteOperation::ScoutCheckpointDelete(decision_id))
-            .await
-    }
-
-    pub async fn load_scout_checkpoint(&self, id: &str) -> Result<Option<String>> {
-        let path = self.path.clone();
-        let id = id.to_owned();
-        tokio::task::spawn_blocking(move || {
-            let connection = Self::open_database_path(&path)?;
-            let mut statement = connection
-                .prepare("SELECT payload FROM scout_compact_checkpoints WHERE decision_id=?1")?;
-            let mut rows = statement.query([id])?;
-            Ok(match rows.next()? {
-                Some(row) => Some(row.get(0)?),
-                None => None,
-            })
-        })
-        .await?
-    }
 }
 
 impl SignalStore {
@@ -382,6 +355,7 @@ mod evaluation_write_tests {
         ] {
             assert!(persisted.get(field).is_none(), "persisted {field}");
         }
+        assert!(persisted.get("scout_path_evidence").is_none());
 
         let StoredSignalRecord::Evaluation(decoded_new) = deserialize_record(2, &payload).unwrap()
         else {
@@ -499,52 +473,7 @@ mod structure_identity_checkpoint_tests {
         );
     }
 
-    #[tokio::test]
-    async fn scout_operational_checkpoint_recovers_after_restart_and_can_be_retired() {
-        let unique = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
-        let path = std::env::temp_dir().join(format!("insights-scout-checkpoint-{unique}.sqlite"));
-        let saved_at = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
-        let payload = format!(
-            r#"[{{"sample_id":"scout-1","symbol":"BTC-USDT","timestamp":1000,"direction":"bullish","base_price":100.0,"horizon_seconds":60,"scout_observation_only":true,"scout_excursion":{{"maximum_favorable_excursion_percent":0.4,"maximum_adverse_excursion_percent":-0.2,"continuity_uncertain":false,"checkpoint_at_ms":{saved_at}}}}}]"#
-        );
-        assert!(!payload.contains("sample_count"));
-        assert!(!payload.contains("source_timestamp"));
-        assert!(!payload.contains("maximum_gap_ms"));
-        let store = test_store(path.clone());
-        store
-            .persist_scout_checkpoints(vec![("scout-1".to_owned(), saved_at, payload.clone())])
-            .await
-            .unwrap();
-        assert_eq!(
-            store.load_scout_checkpoint("scout-1").await.unwrap(),
-            Some(payload.clone())
-        );
-        drop(store);
 
-        let reopened = test_store(path.clone());
-        assert_eq!(
-            reopened.load_scout_checkpoint("scout-1").await.unwrap(),
-            Some(payload)
-        );
-        reopened
-            .delete_scout_checkpoint("scout-1".to_owned())
-            .await
-            .unwrap();
-        assert_eq!(
-            reopened.load_scout_checkpoint("scout-1").await.unwrap(),
-            None
-        );
-        drop(reopened);
-        let _ = std::fs::remove_file(&path);
-        let _ = std::fs::remove_file(path.with_extension("sqlite-wal"));
-        let _ = std::fs::remove_file(path.with_extension("sqlite-shm"));
-    }
 
     #[tokio::test]
     async fn failed_writer_ack_rejects_checkpoint_persistence() {

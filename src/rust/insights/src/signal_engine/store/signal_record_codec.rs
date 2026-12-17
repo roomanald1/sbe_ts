@@ -665,12 +665,10 @@ fn compress_record(record: &StoredSignalRecord) -> Result<Vec<u8>> {
         ] {
             object.remove(field);
         }
-        if let Some(evidence) = object
-            .get_mut("scout_path_evidence")
-            .and_then(serde_json::Value::as_object_mut)
-        {
-            evidence.remove("compact_learning_evidence");
-        }
+        // Keep the legacy field in the Rust/bincode contract so old persisted
+        // records remain decodable, but never write it in the versioned
+        // path-free envelope.
+        object.remove("scout_path_evidence");
         encoder.write_all(b"SEv2")?;
         encoder.write_all(&serde_json::to_vec(&value)?)?;
     } else {

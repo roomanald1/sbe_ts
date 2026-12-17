@@ -1,5 +1,8 @@
 use futures_util::StreamExt;
+use rsocket_rust::{prelude::*, utils::EchoRSocket};
+use rsocket_rust_transport_websocket::WebsocketClientTransport;
 use sha2::Digest;
+use std::sync::OnceLock;
 
 #[derive(Clone)]
 struct ServiceState {
@@ -21,6 +24,151 @@ const LIVE_SCOUT_HOLD_PRIOR_SAMPLES: usize = 10;
 const LIVE_SCOUT_DEFAULT_HOLD_MS: u64 = 30 * 60 * 1_000;
 const LIVE_SCOUT_MIN_DURATION_MS: u64 = 15 * 60 * 1_000;
 const LIVE_SCOUT_MAX_DURATION_MS: u64 = 6 * 60 * 60 * 1_000;
+
+fn active_scout_market_streams() -> &'static std::sync::Mutex<BTreeSet<String>> {
+    static ACTIVE: OnceLock<std::sync::Mutex<BTreeSet<String>>> = OnceLock::new();
+    ACTIVE.get_or_init(|| std::sync::Mutex::new(BTreeSet::new()))
+}
+
+fn ensure_scout_market_stream(service: ServiceState, symbol: String) {
+    let endpoint = std::env::var("PAPER_EXCHANGE_RSOCKET_URL")
+        .ok()
+        .filter(|url| url.starts_with("ws://") || url.starts_with("wss://"));
+    let Some(endpoint) = endpoint else { return };
+    let stream_key = format!("{}|{}", service.scout.path.display(), symbol);
+    let inserted = active_scout_market_streams()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(stream_key.clone());
+    if inserted {
+        tokio::spawn(run_scout_market_stream(service, symbol, endpoint, stream_key));
+    }
+}
+
+async fn run_scout_market_stream(
+    service: ServiceState,
+    symbol: String,
+    endpoint: String,
+    stream_key: String,
+) {
+    loop {
+        let client = match RSocketFactory::connect()
+            .transport(WebsocketClientTransport::from(endpoint.as_str()))
+            .acceptor(Box::new(|| Box::new(EchoRSocket)))
+            .start()
+            .await
+        {
+            Ok(client) => client,
+            Err(error) => {
+                eprintln!("WARN Scout executable-mark connection deferred: symbol={symbol} error={error}");
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                continue;
+            }
+        };
+        let mut source = client.request_stream(
+            Payload::builder()
+                .set_data(serde_json::to_vec(&serde_json::json!({"symbol":symbol})).unwrap_or_default())
+                .build(),
+        );
+        while let Some(item) = source.next().await {
+            let payload = match item {
+                Ok(payload) => payload,
+                Err(error) => {
+                    eprintln!("WARN Scout executable-mark stream interrupted: symbol={symbol} error={error}");
+                    break;
+                }
+            };
+            let Some(bytes) = payload.data() else { continue };
+            let Ok(mark) = serde_json::from_slice::<ExecutableScoutMark>(bytes.as_ref()) else {
+                continue;
+            };
+            if let Err(error) = process_scout_executable_mark(&service, &mark).await {
+                eprintln!("WARN Scout executable-mark processing deferred: symbol={symbol} error={error}");
+            }
+        }
+        drop(client);
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        // Keep the key registered across reconnects; remove only if the worker
+        // has no observer left for this symbol.
+        let active = service.scout.data.lock().await.scout_market_observations.values().any(|observer|
+            !observer.observation_complete && observer.registration["symbol"].as_str() == Some(symbol.as_str())
+        );
+        if !active {
+            active_scout_market_streams().lock().unwrap_or_else(|p| p.into_inner()).remove(&stream_key);
+            return;
+        }
+    }
+}
+
+async fn process_scout_executable_mark(
+    service: &ServiceState,
+    mark: &ExecutableScoutMark,
+) -> anyhow::Result<()> {
+    let decision_ids = {
+        let mut state = service.scout.data.lock().await;
+        let ids = state.scout_market_observations.iter()
+            .filter(|(_, observer)| observer.registration["symbol"].as_str() == Some(mark.symbol.as_str()))
+            .map(|(id, _)| id.clone())
+            .collect::<Vec<_>>();
+        let mut checkpoint_ids = Vec::new();
+        for id in &ids {
+            if let Some(observer) = state.scout_market_observations.get_mut(id) {
+                let markouts = observer.observe(mark);
+                let should_checkpoint = !markouts.is_empty()
+                    || mark.updated_at_ms.saturating_sub(observer.checkpoint_at_ms) >= 60_000;
+                observer.pending_markouts.extend(markouts);
+                if should_checkpoint {
+                    observer.checkpoint_at_ms = mark.updated_at_ms;
+                    checkpoint_ids.push(id.clone());
+                }
+            }
+        }
+        let changed = checkpoint_ids.iter().map(|id| format!("scout_market_observations@{id}")).collect::<Vec<_>>();
+        let changed = changed.iter().map(String::as_str).collect::<Vec<_>>();
+        if !changed.is_empty() {
+            persist_scout_state(&service.scout.path, &state, &changed)
+                .map_err(|(_, error)| anyhow::anyhow!(error))?;
+        }
+        ids
+    };
+    for id in decision_ids {
+        loop {
+            let pending = service.scout.data.lock().await
+                .scout_market_observations.get(&id)
+                .and_then(|observer| observer.pending_markouts.first().cloned());
+            let Some(markout) = pending else { break };
+            receive_scout_markout(State(service.clone()), Json(markout.clone()))
+                .await
+                .map_err(|(_, error)| anyhow::anyhow!(error))?;
+            let mut state = service.scout.data.lock().await;
+            let mut completed = false;
+            let mut changed = false;
+            if let Some(observer) = state.scout_market_observations.get_mut(&id) {
+                if observer.pending_markouts.first().is_some_and(|first|
+                    first.decision_id == markout.decision_id
+                        && first.evaluated_timestamp_ms == markout.evaluated_timestamp_ms
+                        && first.horizon_seconds == markout.horizon_seconds
+                        && first.observation_only == markout.observation_only
+                ) {
+                    observer.pending_markouts.remove(0);
+                    changed = true;
+                }
+                completed = observer.observation_complete && observer.pending_markouts.is_empty();
+            }
+            if completed {
+                state.scout_market_observations.remove(&id);
+                changed = true;
+            }
+            if changed {
+                let section = format!("scout_market_observations@{id}");
+                persist_scout_state(&service.scout.path, &state, &[&section])
+                    .map_err(|(_, error)| anyhow::anyhow!(error))?;
+            }
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn is_liquid_scout_symbol(symbol: &str) -> bool {
     crate::is_autotrader_symbol_allowed(symbol)
 }
@@ -609,6 +757,20 @@ fn router_with_state_and_endpoints(
     auto_trader_rsocket_url: String,
 ) -> Router {
     let mut persisted = load_scout_state(&state_path).unwrap_or_default();
+    let recovered_observations = recover_active_scout_observations(&mut persisted, scout_now_ms());
+    if !recovered_observations.is_empty() {
+        let sections = recovered_observations
+            .iter()
+            .map(|id| format!("scout_market_observations@{id}"))
+            .collect::<Vec<_>>();
+        let sections = sections.iter().map(String::as_str).collect::<Vec<_>>();
+        if let Err(error) = persist_scout_state(&state_path, &persisted, &sections) {
+            eprintln!(
+                "WARN Could not persist recovered Scout observer checkpoints: {}",
+                error.1
+            );
+        }
+    }
     let startup_pair_changes = reconcile_and_expire_scout_pairs(&mut persisted, scout_now_ms());
     if !startup_pair_changes.is_empty() {
         let mut changed = startup_pair_changes
@@ -632,6 +794,10 @@ fn router_with_state_and_endpoints(
     }
     let strategy_outcomes_by_profile = Arc::clone(&persisted.strategy_outcomes_by_profile);
     let portfolio_instances_by_group = Arc::clone(&persisted.portfolio_instances_by_group);
+    let startup_observation_symbols = persisted.scout_market_observations.values()
+        .filter(|observer| !observer.observation_complete)
+        .filter_map(|observer| observer.registration["symbol"].as_str().map(str::to_owned))
+        .collect::<BTreeSet<_>>();
     let strategy_outcome_profile_index_ready = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let scout = ScoutState {
         data: Arc::new(Mutex::new(persisted)),
@@ -709,142 +875,22 @@ fn router_with_state_and_endpoints(
             }
         }
     });
-    let replay_insights_rsocket_url = insights_rsocket_url.clone();
-    let replay_scout = scout.clone();
-    tokio::spawn(async move {
-        const EPOCH_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
-        const REGISTRATION_BATCH_SIZE: usize = 64;
-        const REGISTRATION_CONCURRENCY: usize = 16;
-        let mut epoch_tracker = registration_replay::ProcessEpochTracker::default();
-        let mut replay_queue = RegistrationReplayQueue::new(Vec::new());
-        let mut poll = tokio::time::interval(EPOCH_POLL_INTERVAL);
-        poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        loop {
-            poll.tick().await;
-            let epoch_response = strategies::request_scout_service_route(
-                &replay_insights_rsocket_url,
-                &strategies::ScoutCoordinatorRouteCommand {
-                    request_id: format!("insights-process-epoch:{}", scout_now_ms()),
-                    strategy: None,
-                    method: strategies::ScoutWorkerHttpMethod::Get,
-                    path: "/internal/process-epoch".into(),
-                    payload: serde_json::Value::Null,
-                },
-            )
-            .await;
-            let process_epoch = match epoch_response {
-                Ok(response) if (200..300).contains(&response.status) => {
-                    response.body["process_epoch"].as_str().map(str::to_owned)
-                }
-                Ok(response) => {
-                    eprintln!(
-                        "WARN Could not read Insights process epoch: status={}",
-                        response.status
-                    );
-                    None
-                }
-                Err(error) => {
-                    eprintln!("WARN Could not read Insights process epoch: {error}");
-                    None
-                }
-            };
-            if let Some(process_epoch) = process_epoch {
-                if epoch_tracker.is_new_epoch(&process_epoch) {
-                    let replay_path = replay_scout.path.clone();
-                    let registrations = tokio::task::spawn_blocking(move || {
-                        load_all_active_scout_registrations(&replay_path)
-                    })
-                    .await;
-                    match registrations {
-                        Ok(Ok(registrations)) => {
-                            eprintln!(
-                                "INFO Replaying {} active Scout registrations for Insights epoch {}",
-                                registrations.len(),
-                                process_epoch
-                            );
-                            replay_queue.replace(registrations);
-                            epoch_tracker.commit(process_epoch);
-                        }
-                        Ok(Err(error)) => {
-                            eprintln!("WARN Scout registration replay scan deferred: {error}");
-                        }
-                        Err(error) => {
-                            eprintln!("WARN Scout registration replay task failed: {error}");
-                        }
-                    }
-                }
-            }
-
-            let mut failed = Vec::new();
-            let requests = replay_queue
-                .take_batch(REGISTRATION_BATCH_SIZE)
-                .into_iter()
-                .map(|registration| {
-                    let service_url = replay_insights_rsocket_url.clone();
-                    async move {
-                        let decision_id = registration["decision_id"]
-                            .as_str()
-                            .or_else(|| registration["id"].as_str())
-                            .unwrap_or("replay-registration")
-                            .to_owned();
-                        let response = strategies::request_scout_service_route(
-                            &service_url,
-                            &strategies::ScoutCoordinatorRouteCommand {
-                                request_id: decision_id,
-                                strategy: None,
-                                method: strategies::ScoutWorkerHttpMethod::Post,
-                                path: "/internal/scouts/register".into(),
-                                payload: registration.clone(),
-                            },
-                        )
-                        .await;
-                        (registration, response)
-                    }
-                });
-            let responses = futures_util::stream::iter(requests)
-                .buffer_unordered(REGISTRATION_CONCURRENCY)
-                .collect::<Vec<_>>()
-                .await;
-            for (registration, response) in responses {
-                match response {
-                    Ok(response) if (200..300).contains(&response.status) => {}
-                    Ok(response)
-                        if (400..500).contains(&response.status)
-                            && !registration_replay::retryable_http_status(response.status) =>
-                    {
-                        eprintln!(
-                            "WARN Insights rejected replayed Scout registration: status={} detail={}",
-                            response.status,
-                            response
-                                .body
-                                .to_string()
-                                .chars()
-                                .take(512)
-                                .collect::<String>()
-                        );
-                    }
-                    Ok(response) => {
-                        eprintln!(
-                            "WARN Scout registration replay deferred: Insights returned {}",
-                            response.status
-                        );
-                        failed.push(registration);
-                    }
-                    Err(error) => {
-                        eprintln!("WARN Scout registration replay deferred: {error}");
-                        failed.push(registration);
-                    }
-                }
-            }
-            replay_queue.retry_failed(failed);
-            if !replay_queue.is_empty() {
-                eprintln!(
-                    "WARN {} active Scout registrations remain queued for bounded retry",
-                    replay_queue.pending_len()
-                );
-            }
+    let service = ServiceState {
+        learning_rsocket_url,
+        insights_rsocket_url,
+        strategy_outcomes_by_profile,
+        portfolio_instances_by_group,
+        strategy_outcome_profile_index_ready,
+        live_scout_maximum_duration_ms,
+        live_profile_snapshot_cache: Arc::new(Mutex::new(BTreeMap::new())),
+        scout_outcomes_cache: Arc::new(Mutex::new(BTreeMap::new())),
+        scout,
+    };
+    if std::env::var("PAPER_EXCHANGE_RSOCKET_URL").is_ok() {
+        for symbol in startup_observation_symbols {
+            ensure_scout_market_stream(service.clone(), symbol);
         }
-    });
+    }
     Router::new()
         .route("/health", get(|| async { "ok" }))
         .route("/process-cpu-seconds", get(process_cpu_seconds))
@@ -877,17 +923,7 @@ fn router_with_state_and_endpoints(
         .route("/live-candidates", post(generate_live_candidates))
         .route("/select-entry", post(select_scout_entry))
         .route("/strategy-walk-forward", post(get_strategy_walk_forward))
-        .with_state(ServiceState {
-            learning_rsocket_url,
-            insights_rsocket_url,
-            strategy_outcomes_by_profile,
-            portfolio_instances_by_group,
-            strategy_outcome_profile_index_ready,
-            live_scout_maximum_duration_ms,
-            live_profile_snapshot_cache: Arc::new(Mutex::new(BTreeMap::new())),
-            scout_outcomes_cache: Arc::new(Mutex::new(BTreeMap::new())),
-            scout,
-        })
+        .with_state(service)
 }
 
 async fn process_cpu_seconds() -> String {
@@ -2936,6 +2972,7 @@ async fn receive_live_scout_inputs(
     for signal in &mut signals {
         attach_live_scout_market_regime(signal);
     }
+    update_scout_observation_strategy_state(&service, &signals).await?;
     let symbols = signals
         .iter()
         .filter_map(|signal| {
@@ -3789,6 +3826,64 @@ async fn receive_live_scout_inputs(
     };
     let _ = create_scout_plan(State(service), Json(plan)).await?;
     Ok(StatusCode::ACCEPTED)
+}
+
+/// The owning Scout worker consumes the same event-driven Insights strategy
+/// updates as its live candidate path. Track only active/invalidation state in
+/// the Scout DB; Insights does not receive lifecycle callbacks or take locks.
+async fn update_scout_observation_strategy_state(
+    service: &ServiceState,
+    signals: &[serde_json::Value],
+) -> Result<(), (StatusCode, String)> {
+    let mut state = service.scout.data.lock().await;
+    let enabled = state
+        .scout_configuration
+        .strategies
+        .iter()
+        .cloned()
+        .collect::<BTreeSet<_>>();
+    let ids = state.scout_market_observations.keys().cloned().collect::<Vec<_>>();
+    let mut changed = Vec::new();
+    for id in ids {
+        let Some(observer) = state.scout_market_observations.get_mut(&id) else {
+            continue;
+        };
+        let symbol = observer.registration["symbol"].as_str().unwrap_or_default();
+        let strategy = observer.registration["strategy"].as_str().unwrap_or_default();
+        let Some(signal) = signals.iter().find(|signal| {
+            signal["symbol"].as_str() == Some(symbol)
+        }) else {
+            continue;
+        };
+        let signal_strategy = signal["strategy"].as_str().or_else(|| {
+            (enabled.len() == 1).then(|| enabled.iter().next().map(String::as_str)).flatten()
+        });
+        let configured = enabled.contains(strategy);
+        let strategy_matches = signal_strategy == Some(strategy);
+        let parameter_matches = observer.registration["scout_parameter_key"]
+            .as_str()
+            .zip(observer.registration["scout_parameter_value"].as_f64())
+            .is_none_or(|(key, expected)| {
+                signal["strategy_decision"]["strategy_parameters"][key]
+                    .as_f64()
+                    .is_some_and(|actual| (actual - expected).abs() <= 1e-8)
+            });
+        if configured && strategy_matches && parameter_matches {
+            if !observer.strategy_active_seen {
+                observer.strategy_active_seen = true;
+                changed.push(id);
+            }
+        } else if observer.strategy_active_seen && !observer.strategy_exit_requested {
+            observer.strategy_exit_requested = true;
+            changed.push(id);
+        }
+    }
+    for id in changed {
+        let section = format!("scout_market_observations@{id}");
+        persist_scout_state(&service.scout.path, &state, &[&section])
+            .map_err(|(_, error)| (StatusCode::INTERNAL_SERVER_ERROR, error))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -5369,6 +5464,90 @@ fn scout_registration(audit: &serde_json::Value) -> Option<serde_json::Value> {
     scout_registration_at(audit, scout_now_ms())
 }
 
+/// Migrate the bounded active audit cache into the Scout-owned scalar observer
+/// checkpoints when upgrading from Insights-owned Scout evaluation. This is
+/// restart state recovery, not a historical audit replay: expired audit rows
+/// are rejected by `scout_registration_at`, and existing checkpoints win.
+fn recover_active_scout_observations(state: &mut PersistedState, now_ms: u64) -> Vec<String> {
+    let audits = state
+        .scout_active_audits
+        .values()
+        .flat_map(|audits| audits.iter())
+        .cloned()
+        .collect::<Vec<_>>();
+    let mut recovered = Vec::new();
+    for audit in audits {
+        let Some(registration) = scout_registration_at(&audit, now_ms) else {
+            continue;
+        };
+        let Some(decision_id) = registration["decision_id"].as_str().map(str::to_owned) else {
+            continue;
+        };
+        if state.scout_market_observations.contains_key(&decision_id) {
+            continue;
+        }
+        let Some(observer) = ScoutMarketObservation::from_registration(registration) else {
+            continue;
+        };
+        state
+            .scout_market_observations
+            .insert(decision_id.clone(), observer);
+        recovered.push(decision_id);
+    }
+    recovered.sort();
+    recovered
+}
+
+#[cfg(test)]
+mod scout_observer_recovery_tests {
+    use super::*;
+
+    fn active_audit(decision_id: &str, timestamp: u64) -> serde_json::Value {
+        serde_json::json!({
+            "decision_id": decision_id,
+            "strategy": "live-momentum",
+            "symbol": "BTC-USDT",
+            "direction": "bullish",
+            "timestamp": timestamp,
+            "scout_entry_price": 100.0,
+            "scout_entry_bid": 99.9,
+            "scout_entry_ask": 100.1,
+            "sourceQuotePath": [{"timestamp": timestamp, "bid": 99.9, "ask": 100.1}],
+            "strategy_decision": {"strategy_parameters": {}}
+        })
+    }
+
+    #[test]
+    fn startup_recovers_recent_active_audits_once_without_quote_history() {
+        let now = 10_000_000_000;
+        let mut state = PersistedState::default();
+        state.scout_active_audits.insert(
+            "active-group".into(),
+            vec![active_audit("active-decision", now - 60_000)],
+        );
+
+        assert_eq!(recover_active_scout_observations(&mut state, now), ["active-decision"]);
+        assert_eq!(recover_active_scout_observations(&mut state, now), Vec::<String>::new());
+        let observer = &state.scout_market_observations["active-decision"];
+        assert_eq!(observer.registration["symbol"], "BTC-USDT");
+        assert!(observer.registration.get("sourceQuotePath").is_none());
+        assert!(observer.source_cursor.is_none());
+        assert!(observer.continuity_uncertain);
+    }
+
+    #[test]
+    fn startup_does_not_recover_expired_active_audits() {
+        let now = 10_000_000_000;
+        let mut state = PersistedState::default();
+        state.scout_active_audits.insert(
+            "active-group".into(),
+            vec![active_audit("expired-decision", now - 7 * 86_400_000 - 1)],
+        );
+        assert!(recover_active_scout_observations(&mut state, now).is_empty());
+        assert!(state.scout_market_observations.is_empty());
+    }
+}
+
 fn scout_registration_at(audit: &serde_json::Value, now: u64) -> Option<serde_json::Value> {
     let decision = audit.get("strategy_decision")?;
     let decision_id = audit.get("decision_id")?.as_str()?;
@@ -5403,6 +5582,8 @@ fn scout_registration_at(audit: &serde_json::Value, now: u64) -> Option<serde_js
         "timestamp": timestamp,
         "direction": direction,
         "entry_price": entry_price,
+        "entry_bid": audit.get("scout_entry_bid").and_then(serde_json::Value::as_f64),
+        "entry_ask": audit.get("scout_entry_ask").and_then(serde_json::Value::as_f64),
         "strategy": strategy,
         "exit_scenario": audit.get("scout_exit_scenario").and_then(serde_json::Value::as_str).unwrap_or("strategy"),
         "strategy_exit_enabled": strategy_exit_enabled,
@@ -5810,7 +5991,10 @@ fn persist_scout_outbox_order(
     tx.execute("DELETE FROM scout_records WHERE collection='outbox'", [])
         .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
     for (index, item) in outbox.iter().enumerate() {
-        let payload = serde_json::to_string(item)
+        let mut value = serde_json::to_value(item)
+            .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
+        strip_scout_historical_paths(&mut value);
+        let payload = serde_json::to_string(&value)
             .map_err(|error| (StatusCode::INTERNAL_SERVER_ERROR, error.to_string()))?;
         tx.execute(
             "INSERT INTO scout_records(collection,record_key,payload) VALUES('outbox',?1,?2)",
@@ -5840,6 +6024,11 @@ fn scout_state_record(
             .transpose(),
         "scout_instances" => state
             .scout_instances
+            .get(key)
+            .map(serde_json::to_value)
+            .transpose(),
+        "scout_market_observations" => state
+            .scout_market_observations
             .get(key)
             .map(serde_json::to_value)
             .transpose(),
@@ -5910,6 +6099,7 @@ fn scout_state_section(
         "seen" => serde_json::to_value(&state.seen),
         "outcomes" => serde_json::to_value(&state.outcomes),
         "scout_instances" => serde_json::to_value(&state.scout_instances),
+        "scout_market_observations" => serde_json::to_value(&state.scout_market_observations),
         "pairs" => serde_json::to_value(&state.pairs),
         "outbox" => serde_json::to_value(&state.outbox),
         "scout_sample_at_ms" => serde_json::to_value(&state.scout_sample_at_ms),
@@ -6114,16 +6304,21 @@ fn load_scout_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
     // Seen IDs are an exact SQLite-backed set. Loading up to 100k string keys
     // into runtime state duplicated memory without helping membership checks.
     state.outcomes = load_recent_scout_outcomes(&connection)?;
+    state.scout_market_observations = load_scout_collection(
+        &connection,
+        "scout_market_observations",
+        |_, payload| decode_scout_path_free(payload),
+    )?;
+    for observation in state.scout_market_observations.values_mut() {
+        observation.continuity_uncertain = true;
+    }
     // `scout_instances` in PersistedState is a bounded cache of recently
     // touched decisions. Older Scout research rows are intentionally retired.
     state.pairs = load_scout_collection(&connection, "pairs", |_, payload| {
         decode_scout_path_free(payload)
     })?;
-    state.outbox = load_scout_collection(&connection, "outbox", |_, payload| {
-        decode_scout_path_free(payload)
-    })?
-    .into_values()
-    .collect();
+    let (outbox, legacy_outbox_paths_found) = load_scout_outbox(&connection)?;
+    state.outbox = outbox;
     state.scout_sample_at_ms =
         load_scout_collection(&connection, "scout_sample_at_ms", |_, payload| {
             decode_scout_path_free(payload)
@@ -6159,6 +6354,16 @@ fn load_scout_state(path: &std::path::Path) -> anyhow::Result<PersistedState> {
         })?;
     state.scout_active_audits = load_recent_active_audits(&connection)?;
     trim_active_scout_audits(&mut state);
+    drop(connection);
+    if legacy_outbox_paths_found {
+        // A prior version sanitized outbox rows in memory but left unchanged
+        // rows on disk. Rewrite only when a legacy path field was actually
+        // present. The serializer preserves each durable event ID and the
+        // queue's exact relative delivery order.
+        persist_scout_outbox_order(path, &state.outbox)
+            .map_err(|(_, error)| anyhow::anyhow!(error))?;
+        eprintln!("INFO Scout startup removed legacy historical-path payloads from durable outbox");
+    }
     eprintln!(
         "INFO Strategy Scout hydration: outcomes={} (limit {}), plan_results={} (limit {}), active_audits={} groups/{} rows (limits {}/{}), pairs={}, outbox={}, pending_samples={}, observation_results={}",
         state.outcomes.len(),
@@ -6308,6 +6513,107 @@ mod scout_state_startup_tests {
         }
     }
 
+    #[test]
+    fn startup_rewrites_legacy_outbox_paths_without_changing_event_identity_or_order() {
+        let path = std::env::temp_dir().join(format!(
+            "scout-outbox-path-retirement-{}-{}.sqlite",
+            std::process::id(),
+            scout_now_ms()
+        ));
+        persist_scout_state(&path, &PersistedState::default(), &[])
+            .expect("create Scout database");
+
+        let make_legacy_item = |event_id: &str| {
+            let event = FeedbackEvent::ScoutOutcome {
+                event_id: event_id.to_owned(),
+                observed_at_ms: 123,
+                source_insight_event_id: Some("insight-source-7".into()),
+                learning_context: Some("context".into()),
+                market_regime: Some("mixed".into()),
+                symbol: "BTC-USDT".into(),
+                strategy: "momentum".into(),
+                source_profile_id: Some("profile-source".into()),
+                source_profile_version: Some(4),
+                horizon_seconds: Some(300),
+                structure_attribution: None,
+                structure_policy_reference: None,
+                structure_evidence_disposition: None,
+                structure_observation: None,
+                structure_observation_disposition: None,
+                executable_arm_evidence: None,
+                profile_id: "candidate-profile".into(),
+                parameters: BTreeMap::new(),
+                baseline_parameters: BTreeMap::new(),
+                comparison: strategies::ScoutComparisonMetadata::Independent,
+                specs: Vec::new(),
+                net_return_percent: 0.25,
+            };
+            let mut value = serde_json::to_value(ScoutOutboxItem::Learning(event)).unwrap();
+            value["payload"]["historical_quotes"] = serde_json::json!([
+                {"timestamp": 100, "price": 1.0},
+                {"timestamp": 200, "price": 2.0}
+            ]);
+            serde_json::to_string(&value).unwrap()
+        };
+        {
+            let connection = rusqlite::Connection::open(&path).unwrap();
+            connection
+                .execute(
+                    "INSERT INTO scout_records(collection,record_key,payload) VALUES('outbox',?1,?2),('outbox',?3,?4)",
+                    rusqlite::params![
+                        "00000000000000000010",
+                        make_legacy_item("event-second"),
+                        "00000000000000000020",
+                        make_legacy_item("event-third"),
+                    ],
+                )
+                .unwrap();
+        }
+
+        let loaded = load_scout_state(&path).expect("load and migrate legacy outbox");
+        let event_ids = loaded
+            .outbox
+            .iter()
+            .map(|item| match item {
+                ScoutOutboxItem::Learning(FeedbackEvent::ScoutOutcome { event_id, .. }) => {
+                    event_id.clone()
+                }
+                other => panic!("unexpected event in test outbox: {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(event_ids, ["event-second", "event-third"]);
+
+        let connection = rusqlite::Connection::open(&path).unwrap();
+        let payloads = connection
+            .prepare("SELECT payload FROM scout_records WHERE collection='outbox' ORDER BY record_key")
+            .unwrap()
+            .query_map([], |row| row.get::<_, String>(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+        assert_eq!(payloads.len(), 2);
+        assert!(payloads.iter().all(|payload| !payload.contains("historical_quotes")));
+        drop(connection);
+
+        let restarted = load_scout_state(&path).expect("recover migrated outbox after restart");
+        let restarted_ids = restarted
+            .outbox
+            .iter()
+            .map(|item| match item {
+                ScoutOutboxItem::Learning(FeedbackEvent::ScoutOutcome { event_id, .. }) => {
+                    event_id.clone()
+                }
+                other => panic!("unexpected restarted event: {other:?}"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(restarted_ids, event_ids);
+
+        for suffix in ["", "-wal", "-shm"] {
+            let database_path = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+            let _ = std::fs::remove_file(database_path);
+        }
+    }
+
     // The SQLite rebuild migration is covered by the offline Python tests.
 
 }
@@ -6361,6 +6667,26 @@ fn decode_scout_path_free<T: serde::de::DeserializeOwned>(payload: &str) -> anyh
     let mut value: serde_json::Value = serde_json::from_str(payload)?;
     strip_scout_historical_paths(&mut value);
     Ok(serde_json::from_value(value)?)
+}
+
+fn load_scout_outbox(
+    connection: &rusqlite::Connection,
+) -> anyhow::Result<(Vec<ScoutOutboxItem>, bool)> {
+    let mut statement = connection.prepare(
+        "SELECT payload FROM scout_records WHERE collection='outbox' ORDER BY record_key",
+    )?;
+    let rows = statement.query_map([], |row| row.get::<_, String>(0))?;
+    let mut outbox = Vec::new();
+    let mut legacy_paths_found = false;
+    for row in rows {
+        let payload = row?;
+        let mut value: serde_json::Value = serde_json::from_str(&payload)?;
+        let original = value.clone();
+        strip_scout_historical_paths(&mut value);
+        legacy_paths_found |= value != original;
+        outbox.push(serde_json::from_value(value)?);
+    }
+    Ok((outbox, legacy_paths_found))
 }
 
 fn load_recent_active_audits(
@@ -6646,60 +6972,6 @@ fn active_scout_registrations(state: &PersistedState) -> Vec<serde_json::Value> 
         .collect()
 }
 
-const SCOUT_REGISTRATION_PAGE_SIZE: usize = 16;
-
-fn load_active_scout_registration_page(
-    path: &std::path::Path,
-    after_key: &str,
-) -> anyhow::Result<(Vec<serde_json::Value>, Option<String>)> {
-    let connection = open_scout_read_connection(path)?;
-    let mut statement = connection.prepare(
-        "SELECT record_key, payload FROM scout_records WHERE collection='scout_active_audits' AND record_key>?1 ORDER BY record_key LIMIT ?2",
-    )?;
-    let rows = statement.query_map(
-        rusqlite::params![after_key, (SCOUT_REGISTRATION_PAGE_SIZE + 1) as i64],
-        |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)),
-    )?;
-    let values = rows.collect::<Result<Vec<_>, _>>()?;
-    let has_more = values.len() > SCOUT_REGISTRATION_PAGE_SIZE;
-    let next_cursor = has_more.then(|| values[SCOUT_REGISTRATION_PAGE_SIZE - 1].0.clone());
-    let registrations = values
-        .into_iter()
-        .take(SCOUT_REGISTRATION_PAGE_SIZE)
-        .flat_map(|(group_id, payload)| {
-            serde_json::from_str::<Vec<serde_json::Value>>(&payload)
-                .unwrap_or_default()
-                .into_iter()
-                .filter_map(move |audit| {
-                    let mut audit = audit;
-                    audit["scout_sample_group_id"] = serde_json::json!(group_id);
-                    scout_registration(&audit)
-                })
-        })
-        .collect();
-    Ok((registrations, next_cursor))
-}
-
-fn load_all_active_scout_registrations(
-    path: &std::path::Path,
-) -> anyhow::Result<Vec<serde_json::Value>> {
-    const MAX_REPLAY_REGISTRATIONS: usize = 4_096;
-    let mut cursor = String::new();
-    let mut registrations = Vec::new();
-    loop {
-        let (mut page, next) = load_active_scout_registration_page(path, &cursor)?;
-        registrations.append(&mut page);
-        if registrations.len() > MAX_REPLAY_REGISTRATIONS {
-            anyhow::bail!(
-                "active Scout registration replay exceeded bounded limit {MAX_REPLAY_REGISTRATIONS}"
-            );
-        }
-        let Some(next) = next else { break };
-        cursor = next;
-    }
-    Ok(registrations)
-}
-
 const SCOUT_OUTBOX_ACK_BATCH_SIZE: usize = 64;
 const SCOUT_OUTBOX_LOG_EVENT_ID_CHARS: usize = 128;
 
@@ -6903,7 +7175,6 @@ mod rev_sfp_assignment_delivery_tests {
     // Paper/PM execution is exercised by the composed AutoTrader lifecycle.
     use super::*;
     use axum::{body::to_bytes, http::Request};
-    use rsocket_rust::{prelude::*, utils::EchoRSocket};
     use rsocket_rust_transport_websocket::WebsocketServerTransport;
     use serde_json::json;
     use std::sync::{Arc, Mutex};
@@ -7464,7 +7735,7 @@ mod rev_sfp_assignment_delivery_tests {
 async fn flush_scout_outbox(
     scout: &ScoutState,
     learning_rsocket_url: &str,
-    insights_rsocket_url: &str,
+    _insights_rsocket_url: &str,
 ) -> Result<(), (StatusCode, String)> {
     let _flush = scout.flush_lock.lock().await;
     prioritize_learning_outbox(scout).await?;
@@ -7550,23 +7821,10 @@ async fn flush_scout_outbox(
                     .map(|ack| (ack.status, ack.detail.unwrap_or_default()))
             }
             ScoutOutboxItem::Registration(registration) => {
-                let request_id = registration["decision_id"]
-                    .as_str()
-                    .or_else(|| registration["id"].as_str())
-                    .unwrap_or("registration")
-                    .to_owned();
-                strategies::request_scout_service_route(
-                    insights_rsocket_url,
-                    &strategies::ScoutCoordinatorRouteCommand {
-                        request_id,
-                        strategy: None,
-                        method: strategies::ScoutWorkerHttpMethod::Post,
-                        path: "/internal/scouts/register".into(),
-                        payload: registration.clone(),
-                    },
-                )
-                .await
-                .map(|response| (response.status, response.body.to_string()))
+                let _ = registration;
+                // Legacy durable registrations are acknowledged and retired.
+                // New registrations are evaluated by the owning Scout worker.
+                Ok((204, "Scout-local observer owns registration".to_owned()))
             }
             ScoutOutboxItem::Audit(_) => {
                 unreachable!("audit items are removed without Insights delivery")

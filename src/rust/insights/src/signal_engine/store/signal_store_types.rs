@@ -463,8 +463,6 @@ enum WriteOperation {
         candle: Option<StructureClosedCandleCheckpoint>,
         model: Option<StructureModelCheckpoint>,
     },
-    ScoutCheckpoints(Vec<(String, u64, String)>),
-    ScoutCheckpointDelete(String),
     AuditMaintenance,
     AuditDailyRetention,
     StrategyRejectionRetention,

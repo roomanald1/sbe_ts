@@ -385,6 +385,11 @@ struct PersistedState {
         Arc<std::sync::RwLock<BTreeMap<String, Vec<PortfolioInstanceEvidence>>>>,
     #[serde(default)]
     scout_instances: BTreeMap<String, serde_json::Value>,
+    /// Compact live observation state owned by the Scout worker. Contains
+    /// quote-source cursors and scalar excursion/exit state only; never a
+    /// historical price series.
+    #[serde(default)]
+    scout_market_observations: BTreeMap<String, ScoutMarketObservation>,
     #[serde(default)]
     pairs: BTreeMap<String, ScoutPair>,
     #[serde(skip)]
@@ -411,6 +416,49 @@ struct PersistedState {
     scout_observation_results: BTreeMap<String, ScoutLifecycleObserveResponse>,
     #[serde(default, alias = "shadow_active_audits")]
     scout_active_audits: BTreeMap<String, Vec<serde_json::Value>>,
+}
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+struct ScoutMarketObservation {
+    registration: serde_json::Value,
+    #[serde(default)]
+    last_timestamp_ms: u64,
+    #[serde(default)]
+    checkpoint_at_ms: u64,
+    #[serde(default)]
+    source_epoch: Option<String>,
+    #[serde(default)]
+    source_cursor: Option<u64>,
+    #[serde(default)]
+    source_record_id: Option<String>,
+    #[serde(default)]
+    continuity_uncertain: bool,
+    #[serde(default)]
+    maximum_favorable_excursion_percent: Option<f64>,
+    #[serde(default)]
+    maximum_adverse_excursion_percent: Option<f64>,
+    #[serde(default)]
+    first_long_positive_net_timestamp_ms: Option<u64>,
+    #[serde(default)]
+    first_short_positive_net_timestamp_ms: Option<u64>,
+    #[serde(default)]
+    strategy_active_seen: bool,
+    #[serde(default)]
+    strategy_exit_requested: bool,
+    #[serde(default)]
+    trailing_peak_return_percent: Option<f64>,
+    #[serde(default)]
+    protection_peak_return_percent: Option<f64>,
+    #[serde(default)]
+    breakeven_armed: bool,
+    #[serde(default)]
+    emitted_horizons: BTreeSet<u64>,
+    #[serde(default)]
+    pending_markouts: Vec<ScoutMarkoutRequest>,
+    #[serde(default)]
+    exit_emitted: bool,
+    #[serde(default)]
+    observation_complete: bool,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

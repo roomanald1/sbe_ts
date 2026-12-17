@@ -12,9 +12,8 @@ use crate::parameter_scouting::{
 };
 
 include!("contracts.rs");
+include!("market_observer.rs");
 include!("candidate_planning.rs");
-mod registration_replay;
-use registration_replay::RegistrationReplayQueue;
 include!("service.rs");
 include!("scout_handlers.rs");
 include!("scout_report.rs");
@@ -154,7 +153,7 @@ mod tests {
     }
 
     #[test]
-    fn active_audit_hydration_is_bounded_while_registration_replay_pages_all_rows() {
+    fn active_scout_audit_hydration_remains_bounded_after_local_observer_ownership() {
         let path = std::env::temp_dir().join(format!(
             "scout-active-audit-cache-bound-{}-{}.sqlite",
             std::process::id(),
@@ -185,16 +184,6 @@ mod tests {
             hydrated.scout_active_audits.len(),
             MAX_ACTIVE_SCOUT_AUDIT_GROUPS
         );
-        let mut cursor = String::new();
-        let mut replayed = 0;
-        loop {
-            let (registrations, next) =
-                load_active_scout_registration_page(&path, &cursor).unwrap();
-            replayed += registrations.len();
-            let Some(next) = next else { break };
-            cursor = next;
-        }
-        assert_eq!(replayed, MAX_ACTIVE_SCOUT_AUDIT_GROUPS + 9);
         assert_eq!(
             rusqlite::Connection::open(&path)
                 .unwrap()
@@ -453,7 +442,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn learning_outcomes_are_delivered_before_retrying_registrations() {
+    async fn learning_outcomes_are_delivered_and_legacy_registrations_are_retired_locally() {
         use anyhow::Context;
         use rsocket_rust::prelude::*;
         use rsocket_rust_transport_websocket::WebsocketServerTransport;
@@ -568,15 +557,12 @@ mod tests {
         let server = tokio::spawn(async move { server.await });
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
 
-        assert!(
-            flush_scout_outbox(&scout, &format!("ws://{address}"), "ws://127.0.0.1:1")
-                .await
-                .is_err()
-        );
+        flush_scout_outbox(&scout, &format!("ws://{address}"), "ws://127.0.0.1:1")
+            .await
+            .unwrap();
         assert_eq!(delivered.load(Ordering::SeqCst), 1);
         let pending = load_scout_state(&path).unwrap().outbox;
-        assert_eq!(pending.len(), 1);
-        assert!(matches!(pending[0], ScoutOutboxItem::Registration(_)));
+        assert!(pending.is_empty());
 
         server.abort();
         let _ = std::fs::remove_file(&path);

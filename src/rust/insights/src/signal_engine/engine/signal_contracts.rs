@@ -994,7 +994,7 @@ pub struct SignalEvaluation {
     pub long_time_to_positive_net_seconds: Option<u64>,
     #[serde(default)]
     pub short_time_to_positive_net_seconds: Option<u64>,
-    /// Streaming, executable-side Scout path summary. Missing on legacy rows.
+    /// Legacy storage field retained only to deserialize previously persisted rows.
     #[serde(default)]
     pub scout_path_evidence: Option<ScoutPathEvidence>,
 }
@@ -1003,10 +1003,8 @@ pub struct SignalEvaluation {
 pub struct ScoutPathEvidence {
     pub schema_version: u16,
     pub source: String,
-    /// Describes the sampling rule without implying a feed-side symbol SLA.
     #[serde(default)]
     pub completeness_basis: String,
-    /// False until FeedHandlers publishes an explicit per-symbol freshness contract.
     #[serde(default)]
     pub per_symbol_freshness_guaranteed: bool,
     pub observation_only: bool,
@@ -1022,7 +1020,6 @@ pub struct ScoutPathEvidence {
     pub source_timestamps_monotonic: bool,
     pub maximum_favorable_excursion_percent: Option<f64>,
     pub maximum_adverse_excursion_percent: Option<f64>,
-    /// Legacy decoder-only field. New persisted evaluation envelopes omit it.
     #[serde(default)]
     pub compact_learning_evidence: Option<serde_json::Value>,
     pub complete: bool,
@@ -1033,8 +1030,4 @@ pub struct ScoutPathEvidence {
 pub struct CompletedSignalOutcome {
     pub legacy: SignalOutcome,
     pub evaluation: SignalEvaluation,
-    pub scout_id: Option<String>,
-    pub strategy: Option<String>,
-    pub scout_exit_reason: Option<&'static str>,
-    pub scout_observation_only: bool,
 }

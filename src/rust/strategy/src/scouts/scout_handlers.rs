@@ -2408,6 +2408,7 @@ async fn create_scout_plan(
         .collect::<Vec<_>>();
     let mut response = ScoutPlanResponse::default();
     let mut changed_instance_ids = BTreeSet::new();
+    let mut changed_observation_ids = BTreeSet::new();
     let mut changed_group_ids = BTreeSet::new();
     let mut changed_cooldown_keys = BTreeSet::new();
     let mut changed_pending_sample_ids = BTreeSet::new();
@@ -2535,9 +2536,10 @@ async fn create_scout_plan(
             if let Some(registration) = scout_registration(&audit) {
                 tokens.insert(format!("{decision_id}|{scenario}"));
                 active_audits.push(compact_scout_instance(&audit));
-                state
-                    .outbox
-                    .push(ScoutOutboxItem::Registration(registration));
+                if let Some(observer) = ScoutMarketObservation::from_registration(registration) {
+                    state.scout_market_observations.insert(decision_id.to_owned(), observer);
+                    changed_observation_ids.insert(decision_id.to_owned());
+                }
             }
             response.audits.push(audit);
         }
@@ -2712,11 +2714,16 @@ async fn create_scout_plan(
     state
         .scout_search_ledger
         .insert(request.request_id.clone(), ledger);
-    let mut changed_sections = vec!["outbox".to_owned()];
+    let mut changed_sections = Vec::new();
     changed_sections.extend(
         changed_instance_ids
             .into_iter()
             .map(|key| format!("scout_instances@{key}")),
+    );
+    changed_sections.extend(
+        changed_observation_ids
+            .into_iter()
+            .map(|key| format!("scout_market_observations@{key}")),
     );
     changed_sections.extend(changed_group_ids.iter().flat_map(|key| {
         [
@@ -2744,6 +2751,13 @@ async fn create_scout_plan(
     persist_scout_state(&service.scout.path, &state, &changed_sections)?;
     trim_scout_search_ledger_cache(&mut state);
     drop(state);
+    for symbol in response.audits.iter()
+        .filter(|audit| audit["scout"].as_bool().unwrap_or(false))
+        .filter_map(|audit| audit["symbol"].as_str().map(str::to_owned))
+        .collect::<BTreeSet<_>>()
+    {
+        ensure_scout_market_stream(service.clone(), symbol);
+    }
     submit_rev_sfp_paper_assignments(&service, &response.audits, request.now_ms).await?;
     schedule_scout_outbox_flush(&service);
     Ok(Json(response))

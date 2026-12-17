@@ -155,43 +155,11 @@ struct PendingOutcome {
     score: f64,
     ranging_probability: Option<f64>,
     entry_quote_timestamp: Option<u64>,
-    scout_excursion: ScoutExcursionSummary,
     taker_fee_rate: f64,
     first_long_positive_net_timestamp: Option<u64>,
     first_short_positive_net_timestamp: Option<u64>,
-    sample_id: Option<String>,
-    strategy: Option<String>,
-    scout_parameter_key: Option<String>,
-    scout_parameter_value: Option<f64>,
-    scout_minimum_hold_days: Option<f64>,
-    scout_maximum_hold_days: Option<f64>,
-    scout_maximum_duration_ms: Option<u64>,
-    scout_observation_only: bool,
-    stop_loss_percent: Option<f64>,
-    take_profit_percent: Option<f64>,
-    trailing_activation_percent: Option<f64>,
-    trailing_distance_percent: Option<f64>,
-    trailing_peak_return_percent: Option<f64>,
-    breakeven_activation_percent: Option<f64>,
-    breakeven_armed: bool,
-    profit_protection_activation_percent: Option<f64>,
-    profit_protection_giveback_percent: Option<f64>,
-    profit_protection_minimum_lock_percent: Option<f64>,
-    profit_protection_peak_return_percent: Option<f64>,
-    strategy_active_seen: bool,
-    strategy_exit_requested: bool,
 }
 
-#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
-struct ScoutExcursionSummary {
-    maximum_favorable_excursion_percent: Option<f64>,
-    maximum_adverse_excursion_percent: Option<f64>,
-    /// Downtime or unavailable operational state means extrema coverage is
-    /// uncertain. Keep the scalar extrema, but never claim a complete path.
-    continuity_uncertain: bool,
-    #[serde(skip)]
-    checkpoint_at_ms: u64,
-}
 #[derive(Clone, Copy)]
 struct AbsorptionTrade {
     timestamp: u64,
@@ -248,8 +216,6 @@ pub struct SignalEngine {
     structure_reset_generation: u64,
     structure_trade_ids: HashSet<String>,
     structure_input_availability: Option<crate::market_structure::Availability>,
-    completed_scout_ids: std::collections::BTreeSet<String>,
-    completed_scout_order: VecDeque<String>,
 }
 
 #[derive(Clone, Debug)]

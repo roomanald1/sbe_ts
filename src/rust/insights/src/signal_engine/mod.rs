@@ -90,8 +90,6 @@ impl Default for SignalEngine {
             structure_reset_generation: 0,
             structure_trade_ids: HashSet::new(),
             structure_input_availability: None,
-            completed_scout_ids: BTreeSet::new(),
-            completed_scout_order: VecDeque::new(),
         }
     }
 }
@@ -199,8 +197,6 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
             // Do serialization and compression before taking SQLite's write lock.
             let mut signal_rows = Vec::new();
             let mut audit_rows = Vec::new();
-            let mut scout_checkpoints = Vec::new();
-            let mut retired_scout_checkpoints = Vec::new();
             let mut structure_identity_checkpoints = Vec::new();
             let mut structure_checkpoints = Vec::new();
             let audit_maintenance_requested = batch
@@ -321,8 +317,6 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                     WriteOperation::AuditMaintenance
                     | WriteOperation::AuditDailyRetention
                     | WriteOperation::StrategyRejectionRetention => {}
-                    WriteOperation::ScoutCheckpoints(rows) => scout_checkpoints.extend(rows.iter()),
-                    WriteOperation::ScoutCheckpointDelete(id) => retired_scout_checkpoints.push(id),
                 }
             }
             let transaction = connection.transaction()?;
@@ -558,36 +552,6 @@ fn run_database_writer(mut connection: Connection, mut receiver: mpsc::Receiver<
                 transaction.execute(
                     "DELETE FROM auto_trader_audit WHERE timestamp < ?1",
                     [detail_cutoff],
-                )?;
-            }
-            // Scout checkpoints belong to the signal database only. The same
-            // writer handles audit-database batches, where this operational
-            // table intentionally does not exist.
-            let has_scout_checkpoints: bool = transaction.query_row(
-                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='scout_compact_checkpoints')",
-                [],
-                |row| row.get(0),
-            )?;
-            if has_scout_checkpoints {
-                for (id, saved_at, payload) in scout_checkpoints {
-                    transaction.execute("INSERT INTO scout_compact_checkpoints(decision_id,saved_at,payload) VALUES (?1,?2,?3) ON CONFLICT(decision_id) DO UPDATE SET saved_at=excluded.saved_at,payload=excluded.payload WHERE excluded.saved_at >= scout_compact_checkpoints.saved_at", params![id, *saved_at as i64, payload])?;
-                }
-                for id in retired_scout_checkpoints {
-                    transaction.execute(
-                        "DELETE FROM scout_compact_checkpoints WHERE decision_id=?1",
-                        [id],
-                    )?;
-                }
-                // A seven-day observation is the longest supported Scout
-                // lifetime. These are operational restart checkpoints.
-                let checkpoint_cutoff = SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap_or_default()
-                    .as_millis()
-                    .saturating_sub(7 * 86_400_000_u128) as i64;
-                transaction.execute(
-                    "DELETE FROM scout_compact_checkpoints WHERE saved_at < ?1",
-                    [checkpoint_cutoff],
                 )?;
             }
             transaction.commit()?;

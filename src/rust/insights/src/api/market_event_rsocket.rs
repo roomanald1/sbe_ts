@@ -108,9 +108,6 @@ impl RSocket for InsightsMarketEventResponder {
                 (http::Method::GET, "/internal/process-epoch") => true,
                 (http::Method::GET, "/internal/research-features/history") => true,
                 (http::Method::GET, "/internal/strategy-snapshot-history") => true,
-                (http::Method::POST, "/internal/scouts/register")
-                | (http::Method::POST, "/internal/signals/counterfactual")
-                | (http::Method::POST, "/internal/signals/scout-strategy-status") => true,
                 _ => false,
             };
             if !allowed {
@@ -692,37 +689,6 @@ mod market_event_rsocket_tests {
         book[4..6].copy_from_slice(&1_u16.to_le_bytes());
         book[6..8].copy_from_slice(&9_u16.to_le_bytes());
         assert!(enrich_raw_price(&Bytes::from(book), 0.2, 0.4).is_none());
-    }
-
-    #[tokio::test]
-    async fn scout_registration_route_is_available_over_rsocket() {
-        let app = Router::new().route(
-            "/internal/scouts/register",
-            post(|Json(payload): Json<serde_json::Value>| async move {
-                Json(serde_json::json!({"registered": payload["decision_id"]}))
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let address = listener.local_addr().unwrap();
-        drop(listener);
-        let server = tokio::spawn(run_insights_scout_rpc_server(app, address.to_string()));
-        wait_for_rsocket_listener(address).await;
-
-        let response = strategy::request_scout_service_route(
-            &format!("ws://{address}"),
-            &strategy::ScoutCoordinatorRouteCommand {
-                request_id: "registration-1".into(),
-                strategy: None,
-                method: strategy::ScoutWorkerHttpMethod::Post,
-                path: "/internal/scouts/register".into(),
-                payload: serde_json::json!({"decision_id":"decision-1"}),
-            },
-        )
-        .await
-        .unwrap();
-        assert_eq!(response.status, 200);
-        assert_eq!(response.body["registered"], "decision-1");
-        server.abort();
     }
 
     #[tokio::test]

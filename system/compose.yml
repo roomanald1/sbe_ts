@@ -10,6 +10,7 @@ x-strategy-scout-env: &strategy-scout-env
   INSIGHTS_RPC_RSOCKET_URL: ws://insights:10007
   INSIGHTS_STRATEGY_STREAM_URL: ws://insights:10004
   AUTO_TRADER_RSOCKET_URL: ws://auto-trader:10006
+  PAPER_EXCHANGE_RSOCKET_URL: ws://paper-exchange:10006
 x-strategy-scout-base: &strategy-scout-base
   image: sbe-system-strategy-worker:local
   pull_policy: never

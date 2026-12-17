@@ -128,7 +128,7 @@ impl SignalStore {
                ON structure_closed_candle_tail(symbol, closed_bar_epoch, closed_bar_cursor);",
         )?;
         crate::signal_archive::initialize_schema(&connection)?;
-        connection.execute_batch("CREATE TABLE IF NOT EXISTS scout_compact_checkpoints (decision_id TEXT PRIMARY KEY, saved_at INTEGER NOT NULL, payload TEXT NOT NULL);")?;
+        connection.execute_batch("DROP TABLE IF EXISTS scout_compact_checkpoints;")?;
         Ok(connection)
     }
 

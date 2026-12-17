@@ -1,99 +1,6 @@
-const MAX_SCOUT_SCOUT_DURATION_MS: u64 = 7 * 86_400_000;
-const MAX_COMPLETED_SCOUT_IDS_PER_SYMBOL: usize = 1_024;
 const SIGNAL_PRICE_SAMPLE_INTERVAL_MS: u64 = 1_000;
 
-fn scout_exit_trigger(
-    pending: &mut PendingOutcome,
-    quote: Option<(u64, f64, f64)>,
-) -> Option<&'static str> {
-    let Some((_, bid, ask)) = quote else {
-        return None;
-    };
-    let (entry, exit) = match pending.direction.as_str() {
-        "bullish" => (pending.entry_ask, bid),
-        "bearish" => (pending.entry_bid, ask),
-        _ => return None,
-    };
-    let (Some(entry), Some(stop), Some(target)) = (
-        entry,
-        pending.stop_loss_percent,
-        pending.take_profit_percent,
-    ) else {
-        return None;
-    };
-    let Some(return_percent) =
-        directional_net_return(&pending.direction, entry, exit, pending.taker_fee_rate)
-    else {
-        return None;
-    };
-    if let Some(activation) = pending.profit_protection_activation_percent {
-        if return_percent >= activation {
-            pending.profit_protection_peak_return_percent = Some(
-                pending
-                    .profit_protection_peak_return_percent
-                    .map_or(return_percent, |peak| peak.max(return_percent)),
-            );
-        }
-    }
-    if pending
-        .trailing_activation_percent
-        .is_some_and(|activation| return_percent >= activation)
-    {
-        pending.trailing_peak_return_percent = Some(
-            pending
-                .trailing_peak_return_percent
-                .map_or(return_percent, |peak| peak.max(return_percent)),
-        );
-    }
-    if pending
-        .breakeven_activation_percent
-        .is_some_and(|activation| return_percent >= activation)
-    {
-        pending.breakeven_armed = true;
-    }
-    let trailing_exit = pending
-        .trailing_peak_return_percent
-        .zip(pending.trailing_distance_percent)
-        .is_some_and(|(peak, distance)| return_percent <= peak - distance);
-    let protection_exit = pending
-        .profit_protection_peak_return_percent
-        .is_some_and(|peak| {
-            let giveback = pending
-                .profit_protection_giveback_percent
-                .unwrap_or_default();
-            let minimum_lock = pending
-                .profit_protection_minimum_lock_percent
-                .unwrap_or_default();
-            return_percent <= (peak - giveback).max(minimum_lock)
-        });
-    if return_percent <= -stop {
-        Some("stop_loss")
-    } else if return_percent >= target {
-        Some("take_profit")
-    } else if trailing_exit {
-        Some("trailing_stop")
-    } else if pending.breakeven_armed && return_percent <= 0.0 {
-        Some("breakeven")
-    } else if protection_exit {
-        Some("profit_protection")
-    } else {
-        None
-    }
-}
-
 impl SignalEngine {
-    fn remember_completed_scout(&mut self, sample_id: String) {
-        if !self.completed_scout_ids.insert(sample_id.clone()) {
-            return;
-        }
-        self.completed_scout_order.push_back(sample_id);
-        while self.completed_scout_order.len() > MAX_COMPLETED_SCOUT_IDS_PER_SYMBOL {
-            if let Some(expired) = self.completed_scout_order.pop_front() {
-                self.completed_scout_ids.remove(&expired);
-            }
-        }
-    }
-
     pub fn live_snapshot_due(&mut self, timestamp: u64) -> bool {
         let due = self.last_live_snapshot_at.map_or(true, |last| {
             timestamp < last || timestamp.saturating_sub(last) >= LIVE_SIGNAL_SNAPSHOT_INTERVAL_MS
@@ -171,83 +78,20 @@ impl SignalEngine {
                     }
                 }
             }
-            let current_quote = self.best_quote.filter(|(quote_time, _, _)| {
-                *quote_time <= timestamp && timestamp.saturating_sub(*quote_time) <= MAX_BOOK_AGE_MS
-            });
-            let is_scout = pending.sample_id.is_some() && !pending.scout_observation_only;
-            // Exit-policy What-if requires a synchronized executable bid/ask;
-            // a trade print cannot establish spread or fee-adjusted execution.
-            let scout_mark_quote = current_quote;
-            let scout_age_ms = timestamp.saturating_sub(pending.timestamp);
-            let minimum_hold_active = pending
-                .scout_minimum_hold_days
-                .is_some_and(|days| scout_age_ms < (days * 86_400_000.0) as u64);
-            let maximum_hold_elapsed = pending
-                .scout_maximum_hold_days
-                .is_some_and(|days| scout_age_ms >= (days * 86_400_000.0) as u64);
-            let maximum_scout_duration_elapsed = is_scout
-                && scout_age_ms
-                    >= pending
-                        .scout_maximum_duration_ms
-                        .unwrap_or(MAX_SCOUT_SCOUT_DURATION_MS);
-            let scout_exit_reason = if !is_scout {
-                None
-            } else if pending.strategy_exit_requested && !minimum_hold_active {
-                Some("strategy")
-            } else if maximum_hold_elapsed {
-                Some("maximum_hold")
-            } else if maximum_scout_duration_elapsed {
-                Some("maximum_scout_duration")
-            } else if let Some(reason) = scout_exit_trigger(&mut pending, scout_mark_quote) {
-                Some(reason)
-            } else {
-                None
-            };
-            let scout_exit = is_scout && scout_mark_quote.is_some() && scout_exit_reason.is_some();
-            let fixed_horizon_exit = !is_scout
-                && timestamp
-                    >= pending
-                        .timestamp
-                        .saturating_add(pending.horizon_seconds * 1000);
-            // A dormant symbol can receive its next price hours after a Scout
-            // horizon. That price is not a measurement of the requested horizon.
-            if fixed_horizon_exit && pending.scout_observation_only {
-                let due_at = pending
-                    .timestamp
-                    .saturating_add(pending.horizon_seconds.saturating_mul(1_000));
-                let maximum_delay_ms = pending.horizon_seconds.max(30).saturating_mul(1_000);
-                let lateness_ms = timestamp.saturating_sub(due_at);
-                if lateness_ms > maximum_delay_ms {
-                    crate::latency::record_late_scout_observation_drop(
-                        pending.horizon_seconds,
-                        lateness_ms,
-                    );
-                    continue;
-                }
-            }
-            if scout_exit || fixed_horizon_exit {
-                let evaluation_horizon_seconds = if is_scout {
-                    timestamp
-                        .saturating_sub(pending.timestamp)
-                        .saturating_div(1000)
-                        .max(1)
-                } else {
-                    pending.horizon_seconds
-                };
+            let fixed_horizon_exit = timestamp
+                >= pending.timestamp.saturating_add(pending.horizon_seconds * 1000);
+            if fixed_horizon_exit {
+                let evaluation_horizon_seconds = pending.horizon_seconds;
                 let change = (price / pending.base_price - 1.0) * 100.0;
                 let direction_match = match pending.direction.as_str() {
                     "bullish" => change > 0.0,
                     "bearish" => change < 0.0,
                     _ => false,
                 };
-                let exit_quote = if is_scout {
-                    scout_mark_quote
-                } else {
-                    self.best_quote.filter(|(quote_time, _, _)| {
-                        *quote_time <= timestamp
-                            && timestamp.saturating_sub(*quote_time) <= MAX_BOOK_AGE_MS
-                    })
-                };
+                let exit_quote = self.best_quote.filter(|(quote_time, _, _)| {
+                    *quote_time <= timestamp
+                        && timestamp.saturating_sub(*quote_time) <= MAX_BOOK_AGE_MS
+                });
                 let fee_rate = pending.taker_fee_rate;
                 let net_return_percent = match (
                     pending.direction.as_str(),
@@ -314,14 +158,10 @@ impl SignalEngine {
                     features: pending.features,
                 };
 
-                let exit_quote = if is_scout {
-                    scout_mark_quote
-                } else {
-                    self.best_quote.filter(|(quote_time, _, _)| {
-                        *quote_time <= timestamp
-                            && timestamp.saturating_sub(*quote_time) <= MAX_BOOK_AGE_MS
-                    })
-                };
+                let exit_quote = self.best_quote.filter(|(quote_time, _, _)| {
+                    *quote_time <= timestamp
+                        && timestamp.saturating_sub(*quote_time) <= MAX_BOOK_AGE_MS
+                });
                 let (exit_bid, exit_ask, exit_quote_timestamp) = exit_quote
                     .map_or((None, None, None), |(quote_time, bid, ask)| {
                         (Some(bid), Some(ask), Some(quote_time))
@@ -369,62 +209,9 @@ impl SignalEngine {
                     short_time_to_positive_net_seconds: pending
                         .first_short_positive_net_timestamp
                         .map(|first| first.saturating_sub(pending.timestamp) / 1000),
-                    scout_path_evidence: pending.sample_id.as_ref().map(|_| {
-                        let summary = &pending.scout_excursion;
-                        let completeness_reason = if summary.continuity_uncertain {
-                            "process_restart_continuity_unknown"
-                        } else if summary.maximum_favorable_excursion_percent.is_none()
-                            || summary.maximum_adverse_excursion_percent.is_none()
-                        {
-                            "no_executable_quote_summary"
-                        } else {
-                            "historical_path_retired"
-                        };
-                        ScoutPathEvidence {
-                            schema_version: 1,
-                            source: "running_executable_quote_excursion_summary".into(),
-                            completeness_basis: "scalar_extrema_only_no_path_retained".into(),
-                            per_symbol_freshness_guaranteed: false,
-                            observation_only: pending.scout_observation_only,
-                            direction: pending.direction.clone(),
-                            executable_side: match pending.direction.as_str() {
-                                "bullish" => "sell_bid_for_long".into(),
-                                "bearish" => "buy_ask_for_short".into(),
-                                _ => "unsupported_direction".into(),
-                            },
-                            entry_quote_timestamp: pending.entry_quote_timestamp,
-                            first_source_event_timestamp: None,
-                            last_source_event_timestamp: None,
-                            evaluated_timestamp: timestamp,
-                            source_freshness_ms: None,
-                            sample_count: 0,
-                            maximum_gap_ms: 0,
-                            source_timestamps_monotonic: true,
-                            maximum_favorable_excursion_percent: summary
-                                .maximum_favorable_excursion_percent,
-                            maximum_adverse_excursion_percent: summary
-                                .maximum_adverse_excursion_percent,
-                            compact_learning_evidence: None,
-                            complete: false,
-                            completeness_reason: completeness_reason.into(),
-                        }
-                    }),
+                    scout_path_evidence: None,
                 };
-                let scout_id = pending.sample_id.clone();
-                if let Some(sample_id) = scout_id
-                    .as_ref()
-                    .filter(|_| !pending.scout_observation_only)
-                {
-                    self.remember_completed_scout(sample_id.clone());
-                }
-                outcomes.push(CompletedSignalOutcome {
-                    legacy,
-                    evaluation,
-                    scout_id,
-                    strategy: pending.strategy.clone(),
-                    scout_exit_reason,
-                    scout_observation_only: pending.scout_observation_only,
-                });
+                outcomes.push(CompletedSignalOutcome { legacy, evaluation });
             } else {
                 remaining.push_back(pending);
             }
@@ -451,6 +238,27 @@ impl SignalEngine {
 mod independent_snapshot_cadence_tests {
     use super::*;
 
+    fn pending() -> PendingOutcome {
+        PendingOutcome {
+            symbol: "BTC-USDT".into(),
+            timestamp: 1_000,
+            base_price: 100.0,
+            direction: "bullish".into(),
+            strength: 0.8,
+            horizon_seconds: 60,
+            entry_bid: Some(99.9),
+            entry_ask: Some(100.1),
+            trend_5m_volatility_units: None,
+            features: None,
+            score: 0.5,
+            ranging_probability: None,
+            entry_quote_timestamp: Some(1_000),
+            taker_fee_rate: 0.001,
+            first_long_positive_net_timestamp: None,
+            first_short_positive_net_timestamp: None,
+        }
+    }
+
     #[test]
     fn research_sampling_does_not_replace_live_snapshot_cadence() {
         let mut engine = SignalEngine::default();
@@ -468,32 +276,19 @@ mod independent_snapshot_cadence_tests {
         assert!(engine.research_sample_is_due(research_due));
         assert!(engine.research_sample_due(research_due));
     }
-}
-
-#[cfg(test)]
-mod completed_scout_id_tests {
-    use super::*;
 
     #[test]
-    fn completed_scout_deduplication_history_is_bounded() {
+    fn live_signal_fixed_horizon_outcome_has_no_scout_evaluation_state() {
         let mut engine = SignalEngine::default();
-        for index in 0..=MAX_COMPLETED_SCOUT_IDS_PER_SYMBOL {
-            engine.remember_completed_scout(format!("sample-{index}"));
-        }
+        engine.on_price(1_000, 100.0, 0.0);
+        engine.pending.push_back(pending());
+        engine.on_book(61_000, 100.3, 100.5, &[1.0], &[1.0], &[], &[]);
 
-        assert_eq!(
-            engine.completed_scout_order.len(),
-            MAX_COMPLETED_SCOUT_IDS_PER_SYMBOL
-        );
-        assert_eq!(
-            engine.completed_scout_ids.len(),
-            MAX_COMPLETED_SCOUT_IDS_PER_SYMBOL
-        );
-        assert!(!engine.completed_scout_ids.contains("sample-0"));
-        assert!(
-            engine
-                .completed_scout_ids
-                .contains(&format!("sample-{MAX_COMPLETED_SCOUT_IDS_PER_SYMBOL}"))
-        );
+        let outcomes = engine.on_price(61_000, 100.4, 0.0);
+        assert_eq!(outcomes.len(), 1);
+        assert_eq!(outcomes[0].evaluation.horizon_seconds, 60);
+        assert!(outcomes[0].evaluation.long_net_percent.is_some());
+        assert!(outcomes[0].evaluation.scout_path_evidence.is_none());
+        assert!(engine.pending.is_empty());
     }
 }

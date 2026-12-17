@@ -145,19 +145,6 @@ async fn main() -> anyhow::Result<()> {
             "/internal/signals/event",
             axum::routing::post(ingest_signal_event).with_state(Arc::clone(&signal_runtime)),
         )
-        .route(
-            "/internal/scouts/register",
-            axum::routing::post(register_scout).with_state(Arc::clone(&signal_runtime)),
-        )
-        .route(
-            "/internal/signals/counterfactual",
-            axum::routing::post(register_counterfactual).with_state(Arc::clone(&signal_runtime)),
-        )
-        .route(
-            "/internal/signals/scout-strategy-status",
-            axum::routing::post(update_scout_strategy_status)
-                .with_state(Arc::clone(&signal_runtime)),
-        )
         .merge(signal_store.router());
     let scout_rpc_port =
         std::env::var("INSIGHTS_RPC_RSOCKET_PORT").unwrap_or_else(|_| "10007".to_owned());
